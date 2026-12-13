@@ -20,7 +20,7 @@ async def test_optional_skill_and_physical_reads_have_separate_budget(tmp_path, 
 
     def respond(ctx):
         with store.transaction(write=False) as tx:
-            ledger = tx.budget(CASE, "execution")[1]
+            ledger = tx.budget(CASE)[1]
             budgets.append((ledger.used.get(BudgetResource.NETWORK_READ, 0),
                             ledger.used.get(BudgetResource.LLM_CALL, 0)))
         index = len(budgets) - 1

@@ -81,6 +81,7 @@ async def test_production_sdk_confirms_only_the_exact_serialized_input(monkeypat
         calls.append(payload)
         assert json.loads(payload["messages"][-1]["content"]) == context
         assert payload["tools"] == WAIT
+        assert payload["tool_choice"] == "auto"
         assert payload["model"] == "local-fixture"
         assert payload["max_tokens"] == 460
         assert KEY not in request.content.decode()
@@ -99,6 +100,70 @@ async def test_production_sdk_confirms_only_the_exact_serialized_input(monkeypat
     assert data["prompt_tokens"] == 40
     assert kind == "provider_response" and len(data["wire_sha256"]) == 64
     assert KEY not in str(trace.events)
+
+
+@pytest.mark.parametrize(("provider_message", "normalized"), [
+    ({"content": "Nothing else is needed now."}, {"content": "Nothing else is needed now."}),
+    ({"content": "", "tool_calls": []}, {"content": ""}),
+    ({"content": None, "tool_calls": None}, {}),
+    ({}, {}),
+])
+async def test_completed_no_action_response_keeps_prose_usage_and_actual_ack(
+    monkeypatch, provider_message, normalized,
+):
+    trace = Trace()
+    context = {"instance_handle": "i:reader", "events": [{"sequence": 7}],
+               "workbench": {"material_refs": ["record@1"]}}
+    attempts = []
+
+    async def receive(request):
+        wire = json.loads(request.content)
+        attempts.append(wire)
+        assert wire["tool_choice"] == "auto"
+        assert json.loads(wire["messages"][-1]["content"]) == context
+        return httpx.Response(200, json={
+            "id": "stop-response", "model": "local-fixture", "object": "chat.completion",
+            "created": 0, "usage": {"prompt_tokens": 10, "completion_tokens": 4,
+                                     "total_tokens": 14},
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "reasoning_content": "provider-private", **provider_message,
+            }}],
+        })
+
+    install_transport(monkeypatch, receive)
+    model, definition = assemble(trace)
+    message, finish, usage, events, refs = await model.invoke(definition, context, WAIT, 500)
+    assert message == {"role": "assistant", "tool_calls": [], **normalized}
+    assert (finish, usage, events, refs) == ("stop", 14, (7,), ("record@1",))
+    assert len(attempts) == 1
+    assert [kind for kind, _ in trace.events] == ["provider_request", "provider_response"]
+    assert trace.events[0][1]["wire_sha256"] == trace.events[1][1]["wire_sha256"]
+    assert trace.events[1][1]["usage_tokens"] == 14
+    assert "provider-private" not in str(trace.events)
+
+
+@pytest.mark.parametrize(("finish", "wire_message", "expected"), [
+    ("length", {"content": "Partial text"}, {"content": "Partial text"}),
+    ("stop", {"function_call": {"name": "wait", "arguments": "{}"}}, {"function_call": None}),
+    ("stop", {"refusal": "private provider refusal"}, {"refusal": None}),
+])
+async def test_incomplete_or_unsupported_sdk_shapes_are_not_erased(
+    monkeypatch, finish, wire_message, expected,
+):
+    async def receive(request):
+        return httpx.Response(200, json={
+            "id": "provider-result", "model": "local-fixture", "object": "chat.completion",
+            "created": 0, "choices": [{"index": 0, "finish_reason": finish, "message": {
+                "role": "assistant", **wire_message,
+            }}],
+        })
+
+    install_transport(monkeypatch, receive)
+    model, definition = assemble(Trace())
+    message, actual_finish, *_ = await model.invoke(definition, {}, WAIT, 500)
+    assert actual_finish == finish
+    assert message == {"role": "assistant", **({"tool_calls": []} if finish == "stop" else {}),
+                       **expected}
 
 
 async def test_changed_wire_is_blocked_before_transport_and_never_confirms(monkeypatch):
@@ -177,6 +242,26 @@ async def test_provider_limits_reject_before_transport(monkeypatch, bound, bytes
     assert not trace.events
 
 
+async def test_intake_prose_is_not_a_structured_proposal_but_usage_is_kept(monkeypatch):
+    async def receive(request):
+        assert json.loads(request.content)["tool_choice"] == "required"
+        return httpx.Response(200, json={
+            "id": "intake-prose", "model": "local-fixture", "object": "chat.completion",
+            "created": 0, "usage": {"completion_tokens": 5, "prompt_tokens": 10,
+                                     "total_tokens": 15},
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": "I found no new source.",
+            }}],
+        })
+
+    install_transport(monkeypatch, receive)
+    model, _ = assemble(Trace())
+    assert await model.invoke_proposal(
+        "diagnosis.scoping", "Interpretation only.", {}, TaskInterpretationProposal,
+        max_tokens=500,
+    ) == (None, 15)
+
+
 @pytest.mark.parametrize("duplicate_keys", [False, True])
 async def test_intake_native_proposal_rejects_ambiguous_fields_and_keeps_usage(
     monkeypatch, duplicate_keys,
@@ -186,6 +271,7 @@ async def test_intake_native_proposal_rejects_ambiguous_fields_and_keeps_usage(
     async def receive(request):
         native = json.loads(request.content)
         assert len(native["tools"]) == 1
+        assert native["tool_choice"] == "required"
         assert native["tools"][0]["function"]["name"] == "interpret_task"
         assert native["messages"][0]["content"] == "Interpretation only."
         args = '{"seed_hints":["EXAMPLE"]'

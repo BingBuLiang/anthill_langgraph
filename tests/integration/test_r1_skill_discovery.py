@@ -73,7 +73,7 @@ async def test_per_actor_search_reuse_and_skill_loads_do_not_become_evidence(tmp
                 assert not pack["evidence_summary"] and not pack["material_refs"]
                 return [search("purple jaguar cello")]
             assert feedback[0]["result"]["reused_result"] is False
-            return [("handoff", {"receiver": GDA, "content": "Local state still needs checking."})]
+            return [("handoff", {"receiver": GDA, "content": "Local state still needs checking."}), WAIT]
         if capability == GDA:
             if turn == 1:
                 assert not feedback and not pack["material_refs"]
@@ -95,7 +95,7 @@ async def test_per_actor_search_reuse_and_skill_loads_do_not_become_evidence(tmp
         assert not feedback[0]["result"]["matching_skills"]
         assert feedback[0]["result"]["reused_result"] is True
         assert "_skill_search" not in feedback[0]["result"]
-        return [("report", {"content": "Guidance review found no matching catalog entry."})]
+        return [("report", {"request_id": ctx["inbound"][0], "content": "Guidance review found no matching catalog entry."}), WAIT]
 
     await diagnose(
         store, monkeypatch, respond, root=SCOPE, environment=environment,

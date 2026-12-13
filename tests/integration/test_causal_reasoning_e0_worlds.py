@@ -14,7 +14,8 @@ from anthill.network.reads import READ_CLI
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.host.policy import HostPolicy
-from anthill.host.report_authority import evaluation_delivered, material_delivered
+from anthill.host.report_authority import evaluation_delivered
+from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.capabilities import CapabilityRegistry
 
@@ -123,11 +124,14 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
                     (
                         "evaluate_independently",
                         {
-                            "target_ref": target,
-                            "coverage": "FULL_MECHANISM",
-                            "verdict": verdict,
-                            "content": reason,
-                            "references": refs,
+                            "request_id": ctx["inbound"][0],
+                            "evaluation": {
+                                "target_ref": target,
+                                "coverage": "FULL_MECHANISM",
+                                "verdict": verdict,
+                                "content": reason,
+                                "references": refs,
+                            },
                         },
                     )
                 ]
@@ -136,8 +140,10 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
             return [
                 (
                     "report",
-                    {"content": "Review of the recorded session.", "references": [evaluation]},
-                )
+                    {"request_id": ctx["inbound"][0],
+                     "content": "Review of the recorded session.", "references": [evaluation]},
+                ),
+                WAIT,
             ]
         if n == 1:
             return [
@@ -247,7 +253,7 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
         assert record["evaluation"]["target_ref"] == target
         assert set(refs) <= material_delivered(tx, case_id, record["actor"])
         assert evaluation_delivered(tx, case_id, tx.execution(case_id)[0], evaluation)
-        assert tx.budget(case_id, "execution")[1].used[BudgetResource.NETWORK_READ] == 2
+        assert tx.budget(case_id)[1].used[BudgetResource.NETWORK_READ] == 2
         assert tx.get(case_id).diagnosis_result == result.diagnosis_result
         finishes = [e for e in log if e.get("name") == "finish"]
         expected = record["evaluation"]["verdict"] == "SUPPORTED"

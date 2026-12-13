@@ -128,11 +128,14 @@ async def runtime_anchor(
                     (
                         "evaluate_independently",
                         {
-                            "target_ref": refs["hypothesis"],
-                            "coverage": "FULL_MECHANISM",
-                            "verdict": "SUPPORTED",
-                            "references": [source],
-                            "content": "The archived configuration supports the stated mechanism.",
+                            "request_id": ctx["inbound"][0],
+                            "evaluation": {
+                                "target_ref": refs["hypothesis"],
+                                "coverage": "FULL_MECHANISM",
+                                "verdict": "SUPPORTED",
+                                "references": [source],
+                                "content": "The archived configuration supports the stated mechanism.",
+                            },
                         },
                     )
                 ]
@@ -142,8 +145,10 @@ async def runtime_anchor(
                 return [
                     (
                         "report",
-                        {"content": "Independent archival review complete.", "references": [ref]},
-                    )
+                        {"request_id": ctx["inbound"][0],
+                         "content": "Independent archival review complete.", "references": [ref]},
+                    ),
+                    runtime.WAIT,
                 ]
             raise AssertionError(feedback)
 

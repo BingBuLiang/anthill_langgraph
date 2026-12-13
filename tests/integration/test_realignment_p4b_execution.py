@@ -1,13 +1,11 @@
 """A repeated archive restore is not another physical read or a new principal."""
 
-from dataclasses import replace
 
 import pytest
 from test_p2_material_visibility import MARKER, READ, READ_POLICY, Replay
-from test_runtime_evaluation import CASE, GDA, diagnose
+from test_runtime_evaluation import CASE, diagnose
 from test_runtime_p2a import ABSTAIN, finish
 
-from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.resources import BudgetResource as Budget
 from anthill.case.records import CaseStatus
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -54,7 +52,7 @@ async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(
             return [restore(store, (0, 20))]
         if items[0]["name"] == "restore_evidence":
             with store.transaction(write=False) as tx:
-                used = tx.budget(CASE, "execution")[1].used
+                used = tx.budget(CASE)[1].used
                 charges.append((used[Budget.MODEL_RAW_BYTES], used[Budget.ARCHIVE_SCAN_BYTES]))
             n = len(charges)
             result = items[0]["result"]
@@ -74,7 +72,7 @@ async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(
     assert result.status == CaseStatus.ABSTAINED and replay.reads == 1
     assert [v for v, _ in charges] == [20, 20, SIZE, SIZE]
     with store.transaction(write=False) as tx:
-        used = tx.budget(CASE, "execution")[1].used
+        used = tx.budget(CASE)[1].used
         assert used[Budget.EVIDENCE_ACCESS] == 4 and used[Budget.NETWORK_READ] == 1
 
 
@@ -123,17 +121,9 @@ async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkey
 
 
 @pytest.mark.parametrize("opportunities", [0, 1, 2, 3, 5])
-async def test_settlement_uses_role_envelope_not_case_balance(tmp_path, monkeypatch, opportunities):
+async def test_settlement_respects_explicit_case_balance(tmp_path, monkeypatch, opportunities):
     store = SQLiteDomainStore(tmp_path / "envelope.db")
     replay = Replay()
-    base = AgentRoleRegistry.from_package()
-    roles = AgentRoleRegistry(
-        replace(base.get(key), initial_limits={"llm_calls": opportunities})
-        if key == GDA
-        else base.get(key)
-        for key in base.ids()
-    )
-
     def respond(ctx):
         items = ctx["workbench"]["feedback"]
         if not items:
@@ -147,18 +137,17 @@ async def test_settlement_uses_role_envelope_not_case_balance(tmp_path, monkeypa
         monkeypatch,
         replay,
         respond,
-        roles=roles,
-        quotas={Budget.LLM_CALL: 24, Budget.NETWORK_READ: 1},
+        quotas={Budget.LLM_CALL: opportunities, Budget.NETWORK_READ: 1},
     )
     assert replay.reads == int(opportunities > 0) and len(wires) == min(3, opportunities)
     assert result.status == (CaseStatus.ABSTAINED if opportunities >= 3 else CaseStatus.STOPPED)
     with store.transaction(write=False) as tx:
         assert tx.get(CASE).status == result.status
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used.get(Budget.LLM_CALL, 0) == len(wires) and not ledger.reservations
         if opportunities < 3:
             assert any(
-                e.get("reason_code") == "TURN_LIMIT_REACHED" for e in tx.diagnosis_events(CASE)
+                e.get("reason_code") == "BUDGET_EXHAUSTED" for e in tx.diagnosis_events(CASE)
             )
 
 
@@ -210,7 +199,7 @@ async def test_restore_denial_does_not_publish_or_charge_raw_bytes(tmp_path, mon
     assert MARKER not in dumps(calls) and "SPAN_RETENTION_LIMIT" not in dumps(calls)
     with store.transaction(write=False) as tx:
         assert not any(pin.startswith("span:") for pin in material_delivered(tx, CASE, wires[0]["instance_handle"]))
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used.get(Budget.MODEL_RAW_BYTES, 0) == 0
         assert ledger.used.get(Budget.ARCHIVE_SCAN_BYTES, 0) == (SIZE if failure == "collision" else 0)
 
@@ -238,7 +227,7 @@ async def test_recovery_cost_wire_usage_and_receipt_are_independent(tmp_path, mo
             pins.extend(item["result"]["material_ref"] for item in feedback)
             assert pins[0] == pins[2] != pins[1]
             with store.transaction(write=False) as tx:
-                assert tx.budget(CASE, "execution")[1].used[Budget.MODEL_RAW_BYTES] == SIZE
+                assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == SIZE
                 assert not material_delivered(tx, CASE, ctx["instance_handle"]).intersection(pins)
             return [ABSTAIN]
         return [finish(ctx["workbench"]["feedback"])]
@@ -262,5 +251,5 @@ async def test_recovery_cost_wire_usage_and_receipt_are_independent(tmp_path, mo
             sum(len((m.get("content") or "").encode()) for m in body["messages"]) for body in bodies
         ]
         assert all(item["prompt_tokens"] == 20 for item in responses)
-        assert tx.budget(CASE, "execution")[1].used[Budget.MODEL_RAW_BYTES] == SIZE
+        assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == SIZE
         assert len(tx.spans(CASE)) == 2

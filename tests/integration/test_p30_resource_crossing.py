@@ -36,7 +36,7 @@ async def test_read_and_evidence_access_counts_cross_historical_caps(
     expected_access = 75 if access_cap is None else access_cap
     assert not result.diagnosis_result and len(env.backend.calls) == expected_reads
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-        _, ledger = tx.budget(CASE, "execution")
+        _, ledger = tx.budget(CASE)
         assert len(tx.observations(CASE)) == expected_reads
         assert ledger.used.get(Budget.NETWORK_READ, 0) == expected_reads
         assert ledger.used.get(Budget.EVIDENCE_ACCESS, 0) == expected_access

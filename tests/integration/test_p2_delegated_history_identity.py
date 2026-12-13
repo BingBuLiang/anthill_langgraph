@@ -1,4 +1,4 @@
-"""Two nested calls in one Case revision get distinct persisted actor histories."""
+"""Separate requests in one Case share exactly one persistent role history."""
 
 from collections import Counter
 
@@ -9,52 +9,50 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 SCOPING = "diagnosis.scoping"
 
 
-async def test_two_delegations_in_one_case_revision_keep_independent_history(tmp_path, monkeypatch):
+async def test_two_delegations_in_one_case_revision_use_one_history(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "identity.db")
     counts = Counter()
     children = {}
 
     def respond(ctx):
         actor = ctx["instance_handle"]
-        capability = ctx["capability"]
+        assert actor == ctx["capability"]
         counts[actor] += 1
-        if capability == GDA:
+        n = counts[actor]
+        if actor == GDA:
             return ([("request", {"receiver": HVA, "content": "Review both objects."}), WAIT]
-                    if counts[actor] == 1 else [WAIT])
-        if capability == HVA:
-            if counts[actor] == 1:
+                    if n == 1 else [WAIT])
+        if actor == HVA:
+            if n == 1:
                 return [("request", {"receiver": SCOPING, "content": "Inspect the record."}),
                         ("request", {"receiver": SCOPING, "content": "Inspect the record."}), WAIT]
-            reports = [
-                e for e in ctx["events"] if e.get("message", {}).get("primitive") == "REPORT"
-            ]
-            feedback = ctx["workbench"]["feedback"]
-            # Receipts may be on separate turns. The journal, not guessed arrival order,
-            # determines when both actual subtasks have completed.
-            with store.transaction(write=False) as tx:
-                outstanding = any(caller == actor for caller, _ in tx.relations(CASE).values())
-            assert all(r.get("actor") == actor for r in feedback)
-            if outstanding or not reports:
+            reports = [e for e in ctx["events"]
+                       if e.get("message", {}).get("primitive") == "REPORT"]
+            if ctx["outbound"] or not reports:
                 return [WAIT]
-            return [("report", {"content": "The two investigations arrived."})]
-        if counts[actor] == 1:
+            [parent] = ctx["inbound"]
+            return [("report", {"request_id": parent, "content": "Both investigations arrived."}),
+                    WAIT]
+        if n == 1:
             assert not ctx["workbench"]["feedback"]
+            assert len(ctx["inbound"]) == 2
             with store.transaction(write=False) as tx:
-                children[actor] = (ctx["inbound"], tx.get(CASE).revision)
+                children.update({ref: tx.get(CASE).revision for ref in ctx["inbound"]})
             return [("query_topology", {"mode": "LIST_DEVICES"})]
         [feedback] = ctx["workbench"]["feedback"]
-        assert feedback["actor"] == actor
-        return [("report", {"content": "No new structural finding."})]
+        assert feedback["actor"] == actor and feedback["outcome"] == "EXECUTED"
+        return [*(("report", {"request_id": ref, "content": "No new structural finding."})
+                  for ref in ctx["inbound"]), WAIT]
 
     await diagnose(store, monkeypatch, respond)
-    assert len(children) == 2
-    assert len({ref for ref, _ in children.values()}) == 2
-    assert len({revision for _, revision in children.values()}) == 1
+    assert len(children) == 2 and len(set(children.values())) == 1
     with store.transaction(write=False) as tx:
-        for actor, (request, _) in children.items():
-            assert tx.message(CASE, request)["receiver"] == actor
-            history = tx.history(CASE, actor)
-            assert len(history) == 2
-            assert all(reply["tool_calls"][0]["id"] == "call-0" for reply, _ in history)
-            assert {item["actor"] for _, records in history for item in records} == {actor}
+        assert all(tx.message(CASE, request)["receiver"] == SCOPING for request in children)
+        history = tx.history(CASE, SCOPING)
+        assert len(history) == 2
+        assert all(reply["tool_calls"][0]["id"] == "call-0" for reply, _ in history)
+        assert {item["actor"] for _, records in history for item in records} == {SCOPING}
+        closes = {event["request_id"] for event in tx.diagnosis_events(CASE)
+                  if event["kind"] == "closed" and event["actor"] == SCOPING}
+        assert closes == set(children)
         assert not tx.relations(CASE)

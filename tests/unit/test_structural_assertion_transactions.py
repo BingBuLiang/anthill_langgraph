@@ -15,7 +15,6 @@ from anthill.evidence.epochs import ContextEpochs
 from anthill.evidence.excerpts import EvidenceSpan
 from anthill.network.reads import ReadRequest
 from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
-from anthill.host.scopes import InvestigationScope
 from anthill.evidence.receipts import Receipt, retained_span_id
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.host.dispatch import dispatch, start
@@ -33,10 +32,6 @@ def transaction(tmp_path):
         question="Inspect synthetic service configuration", goal=DiagnosisGoal.single_symptom("unknown relation"),
         readable_devices={A, B}, allowed_operations={"READ_DEVICE_CONFIG"}, allowed_config_sections={"bgp", "all"},
     ))
-    scope = InvestigationScope(
-        scope_id="scope:fixture", case_id=case.case_id, task_contract_revision=case.task.revision,
-        observation_targets={A, B}, revision=0,
-    )
     epochs = ContextEpochs(config_epoch="config:fixture", state_epoch="state:fixture")
     store = SQLiteDomainStore(tmp_path / "assertions.sqlite")
     root = "diagnosis.scoping"
@@ -48,11 +43,9 @@ def transaction(tmp_path):
     )
     with store.transaction() as tx:
         tx.create(case)
-        tx.create_scope(scope)
         owner = start(
             tx, case.case_id, root, roles, hooks["authorize"],
-            {"deadline": time() + 30, "capacity": 3, "depth": 1, "max_handoffs": 0,
-             "token_bound": 1000},
+            {"deadline": time() + 30, "token_bound": 1000},
             {resource: quota * 20 if quota is not None else None
              for resource, quota in ACCESS_LIMITS.items()},
         )

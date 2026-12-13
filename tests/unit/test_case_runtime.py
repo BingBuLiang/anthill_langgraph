@@ -1,13 +1,15 @@
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from anthill.host.budget import BudgetLedger
-from anthill.host.permissions import ReadPermissionPolicy
-from anthill.case.records import DiagnosisGoal, TaskContract
-from anthill.host.resources import BudgetResource
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.budget import BudgetLedger, diagnosis_budget, reserve, settle
 from anthill.host.exceptions import BudgetExceeded
+from anthill.host.permissions import ReadPermissionPolicy
+from anthill.host.resources import BudgetResource
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.errors import UnsupportedCapability
 from anthill.network.reads import ReadRequest, ReadScope
 
@@ -155,6 +157,58 @@ def test_budget_commit_releases_unused_reservation() -> None:
     assert ledger.used == {BudgetResource.NETWORK_READ: 1}
     assert "read-1" not in ledger.reservations
     assert ledger.completed == {"read-1": {BudgetResource.NETWORK_READ: 1}}
+
+
+@pytest.mark.parametrize("amount", [None, 0])
+def test_uncapped_limit_does_not_allow_nonpositive_operation_holds(amount: int | None) -> None:
+    resource = BudgetResource.NETWORK_READ
+    payload: Any = {resource: amount}
+    ledger = BudgetLedger({resource: None})
+
+    with pytest.raises(ContractViolation):
+        ledger.reserve("invalid", payload)
+    with pytest.raises(ContractViolation):
+        BudgetLedger(
+            {resource: None}, reservations={"invalid": payload}, planned={"invalid": payload},
+        )
+    with pytest.raises(ContractViolation):
+        BudgetLedger({resource: None}, planned={"invalid": payload}, completed={"invalid": {}})
+    assert ledger.reservations == {}
+
+
+def test_model_settlement_preserves_uncertain_hold_but_releases_preflight(tmp_path: Path) -> None:
+    store = SQLiteDomainStore(tmp_path / "runtime.sqlite3")
+    case = "case:settlement"
+    calls = BudgetResource.LLM_CALL
+    tokens = BudgetResource.LLM_TOKEN
+    ledger = diagnosis_budget({tokens: 20, BudgetResource.NETWORK_READ: None}, model_calls=3)
+    assert ledger.limits[BudgetResource.ARCHIVE_SCAN_BYTES] == 64 * 1024 * 1024
+    assert ledger.remaining(BudgetResource.EVIDENCE_ACCESS) is None
+    assert ledger.remaining(BudgetResource.MODEL_RAW_BYTES) is None
+    with store.transaction() as tx:
+        tx.create(CaseRecord(case_id=case, task=make_task()))
+        tx.create_budget(case, ledger)
+        reserve(tx, case, "uncertain", 10)
+        settle(tx, case, "uncertain", None)
+        reserve(tx, case, "preflight", 10)
+        settle(tx, case, "preflight", None, dispatched=False)
+        reserve(tx, case, "success", 10)
+        settle(tx, case, "success", 8)
+
+    with store.transaction(write=False) as tx:
+        _, actual = tx.budget(case)
+        events = tx.diagnosis_events(case)
+        assert actual.reservations == {"uncertain": {calls: 1, tokens: 10}}
+        assert actual.used == {calls: 1, tokens: 8}
+        assert actual.released == {"preflight"}
+        assert actual.remaining(calls) == 1
+        assert actual.remaining(tokens) == 2
+        assert [(event["kind"], event["turn"]) for event in events] == [
+            ("usage_uncertain", "uncertain"), ("not_dispatched", "preflight"),
+        ]
+
+    with pytest.raises(BudgetExceeded), store.transaction() as tx:
+        reserve(tx, case, "would-overspend", 3)
 
 
 def test_budget_initial_state_is_validated() -> None:

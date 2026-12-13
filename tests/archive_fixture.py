@@ -14,7 +14,6 @@ from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.host.dispatch import complete_external, dispatch, start
 from anthill.host.executor import runtime_hooks
-from anthill.host.scopes import InvestigationScope
 from anthill.host.session import load_context
 from anthill.network.capabilities import containerlab_capabilities
 from anthill.network.reads import ReadRequest
@@ -33,13 +32,8 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None, enabl
     with store.transaction() as tx:
         if not existing:
             tx.create(case)
-        tx.create_scope(InvestigationScope(
-            scope_id=f"scope:{case_id}", case_id=case_id, revision=0,
-            task_contract_revision=case.task.revision, observation_targets=case.task.readable_devices,
-        ))
         actor = start(tx, case_id, "diagnosis.general", roles, hooks["authorize"],
-                      {"deadline": time() + 120, "capacity": 3, "depth": 2, "max_handoffs": 2,
-                       "token_bound": 1000}, dict(ACCESS_LIMITS) | (quotas or {}))
+                      {"deadline": time() + 120, "token_bound": 1000}, dict(ACCESS_LIMITS) | (quotas or {}))
 
     def record(oid="obs:1", data=b"alpha beta gamma", *, stderr=None, truncated=False, device="CE",
                epoch="cfg", command="show running-config bgp", committed=True):

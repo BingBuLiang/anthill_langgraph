@@ -21,7 +21,7 @@ async def test_recall_is_actor_only_and_does_not_replay_private_native_input(tmp
                 return [("recall", {"target": {"kind": "interaction", "ref": refs[0]}})]
             [denied] = ctx["workbench"]["feedback"]
             assert denied["outcome"] == "REJECTED" and "result" not in denied
-            return [("report", {"content": "No shared prior interaction."})]
+            return [("report", {"request_id": ctx["inbound"][0], "content": "No shared prior interaction."}), WAIT]
         assert cap == GDA
         if step == 1:
             return [("query_topology", {"mode": "LIST_DEVICES"})]

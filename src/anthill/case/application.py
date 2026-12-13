@@ -54,7 +54,7 @@ class VerificationCaseApplication:
         self, *, environment, host_policy=None, quotas=resources.DEFAULT_QUOTAS,
         wall_time_seconds=600, case_timeout_seconds=None, capabilities=None, domain_store=None,
         allow_model_raw_output=False, model_factory=None, roles=None,
-        root="diagnosis.scoping", runtime_limits=None, workbench_enabled=True,
+        root="diagnosis.scoping", inbox_capacity=None, workbench_enabled=True,
     ):
         self._environment = environment
         self._host_policy = host_policy
@@ -69,7 +69,9 @@ class VerificationCaseApplication:
         self._workbench_enabled = workbench_enabled
         self._allow_raw = allow_model_raw_output
         self._read_seconds = wall_time_seconds
-        self._runtime_limits = dict(runtime_limits or {})
+        if inbox_capacity is not None and (type(inbox_capacity) is not int or inbox_capacity < 1):
+            raise ContractViolation("INVALID_LIMITS")
+        self._inbox_capacity = inbox_capacity
         self._case_seconds = (
             min(wall_time_seconds, CASE_MODEL_SECONDS) if case_timeout_seconds is None
             else case_timeout_seconds
@@ -97,16 +99,15 @@ class VerificationCaseApplication:
         trace = DiagnosisTrace(case_id, None)
         factory = self._model_factory
         model = factory(trace, self._roles) if factory is not None else None
-        limits = {**self._runtime_limits, "deadline": deadline}
+        limits = {"deadline": deadline}
+        if self._inbox_capacity is not None:
+            limits["inbox_capacity"] = self._inbox_capacity
         budget = resources.diagnosis_budget(
             {BudgetResource.LLM_TOKEN: None, **self._quotas}, model_calls=CASE_MODEL_CALL_LIMIT,
-            persistent=store is not None,
         )
         if model is not None:
-            if not {"capacity", "depth", "max_handoffs"} <= limits.keys():
-                raise ContractViolation("RUNTIME_LIMITS_REQUIRED")
             bound = model.token_bound
-            if bound is None or bound <= 0:
+            if type(bound) is not int or bound <= 0:
                 raise ContractViolation("COST_BOUND_UNAVAILABLE")
             limits["token_bound"] = bound
 
@@ -120,10 +121,6 @@ class VerificationCaseApplication:
         task = freeze_task(
             command=command, interpretation=interpretation, policy=policy, seed_hints=seed_hints,
         )
-        scope = initialize_scope(
-            task=task, case_id=case_id, known_topology=network.topology.devices,
-            protocol_domains=command.protocol_domains,
-        )
         case = CaseRecord(case_id=case_id, task=task)
         topology, gaps = initial_topology(case, known_devices=network.topology.devices)
         epochs, inventory = _deployment(network)
@@ -136,7 +133,7 @@ class VerificationCaseApplication:
                 store, case_id, network=network, capabilities=self._capabilities,
                 epochs=epochs, roles=self._roles, model=model, root=self._root,
                 limits=limits, quotas=self._quotas, budget=budget,
-                initial=(case, scope, topology, inventory, trace.events),
+                initial=(case, topology, inventory, trace.events),
                 trace=trace, allow_model_raw_output=self._allow_raw, workbench_enabled=self._workbench_enabled,
                 read_seconds=self._read_seconds,
             )
@@ -144,9 +141,10 @@ class VerificationCaseApplication:
         budget = resources.BudgetLedger({BudgetResource.NETWORK_READ: 0})
         if store is not None:
             await to_thread(
-                persist_initial, store, case, scope, topology, inventory, trace.events,
+                persist_initial, store, case, topology, inventory, trace.events,
                 initialization_budget=budget,
             )
+        scope = initialize_scope(task=task, case_id=case_id, known_topology=network.topology.devices)
         if self._workbench_enabled:
             from anthill.workbench.context_pack import build_context_pack, initial_context
         return CaseRunResult(
@@ -211,7 +209,7 @@ class VerificationCaseApplication:
             )
         ):
             raise ContractViolation("RECOVERY_POLICY_CHANGED")
-        if model.token_bound is None or model.token_bound > limits["token_bound"]:
+        if type(model.token_bound) is not int or not 0 < model.token_bound <= limits["token_bound"]:
             raise ContractViolation("RECOVERY_PROVIDER_BOUND_CHANGED")
         await run_diagnosis(
             store, case_id, network=network, capabilities=self._capabilities,

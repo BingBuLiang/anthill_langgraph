@@ -92,7 +92,7 @@ async def test_denied_or_exhausted_read_does_not_fabricate_evidence(
     assert result.status == CaseStatus.ABSTAINED and not env.adapter.calls
     with store.transaction(write=False) as tx:
         assert not tx.observations(CASE) and not tx.evidence(CASE)
-        assert not tx.budget(CASE, "execution")[1].used.get(BudgetResource.NETWORK_READ)
+        assert not tx.budget(CASE)[1].used.get(BudgetResource.NETWORK_READ)
 
 
 async def test_duplicate_current_structured_query_reuses_authorized_observation(
@@ -120,4 +120,4 @@ async def test_duplicate_current_structured_query_reuses_authorized_observation(
         assert len(reads) == 2 and all(e["outcome"] == "EXECUTED" for e in reads)
         assert reads[0]["result"]["observation_id"] == reads[1]["result"]["observation_id"]
         assert reads[1]["result"]["reused"] is True
-        assert tx.budget(CASE, "execution")[1].used[BudgetResource.NETWORK_READ] == 1
+        assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1

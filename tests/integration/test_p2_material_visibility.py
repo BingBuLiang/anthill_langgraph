@@ -11,7 +11,7 @@ from anthill.network.reads import READ_CLI
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.host.policy import HostPolicy
-from anthill.host.report_authority import material_delivered
+from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.capabilities import CapabilityRegistry
 
@@ -88,7 +88,7 @@ async def test_archive_locator_differs_from_authorized_restored_material(
     actor = wires[0]["instance_handle"]
     with store.transaction(write=False) as tx:
         assert refs == list(set(refs) & material_delivered(tx, CASE, actor))
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used[BudgetResource.NETWORK_READ] == 1
         assert bool(ledger.used.get(BudgetResource.MODEL_RAW_BYTES)) == allow_raw
 
@@ -123,7 +123,7 @@ async def test_case_without_workbench_preserves_native_history_and_scoped_delive
                 return [("recall", {"target": {"kind": "cognition", "ref": pins[1]}})]
             assert feedback[0]["result"]["cognition_graph"]["nodes"][0]["statement"] == "Report available."
             assert pins[0] not in ctx["workbench"]["material_refs"]
-            return [("report", {"content": "Only a claim was delivered."})]
+            return [("report", {"request_id": ctx["inbound"][0], "content": "Only a claim was delivered."}), WAIT]
         assert role == GDA
         if n == 1:
             return [READ]

@@ -38,7 +38,7 @@ async def test_general_must_receive_its_own_archive_window_for_citation(
             return [("handoff", {
                 "receiver": GDA, "content": "Remote side remains unresolved.",
                 "references": [saved["pin"]],
-            })]
+            }), WAIT]
         if turn == 1:
             assert ctx["events"][0]["message"]["references"] == [saved["pin"]]
             assert saved["pin"] not in ctx["workbench"]["material_refs"]

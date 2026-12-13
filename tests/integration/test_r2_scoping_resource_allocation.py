@@ -47,7 +47,7 @@ async def test_raw_budget_preserves_large_archive_and_limits_delivery(tmp_path, 
             return [restore(refs[-1])]
         [denied] = ctx["workbench"]["feedback"]
         assert denied["reason_code"] == "BUDGET_EXHAUSTED"
-        return [("handoff", {"receiver": GDA, "content": "Capture exceeds local display limit."})]
+        return [("handoff", {"receiver": GDA, "content": "Case has exhausted raw budget."}), WAIT]
 
     policy = HostPolicy(
         readable_devices=frozenset({"EXAMPLE"}),
@@ -56,13 +56,14 @@ async def test_raw_budget_preserves_large_archive_and_limits_delivery(tmp_path, 
     await diagnose(
         store, monkeypatch, respond, root=SCOPING, environment=StructuralEnvironment(),
         allow_model_raw_output=True, host_policy=policy,
+        quotas={Budget.MODEL_RAW_BYTES: CEILING},
     )
     assert turns[SCOPING] == 3
     assert [e["outcome"] for e in records(store, "restore_evidence")] == (
         ["EXECUTED"] * 12 + ["REJECTED"]
     )
     with store.transaction(write=False) as tx:
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used[Budget.MODEL_RAW_BYTES] == CEILING
         assert ledger.used[Budget.ARCHIVE_SCAN_BYTES] == CEILING
         assert ledger.used[Budget.EVIDENCE_ACCESS] == 12 and not ledger.reservations

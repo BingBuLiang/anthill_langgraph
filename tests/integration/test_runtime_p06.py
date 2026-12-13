@@ -55,6 +55,7 @@ async def test_report_rejects_inline_judgments_and_preserves_committed_work(
             invalid = (
                 "report",
                 {
+                    "request_id": ctx["inbound"][0],
                     "content": "Inline judgment.",
                     "verdict": "SUPPORTED",
                     "coverage": "FULL_MECHANISM",
@@ -65,7 +66,7 @@ async def test_report_rejects_inline_judgments_and_preserves_committed_work(
         assert items[-1]["ordinal"] == int(with_prior)
         if with_prior:
             assert items[0]["outcome"] == "EXECUTED"
-        return [("report", {"content": "Corrected ordinary report."})]
+        return [("report", {"request_id": ctx["inbound"][0], "content": "Corrected ordinary report."}), WAIT]
 
     result, _ = await diagnose(store, monkeypatch, respond)
     assert result.status == CaseStatus.ABSTAINED and counts[HVA] == 2
@@ -128,11 +129,14 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(
             invalid = (
                 "evaluate_independently",
                 {
-                    "target_ref": target,
-                    "coverage": "FULL_MECHANISM",
-                    "verdict": "GUESS",
-                    "references": [FACT],
-                    "content": "An invalid verdict.",
+                    "request_id": ctx["inbound"][0],
+                    "evaluation": {
+                        "target_ref": target,
+                        "coverage": "FULL_MECHANISM",
+                        "verdict": "GUESS",
+                        "references": [FACT],
+                        "content": "An invalid verdict.",
+                    },
                 },
             )
             return ([relation] if explicit_link else []) + [invalid]
@@ -140,7 +144,8 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(
             rejected = items[-1]
             assert rejected["outcome"] == "REJECTED" and rejected["ordinal"] == int(explicit_link)
             [issue] = rejected["detail"]
-            assert issue["error_type"] == "literal_error" and issue["field_path"] == "verdict"
+            assert issue["error_type"] == "literal_error"
+            assert issue["field_path"] == "evaluation.verdict"
             assert "UNDETERMINED" in issue["message"]
             if explicit_link:
                 assert items[0]["outcome"] == "EXECUTED", items
@@ -148,11 +153,14 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(
                 (
                     "evaluate_independently",
                     {
-                        "target_ref": target,
-                        "coverage": "PARTIAL",
-                        "verdict": "SUPPORTED",
-                        "references": [FACT],
-                        "content": "Only the closed state is established.",
+                        "request_id": ctx["inbound"][0],
+                        "evaluation": {
+                            "target_ref": target,
+                            "coverage": "PARTIAL",
+                            "verdict": "SUPPORTED",
+                            "references": [FACT],
+                            "content": "Only the closed state is established.",
+                        },
                     },
                 )
             ]
@@ -160,10 +168,12 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(
             (
                 "report",
                 {
+                    "request_id": ctx["inbound"][0],
                     "content": "The state was checked.",
                     "references": [items[0]["result"]["evaluation_ref"]],
                 },
-            )
+            ),
+            WAIT,
         ]
 
     result, _ = await diagnose(store, monkeypatch, respond)

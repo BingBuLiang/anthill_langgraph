@@ -38,6 +38,6 @@ async def test_mixed_read_batch_keeps_actual_outcomes_and_scope(tmp_path, monkey
     with store.transaction(write=False) as tx:
         [saved] = tx.observations(CASE)
         assert saved.device == "EXAMPLE"
-        _, budget = tx.budget(CASE, "execution")
+        _, budget = tx.budget(CASE)
         assert budget.used[BudgetResource.NETWORK_READ] == 1
         assert budget.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0

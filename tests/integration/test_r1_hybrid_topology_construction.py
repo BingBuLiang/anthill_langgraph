@@ -41,13 +41,13 @@ async def test_one_committed_topology_reaches_scoping_gda_and_hva(tmp_path, monk
                 return [assert_items(item(state["span"]))]
             [committed] = graph(store).nodes.values()
             state["node"] = committed.id
-            return [("handoff", {"receiver": GDA, "content": "One local node is recorded."})]
+            return [("handoff", {"receiver": GDA, "content": "One local node is recorded."}), WAIT]
         assert any(row["id"] == state["node"] for row in ctx["workbench"]["topology"]["nodes"])
         assert state["span"] not in ctx["workbench"]["material_refs"]
         if cap == HVA:
             [request] = [event["message"] for event in ctx["events"]]
             assert request["content"] == "Review the structural record."
-            return [("report", {"content": "No further conclusion."})]
+            return [("report", {"request_id": ctx["inbound"][0], "content": "No further conclusion."}), WAIT]
         if n == 1:
             return [("request", {
                 "receiver": HVA, "content": "Review the structural record.",

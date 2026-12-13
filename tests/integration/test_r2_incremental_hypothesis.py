@@ -69,17 +69,20 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
                     (
                         "evaluate_independently",
                         {
-                            "target_ref": refs["target"],
-                            "coverage": "PARTIAL",
-                            "verdict": "PROVISIONAL",
-                            "references": [claim],
-                            "content": "The local state was closed; cause unproven.",
+                            "request_id": ctx["inbound"][0],
+                            "evaluation": {
+                                "target_ref": refs["target"],
+                                "coverage": "PARTIAL",
+                                "verdict": "PROVISIONAL",
+                                "references": [claim],
+                                "content": "The local state was closed; cause unproven.",
+                            },
                         },
                     )
                 ]
             refs["evaluation"] = feedback[0]["result"]["evaluation_ref"]
             return [
-                ("report", {"content": "Preliminary check.", "references": [refs["evaluation"]]})
+                ("report", {"request_id": ctx["inbound"][0], "content": "Preliminary check.", "references": [refs["evaluation"]]}), WAIT
             ]
         if n == 1:
             append_observation(store)

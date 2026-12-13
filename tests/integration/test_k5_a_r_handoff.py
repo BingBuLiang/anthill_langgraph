@@ -44,7 +44,7 @@ async def test_committed_topology_survives_handoff_without_private_receipts(
             refs["pin"] = visible["version_ref"]
             assert refs["pin"].startswith(node.id + "@")
             return [("handoff", {"receiver": recipient, "content": "Continue structural review.",
-                                 "references": [refs["pin"]]})]
+                                 "references": [refs["pin"]]}), WAIT]
         assert cap == recipient
         if step == 1:
             [notice] = [e["message"] for e in ctx["events"]]

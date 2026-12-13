@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.capture import capture_within_projection
+from anthill.evidence.epochs import current_epochs
 from anthill.evidence.requests import SearchEvidenceAction
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.host.resources import BudgetResource
@@ -85,7 +86,7 @@ def prepare_archive_search(tx, case_id, actor, selection, *, store, allow_text, 
     quotas = {BudgetResource.EVIDENCE_ACCESS: 1}
     if cached is None:
         quotas[BudgetResource.ARCHIVE_SCAN_BYTES] = ref.captured_bytes
-    reserve(tx, case_id, actor, quotas, lease)
+    reserve(tx, case_id, quotas, lease)
     scanned = 0
 
     def account(count):
@@ -105,12 +106,12 @@ def prepare_archive_search(tx, case_id, actor, selection, *, store, allow_text, 
         return page, sha256(dumps(before).encode()).hexdigest()
 
     def commit(fresh, value, error):
-        revision, ledger = fresh.budget(case_id, "execution")
+        revision, ledger = fresh.budget(case_id)
         used = {BudgetResource.EVIDENCE_ACCESS: 1}
         if cached is None:
             used[BudgetResource.ARCHIVE_SCAN_BYTES] = scanned
         ledger.commit(lease, used)
-        fresh.replace_budget(case_id, "execution", ledger, expected_revision=revision)
+        fresh.replace_budget(case_id, ledger, expected_revision=revision)
         try:
             current = source(fresh, oid) == ref
         except PermissionDenied:
@@ -155,7 +156,10 @@ def search_locator_current(tx, case_id, result):
     if (row is None or row.status != "SUCCEEDED" or row.request is None or not row.matches_request(row.request)
             or not capture_within_projection(row)):
         return False
-    if tx.invalidations(case_id, f"ev:{oid}:raw-cli"):
+    if tx.invalidations(case_id, f"ev:{oid}:raw-cli") or any(
+        value is not None and row.payload.get(key) != value
+        for key, value in current_epochs(tx, case_id).model_dump().items()
+    ):
         return False
     try:
         case = tx.get(case_id)

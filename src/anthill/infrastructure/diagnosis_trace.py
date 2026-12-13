@@ -96,17 +96,18 @@ def diagnosis_snapshot(tx: DomainTransaction, case_id: str) -> dict:
     ) if result else []
     budgets = {}
     try:
-        revision, budget = tx.budget(case_id, "execution")
+        revision, budget = tx.budget(case_id)
     except KeyError:
         pass
     else:
-        budgets["execution"] = {
+        phase = "execution" if tx.execution(case_id)[0] else "INITIALIZATION"
+        budgets[phase] = {
             "revision": revision,
             "limits": {key.value: value for key, value in budget.limits.items()},
             "used": {key.value: value for key, value in budget.used.items()},
-            "pending_leases": {
-                lease: {key.value: value for key, value in quota.items()}
-                for lease, quota in budget.reservations.items()
+            "pending_reservations": {
+                reservation: {key.value: value for key, value in quota.items()}
+                for reservation, quota in budget.reservations.items()
             },
         }
     observations = tx.observations(case_id)

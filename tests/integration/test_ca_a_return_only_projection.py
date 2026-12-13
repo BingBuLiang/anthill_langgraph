@@ -72,7 +72,7 @@ async def test_scoping_restore_remains_private_after_followup_and_handoff(tmp_pa
             return [("handoff", {
                 "receiver": GDA, "content": "One local capture is available.",
                 "references": [refs["span"]],
-            })]
+            }), WAIT]
 
         assert role == GDA
         assert RAW.decode().strip() not in str(workbench)
@@ -96,6 +96,6 @@ async def test_scoping_restore_remains_private_after_followup_and_handoff(tmp_pa
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 1
         assert tx.span(CASE, refs["span"]).retained_by == refs["producer"]
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used[BudgetResource.MODEL_RAW_BYTES] == len(RAW)
         assert ledger.used[BudgetResource.EVIDENCE_ACCESS] >= 2

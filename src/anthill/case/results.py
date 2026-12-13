@@ -12,12 +12,9 @@ from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.ctbench.output import scoring_line
 from anthill.evidence.decision_basis import bind_source, evidence_version
 from anthill.evidence.references import evidence_pin
-from anthill.host.decision_sources import (
-    current_epochs,
-    evidence_source,
-    material_delivered,
-    response_sources,
-)
+from anthill.evidence.epochs import current_epochs
+from anthill.host.decision_sources import evidence_source, response_sources
+from anthill.host.history import material_delivered
 from anthill.host.report_authority import (
     current_evaluations,
     evaluation_delivered,
@@ -36,7 +33,6 @@ def admit_finish(tx, case_id, actor, content, pins, identity, *, topology_basis=
         raise ContractViolation("FINISH_PROPOSAL_REQUIRED")
     action = TERMINAL_PROPOSAL.validate_python(candidate["proposal"])
     case = tx.get(case_id)
-    scope = tx.scope(case_id)
     epochs = current_epochs(tx, case_id)
     state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
     received = material_delivered(tx, case_id, actor)
@@ -146,7 +142,6 @@ def admit_finish(tx, case_id, actor, content, pins, identity, *, topology_basis=
         action,
         case=case,
         state=state,
-        scope_revision=scope.revision,
         evidence_version=stamped_evidence,
         bind_version=bind_version,
         sources=partial(response_sources, tx, case_id, actor, epochs, state, bind_version,

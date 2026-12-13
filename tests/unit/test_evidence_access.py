@@ -38,7 +38,7 @@ async def test_unconfirmed_retry_overlap_and_exact_coverage(tmp_path, enabled):
             assert (span.start_byte, span.end_byte) == bounds
             assert span.slice_digest == sha256(result["text"].encode()).hexdigest()
             assert span.blob_digest == row.raw_output_refs[0].digest and span.stream == "stdout"
-            ledger = tx.budget(CASE, "execution")[1]
+            ledger = tx.budget(CASE)[1]
             assert ledger.used[Budget.MODEL_RAW_BYTES] == cost and not ledger.reservations
             assert not material_delivered(tx, CASE, actor)
             assert hooks["resolve"](tx, CASE, actor, pin) is None
@@ -48,7 +48,7 @@ async def test_unconfirmed_retry_overlap_and_exact_coverage(tmp_path, enabled):
             assert [w["text"] for w in prepared["evidence_working_set"]] == [result["text"]]
     assert (await call(byte_range=(11, 13)))["reason_code"] == "BUDGET_EXHAUSTED"
     with store.transaction(write=False) as tx:
-        assert tx.budget(CASE, "execution")[1].used[Budget.ARCHIVE_SCAN_BYTES] == 4 * 16
+        assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 4 * 16
         assert len(tx.spans(CASE)) == 4
         assert not material_delivered(tx, CASE, actor)
 
@@ -65,7 +65,7 @@ async def test_same_blob_different_observations_and_cases_are_independent(tmp_pa
             assert pin not in pins
             pins.add(pin)
         with store.transaction(write=False) as tx:
-            assert tx.budget(case_id, "execution")[1].used[Budget.MODEL_RAW_BYTES] == 32
+            assert tx.budget(case_id)[1].used[Budget.MODEL_RAW_BYTES] == 32
             assert len(tx.spans(case_id)) == 2
             assert all(hooks["resolve"](tx, case_id, actor, ref) is None for ref in pins)
 
@@ -77,14 +77,14 @@ async def test_utf8_boundaries_retry_and_incomplete_coverage(tmp_path):
     bad = await call(byte_range=(1, 6))
     assert bad["result"] == {"status": "FAILED", "reason_code": "ARCHIVE_INVALID_UTF8_RANGE"}
     with store.transaction(write=False) as tx:
-        assert not tx.spans(CASE) and not tx.budget(CASE, "execution")[1].reservations
+        assert not tx.spans(CASE) and not tx.budget(CASE)[1].reservations
     good = await call(byte_range=(3, 6))
     assert good["result"]["text"] == "乙"
     absent = (await call("search_evidence", query="丁"))["result"]
     assert absent["truncated"] and absent["match_locations"] == []
     assert "not a citation or absence" in absent["meaning"]
     with store.transaction(write=False) as tx:
-        assert tx.budget(CASE, "execution")[1].used[Budget.MODEL_RAW_BYTES] == 3
+        assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == 3
 
 
 async def test_search_overlap_cursor_and_actual_read_budget(tmp_path):
@@ -102,7 +102,7 @@ async def test_search_overlap_cursor_and_actual_read_budget(tmp_path):
         [i, i + 3] for i in range(15)
     ]
     with store.transaction() as tx:
-        assert tx.budget(CASE, "execution")[1].used[Budget.ARCHIVE_SCAN_BYTES] == 34
+        assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 34
         assert not material_delivered(tx, CASE, actor)
         tx.mark_evidence_invalid(CASE, "ev:obs:1:raw-cli", "withdrawn")
     assert (await call("search_evidence", query="aaa", cursor=cursor))["reason_code"] == "POLICY_DENIED"

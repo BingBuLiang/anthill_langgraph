@@ -64,7 +64,7 @@ async def test_local_structure_does_not_accept_remote_basis_or_uncommitted_refs(
                      reason="A remote fixture is not proof of a local label."),
             )]
         cited = ["topology:uncommitted@1"] if n == 3 and forged_handoff else [refs["local"]]
-        return [("handoff", {"receiver": GDA, "content": message, "references": cited})]
+        return [("handoff", {"receiver": GDA, "content": message, "references": cited}), WAIT]
 
     policy = HostPolicy(
         readable_devices=frozenset({"EXAMPLE", "OTHER"}),
@@ -96,7 +96,7 @@ async def test_free_text_remains_unresolved_without_committing_topology(tmp_path
 
     def respond(ctx):
         if ctx["capability"] == SCOPING:
-            return [("handoff", {"receiver": GDA, "content": note})]
+            return [("handoff", {"receiver": GDA, "content": note}), WAIT]
         return [WAIT]
 
     await diagnose(store, monkeypatch, respond, root=SCOPING)

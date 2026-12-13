@@ -13,7 +13,6 @@ from threading import Barrier
 import pytest
 
 from anthill.host.budget import BudgetLedger
-from anthill.host.scope import initialize_scope
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
@@ -44,27 +43,37 @@ def store(tmp_path: Path) -> SQLiteDomainStore:
         goal=DiagnosisGoal.single_symptom(question, object_hints=("CE",)),
         readable_devices=frozenset({"CE"}),
     )
-    scope = initialize_scope(task=task, case_id=CASE_ID, known_topology=("CE",))
     with store.transaction() as tx:
         tx.create(CaseRecord(case_id=CASE_ID, task=task))
-        tx.create_scope(scope)
-        tx.create_budget(CASE_ID, "VERIFICATION", BudgetLedger({READ: 3}))
+        tx.create_budget(CASE_ID, BudgetLedger({READ: 3}))
     return store
+
+
+def test_case_has_exactly_one_immutable_budget(store: SQLiteDomainStore) -> None:
+    with store.transaction() as tx:
+        revision, original = tx.budget(CASE_ID)
+        larger = BudgetLedger({READ: 1000})
+        with pytest.raises(ContractViolation, match="BUDGET_ALREADY_EXISTS"):
+            tx.create_budget(CASE_ID, larger)
+        with pytest.raises(ContractViolation, match="budget limits"):
+            tx.replace_budget(CASE_ID, larger, expected_revision=revision)
+        assert tx.budget(CASE_ID) == (revision, original)
+
+    with SQLiteDomainStore(store.path).transaction(write=False) as tx:
+        assert tx.budget(CASE_ID) == (revision, original)
 
 
 def test_schema_and_commits_are_visible_in_a_new_process(store: SQLiteDomainStore) -> None:
     with store.transaction() as tx:
         case = tx.get(CASE_ID)
         tx.replace(case.model_copy(update={"status": CaseStatus.RUNNING, "revision": 1}), 0)
-        scope = tx.scope(CASE_ID)
-        tx.replace_scope(scope.model_copy(update={"revision": 1, "rationale": "revised"}), 0)
-        revision, budget = tx.budget(CASE_ID, "VERIFICATION")
+        revision, budget = tx.budget(CASE_ID)
         budget.reserve("pending", {READ: 1})
         budget.reserve("charged", {READ: 1})
         budget.commit("charged", {READ: 1})
         budget.reserve("released", {READ: 1})
         budget.release("released")
-        tx.replace_budget(CASE_ID, "VERIFICATION", budget, expected_revision=revision)
+        tx.replace_budget(CASE_ID, budget, expected_revision=revision)
 
     process = subprocess.run(
         [
@@ -78,10 +87,9 @@ from anthill.host.resources import BudgetResource
 
 with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
     case = tx.get(sys.argv[2])
-    revision, budget = tx.budget(case.case_id, "VERIFICATION")
+    revision, budget = tx.budget(case.case_id)
     print(json.dumps({
-        "status": case.status,
-        "scope_revisions": [tx.scope(case.case_id, 0).revision, tx.scope(case.case_id).revision],
+        "status": case.status, "revision": case.revision,
         "budget": [revision, budget.used[BudgetResource.NETWORK_READ], list(budget.reservations),
                    list(budget.completed), sorted(budget.released)],
     }))
@@ -94,8 +102,7 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
         text=True,
     )
     assert json.loads(process.stdout) == {
-        "status": "RUNNING",
-        "scope_revisions": [0, 1],
+        "status": "RUNNING", "revision": 1,
         "budget": [1, 1, ["pending"], ["charged"], ["released"]],
     }
     with sqlite3.connect(store.path) as db:
@@ -104,7 +111,7 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11, 12, 15, 17, 19, 20, 21])
+@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11, 12, 15, 17, 19, 20, 21, 22, 23])
 @pytest.mark.parametrize("journal_mode", ["DELETE", "WAL"])
 def test_refuses_legacy_schema_without_touching_database_or_archive(
     tmp_path, legacy_version, journal_mode,
@@ -148,7 +155,7 @@ def test_new_schema_only_creates_current_tables(store):
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     assert forbidden.isdisjoint(objects)
     assert tables == {
-        "cases", "scopes", "observations", "evidence",
+        "cases", "observations", "evidence",
         "evidence_invalidations", "topology_nodes", "topology_edges",
         "budget_ledgers", "case_inventories", "diagnosis_events", "evidence_spans",
         "messages", "instances", "inbox", "model_turns", "open_requests", "material_names",
@@ -157,7 +164,7 @@ def test_new_schema_only_creates_current_tables(store):
         assert tx.get(CASE_ID).status is CaseStatus.CREATED
 
 
-@pytest.mark.parametrize("version", [8, 9, 10, 11, 12, 15, 17, 19, 20, 21, SCHEMA_VERSION + 1])
+@pytest.mark.parametrize("version", [8, 9, 10, 11, 12, 15, 17, 19, 20, 21, 22, 23, SCHEMA_VERSION + 1])
 def test_refuses_legacy_schema_still_in_wal_without_opening_for_write(tmp_path, monkeypatch, version):
     path = tmp_path / "legacy.db"
 
@@ -206,26 +213,20 @@ def test_concurrent_first_open_initializes_one_schema(tmp_path: Path) -> None:
         assert db.execute("SELECT COUNT(*) FROM cases").fetchone() == (0,)
 
 
-def test_stale_case_and_scope_cannot_overwrite_new_versions(store: SQLiteDomainStore) -> None:
+def test_stale_case_cannot_overwrite_frozen_task_or_new_version(store: SQLiteDomainStore) -> None:
     with store.transaction(write=False) as tx:
         case = tx.get(CASE_ID)
-        scope = tx.scope(CASE_ID)
     with store.transaction() as tx:
         tx.replace(case.model_copy(update={"status": CaseStatus.RUNNING, "revision": 1}), 0)
-        tx.replace_scope(scope.model_copy(update={"revision": 1, "rationale": "winner"}), 0)
 
     other = SQLiteDomainStore(store.path)
     with other.transaction() as tx:
         with pytest.raises(ContractViolation, match="CASE_REVISION_CONFLICT"):
             tx.replace(case.model_copy(update={"status": CaseStatus.FAILED, "revision": 1}), 0)
-        with pytest.raises(ContractViolation, match="SCOPE_REVISION_CONFLICT"):
-            tx.replace_scope(scope.model_copy(update={"revision": 1, "rationale": "stale"}), 0)
         with pytest.raises(ContractViolation, match="task contract is frozen"):
             new_task = case.task.model_copy(update={"readable_devices": frozenset({"CE", "ISP"})})
             tx.replace(case.model_copy(update={"revision": 2, "task": new_task}), 1)
-        assert tx.get(CASE_ID).status is CaseStatus.RUNNING
-        assert tx.scope(CASE_ID).rationale == "winner"
-        assert tx.scope(CASE_ID, 0) == scope
+        assert tx.get(CASE_ID) == case.advance(CaseStatus.RUNNING)
 
 
 def test_topology_reopens_and_merges_sources_on_one_edge(store: SQLiteDomainStore) -> None:

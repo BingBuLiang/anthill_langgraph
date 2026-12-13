@@ -63,18 +63,21 @@ async def test_claim_evaluation_is_valid_report_but_cannot_support_a_different_h
         if n == 1:
             [event] = context["events"]
             assert event["message"]["references"] == [refs["claim"]]
-            refs["request"] = context["inbound"]
-            return [("report", {"content": "An independent evaluation was omitted."}), INSPECT, WAIT]
+            refs["request"] = context["inbound"][0]
+            return [("report", {"request_id": context["inbound"][0], "content": "An independent evaluation was omitted."}), INSPECT]
         if n == 2:
             assert feedback[0]["reason_code"] == "REPORT_EVALUATION_REQUIRED"
             return [("evaluate_independently", {
-                "target_ref": refs["claim"], "coverage": "PARTIAL", "verdict": verdict,
-                "references": [] if verdict == "UNDETERMINED" else [FACT],
-                "content": "The local proposition concerns the status indicated by the record.",
+                "request_id": refs["request"],
+                "evaluation": {
+                    "target_ref": refs["claim"], "coverage": "PARTIAL", "verdict": verdict,
+                    "references": [] if verdict == "UNDETERMINED" else [FACT],
+                    "content": "The local proposition concerns the status indicated by the record.",
+                },
             })]
         [result] = feedback
         refs["evaluation"] = result["result"]["evaluation_ref"]
-        return [("report", {"content": "Claim evaluation complete.", "references": [refs["evaluation"]]})]
+        return [("report", {"request_id": context["inbound"][0], "content": "Claim evaluation complete.", "references": [refs["evaluation"]]}), WAIT]
 
     result, _ = await diagnose(store, monkeypatch, respond)
     assert result.status is CaseStatus.STOPPED

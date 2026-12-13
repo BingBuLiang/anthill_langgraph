@@ -427,11 +427,10 @@ def test_initialization_preserves_protocol_without_network_reads(
         assert tx.observations(result["case_id"]) == ()
         assert tx.topology(result["case_id"]).edges == {}
         assert tx.get(result["case_id"]).status is CaseStatus.CREATED
-        assert tx.budget(result["case_id"], "INITIALIZATION")[1].limits == {
+        assert tx.budget(result["case_id"])[1].limits == {
             BudgetResource.NETWORK_READ: 0,
         }
-        with pytest.raises(KeyError):
-            tx.budget(result["case_id"], "execution")
+        assert tx.execution(result["case_id"])[0] is None
 
 
 @pytest.mark.parametrize("options", [

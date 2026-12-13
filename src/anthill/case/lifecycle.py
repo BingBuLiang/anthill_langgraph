@@ -1,6 +1,6 @@
 """Assemble the existing Host execution interfaces for this Case."""
 
-from anthill.case import results
+from anthill.case.results import admit_finish
 from anthill.host.dispatch import start
 from functools import partial
 from anthill.host.executor import runtime_hooks, validate_runtime_input, topology_snapshot
@@ -38,7 +38,7 @@ async def run_diagnosis(
     return await run_case(
         store, case_id, root=root, roles=roles, invoke=model.invoke, limits=limits, quotas=quotas,
         budget=budget, recover=recover, validate_report=validate_report,
-        admit_finish=partial(results.admit_finish, topology_basis=lambda tx: topology_snapshot(
+        admit_finish=partial(admit_finish, topology_basis=lambda tx: topology_snapshot(
             tx, case_id, store, epochs, capabilities, allow_model_raw_output,
         )[3].citation_basis()),
         recover_context=(

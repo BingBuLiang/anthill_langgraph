@@ -1,9 +1,8 @@
-"""Host admission and L2 processing for a Diagnosis read."""
+"""Execute a Host-admitted read and bind the observed result to its exact request."""
 
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 
-from anthill.host.budget import reservation_key
 from anthill.network.selectors import bind_unique_afi
 from anthill.evidence.references import ReferenceIssue
 from anthill.evidence.references import canonical_ref
@@ -13,7 +12,6 @@ from anthill.evidence.status import EvidenceReadStatus
 from anthill.evidence.errors import ObservationProcessingError
 from anthill.network.reads import ReadRequest
 from anthill.evidence.interpreter import InterpretationResult, ObservationInterpreter
-from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.gateway import GatekeepingReadGateway
 
 
@@ -21,13 +19,6 @@ from anthill.network.gateway import GatekeepingReadGateway
 class AdmittedDiagnosisRead:
     request: ReadRequest
     gateway: GatekeepingReadGateway
-    observations: InMemoryObservationStore
-    reused_from: ReadFeedback | None = None
-    hypothesis_refs: tuple[str, ...] = ()
-
-    @property
-    def lease(self) -> str:
-        return reservation_key(self.request.case_id, self.request.request_id)
 
     async def execute(
         self, interpreter: ObservationInterpreter, *, remaining_seconds: float | None,

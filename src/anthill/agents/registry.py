@@ -19,8 +19,6 @@ _REQUIRED_KEYS = {
     "model",
     "capabilities",
     "tool_tags",
-    "max_turns",
-    "max_seconds",
     "prompt_file",
 }
 
@@ -80,9 +78,7 @@ def _load_definition(directory: Traversable, path: Traversable) -> AgentBlueprin
     try:
         config = tomllib.loads(path.read_text(encoding="utf-8"))
         missing = _REQUIRED_KEYS - config.keys()
-        unknown = config.keys() - _REQUIRED_KEYS - {
-            "handoff_timeout_seconds", "initial_limits", "delegated_limits",
-        }
+        unknown = config.keys() - _REQUIRED_KEYS
         if missing or unknown:
             raise InvalidRoleConfiguration(
                 f"Missing fields {sorted(missing)}, unknown fields {sorted(unknown)}"
@@ -106,11 +102,6 @@ def _load_definition(directory: Traversable, path: Traversable) -> AgentBlueprin
             description=config["description"],
             capabilities=tags["capabilities"],
             tool_tags=tags["tool_tags"],
-            max_turns=config["max_turns"],
-            max_seconds=config["max_seconds"],
-            handoff_timeout_seconds=config.get("handoff_timeout_seconds"),
-            initial_limits=config.get("initial_limits", {}),
-            delegated_limits=config.get("delegated_limits", {}),
         )
     except (OSError, ValueError) as exc:
         raise InvalidRoleConfiguration(f"Invalid role definition {path.name}: {exc}") from exc

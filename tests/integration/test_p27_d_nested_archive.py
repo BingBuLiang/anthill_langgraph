@@ -1,15 +1,13 @@
-"""Archive restoration is metered, bounded per performer and never broadcasts raw text."""
+"""Archive restoration is metered, bounded per Case and never broadcasts raw text."""
 
 import json
 from collections import Counter
-from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
 from test_p30_nested_resource_budget import DEVICE, SCOPE, delegate, reported
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose
 
-from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.resources import BudgetResource as Budget
 from anthill.evidence.status import EvidenceOrigin
 from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
@@ -50,24 +48,22 @@ def publish_archives(store):
             ))
 
 
-@pytest.mark.parametrize("local_cap", [None, 64, 800])
-async def test_nested_archive_limit_is_local_and_fails_closed(tmp_path, monkeypatch, local_cap):
+@pytest.mark.parametrize("limited", [True, False])
+async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_path, monkeypatch, limited):
     store = SQLiteDomainStore(tmp_path / "archives.db")
-    package = AgentRoleRegistry.from_package()
-    roles = AgentRoleRegistry([
-        replace(package.get(key), delegated_limits=(
-            {"model_raw_bytes": local_cap} if local_cap is not None else {}
-        )) if key == SCOPE else package.get(key)
-        for key in package.ids()
-    ])
     turns = Counter()
-    scopes = {}
-    allow_first = local_cap != 64
+    requests = {}
+    actors = {}
+    accepted = [SECOND] if limited else [FIRST, SECOND]
 
     def respond(ctx):
         capability, actor = ctx["capability"], ctx["instance_handle"]
-        turns[actor] += 1
-        n = turns[actor]
+        actors[capability] = actor
+        turns[capability] += 1
+        n = turns[capability]
+        workbench = json.dumps(ctx["workbench"])
+        if capability in {GDA, HVA}:
+            assert all(raw.decode() not in workbench for raw in BYTES.values())
         if capability == GDA and n == 1:
             publish_archives(store)
             return [delegate(HVA), WAIT]
@@ -75,48 +71,49 @@ async def test_nested_archive_limit_is_local_and_fails_closed(tmp_path, monkeypa
             if n == 1:
                 return [delegate(SCOPE, FIRST), delegate(SCOPE, SECOND), WAIT]
             if reported(ctx) and not ctx["outbound"]:
-                return [("report", {"content": "Both archival checks closed."})]
+                return [("report", {"request_id": ctx["inbound"][0],
+                                    "content": "Both archival checks closed."}), WAIT]
         if capability == SCOPE:
             if n == 1:
-                [message] = [e["message"] for e in ctx["events"] if "message" in e]
-                identity = scopes[actor] = message["content"]
-                workbench = json.dumps(ctx["workbench"])
+                requests.update({
+                    event["message"]["content"]: event["message"]["message_id"]
+                    for event in ctx["events"]
+                    if event.get("message", {}).get("primitive") == "REQUEST"
+                })
+                assert set(requests) == set(BYTES)
+                assert set(ctx["inbound"]) == set(requests.values())
                 assert all(raw.decode() not in workbench for raw in BYTES.values())
-                return [("restore_evidence", {"observation_ids": [identity]})]
-            identity = scopes[actor]
-            [item] = ctx["workbench"]["feedback"]
-            if identity == FIRST and not allow_first:
-                assert item.get("reason_code") == "BUDGET_EXHAUSTED"
-                assert "text" not in item.get("result", {})
+                return [("restore_evidence", {"observation_ids": [oid]}) for oid in BYTES]
+            [first, second] = ctx["workbench"]["feedback"]
+            if limited:
+                assert first.get("reason_code") == "BUDGET_EXHAUSTED"
+                assert BYTES[FIRST].decode() not in workbench
             else:
-                assert item["result"]["text"] == BYTES[identity].decode()
-                other = FIRST if identity == SECOND else SECOND
-                assert BYTES[other].decode() not in json.dumps(ctx["workbench"])
-            return [("report", {"content": "Archive check closed."})]
-        if n > 1:
-            assert all(raw.decode() not in json.dumps(ctx["workbench"]) for raw in BYTES.values())
+                assert first["result"]["text"] == BYTES[FIRST].decode()
+            assert second["result"]["text"] == BYTES[SECOND].decode()
+            return [("report", {"request_id": ref, "content": "Archive check closed."})
+                    for ref in requests.values()] + [WAIT]
         return [WAIT]
 
+    raw = sum(len(BYTES[name]) for name in accepted)
     result, wires = await diagnose(
-        store, monkeypatch, respond, roles=roles, allow_model_raw_output=True,
+        store, monkeypatch, respond, allow_model_raw_output=True,
+        quotas={Budget.MODEL_RAW_BYTES: raw},
     )
     assert result.termination["reason_code"] == "GLOBAL_QUIESCENCE"
-    assert sorted(scopes.values()) == sorted(BYTES)
-    count = 2 if allow_first else 1
-    raw = sum(len(BYTES[name]) for name in BYTES if allow_first or name == SECOND)
+    assert turns[SCOPE] == 2
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used[Budget.ARCHIVE_SCAN_BYTES] == raw
         assert ledger.used[Budget.MODEL_RAW_BYTES] == raw
-        assert ledger.used[Budget.EVIDENCE_ACCESS] == count
+        assert ledger.used[Budget.EVIDENCE_ACCESS] == len(accepted)
         assert ledger.used.get(Budget.NETWORK_READ, 0) == 0
         assert not ledger.reservations
         spans = tx.spans(CASE)
-        assert {span.observation_id for span in spans} == (
-            set(BYTES) if allow_first else {SECOND}
-        )
-        assert all(scopes[span.retained_by] == span.observation_id for span in spans)
-        assert len({row["request_id"] for row in tx.diagnosis_events(CASE)
-                    if row["kind"] == "closed" and row["outcome"] == "REPORTED"}) == 3
-    assert all(BYTES[name].decode() not in json.dumps(wire) for name in BYTES for wire in wires
-               if scopes.get(wire["instance_handle"]) != name)
+        assert {span.observation_id for span in spans} == set(accepted)
+        assert {span.retained_by for span in spans} == {actors[SCOPE]}
+        closed = {row["request_id"] for row in tx.diagnosis_events(CASE)
+                  if row["kind"] == "closed" and row["outcome"] == "REPORTED"}
+        assert len(closed) == 3 and set(requests.values()) < closed
+    assert all(raw.decode() not in json.dumps(wire) for raw in BYTES.values() for wire in wires
+               if wire["capability"] != SCOPE)

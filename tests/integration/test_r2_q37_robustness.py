@@ -23,8 +23,8 @@ async def test_recipient_cannot_inherit_sender_raw_coverage_or_bypass_budget(
     refs = {}
     restore = ("restore_evidence", {"observation_ids": [OBS]})
 
-    def report(include):
-        return "report", {"content": "An account of the authorized investigation.",
+    def report(context, include):
+        return "report", {"request_id": context["inbound"][0], "content": "An account of the authorized investigation.",
                           "references": [refs["span"]] if include else []}
 
     def respond(context):
@@ -52,16 +52,16 @@ async def test_recipient_cannot_inherit_sender_raw_coverage_or_bypass_budget(
             [event] = context["events"]
             assert event["message"]["references"] == [refs["span"]]
             assert RAW.decode().strip() not in str(context["workbench"])
-            return [report(True), restore, WAIT]
+            return [report(context, True), restore]
         if n == 2:
             first, restored = [event for event in feedback if event["name"] != "wait"]
             assert first["reason_code"] == "REFERENCE_DENIED"
             if can_restore:
                 assert restored["outcome"] == "EXECUTED"
                 assert restored["result"]["material_ref"] == refs["span"]
-                return [report(True)]
+                return [report(context, True), WAIT]
             assert restored["reason_code"] == "BUDGET_EXHAUSTED"
-            return [report(False)]
+            return [report(context, False), WAIT]
         raise AssertionError(context)
 
     raw_cap = len(RAW) * (2 if can_restore else 1)
@@ -73,7 +73,7 @@ async def test_recipient_cannot_inherit_sender_raw_coverage_or_bypass_budget(
     )
     assert result.status is CaseStatus.STOPPED
     with store.transaction(write=False) as tx:
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used[BudgetResource.MODEL_RAW_BYTES] == raw_cap
         received = [row for row in tx.diagnosis_events(CASE) if row["kind"] == "material_delivered"
                     and row["actor"] == refs["recipient"] and refs["span"] in row["refs"]]

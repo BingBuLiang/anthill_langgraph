@@ -25,7 +25,6 @@ def evaluate_response(
     *,
     case,
     state,
-    scope_revision: int,
     evidence_version: str,
     bind_version: Callable,
     sources: Callable,
@@ -223,7 +222,6 @@ def evaluate_response(
     proposal = DiagnosisDecisionProposal(
         decision=DiagnosisDecision(action.kind),
         case_revision=case.revision,
-        scope_revision=scope_revision,
         evidence_version=evidence_version,
         summary=summary,
         selected_hypotheses=tuple(chosen),

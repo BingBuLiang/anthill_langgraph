@@ -21,14 +21,15 @@ async def test_runtime_call_count_uses_only_physical_sdk_invocations(tmp_path, m
         if capability == GDA:
             return [delegate(HVA), WAIT] if turns[capability] == 1 else [WAIT]
         if turns[capability] < 10:
-            return [("inform", {"receiver": ctx["inbound"], "content": "Review not yet complete."})]
-        return [("report", {"content": "Records reviewed."})]
+            return [("inform", {"receiver": GDA, "content": "Review not yet complete."})]
+        assert turns[capability] == 10
+        return [("report", {"request_id": ctx["inbound"][0], "content": "Records reviewed."}), WAIT]
 
     result, wires = await diagnose(
         store, monkeypatch, respond, quotas={Budget.NETWORK_READ: 0, Budget.LLM_CALL: limit},
     )
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.limits[Budget.LLM_CALL] == limit
         assert ledger.used.get(Budget.LLM_CALL, 0) == len(wires)
         assert not ledger.reservations

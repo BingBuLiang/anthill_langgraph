@@ -40,10 +40,12 @@ async def test_authority_change_between_proposal_and_finish(tmp_path, monkeypatc
     store = SQLiteDomainStore(tmp_path / "authority.db")
 
     def update(tx):
+        revision = tx.get(runtime.CASE).revision
         if transition == "epoch":
             tx.record(runtime.CASE, kind="runtime_epochs", config_epoch="updated", state_epoch=None)
         else:
             tx.mark_evidence_invalid(runtime.CASE, RAW, transition)
+        assert tx.get(runtime.CASE).revision == revision
 
     result, [finish], _ = await runtime_anchor(store, monkeypatch, transition=update)
     assert finish["reason_code"] == (

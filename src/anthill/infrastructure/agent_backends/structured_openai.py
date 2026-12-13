@@ -1,6 +1,5 @@
 """One Chat Completions boundary for authorized Runtime input and native tool output."""
 
-from asyncio import timeout
 from collections.abc import Callable
 from hashlib import sha256
 from json import dumps, loads
@@ -82,12 +81,16 @@ class OpenAIStructuredModel:
         choice, tokens, submitted = await self._call(
             definition, definition.instructions, context, tools, bound,
         )
-        # The persisted execution authority contains the actual native calls, not
-        # provider-private reasoning, arbitrary completion fields or prose.
+        # Keep public prose and actual calls; never replay provider-private reasoning.
         actual = choice.message.model_dump(mode="json", exclude_none=True)
-        message = {"role": actual["role"]}
-        if "tool_calls" in actual:
-            message["tool_calls"] = actual["tool_calls"]
+        message = {k: actual[k] for k in ("role", "content", "tool_calls") if k in actual}
+        # Preserve the fact of an unsupported output for native validation, without
+        # forwarding an unsupported payload (for instance an audio body).
+        for key in ("function_call", "refusal", "audio"):
+            if key in actual:
+                message[key] = None
+        if choice.finish_reason == "stop":
+            message.setdefault("tool_calls", [])
         accepted = tuple(event["sequence"] for event in submitted.get("events", ()))
         references = tuple(submitted.get("workbench", {}).get("material_refs", ()))
         return message, choice.finish_reason, tokens, accepted, references
@@ -101,9 +104,14 @@ class OpenAIStructuredModel:
         tool = {"type": "function", "function": {
             "name": name, "parameters": schema.model_json_schema(),
         }}
-        choice, tokens, _ = await self._call(definition, instructions, context, [tool], max_tokens)
-        calls = choice.message.tool_calls or ()
-        if (choice.finish_reason != "tool_calls" or len(calls) != 1
+        choice, tokens, _ = await self._call(
+            definition, instructions, context, [tool], max_tokens, intake=True,
+        )
+        message = choice.message
+        calls = message.tool_calls or ()
+        if (message.role != "assistant" or choice.finish_reason != "tool_calls"
+                or message.function_call is not None or message.refusal is not None
+                or message.audio is not None or not isinstance(calls, list) or len(calls) != 1
                 or calls[0].type != "function" or calls[0].function.name != name):
             return None, tokens
         try:
@@ -116,7 +124,7 @@ class OpenAIStructuredModel:
             return None, tokens
         return proposal, tokens
 
-    async def _call(self, definition, instructions, context, tools, bound):
+    async def _call(self, definition, instructions, context, tools, bound, *, intake=False):
         try:
             from httpx import AsyncClient, Timeout
             from openai import APIError, AsyncOpenAI
@@ -148,10 +156,11 @@ class OpenAIStructuredModel:
             max_tokens = min(max_tokens, capacity - count)
         submitted = None
         binding = {"actor": context.get("instance_handle"), "role": definition.definition_id}
-        expected = loads(dumps(
-            {"messages": messages, "tools": tools, "max_tokens": max_tokens, "model": model},
-            allow_nan=False,
-        ))
+        tool_choice = "required" if intake and not self._thinking else "auto"
+        expected = loads(dumps({
+            "messages": messages, "tools": tools, "max_tokens": max_tokens, "model": model,
+            "tool_choice": tool_choice,
+        }, allow_nan=False))
 
         async def check_wire(request):
             nonlocal submitted
@@ -194,20 +203,18 @@ class OpenAIStructuredModel:
         if not self._thinking:
             settings["temperature"] = 0
         try:
-            async with (
-                AsyncOpenAI(
-                    api_key=self._api_key, base_url=self._base_url, max_retries=0,
-                    http_client=AsyncClient(
-                        event_hooks={"request": [check_wire]},
-                        timeout=Timeout(definition.max_seconds, connect=CONNECT_TIMEOUT_SECONDS),
-                        trust_env=False,
-                    ),
-                ) as client,
-                timeout(definition.max_seconds),
-            ):
+            # The enclosing Case bounds the full call; the transport also bounds connect.
+            async with AsyncOpenAI(
+                api_key=self._api_key, base_url=self._base_url, max_retries=0,
+                http_client=AsyncClient(
+                    event_hooks={"request": [check_wire]},
+                    timeout=Timeout(None, connect=CONNECT_TIMEOUT_SECONDS),
+                    trust_env=False,
+                ),
+            ) as client:
                 response = await client.chat.completions.create(
                     model=model, messages=messages, tools=tools, max_tokens=max_tokens,
-                    tool_choice="required" if not self._thinking else "auto", **settings,
+                    tool_choice=tool_choice, **settings,
                 )
         except APIError as error:
             # The SDK wraps request-hook failures as connection errors.

@@ -59,6 +59,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
         assert "cognition" not in ctx["workbench"]
         if role == SCOPING:
             if n == 1:
+                pins["scoping"] = ctx["inbound"][0]
                 return [capture(store, "old", "interface eth0\n!\nend\n")]
             if n == 2:
                 pins["source"] = feedback[0]["result"]["material_ref"]
@@ -69,9 +70,10 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
             if n == 4:
                 pins["node"] = feedback[0]["result"]["node"]["version_ref"]
                 assert pins["node"] in ctx["workbench"]["material_refs"]
-                return [("report", {"content": "Interface recorded.", "references": [pins["node"]]})]
+                return [("report", {"request_id": pins["scoping"], "content": "Interface recorded.", "references": [pins["node"]]}), WAIT]
             if n == 5:
                 assert ctx["events"][0]["message"]["references"] == [pins["node"]]
+                pins["scoping"] = ctx["inbound"][0]
                 return [capture(store, "new", "hostname EXAMPLE\n!\nend\n")]
             if n == 6:
                 return [("assert_structure", {"removals": [{
@@ -79,19 +81,22 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
                     "reason": "Interface missing from the later complete configuration.",
                 }]})]
             assert n == 7 and feedback[0]["result"]["status"] == "COMMITTED", feedback
-            return [("report", {"content": "Withdrawn."})]
+            return [("report", {"request_id": pins["scoping"], "content": "Withdrawn."}), WAIT]
         if role == HVA:
             if n == 1:
                 assert ctx["events"][0]["message"]["references"] == [pins["hyp"]]
+                pins["hva"] = ctx["inbound"][0]
                 return [INSPECT]
             if n == 2:
                 return [("evaluate_independently", {
-                    "target_ref": pins["hyp"], "coverage": "FULL_MECHANISM", "verdict": "SUPPORTED",
-                    "content": "Closed state prevents the recorded operation.", "references": [FACT],
+                    "request_id": pins["hva"], "evaluation": {
+                        "target_ref": pins["hyp"], "coverage": "FULL_MECHANISM", "verdict": "SUPPORTED",
+                        "content": "Closed state prevents the recorded operation.", "references": [FACT],
+                    },
                 })]
             assert n == 3, feedback
             pins["review"] = feedback[0]["result"]["evaluation_ref"]
-            return [("report", {"content": "Review complete.", "references": [pins["review"]]})]
+            return [("report", {"request_id": pins["hva"], "content": "Review complete.", "references": [pins["review"]]}), WAIT]
         assert role == GDA
         if n == 1:
             append_observation(store, epochs={"config_epoch": CFG, "state_epoch": STATE})

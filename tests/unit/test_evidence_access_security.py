@@ -45,7 +45,7 @@ async def test_access_rejection_precedes_capture_read(tmp_path, name, why):
     assert event["reason_code"] == ("BUDGET_EXHAUSTED" if why in quotas else "POLICY_DENIED")
     with store.transaction(write=False) as tx:
         assert not tx.spans(CASE) and not material_delivered(tx, CASE, actor)
-        assert not tx.budget(CASE, "execution")[1].used
+        assert not tx.budget(CASE)[1].used
         assert "alpha beta" not in json.dumps(tx.diagnosis_events(CASE))
 
 
@@ -73,7 +73,7 @@ async def test_detached_result_must_still_match_at_commit(tmp_path, name, change
     assert "alpha beta" not in str(event) and "match_locations" not in event["result"]
     with store.transaction(write=False) as tx:
         assert not tx.spans(CASE) and not material_delivered(tx, CASE, actor)
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used[Budget.ARCHIVE_SCAN_BYTES] == row.raw_output_refs[0].captured_bytes
         assert ledger.used.get(Budget.MODEL_RAW_BYTES, 0) == 0 and not ledger.reservations
 
@@ -127,7 +127,7 @@ async def test_archived_blob_tampering_is_not_consumable(tmp_path):
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         assert tx.span(CASE, first["material_ref"]).slice_digest == row.raw_output_refs[0].digest
         assert not material_delivered(tx, CASE, actor)
-        assert tx.budget(CASE, "execution")[1].used[Budget.MODEL_RAW_BYTES] == len(first["text"])
+        assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == len(first["text"])
 
 
 def test_delivered_fact_and_answer_qualifications_do_not_replace_receiver_receipts():

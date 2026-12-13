@@ -1,4 +1,4 @@
-"""Current scope and permissions derive from the task, not a historical role snapshot."""
+"""A topology query cannot disclose commands for a device outside Task permissions."""
 
 from test_p2_material_visibility import COMMAND, READ_POLICY, Replay
 from test_runtime_evaluation import CASE, WAIT, diagnose
@@ -33,5 +33,4 @@ async def test_scoping_wire_does_not_receive_unauthorized_device_views(tmp_path,
     assert len(turns) >= 3 and replay.reads == 0
     with store.transaction(write=False) as tx:
         assert tx.get(CASE).task.readable_devices == {"EXAMPLE"}
-        assert tx.scope(CASE).observation_targets == {"EXAMPLE"}
         assert not tx.observations(CASE)

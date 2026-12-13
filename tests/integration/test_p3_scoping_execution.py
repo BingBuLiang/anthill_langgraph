@@ -4,7 +4,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.resources import BudgetResource
 from anthill.case.records import CaseStatus
 from anthill.host.policy import HostPolicy
@@ -25,8 +24,6 @@ async def test_scoping_read_reuse_and_physical_budget_follow_native_runtime(refr
     capabilities = containerlab_capabilities()
     key = BudgetResource.NETWORK_READ
     physical = 2 if refresh else 1
-    scoping = AgentRoleRegistry.from_package().get("diagnosis.scoping")
-    protected = scoping.initial_limits["reserve_network_reads"]
     reads = FakeReadGateway({
         (DEVICE, READ_LLDP_NEIGHBORS): {
             "device": DEVICE, "completeness": "COMPLETE",
@@ -80,7 +77,7 @@ async def test_scoping_read_reuse_and_physical_budget_follow_native_runtime(refr
 
     result, _ = await diagnose(
         store, monkeypatch, respond, environment=Network(), capabilities=capabilities,
-        root="diagnosis.scoping", quotas={key: physical + protected, BudgetResource.LLM_CALL: 10},
+        root="diagnosis.scoping", quotas={key: physical, BudgetResource.LLM_CALL: 10},
         host_policy=HostPolicy(readable_devices=frozenset({DEVICE}),
                                allowed_operations=frozenset({READ_LLDP_NEIGHBORS})),
     )
@@ -89,6 +86,6 @@ async def test_scoping_read_reuse_and_physical_budget_follow_native_runtime(refr
     assert len(set(observations)) == physical
     assert observations[-1] == observations[-2]
     with store.transaction(write=False) as tx:
-        ledger = tx.budget(CASE, "execution")[1]
-        assert ledger.used[key] == physical and ledger.available(key) == protected
+        ledger = tx.budget(CASE)[1]
+        assert ledger.used[key] == physical and ledger.available(key) == 0
         assert {row.observation_id for row in tx.observations(CASE)} == set(observations)

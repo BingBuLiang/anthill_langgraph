@@ -2,14 +2,11 @@
 
 import json
 from collections import Counter
-from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from anthill.agents.models import InvalidRoleConfiguration
-from anthill.agents.registry import AgentRoleRegistry
 from anthill.entrypoints import cli
 from anthill.host import loop
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
@@ -51,9 +48,6 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
         "OPENAI_API_KEY": "unused-offline-key",
         "OPENAI_BASE_URL": "https://offline.invalid/v1",
         "ANTHILL_MODEL_CONTEXT_TOKENS": "8192",
-        "ANTHILL_RUNTIME_CAPACITY": "3",
-        "ANTHILL_RUNTIME_DEPTH": "1",
-        "ANTHILL_RUNTIME_MAX_HANDOFFS": "2",
         "ANTHILL_LOCAL_MODEL_DEBUG": "0",
     }.items():
         monkeypatch.setenv(key, value)
@@ -72,14 +66,17 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
             wires.append(context)
             counts[capability] += 1
             if capability == SCOPING:
-                if context["inbound"]:
+                if context["inbound"] or counts[SCOPING] > 1:
                     name, args = "wait", {}
                 else:
                     name, args = "handoff", {"receiver": GENERAL, "content": "Continue inspection."}
             else:
                 assert capability == GENERAL
-                if interruption == "terminal" and counts[GENERAL] == 1:
+                if interruption in {"terminal", "cancel"} and counts[GENERAL] == 1:
                     name, args = "request", {"receiver": SCOPING, "content": "Review the draft."}
+                elif interruption == "cancel" and counts[GENERAL] == 2:
+                    [request_id] = context["outbound"]
+                    name, args = "cancel", {"request_id": request_id}
                 elif conclude and counts[GENERAL] == 1 + (interruption == "terminal"):
                     name, args = "propose_result", {
                         "kind": "ABSTAIN",
@@ -96,12 +93,18 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
         else:
             # Preserve deterministic interpretation when the fixture needs only advisory hints.
             name, args = "interpret_task", {}
+        actions = [(name, args)]
+        if name == "handoff":
+            actions.append(("wait", {}))
         return httpx.Response(200, json={
             "id": "offline", "model": "mock", "object": "chat.completion", "created": 1,
             "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
                 "role": "assistant", "content": None,
-                "tool_calls": [{"id": "call-one", "type": "function",
-                                "function": {"name": name, "arguments": json.dumps(args)}}],
+                "tool_calls": [
+                    {"id": f"call-{index}", "type": "function",
+                     "function": {"name": action, "arguments": json.dumps(arguments)}}
+                    for index, (action, arguments) in enumerate(actions)
+                ],
             }}],
             "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
         })
@@ -132,11 +135,15 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
 
                 def fail_after_commit(self, case_id, turn):
                     end(self, case_id, turn)
+                    if interruption == "cancel" and any(
+                        e["name"] == "cancel" for e in self.actions(case_id, turn)
+                    ):
+                        raise RuntimeError("interrupted around cancel commit")
                     if interruption == "after" or self.get(case_id).status == "ABSTAINED":
                         raise RuntimeError("interrupted around handoff commit")
 
                 fault.setattr(DomainTransaction, "end_turn", fail_after_commit)
-            with pytest.raises(RuntimeError, match="interrupted around handoff commit"):
+            with pytest.raises(RuntimeError, match="interrupted around (handoff|cancel) commit"):
                 cli.main(args)
         with SQLiteDomainStore(state, read_only=True).transaction(write=False) as tx:
             assert tx.handoff_count(CASE) == int(interruption != "before")
@@ -144,6 +151,10 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
             assert tx.get(CASE).status == expected
             if interruption == "terminal":
                 assert tx.relations(CASE)
+            if interruption == "cancel":
+                assert not tx.relations(CASE)
+                [(_, notice)] = tx.pending(CASE, SCOPING)
+                assert notice["outcome"] == "CANCELLED" and tx.instances(CASE)[GENERAL]["turn"]
         if interruption == "terminal":
             def forbidden(*args, **kwargs):
                 pytest.fail("Terminal cleanup must not instantiate any live backend")
@@ -165,7 +176,10 @@ def test_cli_initializes_without_provider_and_replays_locally(monkeypatch, tmp_p
     assert result["status"] == "CREATED" and not wires
     with SQLiteDomainStore(path, read_only=True).transaction(write=False) as tx:
         assert tx.execution(CASE) == (None, None)
-        assert tx.scope(CASE).case_id == CASE
+        case = tx.get(CASE)
+        assert case.case_id == CASE
+        assert case.task.readable_devices == {"EXAMPLE"}
+        assert case.task.question == "Destination 192.0.2.10 is unreachable from EXAMPLE."
         assert tx.inventories(CASE)[0].source_ref == "inventory:offline"
     assert cli.main(["resume", "--diagnosis", "--case-id", CASE, "--state-db", str(path)]) == 0
     restored = json.loads(capsys.readouterr().out)
@@ -183,9 +197,8 @@ def test_cli_turns_and_exports_follow_committed_root_handoff(monkeypatch, tmp_pa
         assert tx.handoff_count(CASE) == 1
         owner, _ = tx.execution(CASE)
         assert owner == wires[-1]["instance_handle"]
-        original = tx.instances(CASE)[wires[0]["instance_handle"]]
-        assert original["limits"]["llm_calls"] == 8
-        assert original["limits"]["model_raw_bytes"] == 24 * 1024
+        assert set(tx.instances(CASE)) == {SCOPING, GENERAL}
+        assert wires[0]["instance_handle"] == SCOPING
         assert not tx.relations(CASE)
     assert cli.main(["resume", "--diagnosis", "--case-id", CASE, "--state-db", str(path)]) == 0
     restored = json.loads(capsys.readouterr().out)
@@ -244,26 +257,26 @@ def test_cli_recovers_terminal_cleanup_without_lab_or_provider(monkeypatch, tmp_
         assert all(row["status"] == "DONE" and not row["turn"]
                    for row in tx.instances(CASE).values())
         assert sum(event["kind"] == "finished" for event in tx.diagnosis_events(CASE)) == 1
-        [delegated] = [row for row in tx.instances(CASE).values()
-                       if row["capability"] == SCOPING and row["limits"]["llm_calls"] == 12]
-        assert delegated["limits"]["model_raw_bytes"] == 64 * 1024
+        assert set(tx.instances(CASE)) == {SCOPING, GENERAL}
 
 
-def test_registered_scoping_retains_initial_and_delegated_resource_bounds():
-    definition = AgentRoleRegistry.from_package().get(SCOPING)
-    assert dict(definition.initial_limits) == {
-        "seconds": 180, "llm_calls": 8, "model_raw_bytes": 24 * 1024,
-        "reserve_llm_calls": 3, "reserve_network_reads": 2, "reserve_evidence_accesses": 16,
-        "reserve_archive_scan_bytes": 16 * 1024 * 1024, "reserve_model_raw_bytes": 32 * 1024,
-    }
-    assert dict(definition.delegated_limits) == {
-        "seconds": 60, "llm_calls": 12, "model_raw_bytes": 64 * 1024, "reserve_llm_calls": 1,
-    }
-    with pytest.raises(TypeError):
-        definition.initial_limits["llm_calls"] = 9
-    normalized = replace(definition, initial_limits={"llm_calls": 0})
-    assert normalized.configuration_fingerprint != definition.configuration_fingerprint
-    with pytest.raises(InvalidRoleConfiguration, match="Invalid initial_limits"):
-        replace(definition, initial_limits={"llm_calls": True})
-    with pytest.raises(InvalidRoleConfiguration, match="Invalid delegated_limits"):
-        replace(definition, delegated_limits={"seconds": 0})
+def test_t35_cli_recovers_cancel_and_replays_single_system_receipt(monkeypatch, tmp_path, capsys):
+    path, result, wires = _run(monkeypatch, tmp_path, capsys, interruption="cancel")
+    assert result["termination"]["reason_code"] == "GLOBAL_QUIESCENCE"
+    [receipt] = [e["system"] for w in wires if w["capability"] == SCOPING
+                 for e in w["events"] if "system" in e]
+    assert receipt["outcome"] == "CANCELLED" and receipt["reason_code"] == "CALLER_CANCELLED"
+    assert cli.main(["resume", "--diagnosis", "--case-id", CASE, "--state-db", str(path)]) == 0
+    replay = json.loads(capsys.readouterr().out)
+    assert replay["checkpoint_status"] == "COMPLETE" and not replay["open_requests"]
+    assert [m["primitive"] for m in replay["messages"]] == ["HANDOFF", "REQUEST"]
+    assert receipt["request_id"] == replay["messages"][1]["message_id"]
+    assert [e for e in replay["events"] if e["kind"] == "closed"] == [receipt]
+    [action] = [e for e in replay["events"] if e.get("name") == "cancel"]
+    assert action["outcome"] == "ACCEPTED"
+    seq = replay["events"].index(receipt) + 1
+    assert sum(seq in e["confirmed"] for e in replay["deliveries"] if e["recipient"] == SCOPING) == 1
+    assert cli.main(["resume", "--export-graphs", "--case-id", CASE, "--state-db", str(path)]) == 0
+    trace = json.loads((tmp_path / "multi_agent_trace.json").read_text())
+    [step] = [row for row in trace["events"] if row["kind"] == "closed"]
+    assert step["source_sequence"] == seq and "CALLER_CANCELLED" in step["detail"]

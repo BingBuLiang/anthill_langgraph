@@ -83,7 +83,7 @@ async def test_repeated_invalid_discovery_does_not_force_scoping_handoff_or_drop
             return [("assert_structure", {"assertions": [
                 {"subject": {"device": "EXAMPLE"}, "basis_refs": ["span:missing"]},
             ]})]
-        return [("handoff", {"receiver": GDA, "content": "No structural assertion was made."})]
+        return [("handoff", {"receiver": GDA, "content": "No structural assertion was made."}), WAIT]
 
     menus = []
     result, _ = await diagnose(

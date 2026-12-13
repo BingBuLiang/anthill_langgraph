@@ -192,7 +192,7 @@ async def test_read_cli_executes_without_capability_and_produces_raw_evidence(
     with store.transaction(write=False) as tx:
         span = tx.span(case.case_id, window["material_ref"])
         assert span.observation_id == obs.observation_id and span.stream == "stdout"
-        assert tx.budget(case.case_id, "execution")[1].used[BudgetResource.MODEL_RAW_BYTES] == len(window["text"].encode())
+        assert tx.budget(case.case_id)[1].used[BudgetResource.MODEL_RAW_BYTES] == len(window["text"].encode())
         assert not material_delivered(tx, case.case_id, actor)
 
 

@@ -6,29 +6,21 @@ from hashlib import sha256
 
 from anthill.case.decision_basis import bind_decision_basis
 from anthill.case.result_contract import FaultAnchor
+from anthill.evidence.epochs import current_epochs
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.ctbench.output import scoring_locators
 from anthill.evidence.anchors import bind_missing_entry, cited_lines
 from anthill.evidence.capture import capture_within_projection
 from anthill.evidence.decision_basis import bind_source
-from anthill.evidence.epochs import ContextEpochs
 from anthill.evidence.observation_records import observation_fresh
 from anthill.evidence.references import ReferenceIssue, evidence_pin, resolve_evidence
 from anthill.evidence.status import EvidenceOrigin
+from anthill.host.history import material_delivered
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.network.config_scope import (
     is_configuration_source,
     match_config_entry,
 )
-
-
-def current_epochs(tx, case_id):
-    for event in reversed(tx.diagnosis_events(case_id)):
-        if event["kind"] in {"initialized", "runtime_epochs"}:
-            return ContextEpochs(
-                config_epoch=event.get("config_epoch"), state_epoch=event.get("state_epoch")
-            )
-    return ContextEpochs()
 
 
 def evidence_source(tx, case_id, ref, *, epochs=None, verify_archive=True):
@@ -89,21 +81,6 @@ def evidence_source(tx, case_id, ref, *, epochs=None, verify_archive=True):
     elif not evidence.fact or evidence.fact.get("kind") == "raw_cli":
         raise ContractViolation("EVIDENCE_SUBSTANTIVE_BASIS_REQUIRED")
     return evidence, source, span
-
-
-def material_delivered(tx, case_id, actor):
-    """Host-confirmed model input, never a mere tool execution or queued projection."""
-    delivered = set()
-    for event in tx.diagnosis_events(case_id):
-        if event.get("actor") != actor:
-            continue
-        if event["kind"] == "material_delivered":
-            delivered.update(event["refs"])
-        elif event["kind"] == "delivery":
-            for sequence in event["confirmed"]:
-                delivered.update(pin for pin in event["references"].get(str(sequence), ())
-                                 if pin.startswith(("claim:", "hyp:", "topology:")))
-    return delivered
 
 
 def source_is_current(tx, case_id, pin):

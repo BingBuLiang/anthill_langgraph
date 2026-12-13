@@ -1,4 +1,4 @@
-"""Host 管理的调查范围，记录本身不授予权限。"""
+"""Static Workbench presentation and network query selectors, never grants."""
 
 from collections.abc import Mapping
 from enum import StrEnum
@@ -19,7 +19,7 @@ class ScopeReadiness(StrEnum):
 
 
 class InvestigationScope(StrictModel):
-    """Host 核定的调查足迹和精确目标。可读取的设备可包含仅供对照、禁止定位故障的设备。"""
+    """Frozen display data for the current Workbench. Not a read or evidence ACL."""
 
     scope_id: str = Field(min_length=1)
     case_id: str = Field(min_length=1)
@@ -91,50 +91,3 @@ class InvestigationScope(StrictModel):
             return
         if self.readiness_detail.strip() == "":
             raise ValueError(f"{self.readiness.value} scope needs a readiness_detail")
-
-    def contains_exact_target(self, target: InvestigationTarget) -> bool:
-        """Whether the exact target is enumerated in this scope (no wildcard semantics)."""
-        return any(granted.matches_exactly(target) for granted in self.targets)
-
-    def observes(self, device: str) -> bool:
-        r"""设备是否在调查足迹内：$d\in D_{\mathrm{obs}}$。"""
-        return device in self.observation_targets
-
-    def admits(self, target: InvestigationTarget) -> bool:
-        r"""判定 $\operatorname{Admits}(\rho,t)$：目标是否落在当前观察范围内。"""
-        if target.device not in self.observation_targets:
-            return False
-        if not self.targets:
-            return True
-        return self.contains_exact_target(target)
-
-    def permits_fault_target(self, device: str) -> bool:
-        r"""设备是否允许作为故障归因目标：$d\in D_{\mathrm{fault}}$。"""
-        return device in self.fault_search_targets
-
-    @property
-    def ready(self) -> bool:
-        r"""$\sigma_{\rho}=\mathrm{READY}$：已经可以开展设备级调查。"""
-        return self.readiness is ScopeReadiness.READY
-
-    @property
-    def devices(self) -> frozenset[str]:
-        """Exact-target devices (empty for a device-level footprint)."""
-        return frozenset(target.device for target in self.targets)
-
-
-class ScopeExpansionProposal(StrictModel):
-    """Investigative suggestions only; trusted task/revision binding is a Host concern."""
-    proposed_targets: tuple[InvestigationTarget, ...] = Field(min_length=1)
-    rationale: str = Field(min_length=1)
-    supporting_evidence_refs: tuple[str, ...] = ()
-
-
-class ScopeExpansionRequest(ScopeExpansionProposal):
-    """Agent 提议的范围修订，须经 Host 授权。"""
-
-    request_id: str = Field(min_length=1)
-    goal_id: str = Field(min_length=1)
-    case_id: str = Field(min_length=1)
-    current_scope_ref: str = Field(min_length=1)
-    base_revision: int = Field(strict=True, ge=0)

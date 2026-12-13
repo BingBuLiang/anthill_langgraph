@@ -353,6 +353,14 @@ def communication_tools() -> list[dict]:
 
 def native_actions(message: dict, finish_reason: str) -> list[dict]:
     """Fail closed on an incomplete or unbindable batch before any action is applied."""
+    if (
+        not isinstance(message, dict) or message.get("role") != "assistant"
+        or any(key in message for key in ("function_call", "refusal", "audio"))
+        or (message.get("content") is not None and not isinstance(message["content"], str))
+    ):
+        raise tool_failure("INVALID_TOOL_ENVELOPE", "message", "Invalid assistant response.")
+    if finish_reason == "stop" and message.get("tool_calls", []) == []:
+        return []
     if finish_reason != "tool_calls":
         raise tool_failure("INCOMPLETE_RESPONSE", "finish_reason", "No complete action batch.")
     return tool_calls(message)

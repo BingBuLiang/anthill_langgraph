@@ -5,16 +5,17 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from anthill.case.records import CaseStatus
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.evidence.references import evidence_pin
 from anthill.host.decision_sources import (
     current_epochs,
     evidence_source,
-    material_delivered,
     response_sources,
     source_is_current,
 )
+from anthill.host.history import delivered_messages, material_delivered
 from anthill.reasoning.graph import EpistemicState
 from anthill.evidence.references import canonical_ref
 from anthill.reasoning.records import Ref, Text
@@ -69,7 +70,6 @@ def formal_request(tx, case_id, inbound):
         and event["outcome"] == "ACCEPTED"
         and event["actor"] == message["sender"]
         and event.get("request_id") == inbound
-        and event.get("instance_handle") == message["receiver"]
         for event in tx.diagnosis_events(case_id)
     ):
         raise ContractViolation("EVALUATION_REQUEST_PROVENANCE")
@@ -86,6 +86,7 @@ def authentic_evaluation(tx, case_id, row, request, targets):
     return (
         producer is not None
         and producer["capability"] == VERIFIER
+        and actor == request["receiver"]
         and actor != request["sender"]
         and evidence.target_ref in targets
         and any(
@@ -99,7 +100,7 @@ def authentic_evaluation(tx, case_id, row, request, targets):
     )
 
 
-def record_evaluation(tx, case_id, actor, evaluation, *, resolve, topology_basis=dict):
+def record_evaluation(tx, case_id, actor, request_id, evaluation, *, resolve, topology_basis=dict):
     delivered_material = material_delivered(tx, case_id, actor)
 
     def bind_version(ref, field, version, kind):
@@ -147,38 +148,25 @@ def record_evaluation(tx, case_id, actor, evaluation, *, resolve, topology_basis
             }
         return closure
 
-    relation = next(
-        (ref for ref, (_, callee) in tx.relations(case_id).items() if callee == actor), None
-    )
-    context = formal_request(tx, case_id, relation)
-    if context is None or tx.instances(case_id)[actor]["capability"] != VERIFIER:
-        raise ContractViolation("EVALUATION_REQUIRES_FORMAL_REQUEST")
-    request, targets = context
+    role = tx.instances(case_id).get(actor)
     if (
-        evaluation.target_ref not in targets
-        or resolve(tx, case_id, actor, evaluation.target_ref) != evaluation.target_ref
+        actor != VERIFIER or not role or role["capability"] != VERIFIER or role["status"] != "RUNNING"
+        or tx.relations(case_id).get(request_id) != (GENERAL, actor)
+        or tx.get(case_id).status != CaseStatus.RUNNING
+        or (context := formal_request(tx, case_id, request_id)) is None
     ):
+        raise ContractViolation("EVALUATION_REQUIRES_FORMAL_REQUEST")
+    _, targets = context
+    target = evaluation.target_ref
+    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    key = canonical_ref(target)
+    subject = state.hypothesis(key) or state.claims.get(key)
+    if target not in targets or subject is None or target != f"{key}@{subject.version}":
         raise ContractViolation("EVALUATION_TARGET_MISMATCH")
-    # SQLite binds all confirmations to actual active turns. A legitimate handoff
-    # may follow confirmed receipt to the previous owner or move an unconfirmed REQUEST.
-    confirmed = {
-        sequence
-        for event in tx.diagnosis_events(case_id)
-        if event["kind"] == "delivery"
-        for sequence, pins in event.get("references", {}).items()
-        if evaluation.target_ref in pins
-    }
-
-    def received_by(recipient):
-        return any(
-            str(sequence) in confirmed and event.get("message_id") == relation
-            for sequence, event in tx.confirmed(case_id, recipient)
-        )
-
-    if not received_by(actor) and not (
-        evaluation.target_ref in delivered_material and received_by(request["receiver"])
-    ):
+    if target not in dict(delivered_messages(tx, case_id, actor)).get(request_id, ()):
         raise ContractViolation("EVALUATION_REQUEST_NOT_DELIVERED")
+    if resolve(tx, case_id, actor, target) != target:
+        raise ContractViolation("EVALUATION_TARGET_MISMATCH")
     pins = [resolve(tx, case_id, actor, ref) for ref in evaluation.references]
     if len(set(pins)) != len(pins) or any(pin not in delivered_material for pin in pins):
         raise ContractViolation("EVALUATION_EVIDENCE_DENIED")
@@ -189,7 +177,7 @@ def record_evaluation(tx, case_id, actor, evaluation, *, resolve, topology_basis
         kind="independent_evaluation",
         ref=ref,
         actor=actor,
-        request_id=relation,
+        request_id=request_id,
         claim_basis=claim_basis,
         evaluation=evaluation.model_copy(update={"references": pins}).model_dump(mode="json"),
     )
@@ -217,24 +205,24 @@ class IndependentEvaluation(StrictModel):
         return self
 
 
+class EvaluateIndependently(StrictModel):
+    request_id: Ref = Field(description="Exact open REQUEST ID delivered to you for this evaluation.")
+    evaluation: IndependentEvaluation
+
+
 def evaluation_delivered(tx, case_id, actor, ref):
     """Only a confirmed REPORT containing the exact visible pin can confer delivery."""
     row = evaluation_for(tx, case_id, ref)
     if row is None:
         return False
-    delivered = {
-        int(sequence)
-        for event in tx.diagnosis_events(case_id)
-        if event["kind"] == "delivery" and event["actor"] == actor
-        for sequence, refs in event.get("references", {}).items()
-        if ref in refs
-    }
-    for sequence, event in tx.confirmed(case_id, actor):
-        if sequence not in delivered or "message_id" not in event:
+    for message_id, pins in delivered_messages(tx, case_id, actor):
+        if ref not in pins:
             continue
-        message = tx.message(case_id, event["message_id"])
+        message = tx.message(case_id, message_id)
         if (
             message["primitive"] == "REPORT"
+            and message["receiver"] == actor
+            and tx.message(case_id, row["request_id"])["sender"] == actor
             and message["request_id"] == row["request_id"]
             and message["sender"] == row["actor"]
             and ref in message["references"]
@@ -247,8 +235,12 @@ def validate_report(tx, case_id, actor, inbound, pins):
     """Ordinary REPORTs need no evaluation; formal validation must provide every assigned target."""
     context = formal_request(tx, case_id, inbound)
     if context is None:
+        if any(ref.startswith("v:") for ref in pins):
+            raise ContractViolation("REPORT_EVALUATION_PROVENANCE")
         return
     request, targets = context
+    if tx.relations(case_id).get(inbound) != (request["sender"], actor):
+        raise ContractViolation("REPORT_EVALUATION_PROVENANCE")
     judged = set()
     for ref in pins:
         if not ref.startswith("v:"):

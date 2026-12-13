@@ -44,11 +44,14 @@ async def test_committed_review_is_not_visible_until_actual_confirmed_delivery(
                     (
                         "evaluate_independently",
                         {
-                            "target_ref": refs["hypothesis"],
-                            "coverage": "FULL_MECHANISM",
-                            "verdict": "SUPPORTED",
-                            "content": "The fixture directly supports the premise.",
-                            "references": [FACT],
+                            "request_id": ctx["inbound"][0],
+                            "evaluation": {
+                                "target_ref": refs["hypothesis"],
+                                "coverage": "FULL_MECHANISM",
+                                "verdict": "SUPPORTED",
+                                "content": "The fixture directly supports the premise.",
+                                "references": [FACT],
+                            },
                         },
                     )
                 ]
@@ -58,10 +61,12 @@ async def test_committed_review_is_not_visible_until_actual_confirmed_delivery(
                 (
                     "report",
                     {
+                        "request_id": ctx["inbound"][0],
                         "content": "Completed the requested review.",
                         "references": [refs["evaluation"]],
                     },
-                )
+                ),
+                WAIT,
             ]
 
         if n == 1:

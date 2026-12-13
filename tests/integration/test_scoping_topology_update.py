@@ -10,7 +10,7 @@ from test_runtime_evaluation import CASE, WAIT
 from test_structural_assertions_k4 import archive_raw, assert_items, graph, item, records, restore, structural_case
 
 
-@pytest.mark.parametrize("changed", ["topology", "scope", "evidence"])
+@pytest.mark.parametrize("changed", ["topology", "case", "evidence"])
 async def test_structural_commit_never_applies_actions_bound_to_changed_context(
     tmp_path, monkeypatch, changed,
 ):
@@ -37,10 +37,9 @@ async def test_structural_commit_never_applies_actions_bound_to_changed_context(
                     )
                     tx.replace_topology(before, revised)
                     before = revised
-                elif changed == "scope":
-                    scope = tx.scope(CASE)
-                    tx.replace_scope(scope.model_copy(update={"revision": scope.revision + 1}),
-                                     expected_revision=scope.revision)
+                elif changed == "case":
+                    case = tx.get(CASE)
+                    tx.replace(case.advance(case.status), expected_revision=case.revision)
                 else:
                     tx.mark_evidence_invalid(CASE, f"ev:{captured}:raw-cli", "no longer applicable")
             return [assert_items(item(raw), item(raw, "EXAMPLE interface different"))]
@@ -53,7 +52,7 @@ async def test_structural_commit_never_applies_actions_bound_to_changed_context(
     else:
         assert record["outcome"] == "REJECTED"
         assert record["reason_code"] == (
-            "TOPOLOGY_CONTEXT_CHANGED" if changed == "topology" else "DIAGNOSIS_READ_SCOPE_CHANGED"
+            "TOPOLOGY_CONTEXT_CHANGED" if changed == "topology" else "MODEL_CASE_CONTEXT_CHANGED"
         )
     assert graph(store) == before
     with store.transaction(write=False) as tx:

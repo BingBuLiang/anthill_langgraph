@@ -319,10 +319,10 @@ def project_archive_windows(tx, case_id, actor, history, output, *, epochs, mate
             item.pop("evidence_ref", None)
     return windows
 
-def project_case(tx, case_id, actor, history, snapshot, budget, *, capabilities, epochs, store, material, allow_raw):
+def project_case(tx, case_id, actor, history, snapshot, budget, *, task_hints, capabilities, epochs, store, material, allow_raw):
     case, ledger, topology, selection, observations = snapshot
     pack = build_context_pack(
-        case=case, scope=tx.scope(case_id), network_view=topology, ledger=ledger,
+        case=case, scope=task_hints, network_view=topology, ledger=ledger,
         capabilities=capabilities, budget=budget, budget_stage="VERIFICATION",
         epochs=epochs, observations=observations, relation_projection=selection,
     )

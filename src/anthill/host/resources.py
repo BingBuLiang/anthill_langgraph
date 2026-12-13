@@ -17,6 +17,3 @@ class BudgetResource(StrEnum):
 
     LLM_TOKEN = "LLM_TOKEN"
     """语言模型调用的 Token 消耗量。"""
-
-    SCOPE_PIVOT = "SCOPE_PIVOT"
-    """调查范围修订次数。"""

@@ -8,12 +8,14 @@ from anthill.case.decision import propose_result
 from anthill.case.records import CaseRecord, CaseStatus, DiagnosisGoal, TaskContract
 from anthill.case.results import admit_finish
 from anthill.contracts.errors import ContractViolation
+from anthill.agents.registry import AgentRoleRegistry
+from anthill.evidence.epochs import ContextEpochs
 from anthill.evidence.observation_records import ObservationRecord
 from anthill.evidence.records import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
 from anthill.evidence.references import evidence_pin
 from anthill.evidence.status import EvidenceOrigin
 from anthill.host.report_authority import IndependentEvaluation, record_evaluation, validate_report
-from anthill.host.scope import initialize_scope
+from anthill.host.executor import runtime_hooks
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.reads import ReadRequest
 from anthill.reasoning.records import (
@@ -26,8 +28,8 @@ from anthill.reasoning.records import (
 )
 
 CASE = "case:evaluation"
-ROOT = "i:root"
-HVA = "i:verifier"
+ROOT = "diagnosis.general"
+HVA = "diagnosis.verifier"
 REQUEST = "r:one"
 TARGET = "hyp:one@1"
 FACT = "ev:observation:state"
@@ -95,9 +97,8 @@ def authority(tmp_path, request):
         tx.create(new)
         tx.record(CASE, kind="initialized", config_epoch=EPOCH)
         tx.replace(new.advance(CaseStatus.RUNNING), 0)
-        tx.create_scope(initialize_scope(task=task, case_id=CASE, known_topology=("EXAMPLE",)))
-        tx.add_instance(CASE, ROOT, "diagnosis.general", 100)
-        tx.add_instance(CASE, HVA, "diagnosis.verifier", 100)
+        tx.add_instance(CASE, ROOT)
+        tx.add_instance(CASE, HVA)
         tx.initialize_execution(CASE, ROOT, {})
         submit_hypothesis(tx, "hyp:one", 1, "An observed state explains the missing entry.")
         tx.append_observation(source)
@@ -113,7 +114,6 @@ def authority(tmp_path, request):
             turn="original-root-turn",
             ordinal=0,
             request_id=REQUEST,
-            instance_handle=HVA,
         )
         seq = tx.record(CASE, kind="sent", message_id=REQUEST)
         tx.enqueue(CASE, HVA, seq)
@@ -128,6 +128,7 @@ def authority(tmp_path, request):
             references={str(seq): [TARGET]},
         )
         tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[evidence_ref])
+        tx.end_turn(CASE, "hva-turn")
         tx.claim_turn(CASE, ROOT, "root-turn")
         tx.record(
             CASE,
@@ -157,8 +158,10 @@ def assess(
         references=[] if verdict == "UNDETERMINED" else [evidence],
         content="The selected state supports the specifically named proposition.",
     )
-    assert request in tx.relations(CASE)
-    ref = record_evaluation(tx, CASE, actor, evaluation, topology_basis=topology_basis, resolve=lambda _, case, who, ref: ref)
+    ref = record_evaluation(
+        tx, CASE, actor, request, evaluation, topology_basis=topology_basis,
+        resolve=lambda _, case, who, ref: ref,
+    )
     ordinal = len(tx.actions(CASE, "hva-turn"))
     tx.record(
         CASE,
@@ -384,9 +387,11 @@ def test_failed_admission_keeps_other_open_requests_and_owner(authority):
     with store.transaction() as tx:
         ref = assess(tx, evidence, coverage="PARTIAL")
         report(tx, ref)
-        tx.add_instance(CASE, "i:other", "diagnosis.general", 100)
-        tx.add_message(CASE, "r:other", "REQUEST", ROOT, "i:other", "Independent task.", [])
-        tx.open_request(CASE, "r:other", ROOT, "i:other")
+        tx.add_instance(CASE, "diagnosis.scoping")
+        tx.add_message(
+            CASE, "r:other", "REQUEST", ROOT, "diagnosis.scoping", "Independent task.", []
+        )
+        tx.open_request(CASE, "r:other", ROOT, "diagnosis.scoping")
         before = tx.get(CASE), tx.relations(CASE), tx.instances(CASE), tx.execution(CASE)
         with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED"):
             finish(tx, [ref])
@@ -447,7 +452,6 @@ def test_t40_multiple_mechanisms_require_independent_support_per_exact_version(a
             turn="original-root-turn",
             ordinal=1,
             request_id=second_request,
-            instance_handle=HVA,
         )
         seq = tx.record(CASE, kind="sent", message_id=second_request)
         tx.enqueue(CASE, HVA, seq)
@@ -951,3 +955,152 @@ def test_recovery_distinguishes_invalidated_and_missing_evidence(authority):
         tx.record(CASE, kind="cognition_committed", payload=damaged)
         with pytest.raises(ContractViolation, match="COGNITION_SOURCE_CORRUPT"):
             recover_cognition(tx, CASE)
+
+
+def test_explicit_request_binds_only_its_delivered_target(authority):
+    store, evidence = authority
+    with store.transaction() as tx:
+        submit_hypothesis(tx, "hyp:two", 1, "Another investigation.")
+        second = open_parallel_request(tx, target="hyp:two@1", delivered=True)
+        first_ref = assess(tx, evidence)
+        second_ref = assess(tx, evidence, target="hyp:two@1", request=second)
+        assessments = {
+            row["ref"]: row["request_id"]
+            for row in tx.diagnosis_events(CASE)
+            if row["kind"] == "independent_evaluation"
+        }
+        assert assessments == {first_ref: REQUEST, second_ref: second}
+
+
+@pytest.mark.parametrize("other", ["delivered", "pending", "withheld", "wrong_actor"])
+def test_identical_requests_never_guess_the_evaluation_target(authority, other):
+    store, evidence = authority
+    with store.transaction() as tx:
+        second = open_parallel_request(
+            tx,
+            target=TARGET,
+            delivered=other != "pending",
+            visible=other != "withheld",
+            delivered_by=ROOT if other == "wrong_actor" else HVA,
+        )
+        first = assess(tx, evidence)
+        before = tx.diagnosis_events(CASE)
+        with pytest.raises(ContractViolation, match="REPORT_EVALUATION_PROVENANCE"):
+            validate_report(tx, CASE, HVA, second, [first])
+        assert before == tx.diagnosis_events(CASE)
+        if other == "delivered":
+            other_ref = assess(tx, evidence, request=second)
+            assert [(row["ref"], row["request_id"]) for row in tx.diagnosis_events(CASE)
+                    if row["kind"] == "independent_evaluation"] == [(first, REQUEST), (other_ref, second)]
+        else:
+            with pytest.raises(ContractViolation, match="EVALUATION_REQUEST_NOT_DELIVERED"):
+                assess(tx, evidence, request=second)
+            assert before == tx.diagnosis_events(CASE)
+        assert set(tx.relations(CASE)) == {REQUEST, second}
+
+
+@pytest.mark.parametrize("issue", ["closed", "different_case", "wrong_role", "inactive", "version", "superseded"])
+def test_invalid_request_association_has_no_domain_writes(authority, issue):
+    store, evidence = authority
+    with store.transaction() as tx:
+        actor, request, target = HVA, REQUEST, TARGET
+        error = "EVALUATION_REQUIRES_FORMAL_REQUEST"
+        if issue == "closed":
+            ref = assess(tx, evidence)
+            report(tx, ref)
+        elif issue == "different_case":
+            case = "case:unrelated"
+            tx.create(CaseRecord(case_id=case, task=tx.get(CASE).task))
+            tx.add_instance(case, ROOT)
+            tx.add_instance(case, HVA)
+            request = "r:foreign"
+            tx.add_message(case, request, "REQUEST", ROOT, HVA, "Review the other case.", [TARGET])
+            tx.open_request(case, request, ROOT, HVA)
+        elif issue == "wrong_role":
+            actor = ROOT
+        elif issue == "inactive":
+            assert tx.change_status(CASE, HVA, "RUNNING", "DONE")
+        elif issue == "superseded":
+            submit_hypothesis(tx, "hyp:one", 2, "A new explanation replaces the original.")
+            error = "EVALUATION_TARGET_MISMATCH"
+        else:
+            target = "hyp:one@2"
+            error = "EVALUATION_TARGET_MISMATCH"
+        before = tx.changes
+        with pytest.raises(ContractViolation, match=error):
+            assess(tx, evidence, actor=actor, request=request, target=target)
+        assert tx.changes == before
+        if issue == "closed":
+            assert finish(tx, [ref]).proposal.evaluation_refs == (ref,)
+
+
+def test_ordinary_report_cannot_adopt_another_request_evaluation(authority):
+    store, evidence = authority
+    with store.transaction() as tx:
+        ref = assess(tx, evidence)
+        ordinary = open_parallel_request(tx, target=evidence, delivered=True)
+        validate_report(tx, CASE, HVA, ordinary, [])
+        before = tx.changes
+        with pytest.raises(ContractViolation, match="REPORT_EVALUATION_PROVENANCE"):
+            validate_report(tx, CASE, HVA, ordinary, [ref])
+        assert tx.changes == before and set(tx.relations(CASE)) == {REQUEST, ordinary}
+
+
+def open_parallel_request(tx, *, target, delivered, visible=True, delivered_by=HVA):
+    request_id = "r:parallel"
+    tx.add_message(CASE, request_id, "REQUEST", ROOT, HVA, "Review one task.", [target])
+    tx.open_request(CASE, request_id, ROOT, HVA)
+    tx.record(
+        CASE,
+        kind="action",
+        actor=ROOT,
+        name="request",
+        outcome="ACCEPTED",
+        turn="root-turn",
+        ordinal=0,
+        request_id=request_id,
+    )
+    sequence = tx.record(CASE, kind="sent", message_id=request_id)
+    tx.enqueue(CASE, HVA, sequence)
+    if delivered:
+        tx.end_turn(CASE, "root-turn")
+        tx.claim_turn(CASE, HVA, "hva-parallel")
+        tx.confirm(CASE, HVA, "hva-parallel", [sequence])
+        tx.record(
+            CASE,
+            kind="delivery",
+            actor=delivered_by,
+            turn="hva-parallel",
+            confirmed=[sequence],
+            references={str(sequence): [target] if visible else []},
+        )
+        tx.record(CASE, kind="no_action", actor=HVA, turn="hva-parallel")
+        tx.end_turn(CASE, "hva-parallel")
+    return request_id
+
+
+def test_only_matching_request_without_visible_target_is_not_evaluable(authority):
+    store, evidence = authority
+    with store.transaction() as tx:
+        tx.close_request(CASE, REQUEST, HVA)
+        other = open_parallel_request(tx, target=TARGET, delivered=True, visible=False)
+        before = tx.diagnosis_events(CASE)
+        with pytest.raises(ContractViolation, match="EVALUATION_REQUEST_NOT_DELIVERED"):
+            assess(tx, evidence, request=other)
+        assert before == tx.diagnosis_events(CASE)
+        assert tx.relations(CASE) == {other: (ROOT, HVA)}
+
+
+@pytest.mark.parametrize("status", ["pending", "withheld", "confirmed"])
+def test_authorized_request_preview_cannot_substitute_for_delivery(authority, status):
+    store, _ = authority
+    hooks = runtime_hooks(
+        roles=AgentRoleRegistry.from_package(), read_gateway=None, capabilities=None,
+        epochs=ContextEpochs(config_epoch=EPOCH), store=store,
+    )
+    with store.transaction() as tx:
+        submit_hypothesis(tx, "hyp:preview", 1, "A separate investigation.")
+        pin = "hyp:preview@1"
+        open_parallel_request(tx, target=pin, delivered=status != "pending", visible=status != "withheld")
+        assert hooks["resolve"](tx, CASE, HVA, pin) == pin
+        assert hooks["authorize"](tx, CASE, HVA, "disclose", (ROOT, pin)) is (status == "confirmed")
