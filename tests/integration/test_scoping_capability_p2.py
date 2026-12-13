@@ -138,6 +138,16 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
                 })
             task = json.loads(body["messages"][1]["content"])
             assert task["original_user_task"] == question.question
+            if n == 1:
+                system = body["messages"][0]["content"]
+                assert "Interpret new material together with what you already know." in system
+                assert "resolve or materially narrow an important unknown" in system
+                assert "Distinguish what configuration declares" in system
+                [observe] = [item["function"]["parameters"] for item in body["tools"]
+                             if item["function"]["name"] == "observe"]
+                for variant in observe.get("oneOf", [observe]):
+                    assert "purpose" in variant["required"]
+                    assert "what you intend to learn or clarify" in variant["properties"]["purpose"]["description"]
             assert set(item["function"]["name"] for item in body["tools"]) == {
                 "observe", "explore", "structure_update", "look", "learn", "handoff"
             }

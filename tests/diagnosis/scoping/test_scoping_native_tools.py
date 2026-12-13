@@ -49,6 +49,11 @@ def test_exposure_tracks_authorization_services_and_budget():
     }
     assert tools["observe"]["oneOf"][0]["properties"]["device"]["enum"] == ["CE"]
     assert tools["observe"]["oneOf"][0]["properties"]["operation"]["enum"] == ["READ_IP_ROUTE"]
+    for variant in tools["observe"]["oneOf"]:
+        purpose = variant["properties"]["purpose"]
+        assert "purpose" in variant["required"]
+        assert "what you intend to learn or clarify" in purpose["description"]
+        assert "why it matters" in purpose["description"]
     assert "kind" not in tools["handoff"]["properties"]
     exhausted = ScopingToolAvailability(state.device_operations, network_reads_available=False)
     assert names(exhausted) == {"handoff", "structure_update"}

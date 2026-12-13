@@ -145,6 +145,10 @@ def scoping_native_tools(
             schema["properties"]["device"]["enum"] = sorted(devices)
         parameters = compact_schema(schema)
         if name in {"read_cli", "read_network"}:
+            parameters["properties"]["purpose"]["description"] = (
+                "State what you intend to learn or clarify through this action and why it matters "
+                "to the current investigation. Do not merely describe the operation being performed."
+            )
             read_definitions.update(parameters.pop("$defs", {}))
             parameters.pop("description", None)
             observations.append(parameters)
