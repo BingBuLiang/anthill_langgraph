@@ -168,12 +168,9 @@ class EvidenceAccess:
         if not self.allow_text:
             return None
         try:
-            return self._span(span_id)
+            return self.resolve_span(span_id, "span_id", current=False)[0]
         except (ContractViolation, PermissionDenied, UnsupportedCapability):
             return None
-
-    def _span(self, span_id: str) -> EvidenceSpan:
-        return self.resolve_span(span_id, "span_id", current=False)[0]
 
     def resolve_span(
         self, span_id: str, field: str, *, current: bool = True, delivered: bool = False,
@@ -200,7 +197,7 @@ class EvidenceAccess:
         require_reference(
             "EVIDENCE_SPAN", field, span_id, exists=True,
             applicable=not current or active and self.epoch_match(row) != "HISTORICAL",
-            delivered=not delivered or self._delivered(span, row, substantive=True),
+            delivered=not delivered or bool(self.span_citation_receipts(span, row)),
         )
         return span, row
 
@@ -374,35 +371,14 @@ class EvidenceAccess:
             "capture_complete": ref.capture_complete,
         }
 
-    def delivered_span(self, span_id: str, *, substantive: bool = False) -> bool:
+    def delivered_span(self, span_id: str) -> bool:
         try:
-            span, row = self.resolve_span(span_id, "span_id")
+            self.resolve_span(span_id, "span_id", delivered=True)
         except (ContractViolation, PermissionDenied, UnsupportedCapability):
             return False
-        return self._delivered(span, row, substantive)
+        return True
 
-    def _delivered(
-        self, span: EvidenceSpan, row: ObservationRecord, substantive: bool,
-    ) -> bool:
-        if substantive and (
-            row.status is not ObservationStatus.SUCCEEDED or span.stream != "stdout"
-        ):
-            return False
-        if substantive:
-            return bool(self.span_citation_receipts(span, row))
-        return any(
-            receipt.case_id == row.case_id and receipt.observation_id == span.observation_id
-            and receipt.stream == span.stream and (receipt.epoch_match, receipt.epochs) == self._epoch_snapshot(row)
-            and receipt.blob_digest == span.blob_digest
-            and receipt.task_revision == self.case().task.revision
-            and (receipt.start, receipt.end, receipt.slice_digest)
-            == (span.start_byte, span.end_byte, span.slice_digest)
-            for receipt in self.receipts.values()
-        )
-
-    def verified_span_source(
-        self, span_id: str, *, substantive: bool = False,
-    ) -> ObservationRecord | None:
+    def verified_span_source(self, span_id: str) -> ObservationRecord | None:
         """Recheck the committed slice and its original source for current consumption."""
         try:
             if not self.allow_text:
@@ -414,8 +390,6 @@ class EvidenceAccess:
                     return row
                 return None
             span, row = self.resolve_span(span_id, "span_refs", delivered=True)
-            if substantive and not self._delivered(span, row, substantive=True):
-                return None
             window = self.store.read_raw_output(
                 self.case(), span.observation_id, span.stream,
                 byte_range=(span.start_byte, span.end_byte),
@@ -428,14 +402,18 @@ class EvidenceAccess:
 
     def span_citation_receipts(self, span: EvidenceSpan, row: ObservationRecord) -> tuple[str, ...]:
         """Identify this actor's confirmed stdout coverage for an admitted direct citation."""
+        if row.status is not ObservationStatus.SUCCEEDED or span.stream != "stdout":
+            return ()
+        epoch = self._epoch_snapshot(row)
+        revision = self.case().task.revision
         exact = []
         coverage = []
         for identity, receipt in self.receipts.items():
             if (identity not in self._substantive_receipts or receipt.case_id != row.case_id
+                    or receipt.locator in self._unavailable_windows
                     or receipt.observation_id != row.observation_id
                     or receipt.stream != span.stream or receipt.blob_digest != span.blob_digest
-                    or receipt.task_revision != self.case().task.revision
-                    or (receipt.epoch_match, receipt.epochs) != self._epoch_snapshot(row)):
+                    or receipt.task_revision != revision or (receipt.epoch_match, receipt.epochs) != epoch):
                 continue
             if (receipt.start, receipt.end, receipt.slice_digest) == (
                 span.start_byte, span.end_byte, span.slice_digest,
@@ -466,8 +444,10 @@ class EvidenceAccess:
         if ref.startswith("receipt:"):
             return (ref.removeprefix("receipt:"),)
         if ref.startswith("span:"):
-            span, row = self.resolve_span(ref, field, delivered=True)
-            return self.span_citation_receipts(span, row)
+            span, row = self.resolve_span(ref, field)
+            receipts = self.span_citation_receipts(span, row)
+            require_reference("EVIDENCE_SPAN", field, ref, exists=True, delivered=bool(receipts))
+            return receipts
         return ()
 
     def current_receipt_source(self, receipt: Receipt) -> tuple[ObservationRecord, RawOutputRef]:

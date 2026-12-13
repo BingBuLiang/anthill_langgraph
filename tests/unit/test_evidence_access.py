@@ -1092,7 +1092,7 @@ def test_settlement_restore_requires_own_current_exact_coverage(archive):
     [window] = send(gda, "received", read(gda, oid, 0, end))
     gda.release_working_set()
     gda.require_confirmed_restore(request.root)
-    assert gda.delivered_span(window["evidence_ref"], substantive=True)
+    assert gda.delivered_span(window["evidence_ref"])
     broader = request.root.model_copy(update={"byte_range": (0, len(raw))})
     with pytest.raises(ContractViolation, match="SETTLEMENT_RANGE_NOT_DELIVERED"):
         gda.require_confirmed_restore(broader)
@@ -1118,7 +1118,7 @@ def test_settlement_restore_requires_own_current_exact_coverage(archive):
         tx.mark_evidence_invalid(case.case_id, f"ev:{oid}:raw-cli", "superseded")
     with pytest.raises(ContractViolation, match="SETTLEMENT_CAPTURE_UNAVAILABLE"):
         gda.require_confirmed_restore(request.root)
-    assert not gda.delivered_span(window["evidence_ref"], substantive=True)
+    assert not gda.delivered_span(window["evidence_ref"])
 
 
 def test_empty_literal_search_reuse_requires_full_confirmed_scope_and_current_authority(archive):

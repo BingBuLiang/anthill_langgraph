@@ -287,7 +287,7 @@ def require_scoping_material(
     """A raw lookup identifier cannot replace an actually delivered, substantive source."""
     if ref.startswith("span:"):
         _, observation = access.resolve_span(ref, "source_refs", delivered=True)
-        if access.verified_span_source(ref, substantive=True) is None:
+        if access.verified_span_source(ref) is None:
             raise ContractViolation("SCOPING_HANDOFF_SOURCE_UNAVAILABLE")
         if any(value is None or observation.payload.get(epoch) != value
                for epoch, value in epochs.model_dump().items()):

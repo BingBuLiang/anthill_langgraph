@@ -102,7 +102,7 @@ def note_general_delivery(
         general_basis.update(delivered_answer_refs(wire, session.access.delivered_answer_receipts))
         general_basis.update(
             row["span_id"] for row in wire.get("retained_spans", [])
-            if session.access.delivered_span(row["span_id"], substantive=True)
+            if session.access.delivered_span(row["span_id"])
         )
     report_feedback = payload.get("feedback")
     status = confirmed_status_delivery(report_feedback, session.trace.events)
@@ -128,7 +128,7 @@ def note_general_delivery(
         note_cognition_delivery(session.request_cognition_versions, graph)
         retained = item.get("span")
         if isinstance(retained, dict) and isinstance(ref := retained.get("span_id"), str):
-            if session.access.delivered_span(ref, substantive=True):
+            if session.access.delivered_span(ref):
                 session.delivered_material_refs.add(ref)
         if ref := delivered_lookup_ref(item):
             session.delivered_material_refs.add(ref)
