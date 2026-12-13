@@ -78,7 +78,7 @@ def _current_subject(report, state, scope_revision, task_revision) -> bool:
 
 
 def report_is_current(report, state, scope_revision, task_revision, material: Callable) -> bool:
-    from anthill.case.orchestration.cognition import material_binding
+    from anthill.reasoning.cognition import material_binding
 
     return (
         _current_subject(report, state, scope_revision, task_revision)
@@ -202,7 +202,7 @@ def report_disclosable(
     session, report: VerificationReport, material: Callable, *, tx: "DomainTransaction | None" = None,
 ) -> bool:
     """Check a recipient, including the counter-reports named by a support report."""
-    from anthill.case.orchestration.cognition import material_binding
+    from anthill.reasoning.cognition import material_binding
 
     known = {row.report_ref: row for row in session.completed_reports.values() if row.report_ref}
     verified: set[str] = set()
@@ -248,7 +248,7 @@ def hypothesis_report_pin(
     state, scope_revision: int, task_revision: int, material: Callable, delivered: bool,
     directional: bool,
 ) -> str:
-    from anthill.case.orchestration.cognition import topology_ref
+    from anthill.topology.versions import topology_ref
 
     applicable = (
         report is not None and report.agent_reported and report.interaction_error is None
@@ -284,7 +284,7 @@ def applicable_reports(
 
 
 def _is_independent(report: VerificationReport, case_id: str, hypothesis_ref: str) -> bool:
-    from anthill.case.orchestration.cognition import topology_ref
+    from anthill.topology.versions import topology_ref
 
     return (
         bool(report.report_ref) and report.agent_reported and report.rounds > 0
@@ -381,7 +381,8 @@ def _report_authority(
 ) -> _Authority:
     from anthill.reasoning.epistemic_history import EpistemicCommit
     from anthill.case.evidence_access import EvidenceAccess
-    from anthill.case.orchestration.cognition import evidence_pin, topology_ref
+    from anthill.evidence.references import evidence_pin
+    from anthill.topology.versions import topology_ref
     from anthill.host.permissions import ReadPermissionPolicy
     from anthill.network.raw_outputs import MAX_WINDOW_BYTES
     from anthill.network.route_projection import ROUTE_PROJECTION_KINDS

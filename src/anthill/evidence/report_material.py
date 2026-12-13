@@ -8,7 +8,8 @@ from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 def validate_report_material(
     tx: DomainTransaction, report: VerificationReport, events: tuple[dict, ...],
 ) -> None:
-    from anthill.case.orchestration.cognition import evidence_pin, topology_ref
+    from anthill.evidence.references import evidence_pin
+    from anthill.topology.versions import topology_ref
 
     case_id = report.case_id
     receipts = {

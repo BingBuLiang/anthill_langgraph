@@ -14,9 +14,9 @@ from anthill.workbench import working_set
 from anthill.communication.messages import AgentEndpoint, RequestEnvelope, communication_message_id, root_task_ref
 from anthill.contracts.scopes import InvestigationTarget
 from anthill.communication.messages import VerificationPurpose
-from anthill.case.orchestration.cognition import (
-    CognitionUpdate, commit_cognition, note_cognition_delivery,
-)
+from anthill.reasoning.cognition import CognitionUpdate
+from anthill.host.cognition import commit_cognition
+from anthill.reasoning.versions import note_cognition_delivery
 from anthill.host.executor import DiagnosisActionExecutor
 from anthill.case.orchestration.context_projector import (
     DiagnosisContextProjector,

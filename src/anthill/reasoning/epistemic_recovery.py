@@ -12,7 +12,9 @@ from anthill.reasoning.epistemic_history import (
     EPISTEMIC_SCHEMA_VERSION,
     EpistemicCommit,
 )
-from anthill.case.orchestration.cognition import cognition_view, evidence_pin, topology_ref, topology_version
+from anthill.workbench.cognition import cognition_view
+from anthill.evidence.references import evidence_pin
+from anthill.topology.versions import topology_ref, topology_version
 from anthill.reasoning.epistemic_state import (
     EpistemicState,
 )

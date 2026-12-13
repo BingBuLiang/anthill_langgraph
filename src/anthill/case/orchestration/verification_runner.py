@@ -34,10 +34,11 @@ from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.verification_host import IssueVerification, VerificationHost
 from anthill.evidence.capture import capture_is_exact
 from anthill.network.selectors import observation_grant_target, observation_target
-from anthill.case.orchestration.cognition import (
-    cognition_view, commit_cognition, evidence_pin, note_cognition_delivery,
-    topology_ref,
-)
+from anthill.workbench.cognition import cognition_view
+from anthill.host.cognition import commit_cognition
+from anthill.evidence.references import evidence_pin
+from anthill.reasoning.versions import note_cognition_delivery
+from anthill.topology.versions import topology_ref
 from anthill.case.orchestration.report_admission import applicable_reports, require_report_disclosure_sources
 from anthill.communication.delivery import combine_source_proofs, committed_report, report_ref, report_wire
 from anthill.communication.messages import (

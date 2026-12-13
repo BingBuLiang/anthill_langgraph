@@ -31,9 +31,9 @@ from anthill.communication.delivery import delivered_report_refs, report_wire
 from anthill.evidence.references import ReferenceIssue
 from anthill.topology.versions import present_topology_versions, topology_version
 from anthill.reasoning.versions import canonical_ref
-from anthill.case.orchestration.cognition import (
-    cognition_view, evidence_pin, topology_ref,
-)
+from anthill.workbench.cognition import cognition_view
+from anthill.evidence.references import evidence_pin
+from anthill.topology.versions import topology_ref
 from anthill.contracts.context_pack import (
     CapabilitySummary,
     ContextPack,

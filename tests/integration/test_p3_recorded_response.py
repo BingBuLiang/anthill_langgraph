@@ -20,7 +20,8 @@ from anthill.case.evidence_access import EvidenceAccess
 from anthill.evidence.receipts import Receipt
 from anthill.case.orchestration import report_admission
 from anthill.communication.delivery import committed_report
-from anthill.case.orchestration.cognition import evidence_pin, note_cognition_delivery
+from anthill.evidence.references import evidence_pin
+from anthill.reasoning.versions import note_cognition_delivery
 from anthill.case.orchestration.decision_admission import admit_response, evidence_version
 from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.case.orchestration.turn_admission import TurnAdmissionService

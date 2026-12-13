@@ -9,6 +9,7 @@ from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.observations import ObservationRecord
+from anthill.topology.versions import topology_version
 
 _GUIDANCE = {
     "NOT_FOUND": "Use an exact reference from current Case context or look.",
@@ -104,3 +105,7 @@ def resolve_evidence(
         "EVIDENCE", field, ref, exists=True, applicable=active and matches, delivered=delivered,
     )
     return record, source
+
+
+def evidence_pin(row: EvidenceRecord) -> str:
+    return topology_version(row.version.model_dump(mode="json"))

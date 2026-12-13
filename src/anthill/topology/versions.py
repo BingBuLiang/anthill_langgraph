@@ -28,3 +28,7 @@ def note_topology_delivery(versions: dict[str, set[int | str]], view: dict) -> N
         if binding := row.get("version_ref"):
             ref, stamp = binding.rsplit("@", 1)
             versions.setdefault(ref, set()).add(stamp)
+
+
+def topology_ref(ref: str) -> bool:
+    return ref.startswith(("topology:node:", "topology:edge:"))

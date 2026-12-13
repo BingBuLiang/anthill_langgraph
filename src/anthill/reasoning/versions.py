@@ -1,5 +1,7 @@
 """Check either an explicitly delivered version or an unambiguous current binding."""
 
+from collections.abc import Collection
+
 from anthill.evidence.references import ReferenceIssue
 
 
@@ -33,3 +35,16 @@ def bind_delivered_version(
 
 def canonical_ref(ref: str) -> str:
     return ref.rsplit("@", 1)[0]
+
+
+def note_cognition_delivery(
+    versions: dict[str, set[int | str]], graph: object, hypotheses: Collection[dict] = (),
+) -> None:
+    for row in (*hypotheses, *(graph.get("nodes", ()) if isinstance(graph, dict) else ())):
+        if "statement" in row:
+            version = row["version"]
+        elif "mechanism" in row and "version_ref" in row:
+            version = row["snapshot_version"]
+        else:
+            continue
+        versions.setdefault(row["ref"], set()).add(version)

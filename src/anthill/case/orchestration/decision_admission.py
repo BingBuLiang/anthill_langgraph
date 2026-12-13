@@ -4,7 +4,8 @@ from collections.abc import Callable, Iterable
 from hashlib import sha256
 from json import dumps
 
-from anthill.case.orchestration.cognition import evidence_pin, topology_ref
+from anthill.evidence.references import evidence_pin
+from anthill.topology.versions import topology_ref
 from anthill.case.orchestration.report_admission import report_is_current, require_independent_reports
 from anthill.communication.delivery import delivered_report_refs, report_fingerprint
 from anthill.reasoning.fault_targets import (

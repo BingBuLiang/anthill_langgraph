@@ -102,7 +102,7 @@ def named_reasoning_refs(monkeypatch):
     """Keep named entities in older scripted scenarios that assert those identities."""
     import native_tool_fixture
 
-    from anthill.case.orchestration import cognition
+    from anthill.reasoning import cognition
 
     refs = {}
     monkeypatch.setattr(native_tool_fixture, "named_refs", refs)
