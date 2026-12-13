@@ -85,7 +85,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             basis=context.get("workbench", {}).get("source_revision"),
         )
 
-    message = tokens = None
+    message = tokens = finish = None
     dispatched = True
     confirmed = materials = ()
     error = None
@@ -124,17 +124,36 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             tx.record(case_id, kind="late_return", turn=turn, actor=actor)
             tx.end_turn(case_id, turn)
             return
+        # The inbox persists a single correction across turns and process restarts.
+        truncated = finish == "length"
+        correcting = truncated and any(
+            item.get("system", {}).get("kind") == "retry"
+            and item["system"]["reason_code"] == "OUTPUT_TRUNCATED"
+            for item in context["events"]
+        )
         if not confirm_delivery(
             tx, case_id, actor, turn, context, confirmed if confirmed is not None else (), materials,
         ):
             error = "INVALID_INPUT_CONFIRMATION"
         if error:
-            tx.record(case_id, kind="model_failure", actor=actor, turn=turn, reason_code=error)
+            tx.record(case_id, kind="model_failure", actor=actor, turn=turn, reason_code=error,
+                      **({"finish_reason": "length"} if truncated else {}))
             tx.end_turn(case_id, turn)
             if error == "CANCELLED":
                 terminate(tx, case_id, owner, error)
             elif time() >= limits["deadline"]:
                 terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
+            elif truncated and error == "INVALID_MODEL_OUTPUT" and not correcting:
+                sequence = tx.record(
+                    case_id, kind="retry", actor=actor, turn=turn, reason_code="OUTPUT_TRUNCATED",
+                    guidance=(
+                        "Your previous response reached the output limit without completing "
+                        "an actionable response.\n\n"
+                        "Use the available evidence to select a concise next action. Preserve unresolved "
+                        "questions instead of repeating the entire analysis."
+                    ),
+                )
+                tx.enqueue(case_id, actor, sequence)
             elif error == "PROVIDER_ERROR" and retry and retry(tx, case_id, actor, error):
                 tx.record(case_id, kind="retry", actor=actor, turn=turn, reason_code=error)
             else:

@@ -96,6 +96,7 @@ async def run(
             raise
         if actions is None:
             return httpx.Response(503, json={"error": {"message": "offline fault"}})
+        reason = finish_reason(ctx) if callable(finish_reason) else finish_reason
         content = actions if isinstance(actions, str) else None
         calls = [
             {"id": f"call-{index}", "type": "function",
@@ -105,7 +106,7 @@ async def run(
         return httpx.Response(200, json={
             "id": "response", "model": "offline", "object": "chat.completion", "created": 1,
             "choices": [{
-                "index": 0, "finish_reason": "stop" if content is not None else finish_reason,
+                "index": 0, "finish_reason": "stop" if content is not None else reason,
                 "message": {"role": "assistant", "content": content, "tool_calls": calls},
             }],
             "usage": {"prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10},
@@ -433,15 +434,68 @@ async def test_t34_later_case_does_not_reuse_private_history(store):
             assert tx.budget(case)[1].used[CALL] == 2
 
 
-async def test_t15_truncation_never_dispatches_native_actions(store):
+@pytest.mark.parametrize("calls,reason", [(1, "BUDGET_EXHAUSTED"), (3, "INVALID_MODEL_OUTPUT")])
+async def test_t15_truncation_never_dispatches_native_actions(store, calls, reason):
     async def respond(ctx, n, wire):
         return [ask()]
 
-    result, _ = await run(store, respond, finish_reason="length")
-    assert result["reason_code"] == "INVALID_MODEL_OUTPUT"
+    result, wires = await run(store, respond, finish_reason="length", calls=calls)
+    assert result["reason_code"] == reason and len(wires) == min(calls, 2)
     with store.transaction(write=False) as tx:
-        assert not journal_messages(tx, "REQUEST")
-        assert tx.budget(CASE)[1].used[CALL] == 1
+        assert not journal_messages(tx, "REQUEST") and not tx.history(CASE, "origin")
+        assert tx.budget(CASE)[1].used[CALL] == len(wires)
+        assert tx.budget(CASE)[1].used[TOKEN] == 10 * len(wires)
+        events = tx.diagnosis_events(CASE)
+        assert sum(e["kind"] == "retry" for e in events) == 1
+        assert sum(e.get("finish_reason") == "length" for e in events) == len(wires)
+
+
+@pytest.mark.parametrize("second_length", [False, True])
+async def test_output_correction_survives_restart_ahead_of_backlog(store, monkeypatch, second_length):
+    first = []
+
+    async def initial(ctx, n, wire):
+        if ctx["capability"] == "origin":
+            return [ask(content=f"Record {i}") for i in range(3)] + [WAIT]
+        first.extend(inbound(ctx))
+        return [report(first[0], "Incomplete output")]
+
+    original = loop._turn
+
+    async def interrupt(*args, **kwargs):
+        await original(*args, **kwargs)
+        if first:
+            raise RuntimeError("after truncation")
+
+    def reason(ctx):
+        return "length" if ctx["capability"] == "worker" else "tool_calls"
+
+    with monkeypatch.context() as fault:
+        fault.setattr(loop, "_turn", interrupt)
+        with pytest.raises(RuntimeError, match="after truncation"):
+            await run(store, initial, finish_reason=reason, limits={"inbox_capacity": 1})
+
+    async def resume(ctx, n, wire):
+        if ctx["capability"] == "origin":
+            return [WAIT]
+        [event] = ctx["events"]
+        if n == 1:
+            assert event["system"]["reason_code"] == "OUTPUT_TRUNCATED"
+            assert ctx["backlog"] == 2 and ctx["inbound"] == first
+        else:
+            assert event["message"]["content"] == f"Record {n - 1}"
+        return [report(ctx["inbound"][0]), WAIT]
+
+    reopened = SQLiteDomainStore(store.path)
+    _, wires = await run(reopened, resume, recover=True,
+                         finish_reason=reason if second_length else "tool_calls")
+    assert sum(w["capability"] == "worker" for w in wires) == (1 if second_length else 3)
+    with reopened.transaction(write=False) as tx:
+        assert not tx.relations(CASE)
+        assert sum(e["kind"] == "retry" for e in tx.diagnosis_events(CASE)) == 1
+        answers = journal_messages(tx, "REPORT")
+        assert len(answers) == (0 if second_length else 3)
+        assert all(m["content"] == "Reviewed." for m in answers)
 
 
 async def test_t04_inbox_capacity_keeps_unconfirmed_backlog_in_commit_order(store):

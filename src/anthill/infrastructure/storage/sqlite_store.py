@@ -659,7 +659,10 @@ class DomainTransaction:
         return [(r["sequence"], loads(r["payload"])) for r in self._db.execute(
             """SELECT i.sequence,e.payload FROM inbox i JOIN diagnosis_events e
                USING(case_id,sequence) WHERE i.case_id=? AND i.recipient=?
-               AND i.confirmed IS NULL ORDER BY i.sequence""", (case_id, actor),
+               AND i.confirmed IS NULL
+               ORDER BY (json_extract(e.payload,'$.kind')='retry'
+                         AND json_extract(e.payload,'$.reason_code')='OUTPUT_TRUNCATED') DESC,
+                        i.sequence""", (case_id, actor),
         )]
 
     def confirmed(self, case_id: str, actor: str) -> list[tuple[int, dict]]:

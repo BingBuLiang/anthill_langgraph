@@ -72,12 +72,58 @@ async def test_incomplete_tool_response_is_never_executed(tmp_path, monkeypatch,
         wire_reply=wire_reply,
     )
     assert result.status == CaseStatus.STOPPED
-    expected_calls = 2 if finish_reason == "stop" else 1
+    expected_calls = 2 if finish_reason in {"stop", "length"} else 1
     assert len(wires) == expected_calls
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 0 and len(tx.instances(CASE)) == 1
         assert not [e for e in tx.diagnosis_events(CASE) if e["kind"] == "action"]
         assert tx.budget(CASE)[1].used[BudgetResource.LLM_CALL] == expected_calls
+
+
+async def test_length_correction_preserves_limits_and_never_replays_partial_calls(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "length.db")
+    submitted = []
+
+    def wire_reply(ctx, payload):
+        if len(submitted) == 1:
+            choice = payload["choices"][0]
+            choice["finish_reason"] = "length"
+            choice["message"]["content"] = "Truncated output must not enter history."
+            payload["usage"].update(completion_tokens=6000, total_tokens=6020)
+
+    def respond(ctx):
+        n = len(submitted)
+        if n == 1:
+            return [HANDOFF]
+        if n == 2:
+            [notice] = ctx["events"]
+            assert notice["system"]["guidance"] == (
+                "Your previous response reached the output limit without completing an actionable response.\n\n"
+                "Use the available evidence to select a concise next action. Preserve unresolved "
+                "questions instead of repeating the entire analysis."
+            )
+            assert [m["role"] for m in submitted[-1]["messages"]] == ["system", "user"]
+            return [("query_topology", {"mode": "LIST_DEVICES"})]
+        assert not any(e.get("system", {}).get("kind") == "retry" for e in ctx["events"])
+        if n == 3:
+            return [HANDOFF]
+        return [ABSTAIN] if n == 4 else [finish(ctx["workbench"]["feedback"])]
+
+    result, wires = await diagnose(store, monkeypatch, respond, root=SCOPING, wire_reply=wire_reply,
+                                   submitted=submitted)
+    assert result.status == CaseStatus.ABSTAINED
+    assert [w["capability"] for w in wires] == [SCOPING] * 3 + [GDA] * 2
+    assert all(w["max_tokens"] == 6000 for w in submitted)
+    assert "Truncated output must not enter history." not in str(submitted)
+    with SQLiteDomainStore(store.path).transaction(write=False) as tx:
+        log = tx.diagnosis_events(CASE)
+        [failure] = [e for e in log if e["kind"] == "model_failure"]
+        assert failure["finish_reason"] == "length" and tx.handoff_count(CASE) == 1
+        assert tx.turn(CASE, failure["turn"])[1:] == (None, True)
+        assert not tx.actions(CASE, failure["turn"])
+        ledger = tx.budget(CASE)[1]
+        assert ledger.used[BudgetResource.LLM_CALL] == 5
+        assert ledger.used[BudgetResource.LLM_TOKEN] == 6020 + 4 * 25
 
 
 async def test_scoping_confirms_tool_echo_before_duplicate_tool_id_rejection(tmp_path, monkeypatch):

@@ -46,7 +46,12 @@ async def test_nested_actual_requests_return_to_their_caller_not_the_root(
                 assert found["message"]["content"] == NOTE
             return [("report", {"request_id": request,
                                 "content": "No independent factual conclusion."}), WAIT]
-        assert cap == LEAF and ctx["events"][0]["message"]["sender"] == HVA
+        assert cap == LEAF
+        if counts[cap] == 1:
+            assert ctx["events"][0]["message"]["sender"] == HVA
+        else:
+            assert truncated and counts[cap] == 2
+            assert ctx["events"][0]["system"]["reason_code"] == "OUTPUT_TRUNCATED"
         return [("report", {"request_id": request, "content": NOTE}), WAIT]
 
     _, wires = await diagnose(store, monkeypatch, respond, wire_reply=wire_reply)
