@@ -46,8 +46,6 @@ def inspect_topology(
             ) if path.related_route_segments else (
                 "Positive scoped RIB candidates, not a forwarding path or negative lookup."
             )
-        elif query.path_query.kind.value.startswith("DATA_"):
-            interpretation = "This data-plane query mode is not implemented; no structural fallback."
         elif path.completeness == "COMPLETE":
             interpretation = "This query found a structural path. Forwarding requires separate evidence."
         elif any(chain.reaches_target for chain in path.paths):
@@ -166,7 +164,7 @@ def inspect_topology(
         offset=offset, edge_ref=edge_ref,
     )
     more = (
-        bool(rows and any((rows[0].omitted_sources, rows[0].omitted_conflicts, rows[0].omitted_compositions)))
+        bool(rows and any((rows[0].omitted_sources, rows[0].omitted_conflicts)))
         if query.relation_ref else len(rows) > 12
     )
     page_size = 4 if query.relation_ref else 12
@@ -202,7 +200,7 @@ def topology_content_keys(details: dict) -> set[tuple]:
             row[name]
         ) for name in (
             "object", "source_object", "target_object", "relation_type", "open_semantics", "attributes",
-            "conflicting_relation_refs", "compositions", "resolution", "reported_target",
+            "conflicting_relation_refs", "resolution", "reported_target",
         ) if name in row}, sort_keys=True))
         for row in rows
     }

@@ -370,37 +370,12 @@ class TopologyProducer(StrictModel):
     index: int = Field(ge=0, le=3)
 
 
-class TopologyValidation(StrictModel):
-    """Bounded scope of a rule actually exercised by the Host."""
-
-    rule: str = Field(min_length=1, max_length=80, pattern=r"^[a-z][a-z0-9_:.-]*$")
-    fields: tuple[str, ...] = Field(min_length=1, max_length=12)
-    locators: tuple[str, ...] = Field(min_length=1, max_length=8)
-
-    @model_validator(mode="after")
-    def bounded_ranges(self) -> Self:
-        if len(set(self.fields)) != len(self.fields) or any(
-            not fullmatch(r"[a-z][a-z0-9_:.]{0,63}", field) for field in self.fields
-        ):
-            raise ValueError("invalid topology validation fields")
-        if len(set(self.locators)) != len(self.locators):
-            raise ValueError("duplicate validation locators")
-        for locator in self.locators:
-            match = fullmatch(
-                r"cli-topology-v1:obs:[^:\s]+:[a-f0-9]{64}:(\d{1,8}):(\d{1,8})", locator,
-            )
-            if match is None or int(match[1]) >= int(match[2]):
-                raise ValueError("topology validation requires exact source ranges")
-        return self
-
-
 class TopologySource(StrictModel):
-    """Actual origin/material plus independent optional Host validation."""
+    """Actual source material and optional reference to the Agent action."""
 
     origin: RelationOrigin
     refs: tuple[str, ...] = Field(min_length=1)
     producer: TopologyProducer | None = None
-    validation: TopologyValidation | None = None
 
     @model_validator(mode="after")
     def distinct_refs(self) -> Self:
@@ -408,8 +383,6 @@ class TopologySource(StrictModel):
             raise ValueError("topology source references must be unique and non-blank")
         if self.producer is not None and self.origin is not RelationOrigin.AGENT_PROPOSED:
             raise ValueError("assertion producer must preserve Agent origin")
-        if self.validation is not None and self.producer is None:
-            raise ValueError("scoped validation requires an actual assertion producer")
         return self
 
     @model_serializer(mode="wrap")
@@ -417,8 +390,6 @@ class TopologySource(StrictModel):
         result = serialize(self)
         if self.producer is None:
             result.pop("producer", None)
-        if self.validation is None:
-            result.pop("validation", None)
         return result
 
 
@@ -537,18 +508,3 @@ class RelationInput(StrictModel):
     def valid_endpoints(self) -> Self:
         require_relation_endpoints(self.relation_type, self.source_object, self.target_object)
         return self
-
-
-class PremiseStatus(StrEnum):
-    SATISFIED = "SATISFIED"
-    REFUTED = "REFUTED"
-    UNKNOWN = "UNKNOWN"
-
-
-class RelationPremise(StrictModel):
-    requirement: str
-    status: PremiseStatus
-    reason: str | None = None
-    observation_refs: tuple[str, ...] = ()
-    relation_refs: tuple[str, ...] = ()
-    evidence_refs: tuple[str, ...] = ()

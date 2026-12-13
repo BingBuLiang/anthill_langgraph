@@ -8,9 +8,7 @@ from anthill.topology.relations import (
     RELATION_SPECS,
     EndpointRef,
     OpenTopologyRelation,
-    PremiseStatus,
     RelationOrigin,
-    RelationPremise,
     TopologyObjectRef,
     TopologyRelationType,
     TopologySource,
@@ -25,24 +23,6 @@ class RelationApplicability(StrEnum):
     INVALIDATED = "INVALIDATED"
 
 
-class RelationComposition(StrictModel):
-    kind: Literal["RECIPROCAL_LLDP_REPORTS", "BGP_ROUTE_MAP_PREFIX_LIST_REFERENCE"]
-    supporting_relation_refs: tuple[str, ...]
-    required_premises: tuple[RelationPremise, ...]
-    prefix_list: str | None = None
-    route_map_sequence: int | None = None
-
-    unmet_premises: tuple[RelationPremise, ...] = ()
-
-    @model_validator(mode="after")
-    def project_unmet_premises(self) -> Self:
-        object.__setattr__(self, "unmet_premises", tuple(
-            premise for premise in self.required_premises
-            if premise.status is not PremiseStatus.SATISFIED
-        ))
-        return self
-
-
 class TopologySupport(StrictModel):
     edge_ref: str
     origin: RelationOrigin
@@ -53,8 +33,6 @@ class TopologySupport(StrictModel):
     alias_refs: tuple[str, ...] = ()
     declared_source_refs: tuple[str, ...] = ()
     material_refs: tuple[str, ...] = ()
-    validation_rule: str | None = None
-    validated_fields: tuple[str, ...] = ()
 
 
 class TopologyEdgeDetail(StrictModel):
@@ -74,8 +52,6 @@ class TopologyEdgeDetail(StrictModel):
     omitted_sources: int = 0
     conflicting_relation_refs: tuple[str, ...] = ()
     omitted_conflicts: int = 0
-    compositions: tuple[RelationComposition, ...] = ()
-    omitted_compositions: int = 0
 
     @model_validator(mode="after")
     def tagged_semantics(self) -> Self:

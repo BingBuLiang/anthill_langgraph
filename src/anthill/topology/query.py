@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from ipaddress import ip_address, ip_interface
@@ -15,7 +15,7 @@ from pydantic import JsonValue
 
 from anthill.network.object_ref import ObjectRef
 from anthill.evidence.epochs import ContextEpochs
-from anthill.evidence.status import CoverageCompleteness, EvidenceOrigin, ObservationStatus
+from anthill.evidence.status import EvidenceOrigin, ObservationStatus
 from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation
 from anthill.network.errors import UnsupportedCapability
@@ -26,12 +26,10 @@ from anthill.topology.relations import (
     NetworkRelationType,
     ObjectFingerprint,
     OpenTopologyRelation,
-    PremiseStatus,
     RELATION_SPECS,
     ReferenceAddressMatch,
     ReferenceAssociations,
     RelationOrigin,
-    RelationPremise,
     RelationSemanticKey,
     RouteNextHopRef,
     TopologyNode,
@@ -43,7 +41,6 @@ from anthill.topology.relations import (
 )
 from anthill.topology.details import (
     RelationApplicability,
-    RelationComposition,
     TopologyEdgeDetail,
     TopologySupport,
 )
@@ -57,7 +54,7 @@ from anthill.evidence.interpreter import RAW_CLI_PARSER_VERSION
 from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind, source_observation_ids
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.derivation import policy_binding_relation
-from anthill.network.frr import READ_DEVICE_CONFIG, READ_LLDP_NEIGHBORS
+from anthill.network.frr import READ_LLDP_NEIGHBORS
 from anthill.network.cli_topology import SOURCE_PREFIX, source_locator
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT, vrp_evidence_fact, vrp_facts
 
@@ -183,7 +180,7 @@ class ReferenceAssociationView:
 
 @dataclass(frozen=True, slots=True)
 class TopologySelection:
-    """One authorized query of the current graph, including transient premises."""
+    """One authorized query of the current graph, with source and applicability checks."""
 
     edges: tuple[EdgeQuery, ...]
     nodes: tuple[TopologyNode, ...] = ()
@@ -246,8 +243,8 @@ class TopologySelection:
         for edge in self.edges:
             current = tuple(row for row in edge.rows if row.source.applicability is CURRENT)
             if current:
-                basis[edge.summary.id] = edge_detail(current, (), ()).model_dump(
-                    mode="json", exclude={"id", "conflicting_relation_refs", "compositions"},
+                basis[edge.summary.id] = edge_detail(current, ()).model_dump(
+                    mode="json", exclude={"id", "conflicting_relation_refs"},
                 )
         return basis
 
@@ -313,7 +310,7 @@ class TopologySelection:
                 ref.next_hop == wanted and (device is None or device == ref.observer)
                 and (routing_context is None or routing_context == ref.routing_context)
             ):
-                matches.append(edge_detail(current, (), ()))
+                matches.append(edge_detail(current, ()))
         return matches
 
     def select_edges(
@@ -357,13 +354,13 @@ class TopologySelection:
         return tuple(
             edge_detail(
                 tuple(row for row in edge.rows if row.source.applicability is CURRENT),
-                edge.summary.conflicting_relation_refs, edge.summary.compositions,
+                edge.summary.conflicting_relation_refs,
                 offset=offset if edge_ref else 0,
             )
             for edge in islice(matches_in_scope, *bounds)
             if not edge_ref or offset == 0 or offset < max(
                 sum(row.source.applicability is CURRENT for row in edge.rows),
-                len(edge.summary.conflicting_relation_refs), len(edge.summary.compositions),
+                len(edge.summary.conflicting_relation_refs),
             )
         )
 
@@ -645,11 +642,6 @@ def select_topology(
         if matched is None:
             return None
         evidence, roots = matched
-        if material.validation is not None and (
-            raw_material is None
-            or any(raw_material(locator) not in roots for locator in material.validation.locators)
-        ):
-            return None
         root = by_observation.get(roots[0]) if len(roots) == 1 else None
         anchor = evidence[0].version if evidence else material_anchor(root) if root else None
         status, reasons = lifecycle(
@@ -699,11 +691,7 @@ def select_topology(
                 declared_source_refs=material.refs if material.origin in (
                     RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED,
                 ) else (),
-                material_refs=tuple(dict.fromkeys((
-                    *material.refs, *(material.validation.locators if material.validation else ()),
-                ))),
-                validation_rule=material.validation.rule if material.validation else None,
-                validated_fields=material.validation.fields if material.validation else (),
+                material_refs=material.refs,
             )
             rows.append(EdgeUse(
                 source, (edge.semantic_relation, object_fingerprint(left), object_fingerprint(right)),
@@ -747,32 +735,6 @@ def select_topology(
         ))
     rows = resolved_rows
 
-    usable_evidence = (
-        row
-        for row in active.values()
-        if row.capability == READ_DEVICE_CONFIG
-        and row.fact.get("kind") in ("route_map_sequence", "prefix_list")
-        and (
-            permits is None
-            or ((root := by_observation.get(row.observation_id)) is not None and permits(root))
-        )
-        and evidence_status(row, config_only=True)[0] is CURRENT
-    )
-    reverse_reads: dict[str, list[ObservationRecord]] = defaultdict(list)
-    for observation in by_observation.values():
-        if observation.operation == READ_LLDP_NEIGHBORS and (not permits or permits(observation)):
-            reverse_reads[observation.device.upper()].append(observation)
-    lldp_evidence: dict[str, list[EvidenceRecord]] = defaultdict(list)
-    for record in active.values():
-        if (
-            record.capability == READ_LLDP_NEIGHBORS
-            and evidence_status(
-                record,
-                config_only=False,
-            )[0]
-            is CURRENT
-        ):
-            lldp_evidence[record.observation_id].append(record)
     nodes = []
     address_observations = {}
     for node in topology.nodes.values():
@@ -788,7 +750,7 @@ def select_topology(
                 "attributes": attributes, "sources": sources, "attribute_sources": attribute_sources,
             }))
     return TopologySelection(
-        _organize(rows, usable_evidence, reverse_reads, lldp_evidence), tuple(nodes),
+        _organize(rows), tuple(nodes),
         {key: tuple(sorted(roots)) for key, roots in address_observations.items()},
     )
 
@@ -861,19 +823,11 @@ def _joint(
     bundle = (*left.evidence, *right.evidence)
     if not left.evidence or not right.evidence:
         return False
-    if kind is JointEvidenceKind.CROSS_DEVICE_TRANSIENT and (
-        any(row.version.version_scope is None for row in bundle)
-        or len({row.version.version_scope for row in bundle}) != 2
-    ):
-        return False
     return assess_bundle_compatibility(bundle, kind=kind) is EvidenceApplicability.APPLICABLE
 
 
 def _organize(
     rows: Sequence[EdgeUse],
-    config_evidence: Iterable[EvidenceRecord],
-    reverse_reads: dict[str, list[ObservationRecord]],
-    lldp_evidence: dict[str, list[EvidenceRecord]],
 ) -> tuple[EdgeQuery, ...]:
     endpoint_keys: dict[str, set[RelationSemanticKey]] = defaultdict(set)
     trusted_endpoint_keys: dict[str, set[RelationSemanticKey]] = defaultdict(set)
@@ -902,19 +856,14 @@ def _organize(
         return row
 
     rows = tuple(qualify_identity(row) for row in rows)
-    by_key: dict[RelationSemanticKey, list[EdgeUse]] = defaultdict(list)
     bindings: dict[tuple[str, ...], list[EdgeUse]] = defaultdict(list)
     physical_endpoints: dict[ObjectFingerprint, list[EdgeUse]] = defaultdict(list)
     for row in rows:
-        by_key[row.key].append(row)
         if row.key[0] == NetworkRelationType.PHYSICAL_LINK.value and row.source.applicability is CURRENT:
             for endpoint in row.key[1:]:
                 physical_endpoints[endpoint].append(row)
         if row.trusted and (slot := _binding_slot(row)) is not None:
             bindings[slot].append(row)
-    config: dict[str, list[EvidenceRecord]] = defaultdict(list)
-    for evidence in config_evidence:
-        config[evidence.observation_id].append(evidence)
     groups: list[EdgeQuery] = []
     by_edge: dict[str, list[EdgeUse]] = defaultdict(list)
     for row in rows:
@@ -939,16 +888,7 @@ def _organize(
             if other.source.edge_ref != row.source.edge_ref
         )
         conflicts = tuple(dict.fromkeys(row.source.edge_ref for row in alternatives))
-        compositions = _compositions(
-            key,
-            trusted,
-            by_key,
-            config,
-            conflicts,
-            reverse_reads,
-            lldp_evidence,
-        )
-        groups.append(EdgeQuery(edge_detail(members, conflicts, compositions, limit=None), tuple(members)))
+        groups.append(EdgeQuery(edge_detail(members, conflicts, limit=None), tuple(members)))
     return tuple(groups)
 
 
@@ -980,241 +920,9 @@ def _is_trusted(
     return kind == NetworkRelationType.PHYSICAL_LINK.value
 
 
-def _compositions(
-    key: RelationSemanticKey,
-    trusted: Sequence[EdgeUse],
-    groups: dict[RelationSemanticKey, list[EdgeUse]],
-    config: dict[str, list[EvidenceRecord]],
-    conflicts: tuple[str, ...],
-    reverse_reads: dict[str, list[ObservationRecord]],
-    lldp_evidence: dict[str, list[EvidenceRecord]],
-) -> tuple[RelationComposition, ...]:
-    if not trusted:
-        return ()
-    if key[0] == LLDP.value:
-        opposite = groups.get((key[0], key[2], key[1]), ())
-        current = next(
-            (
-                (left, right)
-                for left in trusted
-                for right in opposite
-                if right.trusted
-                and _joint(left, right, JointEvidenceKind.CROSS_DEVICE_TRANSIENT)
-                and set(left.source.observation_refs).isdisjoint(right.source.observation_refs)
-            ),
-            None,
-        )
-        support = current or (trusted[0],)
-        refs = tuple(row.source.edge_ref for row in support)
-        return (
-            RelationComposition(
-                kind="RECIPROCAL_LLDP_REPORTS",
-                supporting_relation_refs=refs,
-                required_premises=(
-                    RelationPremise(
-                        requirement="Current report from the local interface",
-                        status=PremiseStatus.SATISFIED,
-                        relation_refs=refs[:1],
-                        observation_refs=support[0].source.observation_refs,
-                        evidence_refs=support[0].source.evidence_refs,
-                    ),
-                    _reverse_premise(support[0], current[1] if current else None, reverse_reads, lldp_evidence),
-                ),
-            ),
-        )
-    if key[0] != BINDING.value:
-        return ()
-    compositions = tuple(
-        {
-            (
-                composition.prefix_list,
-                composition.route_map_sequence,
-                composition.required_premises[0].status,
-            ): composition
-            for row in trusted
-            for composition in _config_compositions(row, config, conflicts)
-        }.values()
-    )
-
-    if compositions:
-        return compositions
-    binding_ref = trusted[0].source.edge_ref
-    return (
-        RelationComposition(
-            kind="BGP_ROUTE_MAP_PREFIX_LIST_REFERENCE",
-            supporting_relation_refs=(binding_ref,),
-            required_premises=(
-                RelationPremise(
-                    requirement="Uncontested explicit BGP policy binding",
-                    status=PremiseStatus.UNKNOWN if conflicts else PremiseStatus.SATISFIED,
-                    relation_refs=(binding_ref, *conflicts[:4]),
-                ),
-                RelationPremise(
-                    requirement="An explicit prefix-list reference in the bound policy snapshot",
-                    status=PremiseStatus.UNKNOWN,
-                    reason="CONFIG_REFERENCE_UNAVAILABLE",
-                ),
-            ),
-        ),
-    )
-
-
-def _reverse_premise(
-    local: EdgeUse,
-    reciprocal: EdgeUse | None,
-    reads: dict[str, list[ObservationRecord]],
-    evidence: dict[str, list[EvidenceRecord]],
-) -> RelationPremise:
-    reciprocal_refs = (reciprocal.source.edge_ref,) if reciprocal is not None else ()
-    requirement = "Reverse report with resolved endpoints and joint applicability"
-    target = local.right.identity
-    device, interface = target.get("device"), target.get("name")
-    reverse = reads.get(device or "", ())
-    if not device or not interface:
-        reason = "REVERSE_ENDPOINT_UNRESOLVED"
-    elif not reverse:
-        reason = "REVERSE_QUERY_NOT_OBSERVED"
-    elif all(row.status is not ObservationStatus.SUCCEEDED for row in reverse):
-        reason = "REVERSE_QUERY_FAILED"
-    else:
-        # Complete, jointly applicable tables can show absence of a report on a port.
-        # This premise measures the report coverage, not the underlying network link.
-        statuses: list[tuple[EvidenceRecord, bool]] = []
-        for observation in reverse:
-            for record in evidence.get(observation.observation_id, ()):
-                entries = record.fact.get("adjacencies")
-                if (
-                    record.coverage.completeness is CoverageCompleteness.COMPLETE
-                    and isinstance(entries, list)
-                    and all(isinstance(entry, dict) for entry in entries)
-                    and record.version.version_scope is not None
-                    and all(
-                        row.version.version_scope is not None
-                        and row.version.version_scope != record.version.version_scope
-                        for row in local.evidence
-                    )
-                    and assess_bundle_compatibility(
-                        (*local.evidence, record),
-                        kind=JointEvidenceKind.CROSS_DEVICE_TRANSIENT,
-                    )
-                    is EvidenceApplicability.APPLICABLE
-                ):
-                    statuses.append(
-                        (
-                            record,
-                            any(entry.get("local_interface") == interface for entry in entries),
-                        )
-                    )
-        absent = next((record for record, listed in statuses if not listed), None)
-        present = any(listed for _, listed in statuses)
-        if absent is not None:
-            contested = bool(reciprocal_refs) or present
-            return RelationPremise(
-                requirement=requirement,
-                status=PremiseStatus.UNKNOWN if contested else PremiseStatus.REFUTED,
-                reason=(
-                    "REVERSE_TABLE_REPORTS_CONFLICT"
-                    if contested
-                    else "REVERSE_INTERFACE_NOT_LISTED_IN_APPLICABLE_TABLE"
-                ),
-                relation_refs=reciprocal_refs,
-                observation_refs=(absent.observation_id,),
-                evidence_refs=(absent.evidence_id,),
-            )
-        if reciprocal is not None:
-            return RelationPremise(
-                requirement=requirement,
-                status=PremiseStatus.SATISFIED,
-                relation_refs=reciprocal_refs,
-                observation_refs=reciprocal.source.observation_refs,
-                evidence_refs=reciprocal.source.evidence_refs,
-            )
-        reason = "REVERSE_SCOPE_TIME_OR_ENDPOINT_MATCH_UNCONFIRMED"
-    return RelationPremise(
-        requirement=requirement,
-        status=PremiseStatus.UNKNOWN,
-        reason=reason,
-        observation_refs=tuple(row.observation_id for row in reverse[-4:]),
-    )
-
-
-def _config_compositions(
-    binding: EdgeUse,
-    config: dict[str, list[EvidenceRecord]],
-    conflicts: tuple[str, ...],
-) -> Iterable[RelationComposition]:
-    for evidence in binding.evidence:
-        for sequence in config.get(evidence.observation_id, ()):
-            fact = sequence.fact
-            match = fact.get("match")
-            identity = binding.left.identity
-            if not (
-                fact.get("kind") == "route_map_sequence"
-                and sequence.origin is EvidenceOrigin.EXPLICIT_CONFIG
-                and sequence.source_span is not None
-                and fact.get("route_map") == identity.get("policy_name")
-                and all(
-                    fact.get(k) == identity.get(k) for k in ("device", "vrf", "afi_safi", "stage")
-                )
-                and isinstance(match, dict)
-                and match.get("kind") == "PREFIX_LIST_REF"
-                and isinstance(name := match.get("name"), str)
-                and isinstance(number := fact.get("sequence"), int)
-                and assess_bundle_compatibility(
-                    (evidence, sequence),
-                    kind=JointEvidenceKind.CONFIG_SNAPSHOT,
-                )
-                is EvidenceApplicability.APPLICABLE
-            ):
-                continue
-            refs = (binding.source.edge_ref,)
-            definition = next(
-                (
-                    row.evidence_id
-                    for row in config[evidence.observation_id]
-                    if row.fact.get("kind") == "prefix_list"
-                    and row.fact.get("name") == name
-                    and row.fact.get("device") == identity.get("device")
-                    and row.fact.get("afi_safi") == identity.get("afi_safi")
-                    and row.origin is EvidenceOrigin.EXPLICIT_CONFIG
-                    and row.source_span is not None
-                    and assess_bundle_compatibility(
-                        (evidence, sequence, row),
-                        kind=JointEvidenceKind.CONFIG_SNAPSHOT,
-                    )
-                    is EvidenceApplicability.APPLICABLE
-                ),
-                None,
-            )
-            yield RelationComposition(
-                kind="BGP_ROUTE_MAP_PREFIX_LIST_REFERENCE",
-                supporting_relation_refs=refs,
-                prefix_list=name,
-                route_map_sequence=number,
-                required_premises=(
-                    RelationPremise(
-                        requirement="Uncontested explicit BGP policy binding",
-                        status=PremiseStatus.UNKNOWN if conflicts else PremiseStatus.SATISFIED,
-                        relation_refs=(*refs, *conflicts[:4]),
-                    ),
-                    RelationPremise(
-                        requirement="Explicit route-map sequence references the prefix-list",
-                        status=PremiseStatus.SATISFIED,
-                        evidence_refs=(sequence.evidence_id,),
-                    ),
-                    RelationPremise(
-                        requirement="Prefix-list definition in the same configuration snapshot",
-                        status=PremiseStatus.SATISFIED if definition else PremiseStatus.UNKNOWN,
-                        evidence_refs=(definition,) if definition else (),
-                    ),
-                ),
-            )
-
-
 def edge_detail(
     rows: Sequence[EdgeUse],
     conflicts: tuple[str, ...],
-    compositions: tuple[RelationComposition, ...],
     *, offset: int = 0, limit: int | None = 4,
 ) -> TopologyEdgeDetail:
     ordered = sorted(rows, key=lambda row: (row.source.applicability is not CURRENT, not row.trusted))
@@ -1227,7 +935,7 @@ def edge_detail(
             else "UNRESOLVED" if isinstance(first.right, UnresolvedEndpoint)
             else "RESOLVED"
         )
-    stop = offset + limit if limit is not None else max(len(ordered), len(conflicts), len(compositions))
+    stop = offset + limit if limit is not None else max(len(ordered), len(conflicts))
     return TopologyEdgeDetail(
         id=first.source.edge_ref,
         relation_type="OPEN" if first.open_semantics is not None else first.key[0],
@@ -1251,6 +959,4 @@ def edge_detail(
         omitted_sources=max(0, len(ordered) - stop),
         conflicting_relation_refs=conflicts[offset:stop],
         omitted_conflicts=max(0, len(conflicts) - stop),
-        compositions=compositions[offset:stop],
-        omitted_compositions=max(0, len(compositions) - stop),
     )

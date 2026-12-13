@@ -10,7 +10,6 @@ from anthill.network.object_ref import ObjectRef
 from anthill.network.read_types import ObjectType
 from anthill.topology.relations import (
     RelationOrigin,
-    RelationPremise,
     RouteNextHopRef,
     UnresolvedRef,
 )
@@ -19,8 +18,6 @@ from anthill.topology.relations import (
 class PathKind(StrEnum):
     STRUCTURAL = "STRUCTURAL"
     ROUTE_CANDIDATE = "ROUTE_CANDIDATE"
-    DATA_DERIVED = "DATA_DERIVED"
-    DATA_OBSERVED = "DATA_OBSERVED"
 
 
 class PathQuery(StrictModel):
@@ -47,10 +44,6 @@ class PathQuery(StrictModel):
             return self
         if self.destination or self.routing_context:
             raise ValueError("destination and routing_context apply only to ROUTE_CANDIDATE")
-        if self.kind is not PathKind.STRUCTURAL:
-            if self.target_prefix_list or self.policy_stage:
-                raise ValueError("BGP policy selectors belong to STRUCTURAL")
-            return self
         if (self.target is None) == (self.target_prefix_list is None):
             raise PydanticCustomError(
                 "scoping_path_target_exclusive",
@@ -111,8 +104,6 @@ class PathHop(StrictModel):
     span_refs: tuple[str, ...] = ()
     observation_refs: tuple[str, ...] = ()
     alias_refs: tuple[str, ...] = ()
-    required_premises: tuple[RelationPremise, ...] = ()
-    corroboration_premises: tuple[RelationPremise, ...] = ()
 
 
 class StructuralPath(StrictModel):

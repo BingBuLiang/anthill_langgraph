@@ -40,8 +40,6 @@ def project_topology_material(view: dict, *, compact: bool = True) -> None:
         result = {"origin": source["origin"]}
         if keep_refs and "refs" in source:
             result["refs"] = source["refs"]
-        if scoped := source.get("validation"):
-            result["validation"] = {"rule": scoped["rule"], "fields": scoped["fields"]}
         return result
 
     rows = (*view.get("nodes", ()), *view.get("edges", ()), view.get("node"))
@@ -55,7 +53,7 @@ def project_topology_material(view: dict, *, compact: bool = True) -> None:
         else:
             row.pop("open_semantics", None)
         # Detailed query projection keeps the established ref fields. The new
-        # private producer and exact validation locators never leave the Host.
+        # private producer never leaves the Host.
         keep_refs = not compact or view.get("mode") == "FIND_ADDRESS"
         attributes = (row.get("attribute_sources", {}) if keep_refs
                       else row.pop("attribute_sources", {}))
@@ -67,7 +65,7 @@ def project_topology_material(view: dict, *, compact: bool = True) -> None:
                 (bounded_support(source, keep_refs=True) if "refs" in source else {
                     **source, "material_refs": [ref for ref in source["material_refs"]
                                                  if not ref.startswith("cli-topology-v1:")],
-                }) if source.get("validation") or source.get("producer") or source.get("validation_rule")
+                }) if source.get("producer")
                 else source
                 for source in sources
             ]
@@ -88,13 +86,6 @@ def project_topology_material(view: dict, *, compact: bool = True) -> None:
             captures = sorted({ref for source in sources for ref in source.get("observation_refs", ())})
             if captures:
                 row["source_captures"] = captures
-        scoped = [
-            {"origin": source["origin"], "rule": source["validation_rule"],
-             "fields": source["validated_fields"]}
-            for source in sources if source.get("validation_rule")
-        ]
-        if scoped:
-            row["source_validation"] = scoped
         if any("UNQUALIFIED_IDENTITY_CONFLICT" in source.get("reasons", ()) for source in sources):
             row["source_limits"] = ["UNQUALIFIED_IDENTITY_CONFLICT"]
 

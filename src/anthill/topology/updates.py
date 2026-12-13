@@ -171,7 +171,6 @@ def validate_structural_assertion(item: JsonValue) -> StructuralAssertion:
 type StructuralAssertionStatus = Literal[
     "WRITTEN",
     "ALREADY_EXISTS",
-    "PARTIAL",
     "AMBIGUOUS_SUBJECT",
     "INSUFFICIENT_BASIS",
     "INVALID_RELATION",
@@ -186,28 +185,7 @@ type StructuralAssertionStatus = Literal[
 type StructuralChange = Literal["STRUCTURE", "ATTRIBUTES", "SOURCE"]
 
 
-type StructuralAssurance = Literal["DETERMINISTIC", "GROUNDED_INTERPRETATION"]
-
-
 type StructuralAggregateStatus = Literal["COMPLETED", "PARTIAL", "REJECTED", "STOPPED"]
-
-
-class StructuralAssertionPart(_AssertionModel):
-    fact: Literal["LOCAL_RIB", "REMOTE_ADDRESS", "INTERFACE_ADDRESS", "INTERFACE_STATE",
-                  "INTERFACE_MAC", "VRRP_INSTANCE"]
-    outcome: Literal["WRITTEN", "ALREADY_EXISTS", "REJECTED"]
-    code: _Code | None = None
-    basis_indices: list[Annotated[int, Field(ge=0, lt=8)]] | None = Field(default=None, max_length=8)
-
-    @model_validator(mode="after")
-    def check_part(self) -> Self:
-        if (self.outcome == "REJECTED") != bool(self.code):
-            raise ValueError("Only rejected facts carry a rejection code.")
-        if self.basis_indices and (
-            self.outcome == "REJECTED" or self.basis_indices != sorted(set(self.basis_indices))
-        ):
-            raise ValueError("Accepted fact basis positions must be unique and ordered.")
-        return self
 
 
 class StructuralAssertionOutcome(_AssertionModel):
@@ -217,28 +195,16 @@ class StructuralAssertionOutcome(_AssertionModel):
     outcome: StructuralAssertionStatus
     refs: Annotated[list[_Identifier], Field(min_length=1, max_length=3)] | None = None
     changes: Annotated[list[StructuralChange], Field(min_length=1, max_length=3)] | None = None
-    assurance: StructuralAssurance | None = None
     code: _Code | None = None
     field_path: _FieldPath | None = None
     detail: _Text | None = None
     basis_indices: (
         Annotated[list[Annotated[int, Field(ge=0, lt=8)]], Field(min_length=1, max_length=8)] | None
     ) = None
-    parts: list[StructuralAssertionPart] | None = Field(default=None, min_length=1, max_length=4)
 
     @model_validator(mode="after")
     def check_record(self) -> Self:
-        if (self.outcome == "PARTIAL") != bool(self.parts):
-            raise ValueError("Only PARTIAL records carry fact-level results.")
-        if self.parts and (
-            not any(part.outcome != "REJECTED" for part in self.parts)
-            or len({part.fact for part in self.parts}) != len(self.parts)
-            or self.code is None
-        ):
-            raise ValueError("A partial result needs accepted facts and the original rejection.")
-        written = self.outcome == "WRITTEN" or any(
-            part.outcome == "WRITTEN" for part in self.parts or ()
-        )
+        written = self.outcome == "WRITTEN"
         if written != bool(self.changes):
             raise ValueError("Only actual writes may carry changes.")
         if self.basis_indices is not None and self.basis_indices != sorted(set(self.basis_indices)):
@@ -262,7 +228,7 @@ class _StructuralAssertionResult(_AssertionModel):
             "STOPPED"
             if halted
             else "REJECTED"
-            if not successes and not any(row.outcome == "PARTIAL" for row in self.results)
+            if not successes
             else "COMPLETED"
             if successes == len(self.results)
             else "PARTIAL"

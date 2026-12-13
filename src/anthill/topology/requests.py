@@ -11,7 +11,7 @@ class QueryTopologyAction(StrictModel):
     """Look up committed or reported structural knowledge within the current scope."""
     operation: Literal["query_topology"] = "query_topology"
     mode: Literal[
-        "LIST_DEVICES", "LIST_COMMANDS", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES",
+        "LIST_DEVICES", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES",
         "FIND_PATH", "GET_RELATION_DETAIL", "GET_NODE", "FIND_ADDRESS",
     ]
     device: str | None = Field(default=None, max_length=120)
@@ -43,8 +43,6 @@ class QueryTopologyAction(StrictModel):
                 "Supply path_query for FIND_PATH. Omit it for other modes.",
                 {"field": "path_query"},
             )
-        if self.mode == "LIST_COMMANDS" and (not self.device or self.relation_type):
-            raise ValueError("Supply an exact device for LIST_COMMANDS; omit relation_type.")
         if self.mode == "GET_NEIGHBORS" and not self.device:
             raise PydanticCustomError(
                 "evidence_topology_neighbor_selector",

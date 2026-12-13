@@ -58,7 +58,7 @@ def bind_initial_topology(
         def bind_support(support: list[dict]) -> bool:
             refs = [
                 ref for source in support
-                for ref in (*source["refs"], *(source.get("validation") or {}).get("locators", ()))
+                for ref in source["refs"]
             ]
             bound = [bind_source(ref) for ref in refs]
             return bool(bound) and all(bound)
