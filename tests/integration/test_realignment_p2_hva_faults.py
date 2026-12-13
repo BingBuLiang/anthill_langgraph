@@ -150,9 +150,10 @@ async def test_hva_fact_survives_real_receipt_or_outcome_failure(tmp_path, monke
         assert len(written) == 1
         assert calls_of(written[0]["payload"]) == [_observe(SEED), _observe(SEED)]
         assert json.loads(issue["payload"]["content"])["observation_id"] == observed.observation_id
-        [report] = events(result, "verification_report")
+        assert not events(result, "verification_report")
+        [report] = events(result, "verification_interrupted")
         assert report["stop_reason"] == "VERIFICATION_INTERACTION_ARCHIVE_FAILED"
-        assert not report.get("report_ref") and not report["agent_reported"]
+        assert not report.get("report_ref") and report["primitive"] == "STATUS"
         assert report["investigation"]["physical_reads"] == 1
         assert report["investigation"]["resource_usage"]["NETWORK_READ"] == 1
         assert report["investigation"]["resource_usage"]["LLM_CALL"] == 1

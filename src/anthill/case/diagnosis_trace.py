@@ -198,18 +198,18 @@ def recover_verification_tasks(
             if kind == "verification_started":
                 task["state"] = "INTERRUPTED"
                 task["started"] = True
+            elif kind == "verification_status":
+                task.update(state="BLOCKED", interruption=payload["stop_reason"])
             elif kind == "verification_interrupted":
                 task.update(state="INTERRUPTED", interruption=payload.get("reason_code"))
-            elif kind == "verification_report":
-                task.update(
-                    state="BLOCKED" if payload.get("execution_outcome") == "BLOCKED" else "REPORTED",
-                    assignment_ref=ref, report=payload,
-                )
+            elif kind == "verification_report" and payload.get("agent_reported") and payload.get("report_ref"):
+                task.update(state="REPORTED", assignment_ref=ref, report=payload)
             elif kind == "verification_report_delivered":
                 task.setdefault("delivery_invocations", []).append(payload.get("invocation"))
                 delivered.add(request_ref)
             elif kind == "verification_status_delivered":
                 task.setdefault("status_delivery_invocations", []).append(payload.get("invocation"))
+                delivered.add(request_ref)
 
     current_reports = {
         row["request_ref"] for row in (projection or {}).get("verification_reports", ())

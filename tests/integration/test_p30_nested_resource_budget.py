@@ -125,10 +125,12 @@ async def test_hva_nested_child_accounts_against_actual_parent(
     if read_cap == 0:
         assert not events(result, "verification_assignment") and not wires["directed"] and not wires["hva"]
         [unavailable] = events(result, "verification_status_delivered")
-        [status] = events(result, "verification_report_available")
-        assert status["primitive"] == "STATUS" and status["report_ref"] is None
+        [status] = events(result, "verification_status")
+        assert status["primitive"] == "STATUS" and "report_ref" not in status
         assert status["stop_reason"] == "NO_AUTHORIZED_VERIFICATION_PATH"
-        assert unavailable["assignment_ref"] == status["assignment_ref"]
+        assert "assignment_ref" not in unavailable and "assignment_ref" not in status
+        assert unavailable["request_ref"] == status["request_ref"]
+        assert not events(result, "verification_report")
         assert "NO_AUTHORIZED_VERIFICATION_PATH" in json.dumps(wires["gda"][-1])
         with store.transaction(write=False) as tx:
             _, ledger = tx.budget(result.case_id, "VERIFICATION")

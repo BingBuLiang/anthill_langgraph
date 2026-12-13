@@ -130,11 +130,12 @@ async def test_open_verifier_cannot_read_denied_operation(tmp_path, monkeypatch)
     result, store = await run_case(tmp_path, monkeypatch, provider, operations={"READ_BGP_ROUTE"})
     assert result.status is CaseStatus.ABSTAINED and not verifier
     assert not events(result, "verification_read")
-    [report] = events(result, "verification_report")
+    assert not events(result, "verification_report")
+    [report] = events(result, "verification_status")
+    assert "assignment_ref" not in report and "report_ref" not in report
     assert report["execution_outcome"] == "BLOCKED"
     assert report["stop_reason"] == "NO_AUTHORIZED_VERIFICATION_PATH"
     assert report.get("report_ref") is None
-    assert report["assignment_ref"].startswith("unissued:")
     with store.transaction(write=False) as tx:
         assert not tx.observations(result.case_id)
         _, budget = tx.budget(result.case_id, "VERIFICATION")

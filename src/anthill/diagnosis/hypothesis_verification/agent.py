@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from re import fullmatch
 
 from pydantic import JsonValue
+from pydantic_core import to_jsonable_python
 
 from anthill.host.loop import run_agent_turns
 from anthill.host.session import RoleSession
@@ -80,7 +81,7 @@ class HypothesisVerificationAgent:
         self._inspect_evidence = inspect_evidence
         self._investigate = investigate
 
-    async def run(self, assignment: VerificationAssignment) -> VerificationReport:
+    async def run(self, assignment: VerificationAssignment) -> VerificationReport | dict:
         self._host.begin(assignment)
         failure: BaseException | None = None
         try:
@@ -102,7 +103,7 @@ class HypothesisVerificationAgent:
                         primary.add_note(f"Verification cleanup failed: {type(exc).__name__}: {exc}")
             if failure is None and cleanup_failure is not None:
                 raise cleanup_failure
-        return self._host.receive_report(report)
+        return self._host.receive_report(report) if isinstance(report, VerificationReport) else report
 
     async def _investigation_action(
         self, assignment: VerificationAssignment,
@@ -130,7 +131,7 @@ class HypothesisVerificationAgent:
             return None, str(exc), False
 
 
-    async def _run(self, assignment: VerificationAssignment) -> VerificationReport:
+    async def _run(self, assignment: VerificationAssignment) -> VerificationReport | dict:
         goal = self._host.request
         observations: list[str] = []
         statuses: list[str] = []
@@ -145,7 +146,6 @@ class HypothesisVerificationAgent:
         stop = "ROUND_LIMIT"
         closing_reason: str | None = None
         interaction_error: str | None = None
-        decision_impact = goal.expected_decision_impact
         committed_cognition = False
         verified_report: VerificationReport | None = None
         local_refs: dict[str, str] = {}
@@ -505,24 +505,15 @@ class HypothesisVerificationAgent:
             execution = "FAILED"
         else:
             execution = "BLOCKED"
-        return VerificationReport(
-            request_ref=goal.request_ref,
-            case_id=goal.case_id,
-            assignment_ref=assignment.assignment_ref,
-            answer=stop,
-            agent_reported=False,
-            execution_outcome=execution,
-            investigation=investigation,
-            decision_impact=decision_impact,
-            reason_codes=(stop,),
-            stop_reason=stop,
-            closing_reason=closing_reason,
-            interaction_error=interaction_error,
-            rounds=rounds,
-            unresolved_conditions=tuple(sorted(gaps | acquisition_gaps)),
-            observation_refs=tuple(dict.fromkeys(observations)),
-            span_refs=self._host.report_spans(assignment),
-            read_statuses=tuple(statuses),
-            read_coverages=tuple(coverages),
-            reference_issues=tuple(reference_issues),
-        )
+        return to_jsonable_python({
+            "primitive": "STATUS", "execution_outcome": execution,
+            "case_id": goal.case_id, "request_ref": goal.request_ref,
+            "assignment_ref": assignment.assignment_ref,
+            "stop_reason": stop, "reason_code": stop, "rounds": rounds,
+            "closing_reason": closing_reason, "interaction_error": interaction_error,
+            "unresolved_conditions": sorted(gaps | acquisition_gaps),
+            "investigation": investigation, "reference_issues": reference_issues,
+            "observation_refs": list(dict.fromkeys(observations)),
+            "span_refs": self._host.report_spans(assignment),
+            "read_statuses": statuses, "read_coverages": coverages,
+        })

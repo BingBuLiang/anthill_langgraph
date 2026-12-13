@@ -199,8 +199,9 @@ async def test_nested_last_round_and_scoped_free_text(tmp_path, monkeypatch, res
         assert not events(result, "verification_report_delivered")
         [rejected] = events(result, "verification_action_result")
         assert "DISCOVER_PARENT_DECISION_UNAVAILABLE" in rejected["reason_codes"]
-        [stopped] = events(result, "verification_report")
-        assert not stopped["agent_reported"] and stopped["stop_reason"] == "ROUND_LIMIT"
+        assert not events(result, "verification_report")
+        [stopped] = events(result, "verification_interrupted")
+        assert stopped["primitive"] == "STATUS" and stopped["stop_reason"] == "ROUND_LIMIT"
         return
     assert len(wires["directed"]) == 3 and len(wires["gda"]) == 3
     assert all(MARKER not in json.dumps(wire) for wire in wires["gda"])

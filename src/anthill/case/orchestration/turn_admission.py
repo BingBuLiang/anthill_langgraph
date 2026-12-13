@@ -984,16 +984,17 @@ class TurnAdmissionService:
                     )
                     if message := session.roles[sender.role].messages.get(ref):
                         session.roles[message.receiver.role].note_message(message)
-        if isinstance(report := report_feedback, dict):
-            request_ref = report.get("request_ref")
-            if (
-                not report.get("report_ref") and isinstance(request_ref, str)
-                and "assignment_ref" in report and "stop_reason" in report
+        if isinstance(report_feedback, dict) and report_feedback.get("primitive") == "STATUS":
+            keys = ("request_ref", "assignment_ref", "execution_outcome", "stop_reason")
+            identity = {key: report_feedback[key] for key in keys if key in report_feedback}
+            if not any(
+                event["kind"] in {"verification_status", "verification_interrupted"}
+                and event["payload"].get("primitive") == "STATUS"
+                and {key: event["payload"][key] for key in keys if key in event["payload"]} == identity
+                for event in session.trace.events
             ):
-                session.trace.append("verification_status_delivered", {
-                    "request_ref": request_ref, "assignment_ref": report.get("assignment_ref"),
-                    "status": report.get("status"), "invocation": invocation,
-                })
+                raise ContractViolation("VERIFICATION_STATUS_MISMATCH")
+            session.trace.append("verification_status_delivered", {**identity, "invocation": invocation})
         session.delivered_material_refs.update(general_basis)
         for item in delivered_feedback:
             if session.access is None or not isinstance(item, dict):

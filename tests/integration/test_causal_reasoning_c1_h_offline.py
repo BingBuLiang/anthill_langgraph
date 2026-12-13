@@ -406,7 +406,6 @@ async def test_c1_h_real_host_roundtrip(s5, tmp_path, slot, horizon):
         observations = tx.observations(result.case_id)
         reports = [
             committed_report(tx, result.case_id, item["payload"]).model_dump(mode="json")
-            if item["payload"].get("report_ref") else item["payload"]
             for item in journal if item["kind"] == "verification_report"
         ]
     owned = [

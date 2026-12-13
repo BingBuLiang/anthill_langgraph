@@ -336,13 +336,10 @@ class VerificationHost:
             raise PermissionDenied("ASSIGNMENT_NOT_FOUND")
         if (
             report.case_id != self.case.case_id or report.request_ref != assignment.request_ref
-            or (report.report_ref is not None and not matches_assignment(report, assignment, self.request))
-            or (report.report_ref is None and report.agent_reported)
+            or not matches_assignment(report, assignment, self.request)
         ):
             raise PermissionDenied("VERIFICATION_REPORT_MISMATCH")
-        if report.report_ref is not None:
-            return report
-        return report.model_copy(update={"goal_question": self.request.proposition})
+        return report
 
 
 type IssueVerification = Callable[

@@ -117,17 +117,19 @@ async def test_rejections_preserve_investigation_until_budget_boundary(tmp_path,
     )
     if errors:
         raise errors[0]
-    [report] = events(result, "verification_report")
     updates = [row for row in events(result, "verification_action_result")
                if row["action_kind"] == "SUBMIT_CLAIMS"]
     if mode == "budget":
-        assert requests == ["INVESTIGATION", "INVESTIGATION", "CLOSING"] and not report["agent_reported"]
+        assert not events(result, "verification_report")
+        [report] = events(result, "verification_interrupted")
+        assert requests == ["INVESTIGATION", "INVESTIGATION", "CLOSING"] and report["primitive"] == "STATUS"
         assert report["stop_reason"] == "BUDGET_EXCEEDED"
     else:
+        [report] = events(result, "verification_report")
         assert len(requests) == 4
         assert report["execution_outcome"] == "COMPLETED"
         assert report["conclusion"] == "UNDETERMINED"
-    assert events(result, "verification_report_available")
+        assert events(result, "verification_report_available")
     if mode == "correct":
         assert requests == ["INVESTIGATION"] * 4
     if mode == "no_change":

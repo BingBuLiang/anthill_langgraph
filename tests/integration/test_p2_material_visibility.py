@@ -324,8 +324,9 @@ async def test_gda_optionally_delegates_and_hva_returns_bounded_report(tmp_path,
         assert not reports and not verifier and not events(result, "verification_assignment")
         return
     if judgment == "PROVIDER_FAILURE":
-        [status] = events(result, "verification_report")
-        assert status["execution_outcome"] == "FAILED" and not status["agent_reported"]
+        assert not events(result, "verification_report")
+        [status] = events(result, "verification_interrupted")
+        assert status["execution_outcome"] == "FAILED" and status["primitive"] == "STATUS"
         assert general[-1]["feedback"]["execution_outcome"] == "FAILED"
         assert not reports and not events(result, "verification_report_delivered")
         return

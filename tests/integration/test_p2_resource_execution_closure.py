@@ -151,8 +151,10 @@ async def test_missing_raw_quota_blocks_hva_without_forged_report(tmp_path, monk
     )
     assert result.status is CaseStatus.ABSTAINED
     assert not events(result, "verification_started")
-    [report] = events(result, "verification_report")
-    assert report["execution_outcome"] == "BLOCKED" and report["report_ref"] is None
+    assert not events(result, "verification_report")
+    [report] = events(result, "verification_status")
+    assert "assignment_ref" not in report and "report_ref" not in report
+    assert report["execution_outcome"] == "BLOCKED"
     assert report["stop_reason"] == "BUDGET_EXCEEDED"
     assert "MODEL_RAW_BYTES" in str(report.get("unresolved_conditions") or report)
 

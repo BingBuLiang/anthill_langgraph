@@ -687,7 +687,6 @@ async def run_case(s5, fixture, directory, ledger, key, upstream):
         journal = tx.diagnosis_events(result.case_id)
         journal_reports = [
             committed_report(tx, result.case_id, entry["payload"]).model_dump(mode="json")
-            if entry["payload"].get("report_ref") else entry["payload"]
             for entry in journal if entry["kind"] == "verification_report"
         ]
     record = {

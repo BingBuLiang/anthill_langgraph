@@ -342,12 +342,12 @@ class InvestigationProgress(StrictModel):
 
 
 class VerificationReport(StrictModel):
-    """Host terminal record. Goal coverage and current Agent judgment are independent."""
+    """An independent HVA submission, distinct from a Host execution status."""
 
     request_ref: Ref
     case_id: Ref
     assignment_ref: Ref
-    report_ref: Ref | None = None
+    report_ref: Ref
     native_invocation: Ref | None = None
     native_call_id: Ref | None = None
     conclusion: EvidenceAssessment | None = None
@@ -371,8 +371,8 @@ class VerificationReport(StrictModel):
     reason_codes: tuple[Ref, ...] = ()
     decision_impact: str = Field(min_length=1)
 
-    execution_outcome: Literal["COMPLETED", "PARTIAL", "BLOCKED", "FAILED"]
-    agent_reported: bool = False
+    execution_outcome: Literal["COMPLETED", "PARTIAL"]
+    agent_reported: Literal[True]
     stop_reason: Ref
     closing_reason: Ref | None = None
     interaction_error: Ref | None = None

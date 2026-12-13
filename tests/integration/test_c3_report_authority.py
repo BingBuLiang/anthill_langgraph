@@ -821,13 +821,15 @@ async def test_accepted_open_goal_with_no_read_budget_is_blocked_without_handoff
     assert result.diagnosis_result.diagnostic_decision == "abstain"
     [requested] = events(result, "verification_requested")
     assert not events(result, "verification_started")
-    [report] = events(result, "verification_report")
+    assert not events(result, "verification_report")
+    [report] = events(result, "verification_status")
+    assert "assignment_ref" not in report and "report_ref" not in report
     assert report["request_ref"] == requested["request_ref"]
-    assert report["execution_outcome"] == "BLOCKED" and report["report_ref"] is None
+    assert report["execution_outcome"] == "BLOCKED"
     assert report["stop_reason"] == "NO_AUTHORIZED_VERIFICATION_PATH"
     assert not any(row.get("report_ref") for row in events(result, "verification_report_delivered"))
     with store.transaction(write=False) as tx:
-        assert any(event["kind"] == "verification_report"
+        assert any(event["kind"] == "verification_status"
                    and event["payload"]["execution_outcome"] == "BLOCKED"
                    for event in tx.diagnosis_events(result.case_id))
 

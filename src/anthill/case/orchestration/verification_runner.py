@@ -231,7 +231,7 @@ class VerificationRunner:
 
     def authorize(
         self, request: RequestEnvelope,
-    ) -> "_VerificationAssignmentSession | VerificationReport":
+    ) -> "_VerificationAssignmentSession | dict":
         goal = request.payload
         assert isinstance(goal, VerificationRequestPayload)
         session = self.session
@@ -240,23 +240,15 @@ class VerificationRunner:
             stop: str,
             reason: str,
             issue: VerificationReferenceIssue | None = None,
-        ) -> VerificationReport:
-            report = VerificationReport(
-                case_id=session.case.case_id,
-                request_ref=goal.request_ref,
-                assignment_ref=f"unissued:{goal.request_ref}",
-                execution_outcome="BLOCKED",
-                answer=stop,
-                goal_question=goal.question,
-                stop_reason=stop,
-                rounds=0,
-                decision_impact=goal.expected_decision_impact,
-                reason_codes=(stop,),
-                unresolved_conditions=(reason,),
-                reference_issues=(issue,) if issue else (),
-            )
-            session.trace.record("verification_report", report)
-            return report
+        ) -> dict:
+            status = {
+                "primitive": "STATUS", "request_ref": request.message_id,
+                "case_id": session.case.case_id, "execution_outcome": "BLOCKED",
+                "stop_reason": stop, "unresolved_conditions": [reason],
+                "reference_issues": [issue.model_dump(mode="json")] if issue else [],
+            }
+            session.trace.append("verification_status", status)
+            return status
 
         if tuple(pin.ref for pin in goal.hypothesis_bindings) != goal.hypothesis_refs or any(
             (row := session.epistemic.hypothesis(pin.ref)) is None or row.snapshot_version != pin.version
@@ -350,7 +342,7 @@ class VerificationRunner:
     async def execute_verification(
         self,
         action: CommunicationAction,
-    ) -> VerificationReport:
+    ) -> VerificationReport | dict:
         session = self.session
         session.verification_cue_warnings.clear()
         request = session.accepted_request(action, "diagnosis.verifier")
@@ -360,20 +352,19 @@ class VerificationRunner:
         revision = request.payload.diagnosis_revision
         with session.store.transaction(write=False) as tx:
             events = tx.diagnosis_events(session.case.case_id)
-        related_reports = {
-            event["payload"]["request_ref"]: event["payload"]
-            for event in events if event["kind"] == "verification_report" and isinstance(event["payload"], dict)
-        }
-        if request_ref in related_reports:
-            pointer = related_reports[request_ref]
-            if pointer.get("report_ref"):
-                with session.store.transaction(write=False) as tx:
+            for event in events:
+                pointer = event["payload"]
+                if not isinstance(pointer, dict) or pointer.get("request_ref") != request_ref:
+                    continue
+                if event["kind"] == "verification_report":
                     report = committed_report(tx, session.case.case_id, pointer)
-            else:
-                report = VerificationReport.model_validate(pointer)
-            if not set(report.evidence_refs) <= session.active_evidence_ids():
-                raise ContractViolation("VERIFICATION_REPORT_STALE")
-            return report
+                    if not set(report.evidence_refs) <= session.active_evidence_ids():
+                        raise ContractViolation("VERIFICATION_REPORT_STALE")
+                    return report
+                if event["kind"] in {"verification_status", "verification_interrupted"}:
+                    if pointer.get("primitive") != "STATUS" or "report_ref" in pointer:
+                        raise ContractViolation("VERIFICATION_ALREADY_DISPATCHED")
+                    return pointer
         if any(
             event["kind"] == "verification_requested" and event["payload"].get("request_ref") == request_ref
             for event in events
@@ -385,10 +376,14 @@ class VerificationRunner:
             "request_ref": request_ref,
             "source_role": "diagnosis.general", "target_role": "diagnosis.verifier",
         })
-        work = self.authorize(request)
-        report = work if isinstance(work, VerificationReport) else await work.run()
+        activation = self.authorize(request)
+        if isinstance(activation, dict):
+            return activation
+        report = await activation.run()
+        if not isinstance(report, VerificationReport):
+            return report
         session.trace.append("verification_report_available", {
-            "primitive": "REPORT" if report.agent_reported else "STATUS",
+            "primitive": "REPORT",
             "task_type": "VERIFY", "diagnosis_revision": revision,
             "request_ref": report.request_ref, "assignment_ref": report.assignment_ref,
             "status": report.conclusion,
@@ -537,12 +532,27 @@ class _VerificationAssignmentSession:
             started=self.start_verification,
         )
 
-    async def run(self) -> VerificationReport:
+    async def run(self) -> VerificationReport | dict:
         try:
             report = await self.worker.run(self.assignment)
         except BaseException as error:
             try:
-                self.commit(None, type(error).__name__)
+                session = self.runner.session
+                started = any(
+                    event["kind"] == "verification_started"
+                    and event["payload"].get("assignment_ref") == self.assignment.assignment_ref
+                    for event in session.trace.events
+                )
+                if started:
+                    self.commit(None, type(error).__name__)
+                else:
+                    if self.assignment.budget.lease_ref in session.budget.reservations:
+                        self.host.cancel_unstarted(self.assignment)
+                    session.trace.append("verification_interrupted", {
+                        "request_ref": self.assignment.request_ref,
+                        "assignment_ref": self.assignment.assignment_ref,
+                        "reason_code": type(error).__name__,
+                    }, commit=session.persist_budget)
             except BaseException as commit_error:
                 commit_error.add_note(
                     "Failed to persist verification interruption; "
@@ -550,7 +560,10 @@ class _VerificationAssignmentSession:
                 )
                 raise commit_error from error
             raise
-        self.commit(report, None)
+        if isinstance(report, VerificationReport):
+            self.commit(report, None)
+        else:
+            self.commit(None, report)
         return report
 
     async def discover_verifier_structure(self, proposal):
@@ -1803,7 +1816,7 @@ class _VerificationAssignmentSession:
         report: VerificationReport | None,
     ) -> None:
         session = self.runner.session
-        if report is not None and report.report_ref:
+        if report is not None:
             session.require_current_read_context(tx, ())
             if self.verifier_access is not None:
                 self.verifier_access.commit_staged_spans(
@@ -1842,15 +1855,25 @@ class _VerificationAssignmentSession:
             termination=termination,
         )
 
-    def commit(self, report: VerificationReport | None, interruption: str | None) -> None:
+    def commit(self, report: VerificationReport | None, interruption: str | dict | None) -> None:
         session = self.runner.session
+        status = interruption if isinstance(interruption, dict) else None
+        if status is not None:
+            if (
+                report is not None or status.get("primitive") != "STATUS" or "report_ref" in status
+                or status.get("request_ref") != self.assignment.request_ref
+                or status.get("assignment_ref") != self.assignment.assignment_ref
+                or status.get("case_id") != session.case.case_id
+            ):
+                raise ContractViolation("VERIFICATION_STATUS_MISMATCH")
+            interruption = status["stop_reason"]
         checkpoint = self.capture_checkpoint(
             "REPORTED" if report else "INTERRUPTED",
         )
 
         envelope = None
         action = None
-        if report is not None and report.report_ref:
+        if report is not None:
             if not self.request or not report.native_invocation or not report.native_call_id:
                 raise ContractViolation("VERIFICATION_REPORT_AUTHORITY_UNAVAILABLE")
             action = CommunicationAction(invocation=report.native_invocation, call_id=report.native_call_id)
@@ -1875,20 +1898,21 @@ class _VerificationAssignmentSession:
             if report is None:
                 session.trace.append(
                     "verification_interrupted",
-                    {"assignment_ref": self.assignment.assignment_ref, "request_ref": self.goal.request_ref,
+                    status or {"assignment_ref": self.assignment.assignment_ref, "request_ref": self.goal.request_ref,
                      "reason_code": interruption},
                     commit=persist_checkpoint,
                     authority=authority,
                 )
             else:
+                assert envelope is not None
                 session.trace.append(
                     "verification_report",
-                    ({
+                    {
                         "case_id": report.case_id, "request_ref": report.request_ref, "assignment_ref": report.assignment_ref,
                         "report_ref": report.report_ref, "communication_ref": envelope.message_id,
                         "target_ref": report.target_ref, "conclusion": report.conclusion,
                         "execution_outcome": report.execution_outcome,
-                    } if envelope else report.model_dump(mode="json")),
+                    },
                     commit=persist_checkpoint, authority=authority,
                 )
         except Exception:
@@ -1912,7 +1936,7 @@ class _VerificationAssignmentSession:
         if self.verifier_access is not None:
             # A report may cite only the tail of a restored capture. Include
             # confirmed surrounding windows too, without widening the report basis.
-            if report is not None and report.report_ref:
+            if report is not None:
                 for locator, digest in self.verifier_access.confirmed_stdout_locators(
                     set(report.observation_refs),
                 ).items():

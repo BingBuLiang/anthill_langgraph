@@ -478,8 +478,9 @@ async def test_hva_interruption_preserves_claim_but_does_not_fabricate_report(
     ]
     [claim] = local["claims"]
     assert claim["statement"] == "Sequence five permits the watched route."
-    [status] = events(result, "verification_report")
-    assert not status.get("report_ref") and not status["agent_reported"]
+    assert not events(result, "verification_report")
+    [status] = events(result, "verification_interrupted")
+    assert not status.get("report_ref") and status["primitive"] == "STATUS"
     assert status["execution_outcome"] == "PARTIAL"
     assert len(events(result, "verification_started")) == 1
     assert not events(result, "verification_report_delivered")

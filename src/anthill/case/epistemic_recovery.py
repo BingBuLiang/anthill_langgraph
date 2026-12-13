@@ -94,10 +94,7 @@ def recover_epistemic_projection(
             raise ContractViolation(
                 "EPISTEMIC_SCHEMA_UNSUPPORTED: start a new Case or rerun the experiment"
             )
-        if kind == "verification_report" and raw_commit is None and not (
-            (str(payload.get("assignment_ref", "")).startswith("unissued:")
-                and payload.get("rounds") == 0 and payload.get("execution_outcome") == "BLOCKED")
-        ):
+        if kind == "verification_report" and raw_commit is None:
             raise ContractViolation(
                 "EPISTEMIC_SCHEMA_UNSUPPORTED: start a new Case or rerun the experiment"
             )
@@ -106,11 +103,7 @@ def recover_epistemic_projection(
                 continue
             if not isinstance(raw_commit, dict):
                 raise ContractViolation("EPISTEMIC_INVALID_COMMIT")
-            report = (
-                (committed_report(tx, case_id, payload) if payload.get("report_ref")
-                 else VerificationReport.model_validate(payload))
-                if kind == "verification_report" else None
-            )
+            report = committed_report(tx, case_id, payload) if kind == "verification_report" else None
             checkpoint = EpistemicCommit.model_validate(raw_commit)
             assignment = checkpoint.assignment
             if assignment.granted_scope.case_id != case_id:

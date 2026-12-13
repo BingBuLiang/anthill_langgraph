@@ -132,22 +132,20 @@ def _expose_native_actions(
 def _compact_verification_feedback(
     feedback: object,
 ) -> object:
-    if not isinstance(feedback, VerificationReport):
-        return feedback
-    if feedback.report_ref is not None:
+    if isinstance(feedback, VerificationReport):
         return report_wire(feedback)
-    result = feedback.model_dump(mode="json", exclude_defaults=True, include={
-        "request_ref", "assignment_ref", "goal_question", "status", "stop_reason",
+    if not isinstance(feedback, dict) or feedback.get("primitive") != "STATUS":
+        return feedback
+    # An execution status grants no access to the verifier's private observations or history.
+    result = {key: feedback[key] for key in (
+        "primitive", "request_ref", "assignment_ref", "execution_outcome", "stop_reason",
         "closing_reason", "interaction_error",
-        "unresolved_conditions", "limitations",
-        "decision_impact", "agent_reported",
-        "reason_codes",
-    })
-    result["execution_outcome"] = feedback.execution_outcome
-    for issue in feedback.reference_issues:
-        if issue.code == "STALE_VERIFICATION_HYPOTHESIS":
-            result["reference_issue"] = {"field_path": issue.field, "code": issue.code,
-                                         "next_step": issue.reference_source}
+    ) if feedback.get(key) is not None}
+    for issue in feedback.get("reference_issues", ()):
+        if issue["code"] == "STALE_VERIFICATION_HYPOTHESIS":
+            result["reference_issue"] = {
+                "field_path": issue["field"], "code": issue["code"], "next_step": issue["reference_source"],
+            }
     return result
 
 
@@ -373,7 +371,7 @@ class DiagnosisTurn(StrictModel):
         return self.action.reason if isinstance(self.action, AbstainAction) else None
 
 
-VerifyHypothesis = Callable[[CommunicationAction], Awaitable[VerificationReport]]
+VerifyHypothesis = Callable[[CommunicationAction], Awaitable[VerificationReport | dict]]
 ReviewScope = Callable[[ScopeExpansionRequest], Awaitable[str]]
 
 
@@ -491,7 +489,7 @@ class GeneralDiagnosisAgent:
         def verify_dependencies(dependencies: dict[tuple[str, str], Callable[[], None]]) -> None:
             for check in dependencies.values():
                 check()
-        feedback: str | None = None
+        feedback: str | VerificationReport | dict | None = None
         admission_feedback: JsonValue | None = None
         correction: dict[str, JsonValue] | None = None
         consecutive_rejections = 0
@@ -786,7 +784,7 @@ class GeneralDiagnosisAgent:
                                     data["evidence_access_feedback"] = lookup
                                     proof_results = ({**results[0], "evidence_access_feedback": lookup},)
                                 elif name == "verify" and isinstance(report := current.get("feedback"), dict):
-                                    if report.get("report_ref") == data.get("report_ref"):
+                                    if report.get("report_ref") and report["report_ref"] == data.get("report_ref"):
                                         data["verification_feedback"] = report
                                         proof_results = ({**results[0], "verification_feedback": report},)
                                 frames = (frames[0], {**frames[1], "content": to_json(data).decode()})
@@ -803,12 +801,13 @@ class GeneralDiagnosisAgent:
                     sent = current.get("feedback")
                     if isinstance(feedback, VerificationReport) and isinstance(sent, dict):
                         if (
-                            sent.get("request_ref") == feedback.request_ref if (
-                                not feedback.report_ref
-                                or sent.get("stop_reason") == "VERIFICATION_REPORT_DISCLOSURE_UNPROVEN"
-                            ) else report_matches_delivery(feedback, sent)
+                            sent.get("request_ref") == feedback.request_ref
+                            if sent.get("stop_reason") == "VERIFICATION_REPORT_DISCLOSURE_UNPROVEN"
+                            else report_matches_delivery(feedback, sent)
                         ):
                             feedback = None
+                    elif isinstance(feedback, dict) and sent == _compact_verification_feedback(feedback):
+                        feedback = None
 
                 pool_calls = ()
                 observe_calls = ()
@@ -1298,6 +1297,15 @@ class GeneralDiagnosisAgent:
                     if verify_hypothesis is None:
                         raise RuntimeError("Verification dispatcher is unavailable")
                     feedback = await verify_hypothesis(CommunicationAction(invocation=delivery.invocation, call_id=calls[selected_index]["id"]))
+                    if isinstance(feedback, dict):
+                        actual_outcome = {
+                            "request_ref": feedback["request_ref"],
+                            "status": feedback["execution_outcome"], "code": feedback["stop_reason"],
+                            "executed": "assignment_ref" in feedback, "committed": False,
+                        }
+                        if "assignment_ref" in feedback:
+                            actual_outcome["assignment_ref"] = feedback["assignment_ref"]
+                        feedback = _compact_verification_feedback(feedback)
                 elif isinstance(action, ReviseScopeAction):
                     feedback = await revise_scope(action.to_scope_expansion_request(
                         request_id=f"scope-req:{pack.case_id}:{revision}",
@@ -1356,10 +1364,9 @@ class GeneralDiagnosisAgent:
                     **action_receipt(action),
                     **({
                         "request_ref": feedback.request_ref, "assignment_ref": feedback.assignment_ref,
-                        **({"report_ref": feedback.report_ref} if feedback.report_ref else {}),
+                        "report_ref": feedback.report_ref,
                         "status": feedback.execution_outcome,
-                        "executed": not feedback.assignment_ref.startswith("unissued:"),
-                        "committed": bool(feedback.report_ref and feedback.agent_reported),
+                        "executed": True, "committed": True,
                         "code": feedback.stop_reason,
                     } if isinstance(feedback, VerificationReport) else {}),
                     **actual_outcome,
