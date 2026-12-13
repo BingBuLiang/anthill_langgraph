@@ -6,7 +6,7 @@ from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.case.orchestration.verification_runner import VerificationRunner
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.enums import BudgetResource
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisStop, GeneralDiagnosisAgent
+from anthill.agents.general_diagnosis.supervisor import DiagnosisStop, GeneralDiagnosisAgent
 from anthill.host.budget import protected_resources, set_protected_resources
 from anthill.host.executor import DiagnosisActionExecutor
 from anthill.host.structured import StructuredModel

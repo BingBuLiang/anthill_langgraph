@@ -4,7 +4,7 @@ import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.exceptions import ModelCallFailed
-from anthill.diagnosis.general_diagnosis.native_tools import (
+from anthill.agents.general_diagnosis.native_tools import (
     diagnosis_native_action,
     diagnosis_native_actions,
     diagnosis_native_tools,
@@ -137,7 +137,7 @@ def test_validation_feedback_never_includes_unknown_keys_or_input_values():
 
 
 async def test_validation_failure_reaches_retry_without_input_values():
-    from anthill.diagnosis.general_diagnosis.supervisor import GeneralDiagnosisAgent
+    from anthill.agents.general_diagnosis.supervisor import GeneralDiagnosisAgent
 
     conversations = []
     secret = "PRIVATE_SECRET_123"
@@ -181,7 +181,7 @@ async def test_validation_failure_reaches_retry_without_input_values():
 
 
 async def test_multiple_actions_send_safe_correction_to_next_turn():
-    from anthill.diagnosis.general_diagnosis.supervisor import GeneralDiagnosisAgent
+    from anthill.agents.general_diagnosis.supervisor import GeneralDiagnosisAgent
 
     conversations = []
 
@@ -225,7 +225,7 @@ async def test_multiple_actions_send_safe_correction_to_next_turn():
 
 
 async def test_native_turn_uses_host_admission_before_dispatch():
-    from anthill.diagnosis.general_diagnosis.supervisor import GeneralDiagnosisAgent
+    from anthill.agents.general_diagnosis.supervisor import GeneralDiagnosisAgent
 
     reviewed = []
     dispatched = []

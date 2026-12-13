@@ -20,7 +20,7 @@ from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import tool_failure
 from anthill.host.validation import schema_issue
-from anthill.diagnosis.hypothesis_verification.planner import (
+from anthill.agents.hypothesis_verification.planner import (
     ModelVerificationPlanner,
     VerificationProgress,
 )

@@ -11,7 +11,7 @@ from anthill.evidence.references import ReferenceIssue
 from anthill.contracts.diagnosis import ResponseAnchor
 from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.observations import RawOutputRef
-from anthill.diagnosis.general_diagnosis.native_tools import (
+from anthill.agents.general_diagnosis.native_tools import (
     bind_diagnosis_action,
     diagnosis_native_tools,
 )

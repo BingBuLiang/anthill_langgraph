@@ -1020,7 +1020,7 @@ async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
                 for row in reversed(messages[:-1]) if row.get("role") == "tool"
                 and loads(row["content"]).get("evidence_access_feedback") is not None), None)
             if role == "diagnosis.general":
-                from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
+                from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
                 proposal = await self.propose(role, instructions, payload, DiagnosisTurn)
                 data = proposal.action.model_dump(mode="json", exclude_none=True)
                 name = data.pop("kind").lower()

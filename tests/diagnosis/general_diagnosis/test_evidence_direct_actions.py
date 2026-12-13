@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from anthill.diagnosis.general_diagnosis.supervisor import (
+from anthill.agents.general_diagnosis.supervisor import (
     DiagnosisTurn,
     VerifyOpenAction,
 )

@@ -13,8 +13,8 @@ from anthill.communication.messages import CommunicationAction
 from anthill.workbench.projection import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.contracts.enums import BudgetResource, CaseStatus
-from anthill.diagnosis.general_diagnosis.native_tools import bind_diagnosis_action
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisStop, GeneralDiagnosisAgent
+from anthill.agents.general_diagnosis.native_tools import bind_diagnosis_action
+from anthill.agents.general_diagnosis.supervisor import DiagnosisStop, GeneralDiagnosisAgent
 
 
 def prepare_independent_hva(monkeypatch, reasoning, verification, *, cli_reads=()):

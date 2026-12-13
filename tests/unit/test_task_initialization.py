@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from anthill.case.interpretation import (
+from anthill.entrypoints.interpretation import (
     draft_interpretation,
     infer_protocol_domains,
     object_hints,
@@ -44,7 +44,7 @@ from anthill.contracts.scopes import (
     ScopeExpansionRequest,
     ScopeReadiness,
 )
-from anthill.diagnosis.scoping.gaps import InterpretationGap, detect_gaps
+from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 
 _EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 _BGP_NODES = frozenset({"CLIENT", "CE", "ISP", "ORIGIN", "SERVER"})

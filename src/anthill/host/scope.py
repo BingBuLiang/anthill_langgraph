@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Sequence
 
-from anthill.case.interpretation import (
+from anthill.entrypoints.interpretation import (
     extract_seeds,
     infer_protocol_domains,
     normalize_device_name,

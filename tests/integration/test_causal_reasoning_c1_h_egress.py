@@ -33,7 +33,7 @@ from test_causal_reasoning_c1_h_offline import current_protocol_fixture, make_fi
 from test_p3_s5_verification import s5 as s5
 
 from anthill.workbench.projection import material_ranges
-from anthill.diagnosis.hypothesis_verification.planner import PlannerExhausted
+from anthill.agents.hypothesis_verification.planner import PlannerExhausted
 
 
 def packet(n=1000, m=30):

@@ -32,7 +32,7 @@ from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.communication.messages import VerificationReport
 from anthill.contracts.network import STATIC_REPLAY_CONFIGURATION
 from anthill.contracts.observations import ObservationRecord
-from anthill.diagnosis.general_diagnosis.supervisor import (
+from anthill.agents.general_diagnosis.supervisor import (
     AbstainAction,
     ConcludeAction,
     DiagnosisTurn,

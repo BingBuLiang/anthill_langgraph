@@ -5,7 +5,7 @@ from anthill.host.diagnosis_read import diagnosis_read_key
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import NextAction
 from anthill.contracts.network import ReadRequest
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
+from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
 
 EMPTY = {}
 READ = {

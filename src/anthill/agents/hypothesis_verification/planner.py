@@ -57,7 +57,7 @@ from anthill.host.structured import (
 )
 from anthill.host.validation import bounded_issues
 from anthill.network.capabilities import CapabilityRegistry
-from anthill.diagnosis.hypothesis_verification.native_tools import (
+from anthill.agents.hypothesis_verification.native_tools import (
     check_verification_batch,
     verification_native_action,
     verification_native_tools,

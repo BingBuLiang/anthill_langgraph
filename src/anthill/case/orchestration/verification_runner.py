@@ -93,8 +93,8 @@ from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.scopes import InvestigationTarget
 from anthill.host.native_tools import project_topology_material
 from anthill.host.structured import StructuredModel
-from anthill.diagnosis.hypothesis_verification import HypothesisVerificationAgent
-from anthill.diagnosis.hypothesis_verification.planner import ModelVerificationPlanner
+from anthill.agents.hypothesis_verification.agent import HypothesisVerificationAgent
+from anthill.agents.hypothesis_verification.planner import ModelVerificationPlanner
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.knowledge.skills import SkillSessionState

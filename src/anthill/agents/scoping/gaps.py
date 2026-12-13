@@ -6,7 +6,7 @@ r"""确定性任务解释留下的缺口，以及“是否值得调用 Agent”�
 \hat\omega,\hat\eta)$ 与可信拓扑，不访问网络、不调用模型，也不构造调查范围。
 判定结论决定 Application 是调用 Scoping Agent 补齐，还是直接拒绝 / 带说明继续。
 
-线索派生（种子、设备名规范化、协议域）来自 `anthill.case.interpretation`：
+线索派生（种子、设备名规范化、协议域）来自 `anthill.entrypoints.interpretation`：
 本模块因此只依赖“任务解释”，不依赖 Host 侧的范围构造 `anthill.host.scope`。
 
 **为什么用 $S_0$ 而不是只看症状句**
@@ -22,7 +22,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from enum import StrEnum
 
-from anthill.case.interpretation import (
+from anthill.entrypoints.interpretation import (
     NOTE_AMBIGUOUS_CONSTRAINT,
     NOTE_CONSTRAINT_WITHOUT_OBJECT,
     NOTE_FORMAT_WITHOUT_FIELDS,

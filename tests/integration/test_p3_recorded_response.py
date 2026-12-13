@@ -33,11 +33,11 @@ from anthill.contracts.cognition import CognitionCommit
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import CaseStatus
 from anthill.communication.messages import VerificationReport
-from anthill.diagnosis.general_diagnosis.native_tools import (
+from anthill.agents.general_diagnosis.native_tools import (
     diagnosis_native_action,
     diagnosis_native_tools,
 )
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
+from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 
 ARCHIVE_ROOT = Path(environ.get(

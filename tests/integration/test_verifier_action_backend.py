@@ -169,7 +169,7 @@ def test_trailing_comma_repair_preserves_strings():
 
 
 def test_missing_object_comma_repair_preserves_values_and_validates_schema():
-    from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
+    from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
 
     repaired, kind = _parse_model_json(
         '{"action":{"kind":"ABSTAIN" "reason":"Retain the literal ,} and the exact value."}}'
@@ -225,7 +225,7 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     from native_tool_fixture import native_call
 
     from anthill.host.native_tools import tool_arguments, tool_calls
-    from anthill.diagnosis.hypothesis_verification.native_tools import (
+    from anthill.agents.hypothesis_verification.native_tools import (
         _ACTIONS,
         _action_tool,
         verification_native_action,

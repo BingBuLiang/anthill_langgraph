@@ -29,7 +29,7 @@ from anthill.communication.messages import (
     VerificationPurpose,
 )
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
-from anthill.diagnosis.hypothesis_verification.planner import (
+from anthill.agents.hypothesis_verification.planner import (
     ModelVerificationPlanner,
 )
 from anthill.evidence.ledger import InMemoryEvidenceLedger
@@ -219,7 +219,7 @@ async def test_model_verification_planner_receives_direct_report_prompt_and_sche
         roles=AgentRoleRegistry.from_package(),
         record=lambda kind, prop: recorded.append((kind, prop)),
     )
-    from anthill.diagnosis.hypothesis_verification.planner import VerificationProgress
+    from anthill.agents.hypothesis_verification.planner import VerificationProgress
 
     action = await planner.propose_next(
         goal, VerificationProgress(rounds=1, gaps=()),

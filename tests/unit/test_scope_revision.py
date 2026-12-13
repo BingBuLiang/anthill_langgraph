@@ -3,7 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
-from anthill.case.interpretation import draft_interpretation
+from anthill.entrypoints.interpretation import draft_interpretation
 from anthill.host.scope import initialize_scope, revise_scope
 from anthill.contracts.case import TaskContract
 from anthill.contracts.errors import ContractViolation, PermissionDenied

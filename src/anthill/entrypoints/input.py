@@ -6,9 +6,9 @@ from pathlib import Path
 
 from pydantic import Field, field_validator
 
-from anthill.case.interpretation import TaskInterpretationDraft, draft_interpretation
+from anthill.entrypoints.interpretation import TaskInterpretationDraft, draft_interpretation
 from anthill.contracts.base import StrictModel
-from anthill.diagnosis.scoping.gaps import InterpretationGap, detect_gaps
+from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 
 
 class ScenarioTaskInput(StrictModel):

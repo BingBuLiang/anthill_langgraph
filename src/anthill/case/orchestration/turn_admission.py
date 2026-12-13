@@ -76,7 +76,7 @@ from anthill.communication.messages import (
 )
 from anthill.host.native_tools import project_topology_material, suppress_delivered_fact_duplicates
 from anthill.host.exceptions import ModelCallFailed
-from anthill.diagnosis.general_diagnosis.supervisor import (
+from anthill.agents.general_diagnosis.supervisor import (
     AbstainAction,
     ConcludeAction,
     PartialAction,
@@ -704,7 +704,7 @@ class TurnAdmissionService:
         *,
         record_result: Callable[[dict, dict | None], None] = lambda *_: None,
     ) -> list[dict]:
-        from anthill.diagnosis.general_diagnosis.native_tools import independent_lookup
+        from anthill.agents.general_diagnosis.native_tools import independent_lookup
 
         if invocation in self.processed_pool_batches:
             raise ContractViolation("POOL_BATCH_ALREADY_PROCESSED")

@@ -16,14 +16,15 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from anthill.case.interpretation import UserTaskConstraints, draft_interpretation
+from anthill.entrypoints.interpretation import draft_interpretation
+from anthill.host.task_constraints import UserTaskConstraints
 from anthill.host.policy import default_lab_host_policy, resolve_policy
 from anthill.host.scope import initialize_scope
 from anthill.contracts.case import DiagnosisGoal, SymptomType, TaskContract
 from anthill.contracts.errors import TaskInterpretationError
 from anthill.contracts.scopes import ScopeReadiness
-from anthill.diagnosis.scoping.gaps import InterpretationGap, detect_gaps
-from anthill.diagnosis.scoping.merge import (
+from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
+from anthill.agents.scoping.merge import (
     TaskInterpretationProposal, SymptomTypeAssignment, merge_interpretation,
 )
 

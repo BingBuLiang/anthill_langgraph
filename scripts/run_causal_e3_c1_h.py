@@ -25,7 +25,7 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench.sdk_audit import archive_sdk_http
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.host.structured import verification_model_call
-from anthill.diagnosis.hypothesis_verification.planner import (
+from anthill.agents.hypothesis_verification.planner import (
     ModelVerificationPlanner,
     PlannerExhausted,
 )

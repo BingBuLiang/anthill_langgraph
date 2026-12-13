@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import pytest
 
-from anthill.case.interpretation import infer_protocol_domains
+from anthill.entrypoints.interpretation import infer_protocol_domains
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import (
     CaseRecord,

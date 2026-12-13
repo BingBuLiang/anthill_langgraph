@@ -35,8 +35,8 @@ from anthill.communication.messages import VerificationReport
 from anthill.contracts.cognition import SubmitClaims
 from anthill.contracts.scoping import ScopingResult
 from anthill.host.exceptions import ModelCallFailed
-from anthill.diagnosis.hypothesis_verification.investigation import InvestigationProgressTracker
-from anthill.diagnosis.hypothesis_verification.planner import (
+from anthill.agents.hypothesis_verification.investigation import InvestigationProgressTracker
+from anthill.agents.hypothesis_verification.planner import (
     PlannerExhausted,
     VerificationPlanner,
     VerificationProgress,

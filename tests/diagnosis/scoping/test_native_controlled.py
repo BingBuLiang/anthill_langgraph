@@ -31,7 +31,7 @@ from anthill.contracts.enums import (
 from anthill.contracts.evidence import Coverage, VersionAnchor
 from anthill.contracts.scopes import ScopeReadiness
 from anthill.communication.messages import ScopingRequestPayload
-from anthill.diagnosis.scoping.agent import ModelScopingAgent
+from anthill.agents.scoping.agent import ModelScopingAgent
 
 OP = "READ_BGP_PEER_STATUS"
 READ = {"device": "CE", "operation": OP, "scope": {"vrf": "default", "afi_safi": "ipv4"}, "purpose": "Inspect peer"}

@@ -20,7 +20,7 @@ from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.network import READ_CLI
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
+from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.network.containerlab import DockerExecTransport
 from anthill.network.adapters.containerlab import ContainerlabReadGateway
 from anthill.network.environment import LabEnvironment

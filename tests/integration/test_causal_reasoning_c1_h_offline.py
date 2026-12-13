@@ -36,7 +36,7 @@ from anthill.contracts.cognition import CognitionCommit
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.sdk_audit import archive_sdk_http
 from anthill.ctbench.session import CTBenchEnvironment
-from anthill.diagnosis.hypothesis_verification.planner import PlannerExhausted
+from anthill.agents.hypothesis_verification.planner import PlannerExhausted
 
 SKILL = "diagnostic.l3_reachability"
 LOCAL = f"The public RIB at {EDGE} lacks an applicable route for {CLIENT}."

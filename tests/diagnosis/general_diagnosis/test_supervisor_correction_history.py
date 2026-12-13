@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.exceptions import ModelCallFailed
-from anthill.diagnosis.general_diagnosis.supervisor import (
+from anthill.agents.general_diagnosis.supervisor import (
     GeneralDiagnosisAgent,
 )
 

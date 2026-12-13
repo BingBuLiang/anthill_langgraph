@@ -16,7 +16,7 @@ from anthill.entrypoints.presentation import render_diagnosis_result, render_dia
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.commands import CaseRunResult
 from anthill.contracts.enums import CaseStatus
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisStop
+from anthill.agents.general_diagnosis.supervisor import DiagnosisStop
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
 

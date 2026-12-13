@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 
 from anthill.contracts.evidence_access import EvidenceAction
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
+from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.infrastructure.agent_backends.structured_openai import _validation_detail
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")

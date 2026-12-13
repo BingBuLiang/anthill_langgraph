@@ -8,7 +8,7 @@ r"""L1 结构化协议知识模型：带版本、可校验、可被 L1 各层消
 把这类知识从 prompt 文本搬进可查询的结构，是为了让四条已有的通路（而不是一个新
 引擎）都能消费同一份事实：
 
-- ``anthill.case.interpretation``：症状 / 上下文文本 → $\Pi$（文本证据推断协议域）；
+- ``anthill.entrypoints.interpretation``：症状 / 上下文文本 → $\Pi$（文本证据推断协议域）；
 - ``anthill.workbench.context_pack``：$\Pi$ → 面向辅助 Agent 的结构化协议知识摘要；
 - ``anthill.network.capabilities``：能力声明的 `protocol_domains` 词汇表校验。
 
@@ -53,7 +53,7 @@ def _mentions(haystack: str, keyword: str) -> bool:
     r"""关键词是否作为独立记号出现；前后只排除字母，不排除数字。
 
     `vlanif120` 中的 `vlanif` 应当命中，`destination` 中的 `nat` 不应命中。
-    语义与既有 `anthill.case.interpretation` 的旧实现完全一致；从协议知识模型
+    语义与既有 `anthill.entrypoints.interpretation` 的旧实现完全一致；从协议知识模型
     迁移匹配逻辑时保持这一点，避免文本推断结果漂移。
     """
     pattern = rf"(?<![a-z]){_esc(keyword)}(?![a-z])"

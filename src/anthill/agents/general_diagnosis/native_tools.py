@@ -29,7 +29,7 @@ from anthill.host.native_tools import (
     validate_arguments,
     validate_native_actions,
 )
-from anthill.diagnosis.general_diagnosis.supervisor import (
+from anthill.agents.general_diagnosis.supervisor import (
     AbstainAction,
     ConcludeAction,
     DelegateScopingAction,

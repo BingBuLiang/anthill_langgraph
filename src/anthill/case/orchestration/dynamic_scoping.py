@@ -56,8 +56,8 @@ from anthill.host.native_tools import (
     tool_result,
 )
 from anthill.host.structured import ModelDelivery, NativeHistoryBatch
-from anthill.diagnosis.scoping.agent import ModelScopingAgent
-from anthill.diagnosis.scoping.native_tools import (
+from anthill.agents.scoping.agent import ModelScopingAgent
+from anthill.agents.scoping.native_tools import (
     ScopingToolAvailability,
     scoping_native_action,
     scoping_native_tools,

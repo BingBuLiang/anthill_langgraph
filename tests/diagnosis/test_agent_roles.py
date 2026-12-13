@@ -114,9 +114,9 @@ def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -
 
 @pytest.mark.asyncio
 async def test_scoping_scope_interpretation_and_investigation_have_distinct_instructions() -> None:
-    from anthill.case.interpretation import draft_interpretation
-    from anthill.diagnosis.scoping.agent import ModelScopingAgent
-    from anthill.diagnosis.scoping.merge import TaskInterpretationProposal, propose_task_interpretation
+    from anthill.entrypoints.interpretation import draft_interpretation
+    from anthill.agents.scoping.agent import ModelScopingAgent
+    from anthill.agents.scoping.merge import TaskInterpretationProposal, propose_task_interpretation
 
     captured: list[str] = []
 

@@ -13,7 +13,7 @@ from anthill.host.budget import protected_resources
 from anthill.workbench.context_pack import build_context_pack
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.topology.sources import topology_source_lookup
-from anthill.case.interpretation import scoping_task_limits
+from anthill.agents.scoping.task_limits import scoping_task_limits
 from anthill.case.orchestration.decision_admission import (
     evidence_version,
 )

@@ -13,7 +13,7 @@ from anthill.case.orchestration.dynamic_scoping import (
 )
 from anthill.contracts.enums import BudgetResource, NextAction
 from anthill.contracts.scoping import ScopingGoal, InitialScopingHandoff
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
+from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
 
 
 

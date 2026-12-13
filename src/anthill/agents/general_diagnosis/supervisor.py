@@ -63,7 +63,7 @@ def _expose_native_actions(
     tools: list[dict],
 ) -> None:
     """Publish one action menu for initial dispatch, retry and final preparation."""
-    from anthill.diagnosis.general_diagnosis.native_tools import PROPOSAL_CALL_ORDER, diagnosis_native_tools
+    from anthill.agents.general_diagnosis.native_tools import PROPOSAL_CALL_ORDER, diagnosis_native_tools
 
     tools[:] = diagnosis_native_tools(current)
     current["available_tools"] = [tool["function"]["name"] for tool in tools]
@@ -904,7 +904,7 @@ class GeneralDiagnosisAgent:
                 if evidence_prepare is not None:
                     delivery.retry = retry
                 from anthill.host.native_tools import OBSERVE_BATCH_LIMIT
-                from anthill.diagnosis.general_diagnosis.native_tools import (
+                from anthill.agents.general_diagnosis.native_tools import (
                     POOL_BATCH_LIMIT,
                     diagnosis_native_actions,
                     independent_lookup,

@@ -47,10 +47,10 @@ from anthill.contracts.errors import (
 )
 from anthill.contracts.scopes import InvestigationScope
 from anthill.host.structured import StructuredModel
-from anthill.diagnosis.general_diagnosis.supervisor import (
+from anthill.agents.general_diagnosis.supervisor import (
     DiagnosisStop,
 )
-from anthill.diagnosis.scoping.agent import ModelScopingAgent
+from anthill.agents.scoping.agent import ModelScopingAgent
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore

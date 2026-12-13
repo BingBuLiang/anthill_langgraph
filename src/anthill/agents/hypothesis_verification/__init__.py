@@ -1,0 +1,1 @@
+"""Hypothesis verification role capabilities."""

@@ -198,7 +198,7 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
     """C07 through two real Assignments and the existing SQLite authority fences."""
     from anthill.case.orchestration import turn_admission, verification_runner
     from anthill.contracts.enums import BudgetResource
-    from anthill.diagnosis.general_diagnosis import supervisor
+    from anthill.agents.general_diagnosis import supervisor
 
     collected = {}
     delayed = None

@@ -15,7 +15,7 @@ from anthill.evidence.references import ReferenceIssue
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.communication.messages import VerificationReport
-from anthill.diagnosis.general_diagnosis import supervisor
+from anthill.agents.general_diagnosis import supervisor
 
 CASE = "case:p01"
 NEEDLE = "route-map FROM-ISP deny 5"

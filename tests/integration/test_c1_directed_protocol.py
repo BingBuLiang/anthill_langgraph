@@ -19,7 +19,7 @@ from test_realignment_p2_native_history import SEED_RAW, _user_field
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["same", "wider_background", "open", "unauthorized", "unproven", "forced"])
 async def test_c1_authority_contract(tmp_path, monkeypatch, scenario):
-    from anthill.diagnosis.scoping.agent import ModelScopingAgent
+    from anthill.agents.scoping.agent import ModelScopingAgent
 
     agents = []
     propose = ModelScopingAgent.propose_tools

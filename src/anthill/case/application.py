@@ -61,13 +61,13 @@ from anthill.infrastructure.diagnosis_trace import (
 )
 from anthill.reasoning.epistemic_recovery import recover_epistemic_projection
 from anthill.host.budget import ACCESS_LIMITS, VERIFICATION_RAW_PROTECTION
-from anthill.case.interpretation import (
+from anthill.entrypoints.interpretation import (
     TaskInterpretation,
     TaskInterpretationDraft,
-    UserTaskConstraints,
     draft_interpretation,
     extract_seeds,
 )
+from anthill.host.task_constraints import UserTaskConstraints
 from anthill.network.inventory import attested_inventory
 from anthill.case.lifecycle import run_diagnosis
 from anthill.case.orchestration.dynamic_scoping import (
@@ -98,8 +98,8 @@ from anthill.host.structured import (
     MeteredStructuredModel,
     StructuredModel,
 )
-from anthill.diagnosis.scoping.gaps import InterpretationGap, detect_gaps
-from anthill.diagnosis.scoping.merge import merge_interpretation, propose_task_interpretation
+from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
+from anthill.agents.scoping.merge import merge_interpretation, propose_task_interpretation
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import (

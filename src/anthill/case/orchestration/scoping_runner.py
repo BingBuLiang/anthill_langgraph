@@ -90,10 +90,10 @@ from anthill.contracts.scoping import (
 from anthill.contracts.topology_update import StructuralAssertion
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.structured import StructuredModel
-from anthill.diagnosis.general_diagnosis.supervisor import (
+from anthill.agents.general_diagnosis.supervisor import (
     ScopingProposal,
 )
-from anthill.diagnosis.scoping.agent import ModelScopingAgent
+from anthill.agents.scoping.agent import ModelScopingAgent
 from anthill.evidence.ledger import InvalidationKind, source_observation_ids
 from anthill.knowledge.skills import SkillSessionState, evaluate_applicability
 from anthill.network.cli_topology import source_locator

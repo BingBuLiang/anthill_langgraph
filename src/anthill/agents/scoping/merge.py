@@ -18,19 +18,16 @@ from __future__ import annotations
 
 from pydantic import Field, model_validator
 
-from anthill.case.interpretation import (
-    TaskInterpretation,
-    TaskInterpretationDraft,
-    UserTaskConstraints,
-    accept_symptom_type,
-)
+from anthill.entrypoints.interpretation import TaskInterpretation, TaskInterpretationDraft
+from anthill.agents.scoping.symptoms import accept_symptom_type
+from anthill.host.task_constraints import UserTaskConstraints
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import (
     DiagnosisGoal, OutputSpec, ReportedContextItem, ReportedSymptom, SymptomType,
 )
 from anthill.contracts.errors import TaskInterpretationError
 from anthill.host.structured import StructuredModel
-from anthill.diagnosis.scoping.gaps import InterpretationGap
+from anthill.agents.scoping.gaps import InterpretationGap
 
 
 class SymptomTypeAssignment(StrictModel):
@@ -45,7 +42,7 @@ class SymptomTypeAssignment(StrictModel):
     **Host 的接受规则**
 
     确定性规则优先：规则能从描述里判定类型时，提议被忽略（见
-    `anthill.case.interpretation.accept_symptom_type`）。Agent 只能填
+    `anthill.entrypoints.interpretation.accept_symptom_type`）。Agent 只能填
     `UNCLASSIFIED`，不能改写已判定的 $g$；要改 $g$ 只能走 TaskContract 修订。
 
     Attributes:

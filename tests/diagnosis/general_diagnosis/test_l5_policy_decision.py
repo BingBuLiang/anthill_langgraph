@@ -19,7 +19,7 @@ from anthill.contracts.diagnosis import ResponseAnchor
 from anthill.contracts.enums import EvidenceOrigin, ObservationStatus
 from anthill.contracts.evidence import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.observations import ObservationRecord
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
+from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.network.capabilities import BgpRouteScope
 
 DEVICE = "edge-a"

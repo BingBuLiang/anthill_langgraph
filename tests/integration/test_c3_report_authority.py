@@ -51,7 +51,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         rationale = "The local entry is visible, but its role in the reported path is unresolved."
 
     if scenario == "id_only":
-        from anthill.diagnosis.general_diagnosis import supervisor
+        from anthill.agents.general_diagnosis import supervisor
 
         compact = supervisor._compact_verification_feedback
 

@@ -3,7 +3,7 @@ from pydantic import ValidationError
 
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import compact_schema
-from anthill.diagnosis.scoping.native_tools import (
+from anthill.agents.scoping.native_tools import (
     ScopingToolAvailability,
     scoping_native_action,
     scoping_native_tools,
