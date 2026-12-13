@@ -150,12 +150,10 @@ class EvidenceAccess:
         self._cursors: dict[str, tuple[str, int, int, tuple[str, ...]]] = {}
         self._verified_archive_stamps: dict[tuple[str, OutputStream, str], tuple[int, ...]] = {}
         self._presented: set[tuple[object, ...]] = set()
-        self._query_results: dict[str, tuple[object, dict, int | None]] = {}
         self._feedback: dict[str, JsonValue] | None = None
         self._feedback_origin: tuple[str, EvidenceAction, str, int] | None = None
         self._feedback_raw_ref: RawOutputRef | None = None
         self._feedback_epoch: tuple[str, tuple[object, ...]] | None = None
-        self._last_missing_ref: tuple[str, str] | None = None
 
     def spans(self, *, limit: int | None = 12) -> tuple[EvidenceSpan, ...]:
         case = self.case()
@@ -1011,68 +1009,6 @@ class EvidenceAccess:
         return Receipt(row.case_id, row.observation_id, ref.stream, start, end,
                        ref.digest, window["slice_digest"], ref, epoch, epochs, self.case().task.revision)
 
-    def _annotate_window_delivery(
-        self, requested: list[tuple[dict, list[Receipt], dict]],
-        coverage: dict[tuple, list[tuple[int, int, str]]],
-        omissions: list[dict],
-    ) -> None:
-        for feedback, receipts, original_feedback in requested:
-            feedback.clear()
-            feedback.update(original_feedback)
-            if not receipts:
-                query = self._query_results.get(feedback.get("query_ref"))
-                if (feedback.get("status") == "REUSED_QUERY" and query
-                        and not self._query_ranges_visible(query[1], coverage)):
-                    feedback.update(status="OMITTED", code="QUERY_RESULT_FOLDED",
-                                    meaning="Use look to recover the folded archive material as needed.")
-                if feedback.get("status") == "ALREADY_IN_CONTEXT":
-                    feedback.update(status="OMITTED", code="EVIDENCE_WORKING_SET_UNAVAILABLE",
-                                    ranges_in_this_request=[], undelivered_ranges=[feedback["requested_range"]])
-                continue
-            visible = []
-            missing = []
-            refs = []
-            for receipt in receipts:
-                ranges = coverage.get(receipt.source, [])
-                visible.extend((max(left, receipt.start), min(right, receipt.end))
-                               for left, right, _ in ranges
-                               if left < receipt.end and receipt.start < right)
-                refs.extend("receipt:" + ref for left, right, ref in ranges
-                            if ref and left < receipt.end and receipt.start < right)
-                missing.extend(range_gaps((receipt.start, receipt.end), ranges))
-            if (bounds := feedback.get("requested_range")) and len({r.source for r in receipts}) == 1:
-                start, end = bounds
-                ranges = coverage[receipts[0].source]
-                missing = range_gaps((start, end), ranges)
-                visible = [(max(left, start), min(right, end))
-                           for left, right, _ in ranges if left < end and start < right]
-                refs = ["receipt:" + ref for left, right, ref in ranges
-                        if ref and left < end and start < right]
-            feedback["ranges_in_this_request"] = merge_ranges(visible)
-            feedback["projected_receipt_refs"] = list(dict.fromkeys(refs))
-            feedback["next_delivery"] = (
-                "PENDING_REQUEST_CONFIRMATION" if visible else "NO_NEW_WINDOW_SCHEDULED"
-            )
-            if missing:
-                reason = next((
-                    row["code"] for row in omissions
-                    for receipt in receipts
-                    if window_key(row)[:3] == (receipt.observation_id, receipt.stream, receipt.blob_digest)
-                    and any(row["start_byte"] < end and start < row["end_byte"] for start, end in missing)
-                ), "RAW_RANGE_INCOMPLETE")
-                feedback["undelivered_ranges"] = merge_ranges(missing)
-                feedback.update(status="PARTIAL" if visible else "OMITTED", code=reason)
-            else:
-                feedback.pop("undelivered_ranges", None)
-                if feedback.get("code") == "RAW_RANGE_INCOMPLETE":
-                    feedback.update(status="OK")
-                    feedback.pop("code")
-                if feedback.get("status") == "ALREADY_IN_CONTEXT":
-                    feedback["meaning"] = (
-                        "The requested text is already visible in materials at these references. "
-                        "Use the displayed text and its evidence_ref. This range needs no further restore."
-                    )
-
     def _historical_ranges(self, receipt: Receipt) -> list[tuple[int, int, str]]:
         ranges = [(other.start, other.end, identity) for identity, other in self.receipts.items()
                   if other.source == receipt.source]
@@ -1770,8 +1706,8 @@ class EvidenceAccess:
             origin = self._feedback_origin
             if origin is not None:
                 action, key = origin[1:3]
-                cached = self._query_results.get(key)
-                if cached and self._query_stamp(action) == cached[0]:
+                stamp = self.working_set.query_stamp(key)
+                if stamp is not None and self._query_stamp(action) == stamp:
                     return {**feedback, "remaining": self.remaining()}
             code = "QUERY_CONTEXT_CHANGED" if reused_query else "EVIDENCE_FEEDBACK_ARCHIVE_CHANGED"
             if not reused_query:
@@ -1823,8 +1759,8 @@ class EvidenceAccess:
             elif self._feedback_raw_ref is not None:
                 result = self._prepare_raw_delivery(action, feedback, invocation, quota, spent)
             elif isinstance(inner, QueryTopologyAction):
-                query = self._query_results.get(feedback.get("query_ref"))
-                if query and self._query_stamp(action) == query[0]:
+                stamp = self.working_set.query_stamp(feedback.get("query_ref"))
+                if stamp is not None and self._query_stamp(action) == stamp:
                     return {**feedback, "remaining": self.remaining()}
                 result = self._topology(inner, key, offset)
                 result["new_knowledge"] = self.topology_progress(result)
@@ -1842,8 +1778,8 @@ class EvidenceAccess:
             "operation": feedback.get("operation"), "status": "OK", **result,
             "remaining": self.remaining(),
         }
-        if (query_ref := feedback.get("query_ref")) and (query := self._query_results.get(query_ref)):
-            if prepared["status"] == "OK" and self._query_stamp(action) == query[0]:
+        if (query_ref := feedback.get("query_ref")) and (stamp := self.working_set.query_stamp(query_ref)) is not None:
+            if prepared["status"] == "OK" and self._query_stamp(action) == stamp:
                 prepared["query_ref"] = query_ref
         if spent or prepared["status"] == "REJECTED":
             self.trace.append("evidence_feedback_revalidated", {
@@ -1981,11 +1917,7 @@ class EvidenceAccess:
         """Acknowledge the matching windows in the confirmed Provider request."""
         if not isinstance(feedback, dict):
             return ()
-        if (cache_key := feedback.get("query_ref")) and (cached := self._query_results.get(cache_key)):
-            stamp, result, seen = cached
-            if feedback.get("status") == "OK" or feedback.get("status") == "REUSED_QUERY" and seen is not None:
-                if self._query_ranges_visible(result):
-                    self._query_results[cache_key] = stamp, result, self.working_set.sequence
+        self.working_set.confirm_query(feedback, self.receipts)
         new_refs = []
         if (fact := self._projected_feedback(feedback)) is not None and feedback.get("active") is True:
             marker = ("route_projection", self.case().task.revision, fact["evidence_id"])
@@ -2337,36 +2269,6 @@ class EvidenceAccess:
             pass
         return None
 
-    def _query_ranges_visible(self, result: dict, coverage=None) -> bool:
-        for receipt, start, end in result.get("query_ranges", ()):
-            ranges = (coverage.get(receipt, ()) if coverage is not None else [
-                (row.start, row.end, identity) for identity in self.working_set.visible
-                if (row := self.receipts[identity]).source == receipt
-            ])
-            if range_gaps((start, end), ranges):
-                return False
-        return True
-
-    def _reused_query(self, key: str, stamp: object) -> dict | None:
-        cached = self._query_results.get(key)
-        if stamp is None or cached is None or cached[0] != stamp or cached[2] is None:
-            return None
-        _, result, seen = cached
-        empty_search = result.get("operation") == "search" and result.get("matches") == []
-        if not empty_search and (seen != self.working_set.sequence or not self._query_ranges_visible(result)):
-            return None
-        return {
-            **{name: value for name, value in result.items() if name != "query_ranges"},
-            "status": "REUSED_QUERY", "query_ref": key,
-            "meaning": (
-                result["meaning"] if empty_search else
-                "The confirmed result is still visible. Repeating this query against unchanged "
-                "topology cannot discover additional structure."
-                if result.get("operation") == "query_topology"
-                else "The confirmed result is still visible. This query added no new knowledge."
-            ),
-        }
-
     def execute(
         self, action: EvidenceAction, *, in_context: Collection[str] = (), automatic: bool = False,
         tool_call: tuple[str, str] | None = None, raw_capacity: int | None = None,
@@ -2404,7 +2306,6 @@ class EvidenceAccess:
                 _, index, offset, digests = saved
             if not automatic and self.available(BudgetResource.EVIDENCE_ACCESS) == 0:
                 raise BudgetExceeded("EVIDENCE_ACCESS_EXHAUSTED")
-            self._last_missing_ref = None
             spent = {} if automatic else {BudgetResource.EVIDENCE_ACCESS: 1}
             quota = dict(spent)
             sources: tuple[tuple[ObservationRecord, RawOutputRef], ...] = ()
@@ -2413,7 +2314,7 @@ class EvidenceAccess:
             if op in _TEXT_OPERATIONS:
                 sources = self._sources(action)
             stamp = None if automatic else self._query_stamp(action, sources)
-            duplicate = self._reused_query(key, stamp)
+            duplicate = self.working_set.reused_query(key, stamp, self.receipts)
             if duplicate is not None:
                 details.update(duplicate)
                 sources = ()
@@ -2582,13 +2483,7 @@ class EvidenceAccess:
                     and (isinstance(inner, QueryTopologyAction) or details.get("matches") == []
                          or details.get("windows")
                          and all(window.get("receipt_id") for window in details["windows"]))):
-                metadata = {name: value for name, value in details.items()
-                            if name not in {"windows", "verified_bytes"}}
-                metadata["operation"] = op
-                metadata["query_ranges"] = [(receipt.source, receipt.start, receipt.end)
-                                            for receipt in self._pending.values()]
-                self._query_results[key] = stamp, metadata, None
-                details["query_ref"] = key
+                self.working_set.stage_query(key, stamp, op, details, self._pending.values())
             event: dict[str, JsonValue] = {
                 "operation": op, "status": details.get("status", "OK"), "actor": self.actor, "action_id": call,
                 "usage": {key.value: value for key, value in spent.items()},
@@ -2626,11 +2521,7 @@ class EvidenceAccess:
                     query_sha256=sha256(inner.query.encode()).hexdigest(),
                 )
 
-            def commit(tx: DomainTransaction) -> None:
-                self.persist_budget(tx)
-
-            event.update(binding)
-            self.trace.append(event_kind, event, commit=commit)
+            self.trace.append(event_kind, {**event, **binding}, commit=self.persist_budget)
         except _ACCESS_ERRORS as exc:
             self.discard_feedback()
             code = _access_code(exc)
@@ -2648,7 +2539,6 @@ class EvidenceAccess:
                 **(exc.feedback() if isinstance(exc, ReferenceIssue) else {}),
             }
             if code == "EVIDENCE_NOT_FOUND":
-                self._last_missing_ref = (self.case().case_id, key)
                 self._feedback["next_step"] = (
                     "Use a capture_ref from the workbench catalog. "
                     "Search archived text or restore a Host-folded window with look."

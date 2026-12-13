@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
 from anthill.contracts.evidence_access import ReadEvidenceAction
+from anthill.evidence.citations import merge_ranges
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_id, window_key
 from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
@@ -37,6 +38,7 @@ class WorkingSet:
         self.sequence = 0
         self.omissions: list[dict] = []
         self.visible: tuple[str, ...] = ()
+        self._query_results: dict[str, tuple[object, dict, int | None]] = {}
 
     def release_projection(self) -> None:
         self.plan.clear()
@@ -45,10 +47,130 @@ class WorkingSet:
 
     def release(self) -> None:
         self.active.clear()
+        self._query_results.clear()
         self.visible = ()
         self.pending.clear()
         self.access_recency.clear()
         self.recent_exploration.clear()
+
+    def _query_ranges_visible(self, result: dict, receipts: dict[str, Receipt] | None = None, *, coverage=None) -> bool:
+        if coverage is None:
+            assert receipts is not None
+            coverage = {}
+            for identity in self.visible:
+                row = receipts[identity]
+                coverage.setdefault(row.source, []).append((row.start, row.end, identity))
+        for receipt, start, end in result.get("query_ranges", ()):
+            ranges = coverage.get(receipt, ())
+            if range_gaps((start, end), ranges):
+                return False
+        return True
+
+    def reused_query(self, key: str, stamp: object, receipts: dict[str, Receipt]) -> dict | None:
+        cached = self._query_results.get(key)
+        if stamp is None or cached is None or cached[0] != stamp or cached[2] is None:
+            return None
+        _, result, seen = cached
+        empty_search = result.get("operation") == "search" and result.get("matches") == []
+        if not empty_search and (seen != self.sequence or not self._query_ranges_visible(result, receipts)):
+            return None
+        return {
+            **{name: value for name, value in result.items() if name != "query_ranges"},
+            "status": "REUSED_QUERY", "query_ref": key,
+            "meaning": (
+                result["meaning"] if empty_search else
+                "The confirmed result is still visible. Repeating this query against unchanged "
+                "topology cannot discover additional structure."
+                if result.get("operation") == "query_topology"
+                else "The confirmed result is still visible. This query added no new knowledge."
+            ),
+        }
+
+    def annotate_window_delivery(
+        self, requested: list[tuple[dict, list[Receipt], dict]],
+        coverage: dict[tuple, list[tuple[int, int, str]]],
+        omissions: list[dict],
+    ) -> None:
+        for feedback, receipts, original_feedback in requested:
+            feedback.clear()
+            feedback.update(original_feedback)
+            if not receipts:
+                query = self._query_results.get(feedback.get("query_ref"))
+                if (feedback.get("status") == "REUSED_QUERY" and query
+                        and not self._query_ranges_visible(query[1], coverage=coverage)):
+                    feedback.update(status="OMITTED", code="QUERY_RESULT_FOLDED",
+                                    meaning="Use look to recover the folded archive material as needed.")
+                if feedback.get("status") == "ALREADY_IN_CONTEXT":
+                    feedback.update(status="OMITTED", code="EVIDENCE_WORKING_SET_UNAVAILABLE",
+                                    ranges_in_this_request=[], undelivered_ranges=[feedback["requested_range"]])
+                continue
+            visible = []
+            missing = []
+            refs = []
+            for receipt in receipts:
+                ranges = coverage.get(receipt.source, [])
+                visible.extend((max(left, receipt.start), min(right, receipt.end))
+                               for left, right, _ in ranges
+                               if left < receipt.end and receipt.start < right)
+                refs.extend("receipt:" + ref for left, right, ref in ranges
+                            if ref and left < receipt.end and receipt.start < right)
+                missing.extend(range_gaps((receipt.start, receipt.end), ranges))
+            if (bounds := feedback.get("requested_range")) and len({r.source for r in receipts}) == 1:
+                start, end = bounds
+                ranges = coverage[receipts[0].source]
+                missing = range_gaps((start, end), ranges)
+                visible = [(max(left, start), min(right, end))
+                           for left, right, _ in ranges if left < end and start < right]
+                refs = ["receipt:" + ref for left, right, ref in ranges
+                        if ref and left < end and start < right]
+            feedback["ranges_in_this_request"] = merge_ranges(visible)
+            feedback["projected_receipt_refs"] = list(dict.fromkeys(refs))
+            feedback["next_delivery"] = (
+                "PENDING_REQUEST_CONFIRMATION" if visible else "NO_NEW_WINDOW_SCHEDULED"
+            )
+            if missing:
+                reason = next((
+                    row["code"] for row in omissions
+                    for receipt in receipts
+                    if window_key(row)[:3] == (receipt.observation_id, receipt.stream, receipt.blob_digest)
+                    and any(row["start_byte"] < end and start < row["end_byte"] for start, end in missing)
+                ), "RAW_RANGE_INCOMPLETE")
+                feedback["undelivered_ranges"] = merge_ranges(missing)
+                feedback.update(status="PARTIAL" if visible else "OMITTED", code=reason)
+            else:
+                feedback.pop("undelivered_ranges", None)
+                if feedback.get("code") == "RAW_RANGE_INCOMPLETE":
+                    feedback.update(status="OK")
+                    feedback.pop("code")
+                if feedback.get("status") == "ALREADY_IN_CONTEXT":
+                    feedback["meaning"] = (
+                        "The requested text is already visible in materials at these references. "
+                        "Use the displayed text and its evidence_ref. This range needs no further restore."
+                    )
+
+    def query_stamp(self, key: str | None) -> object | None:
+        if key is None:
+            return None
+        cached = self._query_results.get(key)
+        return cached[0] if cached is not None else None
+
+    def stage_query(
+        self, key: str, stamp: object, op: str, details: dict, pending: Collection[Receipt],
+    ) -> None:
+        metadata = {name: value for name, value in details.items()
+                    if name not in {"windows", "verified_bytes"}}
+        metadata["operation"] = op
+        metadata["query_ranges"] = [(receipt.source, receipt.start, receipt.end)
+                                    for receipt in pending]
+        self._query_results[key] = stamp, metadata, None
+        details["query_ref"] = key
+
+    def confirm_query(self, feedback: dict, receipts: dict[str, Receipt]) -> None:
+        if (cache_key := feedback.get("query_ref")) and (cached := self._query_results.get(cache_key)):
+            stamp, result, seen = cached
+            if feedback.get("status") == "OK" or feedback.get("status") == "REUSED_QUERY" and seen is not None:
+                if self._query_ranges_visible(result, receipts):
+                    self._query_results[cache_key] = stamp, result, self.sequence
 
     def confirm(
         self, visible: dict[str, tuple[int, int]], receipts: dict[str, Receipt],
@@ -539,7 +661,7 @@ def select_working_set(
                 capacity -= size
                 fresh_quota -= fresh
 
-        access._annotate_window_delivery(requested, coverage, omitted)
+        working.annotate_window_delivery(requested, coverage, omitted)
         while selected and not fits([entry[2] for entry in selected]):
             source, removed = selection_order.pop()
             selected = [entry for entry in selected if entry[2] is not removed]
@@ -548,7 +670,7 @@ def select_working_set(
             omitted.append({**{key: removed[key] for key in (
                 "observation_id", "stream", "blob_digest", "start_byte", "end_byte",
             )}, "code": "MODEL_INPUT_CAPACITY"})
-            access._annotate_window_delivery(requested, coverage, omitted)
+            working.annotate_window_delivery(requested, coverage, omitted)
 
         return selected, omitted
 
