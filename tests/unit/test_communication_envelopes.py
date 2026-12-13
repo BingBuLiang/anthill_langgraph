@@ -253,3 +253,23 @@ def test_status_delivery_is_neither_a_report_nor_an_unrecorded_interruption():
             confirmed_status_delivery({**feedback, **change}, events)
     with pytest.raises(ContractViolation, match="VERIFICATION_STATUS_MISMATCH"):
         confirmed_status_delivery(feedback, [{"kind": "verification_report", "payload": feedback}])
+
+
+def test_repeated_scoping_question_uses_action_identity_not_knowledge_or_text(store):
+    from anthill.communication.scoping import require_scoping_replay_identity, scoping_request
+    from anthill.contracts.verification import ScopingProposal
+
+    with store.transaction() as tx:
+        case = tx.get(CASE_ID)
+        proposal = ScopingProposal(question="Which endpoint?", purpose="Clarify attribution.",
+                                   focus_devices=("ce", "CE", "DENIED"))
+        kwargs = dict(case=case, revision=1, scope_revision=0, sender=GDA, devices={"CE"})
+        first = scoping_request(proposal, action=ACTION, **kwargs)
+        second = scoping_request(proposal, action=SECOND, **kwargs)
+        assert first.payload == second.payload and first.payload.focus_devices == ("CE",)
+        assert first.message_id != second.message_id
+        assert tx.append_communication(first, action=ACTION) == first
+        assert tx.append_communication(second, action=SECOND) == second
+        require_scoping_replay_identity(first, first.model_copy(update={"case_revision": 2}))
+        with pytest.raises(ContractViolation, match="COMMUNICATION_ACTION_CONFLICT"):
+            require_scoping_replay_identity(first, second)

@@ -1,10 +1,15 @@
 """Bind formal Scoping handoffs to observed execution facts."""
 
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 
-from anthill.communication.messages import HandoffEnvelope
+from anthill.communication.messages import (
+    SCOPING_ROLE, AgentEndpoint, CommunicationAction, HandoffEnvelope, RequestEnvelope,
+    ScopingRequestPayload, communication_message_id, root_task_ref,
+)
+from anthill.contracts.case import CaseRecord
 from anthill.contracts.enums import BudgetResource
-from anthill.contracts.errors import PermissionDenied
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.contracts.verification import ScopingProposal
 from anthill.contracts.scoping import (
     DirectedScopingReturn, InitialScopingHandoff, ScopingGoal, ScopingResult, ScopingReturnTrigger,
 )
@@ -113,3 +118,37 @@ def scoping_delivery_events(
                 "communication_ref": ref, "invocation": invocation,
                 "receiver": "diagnosis.general",
             }
+
+
+def scoping_request(
+    proposal: ScopingProposal, *, case: CaseRecord, revision: int, scope_revision: int,
+    devices: Collection[str], sender: AgentEndpoint, action: CommunicationAction,
+    correlation: str | None = None,
+) -> RequestEnvelope:
+    return RequestEnvelope(
+        message_id=communication_message_id("REQUEST", case.case_id, sender, action),
+        sender=sender, receiver=AgentEndpoint(role=SCOPING_ROLE),
+        case_ref=case.case_id, task_ref=root_task_ref(case.case_id, case.task.revision),
+        case_revision=revision, scope_revision=scope_revision,
+        correlation_ref=correlation, payload=ScopingRequestPayload(
+            question=proposal.question, purpose=proposal.purpose, context_cues=proposal.context_cues,
+            focus_devices=tuple(dict.fromkeys(item.upper() for item in proposal.focus_devices
+                                              if item.upper() in devices)),
+        ),
+    )
+
+
+def require_scoping_replay_identity(prior: object, request: RequestEnvelope) -> None:
+    """Only an identical action may reuse an existing result, even after Case advancement."""
+    if (
+        not isinstance(prior, RequestEnvelope)
+        or prior.message_id != request.message_id
+        or prior.case_ref != request.case_ref
+        or prior.sender != request.sender
+        or prior.payload != request.payload
+        or prior.receiver != request.receiver
+        or prior.correlation_ref != request.correlation_ref
+        or prior.task_ref != request.task_ref
+        or prior.scope_revision != request.scope_revision
+    ):
+        raise ContractViolation("COMMUNICATION_ACTION_CONFLICT")

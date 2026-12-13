@@ -31,7 +31,7 @@ from anthill.network.cli_policy import cli_admission_issue
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.budget import protected_resources, wire_balance
 from anthill.host.report_authority import require_selected_reports
-from anthill.communication.scoping import require_scoping_wire, scoping_delivery_events
+from anthill.communication.scoping import require_scoping_wire, scoping_delivery_events, scoping_request
 from anthill.communication.delivery import (
     confirmed_report_deliveries,
     confirmed_status_delivery,
@@ -549,9 +549,10 @@ class TurnAdmissionService:
                     if remaining is not None and remaining < 2:
                         raise ContractViolation("SCOPING_REQUIRES_DIAGNOSIS_FOLLOW_UP")
                     origin_action = CommunicationAction(invocation=tool_call[0], call_id=tool_call[1])
-                    outgoing = self.scoping.request_for(
-                        action, sender=session.general_endpoint, action=origin_action,
-                        revision=session.case.revision + 1,
+                    outgoing = scoping_request(
+                        action, case=session.case, sender=session.general_endpoint, action=origin_action,
+                        revision=session.case.revision + 1, scope_revision=session.scope.revision,
+                        devices=session.delegation_authority().observation_targets & session.readable_devices(),
                     )
                 if outgoing is not None:
                     from anthill.communication.delivery import combine_source_proofs
