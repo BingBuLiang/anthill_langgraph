@@ -6,9 +6,19 @@ from pathlib import Path
 
 from pydantic import Field, field_validator
 
-from anthill.entrypoints.interpretation import TaskInterpretationDraft, draft_interpretation
-from anthill.contracts.base import StrictModel
 from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
+from anthill.agents.scoping.merge import TaskInterpretationProposal, merge_interpretation
+from anthill.contracts.base import StrictModel
+from anthill.contracts.case import TaskContract
+from anthill.contracts.commands import StartDiagnosisCommand
+from anthill.contracts.errors import ContractViolation
+from anthill.entrypoints.interpretation import (
+    TaskInterpretation,
+    TaskInterpretationDraft,
+    draft_interpretation,
+    extract_seeds,
+)
+from anthill.host.policy import EffectivePolicy
 
 
 class ScenarioTaskInput(StrictModel):
@@ -91,3 +101,104 @@ def scenario_gaps(
         缺口元组；空元组表示确定性解释暂时没有发现需要 Agent 的地方。
     """
     return detect_gaps(draft)
+
+
+def checked_interpretation(
+    command: StartDiagnosisCommand, draft: TaskInterpretationDraft, *,
+    proposal: TaskInterpretationProposal | None, gaps: tuple[InterpretationGap, ...],
+    model_available: bool, model_error: str | None,
+) -> tuple[TaskInterpretation, list[str]]:
+    """Merge user-backed restrictions only; a missing restriction requires clarification."""
+    if (
+        proposal is not None and proposal.requested_constraints is not None
+        and command.requested_read_devices
+        and proposal.requested_constraints.requested_devices == command.requested_read_devices
+    ):
+        # The operator input already supplies this exact allow-list. A model echo
+        # does not establish a second constraint or need a quote from the question.
+        proposal = proposal.model_copy(update={
+            "requested_constraints": proposal.requested_constraints.model_copy(
+                update={"requested_devices": frozenset()},
+            ),
+        })
+    has_constraint_candidate = (
+        proposal is not None
+        and proposal.requested_constraints is not None
+        and any(proposal.requested_constraints.model_dump().values())
+    )
+    # 原文引用只证明片段存在，不能证明候选覆盖了每条未解析的限制。
+    unresolved_quotes = proposal.unresolved_constraint_quotes if proposal is not None else ()
+    if any(not quote.strip() or quote not in command.question for quote in unresolved_quotes):
+        raise ContractViolation(
+            "CONSTRAINT_SOURCE_UNVERIFIED: clarify the user restriction before proceeding"
+        )
+    if (
+        InterpretationGap.CONSTRAINT_WITHOUT_OBJECT in gaps or unresolved_quotes
+        or (InterpretationGap.AMBIGUOUS_CONSTRAINT in gaps and not has_constraint_candidate)
+    ):
+        raise ContractViolation(
+            "CONSTRAINT_UNRESOLVED: clarify the user restriction before proceeding"
+        )
+
+    if proposal is not None:
+        if has_constraint_candidate:
+            quotes = proposal.constraint_source_quotes
+            if not quotes or any(not q.strip() or q not in command.question for q in quotes):
+                raise ContractViolation(
+                    "CONSTRAINT_SOURCE_UNVERIFIED: clarify the user restriction "
+                    "before proceeding"
+                )
+        interpretation = merge_interpretation(draft, proposal, gaps=gaps)
+        notes = list(interpretation.notes)
+        if has_constraint_candidate:
+            notes.append(
+                "Scoping constraint candidate source: "
+                + " | ".join(proposal.constraint_source_quotes)
+            )
+        return interpretation, notes
+
+    notes = list(draft.notes)
+    if model_error is not None:
+        notes.append(f"task interpretation model unavailable: {model_error}")
+    for gap in gaps:
+        if gap.blocking:
+            draft.require_goal(gaps=gaps)
+        explanation = (
+            "no interpretation model configured" if not model_available
+            else "no usable task interpretation proposal"
+        )
+        notes.append(
+            f"gap: {gap.value} (deterministic interpreter could not resolve it; "
+            f"{explanation})"
+        )
+    return draft.require_goal(gaps=gaps), notes
+
+
+def freeze_task(
+    *,
+    command: StartDiagnosisCommand,
+    interpretation: TaskInterpretation,
+    policy: EffectivePolicy,
+    seed_hints: tuple[str, ...],
+) -> TaskContract:
+    r"""把解释结果与核定后的策略冻结成 `TaskContract`（$g,\pi,\omega,\eta$ 一次写全）。
+
+    `scope_seeds` 在这里从 Goal 与已报告上下文中抽取，作为建范围的唯一输入；
+    它不读取任何预设 Claim Plan，否则初始范围会被“要验证什么”反向决定。
+    """
+    return TaskContract(
+        question=command.question,
+        goal=interpretation.goal,
+        readable_devices=policy.readable_devices,
+        denied_read_devices=policy.denied_read_devices,
+        excluded_fault_targets=policy.excluded_fault_targets,
+        allowed_operations=policy.allowed_operations,
+        denied_operations=policy.denied_operations,
+        allowed_config_sections=policy.allowed_config_sections,
+        output_spec=command.output_spec or interpretation.output_spec,
+        reported_context=interpretation.reported_context,
+        scope_seeds=tuple(dict.fromkeys((
+            *extract_seeds(goal=interpretation.goal, reported_context=interpretation.reported_context),
+            *seed_hints,
+        ))),
+    )

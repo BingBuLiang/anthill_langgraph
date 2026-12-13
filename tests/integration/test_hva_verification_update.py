@@ -11,7 +11,7 @@ from gda_fixtures import sdk_feedback
 
 from anthill.communication.messages import CommunicationAction
 from anthill.workbench.projection import material_ranges
-from anthill.case.application import VerificationCaseApplication
+from anthill.host import task_admission
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.agents.general_diagnosis.native_tools import bind_diagnosis_action
 from anthill.agents.general_diagnosis.supervisor import DiagnosisStop, GeneralDiagnosisAgent
@@ -20,10 +20,10 @@ from anthill.agents.general_diagnosis.supervisor import DiagnosisStop, GeneralDi
 def prepare_independent_hva(monkeypatch, reasoning, verification, *, cli_reads=()):
     from native_tool_fixture import primitive_call
 
-    interpret = VerificationCaseApplication._interpret
+    interpret = task_admission.interpret_request
 
-    async def interpret_without_model(self, *args, **kwargs):
-        return await interpret(self, *args, **{**kwargs, "model": None})
+    async def interpret_without_model(*args, **kwargs):
+        return await interpret(*args, **{**kwargs, "model": None})
 
     async def submit_fixed_goal(
         self, *, context_pack, model_input, review_reasoning, review_native_action,
@@ -52,7 +52,7 @@ def prepare_independent_hva(monkeypatch, reasoning, verification, *, cli_reads=(
         await verify_hypothesis(CommunicationAction(invocation="seed", call_id="goal"))
         return DiagnosisStop("ABSTAIN", "Fixture stops after the HVA report.")
 
-    monkeypatch.setattr(VerificationCaseApplication, "_interpret", interpret_without_model)
+    monkeypatch.setattr(task_admission, "interpret_request", interpret_without_model)
     monkeypatch.setattr(GeneralDiagnosisAgent, "run", submit_fixed_goal)
 
 

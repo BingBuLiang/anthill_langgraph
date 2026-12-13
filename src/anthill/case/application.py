@@ -51,7 +51,8 @@ from time import monotonic
 from pydantic import JsonValue
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.host import budget as resources
+from anthill.host import budget as resources, task_admission
+from anthill.entrypoints.input import freeze_task
 from anthill.host.budget import BudgetLedger
 from anthill.workbench.context_pack import build_context_pack
 from anthill.infrastructure.diagnosis_trace import (
@@ -61,12 +62,8 @@ from anthill.infrastructure.diagnosis_trace import (
 )
 from anthill.reasoning.epistemic_recovery import recover_epistemic_projection
 from anthill.entrypoints.interpretation import (
-    TaskInterpretation,
-    TaskInterpretationDraft,
     draft_interpretation,
-    extract_seeds,
 )
-from anthill.host.task_constraints import UserTaskConstraints
 from anthill.network.inventory import attested_inventory
 from anthill.case.lifecycle import run_diagnosis
 from anthill.host.scoping_budget import (
@@ -75,10 +72,7 @@ from anthill.host.scoping_budget import (
 from anthill.host.verification_host import open_verification
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.host.policy import (
-    EffectivePolicy,
     HostPolicy,
-    default_lab_host_policy,
-    resolve_policy,
 )
 from anthill.entrypoints.presentation import render_task_initialization
 from anthill.host.scope import initialize_scope
@@ -90,16 +84,13 @@ from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import BudgetResource, CaseStatus
-from anthill.contracts.errors import BudgetExceeded, ContractViolation
-from anthill.host.exceptions import ModelCallFailed
+from anthill.contracts.errors import ContractViolation
 from anthill.host.structured import (
     CASE_MODEL_CALL_LIMIT,
     CASE_MODEL_SECONDS,
     MeteredStructuredModel,
     StructuredModel,
 )
-from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
-from anthill.agents.scoping.merge import merge_interpretation, propose_task_interpretation
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import (
     CapabilityRegistry,
@@ -108,7 +99,7 @@ from anthill.network.capabilities import (
 from anthill.topology.pool import (
     TopologyPool,
 )
-from anthill.network.environment import ConnectedNetwork, ContainerlabSession, DiagnosisEnvironment
+from anthill.network.environment import ConnectedNetwork, DiagnosisEnvironment
 from anthill.network.derivation import (
     DerivationGap,
     RelationDerivation,
@@ -117,7 +108,6 @@ from anthill.network.derivation import (
 from anthill.network.frr import (
     CONFIG_PARSER_VERSION,
     PARSER_VERSION,
-    READ_DEVICE_CONFIG,
     VRRP_PARSER_VERSION,
 )
 from anthill.network.raw_outputs import RawOutputStore
@@ -274,13 +264,13 @@ class VerificationCaseApplication:
             })
 
         # 4-5. 核定用户约束，只有解释缺口需要模型参与。
-        policy, interpretation, notes, seed_hints = await self._interpret(
+        policy, interpretation, notes, seed_hints = await task_admission.interpret_request(
             command, draft=draft, session=session, capabilities=capabilities,
-            model=model, trace=trace
+            model=model, trace=trace, host_policy=self._host_policy,
         )
 
         # 6. 直接构建扩展后的 TaskContract：g/π/ω/η 一次写全。
-        task = self._contract(
+        task = freeze_task(
             command=command, interpretation=interpretation, policy=policy, seed_hints=seed_hints,
         )
 
@@ -333,171 +323,6 @@ class VerificationCaseApplication:
             )
 
         return await to_thread(recover_diagnosis_trace, store, case_id, project=project)
-
-    # ------------------------------------------------------------------ steps
-
-    # ---- start() 的分步实现
-    #
-    # start() 只保留顺序、分支与状态移交，每一步的细节在这些方法里。提取的目的是
-    # 让“初始化顺序”一眼可读，而不是引入新的协作对象：它们仍是同一个类的方法，
-    # 共享同一份实例配置，不新增装配层，也不改变任何持久化时机。
-
-    async def _interpret(
-        self,
-        command: StartDiagnosisCommand,
-        draft: TaskInterpretationDraft,
-        *,
-        session: ConnectedNetwork,
-        capabilities: CapabilityRegistry,
-        model: StructuredModel | None = None,
-        trace: DiagnosisTrace | None = None,
-    ) -> tuple[EffectivePolicy, TaskInterpretation, list[str], tuple[str, ...]]:
-        r"""在确定性 draft 之上核定授权，必要时用 Scoping Agent 补齐调查线索。
-
-        `draft` 由调用方先算好传入：它是纯函数，必须在连接实验之前完成，
-        这样“问题本身无法解释”的失败不会以“先连了一次设备”为前提。
-
-        **为什么先核定再问 Agent**
-
-        Agent 需要知道“现在能读哪些设备”才能给出有意义的候选。
-        访问策略以确定性解析的用户约束和 Host 策略为准。
-
-        **未解析的用户限制必须澄清**
-
-        检测到未解析的限制时，候选和原文引用不足以证明每条限制均已正确处理，
-        因此必须阻断并要求澄清。其他非阻塞缺口可写入 notes 后继续。
-
-        """
-        # 先按确定性解释核定一次策略：Agent 需要知道当前能读哪些设备。
-        policy = self._resolve_policy(
-            session=session,
-            capabilities=capabilities,
-            constraints=draft.constraints_with_exclusions(command.excluded_fault_targets),
-            command=command,
-        )
-        gaps = detect_gaps(
-            draft,
-            known_devices=session.topology.devices,
-            readable_devices=policy.readable_devices,
-        )
-
-        interpretation: TaskInterpretation | None = None
-        seed_hints: tuple[str, ...] = ()
-        notes = list(draft.notes)
-        # An unknown protocol is a question for investigation, not incomplete user intent.
-        gaps = tuple(gap for gap in gaps if gap is not InterpretationGap.NO_PROTOCOL_DOMAIN)
-        proposal = None
-        if model is not None and gaps:
-            try:
-                proposal = await propose_task_interpretation(
-                    model, draft, gaps, policy.readable_devices,
-                )
-            except (ModelCallFailed, BudgetExceeded) as exc:
-                notes.append(f"task interpretation model unavailable: {exc}")
-            if proposal is not None and trace is not None:
-                trace.record("scoping_proposal", proposal)
-
-        if (
-            proposal is not None and proposal.requested_constraints is not None
-            and command.requested_read_devices
-            and proposal.requested_constraints.requested_devices == command.requested_read_devices
-        ):
-            # The operator input already supplies this exact allow-list. A model echo
-            # does not establish a second constraint or need a quote from the question.
-            proposal = proposal.model_copy(update={
-                "requested_constraints": proposal.requested_constraints.model_copy(
-                    update={"requested_devices": frozenset()},
-                ),
-            })
-        has_constraint_candidate = (
-            proposal is not None
-            and proposal.requested_constraints is not None
-            and any(proposal.requested_constraints.model_dump().values())
-        )
-        # 原文引用只证明片段存在，不能证明候选覆盖了每条未解析的限制。
-        unresolved_quotes = proposal.unresolved_constraint_quotes if proposal is not None else ()
-        if any(not quote.strip() or quote not in command.question for quote in unresolved_quotes):
-            raise ContractViolation(
-                "CONSTRAINT_SOURCE_UNVERIFIED: clarify the user restriction before proceeding"
-            )
-        if (
-            InterpretationGap.CONSTRAINT_WITHOUT_OBJECT in gaps or unresolved_quotes
-            or (InterpretationGap.AMBIGUOUS_CONSTRAINT in gaps and not has_constraint_candidate)
-        ):
-            raise ContractViolation(
-                "CONSTRAINT_UNRESOLVED: clarify the user restriction before proceeding"
-            )
-
-        if proposal is not None:
-            if has_constraint_candidate:
-                quotes = proposal.constraint_source_quotes
-                if not quotes or any(not q.strip() or q not in command.question for q in quotes):
-                    raise ContractViolation(
-                        "CONSTRAINT_SOURCE_UNVERIFIED: clarify the user restriction "
-                        "before proceeding"
-                    )
-            interpretation = merge_interpretation(draft, proposal, gaps=gaps)
-            policy = self._resolve_policy(
-                session=session, capabilities=capabilities,
-                constraints=interpretation.constraints_with_exclusions(command.excluded_fault_targets),
-                command=command,
-            )
-            seed_hints = tuple(dict.fromkeys(
-                hint.strip().upper() for hint in proposal.seed_hints
-                if hint.strip().upper() in policy.readable_devices
-            ))
-            notes = list(interpretation.notes)
-            if has_constraint_candidate:
-                notes.append(
-                    "Scoping constraint candidate source: "
-                    + " | ".join(proposal.constraint_source_quotes)
-                )
-        elif gaps:
-            for gap in gaps:
-                if gap.blocking:
-                    draft.require_goal(gaps=gaps)
-                explanation = (
-                    "no interpretation model configured" if model is None
-                    else "no usable task interpretation proposal"
-                )
-                notes.append(
-                    f"gap: {gap.value} (deterministic interpreter could not resolve it; "
-                    f"{explanation})"
-                )
-
-        if interpretation is None:
-            interpretation = draft.require_goal(gaps=gaps)
-        return policy, interpretation, notes, seed_hints
-
-    def _contract(
-        self,
-        *,
-        command: StartDiagnosisCommand,
-        interpretation: TaskInterpretation,
-        policy: EffectivePolicy,
-        seed_hints: tuple[str, ...],
-    ) -> TaskContract:
-        r"""把解释结果与核定后的策略冻结成 `TaskContract`（$g,\pi,\omega,\eta$ 一次写全）。
-
-        `scope_seeds` 在这里从 Goal 与已报告上下文中抽取，作为建范围的唯一输入；
-        它不读取任何预设 Claim Plan，否则初始范围会被“要验证什么”反向决定。
-        """
-        return TaskContract(
-            question=command.question,
-            goal=interpretation.goal,
-            readable_devices=policy.readable_devices,
-            denied_read_devices=policy.denied_read_devices,
-            excluded_fault_targets=policy.excluded_fault_targets,
-            allowed_operations=policy.allowed_operations,
-            denied_operations=policy.denied_operations,
-            allowed_config_sections=policy.allowed_config_sections,
-            output_spec=command.output_spec or interpretation.output_spec,
-            reported_context=interpretation.reported_context,
-            scope_seeds=tuple(dict.fromkeys((
-                *extract_seeds(goal=interpretation.goal, reported_context=interpretation.reported_context),
-                *seed_hints,
-            ))),
-        )
 
     def _initialize_scope(
         self,
@@ -633,35 +458,6 @@ class VerificationCaseApplication:
                 budget_stage="INITIALIZATION",
                 epochs=epochs,
             ),
-        )
-
-
-    def _policy_for(self, session: ConnectedNetwork, capabilities: CapabilityRegistry) -> HostPolicy:
-        # The owner-operated FRR lab authorizes a daemon slice, never the full configuration.
-        return self._host_policy or default_lab_host_policy(
-            deployed_devices=session.topology.devices,
-            registered_operations=capabilities.operations,
-            config_sections=(
-                frozenset({"bgp"}) if isinstance(session, ContainerlabSession)
-                and READ_DEVICE_CONFIG in capabilities.operations else frozenset()
-            ),
-        )
-
-    def _resolve_policy(
-        self,
-        *,
-        session: ConnectedNetwork,
-        capabilities: CapabilityRegistry,
-        constraints: UserTaskConstraints,
-        command: StartDiagnosisCommand,
-    ) -> EffectivePolicy:
-        r"""在可信清单上按 Host 策略与显式用户限制核定 $\pi$。"""
-        return resolve_policy(
-            deployed_devices=session.topology.devices,
-            host_policy=self._policy_for(session, capabilities),
-            user_constraints=constraints,
-            cli_requested_devices=command.requested_read_devices,
-            registered_operations=capabilities.operations,
         )
 
 

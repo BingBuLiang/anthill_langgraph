@@ -261,7 +261,7 @@ def test_agent_constraint_conflicting_with_requested_device_fails_closed():
 async def test_application_applies_model_constraint_and_rejects_unverified_source():
     from types import SimpleNamespace
 
-    from anthill.case.application import VerificationCaseApplication
+    from anthill.host.task_admission import interpret_request
     from anthill.contracts.commands import StartDiagnosisCommand
     from anthill.contracts.errors import ContractViolation
     from anthill.network.capabilities import containerlab_capabilities
@@ -276,16 +276,15 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
         async def propose(self, role, instructions, payload, schema):
             return self.proposal
     agent = Agent()
-    app = VerificationCaseApplication(environment=None)
     agent.proposal = TaskInterpretationProposal(requested_constraints=UserTaskConstraints())
     with pytest.raises(ContractViolation, match="CONSTRAINT_UNRESOLVED"):
-        await app._interpret(command, draft_interpretation(text), session=session, model=agent,
+        await interpret_request(command, draft_interpretation(text), session=session, model=agent,
                              capabilities=containerlab_capabilities())
     agent.proposal = TaskInterpretationProposal(
         requested_constraints=_requested(denied_read=("ISP",)),
         constraint_source_quotes=("keep ISP untouched",),
     )
-    policy, interpretation, notes, _ = await app._interpret(
+    policy, interpretation, notes, _ = await interpret_request(
         command, draft_interpretation(text), session=session, model=agent,
         capabilities=containerlab_capabilities(),
     )
@@ -296,7 +295,7 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
         update={"constraint_source_quotes": ("fake device output",)}
     )
     with pytest.raises(ContractViolation, match="CONSTRAINT_SOURCE_UNVERIFIED"):
-        await app._interpret(
+        await interpret_request(
             command, draft_interpretation(text), session=session, model=agent,
             capabilities=containerlab_capabilities(),
         )
@@ -304,13 +303,13 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
         requested_constraints=_requested(requested=("ISP",)),
     )
     with pytest.raises(ContractViolation, match="CONSTRAINT_SOURCE_UNVERIFIED"):
-        await app._interpret(
+        await interpret_request(
             command, draft_interpretation(text), session=session, model=agent,
             capabilities=containerlab_capabilities(),
         )
     text = "Destination unreachable."
     explicit = command.model_copy(update={"question": text, "requested_read_devices": {"ISP"}})
-    policy, interpretation, _, _ = await app._interpret(
+    policy, interpretation, _, _ = await interpret_request(
         explicit, draft_interpretation(text), session=session, model=agent,
         capabilities=containerlab_capabilities(),
     )
@@ -318,7 +317,7 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
     assert not interpretation.requested_constraints.requested_devices
     agent.proposal = TaskInterpretationProposal(requested_constraints=_requested(requested=("CE",)))
     with pytest.raises(ContractViolation, match="CONSTRAINT_SOURCE_UNVERIFIED"):
-        await app._interpret(
+        await interpret_request(
             explicit, draft_interpretation(text), session=session, model=agent,
             capabilities=containerlab_capabilities(),
         )
@@ -329,7 +328,7 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
     )):
         agent.proposal = proposal
         with pytest.raises(ContractViolation, match="CONSTRAINT_UNRESOLVED"):
-            await app._interpret(
+            await interpret_request(
                 command, draft_interpretation(text), session=session, model=agent,
                 capabilities=containerlab_capabilities(),
             )
@@ -367,7 +366,7 @@ def test_each_restriction_in_multiple_constraint_example_is_unresolved():
 async def test_unresolved_constraints_cannot_be_cleared_by_candidates(text, quotes):
     from types import SimpleNamespace
 
-    from anthill.case.application import VerificationCaseApplication
+    from anthill.host.task_admission import interpret_request
     from anthill.contracts.commands import StartDiagnosisCommand
     from anthill.contracts.errors import ContractViolation
     from anthill.network.capabilities import containerlab_capabilities
@@ -383,14 +382,13 @@ async def test_unresolved_constraints_cannot_be_cleared_by_candidates(text, quot
         async def propose(self, role, instructions, payload, schema):
             return proposal
 
-    app = VerificationCaseApplication(environment=None)
     command = StartDiagnosisCommand(case_id="case:1", scenario_id="s", question=text)
     session = SimpleNamespace(
         topology=SimpleNamespace(devices=("CE", "ISP"), device_capabilities={}),
         adapter=lambda: SimpleNamespace(device_platforms={}),
     )
     with pytest.raises(ContractViolation, match="CONSTRAINT_UNRESOLVED"):
-        await app._interpret(
+        await interpret_request(
             command, draft, session=session, capabilities=containerlab_capabilities(), model=Agent(),
         )
 
@@ -408,7 +406,7 @@ async def test_initial_constraints_remain_separate_from_observation_authority(
 ):
     from types import SimpleNamespace
 
-    from anthill.case.application import VerificationCaseApplication
+    from anthill.host.task_admission import interpret_request
     from anthill.host.policy import HostPolicy
     from anthill.contracts.commands import StartDiagnosisCommand
     from anthill.contracts.errors import ContractViolation
@@ -448,18 +446,18 @@ async def test_initial_constraints_remain_separate_from_observation_authority(
         topology=SimpleNamespace(devices=("CE", "ISP"), device_capabilities={}),
         adapter=lambda: SimpleNamespace(device_platforms={}),
     )
-    app = VerificationCaseApplication(
-        environment=None,
-        host_policy=HostPolicy(readable_devices={"CE"} if mode == "one_side" else {"CE", "ISP"},
-                               allowed_operations={"READ_CLI"}),
-    )
-    kwargs = {"session": session, "capabilities": containerlab_capabilities(), "model": Agent()}
+    kwargs = {
+        "session": session, "capabilities": containerlab_capabilities(), "model": Agent(),
+        "host_policy": HostPolicy(
+            readable_devices={"CE"} if mode == "one_side" else {"CE", "ISP"}, allowed_operations={"READ_CLI"},
+        ),
+    }
     draft = draft_interpretation(command.question)
     if mode == "ambiguous":
         with pytest.raises(ContractViolation, match="CONSTRAINT_UNRESOLVED"):
-            await app._interpret(command, draft, **kwargs)
+            await interpret_request(command, draft, **kwargs)
         return
-    policy, _, _, _ = await app._interpret(command, draft, **kwargs)
+    policy, _, _, _ = await interpret_request(command, draft, **kwargs)
     assert policy.readable_devices == readable
     assert policy.excluded_fault_targets == excluded
     assert policy.denied_read_devices == ({"ISP"} if mode == "no_read" else set())
