@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Protocol
 
 from anthill.contracts.context_pack import ContextEpochs, EpochMatch
+from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
+from anthill.contracts.observations import ObservationRecord
+from anthill.evidence.ledger import source_observation_ids
 from anthill.network.capabilities import CapabilityRegistry, ReadCapability
+from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 
 class ContextPackEvidence(Protocol):
@@ -106,3 +110,31 @@ def _subject_parts(key: str) -> tuple[str, ...]:
     if isinstance(parts, list) and all(isinstance(part, str) for part in parts):
         return tuple(parts) if parts else (key, key)
     return (key, key)
+
+
+def context_material_visibility(
+    ledger: ContextPackEvidence, active_ids: set[str], epochs: ContextEpochs,
+    scoped_observations: Mapping[str, ObservationRecord],
+    topology_sources: Callable[[str], str | None] | None,
+) -> Callable[[str], bool]:
+    """Check the explicit source and epoch of each visible relation's material."""
+    def context_material_visible(ref: str) -> bool:
+        if ref.startswith(("span:", "receipt:")):
+            return topology_sources is not None and topology_sources(ref) in scoped_observations
+        if ref.startswith(("obs:", "observation:")):
+            row = scoped_observations.get(ref.removeprefix("observation:"))
+            return (
+                row is not None and row.status is ObservationStatus.SUCCEEDED
+                and all(row.payload.get(key) == value for key, value in epochs.model_dump().items())
+            )
+        row = ledger.get(ref)
+        return (
+            row is not None and ref in active_ids
+            and (row.fact.get("kind") != VRP_TOPOLOGY_FACT
+                 or topology_sources is not None and topology_sources(ref) in scoped_observations)
+            and source_observation_ids((row,)) <= scoped_observations.keys()
+            and row.version.config_epoch == epochs.config_epoch
+            and row.version.state_epoch == epochs.state_epoch
+        )
+
+    return context_material_visible

@@ -5,8 +5,9 @@ from dataclasses import dataclass, field
 
 
 from anthill.communication.messages import ScopingRequestPayload
-from anthill.workbench.context_pack import build_context_pack
+from anthill.workbench.context_pack import build_context_pack, diagnosis_focus
 from anthill.case.evidence_access import EvidenceAccess
+from anthill.evidence.selection import context_material_visibility
 from anthill.evidence.topology_sources import topology_source_lookup
 from anthill.evidence.decision_basis import evidence_version
 from anthill.host.availability import action_availability
@@ -27,13 +28,11 @@ from anthill.topology.versions import topology_ref
 from anthill.contracts.context_pack import (
     CapabilitySummary,
     ContextPack,
-    ContextPackFocus,
     EpistemicStateSummary,
     EpochMatch,
 )
 from anthill.contracts.enums import (
     BudgetResource,
-    ObservationStatus,
 )
 from anthill.contracts.errors import (
     ContractViolation,
@@ -46,7 +45,6 @@ from anthill.communication.messages import VerificationReport
 from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
-from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 from anthill.workbench.general import general_view, project_verification_reports
 from anthill.workbench.projection import project_workbench
 from anthill.topology.versions import project_topology_material
@@ -474,35 +472,11 @@ class DiagnosisContextProjector:
         session = self.session
         directed = isinstance(goal, ScopingRequestPayload)
         devices = goal.focus_devices if directed else goal.boundary_devices if goal else ()
-        cues = goal.context_cues if directed else ()
         state = self.current_epistemic() if goal is None else EpistemicStateSummary()
-        scoping_evidence = (
-            (*(ref for ref in cues if ref.startswith("ev:")), *evidence_refs)
-            if goal
-            else (self.scoping.result.evidence_refs if self.scoping.result else ())
-        )
-        if goal is None and self.scoping.result is not None:
-            relation_refs = (*relation_refs, *self.scoping.result.topology_refs)
-        goal_hints = (
-            tuple(
-                dict.fromkeys(
-                    (
-                        *(value for obj in (() if directed else goal.known_objects) for value in obj.identity.values()),
-                        *devices,
-                    )
-                )
-            )
-            if goal
-            else tuple(sorted({
-                *session.scope.observation_targets,
-                *(hint for symptom in session.case.task.goal.symptoms for hint in symptom.object_hints),
-                *(device for hypothesis in state.hypotheses
-                  if hypothesis.evidence_assessment != "REFUTED" for device in hypothesis.fault_targets),
-            }))
-        )
         permits_source = permitted or session.permits_relation_source
         observations = tuple(row for row in session.committed_observations if permits_source(row))
-        allowed_observations = {row.observation_id for row in observations}
+        scoped_observations = {row.observation_id: row for row in observations}
+        allowed_observations = scoped_observations.keys()
         handoff = self.scoping.result if goal is None else None
         if handoff is not None and (
             handoff.goal is None
@@ -547,56 +521,25 @@ class DiagnosisContextProjector:
             applicable_domains=session.scope.protocol_domains if goal else None,
             for_model=True,
         )
-        projection_access = role_access if goal else session.access
-        scoped_observations = {
-            row.observation_id: row for row in observations
-            if (permitted or session.permits_relation_source)(row)
-        }
-
-        def context_material_visible(ref: str) -> bool:
-            if ref.startswith(("span:", "receipt:")):
-                return topology_sources is not None and topology_sources(ref) in scoped_observations
-            if ref.startswith(("obs:", "observation:")):
-                row = scoped_observations.get(ref.removeprefix("observation:"))
-                return (
-                    row is not None and row.status is ObservationStatus.SUCCEEDED
-                    and all(row.payload.get(key) == value for key, value in session.epochs.model_dump().items())
-                )
-            row = ledger.get(ref)
-            return (
-                row is not None and ref in active_ids
-                and (row.fact.get("kind") != VRP_TOPOLOGY_FACT
-                     or topology_sources is not None and topology_sources(ref) in scoped_observations)
-                and source_observation_ids((row,)) <= scoped_observations.keys()
-                and row.version.config_epoch == session.epochs.config_epoch
-                and row.version.state_epoch == session.epochs.state_epoch
-            )
+        context_material_visible = context_material_visibility(
+            ledger, active_ids, session.epochs, scoped_observations, topology_sources,
+        )
 
         boundary = scoped_devices if scoped_devices is not None else (
             {name.upper() for name in devices} if goal else set()
         )
-        focus = ContextPackFocus(
-            object_hints=goal_hints,
-            evidence_max_items=24 if goal is None else None,
-            topology_refs=relation_refs,
-            observation_refs=tuple(ref for ref in cues if ref.startswith("obs:"))
-            if goal
-            else (self.scoping.result.observation_refs if self.scoping.result else ()),
-            evidence_detail_ids=tuple(
-                dict.fromkeys(
-                    (
-                        *(ref for ref in scoping_evidence if ref in active_ids and ledger.get(ref) is not None),
-                    )
-                )
-            ),
+        focus = diagnosis_focus(
+            session.case, session.scope, state, goal=goal, handoff=handoff,
+            relation_refs=relation_refs, evidence_refs=evidence_refs,
+            active_ids=active_ids, ledger=ledger,
         )
         feedback = session.read_feedback
         if feedback is not None and feedback.observation_id not in allowed_observations:
             feedback = None
-        if feedback is not None and projection_access is not None:
+        if feedback is not None and access is not None:
             feedback = feedback.model_copy(
                 update={
-                    "archived_stdout": projection_access.archived_stdout_hint(
+                    "archived_stdout": access.archived_stdout_hint(
                         feedback.observation_id
                     ),
                 }
@@ -632,7 +575,7 @@ class DiagnosisContextProjector:
             skill_feedback=(
                 state_skills.take_feedback() if goal is None or take_skill_feedback else None
             ),
-            retained_spans=projection_access.spans() if projection_access else (),
+            retained_spans=access.spans() if access else (),
             focus=focus,
         )
         focused_devices = (scope or session.scope).observation_targets
@@ -736,8 +679,8 @@ class DiagnosisContextProjector:
                                     and row.epochs == result.target_epochs
                                     for row in result.observation_summary
                                 )
-                                and projection_access is not None
-                                and projection_access.archived_stdout_hint(
+                                and access is not None
+                                and access.archived_stdout_hint(
                                     coverage.observation_id, include_incomplete=True,
                                 ) is not None
                             ),
@@ -762,11 +705,11 @@ class DiagnosisContextProjector:
                     {
                         "available": True,
                         "raw_text_authorized": session.allow_model_raw_output,
-                        "remaining": projection_access.remaining(),
+                        "remaining": access.remaining(),
                         "query_topology": True,
-                        **({"recall": True} if goal is None and projection_access.recall_rows else {}),
+                        **({"recall": True} if goal is None and access.recall_rows else {}),
                     }
-                    if projection_access
+                    if access
                     else {}
                 ),
             }
