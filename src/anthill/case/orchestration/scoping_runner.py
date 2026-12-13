@@ -21,7 +21,7 @@ from anthill.network.inventory import DeviceCapabilityApplicability
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import investigate_structure
 from anthill.communication.scoping import build_scoping_result
-from anthill.workbench.scoping import initial_handoff_refs
+from anthill.workbench.scoping import initial_handoff_refs, scoping_model_input
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.communication.delivery import combine_source_proofs
 from anthill.evidence.disclosure import material_digest
@@ -1667,10 +1667,7 @@ class _ScopingPass:
         return self.child_pack(take_skill_feedback=True)
 
     def model_input(self, context: ContextPack) -> dict:
-        view = self.runner.projector.scoping_model_input(context)
-        from anthill.topology.versions import present_topology_versions
-
-        present_topology_versions(view.get("topology", {}), self.relation_projection().citation_basis())
+        basis = self.relation_projection().citation_basis()
         selectors = []
         if self.parent is not None:
             assignment, host = self.parent
@@ -1690,9 +1687,7 @@ class _ScopingPass:
                 for target in self.runner.session.scope.targets
                 if target.device in self.boundary_devices
             ]
-        if selectors:
-            view.setdefault("authorized_investigation", {})["exact_read_selectors"] = selectors
-        return view
+        return scoping_model_input(context, basis=basis, selectors=selectors)
 
     def read_operations(self) -> dict[str, list[str]]:
         session = self.runner.session

@@ -4,14 +4,53 @@ from collections import defaultdict, deque
 from collections.abc import Collection, Sequence
 from re import fullmatch
 
+from anthill.agents.scoping.task_limits import scoping_task_limits
 from anthill.communication.scoping import RESULT_RELATION_LIMIT
-from anthill.contracts.context_pack import EpochMatch
+from anthill.contracts.context_pack import ContextPack, EpochMatch
 from anthill.contracts.scoping import ScopingGoal, TopologyEdgeDetail
 from anthill.network.cli_topology import source_locator
 from anthill.topology.pool import TopologyPool
+from anthill.topology.versions import present_topology_versions
+from anthill.workbench.projection import compact_schema, project_workbench
 
 _PARSER_UPDATE_EXAMPLES = 4
 
+
+def scoping_model_input(
+    context: ContextPack, *, basis: dict | None = None, selectors: list | dict | None = None,
+) -> dict:
+    """Project only the materials and authorization needed by Scoping."""
+    view = context.model_dump(
+        mode="json", exclude_defaults=True,
+        include={
+            "diagnosis_goal": {"symptoms": True},
+            "device_platforms": True, "device_capabilities": True,
+            "task_constraints": {
+                "excluded_fault_targets", "denied_read_devices",
+                "denied_operations", "allowed_config_sections", "denied_config_sections",
+            },
+            "authorized_investigation": True,
+            "topology": True,
+            "evidence_summary": True, "observation_summary": True,
+            "available_capabilities": True, "retained_spans": True,
+            "skill_catalog": True, "knowledge_slices": True, "skill_feedback": True,
+        },
+    )
+    if (feedback := view.get("skill_feedback")) and feedback.get("status") in {"REUSED", "LOADED"}:
+        feedback["message"] = feedback["message"].partition("\n")[0]
+    if limits := scoping_task_limits(context.question):
+        view["user_constraints"] = list(limits)
+    for operation in view.get("available_capabilities", []):
+        if "parameters" in operation:
+            operation["parameters"] = compact_schema(operation["parameters"], description_limit=120)
+    for row in view.get("observation_summary", []):
+        row.pop("epochs", None)
+    view = project_workbench(view)
+    if basis is not None:
+        present_topology_versions(view.get("topology", {}), basis)
+    if selectors:
+        view.setdefault("authorized_investigation", {})["exact_read_selectors"] = selectors
+    return view
 
 def present_parser_updates(updates: dict, basis: dict, observation_id: str) -> dict:
     """Small discovery hints for real current updates, not a second topology view."""

@@ -15,7 +15,7 @@ from anthill.workbench.projection import material_ranges
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.evidence.topology_sources import topology_source_lookup
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.case.orchestration.context_projector import DiagnosisContextProjector
+from anthill.workbench.scoping import scoping_model_input
 from anthill.contracts.context_pack import ContextEpochs, ContextPack
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.client import HTTPReply
@@ -76,13 +76,13 @@ def test_real_vrp_ranges_and_explicit_relations():
 def test_role_task_projection_uses_limits_and_symptoms():
     public = json.loads((ROOT / "CTBench_question/q1_full_question_information.json").read_bytes())["question"]["text"]
     context = ContextPack.model_construct(question=public, evidence_summary=(), observation_summary=())
-    view = DiagnosisContextProjector.scoping_model_input(context)
+    view = scoping_model_input(context)
     assert "question" not in view
     assert "Do not consider deploying NAT functions on Huawei firewalls in this question." in view["user_constraints"]
     assert any("Core_SW_02" in row for row in view["user_constraints"])
     assert "shutdown" not in str(view) and "output format" not in str(view).lower()
     mixed = "Hosts behind Leaf-3 report packet loss. Please avoid changing any configuration. Output format: fault-node."
-    view = DiagnosisContextProjector.scoping_model_input(context.model_copy(update={"question": mixed}))
+    view = scoping_model_input(context.model_copy(update={"question": mixed}))
     assert view["user_constraints"] == ["Please avoid changing any configuration."]
 
 

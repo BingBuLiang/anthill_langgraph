@@ -12,7 +12,6 @@ from anthill.host.budget import protected_resources
 from anthill.workbench.context_pack import build_context_pack
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.evidence.topology_sources import topology_source_lookup
-from anthill.agents.scoping.task_limits import scoping_task_limits
 from anthill.evidence.decision_basis import evidence_version
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.history_authority import require_shareable_report_wire
@@ -54,7 +53,7 @@ from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathQuery, PathResult
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
-from anthill.workbench.projection import compact_schema, project_workbench
+from anthill.workbench.projection import project_workbench
 from anthill.topology.versions import project_topology_material
 from anthill.contracts.scopes import InvestigationScope
 from anthill.communication.messages import HandoffEnvelope
@@ -866,36 +865,6 @@ class DiagnosisContextProjector:
                 ),
             }
         )
-
-    @staticmethod
-    def scoping_model_input(context: ContextPack) -> dict:
-        """Project only the materials and authorization needed by Scoping."""
-        view = context.model_dump(
-            mode="json", exclude_defaults=True,
-            include={
-                "diagnosis_goal": {"symptoms": True},
-                "device_platforms": True, "device_capabilities": True,
-                "task_constraints": {
-                    "excluded_fault_targets", "denied_read_devices",
-                    "denied_operations", "allowed_config_sections", "denied_config_sections",
-                },
-                "authorized_investigation": True,
-                "topology": True,
-                "evidence_summary": True, "observation_summary": True,
-                "available_capabilities": True, "retained_spans": True,
-                "skill_catalog": True, "knowledge_slices": True, "skill_feedback": True,
-            },
-        )
-        if (feedback := view.get("skill_feedback")) and feedback.get("status") in {"REUSED", "LOADED"}:
-            feedback["message"] = feedback["message"].partition("\n")[0]
-        if limits := scoping_task_limits(context.question):
-            view["user_constraints"] = list(limits)
-        for operation in view.get("available_capabilities", []):
-            if "parameters" in operation:
-                operation["parameters"] = compact_schema(operation["parameters"], description_limit=120)
-        for row in view.get("observation_summary", []):
-            row.pop("epochs", None)
-        return project_workbench(view)
 
     def decision_input(self, context: ContextPack) -> DiagnosisDecisionInput:
         session = self.session

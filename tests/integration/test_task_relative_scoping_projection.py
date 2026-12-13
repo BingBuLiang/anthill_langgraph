@@ -13,7 +13,7 @@ from pydantic_core import to_json
 
 from anthill.workbench.context_pack import build_context_pack
 from anthill.evidence.topology_sources import topology_source_lookup
-from anthill.case.orchestration.context_projector import DiagnosisContextProjector
+from anthill.workbench.scoping import scoping_model_input
 from anthill.workbench.scoping import initial_handoff_refs
 from anthill.topology.versions import present_topology_versions
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -98,7 +98,7 @@ async def test_authorized_historical_cuts_in_mock_http(tmp_path, run, first, las
             acquired_topology=acquired, scoped_operations=frozenset(),
             focus=ContextPackFocus(object_hints=goal.boundary_devices, topology_refs=tuple(named)),
         )
-        new = DiagnosisContextProjector.scoping_model_input(pack)["topology"]
+        new = scoping_model_input(pack)["topology"]
         present_topology_versions(new, selection.citation_basis())
         # Isolate edge selection: leave all other actual historic HTTP fields,
         # incl historic node versions, evidence allocations and native history, unchanged.

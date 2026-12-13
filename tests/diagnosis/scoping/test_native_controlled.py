@@ -7,7 +7,7 @@ import pytest
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.workbench.projection import material_ranges
 from anthill.host.budget import BudgetLedger
-from anthill.case.orchestration.context_projector import DiagnosisContextProjector
+from anthill.workbench.scoping import scoping_model_input
 from anthill.case.orchestration.dynamic_scoping import (
     investigate_structure,
 )
@@ -67,7 +67,7 @@ def context(*, evidence=False, operations=None):
 def test_scoping_view_retains_evidence_and_authorization_without_mutating_host_context():
     pack = context(evidence=True)
     original = pack.model_dump(mode="json", exclude_defaults=True)
-    view = DiagnosisContextProjector.scoping_model_input(pack)
+    view = scoping_model_input(pack)
     assert view["diagnosis_goal"] == original["diagnosis_goal"]
     assert view["task_constraints"] == {
         key: value for key, value in original["task_constraints"].items()
@@ -93,7 +93,7 @@ def test_scoping_view_uses_capture_locators_for_edges_with_multiple_sources():
         ) for origin, ref in (("AGENT_PROPOSED", "receipt:a"), ("OBSERVATION_DERIVED", "ev:b"))),
     )
     pack = context().model_copy(update={"topology": PackTopology(edges=(edge,))})
-    [visible] = DiagnosisContextProjector.scoping_model_input(pack)["topology"]["edges"]
+    [visible] = scoping_model_input(pack)["topology"]["edges"]
     assert visible == edge.model_dump(mode="json", exclude_defaults=True, exclude={"sources"}) | {
         "source_captures": ["obs:ev:b", "obs:receipt:a"],
         "source_origins": ["AGENT_PROPOSED", "OBSERVATION_DERIVED"],
@@ -142,7 +142,7 @@ async def exercise(pack, model, read, *, read_budget=8,
             else ledger.available(r) if ledger is not None
             else read_budget if r is BudgetResource.NETWORK_READ else 0
         ), seconds=lambda: 30,
-        prepare_assertions=submit, check_retry=check_retry, project=DiagnosisContextProjector.scoping_model_input,
+        prepare_assertions=submit, check_retry=check_retry, project=scoping_model_input,
         audit=lambda name, data: events.append((name, data)),
     )
     return result, events
@@ -331,7 +331,7 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
         delegation_id="scope:test",
         goal=None, directed_payload=request, pack=context, read=read, load_skill=lambda _: (False, None), access=access,
         available=lambda r: 4 if r is BudgetResource.LLM_CALL else 8 if r is BudgetResource.NETWORK_READ else access.available(r), seconds=lambda: 30, audit=lambda *_: None,
-        project=DiagnosisContextProjector.scoping_model_input)
+        project=scoping_model_input)
     assert result[1] == "SUBMITTED"
     assert len(access.receipts) == 2
 
@@ -491,7 +491,7 @@ async def test_native_messages_keep_one_projected_snapshot():
         delegation_id="scope:test", goal=None, directed_payload=request, pack=lambda: pack,
         read=lambda *_: None, load_skill=lambda _: (True, None), access=None,
         available=lambda r: max(0, turns - budget.used.get(r, 0)) if r is BudgetResource.LLM_CALL else budget.available(r), seconds=lambda: 30,
-        audit=lambda *_: None, project=DiagnosisContextProjector.scoping_model_input,
+        audit=lambda *_: None, project=scoping_model_input,
     )
     assert trigger == "MODEL_BUDGET"
     assert stop == "SUBMITTED_AT_LIMIT" and calls == turns and returned.limitations == ("Peer",)
@@ -592,7 +592,7 @@ async def test_delegated_archive_failure_stops_without_repeating_a_real_read(
         validate_handoff=lambda *_: None,
         agent=ModelScopingAgent(model, roles=AgentRoleRegistry.from_package()),
         goal=None, directed_payload=request, delegation_id=delegation,
-        pack=context, project=DiagnosisContextProjector.scoping_model_input, read=observe,
+        pack=context, project=scoping_model_input, read=observe,
         load_skill=lambda _: (False, None), access=None,
         available=lambda _: 4, seconds=lambda: 30,
         audit=lambda kind, data: trace.append((kind, data)), delegated_archive=archive,
