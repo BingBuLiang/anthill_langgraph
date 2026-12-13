@@ -11,7 +11,9 @@ from typing import Literal, cast
 
 from anthill.communication.protocol import accepted_request
 from anthill.workbench.history_projection import detached_sources
-from anthill.workbench.verification import project_verification_windows, verification_handoffs
+from anthill.workbench.verification import (
+    project_verification_windows, verification_focus, verification_handoffs, verification_options,
+)
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.workbench.context_pack import build_context_pack
 from anthill.reasoning.epistemic_history import EpistemicCommit, KnowledgeProjection
@@ -52,7 +54,6 @@ from anthill.reasoning.versions import bind_delivered_version, canonical_ref
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.context_pack import (
     ContextPack,
-    ContextPackFocus,
     EpochMatch,
     KnowledgeSlice,
     ReadFeedback,
@@ -92,7 +93,6 @@ from anthill.topology.versions import project_topology_material
 from anthill.host.structured import StructuredModel
 from anthill.agents.hypothesis_verification.agent import HypothesisVerificationAgent
 from anthill.agents.hypothesis_verification.planner import ModelVerificationPlanner
-from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.capabilities import (
@@ -1323,32 +1323,19 @@ class _VerificationAssignmentSession:
 
     def verifier_pack(self) -> ContextPack:
         session = self.runner.session
-        material = InMemoryEvidenceLedger()
-        # Filter only the ambient view. Search, read and citation checks still
-        # operate on the entire granted scope and the actor's actual deliveries.
-        records = self.visible_evidence()
-        focus = {item.device for item in self.focus}
-        focus.update(device for target in self.goal.target_bindings for device in target.fault_targets)
+        access = self.verifier_access
         reference_cues = self.reference_cues()
-        cues = set(reference_cues)
-        cues.update(row.observation_id for row in records if row.evidence_id in
-                    (*self.goal.evidence_refs, *self.delivered_verifier_evidence))
-        if self.verifier_feedback:
-            cues.add(self.verifier_feedback.observation_id)
-        if self.verifier_access:
-            cues.update(row.observation_id for row in self.verifier_access.receipts.values())
-            cues.update(span.observation_id for ref in self.goal.span_refs
-                        if (span := self.verifier_access.visible_span(ref)) is not None)
-        visible = self.visible_rows()
-        focus.update(row.device for row in visible if row.observation_id in cues)
-        observations = tuple(row for row in visible if row.device in focus)
+        focus, observations, records, material = verification_focus(
+            self.goal, devices={item.device for item in self.focus}, reference_cues=reference_cues,
+            records=self.visible_evidence(), visible=self.visible_rows(), feedback=self.verifier_feedback,
+            delivered=self.delivered_verifier_evidence,
+            received_observations=tuple(row.observation_id for row in access.receipts.values()) if access else (),
+            span_observations=tuple(
+                span.observation_id for ref in self.goal.span_refs
+                if access and (span := access.visible_span(ref)) is not None
+            ),
+        )
         scoped_observations = {row.observation_id for row in observations}
-        records = tuple(row for row in records if row.observation_id in scoped_observations)
-        for row in records:
-            # Archive-backed projections are delivered by EvidenceAccess with
-            # an actor-specific acknowledgement and byte budget.
-            if row.fact.get("kind") not in ROUTE_PROJECTION_KINDS:
-                material.append_once(row)
         catalog, omitted_catalog = self.verifier_skills.catalog()
         slices, omitted_slices = self.verifier_skills.slices(for_model=True)
         feedback = self.verifier_feedback
@@ -1382,7 +1369,7 @@ class _VerificationAssignmentSession:
             relation_projection=self.runner.projector.structural_projection(
                 permitted=lambda row: row.observation_id in scoped_observations and self.observation_is_fresh(row),
                 role_access=self.verifier_access,
-                devices=frozenset(focus) & self.assignment.granted_scope.devices,
+                devices=frozenset(focus.object_hints) & self.assignment.granted_scope.devices,
                 raw_material=topology_sources,
             ),
             permitted_context_material=permitted_context_material,
@@ -1393,19 +1380,7 @@ class _VerificationAssignmentSession:
             omitted_knowledge_slices=omitted_slices,
             skill_feedback=self.verifier_skills.take_feedback(),
             retained_spans=self.verifier_access.spans(limit=None) if self.verifier_access else (),
-            focus=ContextPackFocus(
-                object_hints=tuple(sorted(focus)),
-                observation_refs=reference_cues,
-                evidence_max_items=24,
-                evidence_detail_ids=tuple(
-                    ref
-                    for ref in (
-                        *self.goal.evidence_refs,
-                        *(self.verifier_feedback.evidence_refs if self.verifier_feedback else ()),
-                    )
-                    if ref and material.get(ref) is not None
-                ),
-            ),
+            focus=focus,
         )
         raw_sources = {
             row.observation_id for row in observations
@@ -1413,31 +1388,6 @@ class _VerificationAssignmentSession:
                 row.observation_id, include_incomplete=True,
             ) is not None
         }
-        raw_text_devices = sorted({
-            row.device for row in observations if row.observation_id in raw_sources
-        })
-        goal_material = {
-            row.evidence_id: (
-                "STRUCTURED" if row.fact.get("kind") != "raw_cli"
-                else "ARCHIVE_INSPECTABLE" if row.observation_id in raw_sources
-                else "RAW_CAPTURE_OUTSIDE_ASSIGNMENT" if any(
-                    origin.observation_id == row.observation_id and not self.permits_raw(origin)
-                    for origin in observations
-                )
-                else "RAW_ARCHIVE_UNAVAILABLE"
-            )
-            for row in records if row.evidence_id in self.goal.evidence_refs or (
-                self.verifier_feedback and row.evidence_id in self.verifier_feedback.evidence_refs
-            )
-        }
-        omitted_goal_material: dict[str, int] = {}
-        for ref in self.goal.evidence_refs:
-            if ref not in goal_material:
-                reason = self.unavailable_goal_material(ref)
-                if reason in {"EVIDENCE_STALE", "EVIDENCE_PROJECTION_UNAVAILABLE"}:
-                    goal_material[ref] = reason
-                else:
-                    omitted_goal_material[reason] = omitted_goal_material.get(reason, 0) + 1
         return result.model_copy(
             update={
                 "authorized_investigation": {
@@ -1453,36 +1403,13 @@ class _VerificationAssignmentSession:
                     hypothesis_refs=self.goal.hypothesis_refs,
                     assignment_ref=self.assignment.assignment_ref,
                 )) if session.epistemic.has_cognition else None,
-                "evidence_access_options": (
-                    {
-                        "available": True,
-                        "raw_text_authorized": bool(raw_text_devices),
-                        "raw_text_devices": raw_text_devices,
-                        "reference_cues": list(reference_cues),
-                        "goal_material_access": goal_material,
-                        "omitted_goal_material": omitted_goal_material,
-                        "delivered_evidence_refs": sorted(
-                            row.evidence_id for row in records
-                            if row.fact.get("kind") != "raw_cli"
-                            and row.evidence_id in self.delivered_verifier_evidence
-                        ),
-                        "normalized_config_devices": sorted(
-                            self.assignment.normalized_config_devices
-                        ),
-                        "delivered_windows": self.verifier_access.delivered_windows(),
-                        "delivered_projections": [
-                            {"evidence_id": row.evidence_id, "observation_id": row.observation_id,
-                             "coverage": row.coverage.model_dump(mode="json"),
-                             "version": row.version.model_dump(mode="json")}
-                            for row in records if row.evidence_id in self.delivered_verifier_evidence
-                            and row.fact.get("kind") in ROUTE_PROJECTION_KINDS
-                        ][-12:],
-                        "remaining": self.verifier_access.remaining(),
-                        "query_topology": True,
-                    }
-                    if self.verifier_access
-                    else {}
-                ),
+                "evidence_access_options": verification_options(
+                    self.goal, records=records, observations=observations, raw_sources=raw_sources,
+                    reference_cues=reference_cues, feedback=feedback, permits_raw=self.permits_raw,
+                    unavailable=self.unavailable_goal_material, delivered=self.delivered_verifier_evidence,
+                    normalized_config_devices=self.assignment.normalized_config_devices,
+                    delivered_windows=access.delivered_windows(), remaining=access.remaining(),
+                ) if access else {},
                 "available_capabilities": tuple(
                     item
                     for item in result.available_capabilities
