@@ -1490,9 +1490,8 @@ class _ScopingPass:
             admitted.reused_from is not None,
         )
 
-    def child_load(self, proposal: SkillLoadProposal) -> tuple[bool, str | None]:
+    def child_load(self, proposal: SkillLoadProposal) -> str | None:
         session = self.runner.session
-        before = {self.child_skills.canonical_ref(item) for item in self.child_skills.slices()[0]}
         status = session.load_skill(
             proposal,
             self.child_skills,
@@ -1501,11 +1500,4 @@ class _ScopingPass:
             if self.child_access
             else f"{SCOPING_ROLE}:{self.delegation_id}",
         )
-        if status in {"LOADED", "REUSED"}:
-            after = {
-                self.child_skills.canonical_ref(item) for item in self.child_skills.slices()[0]
-            }
-            return bool(after - before), None
-        if status == "CATALOG_SEARCHED":
-            return False, None
-        return False, status
+        return None if status in {"LOADED", "REUSED", "CATALOG_SEARCHED"} else status

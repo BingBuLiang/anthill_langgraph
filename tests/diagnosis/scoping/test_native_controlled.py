@@ -138,7 +138,7 @@ async def exercise(pack, model, read, *, read_budget=8,
         validate_handoff=lambda *_: None,
         agent=ModelScopingAgent(model, roles=AgentRoleRegistry.from_package()),
         delegation_id="scope:test", goal=None, directed_payload=request, pack=lambda: pack,
-        read=dispatch, load_skill=lambda _: (False, "UNAVAILABLE"), access=None,
+        read=dispatch, load_skill=lambda _: "UNAVAILABLE", access=None,
         available=lambda r: (
             max_turns - model.calls if r is BudgetResource.LLM_CALL and isinstance(getattr(model, "calls", None), int)
             else max_turns if r is BudgetResource.LLM_CALL
@@ -333,7 +333,7 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
         validate_handoff=lambda *_: None,
         agent=ModelScopingAgent(Model(), roles=AgentRoleRegistry.from_package()),
         delegation_id="scope:test",
-        goal=None, directed_payload=request, pack=context, read=read, load_skill=lambda _: (False, None), access=access,
+        goal=None, directed_payload=request, pack=context, read=read, load_skill=lambda _: None, access=access,
         available=lambda r: 4 if r is BudgetResource.LLM_CALL else 8 if r is BudgetResource.NETWORK_READ else access.available(r), seconds=lambda: 30, audit=lambda *_: None,
         project=scoping_model_input)
     assert result[1] == "SUBMITTED"
@@ -494,7 +494,7 @@ async def test_native_messages_keep_one_projected_snapshot():
         validate_handoff=lambda *_: None,
         agent=ModelScopingAgent(model, roles=AgentRoleRegistry.from_package()),
         delegation_id="scope:test", goal=None, directed_payload=request, pack=lambda: pack,
-        read=lambda *_: None, load_skill=lambda _: (True, None), access=None,
+        read=lambda *_: None, load_skill=lambda _: None, access=None,
         available=lambda r: max(0, turns - budget.used.get(r, 0)) if r is BudgetResource.LLM_CALL else budget.available(r), seconds=lambda: 30,
         audit=lambda *_: None, project=scoping_model_input,
     )
@@ -599,7 +599,7 @@ async def test_delegated_archive_failure_stops_without_repeating_a_real_read(
         agent=ModelScopingAgent(model, roles=AgentRoleRegistry.from_package()),
         goal=None, directed_payload=request, delegation_id=delegation,
         pack=context, project=scoping_model_input, read=observe,
-        load_skill=lambda _: (False, None), access=None,
+        load_skill=lambda _: None, access=None,
         available=lambda _: 4, seconds=lambda: 30,
         audit=lambda kind, data: trace.append((kind, data)), delegated_archive=archive,
     )

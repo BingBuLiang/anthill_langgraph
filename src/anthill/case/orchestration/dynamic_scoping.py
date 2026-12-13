@@ -112,7 +112,7 @@ async def investigate_structure(
         tuple[bool, JsonValue | None] | tuple[bool, JsonValue | None, str]
         | tuple[bool, None, str, dict[str, JsonValue], bool]
     ]],
-    load_skill: Callable[[SkillLoadProposal], tuple[bool, str | None]],
+    load_skill: Callable[[SkillLoadProposal], str | None],
     access: EvidenceAccess | None,
     remove: Callable[[ScopingRemoval, Collection[str]], dict[str, JsonValue]] | None = None,
     prepare_assertions: Callable[
@@ -833,7 +833,6 @@ async def investigate_structure(
                 operations, topology_update_available=prepare_assertions is not None,
                 evidence_available=access is not None, relations_available=getattr(access, "relations", None) is not None,
             )
-            progress = False
             feedback = None
             evidence_feedback = None
             auto_state = None
@@ -1049,7 +1048,7 @@ async def investigate_structure(
                 elif accesses_left == 0:
                     feedback = _scoping_issue("SCOPING_EVIDENCE_ACCESS_LIMIT")
                 else:
-                    progress = access.execute(
+                    access.execute(
                         EvidenceAction(turn.request.root), tool_call=(invocation, tool_id),
                         raw_capacity=raw_room,
                     )
@@ -1069,7 +1068,7 @@ async def investigate_structure(
                             auto_state = (evidence_feedback, *state[1:])
             elif action == "LOAD_SKILL":
                 proposal = SkillLoadProposal.model_validate(turn.model_dump(exclude={"kind"}))
-                progress, feedback = load_skill(proposal)
+                feedback = load_skill(proposal)
                 if isinstance(feedback, str):
                     feedback = _scoping_issue(feedback)
             else:
@@ -1077,7 +1076,7 @@ async def investigate_structure(
                 proposal = proposal_type.model_validate(turn.model_dump(exclude={"kind"}))
                 try:
                     read_result = await read(proposal, reads_left != 0)
-                    progress, feedback = read_result[:2]
+                    new_material, feedback = read_result[:2]
                     observation_id = read_result[2] if len(read_result) > 2 else None
                     parser_updates = read_result[3] if len(read_result) > 3 else None
                     reused_read = read_result[4] if len(read_result) > 4 else None
@@ -1125,7 +1124,7 @@ async def investigate_structure(
                             if state is not None:
                                 evidence_feedback = agent.project_payload({
                                     **state[0], "archive": hint,
-                                    "_projection_source": "TOOL_RESULT" if progress else "ACCESS",
+                                    "_projection_source": "TOOL_RESULT" if new_material else "ACCESS",
                                 })
                                 if isinstance(evidence_feedback, dict):
                                     auto_state = (evidence_feedback, *state[1:])
