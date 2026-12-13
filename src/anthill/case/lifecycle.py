@@ -24,9 +24,7 @@ from anthill.host.scoping import ScopingRunner
 from anthill.host.diagnosis_session import (
     DiagnosisSession,
 )
-from anthill.case.orchestration.turn_admission import (
-    TurnAdmissionService,
-)
+from anthill.host.executor import DiagnosisActionExecutor
 from anthill.host.verification_host import IssueVerification
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.case import CaseRecord
@@ -155,13 +153,13 @@ async def run_diagnosis(
     )
 
     failure_already_persisted = False
-    admission = TurnAdmissionService(
+    actions = DiagnosisActionExecutor(
         session, projector, read_coordinator, scoping_runner, model_calls_remaining,
         partial(results.commit_response, projector, validate_conclusion=validate_conclusion),
     )
     try:
         stop = await execute_diagnosis(
-            session, admission, model=model, roles=roles, probe_gw=probe_gw,
+            actions, model=model, roles=roles, probe_gw=probe_gw,
             issue_verification=issue_verification, max_rounds=max_rounds,
             scoping_only=scoping_only, first_action_batch=first_action_batch,
         )
@@ -171,7 +169,7 @@ async def run_diagnosis(
         finalize_diagnosis(
             session=session, projector=projector,
             stop=DiagnosisStop("CANCELLED", "Diagnosis execution was cancelled."),
-            consecutive_rejections=admission.admission_state["consecutive_rejections"],
+            consecutive_rejections=actions.consecutive_rejections,
             persist_material=persist_material,
         )
         raise
@@ -200,7 +198,7 @@ async def run_diagnosis(
         set_protected_resources(budget, "settlement", {})
     return finalize_diagnosis(
         session=session, projector=projector, stop=stop,
-        consecutive_rejections=admission.admission_state["consecutive_rejections"],
+        consecutive_rejections=actions.consecutive_rejections,
         persist_material=persist_material,
         failure_already_persisted=failure_already_persisted,
     )

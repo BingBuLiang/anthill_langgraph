@@ -6,9 +6,7 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.host import general_delivery
 from anthill.host.history_authority import bind_general_history
 from anthill.host.availability import exact_replay_commands, topology_query_stamp
-from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.recall import recall_general
-from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.case.orchestration.verification_runner import VerificationRunner
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.enums import BudgetResource
@@ -21,15 +19,16 @@ from anthill.network.gateway import GatekeepingReadGateway
 
 
 async def execute_diagnosis(
-    session: DiagnosisSession, admission: TurnAdmissionService, *,
+    actions: DiagnosisActionExecutor, *,
     model: StructuredModel, roles: AgentRoleRegistry, probe_gw: GatekeepingReadGateway,
     issue_verification: IssueVerification, max_rounds: int | None, scoping_only: bool,
     first_action_batch: bool,
 ) -> DiagnosisStop:
+    session = actions.session
     budget, trace = session.budget, session.trace
-    model_calls_remaining = admission.model_calls_remaining
-    projector, read_coordinator = admission.projector, admission.read_coordinator
-    scoping_runner = admission.scoping
+    model_calls_remaining = actions.model_calls_remaining
+    projector, read_coordinator = actions.projector, actions.read_coordinator
+    scoping_runner = actions.scoping
     capabilities = session.capabilities
 
     def settlement_calls() -> int:
@@ -96,7 +95,6 @@ async def execute_diagnosis(
         bind_history = partial(
             bind_general_history, projector, directed_report=scoping_runner.directed_report, archive_proofs={},
         )
-        actions = DiagnosisActionExecutor(session)
         verification = VerificationRunner(
             session, read_coordinator, model, issue_verification, probe_gw, max_rounds,
             projector, roles=roles, scoping_runner=scoping_runner,
@@ -119,7 +117,7 @@ async def execute_diagnosis(
             load_skill=actions.execute_load_skill,
             inspect_evidence=actions.inspect_evidence,
             delegate_scoping=scoping_runner.delegate_scoping,
-            evidence_input=admission.take_general_evidence,
+            evidence_input=actions.take_general_evidence,
             record_tool_arguments=lambda payload: trace.append("native_tool_arguments", payload),
             record_tool_batch=lambda payload: trace.append("native_tool_batch", payload),
             evidence_delivered=partial(
@@ -135,21 +133,17 @@ async def execute_diagnosis(
             annotate_wire=partial(general_delivery.annotate_general_wire, session) if session.access else None,
             authorize_wire_material=partial(general_delivery.authorize_general_material, projector),
             delivery_actor=session.access.actor if session.access else None,
-            execute_pool_batch=lambda calls, revision, invocation, record_result: admission.execute_pool_batch(
-                actions, calls, revision, invocation, record_result=record_result,
-            ),
-            execute_observe_batch=lambda calls, revision, invocation, record_result: admission.execute_observe_batch(
-                calls, revision, invocation, record_result=record_result,
-            ),
-            review_native_action=admission.review_native_action,
-            review_reasoning=admission.review_reasoning,
+            execute_pool_batch=actions.execute_pool_batch,
+            execute_observe_batch=actions.execute_observe_batch,
+            review_native_action=actions.review_native_action,
+            review_reasoning=actions.review_reasoning,
             required_stop=session.hard_stop,
             settlement_calls=settlement_calls,
             begin_settlement=begin_settlement,
-            reasoning_receipt=lambda: admission.reasoning_receipt,
-            action_receipt=admission.action_receipt,
+            reasoning_receipt=lambda: actions.reasoning_receipt,
+            action_receipt=actions.action_receipt,
             committed_hypothesis_refs=lambda: sorted(session.known_hypotheses),
-            record_correction=admission.record_correction,
+            record_correction=actions.record_correction,
             model_input=projector.model_input,
             bind_history=bind_history,
             record_interaction=trace.append,

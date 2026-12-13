@@ -427,11 +427,11 @@ class GeneralDiagnosisAgent:
         evidence_transport_rejected: Callable[[str], None] | None = None,
         execute_pool_batch: Callable[
             [tuple[tuple[str, str, InspectEvidenceDiagnosisAction | LoadSkillDiagnosisAction], ...],
-             int, str, Callable[[dict, dict | None], None]], list[dict]
+             int, str, Callable[[dict, dict | None], None]], None
         ] | None = None,
         execute_observe_batch: Callable[
             [tuple[tuple[str, str, ReadNetworkDiagnosisAction | ReadCliDiagnosisAction], ...],
-             int, str, Callable[[dict, dict | None], None]], Awaitable[list[dict]]
+             int, str, Callable[[dict, dict | None], None]], Awaitable[None]
         ] | None = None,
         review_reasoning: Callable[
             [ProposeHypotheses | ReviseHypothesis | SubmitClaims,
