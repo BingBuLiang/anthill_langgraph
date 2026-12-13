@@ -14,7 +14,9 @@ from anthill.topology.pool import TopologyPool
 from anthill.topology.query import TopologySelection
 from anthill.topology.versions import present_topology_versions
 from anthill.workbench import working_set
-from anthill.workbench.projection import compact_schema, project_workbench, suppress_delivered_fact_duplicates
+from anthill.workbench.projection import (
+    compact_schema, material_ranges, project_workbench, suppress_delivered_fact_duplicates,
+)
 
 _PARSER_UPDATE_EXAMPLES = 4
 
@@ -455,3 +457,38 @@ def project_scoping_windows(
             # The optional card may not displace already-selected evidence.
             view.pop("current_delivery_for_assigned_question")
     return encode(windows)
+
+
+def annotate_structural_source(
+    actual: dict, basis_refs: Sequence[str], *, resolve_material: Callable[[dict], dict] | None,
+    rendered_workbench: Callable[[], dict | None],
+) -> None:
+    # A raw capture locator has no citation authority.
+    # Suggest only windows from that same observation
+    # actually presented in this request; never substitute.
+    if actual.get("code") == "STRUCTURAL_SOURCE_UNAVAILABLE" and (
+        match := fullmatch(r"basis_refs\[(\d+)\]", str(actual.get("field_path")))
+    ) and resolve_material and (
+        rendered := rendered_workbench()
+    ) is not None:
+        wrong = basis_refs[int(match[1])]
+        observation = (wrong[3:-8] if wrong.startswith("ev:obs:")
+                       and wrong.endswith(":raw-cli") else wrong)
+        if observation.startswith("obs:"):
+            candidates = []
+            for row in material_ranges(rendered):
+                ref, citation = row.get("ref"), row.get("evidence_ref")
+                if (not isinstance(ref, str)
+                        or not isinstance(citation, str)
+                        or not fullmatch(r"E[0-9]+", citation)
+                        or row.get("stream") != "stdout"):
+                    continue
+                resolved = resolve_material({"observation_id": ref})
+                if resolved["observation_id"] == observation:
+                    candidates.append(citation)
+            if candidates:
+                shown = ", ".join(dict.fromkeys(candidates[:3]))
+                actual["detail"] = (
+                    "This observation lookup reference is not citable. For the same observation, "
+                    f"choose the delivered window that covers your claim: {shown}."
+                )

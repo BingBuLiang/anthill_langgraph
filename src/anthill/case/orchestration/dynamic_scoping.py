@@ -5,12 +5,11 @@ from collections.abc import Awaitable, Callable, Collection, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from json import dumps, loads
-from re import fullmatch
 from sqlite3 import Error as SQLiteError
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.workbench.scoping import present_parser_updates, project_scoping_windows
+from anthill.workbench.scoping import annotate_structural_source, present_parser_updates, project_scoping_windows
 from anthill.workbench.history_projection import detached_sources, initial_tool_history
 from anthill.host.loop import run_agent_turns, invoke_native
 from anthill.host.session import RoleSession
@@ -1013,37 +1012,10 @@ async def investigate_structure(
                             # The pass registers committed refs before this separate
                             # private record append. The SQLite commit is authoritative.
                             actual = submit_item(item, index)
-                            # A raw capture locator has no citation authority.
-                            # Suggest only windows from that same observation
-                            # actually presented in this request; never substitute.
-                            if actual.get("code") == "STRUCTURAL_SOURCE_UNAVAILABLE" and (
-                                match := fullmatch(r"basis_refs\[(\d+)\]", str(actual.get("field_path")))
-                            ) and delivery.resolve_material and (
-                                rendered := delivery.rendered_workbench()
-                            ) is not None:
-                                from anthill.workbench.projection import material_ranges
-
-                                wrong = item.basis_refs[int(match[1])]
-                                observation = (wrong[3:-8] if wrong.startswith("ev:obs:")
-                                               and wrong.endswith(":raw-cli") else wrong)
-                                if observation.startswith("obs:"):
-                                    candidates = []
-                                    for row in material_ranges(rendered):
-                                        ref, citation = row.get("ref"), row.get("evidence_ref")
-                                        if (not isinstance(ref, str)
-                                                or not isinstance(citation, str)
-                                                or not fullmatch(r"E[0-9]+", citation)
-                                                or row.get("stream") != "stdout"):
-                                            continue
-                                        resolved = delivery.resolve_material({"observation_id": ref})
-                                        if resolved["observation_id"] == observation:
-                                            candidates.append(citation)
-                                    if candidates:
-                                        shown = ", ".join(dict.fromkeys(candidates[:3]))
-                                        actual["detail"] = (
-                                            "This observation lookup reference is not citable. For the same observation, "
-                                            f"choose the delivered window that covers your claim: {shown}."
-                                        )
+                            annotate_structural_source(
+                                actual, item.basis_refs, resolve_material=delivery.resolve_material,
+                                rendered_workbench=delivery.rendered_workbench,
+                            )
                             try:
                                 result = StructuralAssertionOutcome.model_validate({"index": index, **actual})
                             except (ValidationError, ValueError):
