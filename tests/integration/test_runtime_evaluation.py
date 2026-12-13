@@ -196,7 +196,7 @@ async def diagnose(
         **options,
         model_factory=lambda trace, roles: OpenAIStructuredModel(
             trace,
-            api_key="offline",
+            api_key="fixture-runtime-token-6c2a71-not-a-real-key",
             model=None,
             roles=roles,
             base_url="https://mock.invalid/v1",

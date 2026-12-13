@@ -1210,3 +1210,38 @@ async def test_t21_finish_commit_survives_crash_before_cleanup(store, monkeypatc
     assert [e["outcome"] for e in log if e["kind"] == "closed"] == ["CANCELLED"]
     with store.transaction(write=False) as tx:
         assert tx.get(CASE).diagnosis_result.action_digest == end["action_digest"]
+
+
+@pytest.mark.parametrize("explicit_wait", [True, False])
+async def test_report_wait_or_no_op_suspends_until_the_next_request(store, explicit_wait):
+    async def respond(ctx, n, wire):
+        if ctx["capability"] == "origin":
+            if n == 1:
+                return [ask(), WAIT]
+            if n == 3:
+                [notice] = ctx["events"]
+                assert notice["system"]["kind"] == "quiescence"
+                with store.transaction(write=False) as tx:
+                    worker = tx.instances(CASE)["worker"]
+                    assert worker["status"] == "SUSPENDED" and worker["turn"] is None
+                    assert not tx.pending(CASE, "worker") and not tx.relations(CASE)
+                return [ask(), WAIT]
+            return [WAIT]
+        if n == 1:
+            [request] = inbound(ctx)
+            return [report(request), WAIT] if explicit_wait else [report(request)]
+        if not explicit_wait and n == 2:
+            assert not ctx["events"] and not ctx["inbound"] and not ctx["outbound"]
+            return "No additional work."
+        [next_request] = inbound(ctx)
+        assert ctx["workbench"]["feedback"][0]["name"] == "report"
+        return [report(next_request), WAIT]
+
+    _, wires = await run(store, respond)
+    worker = [w for w in wires if w["capability"] == "worker"]
+    assert len(worker) == (2 if explicit_wait else 3)
+    assert {w["instance_handle"] for w in worker} == {"worker"}
+    assert [m["request_id"] for m in messages(wires, "REPORT")] == [
+        m["message_id"] for m in messages(wires, "REQUEST")
+    ]
+    assert len(messages(wires, "REPORT")) == 2

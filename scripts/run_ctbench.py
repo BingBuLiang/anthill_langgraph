@@ -318,7 +318,7 @@ def _run_in_directory(
     with ExitStack() as stack:
         if args.archive_sdk and not args.probe:
             stack.enter_context(archive_sdk_http(directory, config.get("OPENAI_API_KEY")))
-        if args.no_case_call_limit:
+        if not args.probe and (args.no_case_call_limit or "CTBENCH_MAX_MODEL_COST_USD" in config):
             stack.enter_context(guard_case_model_cost(directory, config))
         return asyncio.run(run(args, case, directory, config, roles=None))
 

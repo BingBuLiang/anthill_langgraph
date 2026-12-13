@@ -29,7 +29,10 @@ def test_open_case_limits_only_enter_end_to_end_ctbench(tmp_path, monkeypatch):
     assert run_ctbench.main([*base, "--probe", "CE", "show ip route", "--no-case-call-limit"]) == 2
 
 
-@pytest.mark.parametrize("mode", ["cap", "missing_usage", "uncertain", "wrong_model", "wrong_host"])
+@pytest.mark.parametrize("mode", [
+    "cap", "missing_usage", "uncertain", "wrong_model", "wrong_host", "wrong_query",
+    "wrong_scheme", "wrong_port", "wrong_path", "wrong_credentials",
+])
 async def test_cost_guard_never_releases_unverified_or_excess_spend(tmp_path, monkeypatch, mode):
     if (http := getattr(_base_client, "httpx2", None)) is None:
         import httpx as http
@@ -52,8 +55,15 @@ async def test_cost_guard_never_releases_unverified_or_excess_spend(tmp_path, mo
         def request(url=endpoint, model="deepseek-flash"):
             return http.Request("POST", url, json={"model": model, "max_tokens": 6000})
 
-        if mode == "wrong_model" or mode == "wrong_host":
-            url = "https://fixture.invalid/chat/completions" if mode == "wrong_host" else endpoint
+        if mode.startswith("wrong"):
+            url = {
+                "wrong_host": "https://api.deepseek.com.fixture.invalid/chat/completions",
+                "wrong_query": endpoint + "?extra=1",
+                "wrong_scheme": endpoint.replace("https:", "http:"),
+                "wrong_port": endpoint.replace(".com/", ".com:8443/"),
+                "wrong_path": endpoint + "/other",
+                "wrong_credentials": endpoint.replace("://", "://fixture@"),
+            }.get(mode, endpoint)
             with pytest.raises(http.ProtocolError, match="MISMATCH|UNVERIFIED"):
                 await before(request(
                     url,
@@ -163,3 +173,65 @@ def test_disabling_runtime_deadline_fails_before_opening_a_case(tmp_path, monkey
     assert run_ctbench.main(["--dotenv", str(config), "--run-dir", str(directory)]) == 2
     assert "CTBENCH_CASE_DEADLINE_ENABLED" in capsys.readouterr().err
     assert not directory.exists()
+
+
+@pytest.mark.parametrize("boundary", ["cost", "calls", "deadline"])
+def test_finite_ctbench_limits_apply_independently(tmp_path, monkeypatch, boundary):
+    """A finite call count must not switch off the configured pre-send USD cap."""
+    from pathlib import Path
+    from time import time
+
+    import httpx
+
+    from anthill.ctbench.client import CTBenchClient, HTTPReply
+    from anthill.ctbench.session import capture_commands
+    from anthill.host import loop
+
+    directory = tmp_path / "offline"
+    captures = Path(__file__).resolve().parents[2] / "CTBench_question" / "1"
+    devices = sorted(capture_commands(captures))
+    sent = []
+
+    async def inventory(self, path, payload=None):
+        if path == "/ip/health":
+            return HTTPReply(200, b'{"status":"ok"}')
+        assert path == "/ip/api/agent/get_devices_list"
+        return HTTPReply(200, json.dumps({
+            "status": "success", "question_id": 1, "devices": devices, "device_count": len(devices),
+        }).encode())
+
+    async def respond(request):
+        sent.append(request)
+        if boundary == "deadline":
+            monkeypatch.setattr(loop, "time", lambda: time() + 120)
+        return httpx.Response(200, json={
+            "id": "mock", "model": "deepseek-flash", "object": "chat.completion", "created": 1,
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "No further actions."}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        })
+
+    class OfflineClient(httpx.AsyncClient):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs, transport=httpx.MockTransport(respond))
+
+    monkeypatch.setattr(CTBenchClient, "request", inventory)
+    monkeypatch.setattr(httpx, "AsyncClient", OfflineClient)
+    monkeypatch.setattr(run_ctbench, "load_pipeline_config", lambda _: {
+        "OPENAI_API_KEY": "offline-cost-fixture", "OPENAI_BASE_URL": "https://api.deepseek.com",
+        "ANTHILL_MODEL_CONTEXT_TOKENS": "8192", "CTBENCH_CASE_TIMEOUT_SECONDS": "60",
+        "CTBENCH_CASE_CALL_LIMIT": "1" if boundary == "calls" else "10",
+        "CTBENCH_MAX_MODEL_COST_USD": "0.01" if boundary == "cost" else "1",
+        "CTBENCH_INPUT_USD_PER_MTOK": "0.30", "CTBENCH_OUTPUT_USD_PER_MTOK": "1.20",
+    })
+    assert run_ctbench.main(["--question", "1", "--run-dir", str(directory)]) == 0
+    assert len(sent) == (0 if boundary == "cost" else 1)
+    audit = [json.loads(line) for line in (directory / "case-cost.jsonl").read_text().splitlines()]
+    result = json.loads((directory / "offline.json").read_text())
+    assert result["status"] == "STOPPED" and result["diagnosis_result"] is None
+    if boundary == "cost":
+        assert audit[-1]["code"] == "CTBENCH_CASE_COST_LIMIT" and audit[-1]["attempts"] == 0
+    else:
+        assert [e["event"] for e in audit] == ["configured", "reserved", "settled"]
+        reason = "BUDGET_EXHAUSTED" if boundary == "calls" else "CASE_DEADLINE_REACHED"
+        assert result["termination"]["reason_code"] == reason

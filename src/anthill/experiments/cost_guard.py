@@ -35,7 +35,8 @@ def guard_case_model_cost(directory: Path, config):
     base_url = (config.get("OPENAI_BASE_URL") or "").rstrip("/")
     if base_url not in ("https://api.deepseek.com", "https://api.deepseek.com/v1"):
         raise ValueError("CTBench open Case limits require the official DeepSeek endpoint.")
-    endpoint = http.URL(base_url + "/chat/completions")
+    # The production httpx client and the SDK default may use different URL classes.
+    endpoint = base_url + "/chat/completions"
     token_ceiling = 1_048_576  # Conservative upper bound for the documented 1M Flash context.
     million = Decimal(1_000_000)
     spent = Decimal(0)
@@ -64,7 +65,7 @@ def guard_case_model_cost(directory: Path, config):
             nonlocal attempts, pending
             if frozen or pending is not None:
                 refuse(request, "CTBENCH_COST_ACCOUNTING_UNAVAILABLE")
-            if request.method != "POST" or request.url != endpoint:
+            if request.method != "POST" or str(request.url) != endpoint:
                 refuse(request, "CTBENCH_COST_ENDPOINT_MISMATCH")
             try:
                 body = json.loads(request.content)
