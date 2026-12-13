@@ -652,6 +652,14 @@ class DomainTransaction:
         )
         self.change_status(case_id, actor, "WAITING", "RUNNING")
 
+    def visible_handles(self, case_id: str, turn: str) -> list[str]:
+        row = self._one(
+            """SELECT payload FROM diagnosis_events WHERE case_id=?
+               AND json_extract(payload,'$.kind')='invoked'
+               AND json_extract(payload,'$.turn')=?""", case_id, turn,
+        )
+        return loads(row["payload"])["visible"]
+
     def pending(self, case_id: str, actor: str) -> list[tuple[int, dict]]:
         return [(r["sequence"], loads(r["payload"])) for r in self._db.execute(
             """SELECT i.sequence,e.payload FROM inbox i JOIN diagnosis_events e

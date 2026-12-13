@@ -4,6 +4,7 @@ import asyncio
 from time import time
 from uuid import uuid4
 
+from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
 from anthill.host.budget import reserve, settle
 from anthill.host.dispatch import dispatch, drain_cleanup, lineage, start, terminate
@@ -12,7 +13,39 @@ from anthill.host.native_tools import communication_tools, native_actions
 from anthill.host.session import load_context
 
 
-async def _turn(store, case_id, actor, roles, invoke, authorize, resolve, project, tools):
+def _quiescence(tx, case_id, owner, limits):
+    """Called only after the scheduler drains local tasks; recheck the full snapshot."""
+    active = {key: row for key, row in tx.instances(case_id).items() if row["status"] != "DONE"}
+    if not active or any(row["status"] != "WAITING" or row["turn"] for row in active.values()):
+        return
+    for actor in active:
+        if tx.pending(case_id, actor):
+            tx.change_status(case_id, actor, "WAITING", "RUNNING")
+            return
+    _, budget = tx.budget(case_id, "execution")
+    if time() >= limits["deadline"]:
+        terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
+        return
+    if (budget.available(BudgetResource.LLM_CALL) < 1
+            or budget.available(BudgetResource.LLM_TOKEN) < limits["token_bound"]):
+        terminate(tx, case_id, owner, "BUDGET_EXHAUSTED")
+        return
+    for event in reversed(tx.diagnosis_events(case_id)):
+        if event["kind"] == "quiescence":
+            terminate(tx, case_id, owner, "GLOBAL_QUIESCENCE")
+            return
+        if event["kind"] == "action" and (
+            event["outcome"] == "EXECUTED"
+            or event["outcome"] == "ACCEPTED" and event["name"] in {"request", "inform"}
+        ):
+            break
+    sequence = tx.record(
+        case_id, kind="quiescence", outcome="BLOCKED", reason_code="GLOBAL_QUIESCENCE",
+    )
+    tx.enqueue(case_id, owner, sequence)
+
+
+async def _turn(store, case_id, actor, roles, invoke, authorize, resolve, project, tools, retry):
     turn = uuid4().hex
     with store.transaction() as tx:
         owner, limits = tx.execution(case_id)
@@ -40,7 +73,10 @@ async def _turn(store, case_id, actor, roles, invoke, authorize, resolve, projec
             return
         tx.claim_turn(case_id, actor, turn)
         selected = {item["sequence"] for item in context["events"]}
-        tx.record(case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected))
+        tx.record(
+            case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
+            visible=[item["instance_handle"] for item in context["active"]],
+        )
 
     tokens = None
     confirmed = ()
@@ -74,20 +110,27 @@ async def _turn(store, case_id, actor, roles, invoke, authorize, resolve, projec
             tx.record(case_id, kind="late_return", turn=turn, actor=actor)
             tx.end_turn(case_id, turn)
             return
-        if not set(confirmed or ()) <= selected:
+        confirmed = confirmed or ()
+        if not isinstance(confirmed, (list, tuple)) or not all(
+            type(item) is int and item in selected for item in confirmed
+        ):
             error = "INVALID_INPUT_CONFIRMATION"
         else:
-            tx.confirm(case_id, actor, turn, confirmed or ())
+            tx.confirm(case_id, actor, turn, set(confirmed))
+            if selected:
+                tx.record(case_id, kind="delivery", turn=turn, confirmed=sorted(set(confirmed)))
         if error:
             tx.end_turn(case_id, turn)
             if time() >= limits["deadline"]:
                 terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
+            elif error == "PROVIDER_ERROR" and retry and retry(tx, case_id, actor, error):
+                tx.record(case_id, kind="retry", actor=actor, turn=turn, reason_code=error)
             else:
                 terminate(tx, case_id, actor, error)
             return
         tx.save_reply(case_id, turn, message)
 
-    wait = False
+    wait = rejected_terminal = False
     for ordinal in range(len(message["tool_calls"])):
         with store.transaction() as tx:
             event = dispatch(
@@ -97,14 +140,18 @@ async def _turn(store, case_id, actor, roles, invoke, authorize, resolve, projec
             if event is None or tx.instances(case_id)[actor]["status"] == "DONE":
                 break
             wait |= event["name"] == "wait" and event["outcome"] == "ACCEPTED"
+            rejected_terminal |= (
+                event["name"] in {"report", "finish"} and event["outcome"] == "REJECTED"
+            )
     with store.transaction() as tx:
         tx.end_turn(case_id, turn)
-        if wait and not tx.pending(case_id, actor):
+        if wait and not rejected_terminal and not tx.pending(case_id, actor):
             tx.change_status(case_id, actor, "RUNNING", "WAITING")
 
 
 async def run_case(
-    store, case_id, *, root, roles, invoke, authorize, resolve, project, limits, quotas, tools=None,
+    store, case_id, *, root, roles, invoke, authorize, resolve, project, limits, quotas,
+    tools=None, retry=None,
 ):
     """Use an existing Case with injected capability, policy and provider boundaries."""
     with store.transaction() as tx:
@@ -130,14 +177,15 @@ async def run_case(
             for actor, task in tasks.items():
                 if actor not in active:
                     task.cancel()
-            retry = False
+            start_failed = False
             for actor, row in active.items():
                 if actor in tasks or row["status"] != "RUNNING":
                     continue
                 if row["turn"]:
                     raise ContractViolation("EXECUTION_ALREADY_RUNNING")
                 coro = _turn(
-                    store, case_id, actor, roles, invoke, authorize, resolve, project, tools or {},
+                    store, case_id, actor, roles, invoke, authorize, resolve, project,
+                    tools or {}, retry,
                 )
                 try:
                     tasks[actor] = asyncio.create_task(coro)
@@ -145,11 +193,13 @@ async def run_case(
                     coro.close()
                     with store.transaction() as tx:
                         terminate(tx, case_id, actor, "START_FAILED")
-                    retry = True
-            if retry:
+                    start_failed = True
+            if start_failed:
                 continue
             if not tasks:
-                return {"outcome": "WAITING"}
+                with store.transaction() as tx:
+                    _quiescence(tx, case_id, owner, bounds)
+                continue
             deadline = min(row["deadline"] for row in active.values())
             await asyncio.wait(
                 tasks.values(), timeout=max(0, deadline - time()),

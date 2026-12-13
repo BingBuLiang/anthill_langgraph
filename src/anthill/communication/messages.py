@@ -3,6 +3,7 @@
 PARAMETERS = {
     "request": ("receiver", "content", "references"),
     "report": ("content", "references"),
+    "inform": ("receiver", "content", "references"),
     "wait": (),
 }
 
@@ -24,12 +25,25 @@ def validate_action(name: str, arguments: dict) -> dict:
     return arguments
 
 
-def resolve_receiver(name, receiver, *, capabilities, actor, inbound, relations):
+def resolve_receiver(name, receiver, *, capabilities, actor, inbound, relations, visible):
     """Resolve an address in one supplied snapshot, without granting access."""
     if name == "request":
         if receiver not in capabilities:
             raise ValueError("INVALID_TARGET")
         return receiver
+    if name == "inform":
+        if receiver.startswith("r:"):
+            if receiver not in relations:
+                raise ValueError("REQUEST_CLOSED")
+            caller, callee = relations[receiver]
+            if actor == caller:
+                return callee
+            if actor == callee:
+                return caller
+            raise ValueError("POLICY_DENIED")
+        if receiver.startswith("i:") and receiver in visible and receiver != actor:
+            return receiver
+        raise ValueError("INVALID_TARGET")
     if name == "report" and inbound is not None:
         return relations[inbound][0]
     raise ValueError("INVALID_ACTION")

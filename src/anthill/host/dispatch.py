@@ -29,7 +29,9 @@ def start(tx, case_id, root, roles, authorize, limits, quotas):
     roles.get(root)
     if case.status != CaseStatus.CREATED or not authorize(tx, case_id, None, "start", root):
         raise ContractViolation("INVALID_ROOT")
-    if limits["capacity"] < 1 or limits["depth"] < 0:
+    if limits["capacity"] < 1 or limits["depth"] < 0 or (
+        "inbox_capacity" in limits and limits["inbox_capacity"] < 1
+    ):
         raise ContractViolation("INVALID_LIMITS")
     actor = _create(tx, case_id, root, limits)
     tx.replace(case.advance(CaseStatus.RUNNING), case.revision)
@@ -92,7 +94,7 @@ def drain_cleanup(tx, case_id):
             done.append(child)
 
 
-def _send(tx, case_id, actor, name, args, roles, authorize, resolve):
+def _send(tx, case_id, actor, name, args, roles, authorize, resolve, turn):
     owner, limits = tx.execution(case_id)
     instances, relations = tx.instances(case_id), tx.relations(case_id)
     path = lineage(owner, instances, relations, actor)
@@ -101,8 +103,10 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve):
     inbound = path[0] if path else None
     target = resolve_receiver(
         name, args.get("receiver"), capabilities=roles.ids(), actor=actor,
-        inbound=inbound, relations=relations,
+        inbound=inbound, relations=relations, visible=tx.visible_handles(case_id, turn),
     )
+    if name == "inform" and lineage(owner, instances, relations, target) is None:
+        raise ValueError("INVALID_TARGET")
     if not authorize(tx, case_id, actor, name, target):
         raise ValueError("POLICY_DENIED")
     pins = []
@@ -126,6 +130,10 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve):
         case_id, identity, name.upper(), actor, target, args["content"], pins,
         inbound if name == "report" else None,
     )
+    if name == "inform":
+        seq = tx.record(case_id, kind="sent", message_id=identity)
+        tx.enqueue(case_id, target, seq)
+        return {"message_id": identity}
     if name == "request":
         tx.open_request(case_id, identity, actor, target)
         seq = tx.record(case_id, kind="sent", message_id=identity)
@@ -167,7 +175,7 @@ def dispatch(tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=Non
         if name in PARAMETERS:
             with tx.savepoint():
                 result = {} if name == "wait" else _send(
-                    tx, case_id, actor, name, args, roles, authorize, resolve,
+                    tx, case_id, actor, name, args, roles, authorize, resolve, turn,
                 )
             feedback = {"outcome": "ACCEPTED", **result}
         else:

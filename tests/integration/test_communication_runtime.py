@@ -73,7 +73,7 @@ def store(tmp_path):
 
 async def run(
     store, respond, *, root="origin", roles=None, authorize=allow, resolve=pin, case_id=CASE,
-    calls=30, tokens=3000, limits=None, finish_reason="tool_calls", **options,
+    calls=30, tokens=3000, limits=None, finish_reason="tool_calls", confirmation=None, **options,
 ):
     """Only the transport is mocked. The request body is the SDK's actual serialized input."""
     wires = []
@@ -88,7 +88,9 @@ async def run(
         counts[actor] += 1
         try:
             actions = await respond(ctx, counts[actor], wire)
-        except AssertionError as exc:
+        except TimeoutError:
+            raise
+        except Exception as exc:
             errors.append(exc)
             raise
         if actions is None:
@@ -120,6 +122,8 @@ async def run(
                            if w["instance_handle"] == context["instance_handle"])
             assert matched == context
             trusted = [item["sequence"] for item in matched["events"]]
+            if confirmation is not None:
+                trusted = confirmation(matched, counts[matched["instance_handle"]], trusted)
             return (choice.message.model_dump(exclude_none=True), choice.finish_reason,
                     reply.usage.total_tokens, trusted)
 
@@ -422,3 +426,236 @@ async def test_t06_revision_advances_while_report_is_in_flight(store):
     [answer] = messages(wires, "REPORT")
     assert version == 2 and answer["request_id"] == original["message_id"]
     assert original["references"] == answer["references"] == ["record@1"]
+
+
+def inform(target, content="Notice", refs=()):
+    return "inform", {"receiver": target, "content": content, "references": list(refs)}
+
+
+@pytest.mark.parametrize("already_waiting", [True, False])
+async def test_t04_t27_direct_cross_branch_never_preempts_or_loses_a_wakeup(store, already_waiting):
+    receiver_ready = asyncio.Event()
+    notice_sent = asyncio.Event()
+
+    def authorize(tx, case, actor, operation, target):
+        if operation == "describe_task" and tx.instances(case)[target]["capability"] == "reader":
+            return False
+        return True
+
+    async def respond(ctx, n, wire):
+        if not ctx["inbound"]:
+            return [ask("reader", "Confidential task."), ask("writer"), WAIT] if n == 1 else [WAIT]
+        if ctx["capability"] == "reader":
+            if n == 1:
+                receiver_ready.set()
+                if not already_waiting:
+                    await notice_sent.wait()
+                    with store.transaction(write=False) as tx:
+                        actor = ctx["instance_handle"]
+                        assert tx.instances(CASE)[actor]["status"] == "RUNNING"
+                        assert len(tx.pending(CASE, actor)) == 2
+                    assert len(ctx["events"]) == 1
+                return [WAIT, WAIT]
+            assert n == 2
+            assert ctx["events"][0]["message"]["content"] == "Notice"
+            return [report("read")]
+        await receiver_ready.wait()
+        if n == 1:
+            [reader] = [x for x in ctx["active"] if x["capability"] == "reader"]
+            assert set(reader) == {"instance_handle", "capability"}
+            assert "Confidential" not in str(ctx)
+            with store.transaction(write=False) as tx:
+                status = tx.instances(CASE)[reader["instance_handle"]]["status"]
+                assert status == ("WAITING" if already_waiting else "RUNNING")
+            return [inform(reader["instance_handle"])]
+        notice_sent.set()
+        return [report("sent")]
+
+    roles = AgentRoleRegistry(map(role, ("origin", "reader", "writer")))
+    _, wires = await run(store, respond, roles=roles, authorize=authorize)
+    [notice] = messages(wires, "INFORM")
+    assert not notice["request_id"] and len(messages(wires, "REPORT")) == 2
+    assert len(actions(snapshot(store)[2], "request")) == 2
+
+
+async def test_t19_ordered_inbox_batches_leave_real_backlog(store):
+    async def respond(ctx, n, wire):
+        if ctx["inbound"]:
+            return [*(inform(ctx["inbound"], text) for text in ("a", "b", "c")), report("d")]
+        return [ask(), WAIT] if n == 1 else [WAIT]
+
+    _, wires = await run(store, respond, limits={"inbox_capacity": 1})
+    batches = [w for w in wires if not w["inbound"] and any("message" in e for e in w["events"])]
+    assert [w["backlog"] for w in batches] == [3, 2, 1, 0]
+    assert [w["events"][0]["message"]["content"] for w in batches] == list("abcd")
+    assert len({w["events"][0]["sequence"] for w in batches}) == 4
+    with store.transaction(write=False) as tx:
+        assert not tx.pending(CASE, wires[0]["instance_handle"])
+
+
+async def test_t12_no_ack_on_failed_or_uncertain_input_replays_only_undelivered_items(store):
+    retried = []
+
+    def allow_retry(tx, case_id, actor, error):
+        retried.append((actor, error))
+        return len(retried) == 1
+
+    def confirm(ctx, attempted, sequences):
+        return None if ctx["inbound"] and attempted == 2 else sequences
+
+    async def respond(ctx, n, wire):
+        if not ctx["inbound"]:
+            return [ask(), WAIT] if n == 1 else [WAIT]
+        if n == 1:
+            return None
+        if n == 2:
+            return [inform(ctx["inbound"]), WAIT]
+        assert n == 3
+        return [report("done")]
+
+    _, wires = await run(store, respond, retry=allow_retry, confirmation=confirm)
+    delegated = [ctx for ctx in wires if ctx["inbound"]]
+    assert len(delegated) == 3
+    assert len({ctx["events"][0]["sequence"] for ctx in delegated}) == 1
+    assert retried == [(delegated[0]["instance_handle"], "PROVIDER_ERROR")]
+    before = snapshot(store)
+    [sent] = actions(before[2], "inform")
+    with store.transaction() as tx:
+        assert dispatch(tx, CASE, sent["turn"], 0, roles=None, authorize=None, resolve=None) == sent
+    assert before == snapshot(store)
+    assert len(messages(wires, "INFORM")) == len(messages(wires, "REPORT")) == 1
+    assert len(before[3].reservations) == 1
+
+
+async def test_t12_confirmation_cannot_name_an_unselected_event(store):
+    async def respond(ctx, n, wire):
+        return [report("forged")] if ctx["inbound"] else ([ask(), WAIT] if n == 1 else [WAIT])
+
+    def confirm(ctx, attempted, sequences):
+        return [sequences[0] + 1] if ctx["inbound"] else sequences
+
+    _, wires = await run(store, respond, confirmation=confirm)
+    assert not messages(wires, "REPORT")
+    child = next(ctx for ctx in wires if ctx["inbound"])
+    with store.transaction(write=False) as tx:
+        assert tx.pending(CASE, child["instance_handle"])[0][0] == child["events"][0]["sequence"]
+        assert any(e.get("reason_code") == "INVALID_INPUT_CONFIRMATION"
+                   for e in tx.diagnosis_events(CASE))
+
+
+@pytest.mark.parametrize("first", [True, False])
+async def test_t22_t29_wait_intent_and_both_terminal_outcomes(store, first):
+    async def respond(ctx, n, wire):
+        if ctx["inbound"]:
+            return [WAIT, report("valid"), ask(), WAIT]
+        if n == 1:
+            return ([WAIT, WAIT, report("not an owner"), ask()] if first
+                    else [ask(), report("not an owner"), WAIT, WAIT])
+        if n == 2:
+            assert not ctx["events"]
+            feedback = ctx["workbench"]["feedback"]
+            [rejection] = [e for e in feedback if e["name"] == "report"]
+            assert rejection["reason_code"] == "INVALID_ACTION"
+        return [WAIT]
+
+    _, wires = await run(store, respond)
+    log = snapshot(store)[2]
+    assert len(actions(log, "request")) == 1
+    assert [e["outcome"] for e in actions(log, "report")] == ["REJECTED", "ACCEPTED"]
+    assert [r["content"] for r in messages(wires, "REPORT")] == ["valid"]
+
+
+@pytest.mark.parametrize("new_path", [False, True])
+async def test_t26_quiescence_wakes_once_per_real_path_not_per_wait_or_rejection(store, new_path):
+    async def respond(ctx, n, wire):
+        if ctx["inbound"]:
+            return [WAIT]
+        if n == 1:
+            return [ask(), WAIT]
+        assert ctx["events"][0]["system"]["reason_code"] == "GLOBAL_QUIESCENCE"
+        if new_path and n == 2:
+            return [ask(), WAIT]
+        return [ask("missing"), WAIT, WAIT]
+
+    result, wires = await run(store, respond)
+    instances, opened, log, ledger = snapshot(store)
+    assert result["reason_code"] == "GLOBAL_QUIESCENCE"
+    assert len([e for e in log if e["kind"] == "quiescence"]) == 1 + int(new_path)
+    assert not opened and all(row["status"] == "DONE" for row in instances.values())
+    assert ledger.used[CALL] == len(wires) == 3 + 2 * int(new_path)
+    assert len([e for e in log if e["kind"] == "closed"]) == 1 + int(new_path)
+
+
+async def test_t14_t27_discovery_is_neither_communication_nor_cross_case_authority(store):
+    create(store, "case:other")
+
+    async def wait(ctx, n, wire):
+        return [WAIT]
+
+    _, foreign = await run(store, wait, case_id="case:other")
+    foreign_handle = foreign[0]["instance_handle"]
+
+    def authorize(tx, case, actor, op, target):
+        if op == "discover_instance" and tx.instances(case)[target]["capability"] == "private":
+            return False
+        return op != "inform"
+
+    async def respond(ctx, n, wire):
+        if not ctx["inbound"]:
+            return [ask("private"), ask(), WAIT] if n == 1 else [WAIT]
+        if ctx["capability"] == "private":
+            return [WAIT]
+        assert {x["capability"] for x in ctx["active"]} == {"origin"}
+        reader = ctx["active"][0]["instance_handle"]
+        return [inform(reader), inform(foreign_handle), report("no delivery")]
+
+    roles = AgentRoleRegistry(map(role, ("origin", "private", "worker")))
+    _, wires = await run(store, respond, roles=roles, authorize=authorize)
+    outcomes = actions(snapshot(store)[2], "inform")
+    assert [e["reason_code"] for e in outcomes] == ["POLICY_DENIED", "INVALID_TARGET"]
+    assert not messages(wires, "INFORM")
+
+
+async def test_t12_t19_partial_confirmation_is_not_a_high_water_mark(store):
+    def confirm(ctx, attempted, sequences):
+        if not ctx["inbound"] and attempted == 2:
+            return sequences[::2]
+        return sequences
+
+    async def respond(ctx, n, wire):
+        if ctx["inbound"]:
+            return [inform(ctx["inbound"], "first"), inform(ctx["inbound"], "middle"),
+                    report("last")]
+        return [ask(), WAIT] if n == 1 else [WAIT]
+
+    _, wires = await run(store, respond, confirmation=confirm)
+    batches = [[e["sequence"] for e in w["events"] if "message" in e]
+               for w in wires if not w["inbound"]]
+    assert len(batches[1]) == 3 and batches[2] == [batches[1][1]]
+    assert len(actions(snapshot(store)[2], "inform")) == 2
+
+
+async def test_t14_delivery_rechecks_reference_rights_after_enqueue(store):
+    revoked = False
+
+    def resolve(tx, case_id, actor, ref):
+        return None if revoked else pin(tx, case_id, actor, ref)
+
+    def revoke(tx, case_id, actor, args):
+        nonlocal revoked
+        revoked = True
+        return "done"
+
+    async def respond(ctx, n, wire):
+        if ctx["inbound"]:
+            [incoming] = ctx["events"]
+            assert incoming["message"]["references"] == []
+            assert incoming["message"]["references_withheld"]
+            return [report("No access to cited source.")]
+        return [ask(refs=["record@1"]), ("revoke", {}), WAIT] if n == 1 else [WAIT]
+
+    roles = AgentRoleRegistry([role("origin", ("revoke",)), role("worker")])
+    schema = {"type": "function", "function": {"name": "revoke", "parameters": {}}}
+    _, wires = await run(store, respond, resolve=resolve, roles=roles,
+                         tools={"revoke": (schema, revoke)})
+    assert len(messages(wires, "REPORT")) == 1

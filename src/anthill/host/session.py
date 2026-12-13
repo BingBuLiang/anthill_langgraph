@@ -3,6 +3,26 @@
 from anthill.contracts.errors import ContractViolation
 
 
+def active_instances(tx, case_id, viewer, authorize):
+    """Only current handles, capability names and independently disclosable task descriptions."""
+    inbound = {callee: ref for ref, (_, callee) in tx.relations(case_id).items()}
+    owner, _ = tx.execution(case_id)
+    found = []
+    for handle, row in tx.instances(case_id).items():
+        if handle == viewer or row["status"] == "DONE":
+            continue
+        if not authorize(tx, case_id, viewer, "discover_instance", handle):
+            continue
+        item = {"instance_handle": handle, "capability": row["capability"]}
+        if authorize(tx, case_id, viewer, "describe_task", handle):
+            if handle == owner:
+                item["task"] = tx.get(case_id).task.question
+            elif handle in inbound:
+                item["task"] = tx.message(case_id, inbound[handle])["content"]
+        found.append(item)
+    return found
+
+
 def load_context(tx, case_id, actor, roles, authorize, resolve, project):
     """Build one private model input using current authority, not the sender's receipts."""
     row = tx.instances(case_id)[actor]
@@ -12,7 +32,9 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
     inbound = next((ref for ref, (_, callee) in relations.items() if callee == actor), None)
     events = []
     pending = tx.pending(case_id, actor)
-    for sequence, event in pending:
+    _, limits = tx.execution(case_id)
+    batch = pending[:limits.get("inbox_capacity")]
+    for sequence, event in batch:
         if "message_id" in event:
             message = tx.message(case_id, event["message_id"])
             if not authorize(tx, case_id, actor, "receive", message["sender"]):
@@ -33,6 +55,8 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
         "inbound": inbound,
         "outbound": [ref for ref, (caller, _) in relations.items() if caller == actor],
         "events": events,
+        "backlog": len(pending) - len(batch),
+        "active": active_instances(tx, case_id, actor, authorize),
         "workbench": project(tx, case_id, actor, tx.history(case_id, actor)),
     }
     if not inbound:

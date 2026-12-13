@@ -29,7 +29,7 @@ SCHEMA = """
     CREATE TABLE messages (
         case_id TEXT NOT NULL,
         message_id TEXT NOT NULL,
-        primitive TEXT NOT NULL CHECK(primitive IN ('REQUEST','REPORT')),
+        primitive TEXT NOT NULL CHECK(primitive IN ('REQUEST','REPORT','INFORM')),
         sender TEXT NOT NULL,
         receiver TEXT NOT NULL,
         content TEXT NOT NULL CHECK(length(trim(content)) > 0),
