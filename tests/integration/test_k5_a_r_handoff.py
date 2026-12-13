@@ -31,7 +31,7 @@ from test_structural_assertions_k4 import (
 )
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.orchestration import context_projector
+from anthill.host import context_projector
 from anthill.communication.scoping import RESULT_RELATION_LIMIT
 from anthill.workbench.scoping import initial_handoff_refs
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore

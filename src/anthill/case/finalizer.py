@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 from pydantic import JsonValue
 
-from anthill.case.orchestration.context_projector import DiagnosisContextProjector
+from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.host.report_authority import assess_reports
 from anthill.communication.delivery import report_audit
 from anthill.reasoning.reports import report_is_current

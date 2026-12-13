@@ -16,7 +16,7 @@ from anthill.workbench.context_pack import build_context_pack
 from anthill.reasoning.epistemic_history import EpistemicCommit, KnowledgeProjection
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.host.budget import ACCESS_RESOURCES
-from anthill.case.orchestration.context_projector import DiagnosisContextProjector
+from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.host.diagnosis_read import (
     admit_cli_read,
     admit_diagnosis_read,

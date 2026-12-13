@@ -1,30 +1,17 @@
-"""Project the case and model-visible diagnosis context."""
+"""Bind live Host grants and verified delivery facts to immutable Workbench inputs."""
+
+from __future__ import annotations
 
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
-
-from anthill.communication.messages import ScopingRequestPayload
-from anthill.workbench.context_pack import build_context_pack, diagnosis_focus, with_investigation_view
-from anthill.workbench.scoping import projected_handoff
-from anthill.case.evidence_access import EvidenceAccess
-from anthill.evidence.selection import context_material_visibility
-from anthill.evidence.topology_sources import topology_source_lookup
-from anthill.evidence.decision_basis import evidence_version
-from anthill.host.availability import action_availability
-from anthill.host.diagnosis_session import DiagnosisSession
-from anthill.host.history_authority import require_shareable_report_wire
-from anthill.host.report_authority import (
-    assess_reports, pending_report_disclosable, report_disclosable,
-)
-from anthill.reasoning.reports import hypothesis_report_pin
 from anthill.communication.delivery import delivered_report_refs
-from anthill.evidence.references import ReferenceIssue
-from anthill.topology.versions import topology_version
-from anthill.reasoning.versions import canonical_ref
-from anthill.workbench.cognition import cognition_view
-from anthill.evidence.references import evidence_pin
-from anthill.topology.versions import topology_ref
+from anthill.communication.messages import (
+    HandoffEnvelope,
+    ScopingRequestPayload,
+    VerificationReport,
+)
 from anthill.contracts.context_pack import (
     ContextPack,
     EpistemicStateSummary,
@@ -36,38 +23,54 @@ from anthill.contracts.errors import (
     ContractViolation,
     PermissionDenied,
 )
-from anthill.contracts.explanation import DiagnosisDecisionInput
-from anthill.communication.messages import VerificationReport
 from anthill.contracts.observations import ObservationRecord
-from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
-from anthill.workbench.general import general_view, project_verification_reports
-from anthill.workbench.projection import project_workbench
 from anthill.contracts.scopes import InvestigationScope
-from anthill.communication.messages import HandoffEnvelope
 from anthill.contracts.scoping import (
     ScopingGoal,
     ScopingResult,
 )
+from anthill.evidence.decision_basis import evidence_version
 from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
+from anthill.evidence.references import ReferenceIssue, evidence_pin
+from anthill.evidence.selection import context_material_visibility
+from anthill.evidence.topology_sources import topology_source_lookup
+from anthill.host.availability import action_availability
+from anthill.host.diagnosis_session import DiagnosisSession
+from anthill.host.history_authority import require_shareable_report_wire
+from anthill.host.report_authority import (
+    assess_reports,
+    pending_report_disclosable,
+    report_disclosable,
+)
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.gateway import GatekeepingReadGateway
-from anthill.topology.query import TopologySelection, select_topology
+from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
+from anthill.reasoning.reports import hypothesis_report_pin
+from anthill.reasoning.versions import canonical_ref
+from anthill.topology.query import TopologySelection, select_topology
+from anthill.topology.versions import topology_ref, topology_version
+from anthill.workbench.cognition import cognition_view
+from anthill.workbench.context_pack import (
+    build_context_pack,
+    diagnosis_focus,
+    with_investigation_view,
+)
+from anthill.workbench.general import general_view, project_verification_reports
+from anthill.workbench.projection import project_workbench
+from anthill.workbench.scoping import projected_handoff
 
-
-@dataclass
-class ScopingContext:
-    result: ScopingResult | None = None
-    handoff_authority: Callable[..., None] | None = None
-    directed_reports: dict[str, Callable[[], dict | None]] = field(default_factory=dict)
+if TYPE_CHECKING:
+    from anthill.case.evidence_access import EvidenceAccess
 
 
 @dataclass
 class DiagnosisContextProjector:
     session: DiagnosisSession
-    scoping: ScopingContext
     probe_gw: GatekeepingReadGateway
-    general_scoping: ScopingResult | None = None
+    initial_scoping: ScopingResult | None = None
+    handoff_authority: Callable[..., None] | None = None
+    directed_reports: dict[str, Callable[[], dict | None]] = field(default_factory=dict)
     model_snapshot: tuple[int, int, str] | None = None
     model_context: ContextPack | None = None
 
@@ -226,7 +229,7 @@ class DiagnosisContextProjector:
         observations = tuple(row for row in session.committed_observations if permits_source(row))
         scoped_observations = {row.observation_id: row for row in observations}
         allowed_observations = scoped_observations.keys()
-        handoff = self.scoping.result if goal is None else None
+        handoff = self.initial_scoping if goal is None else None
         if handoff is not None and (
             handoff.goal is None
             or any(not session.case.task.can_read(device) for device in handoff.goal.boundary_devices)
@@ -360,24 +363,10 @@ class DiagnosisContextProjector:
             }
         )
 
-    def decision_input(self, context: ContextPack) -> DiagnosisDecisionInput:
-        session = self.session
-        return DiagnosisDecisionInput(
-            case_id=session.case.case_id,
-            case_revision=session.case.revision,
-            scope_revision=context.investigation_scope.revision,
-            evidence_version=evidence_version(
-                session.epochs, session.ledger.active_for_case(session.case.case_id)
-            ),
-            budget_used={key.value: value for key, value in session.budget.used.items()},
-            budget_limits={key.value: value for key, value in session.budget.limits.items()},
-            constraints=tuple(sorted(session.case.task.excluded_fault_targets)),
-        )
-
     def initial_handoff(self) -> HandoffEnvelope | None:
         session = self.session
-        result = self.scoping.result
-        authorize = self.scoping.handoff_authority
+        result = self.initial_scoping
+        authorize = self.handoff_authority
         if not (result and result.communication_ref and authorize and session.store and session.general_endpoint):
             return None
         with session.store.transaction(write=False) as tx:
@@ -394,7 +383,6 @@ class DiagnosisContextProjector:
     def model_input(self, context: ContextPack) -> dict:
         session = self.session
         self.model_context = context
-        self.general_scoping = context.scoping_result
         if context.read_feedback is not None:
             session.trace.append(
                 "diagnosis_read_context",
@@ -411,10 +399,10 @@ class DiagnosisContextProjector:
         self.model_snapshot = (
             session.case.revision,
             context.investigation_scope.revision,
-            self.decision_input(context).evidence_version,
+            evidence_version(session.epochs, session.ledger.active_for_case(session.case.case_id)),
         )
-        directed = [row for load in self.scoping.directed_reports.values() if (row := load()) is not None]
-        initial = self.scoping.result
+        directed = [row for load in self.directed_reports.values() if (row := load()) is not None]
+        initial = self.initial_scoping
         envelope = self.initial_handoff()
         handoff_status = None
         if initial is not None:

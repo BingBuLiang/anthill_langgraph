@@ -145,7 +145,7 @@ async def test_rca_checks_each_selected_mechanism_with_envelope_authority(
 
         monkeypatch.setattr(ModelDelivery, "render", omit_history)
     if placement in {"RATIONALE_ONLY", "INDEX_ONLY"}:
-        from anthill.case.orchestration.context_projector import DiagnosisContextProjector
+        from anthill.host.context_projector import DiagnosisContextProjector
 
         model_input = DiagnosisContextProjector.model_input
 

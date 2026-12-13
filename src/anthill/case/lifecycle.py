@@ -11,10 +11,7 @@ from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.network.inventory import AttestedInventory
 from anthill.host.diagnosis import execute_diagnosis
-from anthill.case.orchestration.context_projector import (
-    DiagnosisContextProjector,
-    ScopingContext,
-)
+from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.case.finalizer import (
     finalize_diagnosis,
@@ -146,9 +143,7 @@ async def run_diagnosis(
     )
 
     start_diagnosis(session)
-    projector = DiagnosisContextProjector(
-        session, ScopingContext(), probe_gw,
-    )
+    projector = DiagnosisContextProjector(session, probe_gw)
 
     scoping_runner = ScopingRunner(
         session, projector, read_coordinator, model, probe_gw,

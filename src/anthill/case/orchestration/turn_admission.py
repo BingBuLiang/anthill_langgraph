@@ -19,9 +19,7 @@ from anthill.reasoning.cognition import CognitionUpdate
 from anthill.host.cognition import commit_cognition
 from anthill.reasoning.versions import note_cognition_delivery
 from anthill.host.executor import DiagnosisActionExecutor
-from anthill.case.orchestration.context_projector import (
-    DiagnosisContextProjector,
-)
+from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.case.results import admit_response
 from anthill.evidence.decision_basis import evidence_version
 from anthill.host.diagnosis_read import (
@@ -864,15 +862,16 @@ class TurnAdmissionService:
         feedback = wire.get("evidence_access_feedback")
         note_topology_delivery(session.request_cognition_versions, wire.get("topology", {}))
         handoff = wire.get("scoping_result") or {}
+        context = self.projector.model_context
         if (
-            self.projector.general_scoping is not None
-            and handoff.get("delegation_id") == self.projector.general_scoping.delegation_id
-            and self.projector.general_scoping.delegation_id != self.scoping.delivered_scoping_id
+            context is not None and (source := context.scoping_result) is not None
+            and handoff.get("delegation_id") == source.delegation_id
+            and source.delegation_id != self.scoping.delivered_scoping_id
         ):
             session.trace.append(
                 "scoping_diagnosis_context",
                 {
-                    "delegation_id": self.projector.general_scoping.delegation_id,
+                    "delegation_id": source.delegation_id,
                     "case_revision": session.case.revision,
                     "diagnosis_revision": int(invocation.split(":")[1]),
                     "invocation": invocation,
@@ -882,7 +881,7 @@ class TurnAdmissionService:
                     "span_refs": handoff.get("span_refs", []),
                 },
             )
-            self.scoping.delivered_scoping_id = self.projector.general_scoping.delegation_id
+            self.scoping.delivered_scoping_id = source.delegation_id
         initial_handoff = wire.get("initial_handoff")
         if initial_handoff:
             envelope = self.projector.initial_handoff()
@@ -1315,7 +1314,8 @@ class TurnAdmissionService:
         scoping_preview_bytes = {}
         scoping_sizes = {}
         if access.raw_turn_capacity() and (
-            (handoff := self.projector.general_scoping) is not None
+            self.projector.model_context is not None
+            and (handoff := self.projector.model_context.scoping_result) is not None
         ):
             for row in self.session.committed_observations:
                 if (
@@ -1430,7 +1430,7 @@ class TurnAdmissionService:
     def require_directed_reports(self, payload: dict) -> None:
         for report in payload.get("context_pack", {}).get("directed_scoping_reports", ()):
             ref = report.get("message_id")
-            load = self.projector.scoping.directed_reports.get(ref)
+            load = self.projector.directed_reports.get(ref)
             if load is None or load() != report:
                 raise PermissionDenied("SCOPING_REPORT_DISCLOSURE_CHANGED")
 
@@ -1473,7 +1473,7 @@ class TurnAdmissionService:
                     raise PermissionDenied("SCOPING_REPORT_FURTHER_DISCLOSURE_UNPROVEN")
             if not handoff:
                 return
-            authorize_handoff = self.projector.scoping.handoff_authority
+            authorize_handoff = self.projector.handoff_authority
             envelope = self.projector.initial_handoff()
             if recipient is not None and envelope is not None and authorize_handoff is not None:
                 authorize_handoff(envelope, recipient)

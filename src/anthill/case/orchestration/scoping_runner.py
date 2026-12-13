@@ -18,7 +18,7 @@ from anthill.host.budget import wire_balance
 from anthill.evidence.selection import _epoch_match
 from anthill.host.budget import ACCESS_RESOURCES
 from anthill.network.inventory import DeviceCapabilityApplicability
-from anthill.case.orchestration.context_projector import DiagnosisContextProjector
+from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import investigate_structure
 from anthill.communication.scoping import build_scoping_result
 from anthill.workbench.scoping import initial_handoff_refs, scoping_model_input
@@ -637,13 +637,13 @@ class _ScopingPass:
             def load_report() -> dict | None:
                 current = self.runner.directed_report(ref, receiver)
                 return None if current is None else current.model_dump(mode="json", exclude_none=True)
-            self.runner.projector.scoping.directed_reports[ref] = load_report
+            self.runner.projector.directed_reports[ref] = load_report
         if self.parent is not None:
             return result
         if self.initial:
-            self.runner.projector.scoping.result = result
+            self.runner.projector.initial_scoping = result
             if envelope is not None:
-                self.runner.projector.scoping.handoff_authority = self.authorize_handoff_projection
+                self.runner.projector.handoff_authority = self.authorize_handoff_projection
                 self.audit("scoping_handoff_committed", {
                     "communication_ref": envelope.message_id,
                     "invocation": self.handoff_action.invocation,

@@ -18,7 +18,7 @@ from test_configuration_fault_anchor import (
 from test_p3_s5_verification import events, sdk_role, working_windows
 from test_p3_s5_verification import s5 as s5
 
-from anthill.case.orchestration.context_projector import DiagnosisContextProjector
+from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.contracts.enums import BudgetResource
 from anthill.ctbench import CTBenchCase
