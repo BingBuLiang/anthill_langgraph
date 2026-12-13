@@ -54,7 +54,7 @@ async def test_supervisor_sends_one_view_without_changing_pack():
         Model(), roles=AgentRoleRegistry.from_package(), max_turns=2,
     ).run(
         context_pack=lambda: pack, verify_hypothesis=unused, revise_scope=unused,
-        review_turn=lambda *args: None, required_stop=lambda: None,
+        review_native_action=lambda *args: None, required_stop=lambda: None,
     )
     assert result.code == "ABSTAIN"
     assert pack.model_dump(mode="json") == before

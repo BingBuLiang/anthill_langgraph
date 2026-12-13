@@ -1,4 +1,4 @@
-"""Production SDK records for objective repeats and one progress decision per response."""
+"""Production SDK records for repeated reads, mixed batches and settlement limits."""
 
 import json
 
@@ -70,15 +70,15 @@ async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(t
     assert sum(row["new_coverage_bytes"] for row in receipts) == len(RAW)
 
 
-@pytest.mark.parametrize("order,expected", [
-    (("FAILED_A", "FRESH", "FAILED_B"), 0),
-    (("FRESH", "FAILED_B", "FAILED_A"), 0),
-    (("FAILED_B", "FAILED_A", "FRESH"), 0),
-    (FAILURES, 2),
-    (("FAILED_A", "REPEATED"), 3),
-    (("REPEATED",), 3),
+@pytest.mark.parametrize("order", [
+    ("FAILED_A", "FRESH", "FAILED_B"),
+    ("FRESH", "FAILED_B", "FAILED_A"),
+    ("FAILED_B", "FAILED_A", "FRESH"),
+    FAILURES,
+    ("FAILED_A", "REPEATED"),
+    ("REPEATED",),
 ])
-async def test_observe_and_recovery_batch_progress_is_order_independent(tmp_path, monkeypatch, order, expected):
+async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkeypatch, order):
     env = _environment({SEED: RAW, FRESH: "Fresh device local state.\n", **dict.fromkeys(FAILURES, "")})
     original_request = env.client.request
 
@@ -102,11 +102,11 @@ async def test_observe_and_recovery_batch_progress_is_order_independent(tmp_path
             repeat = _restore(seed["ref"], 0, len(RAW))
             if calls < 4:
                 return tools_reply(*repeat)
-            assert payload["context_pack"]["investigation_progress"]["consecutive_no_progress"] == 2
+            assert not payload["required_stop"] and "look" in payload["available_tools"]
             proposals = [repeat if device == "REPEATED" else _observe(device) for device in order]
             return tools_reply(*proposals[0], *proposals[1:])
         assert calls == 5
-        assert payload["context_pack"]["investigation_progress"]["consecutive_no_progress"] == expected
+        assert not payload["required_stop"] and "look" in payload["available_tools"]
         assert not payload["context_pack"].get("epistemic_state", {}).get("hypotheses")
         return tools_reply("respond", {"decision": "abstain", "summary": "No causal conclusion."})
 
@@ -119,8 +119,6 @@ async def test_observe_and_recovery_batch_progress_is_order_independent(tmp_path
     if errors:
         raise errors[0]
     assert result.diagnostic_decision == "abstain"
-    rows = [row for row in events(result, "diagnosis_progress") if row["invocation"] == "diagnosis:3"]
-    assert len(rows) == 1 and rows[0]["consecutive_no_progress"] == expected
     statuses = {row["observation_id"]: row for row in events(result, "diagnosis_read")}
     with store.transaction(write=False) as tx:
         captures = [row for row in tx.observations(result.case_id) if row.observation_id in statuses]
@@ -132,7 +130,7 @@ async def test_observe_and_recovery_batch_progress_is_order_independent(tmp_path
 @pytest.mark.parametrize("opportunities", [0, 1, 2, 3, 5])
 async def test_settlement_uses_role_envelope_not_case_balance(tmp_path, monkeypatch, opportunities):
     from anthill.case.evidence_access import EvidenceAccess
-    from anthill.case.orchestration.progress import ProgressAndStallTracker
+    from anthill.case.orchestration.session import DiagnosisSession
     from anthill.diagnosis.agents.structured import MeteredStructuredModel
 
     monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: _environment({SEED: RAW}))
@@ -160,7 +158,7 @@ async def test_settlement_uses_role_envelope_not_case_balance(tmp_path, monkeypa
         MeteredStructuredModel, "role_call_limit",
         lambda _, role: max(0, initial - calls) if role == "diagnosis.general" else None,
     )
-    monkeypatch.setattr(ProgressAndStallTracker, "required_stop", lambda _: "INVESTIGATION_BUDGET_EXHAUSTED" if calls >= 2 else None)
+    monkeypatch.setattr(DiagnosisSession, "hard_stop", lambda _: "INVESTIGATION_BUDGET_EXHAUSTED" if calls >= 2 else None)
 
     def provider(_, payload):
         nonlocal calls

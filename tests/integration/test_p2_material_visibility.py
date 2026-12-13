@@ -377,11 +377,9 @@ async def test_confirmed_search_coverage_resets_stall_only_once(tmp_path, monkey
     [stop] = events(result, "diagnosis_stopped")
     assert stop["trigger"] == "ABSTAIN"
     assert stop["stop_code"] == "ABSTAIN"
-    [fresh] = [row for row in events(result, "diagnosis_progress")
-               if row["new_confirmed_coverage_bytes"]]
-    assert fresh["invocation"] == "diagnosis:3"
-    assert fresh["changes"] == ["NEW_EVIDENCE_ACCESS"]
-    assert fresh["new_confirmed_coverage_bytes"] == len(b"Unseen line\n")
+    fresh = [row for row in events(result, "evidence_window_delivered")
+             if row["invocation"] == "diagnosis:3"]
+    assert sum(row["new_coverage_bytes"] for row in fresh) == len(b"Unseen line\n")
     assert sum(row["new_coverage_bytes"] for row in events(result, "evidence_window_delivered")) == 140
     assert len(events(result, "diagnosis_read")) == 1
 

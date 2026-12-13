@@ -414,7 +414,7 @@ async def test_reused_feedback_reaches_actual_diagnosis_model_input() -> None:
     ).run(
         context_pack=ProjectedPack,
         revise_scope=revise,
-        review_turn=lambda *_: None,
+        review_native_action=lambda *_: None,
         required_stop=lambda: None,
         load_skill=lambda proposal: state.load(proposal.skill_id, remaining_case_loads=0),
     )

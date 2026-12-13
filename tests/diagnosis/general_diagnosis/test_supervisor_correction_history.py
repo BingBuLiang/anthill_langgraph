@@ -29,7 +29,8 @@ async def test_latest_correction_is_projected_and_full_history_is_audited():
                 })
             return native_call("abstain", {"reason": "Insufficient evidence."})
 
-    def review(turn, revision, stop_code):
+    def review(turn, revision, stop_code, tool_call):
+        assert all(tool_call)
         if revision in (1, 2, 4):
             return {"code": f"REJECT_{revision}", "reason": f"Problem {revision}",
                     "field_path": f"field.{revision}"}
@@ -53,7 +54,7 @@ async def test_latest_correction_is_projected_and_full_history_is_audited():
         Model(), roles=AgentRoleRegistry.from_package(), max_turns=8,
     ).run(
         context_pack=Pack, verify_hypothesis=verify, revise_scope=revise_scope,
-        review_turn=review, required_stop=lambda: None,
+        review_native_action=review, required_stop=lambda: None,
         record_correction=recorded.append,
     )
 
@@ -89,7 +90,8 @@ async def test_reference_details_survive_correction_and_distinct_ids_do_not_repe
         def model_dump(self, **kwargs):
             return {}
 
-    def review(turn, revision, stop_code):
+    def review(turn, revision, stop_code, tool_call):
+        assert all(tool_call)
         if revision == 2:
             return None
         return {
@@ -110,7 +112,7 @@ async def test_reference_details_survive_correction_and_distinct_ids_do_not_repe
         Model(), roles=AgentRoleRegistry.from_package(), max_turns=4,
     ).run(
         context_pack=Pack, verify_hypothesis=unused, revise_scope=unused,
-        review_turn=review, required_stop=lambda: None,
+        review_native_action=review, required_stop=lambda: None,
         record_correction=recorded.append,
     )
     assert result.code == "ABSTAIN"
@@ -151,7 +153,7 @@ async def test_missing_access_is_reported_until_real_limit():
         Model(), roles=AgentRoleRegistry.from_package(), max_turns=4,
     ).run(
         context_pack=Pack, verify_hypothesis=unused, revise_scope=unused,
-        review_turn=lambda *args: {
+        review_native_action=lambda *args: {
             "code": "INVALID_SPAN_REFERENCE", "reason": "Access unavailable",
             "responsibility": "HOST", "reference_status": "ACCESS_UNAVAILABLE",
             "retryable": False, "invalid_refs": ["span-1"], "committed": False,

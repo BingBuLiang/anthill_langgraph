@@ -452,9 +452,9 @@ async def test_execution_end_without_formal_response(tmp_path, monkeypatch, mode
 async def test_connection_failure_preserves_terminal_rejection(tmp_path, monkeypatch):
     import httpx
 
-    from anthill.case.orchestration.progress import ProgressAndStallTracker
+    from anthill.case.orchestration.session import DiagnosisSession
 
-    monkeypatch.setattr(ProgressAndStallTracker, "required_stop", lambda _: "INVESTIGATION_BUDGET_EXHAUSTED")
+    monkeypatch.setattr(DiagnosisSession, "hard_stop", lambda _: "INVESTIGATION_BUDGET_EXHAUSTED")
     seen = []
 
     def provider(request):

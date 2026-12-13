@@ -95,7 +95,6 @@ async def test_scoping_skill_delivery_and_progress(branch, tmp_path, monkeypatch
     assert len(sent) == 1 + len(scripts[branch])
     loads = runtime.events(result, "skill_loaded")
     delivered = runtime.events(result, "scoping_knowledge_delivered")
-    progress = [row for row in runtime.events(result, "scoping_turn") if "progress_effect" in row]
     [handoff] = runtime.events(result, "scoping_result")
     assert handoff["physical_reads"] == 1
     pack = sent[-1]["context_pack"]
@@ -105,23 +104,18 @@ async def test_scoping_skill_delivery_and_progress(branch, tmp_path, monkeypatch
         assert {row["status"] for row in loads} == {"LOADED"}
         assert not any(item["context_pack"].get("knowledge_slices") for item in sent)
         assert not delivered
-        assert all("DELIVERED_SKILL" not in row["progress_basis"] for row in progress)
     elif branch == "structure":
         assert len(delivered) == 1 and handoff["handoff_mode"] == "AUTONOMOUS_RETURN"
-        assert progress[-1]["progress_effect"] == "RESET"
-        assert {"DELIVERED_SKILL", "COMMITTED_TOPOLOGY"} <= set(progress[-1]["progress_basis"])
     elif branch == "last-call":
         assert len(delivered) == 1 and pack["knowledge_slices"][0]["skill_id"] == SKILL
         assert handoff["return_trigger"] == "MODEL_BUDGET" and handoff["model_calls"] == 3
     else:
-        assert progress[-1]["progress_effect"] == progress[-2]["progress_effect"] == "INCREMENT"
         assert not handoff.get("return_trigger")
         if branch == "repeat":
             assert len(delivered) == 1
             assert [row["status"] for row in loads] == ["LOADED", "REUSED", "REUSED", "REUSED", "REUSED"]
         else:
             assert len(delivered) == 3
-            assert sum(row["progress_basis"] == ["DELIVERED_SKILL"] for row in progress) == 3
 
 
 @pytest.mark.asyncio

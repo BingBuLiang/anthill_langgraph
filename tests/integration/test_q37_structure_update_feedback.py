@@ -206,12 +206,7 @@ async def test_q37_historical_structure_attempts_get_actionable_feedback(
     writes = runtime.events(result, "scoping_structural_assertion_committed")
     assert len(writes) == int(repair)
     if repair:
-        assert any(
-            row.get("round") == 6
-            and "COMMITTED_TOPOLOGY" in row.get("progress_basis", ())
-            and row.get("no_progress") == 0
-            for row in runtime.events(result, "scoping_turn")
-        )
+        assert writes[0]["tool_call_id"].startswith("k4-scoping-6-")
     with store.transaction(write=False) as tx:
         graph = tx.topology(result.case_id)
         assert any(edge.relation_type == "ROUTE_NEXT_HOP" for edge in graph.edges.values())
@@ -359,11 +354,6 @@ async def test_q37_mixed_assertions_preserve_only_independent_facts(tmp_path, mo
     assert provider.turns["scoping"] == 7
     [event] = runtime.events(result, "scoping_structural_assertion_committed")
     assert event["component"] == "VRRP_INSTANCE" and event["tool_call_id"] == "k4-scoping-5-0"
-    progress = {
-        row["round"]: row for row in runtime.events(result, "scoping_turn") if "no_progress" in row
-    }
-    assert "COMMITTED_TOPOLOGY" in progress[5]["progress_basis"]
-    assert "COMMITTED_TOPOLOGY" not in progress[6]["progress_basis"]
     with store.transaction(write=False) as tx:
         graph = tx.topology(result.case_id)
         assert not any(row.relation_type == "REFERENCE_BINDING" for row in graph.edges.values())

@@ -16,7 +16,6 @@ from anthill.case.interpretation import scoping_task_limits
 from anthill.case.orchestration.decision_admission import (
     evidence_version,
 )
-from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.report_admission import (
     applicable_reports,
@@ -128,7 +127,6 @@ class ScopingContext:
 class DiagnosisContextProjector:
     session: DiagnosisSession
     scoping: ScopingContext
-    progress: ProgressAndStallTracker
     probe_gw: GatekeepingReadGateway
     general_scoping: ScopingResult | None = None
     model_snapshot: tuple[int, int, str] | None = None
@@ -1188,15 +1186,7 @@ class DiagnosisContextProjector:
             if report.report_ref in recent_refs and self.can_disclose_report(report)
         ]
         view["action_availability"] = self.action_availability(context)
-        view["investigation_progress"] = self.investigation_progress()
         return project_workbench(view)
-
-    def investigation_progress(self) -> dict[str, JsonValue]:
-        return {
-            "consecutive_no_progress": self.progress.no_progress,
-            "last_round": self.progress.last_round,
-            "awaiting_evidence_confirmation": self.progress.pending_evidence_progress,
-        }
 
     def action_availability(self, context: ContextPack) -> dict[str, JsonValue]:
         session = self.session

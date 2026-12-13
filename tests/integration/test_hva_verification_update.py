@@ -38,7 +38,7 @@ def prepare_independent_hva(monkeypatch, reasoning, verification, *, cli_reads=(
         revision = len(cli_reads)
         model_input(context_pack())
         delta = bind_diagnosis_action(*primitive_call("propose_hypotheses", reasoning))
-        refs, issue = review_reasoning(delta, revision, required_stop(), ("seed", "reasoning"), False)
+        refs, issue = review_reasoning(delta, revision, required_stop(), ("seed", "reasoning"))
         assert issue is None, issue
         wire = model_input(context_pack())
         evidence_delivered({"context_pack": wire}, f"diagnosis:{revision + 1}")
@@ -132,7 +132,6 @@ async def test_rejections_preserve_investigation_until_budget_boundary(tmp_path,
         assert requests == ["INVESTIGATION"] * 4
     if mode == "no_change":
         assert [row["outcome"] for row in updates] == ["COMMITTED", "NO_CHANGE", "NO_CHANGE"]
-        assert all(row["rejections_after"] == 0 for row in updates)
 
 
 

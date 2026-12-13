@@ -21,7 +21,6 @@ from anthill.case.orchestration.report_admission import (
     report_assignment_started,
     report_audit, report_is_current, report_delivery_record_matches,
 )
-from anthill.case.orchestration.verification_admission import read_option_key
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
@@ -32,7 +31,7 @@ from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.goals import VerificationReport
 from anthill.contracts.network import READ_CLI
-from anthill.contracts.observations import ObservationRecord, observation_fresh
+from anthill.contracts.observations import observation_fresh
 from anthill.evidence.interpreter import RAW_CLI_PARSER_VERSION
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
@@ -41,16 +40,6 @@ from anthill.network.topology_query import select_topology
 from anthill.network.raw_outputs import RawOutputError
 from anthill.network.cli_topology import source_locator
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT, vrp_evidence_fact, vrp_facts
-
-
-def _observed_material(source: ObservationRecord) -> tuple[object, ...]:
-    """Identify a comparable sample without counting a reissued request as progress."""
-    return (
-        read_option_key(source.request) if source.request else None,
-        source.payload.get("config_epoch"), source.payload.get("state_epoch"),
-        source.status, source.truncated,
-        tuple((ref.stream, ref.digest) for ref in source.raw_output_refs),
-    )
 
 
 def recover_epistemic_projection(

@@ -102,12 +102,6 @@ async def test_scoping_repeated_query_tracks_material_and_stops(tmp_path, monkey
     assert [row["backend_executed"] for row in queries[:3]] == [True, not reuse, True]
     assert any(row and row.get("edges") for batch in rounds for row in batch if row)
     assert any(row and row.get("new_knowledge") is False for batch in rounds for row in batch if row)
-    progress = [event["payload"] for event in events if event["kind"] == "scoping_turn"
-                and "progress_effect" in event["payload"]]
-    record_property("progress", json.dumps([(row["round"], row["progress_effect"], row["progress_basis"])
-                                             for row in progress]))
-    assert any("COMMITTED_TOPOLOGY" in row["progress_basis"] for row in progress)
-    assert progress[0]["progress_effect"] == "FREEZE"
     [stop] = [event["payload"] for event in events if event["kind"] == "scoping_return_only_dispatched"]
     assert stop["trigger"] == "MODEL_BUDGET"
     with store.transaction(write=False) as tx:

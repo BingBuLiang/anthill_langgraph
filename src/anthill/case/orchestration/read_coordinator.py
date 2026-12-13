@@ -19,7 +19,6 @@ from anthill.case.orchestration.diagnosis_read import (
 from anthill.case.orchestration.dynamic_scoping import (
     SCOPING_ROLE,
 )
-from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.verification_host import (
     VerificationHost,
@@ -96,14 +95,12 @@ class DiagnosisReadCoordinator:
     def __init__(
         self,
         session: DiagnosisSession,
-        progress: ProgressAndStallTracker,
         read_gateway: Callable[[CaseRecord, InMemoryObservationStore, str], GatekeepingReadGateway],
         persist_material: Callable[
             [DomainTransaction, str, InMemoryObservationStore, InMemoryEvidenceLedger], None
         ],
     ) -> None:
         self.session = session
-        self.progress = progress
         self.read_gateway = read_gateway
         self.persist_material = persist_material
         self.raw_reads: dict[_DiagnosisReadKey, str] = {}
@@ -536,27 +533,25 @@ class DiagnosisReadCoordinator:
             fresh_raw and session.allow_model_raw_output and bool(stdout and stdout.captured_bytes)
         )
 
-    async def execute_read(self, proposal: DiagnosisReadProposal, *, defer_progress: bool = False) -> bool:
+    async def execute_read(self, proposal: DiagnosisReadProposal) -> None:
         session = self.session
         pending, session.pending_read = session.pending_read, None
-        return await self._execute_admitted_read(proposal, pending, cli=False, defer_progress=defer_progress)
+        await self._execute_admitted_read(proposal, pending)
 
-    async def execute_cli_read(self, proposal: CliReadProposal, *, defer_progress: bool = False) -> bool:
+    async def execute_cli_read(self, proposal: CliReadProposal) -> None:
         session = self.session
         pending, session.pending_cli_read = session.pending_cli_read, None
-        return await self._execute_admitted_read(proposal, pending, cli=True, defer_progress=defer_progress)
+        await self._execute_admitted_read(proposal, pending)
 
     async def _execute_admitted_read(
         self,
         proposal: DiagnosisReadProposal | CliReadProposal,
         pending: tuple[DiagnosisReadProposal | CliReadProposal, AdmittedDiagnosisRead] | None,
-        *,
-        cli: bool, defer_progress: bool,
-    ) -> bool:
+    ) -> None:
         if pending is None or pending[0] != proposal:
             raise ContractViolation("DIAGNOSIS_READ_TURN_NOT_COMMITTED")
         session = self.session
-        fresh_raw = await self.commit_read(pending[1], "diagnosis.general", session.read_seconds())
+        await self.commit_read(pending[1], "diagnosis.general", session.read_seconds())
         feedback = session.read_feedback
         assert feedback is not None
         if (
@@ -565,17 +560,5 @@ class DiagnosisReadCoordinator:
             and (source := session.committed_observations[-1]).observation_id == feedback.observation_id
             and any(ref.stream == "stdout" and ref.captured_bytes for ref in source.raw_output_refs)
         ):
-            # A committed prefix is still a first presentation candidate. The
-            # full-output digest remains the separate novelty/progress signal.
+            # A committed prefix is still a first presentation candidate.
             session.observe_window_pins.append(source.observation_id)
-        if not defer_progress:
-            self.progress.record_progress(
-                outcome=(
-                    f"DIAGNOSIS_CLI_{feedback.status.value}"
-                    if cli
-                    else f"DIAGNOSIS_READ_{feedback.evidence_status.value}"
-                ),
-                new_observation=fresh_raw,
-                had_error=feedback.status is not ObservationStatus.SUCCEEDED,
-            )
-        return fresh_raw

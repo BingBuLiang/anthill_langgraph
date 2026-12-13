@@ -23,7 +23,6 @@ def finalize_diagnosis(
     session: DiagnosisSession,
     projector: DiagnosisContextProjector,
     stop: DiagnosisStop,
-    no_progress: int,
     consecutive_rejections: JsonValue,
     persist_material: Callable[
         [DomainTransaction, str, InMemoryObservationStore, InMemoryEvidenceLedger], None
@@ -107,7 +106,6 @@ def finalize_diagnosis(
                 **({"failure_stage": stop.failure_stage} if stop.failure_stage else {}),
                 **({"presentation_error": presentation_error} if presentation_error else {}),
                 "investigation_snapshot": snapshot,
-                "consecutive_no_progress": no_progress,
                 "consecutive_rejections": consecutive_rejections,
                 "epistemic_state": final_pack.epistemic_state.model_dump(mode="json"),
                 "verification_reports": reports,

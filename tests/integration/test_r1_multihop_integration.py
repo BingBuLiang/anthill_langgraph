@@ -138,11 +138,6 @@ async def test_empty_query_reuse_then_fresh_observation_and_structure_reset_prog
     assert [row["backend_executed"] for row in queries] == [True, True, False, True]
     assert queries[2]["status"] == "REUSED_QUERY"
     assert queries[1]["parameters_sha256"] == queries[-1]["parameters_sha256"]
-    progress = {row["round"]: row for row in events(result, "scoping_turn") if "no_progress" in row}
-    assert progress[1]["progress_effect"] == "INCREMENT"
-    assert progress[2]["progress_effect"] == "RESET"
-    assert progress[2]["progress_basis"] == ["COMMITTED_OBSERVATION"]
-    assert {"DELIVERED_RAW", "COMMITTED_TOPOLOGY"} <= set(progress[3]["progress_basis"])
     budget = result.termination["verification_budget_used"]
     assert budget["NETWORK_READ"] == 1
     assert all(budget[key] > 0 for key in ("EVIDENCE_ACCESS", "ARCHIVE_SCAN_BYTES", "MODEL_RAW_BYTES", "LLM_CALL"))

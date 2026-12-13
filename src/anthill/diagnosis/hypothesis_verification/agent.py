@@ -39,7 +39,6 @@ from anthill.diagnosis.hypothesis_verification.planner import (
     VerificationPlanner,
     VerificationProgress,
 )
-from anthill.evidence.ledger import InMemoryEvidenceLedger
 
 
 class HypothesisVerificationAgent:
@@ -48,17 +47,14 @@ class HypothesisVerificationAgent:
         *,
         planner: VerificationPlanner,
         host: VerificationHost,
-        ledger: InMemoryEvidenceLedger,
         max_rounds: int | None = 24,
         inspect_evidence: Callable[[EvidenceAction], bool | str] | None = None,
-        confirmed_material_deliveries: Callable[[], int] = lambda: 0,
         investigate: (
             Callable[
                 [ReadNetworkAction | ReadCliAction | LoadSkillAction], Awaitable[ReadFeedback | str]
             ]
             | None
         ) = None,
-        material_identity: Callable[[str, str], str] = lambda ref, origin: origin,
         prepare_report: Callable[[ReportVerification, int], VerificationReport] | None = None,
         submit_claims: Callable[[SubmitClaims], tuple[bool, dict[str, str]]] | None = None,
         record_action: Callable[[str, dict[str, JsonValue]], None] | None = None,
@@ -69,7 +65,6 @@ class HypothesisVerificationAgent:
     ) -> None:
         if max_rounds is not None and max_rounds < 1:
             raise ValueError("max_rounds must be positive")
-        self._material_identity = material_identity
         self._prepare_report = prepare_report
         self._submit_claims = submit_claims
         self._record_action = record_action
@@ -80,10 +75,8 @@ class HypothesisVerificationAgent:
         self._planner = planner
         self.session = getattr(planner, "role_session", None) or RoleSession()
         self._host = host
-        self._ledger = ledger
         self._max_rounds = max_rounds
         self._inspect_evidence = inspect_evidence
-        self._confirmed_material_deliveries = confirmed_material_deliveries
         self._investigate = investigate
 
     async def run(self, assignment: VerificationAssignment) -> VerificationReport:
@@ -138,7 +131,6 @@ class HypothesisVerificationAgent:
 
     async def _run(self, assignment: VerificationAssignment) -> VerificationReport:
         goal = self._host.request
-        ledger = self._ledger
         observations: list[str] = []
         statuses: list[str] = []
         coverages: list[Coverage | None] = []
@@ -148,8 +140,6 @@ class HypothesisVerificationAgent:
         reference_issues: list[VerificationReferenceIssue] = []
         latest_reference_issues: tuple[VerificationReferenceIssue, ...] = ()
         tracker = InvestigationProgressTracker()
-        stalled_access = 0
-        rejected_evaluations = 0
         rounds = 0
         stop = "ROUND_LIMIT"
         closing_reason: str | None = None
@@ -178,7 +168,6 @@ class HypothesisVerificationAgent:
             action: ReadNetworkAction | ReadCliAction | LoadSkillAction | InspectEvidenceAction,
             result_payload: dict[str, JsonValue],
         ) -> tuple[str, str | None, str | None, str | None]:
-            nonlocal stalled_access
             feedback, issue, repeated = await self._investigation_action(
                 assignment, action,
             )
@@ -219,8 +208,6 @@ class HypothesisVerificationAgent:
                 "purpose", "refresh_reason", "hypothesis_refs", "evidence_refs",
             })
             tracker.action(action, key, issue, repeated=repeated)
-            if isinstance(action, InspectEvidenceAction):
-                stalled_access = stalled_access + 1 if (repeated or issue) else 0
             return outcome, acquisition_status, issue, boundary
 
         def action_refs() -> dict[str, set[str]]:
@@ -230,19 +217,10 @@ class HypothesisVerificationAgent:
                 "span_refs": set(self._host.report_spans(assignment)),
             }
 
-        def material_progress() -> tuple[frozenset[str], int]:
-            return (
-                frozenset(
-                    self._material_identity(item.evidence_id, item.observation_id)
-                    for item in ledger.active_for_case(goal.case_id)
-                ),
-                tracker.snapshot({}).material_progress_cycles,
-            )
-
         try:
             async def turn(_index: int):
                 nonlocal closing_reason, committed_cognition, interaction_error, latest_reference_issues
-                nonlocal local_refs, rejected_evaluations, rounds, stalled_access, stop, verified_report
+                nonlocal local_refs, rounds, stop, verified_report
                 if getattr(self._planner, "interaction_archive_failed", False):
                     stop = interaction_error = "VERIFICATION_INTERACTION_ARCHIVE_FAILED"
                     gaps.add(stop)
@@ -260,7 +238,6 @@ class HypothesisVerificationAgent:
                     return True
                 calls = self._host.remaining_budget(assignment).get("LLM_CALL")
                 usage_before = self._host.resource_usage(assignment)
-                deliveries_before = self._confirmed_material_deliveries()
                 if pending is not None:
                     proposal = pending
                     model_progress = progress(seconds)
@@ -320,8 +297,6 @@ class HypothesisVerificationAgent:
                         return True
 
                 action = proposal
-                if self._confirmed_material_deliveries() > deliveries_before:
-                    stalled_access = 0
                 closing_reason = getattr(self._planner, "closing_reason", None) or closing_reason
                 invocation = getattr(self._planner, "last_invocation", None)
                 outcome = "INTERRUPTED"
@@ -330,8 +305,6 @@ class HypothesisVerificationAgent:
                 failure_stage = None
                 result_payload: dict[str, JsonValue] = {}
                 action_codes: set[str] = set()
-                material_before = material_progress()
-                rejects_before = rejected_evaluations + stalled_access
                 prior_refs = action_refs() if self._record_action is not None else {}
                 try:
                     self._host.authorize_turn(assignment)
@@ -364,7 +337,6 @@ class HypothesisVerificationAgent:
                             )
                             reference_issues.append(issue)
                             latest_reference_issues = (issue,)
-                            rejected_evaluations += 1
                         except RuntimeError as exc:
                             if str(exc) != "VERIFICATION_PERSISTENCE_ERROR":
                                 raise
@@ -372,7 +344,6 @@ class HypothesisVerificationAgent:
                             action_codes.add(str(exc))
                         else:
                             if changed:
-                                rejected_evaluations = 0
                                 latest_reference_issues = ()
                                 committed_cognition = True
                                 tracker.note_cognition_commit()
@@ -400,7 +371,6 @@ class HypothesisVerificationAgent:
                                 reference_source=getattr(exc, "guidance", str(exc)),
                             ),)
                             reference_issues.extend(latest_reference_issues)
-                            rejected_evaluations += 1
                             if closing_reason:
                                 stop = closing_reason
                                 return True
@@ -463,15 +433,6 @@ class HypothesisVerificationAgent:
                     action_codes.add("DEADLINE_REACHED")
                     raise
                 finally:
-                    material_after = material_progress()
-                    advanced = bool(
-                        material_after[0] - material_before[0]
-                        or material_after[1] > material_before[1]
-                    )
-                    if advanced and not isinstance(action, (SubmitClaims, ReportVerification)):
-                        # A productive investigation gets room to continue. Keep the last
-                        # rejected reference visible until the Agent corrects its submission.
-                        rejected_evaluations = 0
                     if note_result := getattr(self._planner, "note_action_result", None):
                         note_result({
                             "status": outcome,
@@ -509,10 +470,6 @@ class HypothesisVerificationAgent:
                                and verified_report is not None else {}),
                             "outcome": outcome,
                             "acquisition_status": acquisition_status,
-                            "material_progress": advanced,
-                            "rejections_before": rejects_before,
-                            "rejections_after": rejected_evaluations + stalled_access,
-                            "access_stalls": stalled_access,
                             "reason_codes": reason_codes,
                             "resources": {
                                 name: value - usage_before.get(name, 0)

@@ -459,7 +459,7 @@ async def test_recorded_response_uses_confirmed_historical_scope(
         assert "investigation_value" not in recovered["diagnosis_result"]["proposal"]
         assert_original_unchanged()
         return
-    review = TurnAdmissionService(session, projector, None, None, None, lambda: 0, set(), None)
+    review = TurnAdmissionService(session, projector, None, None, lambda: 0, set(), None)
     issue = review.review_native_decision(
         action, sequence, "LLM_LAST_CALL" if sequence == 17 else None,
         ("historical-contract-replay", call["id"]),

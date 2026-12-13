@@ -971,11 +971,15 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
 
 
 
-@pytest.mark.parametrize("corrupt_at_ack", [False, True], ids=["fresh-redelegation", "source-corrupted-at-ack"])
+@pytest.mark.parametrize("corrupt_at_ack,repeat_unchanged", [
+    pytest.param(False, False, id="fresh-redelegation"),
+    pytest.param(True, False, id="source-corrupted-at-ack"),
+    pytest.param(False, True, id="unchanged-redelegation"),
+])
 async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
-    tmp_path, monkeypatch, fake_docker, corrupt_at_ack,
+    tmp_path, monkeypatch, fake_docker, corrupt_at_ack, repeat_unchanged,
 ) -> None:
-    """A stale source fails closed; a valid request may refresh and redelegate on new material."""
+    """A stale source fails closed; new actions can ask the same question with or without new material."""
     from anthill.contracts.communication import AgentEndpoint, RequestEnvelope, ReportEnvelope
 
     from anthill.case.application import DEFAULT_QUOTAS
@@ -1051,7 +1055,7 @@ async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
                 from anthill.diagnosis.agents.structured import model_delivery
                 identity = model_delivery.get().invocation.rsplit(":", 1)[0]
                 invocations[identity] = current = invocations.get(identity, 0) + 1
-                if len(invocations) == 1 and current == 1:
+                if len(invocations) == 1 and current == 1 and not repeat_unchanged:
                     (source,) = ctx["materials"]
                     assert source["ref"] == old_observation
                     if corrupt_at_ack:
@@ -1071,7 +1075,7 @@ async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
                     return validate_scripted_turn(schema, payload, {"read_network": read | {
                         "refresh_reason": "Recheck the current interface configuration after the reported change.",
                     }})
-                if len(invocations) == 1:
+                if len(invocations) == 1 and not repeat_unchanged:
                     assert current == 3
                     assert self.last_scoping_result["observation_id"] != old_observation
                     assert self.last_scoping_result["status"] == "executed"
@@ -1100,6 +1104,14 @@ async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
                 return validate_scripted_turn(schema, payload, turn | {"action": {
                     "kind": "ABSTAIN", "reason": "The source required for structural review is no longer verifiable.",
                 }})
+            if repeat_unchanged:
+                assert ctx.get("directed_scoping_reports")
+                if rev == 2:
+                    return validate_scripted_turn(schema, payload, {"action": {"kind": "DELEGATE_SCOPING", **goal}})
+                assert rev == 3
+                return validate_scripted_turn(schema, payload, {"action": {
+                    "kind": "ABSTAIN", "reason": "Both requests left the premise open.",
+                }})
             if rev == 2:
                 assert ctx.get("directed_scoping_reports")
                 return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "READ_NETWORK", "request": read | {
@@ -1120,15 +1132,18 @@ async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
         question=f"Destination {PREFIX} is unreachable from CE.",
     ))
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
-    assert list(invocations.values()) == ([1] if corrupt_at_ack else [3, 1])
-    assert sum("vtysh" in call for call in fake_docker.calls()) == (1 if corrupt_at_ack else 3)
+    assert list(invocations.values()) == ([1] if corrupt_at_ack else [1, 1] if repeat_unchanged else [3, 1])
+    assert sum("vtysh" in call for call in fake_docker.calls()) == (1 if corrupt_at_ack or repeat_unchanged else 3)
     with store.transaction(write=False) as tx:
         observations = tx.observations(case_id)
-        assert len(observations) == (1 if corrupt_at_ack else 3)
+        assert len(observations) == (1 if corrupt_at_ack or repeat_unchanged else 3)
         directed = [row for row in tx.scoping_results(case_id) if row.request_ref is not None]
         journal = tx.diagnosis_events(case_id)
         delivered = [row["payload"] for row in journal if row["kind"] == "scoping_report_delivered"]
-        assert [row.physical_reads for row in directed] == ([0] if corrupt_at_ack else [1, 0])
+        assert len({row.request_ref for row in directed}) == len(directed)
+        assert [row.physical_reads for row in directed] == (
+            [0] if corrupt_at_ack else [0, 0] if repeat_unchanged else [1, 0]
+        )
         for row in directed:
             recipient = AgentEndpoint(role="diagnosis.scoping")
             request = tx.communication(case_id, row.request_ref, receiver=recipient)

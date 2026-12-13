@@ -152,8 +152,6 @@ async def test_archived_scoping_closing_request(
         [load] = events(result, "skill_loaded")
         [delivery] = events(result, "scoping_knowledge_delivered")
         assert load["status"] == "LOADED" and delivery["invocation"] == stop["invocation"]
-        progress = [row for row in events(result, "scoping_turn") if "progress_effect" in row]
-        assert [row["progress_effect"] for row in progress[-2:]] == ["INCREMENT", "INCREMENT"]
     [working_set] = [
         row for row in events(result, "evidence_working_set_dispatched")
         if row["invocation"] == stop["invocation"]

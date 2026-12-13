@@ -3,9 +3,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from functools import partial
 from ipaddress import ip_address
-from json import dumps
 from re import Match, sub
 from sqlite3 import Error as SQLiteError
 from time import monotonic
@@ -29,7 +27,6 @@ from anthill.case.orchestration.diagnosis_read import (
     diagnosis_read_request,
 )
 from anthill.case.orchestration.history_authority import bind_disclosed_sources, combine_source_proofs
-from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.orchestration.read_coordinator import (
     DiagnosisReadCoordinator,
 )
@@ -64,7 +61,6 @@ from anthill.case.references import (
 )
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.context_pack import (
-    ContextEpochs,
     ContextPack,
     ContextPackFocus,
     EpochMatch,
@@ -171,7 +167,6 @@ def _request_reference_issue(
 @dataclass
 class VerificationRunner:
     session: DiagnosisSession
-    progress: ProgressAndStallTracker
     read_coordinator: DiagnosisReadCoordinator
     model: StructuredModel
     assemble: AssembleDelegation[VerificationHost]
@@ -266,7 +261,6 @@ class VerificationRunner:
                 reference_issues=(issue,) if issue else (),
             )
             session.trace.record("verification_report", report)
-            self.progress.record_progress(outcome=stop)
             return report
 
         if tuple(pin.ref for pin in goal.hypothesis_bindings) != goal.hypothesis_refs or any(
@@ -460,7 +454,6 @@ class _VerificationAssignmentSession:
         )
         self.verifier_skills.reuse_confirmed(session.skill_state)
         self.verifier_feedback: ReadFeedback | None = None
-        self.refreshed_queries: set[tuple[str, str | None, str | None]] = set()
         self.attempted_queries: set[tuple[str, str | None, str | None]] = set()
 
         self.delivered_verifier_evidence: set[str] = set()
@@ -472,7 +465,6 @@ class _VerificationAssignmentSession:
             target.hypothesis.ref: target.mechanism_version for target in self.goal.target_bindings
         }
         self.verifier_material_in_context: set[str] = set()
-        self.consumed_material: set[str] = set()
         self.handoff_states: list[tuple] = []
         self.verifier_pool_feedback: dict[str, tuple] = {}
         self.delegation_disclosures: list[Callable] = []
@@ -531,21 +523,14 @@ class _VerificationAssignmentSession:
             require_private_history=session.store is not None,
             detached_feedback=self.private_tool_feedback,
         )
-        # Material identity is used for progress accounting only. Admission
-        # and A.3 applicability continue to use their original authority IDs.
-        self.material_keys: dict[tuple[str, str], str] = {}
-
 
         self.planner = planner
         worker = HypothesisVerificationAgent(
             planner=planner,
             host=self.host,
-            ledger=session.ledger,
             max_rounds=self.runner.max_rounds,
             inspect_evidence=self.inspect_verifier if self.verifier_access else None,
-            confirmed_material_deliveries=lambda: len(self.consumed_material),
             investigate=self.investigate,
-            material_identity=self.material_identity,
             prepare_report=self.prepare_report,
             submit_claims=self.submit_claims,
             record_action=session.trace.append,
@@ -1215,7 +1200,11 @@ class _VerificationAssignmentSession:
                 window["receipt_id"] for window in windows
                 if window.get("text") and window.get("receipt_id") in self.verifier_access.receipts
             )
-            self.note_new_material(tuple(new_refs), invocation)
+            if new_refs:
+                self.runner.session.trace.append("verification_material_delivery", {
+                    "assignment_ref": self.assignment.assignment_ref, "invocation": invocation,
+                    "confirmed_new_coverage_refs": list(new_refs),
+                })
         self.delivered_verifier_evidence.update(
             row["evidence_id"] for row in context.get("evidence_summary", [])
             if row.get("active", True) and row.get("epoch_match") != "MISMATCH"
@@ -1330,34 +1319,6 @@ class _VerificationAssignmentSession:
         if "context" in payload:
             self.delegation_disclosures.append(validate)
         return validate
-
-    def note_new_material(self, refs: tuple[str, ...], invocation: str) -> None:
-        if not refs:
-            return
-        assert self.verifier_access is not None
-        session = self.runner.session
-        observations = {row.observation_id: row for row in session.committed_observations}
-        new = []
-        for ref in refs:
-            if ref.startswith("receipt:"):
-                receipt = self.verifier_access.receipts[ref.removeprefix("receipt:")]
-                source = observations.get(receipt.observation_id)
-                if source is None or source.request is None:
-                    continue
-                query = diagnosis_read_key(source.request, session.epochs)
-                identity = repr((query, receipt.stream, receipt.blob_digest, receipt.start, receipt.end))
-            else:
-                record = session.ledger.get(ref)
-                if record is None:
-                    continue
-                identity = self.material_identity(ref, record.observation_id)
-            if identity not in self.consumed_material:
-                self.consumed_material.add(identity)
-                new.append(ref)
-        session.trace.append("verification_material_delivery", {
-            "assignment_ref": self.assignment.assignment_ref, "invocation": invocation,
-            "confirmed_new_coverage_refs": list(refs), "novel_material_refs": new,
-        })
 
     def verifier_path(self, goal: PathQuery) -> PathResult:
         return reconstruct_path(
@@ -1685,44 +1646,33 @@ class _VerificationAssignmentSession:
                 )
                 and set(cached.evidence_refs) <= session.active_evidence_ids()
             )
-            if complete and cached is not None:
-                if not read.refresh_reason:
-                    session.trace.append(
-                        "verification_observation_reused",
-                        {
-                            "assignment_ref": self.assignment.assignment_ref,
-                            "request_ref": self.goal.request_ref,
-                            "observation_id": cached.observation_id,
-                            "purpose": read.purpose,
-                        },
-                    )
-                    self.verifier_feedback = cached.model_copy(
-                        update={
-                            "adapter_calls": 0,
-                            "physical_reads": 0,
-                            "reused": True,
-                        }
-                    )
-                    self.stage_loc_rib_projection(self.verifier_feedback)
-                    if op == READ_CLI:
-                        self.stage_verifier_handoff(
-                            (self.verifier_feedback.observation_id,), projection_source="TOOL_RESULT",
-                        )
-                    return self.verifier_feedback
-                if key in self.refreshed_queries:
-                    raise ContractViolation("INVESTIGATION_REFRESH_ALREADY_ATTEMPTED")
-            elif key in self.attempted_queries and (source is None or fresh):
-                retry_failed_read = (
-                    source is not None and source.status is not ObservationStatus.SUCCEEDED
-                    and bool(read.refresh_reason) and key not in self.refreshed_queries
+            if complete and cached is not None and not read.refresh_reason:
+                session.trace.append(
+                    "verification_observation_reused",
+                    {
+                        "assignment_ref": self.assignment.assignment_ref,
+                        "request_ref": self.goal.request_ref,
+                        "observation_id": cached.observation_id,
+                        "purpose": read.purpose,
+                    },
                 )
-                if not retry_failed_read:
-                    raise ContractViolation("INVESTIGATION_READ_ALREADY_ATTEMPTED")
-                self.refreshed_queries.add(key)
+                self.verifier_feedback = cached.model_copy(
+                    update={
+                        "adapter_calls": 0,
+                        "physical_reads": 0,
+                        "reused": True,
+                    }
+                )
+                self.stage_loc_rib_projection(self.verifier_feedback)
+                if op == READ_CLI:
+                    self.stage_verifier_handoff(
+                        (self.verifier_feedback.observation_id,), projection_source="TOOL_RESULT",
+                    )
+                return self.verifier_feedback
+            if not read.refresh_reason and key in self.attempted_queries and (source is None or fresh):
+                raise ContractViolation("INVESTIGATION_READ_ALREADY_ATTEMPTED")
             self.host.charge_read(self.assignment, admitted.request)
             self.attempted_queries.add(key)
-            if complete and read.refresh_reason:
-                self.refreshed_queries.add(key)
         except (
             BudgetExceeded,
             ContractViolation,
@@ -1835,66 +1785,6 @@ class _VerificationAssignmentSession:
         self.authorize_verifier_model_call()
         self.host.charge_model_call(self.assignment)
 
-    def material_identity(self, ref: str, origin: str) -> str:
-        key = (ref, origin)
-        if key not in self.material_keys:
-            self.material_keys[key] = self.progress_material_key(ref, origin)
-        return self.material_keys[key]
-
-    def progress_material_key(self, ref: str, origin: str) -> str:
-        session = self.runner.session
-        if evidence := session.ledger.get(ref):
-            fact = evidence.fact
-            if fact.get("kind") in ROUTE_PROJECTION_KINDS:
-                fact = {key: value for key, value in fact.items() if key != "archive_digest"}
-            if fact.get("kind") == "raw_cli":
-                source = next((row for row in session.committed_observations
-                               if row.observation_id == evidence.observation_id), None)
-                if source is not None and source.request is not None:
-                    return repr((
-                        diagnosis_read_key(source.request, session.epochs),
-                        tuple((item.stream, item.digest, item.capture_complete)
-                              for item in source.raw_output_refs if item.stream == "stdout"),
-                    ))
-            return dumps(
-                (
-                    evidence.subject_key,
-                    fact,
-                    evidence.coverage.model_dump(mode="json"),
-                    evidence.capability,
-                    evidence.parser_version,
-                    evidence.semantic_model_version,
-                    evidence.source_config_digest,
-                    evidence.version.config_epoch,
-                    evidence.version.state_epoch,
-                    evidence.version.version_scope,
-                ),
-                sort_keys=True,
-            )
-        span = (
-            self.verifier_access.visible_span(ref)
-            if self.verifier_access and ref != origin
-            else None
-        )
-        source = next(
-            (
-                row
-                for row in reversed(session.committed_observations)
-                if row.observation_id == origin
-            ),
-            None,
-        )
-        if span is None or source is None or source.request is None:
-            return ref
-        request = diagnosis_read_key(
-            source.request,
-            ContextEpochs(
-                config_epoch=source.payload.get("config_epoch"),
-                state_epoch=source.payload.get("state_epoch"),
-            ),
-        )
-        return repr((request, span.stream, span.start_byte, span.end_byte, span.slice_digest))
-
 
     def persist_verification(
         self,
@@ -1944,10 +1834,6 @@ class _VerificationAssignmentSession:
 
     def commit(self, report: VerificationReport | None, interruption: str | None) -> None:
         session = self.runner.session
-        first_handoff = (
-            report is not None and report.report_ref is not None
-            and not any(row.report_ref for row in session.completed_reports.values())
-        )
         checkpoint = self.capture_checkpoint(
             "REPORTED" if report else "INTERRUPTED",
         )
@@ -2004,7 +1890,6 @@ class _VerificationAssignmentSession:
             session.roles[envelope.sender.role].note_message(envelope)
         self.planner.finish_batch(interruption or "VERIFICATION_TERMINATED")
         self.planner.note_report_settlement(report)
-        has_handoff = False
         for row in session.committed_observations:
             if row.request is None or row.request.task_ref != self.assignment.assignment_ref:
                 continue
@@ -2014,7 +1899,6 @@ class _VerificationAssignmentSession:
                         session.verification_handoff_windows[row.observation_id, 0, None] = (
                             raw.digest
                         )
-                        has_handoff = True
         if self.verifier_access is not None:
             # A report may cite only the tail of a restored capture. Include
             # confirmed surrounding windows too, without widening the report basis.
@@ -2024,21 +1908,7 @@ class _VerificationAssignmentSession:
                 ).items():
                     if (locator[0], 0, None) not in session.verification_handoff_windows:
                         session.verification_handoff_windows[locator] = digest
-                        has_handoff = True
             self.verifier_access.release_working_set()
         if report is None:
             return
         session.completed_reports[self.goal.request_ref] = report
-        committed_knowledge = {
-            ("report", report.target_ref, report.conclusion, report.material)
-        } if report.report_ref else set()
-        settle = partial(
-            self.runner.progress.record_progress,
-            committed_knowledge=committed_knowledge,
-            verification_handoff=first_handoff,
-            outcome=report.stop_reason,
-        )
-        if session.access is not None and has_handoff:
-            self.runner.progress.verification_settlement = settle
-        else:
-            settle()

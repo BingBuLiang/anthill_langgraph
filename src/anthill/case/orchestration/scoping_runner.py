@@ -18,7 +18,6 @@ from anthill.case.context_pack import _epoch_match
 from anthill.case.evidence_access import ACCESS_RESOURCES
 from anthill.case.inventory import DeviceCapabilityApplicability
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
-from anthill.case.orchestration.diagnosis_read import diagnosis_read_key
 from anthill.case.orchestration.dynamic_scoping import (
     RESULT_RELATION_LIMIT,
     SCOPING_ROLE,
@@ -29,7 +28,6 @@ from anthill.case.orchestration.dynamic_scoping import (
 from anthill.case.orchestration.history_authority import (
     bind_disclosed_sources, combine_source_proofs, material_digest,
 )
-from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.orchestration.read_coordinator import (
     DiagnosisReadCoordinator,
     _cli_admission_issue,
@@ -96,7 +94,7 @@ from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.evidence.ledger import InvalidationKind, source_observation_ids
 from anthill.knowledge.skills import SkillSessionState, evaluate_applicability
 from anthill.network.cli_topology import source_locator
-from anthill.network.context import TopologyPool, semantic_attributes
+from anthill.network.context import TopologyPool
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.raw_outputs import RawOutputError
@@ -200,7 +198,6 @@ def _initial_handoff_refs(
 class ScopingRunner:
     session: DiagnosisSession
     projector: DiagnosisContextProjector
-    progress: ProgressAndStallTracker
     read_coordinator: DiagnosisReadCoordinator
     model: StructuredModel
     probe_gw: GatekeepingReadGateway
@@ -532,8 +529,6 @@ class _ScopingPass:
                     named_topology=lambda ref: self.queried_topology.add(canonical_ref(ref)),
                     research_topology=self.initial and self.runner.session.wide_initial_topology,
                     knowledge_delivered=self.child_skills.confirm_delivery,
-                    semantic_state=self.semantic_state,
-                    material_identity=self.material_identity,
                     original_task=session.case.task.question if self.initial else None,
                     bind_history_authority=self.bind_history_authority if self.initial else None,
                     delegated_archive=archive,
@@ -743,17 +738,6 @@ class _ScopingPass:
                     "tool_call_id": self.handoff_action.call_id,
                 })
             session.skill_state.reuse_confirmed(self.child_skills)
-            return result
-        self.runner.progress.record_progress(
-            outcome=f"SCOPING_{result.outcome}",
-            new_material=bool(
-                new_spans
-                or new_evidence
-                or changed
-                or self.topology_refs
-            ),
-        )
-
         return result
 
     def validate_directed_wire(self, payload: dict) -> None:
@@ -1549,31 +1533,6 @@ class _ScopingPass:
 
         return apply
 
-    def material_identity(self, ref: str) -> object:
-        session = self.runner.session
-        if (fact := session.ledger.get(ref)) is not None:
-            return (
-                self.material_identity(fact.observation_id), fact.subject_key,
-                dumps(fact.fact, sort_keys=True),
-            )
-        if ref.startswith("receipt:") and self.child_access:
-            if (receipt := self.child_access.confirmed_stdout_receipt(ref)) is not None:
-                return (
-                    self.material_identity(receipt.observation_id), receipt.stream,
-                    receipt.blob_digest, receipt.start, receipt.end,
-                )
-        row = next((row for row in session.committed_observations if row.observation_id == ref), None)
-        if row is None or row.request is None:
-            return ref
-        return diagnosis_read_key(row.request, session.epochs)
-
-    def semantic_state(self) -> tuple:
-        session = self.runner.session
-        return (
-            {key: semantic_attributes(row) for key, row in session.network_context.nodes.items()},
-            {key: semantic_attributes(row) for key, row in session.network_context.edges.items()},
-        )
-
     def material_refs(self) -> frozenset[str]:
         session = self.runner.session
         permitted = {
@@ -1989,9 +1948,6 @@ class _ScopingPass:
                 assignment, admitted.request.model_copy(update={"task_ref": assignment.assignment_ref}),
             )
         before = session.network_context
-        previously_known = self.runner.progress.trusted_context(
-            permitted=self.permits_observation, relations=self.relation_projection(),
-        )
         fresh_raw = await self.runner.read_coordinator.commit_read(
             admitted, SCOPING_ROLE, self.seconds(),
             assignment=self.parent[0] if self.parent else None,
@@ -2043,10 +1999,7 @@ class _ScopingPass:
                 if changed:
                     updates[label] = {"count": len(changed), "refs": changed[:12]}
         return (
-            fresh_raw
-            or bool(self.runner.progress.trusted_context(
-                permitted=self.permits_observation, relations=after,
-            ) - previously_known),
+            fresh_raw or bool(updates),
             None,
             observation.observation_id,
             updates,

@@ -378,9 +378,6 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
         (starts[3]["invocation"], canonical(prior_up["node"]), None),
         (starts[6]["invocation"], canonical(current_down["node"]), None),
     ]
-    [stale_round] = [row for row in runtime.events(result, "scoping_turn")
-                     if row["round"] == 6 and "progress_effect" in row]
-    assert stale_round["progress_effect"] == "INCREMENT" and stale_round["progress"] is False
     scoping_ids = {event["invocation"] for event in starts}
     receipts = [row for row in runtime.events(result, "evidence_window_delivered")
                 if row["invocation"] in scoping_ids]

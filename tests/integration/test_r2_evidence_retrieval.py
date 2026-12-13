@@ -1,4 +1,4 @@
-"""Verify literal no-match feedback, archive reuse and progress on the SDK."""
+"""Verify literal no-match feedback, archive reuse and metering on the SDK."""
 
 import json
 
@@ -61,7 +61,5 @@ async def test_gda_reuses_zero_text_matches_without_advancing_progress(tmp_path,
     assert [row["usage"].get("ARCHIVE_SCAN_BYTES", 0) for row in searches] == [len(raw), 0, 0, 0]
     assert all(row["usage"]["EVIDENCE_ACCESS"] == 1 and not row["windows"] for row in searches)
     assert not any(row["operation"] == "search" for row in events(result, "evidence_feedback_revalidated"))
-    assert [row["consecutive_no_progress"] for row in events(result, "diagnosis_progress")
-            if row["outcome"] == "EVIDENCE_ACCESS"] == [1, 2, 3, 4]
     assert len([row for row in events(result, "evidence_window_delivered")
                 if row["actor"].startswith("diagnosis.general:")]) == 1

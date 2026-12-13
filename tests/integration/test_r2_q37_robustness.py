@@ -29,8 +29,8 @@ async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(
     delivered = {}
     folded = False
     settlement_turns = 0
-    from anthill.case.orchestration.progress import ProgressAndStallTracker
-    monkeypatch.setattr(ProgressAndStallTracker, "required_stop",
+    from anthill.case.orchestration.session import DiagnosisSession
+    monkeypatch.setattr(DiagnosisSession, "hard_stop",
                         lambda _: "INVESTIGATION_BUDGET_EXHAUSTED" if gda_turns >= 4 else None)
     gda_turns = 0
     native_correction_seen = False

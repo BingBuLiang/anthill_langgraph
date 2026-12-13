@@ -374,7 +374,6 @@ class DiagnosisTurn(StrictModel):
 
 VerifyHypothesis = Callable[[CommunicationAction], Awaitable[VerificationReport]]
 ReviewScope = Callable[[ScopeExpansionRequest], Awaitable[str]]
-ReviewTurn = Callable[[DiagnosisAction, int, str | None], JsonValue | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,11 +412,12 @@ class GeneralDiagnosisAgent:
         verify_hypothesis: VerifyHypothesis | None = None,
         can_disclose_report: Callable[[VerificationReport], bool] = lambda _: True,
         revise_scope: ReviewScope,
-        review_turn: ReviewTurn,
+        review_native_action: Callable[
+            [DiagnosisAction, int, str | None, tuple[str, str]], JsonValue | None
+        ],
         required_stop: Callable[[], str | None],
         settlement_calls: Callable[[], int] = lambda: 0,
         begin_settlement: Callable[[], None] = lambda: None,
-        awaiting_progress_delivery: Callable[[], bool] = lambda: False,
         read_network: Callable[[DiagnosisReadProposal], Awaitable[None]] | None = None,
         read_cli: Callable[[CliReadProposal], Awaitable[None]] | None = None,
         load_skill: Callable[[SkillLoadProposal], str | None] | None = None,
@@ -437,18 +437,10 @@ class GeneralDiagnosisAgent:
             [tuple[tuple[str, str, ReadNetworkDiagnosisAction | ReadCliDiagnosisAction], ...],
              int, str, Callable[[dict, dict | None], None]], Awaitable[list[dict]]
         ] | None = None,
-        finish_action_batch: Callable[[str, list[dict]], None] = lambda *_: None,
         review_reasoning: Callable[
             [ProposeHypotheses | ReviseHypothesis | SubmitClaims,
-             int, str | None, tuple[str, str], bool],
+             int, str | None, tuple[str, str]],
             tuple[dict[str, str], JsonValue | None],
-        ] | None = None,
-        review_native_decision: Callable[
-            [TerminalAction, int, str | None, tuple[str, str]],
-            JsonValue | None,
-        ] | None = None,
-        review_native_action: Callable[
-            [DiagnosisAction, int, str | None, tuple[str, str]], JsonValue | None
         ] | None = None,
         reasoning_receipt: Callable[[], dict[str, JsonValue]] = dict,
         action_receipt: Callable[[DiagnosisAction], dict[str, JsonValue]] = lambda _: {},
@@ -624,7 +616,6 @@ class GeneralDiagnosisAgent:
                                      trigger=stop_code, terminal_response="unavailable")
             if (remaining == 1 or case_calls() == 0) and stop_code is None:
                 stop_code = "LLM_LAST_CALL"
-            awaiting_material = awaiting_progress_delivery()
             if stop_code is not None:
                 begin_settlement()
                 settlement_trigger = stop_code
@@ -725,7 +716,6 @@ class GeneralDiagnosisAgent:
 
                 def prepare(
                     wire: object, fits: Callable[[object], bool], *,
-                    awaiting: bool = awaiting_material,
                     request_tools: list[dict] = tools,
                 ) -> object:
                     nonlocal stop_code, settlement_trigger
@@ -754,27 +744,20 @@ class GeneralDiagnosisAgent:
                         incoming, delivery.invocation,
                         fits_current, list(tool_payloads.values()),
                     )
-                    if awaiting and not awaiting_progress_delivery() and not stop_code:
-                        # The real selection found no deliverable Assignment material.
-                        # Apply the original stop/recovery rule before sending any request.
-                        stop_code = required_stop()
-                        if stop_code:
-                            begin_settlement()
-                            settlement_trigger = stop_code
-                            current = {
-                                **loads(wire[-1]["content"]),
-                                "final_turn": True, "required_stop": stop_code,
-                            }
-                            settlement_policy(current, revision)
-                            for index in tool_payloads:
-                                tool_payloads[index] = loads(wire[index]["content"])
-                            current = evidence_prepare(
-                                current, delivery.invocation, fits_current, list(tool_payloads.values()),
-                            )
-                        _expose_native_actions(
-                            current,
-                            delivery,
-                            request_tools)
+                    # Preparing evidence can exhaust the remaining investigation budget.
+                    if not stop_code and (stop_code := required_stop()):
+                        begin_settlement()
+                        settlement_trigger = stop_code
+                        current = {
+                            **loads(wire[-1]["content"]),
+                            "final_turn": True, "required_stop": stop_code,
+                        }
+                        settlement_policy(current, revision)
+                        for index in tool_payloads:
+                            tool_payloads[index] = loads(wire[index]["content"])
+                        current = evidence_prepare(
+                            current, delivery.invocation, fits_current, list(tool_payloads.values()),
+                        )
                     if current["final_turn"]:
                         _expose_native_actions(current, delivery, request_tools)
                     return encode(current)
@@ -984,11 +967,8 @@ class GeneralDiagnosisAgent:
                     for row in rejected:
                         save_result(row)
                     raise
-                if stop_code is None and awaiting_material and (
-                    delivery_stop := required_stop()
-                ) is not None:
-                    # Confirmation can settle pending progress after the model has
-                    # already seen the investigation menu. Preserve that distinction.
+                if stop_code is None and (delivery_stop := required_stop()) is not None:
+                    # Delivery can consume the last resources after the menu was sent.
                     if any(action is not None and not isinstance(action, (ConcludeAction, PartialAction, AbstainAction))
                            for action in actions):
                         results = [
@@ -1127,7 +1107,7 @@ class GeneralDiagnosisAgent:
                 if review_reasoning is None:
                     raise RuntimeError("Reasoning admission is unavailable")
                 local_refs, reasoning_issue = review_reasoning(
-                    delta, revision, stop_code, (delivery.invocation, call_id), bool(pool_calls),
+                    delta, revision, stop_code, (delivery.invocation, call_id),
                 )
                 if isinstance(reasoning_issue, str):
                     reasoning_issue = {"code": reasoning_issue.partition(":")[0], "reason": reasoning_issue}
@@ -1157,21 +1137,18 @@ class GeneralDiagnosisAgent:
                     receipts[row["call_id"]] = row
                     save_result(row, item_feedback)
 
-                try:
-                    if pool_calls:
-                        assert execute_pool_batch is not None
-                        execute_pool_batch(
-                            pool_calls, revision, delivery.invocation,
-                            record_batch_item,
-                        )
-                    if observe_calls:
-                        assert execute_observe_batch is not None
-                        await execute_observe_batch(
-                            observe_calls, revision, delivery.invocation,
-                            record_batch_item,
-                        )
-                finally:
-                    finish_action_batch(delivery.invocation, list(receipts.values()))
+                if pool_calls:
+                    assert execute_pool_batch is not None
+                    execute_pool_batch(
+                        pool_calls, revision, delivery.invocation,
+                        record_batch_item,
+                    )
+                if observe_calls:
+                    assert execute_observe_batch is not None
+                    await execute_observe_batch(
+                        observe_calls, revision, delivery.invocation,
+                        record_batch_item,
+                    )
 
             if pool_calls or observe_calls or reasoning_call is not None:
                 for index, call in enumerate(calls):
@@ -1208,16 +1185,10 @@ class GeneralDiagnosisAgent:
             action = turn
             if reasoning_issue is not None or isinstance(action, CognitionRecorded) and reasoning_call is not None:
                 admission_feedback = reasoning_issue
-            elif isinstance(action, (ConcludeAction, PartialAction, AbstainAction)) and review_native_decision is not None:
-                admission_feedback = review_native_decision(
-                    action, revision, stop_code, (delivery.invocation, calls[selected_index]["id"]),
-                )
-            elif review_native_action is not None:
+            else:
                 admission_feedback = review_native_action(
                     action, revision, stop_code, (delivery.invocation, calls[selected_index]["id"]),
                 )
-            else:
-                admission_feedback = review_turn(turn, revision, stop_code)
             if native_exchange and not (reasoning_call is not None and isinstance(action, CognitionRecorded)):
                 call_id = calls[selected_index]["id"]
                 receipt = {

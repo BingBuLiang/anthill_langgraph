@@ -266,9 +266,6 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
         assert "reserved_receiver" not in started
         assert not any(row["role"] == "diagnosis.general" for row in runtime.events(result, "llm_started"))
     assert handoff["budget_used"]["MODEL_RAW_BYTES"] > 24 * 1024
-    assert any(row.get("round") == 2 and row.get("progress_effect") == "RESET"
-               and "DELIVERED_COMMAND_CATALOG" in row.get("progress_basis", ())
-               for row in runtime.events(result, "scoping_turn"))
     if consume:
         assert result.diagnostic_decision == "abstain"
         assert [row["role"] for row in runtime.events(result, "llm_started")].count("diagnosis.general") == 1

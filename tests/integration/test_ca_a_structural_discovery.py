@@ -270,12 +270,6 @@ async def test_scoping_refines_an_address_from_delivered_material_after_empty_qu
     assert first["parameters_sha256"] == reused["parameters_sha256"]
     assert reused["parameters_sha256"] == current["parameters_sha256"]
     assert [row["backend_executed"] for row in (first, reused, current)] == [True, False, True]
-    progress = {
-        row["round"]: row for row in runtime.events(result, "scoping_turn")
-        if "progress_effect" in row
-    }
-    assert progress[3]["progress_effect"] == "INCREMENT"
-    assert "COMMITTED_TOPOLOGY" in progress[4]["progress_basis"]
 
 
 async def test_gda_workbench_omits_truncated_replay_directory(tmp_path, monkeypatch):

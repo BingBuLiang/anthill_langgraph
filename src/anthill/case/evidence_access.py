@@ -2488,18 +2488,6 @@ class EvidenceAccess:
         code = feedback.get("code")
         return code if feedback.get("status") == "REJECTED" and isinstance(code, str) else None
 
-    @property
-    def exhausted_empty_search(self) -> bool:
-        feedback = self._feedback or {}
-        return (
-            feedback.get("operation") == "search" and feedback.get("status") in {"OK", "REUSED_QUERY"}
-            and feedback.get("matches") == [] and feedback.get("next_cursor") is None
-        )
-
-    @property
-    def has_pending_raw(self) -> bool:
-        return bool(self._pending)
-
     def take_feedback(self, *, consume: bool = True) -> dict[str, JsonValue] | None:
         feedback = self._feedback
         if consume:

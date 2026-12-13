@@ -166,7 +166,7 @@ async def test_validation_failure_reaches_retry_without_input_values():
         Model(), roles=AgentRoleRegistry.from_package(), max_turns=3,
     ).run(
         context_pack=Pack, verify_hypothesis=dispatch, revise_scope=dispatch,
-        review_turn=lambda *args: None, required_stop=lambda: None,
+        review_native_action=lambda *args: None, required_stop=lambda: None,
     )
     assert result.code == "ABSTAIN"
     correction = json.loads(conversations[1][-1]["content"])["admission_correction"]
@@ -210,7 +210,7 @@ async def test_multiple_actions_send_safe_correction_to_next_turn():
         Model(), roles=AgentRoleRegistry.from_package(), max_turns=3,
     ).run(
         context_pack=Pack, verify_hypothesis=dispatch, revise_scope=dispatch,
-        review_turn=lambda *args: None, required_stop=lambda: None,
+        review_native_action=lambda *args: None, required_stop=lambda: None,
     )
     assert result.code == "ABSTAIN"
     payload = json.loads(conversations[1][-1]["content"])
@@ -253,7 +253,8 @@ async def test_native_turn_uses_host_admission_before_dispatch():
                 )
             return call("respond", {"decision": "abstain", "summary": "Blocked"})
 
-    def review(turn, revision, stop_code):
+    def review(turn, revision, stop_code, tool_call):
+        assert all(tool_call)
         reviewed.append(turn.kind)
         if revision == 0:
             return {"code": "DENIED", "reason": "Not authorized"}
@@ -266,7 +267,7 @@ async def test_native_turn_uses_host_admission_before_dispatch():
         Model(), roles=AgentRoleRegistry.from_package(), max_turns=3,
     ).run(
         context_pack=Pack, verify_hypothesis=dispatch, revise_scope=dispatch,
-        review_turn=review, required_stop=lambda: None,
+        review_native_action=review, required_stop=lambda: None,
     )
     assert result.code == "ABSTAIN"
     assert reviewed == ["VERIFY_OPEN", "ABSTAIN"]

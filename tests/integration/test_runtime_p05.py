@@ -86,7 +86,7 @@ async def test_gda_preserves_tools_after_repeated_invalid_batches(tmp_path, monk
     assert stop["stop_code"] == "ABSTAIN"
 
 
-async def test_hypothesis_rephrasing_does_not_reset_case_stall_count(tmp_path, monkeypatch):
+async def test_repeated_hypothesis_revisions_leave_investigation_open(tmp_path, monkeypatch):
     general = 0
 
     def provider(request):
@@ -110,11 +110,7 @@ async def test_hypothesis_rephrasing_does_not_reset_case_stall_count(tmp_path, m
         tmp_path, monkeypatch, provider, quotas={BudgetResource.NETWORK_READ: 0},
     )
     assert general == 5 and result.status is CaseStatus.ABSTAINED
-    steps = [row for row in events(result, "diagnosis_progress")
-             if row["outcome"] == "COGNITION_COMMITTED"]
-    assert [step["consecutive_no_progress"] for step in steps] == [0, 1, 2, 3]
-    assert steps[0]["changes"] == ["NEW_COMMITTED_KNOWLEDGE"]
-    assert all(step["changes"] == [] for step in steps[1:])
+    assert len(events(result, "cognition_committed")) == 4
 
 
 @pytest.mark.parametrize("child_calls", [0, 2])

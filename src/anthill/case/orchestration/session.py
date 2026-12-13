@@ -133,6 +133,20 @@ class DiagnosisSession:
     completed_reports: dict[str, VerificationReport] = field(default_factory=dict)
     principal_coverage: dict[str, dict] = field(default_factory=dict)
 
+    def hard_stop(self) -> str | None:
+        if self.archive_failed:
+            return "RAW_OUTPUT_ARCHIVE_FAILED"
+        if all(
+            self.budget.remaining(resource) == 0
+            for resource in (
+                BudgetResource.NETWORK_READ,
+                BudgetResource.SCOPE_PIVOT,
+                BudgetResource.EVIDENCE_ACCESS,
+            )
+        ):
+            return "INVESTIGATION_BUDGET_EXHAUSTED"
+        return None
+
     def read_seconds(self) -> float:
         remaining = (
             self.single_read_timeout if self.read_deadline is None

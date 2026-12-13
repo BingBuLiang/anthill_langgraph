@@ -21,7 +21,6 @@ from anthill.case.orchestration.dynamic_scoping import (
 from anthill.case.orchestration.finalizer import (
     finalize_diagnosis,
 )
-from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.orchestration.read_coordinator import (
     DiagnosisReadCoordinator,
 )
@@ -145,19 +144,18 @@ async def run_diagnosis(
         if protected_resources(budget, "settlement"):
             set_protected_resources(budget, "settlement", {})
             trace.append("settlement_budget_opened", {}, commit=session.persist_budget)
-    progress = ProgressAndStallTracker(session, lambda: projector.read_relation_projection())
+
     read_coordinator = DiagnosisReadCoordinator(
-        session, progress, read_gateway, persist_material,
+        session, read_gateway, persist_material,
     )
 
     session.start()
     projector = DiagnosisContextProjector(
-        session, ScopingContext(), progress, probe_gw,
+        session, ScopingContext(), probe_gw,
     )
-    progress.known_context = progress.trusted_context(relations=projector.structural_projection())
 
     scoping_runner = ScopingRunner(
-        session, projector, progress, read_coordinator, model, probe_gw,
+        session, projector, read_coordinator, model, probe_gw,
         scoping_limits, delegated_scoping_limits, model_calls_remaining,
         agent=ModelScopingAgent(model, roles=roles), scoping_only=scoping_only,
     )
@@ -216,14 +214,14 @@ async def run_diagnosis(
                 session.access.topology_query_stamp = lambda: projector.topology_query_stamp(
                     session.access, session.permits_relation_source,
                 )
-            actions = DiagnosisActionExecutor(session, progress)
+            actions = DiagnosisActionExecutor(session)
             admission = TurnAdmissionService(
-                session, projector, progress, read_coordinator, scoping_runner, model_calls_remaining,
+                session, projector, read_coordinator, scoping_runner, model_calls_remaining,
                 {symptom.symptom_type for symptom in case.task.goal.symptoms},
                 validate_conclusion,
             )
             verification = VerificationRunner(
-                session, progress, read_coordinator, model, assemble, probe_gw, max_rounds,
+                session, read_coordinator, model, assemble, probe_gw, max_rounds,
                 projector, roles=roles, scoping_runner=scoping_runner,
             )
 
@@ -264,19 +262,11 @@ async def run_diagnosis(
                 execute_observe_batch=lambda calls, revision, invocation, record_result: admission.execute_observe_batch(
                     calls, revision, invocation, record_result=record_result,
                 ),
-                finish_action_batch=admission.finish_action_batch,
-                review_turn=admission.review_turn,
                 review_native_action=admission.review_native_action,
-                review_reasoning=lambda delta, revision, stop, call, defer: admission.review_reasoning(
-                    delta, revision, stop, call, defer_progress=defer,
-                ),
-                review_native_decision=admission.review_native_decision,
-                required_stop=progress.required_stop,
+                review_reasoning=admission.review_reasoning,
+                required_stop=session.hard_stop,
                 settlement_calls=settlement_calls,
                 begin_settlement=begin_settlement,
-                awaiting_progress_delivery=lambda: (
-                    progress.pending_evidence_progress or progress.verification_settlement is not None
-                ),
                 reasoning_receipt=lambda: admission.reasoning_receipt,
                 action_receipt=admission.action_receipt,
                 committed_hypothesis_refs=lambda: sorted(session.known_hypotheses),
@@ -292,7 +282,6 @@ async def run_diagnosis(
         finalize_diagnosis(
             session=session, projector=projector,
             stop=DiagnosisStop("CANCELLED", "Diagnosis execution was cancelled."),
-            no_progress=progress.no_progress,
             consecutive_rejections=admission.admission_state["consecutive_rejections"] if admission else 0,
             persist_material=persist_material,
         )
@@ -318,13 +307,10 @@ async def run_diagnosis(
             )
 
     finally:
-        if admission is not None:
-            admission.settle_unconfirmed_progress()
         set_protected_resources(budget, "verification", {})
         set_protected_resources(budget, "settlement", {})
     return finalize_diagnosis(
         session=session, projector=projector, stop=stop,
-        no_progress=progress.no_progress,
         consecutive_rejections=admission.admission_state["consecutive_rejections"] if admission else 0,
         persist_material=persist_material,
         failure_already_persisted=failure_already_persisted,

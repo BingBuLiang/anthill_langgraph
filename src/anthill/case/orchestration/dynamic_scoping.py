@@ -413,8 +413,6 @@ async def investigate_structure(
         [dict, Callable[[dict], dict] | None], tuple[dict | None, dict]
     ] | None = None,
     knowledge_delivered: Callable[[Collection[str]], None] = lambda _: None,
-    semantic_state: Callable[[], object] = lambda: None,
-    material_identity: Callable[[str], object] = lambda ref: ref,
     original_task: str | None = None,
     bind_history_authority: Callable[[list[dict]], Callable[[], None]] | None = None,
     delegated_archive: LocalGroupedInteractionArchive | None = None,
@@ -425,7 +423,7 @@ async def investigate_structure(
 ) -> tuple[InitialScopingHandoff | DirectedScopingReturn | None, str, int, ScopingReturnTrigger | None]:
     """Execute one serial assignment against the remaining global budget."""
     role_session = role_session or RoleSession()
-    no_progress = calls = 0
+    calls = 0
     if (goal is None) == (directed_payload is None):
         raise ContractViolation("SCOPING_REQUIRES_INITIAL_INPUT_OR_REQUEST")
     initial = goal is not None
@@ -453,16 +451,10 @@ async def investigate_structure(
     producing_invocation = None
     task_message = None
     retrieved: set[str] = set()
-    confirmed_material: set[tuple] = set()
     confirmed_knowledge: set[str] = set()
-    confirmed_coverage: dict[tuple, list[list[int]]] = {}
-    coverage_changes = 0
-    topology_confirmations = 0
-    confirmed_catalog_entries: set[tuple[str, str]] = set()
     pending_tool_deliveries = []
     pending_hints = []
     correction = None
-    committed_knowledge = False
     record_failure = False
 
     handoff_deadline: float | None = None
@@ -543,8 +535,8 @@ async def investigate_structure(
     async def turn(_index: int) -> tuple[
         InitialScopingHandoff | DirectedScopingReturn | None, str, int, ScopingReturnTrigger | None
     ] | None:
-        nonlocal calls, committed_knowledge, correction, coverage_changes, messages, no_progress
-        nonlocal pending_hints, pending_tool_deliveries, producing_invocation, task_message, topology_confirmations
+        nonlocal calls, correction, messages
+        nonlocal pending_hints, pending_tool_deliveries, producing_invocation, task_message
         if delegated_archive is not None and not all(delegated_archive.room()):
             return None, "SCOPING_INTERACTION_RECORD_FAILED", calls, None
         if time_left() <= 0:
@@ -567,14 +559,6 @@ async def investigate_structure(
         reference_snapshot = frozenset(material_refs()) if material_refs is not None else None
         cursor_snapshot = access.cursor_refs() if access is not None else frozenset()
         accesses_left = available(BudgetResource.EVIDENCE_ACCESS) if access else 0
-        material_count = len(confirmed_material)
-        coverage_before = coverage_changes
-        topology_before = topology_confirmations
-        catalog_before = len(confirmed_catalog_entries)
-        knowledge_count = len(confirmed_knowledge)
-        state_before = semantic_state()
-        new_observation = False
-        restored_folded = False
         calls += 1
         audit("scoping_input", {
             "round": calls,
@@ -1011,7 +995,6 @@ async def investigate_structure(
                         )
 
                 def confirm(current: dict, tool_results: tuple[dict, ...], invocation: str) -> None:
-                    nonlocal coverage_changes, topology_confirmations, restored_folded
                     if confirm_directed_wire is not None:
                         confirm_directed_wire(current, invocation)
                     wire = current.get("context_pack", {})
@@ -1019,42 +1002,10 @@ async def investigate_structure(
                              if isinstance(row.get("evidence_access_feedback"), dict)]
                     if access:
                         windows = current.get("evidence_working_set", [])
-                        refs = access.confirm_working_set(invocation, windows)
-                        # A committed change already counted at execution. Remember
-                        # Workbench rows so an explore echo cannot count them again.
+                        access.confirm_working_set(invocation, windows)
                         access.confirm_topology_versions(wire.get("topology") or {})
                         access.topology_progress(wire.get("topology") or {}, confirm=True)
-                        for ref in refs:
-                            receipt = access.confirmed_stdout_receipt(ref)
-                            if receipt is not None:
-                                key = (
-                                    material_identity(receipt.observation_id), receipt.stream,
-                                    receipt.blob_digest,
-                                )
-                                previous = confirmed_coverage.get(key, [])
-                                ranges = [(start, end) for start, end in previous]
-                                ranges.append((receipt.start, receipt.end))
-                                merged = EvidenceAccess.merge_ranges(ranges)
-                                if merged != previous:
-                                    confirmed_coverage[key] = merged
-                                    coverage_changes += 1
                         for row in batch:
-                            if (
-                                initial and row.get("status") == "OK"
-                                and row.get("operation") == "query_topology"
-                                and row.get("mode") == "LIST_COMMANDS"
-                            ):
-                                confirmed_catalog_entries.update(
-                                    (row["device"], command) for command in row.get("commands", ())
-                                )
-                            if row.get("operation") == "query_topology" and access.topology_progress(row):
-                                topology_confirmations += 1
-                            if row.get("operation") == "restore":
-                                restored_folded |= any(
-                                    any(a <= start < end <= b for a, b in row.get("previously_delivered_ranges", ()))
-                                    and not any(a <= start < end <= b for a, b in row.get("visible_ranges", ()))
-                                    for start, end in row.get("ranges_in_this_request", ())
-                                )
                             access.delivered(row, invocation)
                     sent_evidence = {row["evidence_id"]: row["fact"] for row in wire.get("evidence_summary", [])
                                      if row.get("fact")}
@@ -1076,8 +1027,6 @@ async def investigate_structure(
                                  and access.confirmed_topology_fact(normalized["evidence_id"], normalized["fact"]))
                         ):
                             retrieved.add(normalized["evidence_id"])
-                    for ref in retrieved:
-                        confirmed_material.add(("fact", material_identity(ref)))
                     evidence_delivered(retrieved)
                     topology_refs = {
                         item["id"] for group in ("nodes", "edges")
@@ -1324,7 +1273,6 @@ async def investigate_structure(
             return None, "SCOPING_INTERACTION_RECORD_FAILED", calls, trigger
         hard_stop = None
         correction = batch_issue
-        mechanical_error = batch_issue is not None
         ending = any(call['function']['name'] == terminal_tool for call in calls_in_response)
         # Validate each action once against current authority. Updates precede the
         # end decision, while evidence reads are bound to the pre-response snapshot.
@@ -1430,7 +1378,6 @@ async def investigate_structure(
                             "Use a cursor from a previous response.",
                         )
             except (ValidationError, ValueError) as exc:
-                mechanical_error = True
                 schema = next((tool["function"]["parameters"] for tool in tools
                                if tool["function"]["name"] == name), {})
                 failure = (
@@ -1531,14 +1478,12 @@ async def investigate_structure(
                             raw_item = {**raw_item, "basis_refs": resolved_basis}
                         item = validate_structural_assertion(raw_item)
                     except ModelCallFailed as exc:
-                        mechanical_error = True
                         result = StructuralAssertionOutcome(
                             index=index, outcome="INVALID_ARGUMENTS", code=exc.code,
                             field_path=f"basis_refs[{basis_index}]" if basis_index is not None else "basis_refs",
                             detail=exc.detail[0]["message"],
                         )
                     except ValueError as exc:
-                        mechanical_error = True
                         result = _invalid_assertion(index, exc)
                     else:
                         try:
@@ -1606,7 +1551,6 @@ async def investigate_structure(
                             hard_stop = "SCOPING_ASSERTION_COMMIT_FAILED"
                             stopped_item = "SYSTEM_FAILURE"
                             break
-                    committed_knowledge |= bool(result.changes)
                     if record(
                         "structure_item_outcome",
                         {"result": result.model_dump(mode="json", exclude_none=True)},
@@ -1665,7 +1609,6 @@ async def investigate_structure(
                 try:
                     receipt = remove(turn, retrieved)
                 except ReferenceIssue as exc:
-                    mechanical_error = True
                     feedback = {"stage": "HOST_ADMISSION", **exc.feedback()}
                     _removal_rejected(feedback)
                 except (ContractViolation, PermissionDenied, BudgetExceeded, ValidationError, SQLiteError) as exc:
@@ -1689,7 +1632,6 @@ async def investigate_structure(
                     if isinstance(exc, SQLiteError):
                         hard_stop = "TOPOLOGY_COMMIT_REJECTED"
                 else:
-                    committed_knowledge |= receipt["status"] == "COMMITTED"
                     add_result(tool_result(tool_id, receipt), invocation)
                     audit("scoping_tool_result", {
                         "invocation": invocation, "tool_call_id": tool_id, "status": receipt["status"],
@@ -1758,7 +1700,6 @@ async def investigate_structure(
                     observation_id = read_result[2] if len(read_result) > 2 else None
                     parser_updates = read_result[3] if len(read_result) > 3 else None
                     reused_read = read_result[4] if len(read_result) > 4 else None
-                    new_observation |= progress and not reused_read and feedback is None and observation_id is not None
                 except TimeoutError:
                     hard_stop = "SCOPING_DEADLINE"
                     feedback = _scoping_issue(hard_stop)
@@ -1834,7 +1775,7 @@ async def investigate_structure(
                 pending_hints.append((message, observation_id))
             audit("scoping_turn", {
                 "round": calls, "action": action, "status": "REJECTED" if feedback else "EXECUTED",
-                "reason": feedback, "progress": progress, "progress_basis": "ACTION_RESULT",
+                "reason": feedback,
             })
             audit("scoping_tool_result", {
                 "invocation": invocation, "tool_call_id": tool_id,
@@ -1853,26 +1794,6 @@ async def investigate_structure(
             if set(ids) != results.keys():
                 return None, "TOOL_RESULT_CORRELATION_INVALID", calls, trigger
             messages = [source, *(results[call_id] for call_id in ids)]
-        sources: list[JsonValue] = [name for name, changed in (
-            ("DELIVERED_FACT", len(confirmed_material) != material_count),
-            ("DELIVERED_RAW", coverage_changes != coverage_before),
-            ("DELIVERED_TOPOLOGY", topology_confirmations != topology_before),
-            ("DELIVERED_COMMAND_CATALOG", len(confirmed_catalog_entries) != catalog_before),
-            ("DELIVERED_SKILL", len(confirmed_knowledge) != knowledge_count),
-            ("COMMITTED_OBSERVATION", new_observation),
-            ("COMMITTED_TOPOLOGY", semantic_state() != state_before),
-        ) if changed]
-        effect = "RESET" if sources else "FREEZE" if restored_folded or mechanical_error else "INCREMENT"
-        if effect == "RESET":
-            no_progress = 0
-        elif effect == "INCREMENT":
-            no_progress += 1
-        audit("scoping_turn", {
-            "round": calls, "no_progress": no_progress, "progress": bool(sources),
-            "progress_effect": effect, "progress_basis": sources or [name for name, present in (
-                ("RESTORED_FOLDED_RAW", restored_folded), ("MECHANICAL_REJECTION", mechanical_error),
-            ) if present],
-        })
         if trigger is not None:
             return None, f"SCOPING_{trigger}", calls, trigger
 

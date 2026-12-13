@@ -81,8 +81,6 @@ def runtime_metrics(events):
                                         if row["kind"] == "evidence_window_delivered"),
         "dispatched_raw_bytes": sum(row["payload"]["raw_bytes"] for row in events
                                     if row["kind"] == "evidence_working_set_dispatched"),
-        "scoping_progress": [row["payload"] for row in events if row["kind"] == "scoping_turn"
-                             and "no_progress" in row["payload"]],
         "response_errors": [issue["code"] for row in events if row["kind"] == "diagnosis_turn_rejected"
                             for issue in row["payload"]["admission_issue"].get("errors", ())],
     }
@@ -354,8 +352,7 @@ async def replay(args):
                 *(source for bound in direct for source in bound.sources)]
     assert all(bound.citation_receipt_ids and all(receipts[ref].startswith("diagnosis.general:")
                for ref in bound.citation_receipt_ids) for bound in bindings if bound.span)
-    print(json.dumps({key: value for key, value in metrics.items() if key != "scoping_progress"},
-                     ensure_ascii=False))
+    print(json.dumps(metrics, ensure_ascii=False))
     return result
 
 
