@@ -23,9 +23,12 @@ async def test_persistent_hva_cannot_handoff_or_erase_valid_refutation(
 
     def assess(verdict):
         return "evaluate_independently", {
-            "target_ref": refs["target"], "coverage": "FULL_MECHANISM",
-            "verdict": verdict, "references": [FACT],
-            "content": "Independently interpret the status of the recorded operation.",
+            "request_id": refs["request"],
+            "evaluation": {
+                "target_ref": refs["target"], "coverage": "FULL_MECHANISM",
+                "verdict": verdict, "references": [FACT],
+                "content": "Independently interpret the status of the recorded operation.",
+            },
         }
 
     def respond(context):

@@ -10,7 +10,7 @@ from uuid import uuid4
 from pydantic import JsonValue
 
 from anthill.case.records import CaseRecord
-from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.epochs import ContextEpochs, current_epochs
 from anthill.host.resources import BudgetResource
 from anthill.evidence.status import ObservationStatus
 from anthill.host.exceptions import BudgetExceeded
@@ -56,29 +56,34 @@ from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 
 
+def archive_source(tx, case_id, oid, *, expected_epochs=None):
+    """Resolve a lawful, current stdout capture, without asserting delivery of its contents."""
+    case = tx.get(case_id)
+    row = tx.observation(case_id, oid)
+    if (row is None or row.request is None or not row.matches_request(row.request)
+            or not capture_within_projection(row)):
+        raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
+    ReadPermissionPolicy.for_task(case.task).check(case.task, row.request)
+    epochs = current_epochs(tx, case_id)
+    if expected_epochs is not None and epochs != expected_epochs:
+        raise PermissionDenied("ARCHIVE_SOURCE_STALE")
+    if tx.invalidations(case_id, f"ev:{oid}:raw-cli") or any(
+        value is not None and row.payload.get(name) != value
+        for name, value in epochs.model_dump().items()
+    ):
+        raise PermissionDenied("ARCHIVE_SOURCE_STALE")
+    ref = next((item for item in row.raw_output_refs if item.stream == "stdout"), None)
+    if ref is None or not 0 < ref.captured_bytes <= MAX_CAPTURE_BYTES:
+        raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
+    return ref
+
+
 def prepare_archive_search(tx, case_id, actor, selection, *, store, allow_text, epochs, reserve):
     """Prepare a verified literal locator page; it is not delivery of raw evidence."""
     if store is None or not allow_text or selection.stream not in (None, "stdout"):
         raise PermissionDenied("ARCHIVE_TEXT_DISABLED")
 
-    def source(current, oid):
-        case = current.get(case_id)
-        row = current.observation(case_id, oid)
-        if (row is None or row.request is None or not row.matches_request(row.request)
-                or not capture_within_projection(row)):
-            raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
-        ReadPermissionPolicy.for_task(case.task).check(case.task, row.request)
-        if current.invalidations(case_id, f"ev:{oid}:raw-cli") or any(
-            value is not None and row.payload.get(name) != value
-            for name, value in epochs.model_dump().items()
-        ):
-            raise PermissionDenied("ARCHIVE_SOURCE_STALE")
-        ref = next((ref for ref in row.raw_output_refs if ref.stream == "stdout"), None)
-        if ref is None or not 0 < ref.captured_bytes <= MAX_CAPTURE_BYTES:
-            raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
-        return ref
-
-    captures = tuple(source(tx, oid) for oid in selection.observation_ids)
+    captures = tuple(archive_source(tx, case_id, oid, expected_epochs=epochs) for oid in selection.observation_ids)
     needle = selection.query.encode()
     key = (case_id, actor, selection.model_dump(mode="json", exclude={"cursor"}),
            tuple(ref.digest for ref in captures))
@@ -156,8 +161,9 @@ def prepare_archive_search(tx, case_id, actor, selection, *, store, allow_text, 
         ledger.commit(reservation, used)
         fresh.replace_budget(case_id, ledger, expected_revision=revision)
         try:
-            current = source(fresh, oid) == ref
-        except PermissionDenied:
+            current = (archive_source(fresh, case_id, oid, expected_epochs=epochs) == ref
+                       and fresh.get(case_id) == case)
+        except (PermissionDenied, UnsupportedCapability):
             current = False
         if value is None or not current:
             return {"status": error or "ARCHIVE_SOURCE_STALE"}
@@ -187,23 +193,16 @@ def prepare_archive_search(tx, case_id, actor, selection, *, store, allow_text, 
 
 def search_locator_current(tx, case_id, result):
     """Recheck that locator-only feedback still identifies the original capture."""
-    oid = result["observation_id"]
-    row = tx.observation(case_id, oid)
-    if (row is None or row.request is None or not row.matches_request(row.request)
-            or not capture_within_projection(row)):
-        return False
-    if tx.invalidations(case_id, f"ev:{oid}:raw-cli"):
+    if result.get("stream") != "stdout" or not result.get("observation_id"):
         return False
     try:
-        case = tx.get(case_id)
-        ReadPermissionPolicy.for_task(case.task).check(case.task, row.request)
-        ref = next((item for item in row.raw_output_refs if item.stream == result["stream"]), None)
-        if ref is None or ref.digest != result["blob_digest"]:
+        ref = archive_source(tx, case_id, result["observation_id"])
+        if ref.digest != result.get("blob_digest"):
             return False
         stamp = tx.raw_outputs(case_id).archive_stamp(ref.digest, ref.captured_bytes)
-    except (PermissionDenied, RawOutputError):
+    except (PermissionDenied, UnsupportedCapability, RawOutputError):
         return False
-    return sha256(dumps(stamp).encode()).hexdigest() == result["archive_revision"]
+    return sha256(dumps(stamp).encode()).hexdigest() == result.get("archive_revision")
 
 
 class AuthorizedEvidence:

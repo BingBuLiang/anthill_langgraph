@@ -25,6 +25,44 @@ from anthill.reasoning.fault_targets import (
 from anthill.reasoning.versions import canonical_ref
 
 
+def require_selected_evaluations(target, refs, *, state, current, delivered, finish_pins, source_is_current):
+    """Support is snapshot-specific; an applicable refutation survives a narrative edit."""
+    if any(ref not in finish_pins or ref not in delivered for ref in refs):
+        raise ContractViolation("RCA_EVALUATION_NOT_CITED_OR_DELIVERED")
+    candidates = [current.get(ref) for ref in refs]
+    if any(item is None for item in candidates):
+        raise ContractViolation("RCA_EVALUATION_NOT_APPLICABLE")
+    if any(item["target_ref"] != target for item in candidates):
+        raise ContractViolation("RCA_EVALUATION_TARGET_MISMATCH")
+    identity = canonical_ref(target)
+    hypothesis = state.hypothesis(identity)
+    for item in current.values():
+        ref, _, version = item["target_ref"].rpartition("@")
+        if ref != identity or item["verdict"] != "REFUTED":
+            continue
+        old = state.hypothesis_at(ref, int(version))
+        if item["target_ref"] == target or (
+            hypothesis and old and old.mechanism_version == hypothesis.mechanism_version
+        ):
+            raise ContractViolation("RCA_CONTESTED_MECHANISM")
+    if not candidates or any(
+        item["coverage"] != "FULL_MECHANISM" or item["verdict"] != "SUPPORTED"
+        for item in candidates
+    ):
+        raise ContractViolation("RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED")
+    if hypothesis and any(
+        edge.relation == "REFUTES"
+        and edge.target.ref == identity
+        and edge.target.version == hypothesis.mechanism_version
+        and source_is_current(
+            edge.source.ref if edge.source.ref.startswith("span:")
+            else f"{edge.source.ref}@{edge.source.version}"
+        )
+        for edge in state.relations.values()
+    ):
+        raise ContractViolation("RCA_CONTESTED_MECHANISM")
+
+
 def evaluate_response(
     action: TerminalAction, *, case, state, evidence_version: str,
     bind_version: Callable,

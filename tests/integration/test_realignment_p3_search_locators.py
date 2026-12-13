@@ -4,8 +4,10 @@ import pytest
 from test_p2_material_visibility import MARKER, READ, READ_POLICY, Replay
 from test_runtime_evaluation import CASE, WAIT, diagnose
 
+from anthill.evidence.access import archive_source, search_locator_current
+from anthill.contracts.errors import PermissionDenied
 from anthill.host.resources import BudgetResource
-from anthill.host.report_authority import material_delivered
+from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.capabilities import CapabilityRegistry
 
@@ -65,3 +67,11 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
             saved[0].raw_output_refs[0].captured_bytes
         )
         assert ledger.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0
+    # The receipt for a still-visible locator is not permission to recover a stale source.
+    with store.transaction() as tx:
+        page = turns[2]["workbench"]["feedback"][0]["result"]
+        assert search_locator_current(tx, CASE, page)
+        tx.record(CASE, kind="runtime_epochs", config_epoch="other-deployment", state_epoch=None)
+        assert not search_locator_current(tx, CASE, page)
+        with pytest.raises(PermissionDenied, match="ARCHIVE_SOURCE_STALE"):
+            archive_source(tx, CASE, saved[0].observation_id)

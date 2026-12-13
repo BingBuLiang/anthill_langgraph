@@ -8,8 +8,8 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter
 
-from anthill.reasoning.records import IndependentEvaluation, Producer
-from anthill.agents.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
+from anthill.reasoning.records import Producer
+from anthill.agents.cognition import EvaluateIndependently, ProposeHypotheses, ReviseHypothesis, SubmitClaims
 from anthill.knowledge.skill_material import KnowledgeSlice
 from anthill.agents.reads import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.agents.general_diagnosis.terminal import TerminalAction
@@ -22,9 +22,9 @@ from anthill.topology.updates import (
 )
 from anthill.host.exceptions import BudgetExceeded
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
-from anthill.host.history import delivered_requests
+from anthill.host.history import delivered_messages, delivered_requests, material_delivered
 from anthill.host.evidence_execution import EvidenceAccess
-from anthill.evidence.capture import capture_within_projection
+from anthill.evidence.access import archive_source, prepare_archive_search, search_locator_current
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.references import evidence_pin
@@ -38,7 +38,7 @@ from anthill.agents.inspection import RecallEvidenceAction
 from anthill.network.cli_topology import archived_cli_source, extract_cli_topology, scoped_public_ipv4_route
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES, MAX_WINDOW_BYTES
 from anthill.network.selectors import current_network_view_status, network_view_hints, pre_policy_view_key
-from anthill.host.decision_sources import evidence_source, material_delivered
+from anthill.host.decision_sources import evidence_source
 from anthill.host.diagnosis_read import (
     AdmittedDiagnosisRead, bind_read_hypotheses, diagnosis_read_request,
 )
@@ -114,10 +114,8 @@ def runtime_hooks(
         if ref.startswith("span:") and not allow_model_raw_output:
             return None
         try:
-            row, source, span = evidence_source(tx, case_id, ref, epochs=epochs)
+            row, _, span = evidence_source(tx, case_id, ref, epochs=epochs)
         except (DomainError, KeyError):
-            return None
-        if not _authorize_observation(tx.get(case_id).task, source):
             return None
         return span.span_id if span else f"{row.evidence_id}@{evidence_pin(row)}"
 
@@ -163,7 +161,12 @@ def runtime_hooks(
                         or evaluation_delivered(tx, case_id, actor, ref))
             if ref.startswith(("ev:", "span:")):
                 return ref in material_delivered(tx, case_id, actor) and material(tx, case_id, ref) == ref
-            return not ref.startswith("result:") and resolve(tx, case_id, actor, ref) == ref
+            # Resolution can expose the next inbox item; disclosure needs a receipt, not a queue entry.
+            if ref.startswith(("hyp:", "claim:")):
+                return ref in material_delivered(tx, case_id, actor) or any(
+                    ref in pins for _, pins in delivered_messages(tx, case_id, actor)
+                )
+            return False
         if op in {"receive", "accept_handoff"}:
             return target in tx.instances(case_id)
         return op in {"dispatch", "finish"}
@@ -342,23 +345,16 @@ def runtime_hooks(
     def write_cognition(tx, case_id, actor, proposal):
         _require_current_basis(tx, case_id, actor)
         capability = tx.instances(case_id)[actor]["capability"]
-        inbound = delivered_requests(tx, case_id, actor) & tx.relations(case_id).keys()
+        inbound = tx.relations(case_id)
         producer = Producer(role=capability, instance_handle=actor)
         state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
         delivered = material_delivered(tx, case_id, actor)
-        targets = {}
-        inbound_sequences = {
-            str(sequence) for sequence, event in tx.confirmed(case_id, actor)
-            if event.get("message_id") in inbound
-        }
-        pins = {pin for event in tx.diagnosis_events(case_id)
-                if event["kind"] == "delivery" and event["actor"] == actor
-                for sequence, pins in event.get("references", {}).items()
-                if sequence in inbound_sequences for pin in pins}
+        pins = {pin for request, references in delivered_messages(tx, case_id, actor)
+                if request in inbound and inbound[request][1] == actor for pin in references}
         delivered.update(pin for pin in pins if pin.startswith(("hyp:", "claim:")))
-        targets.update({root: int(version) for pin in pins
-                        for root, _, version in (pin.rpartition("@"),)
-                        if root.startswith("hyp:") and version.isdecimal()})
+        targets = {root: int(version) for pin in pins
+                   for root, _, version in (pin.rpartition("@"),)
+                   if root.startswith("hyp:") and version.isdecimal()}
         versions = {}
         for pin in delivered:
             ref, sep, version = pin.rpartition("@")
@@ -391,6 +387,12 @@ def runtime_hooks(
         return {"hypotheses": [f"{h.ref}@{new.hypothesis(h.ref).snapshot_version}"
                                for h in commit.hypotheses],
                 "claims": [f"{claim.ref}@{claim.version}" for claim in commit.claims]}
+
+    def evaluate_independently(tx, case_id, actor, call):
+        _require_current_basis(tx, case_id, actor, topology=False)
+        return {"evaluation_ref": record_evaluation(
+            tx, case_id, actor, call.request_id, call.evaluation, resolve=resolve,
+        )}
 
     def inspect(tx, case_id, actor, args):
         ref = args["ref"]
@@ -627,18 +629,10 @@ def runtime_hooks(
             raise PermissionDenied("ARCHIVE_TEXT_DISABLED")
         case = tx.get(case_id)
         observation_id = selection.observation_ids[0]
-        row = tx.observation(case_id, observation_id)
-        if not row or not _authorize_observation(case.task, row) or not capture_within_projection(row):
-            raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
         stream = selection.stream or "stdout"
-        ref = next((item for item in row.raw_output_refs if item.stream == stream), None)
-        if ref is None or stream != "stdout" or not ref.captured_bytes:
+        if stream != "stdout":
             raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
-        if tx.invalidations(case_id, f"ev:{observation_id}:raw-cli") or any(
-            value is not None and row.payload.get(name) != value
-            for name, value in epochs.model_dump().items()
-        ):
-            raise PermissionDenied("ARCHIVE_SOURCE_STALE")
+        ref = archive_source(tx, case_id, observation_id, expected_epochs=epochs)
         bounds = selection.byte_range or (0, min(ref.captured_bytes, 2048))
         if selection.line is not None:
             selectors = dict(line=selection.line, before=selection.before, after=selection.after)
@@ -646,6 +640,17 @@ def runtime_hooks(
             selectors = dict(byte_range=bounds)
         archive = store.raw_outputs(case_id)
         stamp = tuple(archive.archive_stamp(ref.digest, ref.captured_bytes))
+
+        def still_current(fresh):
+            try:
+                return (
+                    fresh.get(case_id) == case
+                    and archive_source(fresh, case_id, observation_id, expected_epochs=epochs) == ref
+                    and archive.archive_stamp(ref.digest, ref.captured_bytes) == stamp
+                )
+            except DomainError:
+                return False
+
         delivered = material_delivered(tx, case_id, actor)
         for _, events in reversed(tx.history(case_id, actor)):
             hit = next((
@@ -674,8 +679,7 @@ def runtime_hooks(
             def commit_reuse(fresh, value, error):
                 if error:
                     return {"status": error}
-                if (fresh.invalidations(case_id, f"ev:{observation_id}:raw-cli")
-                        or archive.archive_stamp(ref.digest, ref.captured_bytes) != stamp):
+                if not still_current(fresh):
                     raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
                 return {**value, "reused": True}
 
@@ -701,9 +705,7 @@ def runtime_hooks(
             return value
 
         def commit(fresh, value, error):
-            allowed = value is not None and error is None and not fresh.invalidations(
-                case_id, f"ev:{observation_id}:raw-cli",
-            )
+            allowed = value is not None and error is None and still_current(fresh)
             revision, ledger = fresh.budget(case_id)
             presented = 0
             if allowed:
@@ -749,11 +751,11 @@ def runtime_hooks(
         devices = frozenset(case.task.readable_devices)
         roots = {row.observation_id: row for row in tx.observations(case_id)}
         active = {row.evidence_id: row for row in tx.evidence(case_id)}
+        authority = material_delivered(tx, case_id, actor)
         delivered_evidence = {
-            pin.partition("@")[0] for pin in material_delivered(tx, case_id, actor)
+            pin.partition("@")[0] for pin in authority
             if pin.startswith("ev:") and material(tx, case_id, pin) == pin
         }
-        authority = material_delivered(tx, case_id, actor)
         context = tx.instances(case_id)[actor]
         invocation = context["turn"]
         _, reply, _ = tx.turn(case_id, invocation)
@@ -872,7 +874,6 @@ def runtime_hooks(
         return {"assertions": results}
 
     def search_archive(tx, case_id, actor, selection):
-        from anthill.evidence.access import prepare_archive_search
         return prepare_archive_search(
             tx, case_id, actor, selection, store=store, allow_text=allow_model_raw_output,
             epochs=epochs, reserve=_reserve,
@@ -894,10 +895,7 @@ def runtime_hooks(
         ("revise_hypothesis", _tool("revise_hypothesis", ReviseHypothesis, write_cognition)),
         ("submit_claims", _tool("submit_claims", SubmitClaims, write_cognition)),
         ("evaluate_independently", _tool(
-            "evaluate_independently", IndependentEvaluation,
-            lambda tx, case, actor, proposal: {
-                "evaluation_ref": record_evaluation(tx, case, actor, proposal, resolve=resolve),
-            },
+            "evaluate_independently", EvaluateIndependently, evaluate_independently,
         )),
         ("propose_result", _tool("propose_result", TerminalAction, propose_result)),
         ("assert_structure", _tool(
@@ -940,7 +938,6 @@ def _feedback_current(event, material, tx, case_id):
     if not isinstance(result, dict):
         return True
     if event["name"] == "search_evidence":
-        from anthill.evidence.access import search_locator_current
         return search_locator_current(tx, case_id, result)
     if pin := result.get("material_ref"):
         return material(tx, case_id, pin) == pin
@@ -975,7 +972,6 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
             raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
         for event in context["workbench"].get("feedback", ()):
             if event["name"] == "search_evidence" and isinstance(result := event.get("result"), dict):
-                from anthill.evidence.access import search_locator_current
                 if not search_locator_current(tx, case_id, result):
                     raise PermissionDenied("MODEL_INPUT_SEARCH_SOURCE_CHANGED")
         pins = context["workbench"].get("material_refs", ())

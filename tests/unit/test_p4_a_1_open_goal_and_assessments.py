@@ -27,7 +27,16 @@ def test_independent_hva_menu_reuses_four_primitive_shapes_without_identity_fiel
     assert tools["report"]["additionalProperties"] is False
     assert "evaluate_independently" in verifier.tool_tags
     assessment = hooks["tools"]["evaluate_independently"][0]["function"]["parameters"]
-    fields = {"target_ref", "coverage", "verdict", "references", "content"}
     assert assessment["additionalProperties"] is False
-    assert set(assessment["properties"]) == set(assessment["required"]) == fields
+    assert set(assessment["properties"]) == set(assessment["required"]) == {
+        "request_id", "evaluation",
+    }
+    assert assessment["properties"]["request_id"]["type"] == "string"
+    nested = assessment["properties"]["evaluation"]
+    if "$ref" in nested:
+        nested = assessment["$defs"][nested["$ref"].removeprefix("#/$defs/")]
+    assert nested["additionalProperties"] is False
+    assert set(nested["properties"]) == set(nested["required"]) == {
+        "target_ref", "coverage", "verdict", "references", "content",
+    }
     assert not set(verifier.tool_tags) & {"verify", "report", "request_discovery", "conclude"}

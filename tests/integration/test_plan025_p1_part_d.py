@@ -42,11 +42,14 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
                     (
                         "evaluate_independently",
                         {
-                            "target_ref": refs["target"],
-                            "coverage": "FULL_MECHANISM",
-                            "verdict": "SUPPORTED",
-                            "references": [FACT],
-                            "content": "The observed fact supports this mechanism.",
+                            "request_id": ctx["inbound"][0],
+                            "evaluation": {
+                                "target_ref": refs["target"],
+                                "coverage": "FULL_MECHANISM",
+                                "verdict": "SUPPORTED",
+                                "references": [FACT],
+                                "content": "The observed fact supports this mechanism.",
+                            },
                         },
                     )
                 ]

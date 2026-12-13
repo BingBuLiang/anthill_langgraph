@@ -40,11 +40,14 @@ async def test_adverse_causal_comparison_cannot_be_hidden_by_a_supportive_evalua
                     (
                         "evaluate_independently",
                         {
-                            "target_ref": refs["target"],
-                            "coverage": "FULL_MECHANISM",
-                            "references": [FACT],
-                            "verdict": "SUPPORTED",
-                            "content": "Independently support the target from the state record.",
+                            "request_id": ctx["inbound"][0],
+                            "evaluation": {
+                                "target_ref": refs["target"],
+                                "coverage": "FULL_MECHANISM",
+                                "references": [FACT],
+                                "verdict": "SUPPORTED",
+                                "content": "Independently support the target from the state record.",
+                            },
                         },
                     )
                 ]

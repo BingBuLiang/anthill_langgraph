@@ -3,7 +3,7 @@ from typing import Literal
 from pydantic import Field, model_validator
 
 from anthill.contracts.base import StrictModel
-from anthill.reasoning.records import EvidenceAssessment, Ref, RelationKind, Text
+from anthill.reasoning.records import EvidenceAssessment, IndependentEvaluation, Ref, RelationKind, Text
 
 LOCAL_ALIAS = (
     "local:<name> (1–58 ASCII characters. Start with a letter, digit or underscore, then use "
@@ -15,6 +15,11 @@ MATERIAL_BASIS = (
 )
 NEUTRAL_BASIS = MATERIAL_BASIS + " Delivered topology node and edge IDs are neutral GROUNDS only."
 DEVICE_TARGETS = "Exact Case-authorized, non-excluded device IDs only. Put interfaces or config entries in the mechanism."
+
+
+class EvaluateIndependently(StrictModel):
+    request_id: Ref = Field(description="Exact open REQUEST ID delivered to you for this evaluation.")
+    evaluation: IndependentEvaluation
 
 
 class ProposeHypothesis(StrictModel):

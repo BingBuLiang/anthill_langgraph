@@ -129,11 +129,14 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(
             invalid = (
                 "evaluate_independently",
                 {
-                    "target_ref": target,
-                    "coverage": "FULL_MECHANISM",
-                    "verdict": "GUESS",
-                    "references": [FACT],
-                    "content": "An invalid verdict.",
+                    "request_id": ctx["inbound"][0],
+                    "evaluation": {
+                        "target_ref": target,
+                        "coverage": "FULL_MECHANISM",
+                        "verdict": "GUESS",
+                        "references": [FACT],
+                        "content": "An invalid verdict.",
+                    },
                 },
             )
             return ([relation] if explicit_link else []) + [invalid]
@@ -141,7 +144,8 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(
             rejected = items[-1]
             assert rejected["outcome"] == "REJECTED" and rejected["ordinal"] == int(explicit_link)
             [issue] = rejected["detail"]
-            assert issue["error_type"] == "literal_error" and issue["field_path"] == "verdict"
+            assert issue["error_type"] == "literal_error"
+            assert issue["field_path"] == "evaluation.verdict"
             assert "UNDETERMINED" in issue["message"]
             if explicit_link:
                 assert items[0]["outcome"] == "EXECUTED", items
@@ -149,11 +153,14 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(
                 (
                     "evaluate_independently",
                     {
-                        "target_ref": target,
-                        "coverage": "PARTIAL",
-                        "verdict": "SUPPORTED",
-                        "references": [FACT],
-                        "content": "Only the closed state is established.",
+                        "request_id": ctx["inbound"][0],
+                        "evaluation": {
+                            "target_ref": target,
+                            "coverage": "PARTIAL",
+                            "verdict": "SUPPORTED",
+                            "references": [FACT],
+                            "content": "Only the closed state is established.",
+                        },
                     },
                 )
             ]

@@ -18,7 +18,7 @@ from test_runtime_p2a import ABSTAIN, PROPOSE, finish
 
 from anthill.host.resources import BudgetResource
 from anthill.case.records import CaseStatus
-from anthill.host.report_authority import material_delivered
+from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.reasoning.epistemic_state import EpistemicState
 
@@ -159,11 +159,16 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
                 (
                     "evaluate_independently",
                     {
-                        "target_ref": target,
-                        "coverage": "PARTIAL",
-                        "verdict": verdict,
-                        "content": "The evaluation concerns only the observed operating premise.",
-                        "references": [FACT],
+                        "request_id": ctx["inbound"][0],
+                        "evaluation": {
+                            "target_ref": target,
+                            "coverage": "PARTIAL",
+                            "verdict": verdict,
+                            "content": (
+                                "The evaluation concerns only the observed operating premise."
+                            ),
+                            "references": [FACT],
+                        },
                     },
                 )
             ]

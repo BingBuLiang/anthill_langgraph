@@ -14,7 +14,8 @@ from anthill.network.reads import READ_CLI
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.host.policy import HostPolicy
-from anthill.host.report_authority import evaluation_delivered, material_delivered
+from anthill.host.report_authority import evaluation_delivered
+from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.capabilities import CapabilityRegistry
 
@@ -123,11 +124,14 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
                     (
                         "evaluate_independently",
                         {
-                            "target_ref": target,
-                            "coverage": "FULL_MECHANISM",
-                            "verdict": verdict,
-                            "content": reason,
-                            "references": refs,
+                            "request_id": ctx["inbound"][0],
+                            "evaluation": {
+                                "target_ref": target,
+                                "coverage": "FULL_MECHANISM",
+                                "verdict": verdict,
+                                "content": reason,
+                                "references": refs,
+                            },
                         },
                     )
                 ]

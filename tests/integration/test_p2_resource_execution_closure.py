@@ -10,7 +10,8 @@ from test_runtime_p2a import ABSTAIN, PROPOSE, finish
 
 from anthill.host.resources import BudgetResource as Budget
 from anthill.case.records import CaseStatus
-from anthill.host.report_authority import evaluation_delivered, material_delivered
+from anthill.host.report_authority import evaluation_delivered
+from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
@@ -129,11 +130,14 @@ async def test_finite_raw_authority_preserves_review_without_forging_support(
                 (
                     "evaluate_independently",
                     {
-                        "target_ref": target,
-                        "verdict": "SUPPORTED",
-                        "coverage": "PARTIAL",
-                        "references": [items[0]["result"]["material_ref"]],
-                        "content": "The sample confirms the local record count only.",
+                        "request_id": ctx["inbound"][0],
+                        "evaluation": {
+                            "target_ref": target,
+                            "verdict": "SUPPORTED",
+                            "coverage": "PARTIAL",
+                            "references": [items[0]["result"]["material_ref"]],
+                            "content": "The sample confirms the local record count only.",
+                        },
                     },
                 )
             ]

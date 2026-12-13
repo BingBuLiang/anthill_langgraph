@@ -12,7 +12,7 @@ from anthill.evidence.coverage import unread_handoffs
 from anthill.workbench import working_set
 from anthill.host.budget import BudgetLedger
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-from anthill.host.evidence_execution import EvidenceAccess, coverage_principal
+from anthill.host.evidence_execution import EvidenceAccess
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.evidence.references import ReferenceIssue
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
@@ -959,33 +959,17 @@ def _dispatched(session, invocation):
     )
 
 
-def test_coverage_principal_is_role_or_assignment():
-    assert coverage_principal("diagnosis.generalized:one") != coverage_principal("diagnosis.general:one")
-    assert coverage_principal("diagnosis:general:one") != coverage_principal("diagnosis:general:two")
-    assert coverage_principal("diagnosis.general:aaaa") == "diagnosis:general"
-    assert coverage_principal("diagnosis.general:bbbb") == "diagnosis:general"
-    assert coverage_principal("assignment:one") != coverage_principal("assignment:two")
-    assert coverage_principal("diagnosis.scoping:d1") != coverage_principal("diagnosis.scoping:d2")
-
-
-def test_confirmed_13396_handoff_reproject_does_not_recharge(archive):
+def test_confirmed_13396_reproject_same_actor_does_not_recharge(archive):
     record, open_access, _, _ = archive
     data = b"H" * 13396
     source = record("obs:handoff", data)
-    stores = {}
-    first = open_access(
-        actor="diagnosis.general:0",
-        coverage=stores.setdefault(coverage_principal("diagnosis.general:0"), {}),
-    )
+    coverage = {}
+    first = open_access(actor="diagnosis.general", coverage=coverage)
     send(first, "diagnosis:0", *restore_span(first, source.observation_id, len(data)))
     billed = _dispatched(first, "diagnosis:0")
     assert billed["charged_bytes"] == 13396
     assert billed["reprojected_bytes"] == 0
-    replay = open_access(
-        actor="diagnosis.general:1",
-        coverage=stores.setdefault(coverage_principal("diagnosis.general:1"), {}),
-        budget=first.budget,
-    )
+    replay = open_access(actor="diagnosis.general", coverage=coverage, budget=first.budget)
     send(replay, "diagnosis:1", *restore_span(replay, source.observation_id, len(data)))
     follow = _dispatched(replay, "diagnosis:1")
     assert follow["raw_bytes"] == 13396

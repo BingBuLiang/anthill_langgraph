@@ -69,9 +69,12 @@ async def test_claim_evaluation_is_valid_report_but_cannot_support_a_different_h
         if n == 2:
             assert feedback[0]["reason_code"] == "REPORT_EVALUATION_REQUIRED"
             return [("evaluate_independently", {
-                "target_ref": refs["claim"], "coverage": "PARTIAL", "verdict": verdict,
-                "references": [] if verdict == "UNDETERMINED" else [FACT],
-                "content": "The local proposition concerns the status indicated by the record.",
+                "request_id": refs["request"],
+                "evaluation": {
+                    "target_ref": refs["claim"], "coverage": "PARTIAL", "verdict": verdict,
+                    "references": [] if verdict == "UNDETERMINED" else [FACT],
+                    "content": "The local proposition concerns the status indicated by the record.",
+                },
             })]
         [result] = feedback
         refs["evaluation"] = result["result"]["evaluation_ref"]

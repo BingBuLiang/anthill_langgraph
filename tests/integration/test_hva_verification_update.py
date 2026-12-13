@@ -98,11 +98,14 @@ async def test_independent_judgment_can_use_a_delivered_exact_claim_basis(tmp_pa
                 (
                     "evaluate_independently",
                     {
-                        "target_ref": refs["hypothesis"],
-                        "coverage": "FULL_MECHANISM",
-                        "verdict": "SUPPORTED",
-                        "references": [claim],
-                        "content": "The claim grounds it.",
+                        "request_id": ctx["inbound"][0],
+                        "evaluation": {
+                            "target_ref": refs["hypothesis"],
+                            "coverage": "FULL_MECHANISM",
+                            "verdict": "SUPPORTED",
+                            "references": [claim],
+                            "content": "The claim grounds it.",
+                        },
                     },
                 )
             ]

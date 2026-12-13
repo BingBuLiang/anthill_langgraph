@@ -22,13 +22,16 @@ async def test_gda_window_requires_its_own_hva_wire_delivery(tmp_path, monkeypat
     counts = Counter()
     restore = ("restore_evidence", {"observation_ids": [OBS]})
 
-    def evaluate(content):
+    def evaluate(request_id, content):
         return "evaluate_independently", {
-            "target_ref": refs["target"],
-            "coverage": "FULL_MECHANISM",
-            "verdict": "SUPPORTED",
-            "references": [refs["span"]],
-            "content": content,
+            "request_id": request_id,
+            "evaluation": {
+                "target_ref": refs["target"],
+                "coverage": "FULL_MECHANISM",
+                "verdict": "SUPPORTED",
+                "references": [refs["span"]],
+                "content": content,
+            },
         }
 
     def respond(ctx):
@@ -39,13 +42,13 @@ async def test_gda_window_requires_its_own_hva_wire_delivery(tmp_path, monkeypat
         if cap == HVA:
             if n == 1:
                 assert refs["span"] not in ctx["workbench"]["material_refs"]
-                return [evaluate("A guessed correct ID cannot prove receipt."), restore]
+                return [evaluate(ctx["inbound"][0], "A guessed correct ID cannot prove receipt."), restore]
             if n == 2:
                 denied, source = feedback
                 assert denied["reason_code"] == "EVALUATION_EVIDENCE_DENIED", denied
                 assert source["result"]["material_ref"] == refs["span"]
                 assert refs["span"] in ctx["workbench"]["material_refs"]
-                return [evaluate("The actual input contains the exact archive bytes.")]
+                return [evaluate(ctx["inbound"][0], "The actual input contains the exact archive bytes.")]
             assert n == 3 and feedback[0]["outcome"] == "EXECUTED"
             refs["evaluation"] = feedback[0]["result"]["evaluation_ref"]
             return [

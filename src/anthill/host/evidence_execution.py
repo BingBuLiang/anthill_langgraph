@@ -1,7 +1,7 @@
 """Authorize Evidence tools and settle dispatches against the actual receiver and budget."""
 
 import sys
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection
 from hashlib import sha256
 from json import dumps
 from uuid import uuid4
@@ -14,8 +14,7 @@ from anthill.host.budget import ACCESS_RESOURCES, BudgetLedger, wire_balance
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.evidence.references import ReferenceIssue
-from anthill.topology.versions import note_topology_delivery, topology_version
-from anthill.reasoning.versions import bind_delivered_version, canonical_ref
+from anthill.topology.versions import note_topology_delivery
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.case.records import CaseRecord
 from anthill.evidence.epochs import ContextEpochs
@@ -42,14 +41,6 @@ from anthill.network.route_projection import (
     ROUTE_PROJECTION_VERSIONS,
 )
 from anthill.topology.query import TopologySelection
-
-ROLE_RAW_TURN_BYTES: dict[str, int | None] = dict.fromkeys(("scoping", "general", "verifier"))
-
-
-def coverage_principal(actor: str) -> str:
-    """Stable first-delivery principal: role, or one HVA Assignment."""
-    return "diagnosis:general" if actor.startswith("diagnosis.general:") else actor
-
 
 _TEXT_OPERATIONS = {"search", "restore"}
 _REUSABLE_TOPOLOGY_MODES = {
@@ -88,7 +79,6 @@ class EvidenceAccess(AuthorizedEvidence):
         self.topology_query_stamp: Callable[[], object] | None = None
         self.raw_turn_bytes = raw_turn_bytes if raw_turn_bytes is not None else sys.maxsize
         self.working_set = WorkingSet(role_windows)
-        self.used_spans: set[str] = set()
         self._delivered_topology_versions: dict[str, set[int | str]] = {}
         self._pending: dict[str, Receipt] = {}
         self._pending_raw: dict[str, int] = {}
@@ -142,14 +132,6 @@ class EvidenceAccess(AuthorizedEvidence):
         if any(left <= receipt.start and receipt.end <= right for left, right, _ in bucket):
             return
         bucket.append((receipt.start, receipt.end, receipt.slice_digest))
-
-    def note_committed_references(self, refs: Collection[str]) -> None:
-        """Stamp admitted, persisted citations without changing residency."""
-        references = frozenset(refs)
-        for identity, receipt in self.receipts.items():
-            if (f"receipt:{identity}" in references
-                    or retained_span_id(receipt) in references):
-                self.working_set.access_recency[receipt.locator] = self.working_set.sequence
 
     def release_projection(self, *, retain_unconfirmed: bool = False) -> None:
         if not retain_unconfirmed:
@@ -276,16 +258,6 @@ class EvidenceAccess(AuthorizedEvidence):
             "remaining": self.remaining(),
         }, commit=self.persist_budget if charged else None)
 
-    def planned_new_handoff(self, windows: list[dict]) -> bool:
-        """Check the receiver's selected, unconfirmed portion of the final request."""
-        return any(
-            window.get("projection_source") == "HANDOFF"
-            and (plan := self.working_set.plan.get(window.get("receipt_id"))) is not None
-            and plan[0].epoch_match == "MATCH" and _substantive_text(window["text"])
-            and self._new_coverage_bytes(plan[0]) > 0
-            for window in windows
-        )
-
     def confirm_working_set(self, invocation: str, windows: list[dict]) -> tuple[str, ...]:
         """Commit exactly the authorized locators in the trusted request."""
         old_pending = self._pending
@@ -376,107 +348,6 @@ class EvidenceAccess(AuthorizedEvidence):
             observations.extend(feedback.get("observations", ()))
             windows.extend(feedback.get("windows", ()))
         return workbench, observations, windows
-
-    def observe_stdout_delivery(
-        self, observation_id: str, windows: list[dict], *,
-        terminal: bool, preparation_code: str | None,
-    ) -> dict:
-        """Describe the checked capture and exact ranges in this request, not an acknowledgement."""
-        empty = {"stream": "stdout", "status": "OMITTED", "ranges_in_this_request": [],
-                 "undelivered_ranges": [], "restore_available": False}
-        if not self.allow_text:
-            return {**empty, "code": "MODEL_RAW_OUTPUT_NOT_AUTHORIZED"}
-        try:
-            row, raw = self.require_current_stdout(observation_id)
-            self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
-        except _ACCESS_ERRORS:
-            return {**empty, "code": "STDOUT_CAPTURE_UNAVAILABLE_OR_UNAUTHORIZED"}
-        if not raw.captured_bytes:
-            return {**empty, "code": "STDOUT_CAPTURE_EMPTY"}
-        source = observation_id, "stdout", raw.digest
-        visible = [
-            (window["start_byte"], window["end_byte"], "")
-            for window in windows if window_key(window)[:3] == source
-            and window.get("receipt_id") and not window.get("text_lossy")
-        ]
-        ranges = merge_ranges([(left, right) for left, right, _ in visible])
-        missing = range_gaps((0, raw.captured_bytes), visible)
-        incomplete = raw.truncated or not raw.capture_complete
-        outstanding = self.unconfirmed_dispatch_windows().get(source, ())
-        pending = [(left, right, "") for left, right in outstanding]
-        unconfirmed = merge_ranges([
-            (max(left, gap_start), min(right, gap_end))
-            for gap_start, gap_end in missing for left, right in outstanding
-            if left < gap_end and gap_start < right
-        ])
-        recoverable = [list(gap) for bounds in missing for gap in range_gaps(bounds, pending)]
-        raw_available = self.available(BudgetResource.MODEL_RAW_BYTES)
-        if unconfirmed and recoverable:
-            # Do not advertise current-request bytes again or promise a fresh tail
-            # after this request takes the remaining allowance. A known Receipt
-            # can still be restored at zero first-delivery cost.
-            try:
-                raw_available -= sum(
-                    self._new_coverage_bytes(self.window_receipt(window))
-                    for window in windows if not window.get("text_lossy")
-                )
-                if raw_available <= 0:
-                    recoverable = merge_ranges([
-                        (left, right) for start, end in recoverable
-                        for left, right, _ in self.receipt_coverage(row, raw, (start, end))[0]
-                    ])
-            except _ACCESS_ERRORS:
-                recoverable = []
-        can_restore = (
-            not terminal and self.raw_turn_bytes > 0
-            and self.available(BudgetResource.EVIDENCE_ACCESS) != 0
-            and self.available(BudgetResource.ARCHIVE_SCAN_BYTES) >= 2 * raw.captured_bytes
-            and (not missing or bool(recoverable) and (bool(unconfirmed) or raw_available > 0))
-        )
-        code = None
-        if missing:
-            code = (
-                "PREVIOUS_DELIVERY_UNCONFIRMED" if unconfirmed
-                else "TERMINAL_NO_NEW_COVERAGE" if terminal
-                else next((entry["code"] for entry in self.working_set.omissions
-                           if window_key(entry)[:3] == source
-                           and any(entry["start_byte"] < right and left < entry["end_byte"]
-                                   for left, right in missing)), None)
-            )
-            if code is None:
-                code = (
-                    "WORKING_SET_CAPACITY" if raw_window_bytes({"windows": windows}) >= self.raw_turn_bytes
-                    else preparation_code or "RAW_RANGE_NOT_PRESENTED"
-                )
-        elif incomplete:
-            code = "CAPTURE_TRUNCATED" if raw.truncated else "CAPTURE_INCOMPLETE"
-        return {
-            **empty, "capture_ref": observation_id,
-            "captured_bytes": raw.captured_bytes, "capture_complete": raw.capture_complete,
-            "truncated": raw.truncated, "ranges_in_this_request": ranges,
-            "undelivered_ranges": [list(bounds) for bounds in missing],
-            "restore_available": can_restore,
-            **({"unconfirmed_ranges": unconfirmed, "recoverable_ranges": recoverable if can_restore else []}
-               if unconfirmed else {}),
-            "status": ("PARTIAL" if ranges else "OMITTED") if missing else
-                      ("PARTIAL" if incomplete else "OK"),
-            **({"code": code} if code else {}),
-        }
-
-    def authorize_observe_stdout(self, results: tuple[dict, ...]) -> None:
-        """A projected restore locator grants no authority beyond its current source."""
-        for result in results:
-            view = result.get("raw_delivery")
-            if not isinstance(view, dict) or not (capture := view.get("capture_ref")):
-                continue
-            if capture != result.get("observation_id"):
-                raise PermissionDenied("MODEL_WIRE_OBSERVE_CAPTURE_CHANGED")
-            row, raw = self.require_current_stdout(capture)
-            self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
-            if (view.get("captured_bytes"), view.get("capture_complete"), view.get("truncated")) != (
-                raw.captured_bytes, raw.capture_complete, raw.truncated,
-            ):
-                raise PermissionDenied("MODEL_WIRE_OBSERVE_CAPTURE_CHANGED")
 
     def authorize_wire(self, payload: dict, results: tuple[dict, ...]) -> None:
         """Check the actual raw windows and archive locators against live role authority."""
@@ -669,13 +540,6 @@ class EvidenceAccess(AuthorizedEvidence):
             self._pending, self._feedback_origin, self._feedback_raw_ref, self._feedback_epoch = (
                 old_pending, old_origin, old_ref, old_epoch,
             )
-
-    def knows_cursor(self, action: EvidenceAction) -> bool:
-        cursor = getattr(action.root, "cursor", None)
-        return not cursor or cursor in self._cursors
-
-    def cursor_refs(self) -> frozenset[str]:
-        return frozenset(self._cursors)
 
     def discard_feedback(self) -> None:
         self._pending.clear()
@@ -888,16 +752,6 @@ class EvidenceAccess(AuthorizedEvidence):
             return windows[0]["observation_id"]
         return None
 
-    def bind_topology_citation(self, ref: str, basis: Mapping[str, dict]) -> str:
-        canonical = canonical_ref(ref)
-        proof = basis.get(canonical)
-        if proof is None:
-            raise ReferenceIssue("TOPOLOGY", "SOURCE_UNAVAILABLE", "source_refs", ref)
-        return bind_delivered_version(
-            ref, "source_refs", current=topology_version(proof),
-            delivered=self._delivered_topology_versions, request={}, kind="TOPOLOGY",
-        )
-
     def confirm_topology_versions(self, view: dict) -> None:
         # Only Host-confirmed Wire rows are versions; candidate metadata never grants authority.
         note_topology_delivery(self._delivered_topology_versions, view)
@@ -984,20 +838,6 @@ class EvidenceAccess(AuthorizedEvidence):
             if substantive and new_coverage and self.delivered_answer_receipts(identity):
                 new_refs.append("receipt:" + identity)
         return tuple(new_refs)
-
-    def delivered_inspected_evidence(self, feedback: object) -> str | None:
-        """Confirm the Evidence ID and its source bytes arrived in the invocation."""
-        if not isinstance(feedback, dict) or feedback.get("status") != "OK":
-            return None
-        ref = feedback.get("raw_evidence_ref")
-        if not isinstance(ref, str):
-            return None
-        observation_id = self._feedback_observation_id(feedback)
-        if not isinstance(observation_id, str):
-            return None
-        if not set(feedback.get("projected_receipt_refs", ())) & set(self.delivered_answer_receipts(observation_id)):
-            return None
-        return ref
 
     def _recall_page(
         self, action: RecallEvidenceAction, key: str, offset: int,

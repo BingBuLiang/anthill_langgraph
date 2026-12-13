@@ -235,13 +235,16 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
         scenario.upper() if scenario in {"provisional", "refuted", "undetermined"} else "SUPPORTED"
     )
 
-    def evaluate(value, text):
+    def evaluate(request_id, value, text):
         return "evaluate_independently", {
-            "target_ref": targets[0],
-            "coverage": "PARTIAL" if partial else "FULL_MECHANISM",
-            "verdict": value,
-            "content": text,
-            "references": [] if value == "UNDETERMINED" else [FACT],
+            "request_id": request_id,
+            "evaluation": {
+                "target_ref": targets[0],
+                "coverage": "PARTIAL" if partial else "FULL_MECHANISM",
+                "verdict": value,
+                "content": text,
+                "references": [] if value == "UNDETERMINED" else [FACT],
+            },
         }
 
     def respond(ctx):
@@ -284,7 +287,12 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
                 ]
             if n == 3:
                 if scenario == "not_independent":
-                    return [evaluate("SUPPORTED", "Unverified self assessment."), WAIT]
+                    [message] = [e["message"] for e in ctx["events"] if "message" in e]
+                    assert message["primitive"] == "REPORT"
+                    return [
+                        evaluate(message["request_id"], "SUPPORTED", "Unverified self assessment."),
+                        WAIT,
+                    ]
                 if scenario == "unauthorized":
                     return [WAIT]
                 assert refs and len(ctx["events"]) == 1, ctx["events"]
@@ -352,13 +360,21 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
         if n == 2:
             if scenario == "missing":
                 assert feedback[0]["reason_code"] == "REPORT_EVALUATION_REQUIRED"
-            first = evaluate(verdict, "The state was closed, preventing this operation.")
+            [request_id] = ctx["inbound"]
+            first = evaluate(
+                request_id, verdict, "The state was closed, preventing this operation.",
+            )
             if scenario == "unauthorized":
-                first[1]["references"] = ["ev:foreign:secret"]
+                first[1]["evaluation"]["references"] = ["ev:foreign:secret"]
             if scenario == "partial_sum":
-                return [first, evaluate("SUPPORTED", "The second local condition was present.")]
+                return [
+                    first, evaluate(request_id, "SUPPORTED", "The second local condition was present."),
+                ]
             if scenario == "conflict":
-                return [first, evaluate("REFUTED", "A contrary state conflicts with that account.")]
+                return [
+                    first,
+                    evaluate(request_id, "REFUTED", "A contrary state conflicts with that account."),
+                ]
             return [first]
         if n == 3:
             if scenario == "unauthorized":

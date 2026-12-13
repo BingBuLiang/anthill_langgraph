@@ -9,22 +9,18 @@ from anthill.case.diagnosis import DiagnosisResult
 from anthill.contracts.errors import ContractViolation
 from anthill.ctbench.scoring import scoring_line
 from anthill.evidence.decision_basis import bind_source, evidence_version
+from anthill.evidence.epochs import current_epochs
+from anthill.host.history import material_delivered
 from anthill.host.decision_sources import (
-    current_epochs,
     evidence_source,
-    material_delivered,
     response_sources,
     source_is_current,
 )
-from anthill.host.report_authority import (
-    current_evaluations,
-    evaluation_delivered,
-    require_selected_evaluations,
+from anthill.host.report_authority import evaluation_delivered
+from anthill.reasoning.reports import current_evaluations, current_target
+from anthill.reasoning.decision import (
+    TERMINAL_PROPOSAL, candidate_for, evaluate_response, require_selected_evaluations,
 )
-from anthill.host.report_authority import (
-    validate_report as validate_report,
-)
-from anthill.reasoning.decision import TERMINAL_PROPOSAL, candidate_for, evaluate_response
 from anthill.reasoning.decision_basis import index_cited_claims
 from anthill.reasoning.epistemic_state import EpistemicState
 
@@ -42,7 +38,8 @@ def admit_finish(tx, case_id, actor, content, pins, identity):
     epochs = current_epochs(tx, case_id)
     state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
     received = material_delivered(tx, case_id, actor)
-    current = current_evaluations(tx, case_id, actor, state)
+    applicable = partial(source_is_current, tx, case_id)
+    current = current_evaluations(tx, case_id, actor, state, applicable)
     delivered = {ref for ref in current if evaluation_delivered(tx, case_id, actor, ref)}
     finish_pins = set(pins)
     stamped_evidence = evidence_version(epochs, tx.evidence(case_id))
@@ -57,11 +54,7 @@ def admit_finish(tx, case_id, actor, content, pins, identity):
         if ref not in delivered or ref not in finish_pins:
             raise ContractViolation("RCA_EVALUATION_NOT_CITED_OR_DELIVERED")
         evaluation = current[ref]
-        target = evaluation["target_ref"]
-        key = target.rsplit("@", 1)[0]
-        subject = state.hypothesis(key) or state.claims.get(key)
-        version = getattr(subject, "snapshot_version", getattr(subject, "version", None))
-        if target != f"{key}@{version}":
+        if not current_target(state, evaluation["target_ref"]):
             raise ContractViolation("RCA_EVALUATION_TARGET_MISMATCH")
         if evaluation["source_pins"]:
             return DiagnosisBasisBinding(
@@ -72,37 +65,6 @@ def admit_finish(tx, case_id, actor, content, pins, identity):
                 ),
             )
         return None
-
-    def require_evaluations(target, refs):
-        require_selected_evaluations(
-            target, refs, current=current, delivered=delivered, finish_pins=finish_pins
-        )
-        identity = target.rsplit("@", 1)[0]
-        # Support must name the exact snapshot. A narrative-only edit does not
-        # dispose of a still-current refutation of the same mechanism.
-        hyp = state.hypothesis(identity)
-        if hyp is None:
-            return
-        for evaluation in current.values():
-            reference, _, version = evaluation["target_ref"].rpartition("@")
-            if reference == identity and evaluation["verdict"] == "REFUTED":
-                old = state.hypothesis_at(reference, int(version))
-                if old and old.mechanism_version == hyp.mechanism_version:
-                    raise ContractViolation("RCA_CONTESTED_MECHANISM")
-        if any(
-            edge.relation == "REFUTES"
-            and edge.target.ref == identity
-            and edge.target.version == hyp.mechanism_version
-            and source_is_current(
-                tx,
-                case_id,
-                edge.source.ref
-                if edge.source.ref.startswith("span:")
-                else f"{edge.source.ref}@{edge.source.version}",
-            )
-            for edge in state.relations.values()
-        ):
-            raise ContractViolation("RCA_CONTESTED_MECHANISM")
 
     def assemble(proposal, chosen, anchors, bindings, basis):
         adopted = {ref for ref in finish_pins if ref.startswith("v:")}
@@ -142,7 +104,10 @@ def admit_finish(tx, case_id, actor, content, pins, identity):
         evidence_version=stamped_evidence,
         bind_version=bind_version,
         sources=partial(response_sources, tx, case_id, actor, epochs, state, bind_version),
-        require_evaluations=require_evaluations,
+        require_evaluations=partial(
+            require_selected_evaluations, state=state, current=current, delivered=delivered,
+            finish_pins=finish_pins, source_is_current=applicable,
+        ),
         bind_evaluation=adopt_evaluation,
         check_output=scoring_line,
         assemble=assemble,

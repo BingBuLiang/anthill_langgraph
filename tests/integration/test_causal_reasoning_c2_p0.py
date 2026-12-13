@@ -79,9 +79,12 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_evaluation
         if n == 2:
             assert feedback[0]["outcome"] == "EXECUTED"
             return [("evaluate_independently", {
-                "target_ref": refs["target"], "coverage": "FULL_MECHANISM",
-                "verdict": verdict, "references": [FACT],
-                "content": "Examined the power of a state record to explain the missing operation.",
+                "request_id": refs["request"],
+                "evaluation": {
+                    "target_ref": refs["target"], "coverage": "FULL_MECHANISM",
+                    "verdict": verdict, "references": [FACT],
+                    "content": "Examined the power of a state record to explain the missing operation.",
+                },
             })]
         if n == 3:
             refs["evaluation"] = feedback[0]["result"]["evaluation_ref"]

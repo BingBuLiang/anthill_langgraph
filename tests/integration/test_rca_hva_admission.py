@@ -142,12 +142,19 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
             calls = []
             if index and mode == "attempt_override":
                 calls.append(
-                    ("evaluate_independently", {**review, "reviewed_report_refs": [reports[0]]})
+                    ("evaluate_independently", {
+                        "request_id": current,
+                        "evaluation": {**review, "reviewed_report_refs": [reports[0]]},
+                    })
                 )
             if index and mode == "forged_producer":
-                calls.append(("evaluate_independently", {**review, "actor": GDA}))
+                calls.append(("evaluate_independently", {
+                    "request_id": current, "evaluation": {**review, "actor": GDA},
+                }))
             if index and mode == "ungrounded_then_corrected":
-                calls.append(("evaluate_independently", {**review, "references": []}))
+                calls.append(("evaluate_independently", {
+                    "request_id": current, "evaluation": {**review, "references": []},
+                }))
             if index and mode == "unknown_then_corrected":
                 calls.append(
                     (
@@ -155,7 +162,9 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
                         {"request_id": current, "content": "Review", "references": ["v:unknown"]},
                     )
                 )
-            return [*calls, ("evaluate_independently", review)]
+            return [
+                *calls, ("evaluate_independently", {"request_id": current, "evaluation": review}),
+            ]
         if stage == 3:
             if len(feedback) == 2:
                 assert feedback[0]["outcome"] == "REJECTED", feedback

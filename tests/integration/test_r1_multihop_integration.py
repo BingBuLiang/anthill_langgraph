@@ -95,10 +95,13 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
             return [("inspect_evidence", {"ref": FACTS[index]})]
         if step == 1:
             return [("evaluate_independently", {
-                "target_ref": target, "coverage": "FULL_MECHANISM",
-                "verdict": "SUPPORTED" if index == 0 or supported else "PROVISIONAL",
-                "references": [FACTS[index]],
-                "content": "The recorded fact informs just this versioned mechanism.",
+                "request_id": requests[target],
+                "evaluation": {
+                    "target_ref": target, "coverage": "FULL_MECHANISM",
+                    "verdict": "SUPPORTED" if index == 0 or supported else "PROVISIONAL",
+                    "references": [FACTS[index]],
+                    "content": "The recorded fact informs just this versioned mechanism.",
+                },
             })]
         ref = feedback[0]["result"]["evaluation_ref"]
         proper = ("report", {

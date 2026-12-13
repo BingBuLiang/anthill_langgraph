@@ -9,7 +9,8 @@ import pytest
 
 @pytest.mark.parametrize("module", [
     "anthill.host.permissions",
-    "anthill.host.topology_commit",
+    "anthill.host.executor",
+    "anthill.host.structural_batch",
     "anthill.topology.structural_assertions",
     "anthill.evidence.topology_sources",
 ])

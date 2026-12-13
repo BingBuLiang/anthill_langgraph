@@ -14,3 +14,12 @@ class EpochMatch(StrEnum):
     MATCH = "MATCH"
     MISMATCH = "MISMATCH"
     UNKNOWN = "UNKNOWN"
+
+
+def current_epochs(tx, case_id):
+    for event in reversed(tx.diagnosis_events(case_id)):
+        if event["kind"] in {"initialized", "runtime_epochs"}:
+            return ContextEpochs(
+                config_epoch=event.get("config_epoch"), state_epoch=event.get("state_epoch")
+            )
+    return ContextEpochs()

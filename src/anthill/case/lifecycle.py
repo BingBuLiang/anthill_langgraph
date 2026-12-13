@@ -1,6 +1,7 @@
 """Assemble the existing Host execution interfaces for this Case."""
 
-from anthill.case import results
+from anthill.case.results import admit_finish
+from anthill.reasoning.reports import validate_report
 from anthill.host.dispatch import start
 from anthill.host.executor import runtime_hooks, validate_runtime_input
 from anthill.host.loop import run_case
@@ -34,8 +35,8 @@ async def run_diagnosis(
         trace.events.clear()
     return await run_case(
         store, case_id, root=root, roles=roles, invoke=model.invoke, limits=limits, quotas=quotas,
-        budget=budget, recover=recover, validate_report=results.validate_report,
-        admit_finish=results.admit_finish,
+        budget=budget, recover=recover, validate_report=validate_report,
+        admit_finish=admit_finish,
         recover_context=(
             (lambda tx, case: tx.record(case, kind="runtime_epochs", **epochs.model_dump()))
             if recover else None

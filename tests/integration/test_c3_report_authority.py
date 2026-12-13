@@ -108,6 +108,9 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 "references": [FACT],
                 "content": "The closed state explains this symptom.",
             }
+            def assess(**overrides):
+                return {"request_id": ctx["inbound"][0], "evaluation": evaluate | overrides}
+
             reject = {
                 "forged_citation": (
                     "report",
@@ -117,22 +120,22 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                     "report",
                     {"request_id": ctx["inbound"][0], "content": "SUPPORTED"},
                 ),
-                "wrong_target": ("evaluate_independently", {**evaluate, "target_ref": "hyp:no@1"}),
+                "wrong_target": ("evaluate_independently", assess(target_ref="hyp:no@1")),
                 "claim_without_evidence": (
                     "evaluate_independently",
-                    {**evaluate, "references": ["claim:unknown@1"]},
+                    assess(references=["claim:unknown@1"]),
                 ),
-                "unsupported_basis": ("evaluate_independently", {**evaluate, "references": []}),
+                "unsupported_basis": ("evaluate_independently", assess(references=[])),
                 "metadata_spoof": (
                     "evaluate_independently",
-                    {**evaluate, "request_id": ctx["inbound"][0]},
+                    assess(request_id=ctx["inbound"][0]),
                 ),
                 "unversioned_target": (
                     "evaluate_independently",
-                    {**evaluate, "target_ref": target.split("@")[0]},
+                    assess(target_ref=target.split("@")[0]),
                 ),
             }.get(scenario)
-            return ([reject] if reject else []) + [("evaluate_independently", evaluate)]
+            return ([reject] if reject else []) + [("evaluate_independently", assess())]
         if n == 3:
             if scenario != "commit_failed":
                 assert feedback[0]["outcome"] == "REJECTED", feedback

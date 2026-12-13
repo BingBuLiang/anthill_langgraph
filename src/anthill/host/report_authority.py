@@ -1,24 +1,16 @@
-"""Independent-evaluation delivery and applicability in one SQLite snapshot."""
+"""Bind independent evaluations to actual delivery and verified evidence in the Case transaction."""
 
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.evidence.references import evidence_pin
+from anthill.evidence.epochs import current_epochs
+from anthill.host.history import delivered_messages, material_delivered
 from anthill.host.decision_sources import (
-    current_epochs,
     evidence_source,
-    material_delivered,
     response_sources,
     source_is_current,
 )
 from anthill.reasoning.epistemic_state import EpistemicState
-from anthill.reasoning.reports import (
-    authentic_evaluation,
-    evaluation_for,
-    evaluations,
-    formal_request,
-)
-from anthill.reasoning.reports import (
-    record_evaluation as _record_evaluation,
-)
+from anthill.reasoning.reports import evaluation_for, record_evaluation as _record_evaluation
 from anthill.reasoning.versions import canonical_ref
 
 
@@ -27,17 +19,10 @@ def evaluation_delivered(tx, case_id, actor, ref):
     row = evaluation_for(tx, case_id, ref)
     if row is None:
         return False
-    delivered = {
-        int(sequence)
-        for event in tx.diagnosis_events(case_id)
-        if event["kind"] == "delivery" and event["actor"] == actor
-        for sequence, refs in event.get("references", {}).items()
-        if ref in refs
-    }
-    for sequence, event in tx.confirmed(case_id, actor):
-        if sequence not in delivered or "message_id" not in event:
+    for message_id, pins in delivered_messages(tx, case_id, actor):
+        if ref not in pins:
             continue
-        message = tx.message(case_id, event["message_id"])
+        message = tx.message(case_id, message_id)
         if (
             message["primitive"] == "REPORT"
             and message["receiver"] == actor
@@ -50,79 +35,7 @@ def evaluation_delivered(tx, case_id, actor, ref):
     return False
 
 
-def validate_report(tx, case_id, actor, inbound, pins):
-    """Ordinary REPORTs need no evaluation; formal validation must provide every assigned target."""
-    context = formal_request(tx, case_id, inbound)
-    if context is None:
-        return
-    request, targets = context
-    judged = set()
-    for ref in pins:
-        if not ref.startswith("v:"):
-            continue
-        row = evaluation_for(tx, case_id, ref)
-        if not authentic_evaluation(tx, case_id, row, request, targets) or row["actor"] != actor:
-            raise ContractViolation("REPORT_EVALUATION_PROVENANCE")
-        judged.add(row["evaluation"]["target_ref"])
-    if judged != set(targets):
-        raise ContractViolation("REPORT_EVALUATION_REQUIRED")
-
-
-def current_evaluations(tx, case_id, actor, state):
-    """Classify applicability separately from delivery; a hidden counter can still block RCA."""
-    active = {}
-    for row in evaluations(tx, case_id):
-        context = formal_request(tx, case_id, row["request_id"])
-        if context is None or not authentic_evaluation(tx, case_id, row, *context):
-            continue
-        verdict = row["evaluation"]
-        if row["actor"] == actor:
-            continue
-        closure = row.get("claim_basis", {})
-        proofs = [closure.get(pin) for pin in verdict["references"] if pin.startswith("claim:")]
-        if any(
-            proof is None
-            or any(
-                (obj := state.claims.get(canonical_ref(pin))) is None
-                or f"{obj.ref}@{obj.version}" != pin
-                for pin in proof["claims"]
-            )
-            for proof in proofs
-        ):
-            continue
-        sources = tuple(
-            dict.fromkeys(
-                source
-                for pin in verdict["references"]
-                for source in (closure[pin]["evidence"] if pin.startswith("claim:") else (pin,))
-            )
-        )
-        if any(not source_is_current(tx, case_id, pin) for pin in sources):
-            continue
-        active[row["ref"]] = {**verdict, "source_pins": sources}
-    return active
-
-
-def require_selected_evaluations(target, refs, *, current, delivered, finish_pins):
-    if any(ref not in finish_pins or ref not in delivered for ref in refs):
-        raise ContractViolation("RCA_EVALUATION_NOT_CITED_OR_DELIVERED")
-    candidates = [current.get(ref) for ref in refs]
-    if any(item is None for item in candidates):
-        raise ContractViolation("RCA_EVALUATION_NOT_APPLICABLE")
-    if any(item["target_ref"] != target for item in candidates):
-        raise ContractViolation("RCA_EVALUATION_TARGET_MISMATCH")
-    if any(
-        item["target_ref"] == target and item["verdict"] == "REFUTED" for item in current.values()
-    ):
-        raise ContractViolation("RCA_CONTESTED_MECHANISM")
-    if not candidates or any(
-        item["coverage"] != "FULL_MECHANISM" or item["verdict"] != "SUPPORTED"
-        for item in candidates
-    ):
-        raise ContractViolation("RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED")
-
-
-def record_evaluation(tx, case_id, actor, assessment, *, resolve):
+def record_evaluation(tx, case_id, actor, request_id, assessment, *, resolve):
     received = material_delivered(tx, case_id, actor)
 
     def bind_version(ref, field, version, kind):
@@ -161,7 +74,9 @@ def record_evaluation(tx, case_id, actor, assessment, *, resolve):
         tx,
         case_id,
         actor,
+        request_id,
         assessment,
+        delivered_targets=dict(delivered_messages(tx, case_id, actor)).get(request_id, ()),
         resolve=resolve,
         freeze_basis=freeze_basis,
         delivered_material=received,

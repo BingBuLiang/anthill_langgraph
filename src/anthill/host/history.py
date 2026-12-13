@@ -1,6 +1,28 @@
 """Per-role interaction facts backed by the existing turn, event and message journal."""
 
 
+def material_delivered(tx, case_id, actor):
+    """Host-confirmed model input, never a mere tool execution or queued projection."""
+    return {
+        ref
+        for event in tx.diagnosis_events(case_id)
+        if event["kind"] == "material_delivered" and event["actor"] == actor
+        for ref in event["refs"]
+    }
+
+
+def delivered_messages(tx, case_id, actor):
+    """Actual recipient confirmations paired with the pins visible on that exact delivery."""
+    inbox = dict(tx.confirmed(case_id, actor))
+    for receipt in tx.diagnosis_events(case_id):
+        if receipt["kind"] != "delivery" or receipt["actor"] != actor:
+            continue
+        for sequence in receipt["confirmed"]:
+            event = inbox.get(sequence)
+            if event is not None and "message_id" in event:
+                yield event["message_id"], receipt["references"].get(str(sequence), ())
+
+
 def delivered_requests(tx, case_id, actor):
     return {
         event["message_id"] for _, event in tx.confirmed(case_id, actor)

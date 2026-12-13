@@ -137,8 +137,11 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     trace = Trace()
     requests = []
     proposal = {
-        "target_ref": "h1@1", "coverage": "PARTIAL", "verdict": status,
-        "references": ["E12"], "content": "The local proposition is independently examined.",
+        "request_id": "m:request",
+        "evaluation": {
+            "target_ref": "h1@1", "coverage": "PARTIAL", "verdict": status,
+            "references": ["E12"], "content": "The local proposition is independently examined.",
+        },
     }
 
     async def mock(request):
@@ -163,13 +166,20 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     )
     [call] = native_actions(response, finish)
     _, parsed = native_action(call, tools)
-    assert IndependentEvaluation.model_validate(parsed).verdict == status
+    assert parsed["request_id"] == proposal["request_id"]
+    assert IndependentEvaluation.model_validate(parsed["evaluation"]).verdict == status
     [wire] = requests
     [schema] = [item["function"]["parameters"] for item in wire["tools"]]
-    assert set(schema["properties"]) == {
+    assert set(schema["properties"]) == set(schema["required"]) == {"request_id", "evaluation"}
+    assert schema["additionalProperties"] is False
+    nested = schema["properties"]["evaluation"]
+    if "$ref" in nested:
+        nested = schema["$defs"][nested["$ref"].removeprefix("#/$defs/")]
+    assert set(nested["properties"]) == set(nested["required"]) == {
         "target_ref", "coverage", "verdict", "references", "content",
     }
-    assert set(schema["properties"]["verdict"]["enum"]) == {
+    assert nested["additionalProperties"] is False
+    assert set(nested["properties"]["verdict"]["enum"]) == {
         "SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED",
     }
     assert "response_format" not in wire

@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 
-from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.epochs import current_epochs
 from anthill.reasoning.diagnosis import FaultAnchor
 from anthill.evidence.status import EvidenceOrigin
 from anthill.contracts.errors import ContractViolation, DomainError
@@ -14,21 +14,13 @@ from anthill.evidence.anchors import bind_missing_entry, cited_lines
 from anthill.evidence.capture import capture_within_projection
 from anthill.evidence.decision_basis import bind_source
 from anthill.evidence.references import ReferenceIssue, evidence_pin, resolve_evidence
+from anthill.host.history import material_delivered
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.network.config_scope import (
     is_configuration_source,
     match_config_entry,
 )
 from anthill.reasoning.decision_basis import bind_decision_basis
-
-
-def current_epochs(tx, case_id):
-    for event in reversed(tx.diagnosis_events(case_id)):
-        if event["kind"] in {"initialized", "runtime_epochs"}:
-            return ContextEpochs(
-                config_epoch=event.get("config_epoch"), state_epoch=event.get("state_epoch")
-            )
-    return ContextEpochs()
 
 
 def evidence_source(tx, case_id, ref, *, epochs=None, verify_archive=True):
@@ -89,16 +81,6 @@ def evidence_source(tx, case_id, ref, *, epochs=None, verify_archive=True):
     elif not evidence.fact or evidence.fact.get("kind") == "raw_cli":
         raise ContractViolation("EVIDENCE_SUBSTANTIVE_BASIS_REQUIRED")
     return evidence, source, span
-
-
-def material_delivered(tx, case_id, actor):
-    """Host-confirmed model input, never a mere tool execution or queued projection."""
-    return {
-        ref
-        for event in tx.diagnosis_events(case_id)
-        if event["kind"] == "material_delivered" and event["actor"] == actor
-        for ref in event["refs"]
-    }
 
 
 def source_is_current(tx, case_id, pin):
