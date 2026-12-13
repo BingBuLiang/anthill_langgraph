@@ -645,7 +645,7 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
 async def test_p0a_direct_read_guards_and_feedback(
     tmp_path, monkeypatch, fake_docker, mode, reason,
 ) -> None:
-    from anthill.case.application import DEFAULT_QUOTAS
+    from anthill.host.budget import DEFAULT_QUOTAS
     from anthill.host.policy import HostPolicy
     from anthill.infrastructure.storage.sqlite_store import DomainTransaction
     from anthill.network.containerlab import DockerExecTransport
@@ -982,7 +982,7 @@ async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
     """A stale source fails closed; new actions can ask the same question with or without new material."""
     from anthill.communication.messages import AgentEndpoint, RequestEnvelope, ReportEnvelope
 
-    from anthill.case.application import DEFAULT_QUOTAS
+    from anthill.host.budget import DEFAULT_QUOTAS
 
     old = "interface eth1\n! original sample\n"
     fresh = "interface eth1\n! refreshed sample\n"

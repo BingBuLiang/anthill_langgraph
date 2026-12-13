@@ -52,7 +52,8 @@ from typing import Protocol
 from pydantic import JsonValue
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.host.budget import BudgetLedger, set_protected_resources
+from anthill.host import budget as resources
+from anthill.host.budget import BudgetLedger
 from anthill.workbench.context_pack import build_context_pack
 from anthill.infrastructure.diagnosis_trace import (
     DiagnosisTrace,
@@ -60,7 +61,6 @@ from anthill.infrastructure.diagnosis_trace import (
     runtime_source_identity,
 )
 from anthill.reasoning.epistemic_recovery import recover_epistemic_projection
-from anthill.host.budget import ACCESS_LIMITS, VERIFICATION_RAW_PROTECTION
 from anthill.entrypoints.interpretation import (
     TaskInterpretation,
     TaskInterpretationDraft,
@@ -126,10 +126,6 @@ from anthill.network.frr import (
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.raw_outputs import RawOutputStore
 
-DEFAULT_QUOTAS: Mapping[BudgetResource, int | None] = {
-    BudgetResource.NETWORK_READ: None,
-}
-
 class DiagnosisTopology(Protocol):
     @property
     def lab_name(self) -> str: ...
@@ -184,7 +180,7 @@ class VerificationCaseApplication:
         *,
         environment: DiagnosisEnvironment,
         host_policy: HostPolicy | None = None,
-        quotas: Mapping[BudgetResource, int | None] = DEFAULT_QUOTAS,
+        quotas: Mapping[BudgetResource, int | None] = resources.DEFAULT_QUOTAS,
         wall_time_seconds: int = 600,
         case_deadline_enabled: bool = True,
         case_timeout_seconds: int | None = None,
@@ -240,13 +236,10 @@ class VerificationCaseApplication:
         self._trace_action_tags = trace_action_tags
         self._first_action_batch = first_action_batch
         self._verification_protection = dict(
-            {
-                BudgetResource.LLM_CALL: 2,
-                BudgetResource.MODEL_RAW_BYTES: VERIFICATION_RAW_PROTECTION,
-            } if verification_protection is None else verification_protection
+            resources.DEFAULT_VERIFICATION_PROTECTION if verification_protection is None else verification_protection
         )
         self._settlement_protection = dict(
-            {BudgetResource.LLM_CALL: 1} if settlement_protection is None else settlement_protection
+            resources.DEFAULT_SETTLEMENT_PROTECTION if settlement_protection is None else settlement_protection
         )
         self._validate_conclusion = validate_conclusion
 
@@ -300,17 +293,10 @@ class VerificationCaseApplication:
             assert self._roles is not None
             model = self._model_factory(trace, self._roles)
         if model is not None:
-            case_budget = BudgetLedger({
-                **(ACCESS_LIMITS if self._domain_store is not None else {}),
-                BudgetResource.LLM_CALL: CASE_MODEL_CALL_LIMIT,
-                **self._quotas,
-                BudgetResource.SCOPE_PIVOT: 2,
-                **({resource: None for resource in (
-                    BudgetResource.LLM_CALL, BudgetResource.NETWORK_READ,
-                    BudgetResource.EVIDENCE_ACCESS, BudgetResource.ARCHIVE_SCAN_BYTES,
-                    BudgetResource.MODEL_RAW_BYTES,
-                )} if self._scoping_research else {}),
-            })
+            case_budget = resources.diagnosis_budget(
+                self._quotas, model_calls=CASE_MODEL_CALL_LIMIT, persistent=self._domain_store is not None,
+                scoping_research=self._scoping_research,
+            )
             model = MeteredStructuredModel(
                 model, case_budget, deadline,
                 session.topology.lab_name, trace=trace,
@@ -610,24 +596,11 @@ class VerificationCaseApplication:
             case_budget if case_budget is not None
             else BudgetLedger({BudgetResource.NETWORK_READ: 0})
         )
-        protects_resources = None
+        protection = None
         if model is not None and not self._scoping_only:
-            verification, settlement = self._verification_protection, self._settlement_protection
-            protects_resources = all(
-                resource not in budget.limits
-                or verification.get(resource, 0) + settlement.get(resource, 0)
-                + int(resource == BudgetResource.LLM_CALL) <= budget.available(resource)
-                for resource in verification.keys() | settlement.keys()
+            protection = resources.protect_collaboration(
+                budget, verification=self._verification_protection, settlement=self._settlement_protection,
             )
-            if protects_resources:
-                set_protected_resources(budget, "verification", {
-                    resource: amount for resource, amount in verification.items()
-                    if resource in budget.limits and amount
-                })
-                set_protected_resources(budget, "settlement", {
-                    resource: amount for resource, amount in settlement.items()
-                    if resource in budget.limits and amount
-                })
         inventory = attested_inventory(
             lab_name=session.topology.lab_name,
             devices=session.topology.devices,
@@ -646,12 +619,8 @@ class VerificationCaseApplication:
                 "VERIFICATION" if model is not None else "INITIALIZATION",
             )
         if model is not None:
-            if protects_resources is not None:
-                trace.append("collaboration_budget", {
-                    "status": "PROTECTED" if protects_resources else "LIMITED",
-                    "verification": {key.value: amount for key, amount in self._verification_protection.items()},
-                    "settlement": {key.value: amount for key, amount in self._settlement_protection.items()},
-                })
+            if protection is not None:
+                trace.append("collaboration_budget", protection)
             trace.record("scoping_approved", scope)
             assert self._roles is not None
             return await run_diagnosis(

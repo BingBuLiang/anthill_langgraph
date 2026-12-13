@@ -1,4 +1,4 @@
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from uuid import uuid4
@@ -8,6 +8,8 @@ from math import inf
 def wire_balance(value: int | float | None) -> int | None:
     """Represent uncapped availability without emitting non-JSON Infinity."""
     return None if value is None or value == inf else int(value)
+
+from pydantic import JsonValue
 
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
@@ -485,3 +487,55 @@ ACCESS_LIMITS = {
 
 # Preserve the existing first-delivery reservation independently of the send cap.
 VERIFICATION_RAW_PROTECTION = 24 * 1024
+
+
+DEFAULT_QUOTAS: Mapping[BudgetResource, int | None] = {
+    BudgetResource.NETWORK_READ: None,
+}
+DEFAULT_VERIFICATION_PROTECTION = {
+    BudgetResource.LLM_CALL: 2,
+    BudgetResource.MODEL_RAW_BYTES: VERIFICATION_RAW_PROTECTION,
+}
+DEFAULT_SETTLEMENT_PROTECTION = {BudgetResource.LLM_CALL: 1}
+
+
+def diagnosis_budget(
+    quotas: Mapping[BudgetResource, int | None], *, model_calls: int, persistent: bool, scoping_research: bool,
+) -> BudgetLedger:
+    return BudgetLedger({
+        **(ACCESS_LIMITS if persistent else {}),
+        BudgetResource.LLM_CALL: model_calls,
+        **quotas,
+        BudgetResource.SCOPE_PIVOT: 2,
+        **({resource: None for resource in (
+            BudgetResource.LLM_CALL, BudgetResource.NETWORK_READ, *ACCESS_RESOURCES,
+        )} if scoping_research else {}),
+    })
+
+
+def protect_collaboration(
+    budget: BudgetLedger, *, verification: Mapping[BudgetResource, int], settlement: Mapping[BudgetResource, int],
+) -> dict[str, JsonValue]:
+    """Protect both purposes together and leave one model call available for diagnosis."""
+    available = all(
+        resource not in budget.limits
+        or verification.get(resource, 0) + settlement.get(resource, 0)
+        + int(resource == BudgetResource.LLM_CALL) <= budget.available(resource)
+        for resource in verification.keys() | settlement.keys()
+    )
+    if available:
+        for purpose, limits in (("verification", verification), ("settlement", settlement)):
+            set_protected_resources(budget, purpose, {
+                resource: amount for resource, amount in limits.items()
+                if resource in budget.limits and amount
+            })
+    return {
+        "status": "PROTECTED" if available else "LIMITED",
+        "verification": {key.value: amount for key, amount in verification.items()},
+        "settlement": {key.value: amount for key, amount in settlement.items()},
+    }
+
+
+def release_collaboration(budget: BudgetLedger) -> None:
+    for purpose in ("verification", "settlement"):
+        set_protected_resources(budget, purpose, {})

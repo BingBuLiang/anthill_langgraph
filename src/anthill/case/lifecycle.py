@@ -8,7 +8,7 @@ from collections.abc import Callable
 from sqlite3 import Error as SQLiteError
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.host.budget import BudgetLedger, set_protected_resources
+from anthill.host.budget import BudgetLedger, release_collaboration
 from anthill.contracts.enums import CaseStatus
 from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
@@ -151,14 +151,15 @@ async def run_diagnosis(
         partial(results.commit_response, projector, validate_conclusion=validate_conclusion),
     )
     try:
-        stop = await execute_diagnosis(
-            actions, model=model, roles=roles, probe_gw=probe_gw,
-            issue_verification=issue_verification, max_rounds=max_rounds,
-            scoping_only=scoping_only, first_action_batch=first_action_batch,
-        )
+        try:
+            stop = await execute_diagnosis(
+                actions, model=model, roles=roles, probe_gw=probe_gw,
+                issue_verification=issue_verification, max_rounds=max_rounds,
+                scoping_only=scoping_only, first_action_batch=first_action_batch,
+            )
+        finally:
+            release_collaboration(budget)
     except CancelledError:
-        set_protected_resources(budget, "verification", {})
-        set_protected_resources(budget, "settlement", {})
         finalize_diagnosis(
             session=session, projector=projector,
             stop=DiagnosisStop("CANCELLED", "Diagnosis execution was cancelled."),
@@ -174,8 +175,6 @@ async def run_diagnosis(
         else:
             # Keep the first engineering failure if SQLite also cannot record it.
             try:
-                set_protected_resources(budget, "verification", {})
-                set_protected_resources(budget, "settlement", {})
                 failed = session.case.advance(CaseStatus.FAILED)
 
                 def persist_failure(tx: DomainTransaction) -> None:
@@ -193,9 +192,6 @@ async def run_diagnosis(
                 "DIAGNOSIS_HOST_FAILED", str(exc), failure_stage="HOST_EXECUTION",
             )
 
-    finally:
-        set_protected_resources(budget, "verification", {})
-        set_protected_resources(budget, "settlement", {})
     return finalize_diagnosis(
         session=session, projector=projector, stop=stop,
         failure_already_persisted=failure_already_persisted,

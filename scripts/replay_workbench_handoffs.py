@@ -6,7 +6,8 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
-from run_ctbench import DEFAULT_QUOTAS, RESEARCH_SCOPING_LIMITS
+from anthill.host.budget import DEFAULT_QUOTAS
+from anthill.host.scoping_budget import RESEARCH_SCOPING_LIMITS
 from run_p3_stabilization_replay import replay
 
 from anthill.contracts.enums import BudgetResource

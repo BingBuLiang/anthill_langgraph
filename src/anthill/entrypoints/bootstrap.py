@@ -6,7 +6,8 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
+from anthill.case.application import VerificationCaseApplication
+from anthill.host.budget import DEFAULT_QUOTAS
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.host.scoping_budget import DELEGATED_SCOPING_LIMITS, INITIAL_SCOPING_LIMITS, ScopingLimits
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
