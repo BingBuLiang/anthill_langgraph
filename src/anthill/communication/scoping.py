@@ -1,6 +1,10 @@
 """Bind formal Scoping handoffs to observed execution facts."""
 
+from collections.abc import Callable, Iterable, Iterator, Mapping
+
+from anthill.communication.messages import HandoffEnvelope
 from anthill.contracts.enums import BudgetResource
+from anthill.contracts.errors import PermissionDenied
 from anthill.contracts.scoping import (
     DirectedScopingReturn, InitialScopingHandoff, ScopingGoal, ScopingResult, ScopingReturnTrigger,
 )
@@ -51,3 +55,61 @@ def build_scoping_result(
         observation_refs=observations, evidence_refs=evidence, span_refs=spans,
         topology_refs=references if research_topology else references[:RESULT_RELATION_LIMIT],
     )
+
+
+def require_scoping_wire(
+    wire: dict, initial_handoff: Callable[[], HandoffEnvelope | None],
+    directed_reports: Mapping[str, Callable[[], dict | None]],
+) -> HandoffEnvelope | None:
+    """Re-read the authorized originals on each check, including history reuse."""
+    envelope = None
+    if handoff := wire.get("initial_handoff"):
+        envelope = initial_handoff()
+        if envelope is None or envelope.model_dump(mode="json", exclude_none=True) != handoff:
+            raise PermissionDenied("SCOPING_HANDOFF_DISCLOSURE_CHANGED")
+    for report in wire.get("directed_scoping_reports", ()):
+        load = directed_reports.get(report.get("message_id"))
+        if load is None or load() != report:
+            raise PermissionDenied("SCOPING_REPORT_DISCLOSURE_CHANGED")
+    return envelope
+
+
+def scoping_delivery_events(
+    wire: dict, envelope: HandoffEnvelope | None, source: ScopingResult | None,
+    events: Iterable[dict], *, case_revision: int, invocation: str,
+) -> Iterator[tuple[str, dict]]:
+    """Journal a context display separately from formal message delivery and raw receipts."""
+    delivered = {
+        (event["kind"], event["payload"].get("communication_ref") or event["payload"].get("delegation_id"))
+        for event in events if event["kind"] in {
+            "scoping_diagnosis_context", "scoping_handoff_delivered", "scoping_report_delivered",
+        }
+    }
+    handoff = wire.get("scoping_result") or {}
+    if (
+        source is not None and handoff.get("delegation_id") == source.delegation_id
+        and ("scoping_diagnosis_context", source.delegation_id) not in delivered
+    ):
+        yield "scoping_diagnosis_context", {
+            "delegation_id": source.delegation_id,
+            "case_revision": case_revision,
+            "diagnosis_revision": int(invocation.split(":")[1]),
+            "invocation": invocation,
+            "topology_refs": handoff.get("topology_refs", []),
+            "observation_refs": handoff.get("observation_refs", []),
+            "evidence_refs": handoff.get("evidence_refs", []),
+            "span_refs": handoff.get("span_refs", []),
+        }
+    if envelope and ("scoping_handoff_delivered", envelope.message_id) not in delivered:
+        yield "scoping_handoff_delivered", {
+            "invocation": invocation, "communication_ref": envelope.message_id,
+            "receiver": envelope.receiver.role,
+        }
+    for report in wire.get("directed_scoping_reports", ()):
+        ref = report["message_id"]
+        if ("scoping_report_delivered", ref) not in delivered:
+            delivered.add(("scoping_report_delivered", ref))
+            yield "scoping_report_delivered", {
+                "communication_ref": ref, "invocation": invocation,
+                "receiver": "diagnosis.general",
+            }

@@ -30,6 +30,7 @@ from anthill.network.cli_policy import cli_admission_issue
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.budget import protected_resources, wire_balance
 from anthill.host.report_authority import require_selected_reports
+from anthill.communication.scoping import require_scoping_wire, scoping_delivery_events
 from anthill.communication.delivery import (
     confirmed_report_deliveries,
     confirmed_status_delivery,
@@ -858,50 +859,17 @@ class TurnAdmissionService:
         )
         feedback = wire.get("evidence_access_feedback")
         note_topology_delivery(session.request_cognition_versions, wire.get("topology", {}))
-        handoff = wire.get("scoping_result") or {}
         context = self.projector.model_context
-        if (
-            context is not None and (source := context.scoping_result) is not None
-            and handoff.get("delegation_id") == source.delegation_id
-            and source.delegation_id != self.scoping.delivered_scoping_id
+        envelope = require_scoping_wire(wire, self.projector.initial_handoff, self.projector.directed_reports)
+        for kind, record in scoping_delivery_events(
+            wire, envelope, context.scoping_result if context is not None else None,
+            session.trace.events, case_revision=session.case.revision, invocation=invocation,
         ):
-            session.trace.append(
-                "scoping_diagnosis_context",
-                {
-                    "delegation_id": source.delegation_id,
-                    "case_revision": session.case.revision,
-                    "diagnosis_revision": int(invocation.split(":")[1]),
-                    "invocation": invocation,
-                    "topology_refs": handoff.get("topology_refs", []),
-                    "observation_refs": handoff.get("observation_refs", []),
-                    "evidence_refs": handoff.get("evidence_refs", []),
-                    "span_refs": handoff.get("span_refs", []),
-                },
-            )
-            self.scoping.delivered_scoping_id = source.delegation_id
-        initial_handoff = wire.get("initial_handoff")
-        if initial_handoff:
-            envelope = self.projector.initial_handoff()
-            if envelope is None or envelope.model_dump(mode="json", exclude_none=True) != initial_handoff:
-                raise PermissionDenied("SCOPING_HANDOFF_DISCLOSURE_CHANGED")
-            if not any(event["kind"] == "scoping_handoff_delivered"
-                       and event["payload"].get("communication_ref") == envelope.message_id
-                       for event in session.trace.events):
-                session.trace.append("scoping_handoff_delivered", {
-                    "invocation": invocation, "communication_ref": envelope.message_id,
-                    "receiver": envelope.receiver.role,
-                })
+            session.trace.append(kind, record)
+        if envelope is not None:
             session.roles[envelope.receiver.role].note_message(envelope)
-        self.require_directed_reports(payload)
         for report in wire.get("directed_scoping_reports", ()):
-            ref = report["message_id"]
-            if not any(event["kind"] == "scoping_report_delivered"
-                       and event["payload"].get("communication_ref") == ref for event in session.trace.events):
-                session.trace.append("scoping_report_delivered", {
-                    "communication_ref": ref, "invocation": invocation,
-                    "receiver": "diagnosis.general",
-                })
-            if message := session.roles["diagnosis.scoping"].messages.get(ref):
+            if message := session.roles["diagnosis.scoping"].messages.get(report["message_id"]):
                 session.roles[message.receiver.role].note_message(message)
         delivered_feedback = [feedback]
         if session.access is not None:
@@ -1176,19 +1144,10 @@ class TurnAdmissionService:
         if coverage and (scoping := payload.get("context_pack", {}).get("scoping_result")):
             scoping["coverage_scope"] = "AT_SCOPING_HANDOFF"
 
-    def require_directed_reports(self, payload: dict) -> None:
-        for report in payload.get("context_pack", {}).get("directed_scoping_reports", ()):
-            ref = report.get("message_id")
-            load = self.projector.directed_reports.get(ref)
-            if load is None or load() != report:
-                raise PermissionDenied("SCOPING_REPORT_DISCLOSURE_CHANGED")
-
     def authorize_general_material(self, payload: dict, results: tuple[dict, ...]) -> None:
-        if handoff := payload.get("context_pack", {}).get("initial_handoff"):
-            envelope = self.projector.initial_handoff()
-            if envelope is None or envelope.model_dump(mode="json", exclude_none=True) != handoff:
-                raise PermissionDenied("SCOPING_HANDOFF_DISCLOSURE_CHANGED")
-        self.require_directed_reports(payload)
+        require_scoping_wire(
+            payload.get("context_pack", {}), self.projector.initial_handoff, self.projector.directed_reports,
+        )
         self.projector.authorize_report_wire(payload, results)
         if self.session.access is not None:
             self.session.access.authorize_wire(payload, results)
@@ -1210,9 +1169,13 @@ class TurnAdmissionService:
         if not handoff and not directed:
             return authorize_sources
 
+        disclosed = {"initial_handoff": handoff, "directed_scoping_reports": directed or ()}
+
         def validate(recipient=None) -> None:
             authorize_sources(recipient)
-            self.require_directed_reports(payload)
+            envelope = require_scoping_wire(
+                disclosed, self.projector.initial_handoff, self.projector.directed_reports,
+            )
             if recipient is not None and directed:
                 sender = session.general_endpoint
                 if sender is None or any(
@@ -1220,14 +1183,9 @@ class TurnAdmissionService:
                     for row in directed
                 ):
                     raise PermissionDenied("SCOPING_REPORT_FURTHER_DISCLOSURE_UNPROVEN")
-            if not handoff:
-                return
             authorize_handoff = self.projector.handoff_authority
-            envelope = self.projector.initial_handoff()
             if recipient is not None and envelope is not None and authorize_handoff is not None:
                 authorize_handoff(envelope, recipient)
-            if envelope is None or envelope.model_dump(mode="json", exclude_none=True) != handoff:
-                raise PermissionDenied("SCOPING_HANDOFF_DISCLOSURE_CHANGED")
 
         validate.freeze = authorize_sources.freeze
         return validate

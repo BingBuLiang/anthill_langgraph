@@ -110,7 +110,6 @@ class ScopingRunner:
     model_calls_remaining: Callable[[], int | None]
     agent: ModelScopingAgent
     scoping_only: bool = False
-    delivered_scoping_id: str | None = None
     report_authority: dict[str, Callable[..., None]] = field(default_factory=dict)
 
     def directed_report(
