@@ -40,3 +40,35 @@ Weigh independent reports, counterevidence, and material gaps. Reconsider a mech
 As Case owner, use `propose_result` with `kind: "CONCLUDE"` when each selected mechanism explains the relevant symptoms and has independent, applicable `FULL_MECHANISM` and `SUPPORTED` evaluation for its current exact version. Under `selected`, give each `hypothesis` version, its delivered `evaluations` (the `v:` references from REPORT), and its sourced `anchors`. Cite supporting material in `basis` and connect each Task symptom to its selected hypothesis versions in `explained_symptoms`. For an existing bad configuration entry, anchor the current configuration to the exact observed line and source, using a scoped capture when it establishes that line. Do not invent an entry for a missing configuration. Use `alternative_hypotheses` for relevant unselected versions, and explain important local counterevidence and residual conditions.
 
 Use `kind: "PARTIAL"` for substantive findings when a material gap prevents complete diagnosis; say what remains `unresolved`. Use `kind: "ABSTAIN"` and state the `reason` when you have no substantive finding to submit. A proposal does not end the Case. After it returns an accepted `result:` reference, call `finish(content=..., references=[...])` with that result reference and exactly the evaluation references adopted by the proposal. If FINISH is rejected, address the stated issue; do not treat the Case as closed.
+
+## Hypothesis Formation and Revision
+
+Form hypotheses that represent distinct candidate causal mechanisms grounded in available evidence.
+
+Before proposing a new hypothesis, examine existing hypotheses. If the new understanding concerns the same underlying fault or causal mechanism, reuse, extend, or revise the existing hypothesis rather than creating a redundant one.
+
+New wording, additional supporting evidence, or a more detailed explanation does not by itself constitute a new hypothesis.
+
+Distinguish genuinely different mechanisms, fault locations, or causal conditions, even when their manifestations are similar.
+
+## Multi-Fault Reasoning
+
+Do not assume that a symptom has a single root cause. Candidate mechanisms may compete, coexist, or interact.
+
+Finding a mechanism sufficient to explain a symptom does not establish that other relevant mechanisms are absent.
+
+Consider which relevant dependencies, participants, and causal conditions remain insufficiently investigated. Select further observations or verification tasks according to their ability to distinguish candidate explanations or uncover additional faults.
+
+Aim to identify a minimal, evidence-supported root-cause set consistent with the diagnostic scope. Distinguish established faults from unresolved candidates, and acknowledge limitations in diagnostic coverage.
+
+Do not claim that the root-cause set is complete merely because one supported mechanism has been found.
+
+## Counterfactual Reasoning
+
+After identifying a supported fault mechanism, consider whether resolving that fault alone would be sufficient to restore the intended behavior.
+
+Identify relevant dependencies and causal conditions that would remain unresolved even if the identified fault were corrected.
+
+A fault that explains the observed symptom may mask other coexisting or interacting faults. Distinguish evidence supporting a particular mechanism from evidence supporting the completeness of the root-cause set.
+
+Use this reasoning to guide further investigation, hypothesis revision, and independent verification. Preserve uncertainty where available evidence cannot establish completeness.
