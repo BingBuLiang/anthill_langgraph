@@ -9,9 +9,12 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import ValidationError
 
+from anthill.evidence.disclosure import verify_disclosed_material
 from anthill.evidence.report_material import validate_report_material
 from anthill.communication.delivery import (
     committed_report,
+    reviewed_reports_available,
+    verify_source_closure,
     delivered_report_refs,
     matches_assignment,
     native_report_action,
@@ -95,8 +98,6 @@ def require_report_disclosure_sources(
     report_ref: str, material: Callable,
 ) -> None:
     """Check immutable actual-disclosure pins, separately from cited basis."""
-    from anthill.evidence.disclosure import material_digest
-    from anthill.evidence.ledger import InvalidationKind
 
     def deny() -> None:
         raise PermissionDenied("VERIFICATION_REPORT_DISCLOSURE_UNPROVEN")
@@ -108,66 +109,25 @@ def require_report_disclosure_sources(
     permit = getattr(recipient, "permits_observation", None) or getattr(session, "permits_relation_source", None)
     if permit is None:
         deny()
-    visited: set[str] = set()
-    active: set[str] = set()
     records = {row.evidence_id: row for row in tx.evidence(case_id, include_invalid=True)}
-    claims = {
-        key: entry
-        for entry in events if isinstance(payload := entry.get("payload"), dict)
-        if entry["kind"] in ("verification_report", "scoping_result", "scoping_request_committed", "diagnosis_turn", "verification_assignment")
-        if isinstance(key := payload.get("report_ref") or payload.get("communication_ref") or entry.get("communication_ref"), str)
-    }
     store = session.store
     registry = getattr(getattr(session, "skill_state", None), "registry", None)
 
     # Recovery already projected the authorized topology for this read transaction.
     topology_basis = getattr(session, "report_topology_basis", None)
 
-    def check(ref: str) -> None:
+    def verify(proof: CommunicationSourceProof) -> None:
         nonlocal topology_basis
-        if ref in visited:
-            return
-        if ref in active or len(active) >= 32 or ref not in claims:
-            deny()
-        entry = claims[ref]
-        checkpoint = entry.get("epistemic_commit") or {}
-        raw = checkpoint.get("communication_sources") or entry.get("communication_sources")
-        if raw is None:
-            deny()
-        proof = CommunicationSourceProof.model_validate(raw)
-        active.add(ref)
         if proof.inventory and proof.inventory != getattr(session.inventory, "source_ref", None):
             deny()
-        current_observations = {}
-        for key, digest in proof.observations:
-            row = tx.observation(case_id, key)
-            if (
-                row is None or row.request is None or not row.matches_request(row.request)
-                or material_digest(row) != digest or not permit(row)
-                or any(value is not None and row.payload.get(key) not in (None, value)
-                       for key, value in session.epochs.model_dump().items())
-            ):
-                deny()
-            current_observations[key] = row
-        for key, digest in proof.evidence:
-            row = records.get(key)
-            if row is None or row.observation_id not in current_observations or material_digest(row) != digest:
-                deny()
-            if any(event.kind is not InvalidationKind.SUPERSEDED
-                   for event in tx.invalidations(case_id, key)):
-                deny()
-        for obs, stream, digest, length in proof.archives:
-            row = current_observations.get(obs)
-            if row is None or not getattr(session, "allow_model_raw_output", False) or not any(
-                item.stream == stream and item.digest == digest and item.captured_bytes == length
-                for item in row.raw_output_refs
-            ) or any(event.kind is not InvalidationKind.SUPERSEDED
-                     for event in tx.invalidations(case_id, f"ev:{obs}:raw-cli")):
-                deny()
-            if length:
-                store.raw_outputs(case_id).read_capture(digest, length, account=lambda _: None)
-            elif digest != sha256(b"").hexdigest():
-                deny()
+        verify_disclosed_material(
+            tx, case_id, records=records, observations=proof.observations, evidence=proof.evidence,
+            archives=proof.archives, permit=permit, epochs=session.epochs.model_dump(),
+            allow_raw=getattr(session, "allow_model_raw_output", False),
+            read_capture=lambda digest, length: store.raw_outputs(case_id).read_capture(
+                digest, length, account=lambda _: None,
+            ),
+        )
         for key, version, original_only in proof.topology:
             if original_only:
                 if topology_basis is None:
@@ -190,12 +150,8 @@ def require_report_disclosure_sources(
                 else document.reference_bodies.get(section, ("", "", ""))[1]
             ):
                 deny()
-        for other in proof.communications:
-            check(other)
-        active.remove(ref)
-        visited.add(ref)
 
-    check(report_ref)
+    verify_source_closure(report_ref, events, verify)
 
 
 def report_disclosable(
@@ -204,32 +160,11 @@ def report_disclosable(
     """Check a recipient, including the counter-reports named by a support report."""
     from anthill.reasoning.cognition import material_binding
 
-    known = {row.report_ref: row for row in session.completed_reports.values() if row.report_ref}
-    verified: set[str] = set()
-    visiting: set[str] = set()
-
-    def check(row: VerificationReport) -> bool:
-        ref = row.report_ref
-        if not ref or row.case_id != session.case.case_id or known.get(ref) != row:
-            return False
-        if ref in verified:
-            return True
-        if ref in visiting or len(visiting) >= 32 or not all(
-            material_binding(material, pin.ref) == pin.version for pin in row.material
-        ):
-            return False
-        visiting.add(ref)
-        if not all(
-            reviewed in known and check(known[reviewed])
-            for reviewed in row.reviewed_report_refs
-        ):
-            return False
-        visiting.remove(ref)
-        verified.add(ref)
-        return True
-
     try:
-        if not check(report) or session.store is None:
+        if not reviewed_reports_available(
+            report, session.completed_reports.values(), session.case.case_id,
+            lambda pin: material_binding(material, pin.ref) == pin.version,
+        ) or session.store is None:
             return False
         with (nullcontext(tx) if tx is not None else session.store.transaction(write=False)) as read:
             events = read.diagnosis_events(session.case.case_id)

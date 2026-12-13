@@ -151,3 +151,45 @@ def freeze_disclosed_material(
         tuple(sorted((key, material_digest(row)) for key, row in original[1].items())),
         tuple(sorted(archives)),
     )
+
+
+def verify_disclosed_material(
+    tx: "DomainTransaction", case_id: str, *, records: dict, observations: Collection[tuple[str, str]],
+    evidence: Collection[tuple[str, str]], archives: Collection[tuple[str, OutputStream, str, int]],
+    permit: Callable[[ObservationRecord], bool], epochs: dict, allow_raw: bool,
+    read_capture: Callable[[str, int], None],
+) -> None:
+    """Check exact captured bytes and lineage without transferring the producer's receipts."""
+    def deny() -> None:
+        raise PermissionDenied("VERIFICATION_REPORT_DISCLOSURE_UNPROVEN")
+
+    current_observations = {}
+    for key, digest in observations:
+        row = tx.observation(case_id, key)
+        if (
+            row is None or row.request is None or not row.matches_request(row.request)
+            or material_digest(row) != digest or not permit(row)
+            or any(value is not None and row.payload.get(key) not in (None, value)
+                   for key, value in epochs.items())
+        ):
+            deny()
+        current_observations[key] = row
+    for key, digest in evidence:
+        row = records.get(key)
+        if row is None or row.observation_id not in current_observations or material_digest(row) != digest:
+            deny()
+        if any(event.kind is not InvalidationKind.SUPERSEDED
+               for event in tx.invalidations(case_id, key)):
+            deny()
+    for obs, stream, digest, length in archives:
+        row = current_observations.get(obs)
+        if row is None or not allow_raw or not any(
+            item.stream == stream and item.digest == digest and item.captured_bytes == length
+            for item in row.raw_output_refs
+        ) or any(event.kind is not InvalidationKind.SUPERSEDED
+                 for event in tx.invalidations(case_id, f"ev:{obs}:raw-cli")):
+            deny()
+        if length:
+            read_capture(digest, length)
+        elif digest != sha256(b"").hexdigest():
+            deny()

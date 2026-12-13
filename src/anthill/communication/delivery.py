@@ -1,6 +1,6 @@
 """Bind each verification response to its request, action and confirmed delivery."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from hashlib import sha256
 from json import dumps
 from typing import TYPE_CHECKING
@@ -12,6 +12,7 @@ from anthill.communication.messages import (
     VerificationReport, VerificationReportPayload,
     VerificationRequestPayload,
 )
+from anthill.contracts.cognition import BoundRef
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.verification import VerificationAssignment
 
@@ -242,3 +243,72 @@ def report_disclosures(
     for item in (payload, view, *results):
         include_feedback(item)
     return refs, pending
+
+
+def verify_source_closure(
+    report_ref: str, events: Iterable[dict], verify: Callable[[CommunicationSourceProof], None],
+) -> None:
+    """Follow actual disclosure edges, including reviewed messages, exactly once."""
+    def deny() -> None:
+        raise PermissionDenied("VERIFICATION_REPORT_DISCLOSURE_UNPROVEN")
+
+    visited: set[str] = set()
+    active: set[str] = set()
+    claims = {
+        key: entry
+        for entry in events if isinstance(payload := entry.get("payload"), dict)
+        if entry["kind"] in ("verification_report", "scoping_result", "scoping_request_committed", "diagnosis_turn", "verification_assignment")
+        if isinstance(key := payload.get("report_ref") or payload.get("communication_ref") or entry.get("communication_ref"), str)
+    }
+
+    def check(ref: str) -> None:
+        if ref in visited:
+            return
+        if ref in active or len(active) >= 32 or ref not in claims:
+            deny()
+        entry = claims[ref]
+        checkpoint = entry.get("epistemic_commit") or {}
+        raw = checkpoint.get("communication_sources") or entry.get("communication_sources")
+        if raw is None:
+            deny()
+        proof = CommunicationSourceProof.model_validate(raw)
+        active.add(ref)
+        verify(proof)
+        for other in proof.communications:
+            check(other)
+        active.remove(ref)
+        visited.add(ref)
+
+    check(report_ref)
+
+
+def reviewed_reports_available(
+    report: VerificationReport, reports: Iterable[VerificationReport], case_id: str,
+    matches: Callable[[BoundRef], bool],
+) -> bool:
+    """Check the reviewed REPORT closure against the recipient's material authority."""
+    known = {row.report_ref: row for row in reports if row.report_ref}
+    verified: set[str] = set()
+    visiting: set[str] = set()
+
+    def check(row: VerificationReport) -> bool:
+        ref = row.report_ref
+        if not ref or row.case_id != case_id or known.get(ref) != row:
+            return False
+        if ref in verified:
+            return True
+        if ref in visiting or len(visiting) >= 32 or not all(
+            matches(pin) for pin in row.material
+        ):
+            return False
+        visiting.add(ref)
+        if not all(
+            reviewed in known and check(known[reviewed])
+            for reviewed in row.reviewed_report_refs
+        ):
+            return False
+        visiting.remove(ref)
+        verified.add(ref)
+        return True
+
+    return check(report)
