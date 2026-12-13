@@ -1,0 +1,197 @@
+"""Bind each verification response to its request, action and confirmed delivery."""
+
+from collections.abc import Iterable
+from hashlib import sha256
+from json import dumps
+from typing import TYPE_CHECKING
+
+from pydantic import ValidationError
+
+from anthill.communication.messages import (
+    AgentEndpoint, ReportEnvelope, RequestEnvelope, VerificationReport, VerificationReportPayload,
+    VerificationRequestPayload,
+)
+from anthill.contracts.errors import ContractViolation
+from anthill.contracts.verification import VerificationAssignment
+
+if TYPE_CHECKING:
+    from anthill.case.sqlite_store import DomainTransaction
+
+
+def report_ref(assignment_ref: str) -> str:
+    return "REPORT:" + sha256(assignment_ref.encode()).hexdigest()[:24]
+
+
+def report_wire(report: VerificationReport) -> dict:
+    return {
+        "report_ref": report.report_ref,
+        "request_ref": report.request_ref,
+        "assignment_ref": report.assignment_ref,
+        "stop_reason": report.stop_reason,
+        "execution_outcome": report.execution_outcome,
+        "status": report.conclusion,
+        "coverage": report.coverage,
+        "target_ref": report.target_ref,
+        "proposition": report.goal_question,
+        "target_version": report.target_version,
+        "rationale": report.rationale,
+        "basis_refs": list(report.basis_refs),
+        "claim_versions": [pin.model_dump(mode="json") for pin in report.claims],
+        "material_refs": [pin.ref for pin in report.material],
+        "observation_refs": list(report.observation_refs),
+        "unresolved": list(report.unresolved_conditions),
+        **({"limitations": list(report.limitations)} if report.limitations else {}),
+        "reviewed_report_refs": list(report.reviewed_report_refs),
+    }
+
+
+def committed_report(tx: "DomainTransaction", case_id: str, pointer: dict) -> VerificationReport:
+    try:
+        if pointer["case_id"] != case_id:
+            raise ValueError("case mismatch")
+        envelope = tx.communication(
+            case_id, pointer["communication_ref"],
+            receiver=AgentEndpoint(role="diagnosis.general"),
+        )
+        if not isinstance(envelope, ReportEnvelope) or not isinstance(envelope.payload, VerificationReportPayload):
+            raise ValueError("not a verification report")
+        report = VerificationReport.model_validate(envelope.payload.model_dump(exclude={"kind"}))
+        if any(getattr(report, key) != pointer[key] for key in (
+            "report_ref", "assignment_ref", "request_ref", "target_ref", "conclusion", "execution_outcome",
+        )):
+            raise ValueError("report pointer mismatch")
+        return report
+    except (KeyError, ValueError, TypeError) as exc:
+        raise ContractViolation("VERIFICATION_REPORT_ENVELOPE_MISMATCH") from exc
+
+
+def report_delivery_digest(report: VerificationReport) -> str:
+    return sha256(dumps(report_wire(report), sort_keys=True).encode()).hexdigest()
+
+
+def report_delivery_record_matches(report: VerificationReport, payload: dict) -> bool:
+    return (
+        report.report_ref is not None and payload.get("report_ref") == report.report_ref
+        and payload.get("assignment_ref") == report.assignment_ref
+        and payload.get("request_ref") == report.request_ref
+        and payload.get("wire_digest") == report_delivery_digest(report)
+    )
+
+
+def project_report_audit_events(tx: "DomainTransaction", case_id: str, events: tuple[dict, ...]) -> tuple[dict, ...]:
+    """Read-only export; raw SQLite events never store another copy of REPORT prose."""
+    out = []
+    reports = {}
+    for entry in events:
+        row = entry["payload"]
+        if entry["kind"] == "verification_report" and row.get("report_ref"):
+            try:
+                report = committed_report(tx, case_id, row)
+            except ContractViolation:
+                out.append(entry)
+                continue
+            reports[report.report_ref] = report
+            row = report.model_dump(mode="json", exclude_defaults=True)
+        elif entry["kind"] == "verification_report_delivered":
+            report = reports.get(row.get("report_ref"))
+            if report and report_delivery_record_matches(report, row):
+                row = {**report_wire(report), "invocation": row["invocation"]}
+        out.append({**entry, "payload": row} if row is not entry["payload"] else entry)
+    return tuple(out)
+
+
+def report_matches_delivery(report: VerificationReport, payload: dict) -> bool:
+    return payload == report_wire(report) or payload == report.model_dump(mode="json")
+
+
+def verification_request(tx, assignment: VerificationAssignment) -> VerificationRequestPayload:
+    envelope = tx.communication(
+        assignment.granted_scope.case_id, assignment.request_ref,
+        receiver=AgentEndpoint(role="diagnosis.verifier"),
+    )
+    if (not isinstance(envelope, RequestEnvelope)
+            or not isinstance(envelope.payload, VerificationRequestPayload)
+            or envelope.payload.diagnosis_revision != assignment.diagnosis_revision
+            or envelope.message_id != assignment.request_ref):
+        raise ContractViolation("VERIFICATION_REQUEST_MISMATCH")
+    return envelope.payload
+
+
+def matches_assignment(report: VerificationReport, assignment: VerificationAssignment,
+                       goal: VerificationRequestPayload) -> bool:
+    return (
+        goal.request_ref == assignment.request_ref and
+        report.report_ref == report_ref(assignment.assignment_ref)
+        and report.agent_reported and report.rounds > 0 and bool(report.rationale)
+        and report.case_id == goal.case_id
+        and report.request_ref == goal.request_ref
+        and report.assignment_ref == assignment.assignment_ref
+        and report.coverage == goal.verification_scope
+        and report.goal_question == goal.proposition
+        and report.target_ref == goal.subject_ref
+        and report.target_version == goal.mechanism_version
+        and report.mechanism == goal.mechanism_statement
+        and report.fault_targets == goal.mechanism_fault_targets
+    )
+
+
+def report_assignment_started(
+    events: Iterable[dict], assignment: VerificationAssignment,
+) -> bool:
+    issued = False
+    for event in events:
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if (
+            event["kind"] == "verification_assignment"
+            and payload.get("assignment_ref") == assignment.assignment_ref
+        ):
+            try:
+                issued = VerificationAssignment.model_validate(payload) == assignment
+            except ValidationError:
+                return False
+        if (
+            issued and event["kind"] == "verification_started"
+            and payload.get("case_id") == assignment.granted_scope.case_id
+            and payload.get("request_ref") == assignment.request_ref
+            and payload.get("assignment_ref") == assignment.assignment_ref
+        ):
+            return True
+    return False
+
+
+def report_fingerprint(report: VerificationReport) -> str:
+    # The action precedes the terminal transaction that publishes the report ID.
+    report = report.model_copy(update={
+        "claim_sources": dict(sorted(report.claim_sources.items())),
+        "material_receipts": dict(sorted(report.material_receipts.items())),
+    })
+    return sha256(report.model_dump_json(exclude={
+        "report_ref", "investigation",
+    }).encode()).hexdigest()
+
+
+def native_report_action(event: dict, report: VerificationReport) -> bool:
+    payload = event.get("payload")
+    return (
+        event.get("kind") == "verification_action_result"
+        and isinstance(payload, dict)
+        and payload.get("action_kind") == "REPORT_VERIFICATION"
+        and payload.get("outcome") == "STOPPED"
+        and payload.get("assignment_ref") == report.assignment_ref
+        and payload.get("report_digest") == report_fingerprint(report)
+        and report.native_invocation is not None
+        and payload.get("native_invocation") == report.native_invocation
+        and report.native_call_id is not None
+        and payload.get("native_call_id") == report.native_call_id
+    )
+
+
+def delivered_report_refs(events: Iterable[dict]) -> set[str]:
+    return {
+        event["payload"]["report_ref"]
+        for event in events
+        if event["kind"] == "verification_report_delivered"
+        and event["payload"].get("report_ref")
+    }

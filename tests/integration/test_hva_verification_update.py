@@ -9,7 +9,7 @@ from test_runtime_p2a import CLI, HYPOTHESIS
 
 from gda_fixtures import sdk_feedback
 
-from anthill.contracts.communication import CommunicationAction
+from anthill.communication.messages import CommunicationAction
 from anthill.workbench.projection import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.contracts.enums import BudgetResource, CaseStatus

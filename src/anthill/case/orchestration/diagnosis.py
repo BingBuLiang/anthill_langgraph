@@ -37,7 +37,7 @@ from anthill.case.orchestration.verification_runner import (
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.commands import CaseRunResult
-from anthill.contracts.communication import AgentEndpoint
+from anthill.communication.messages import AgentEndpoint
 from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,

@@ -8,7 +8,7 @@ from time import monotonic
 
 from pydantic import JsonValue
 
-from anthill.contracts.communication import ScopingRequestPayload
+from anthill.communication.messages import ScopingRequestPayload
 from anthill.host.budget import protected_resources
 from anthill.case.context_pack import build_context_pack
 from anthill.case.evidence_access import EvidenceAccess, topology_source_lookup
@@ -19,14 +19,13 @@ from anthill.case.orchestration.decision_admission import (
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.report_admission import (
     applicable_reports,
-    delivered_report_refs,
     hypothesis_report_pin,
     independent_report_gate,
     pending_report_disclosable,
     report_disclosable,
     report_is_current,
-    report_wire,
 )
+from anthill.communication.delivery import delivered_report_refs, report_wire
 from anthill.case.references import ReferenceIssue, canonical_ref, present_topology_versions, topology_version
 from anthill.case.orchestration.cognition import (
     cognition_view, evidence_pin, topology_ref,
@@ -51,7 +50,7 @@ from anthill.contracts.errors import (
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import RecallTarget
 from anthill.contracts.explanation import DiagnosisDecisionInput
-from anthill.contracts.goals import VerificationReport
+from anthill.communication.messages import VerificationReport
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathQuery, PathResult
@@ -60,7 +59,7 @@ from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 from anthill.host.native_tools import compact_schema, project_topology_material, project_workbench
 from anthill.host.structured import NativeHistoryBatch
 from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.communication import HandoffEnvelope
+from anthill.communication.messages import HandoffEnvelope
 from anthill.contracts.scoping import (
     ScopingGoal,
     ScopingResult,

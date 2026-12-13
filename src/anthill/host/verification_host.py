@@ -4,7 +4,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from uuid import uuid4
 from datetime import UTC, datetime, timedelta
 
-from anthill.contracts.goals import VerificationRequestPayload
+from anthill.communication.messages import VerificationRequestPayload
 from anthill.host.budget import ACCESS_RESOURCES, BudgetLedger, protected_resources, set_protected_resources
 from anthill.host.grants import _check_assignment, issue_verification_assignment
 from anthill.host.scope import grant_exact_targets
@@ -18,10 +18,8 @@ from anthill.contracts.errors import (
     PermissionDenied,
     UnsupportedCapability,
 )
-from anthill.contracts.goals import (
-    VerificationAssignment,
-    VerificationReport,
-)
+from anthill.contracts.verification import VerificationAssignment
+from anthill.communication.messages import VerificationReport
 from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.network.capabilities import READ_DEVICE_CONFIG, CapabilityRegistry
@@ -329,7 +327,7 @@ class VerificationHost:
 
 
     def receive_report(self, report: VerificationReport) -> VerificationReport:
-        from anthill.case.orchestration.report_admission import matches_assignment
+        from anthill.communication.delivery import matches_assignment
 
         assignment = self._assignments.get(report.assignment_ref)
         if assignment is None:

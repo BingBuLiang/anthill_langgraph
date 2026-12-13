@@ -7,11 +7,11 @@ from typing import Never
 
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.context_projector import require_shareable_report_wire
-from anthill.case.orchestration.report_admission import report_wire
+from anthill.communication.delivery import report_wire
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.references import canonical_ref, topology_version
-from anthill.contracts.communication import CommunicationSourceProof
+from anthill.communication.messages import CommunicationSourceProof
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.host.native_tools import _remove_json_trailing_commas

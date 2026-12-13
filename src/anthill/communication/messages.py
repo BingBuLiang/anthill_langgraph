@@ -1,5 +1,6 @@
 """Host-owned communication identity and closed, role-specific payloads."""
 
+from enum import StrEnum
 from hashlib import sha256
 from json import dumps
 from typing import Annotated, Literal, Self
@@ -7,7 +8,11 @@ from typing import Annotated, Literal, Self
 from pydantic import Field, StringConstraints, model_validator
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.goals import VerificationRequestPayload, VerificationReport
+from anthill.contracts.cognition import BoundRef, EvidenceAssessment
+from anthill.contracts.evidence import Coverage
+from anthill.contracts.verification import InvestigationProgress, Ref, ReportRationale, VerificationReferenceIssue
+from anthill.contracts.scopes import InvestigationTarget
+from pydantic_core import PydanticCustomError
 
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Identity = Annotated[str, StringConstraints(min_length=1)]
@@ -75,14 +80,173 @@ class ScopingReportPayload(_ScopingContextPayload):
 
 
 
-class VerificationReportPayload(VerificationReport):
+CausalScope = Literal[
+    "POSSIBLE_CAUSE", "ACTUAL_FAULT_CONTRIBUTION", "PRIMARY_CAUSE", "SOLE_CAUSE",
+]
+VerificationScope = Literal["PREMISE_ONLY", "FULL_MECHANISM"]
+
+
+class VerificationPurpose(StrEnum):
+    CONFIRM_MECHANISM = "CONFIRM_MECHANISM"
+    FALSIFY_MECHANISM = "FALSIFY_MECHANISM"
+    DISTINGUISH_HYPOTHESES = "DISTINGUISH_HYPOTHESES"
+    RESOLVE_CAUSAL_LINK = "RESOLVE_CAUSAL_LINK"
+    DISCOVER_DEPENDENCY = "DISCOVER_DEPENDENCY"
+    RESOLVE_CONTRADICTION = "RESOLVE_CONTRADICTION"
+
+
+def _validate_request_fields(
+    *,
+    purpose: VerificationPurpose,
+    hypothesis_refs: tuple[str, ...],
+    object_refs: tuple[str, ...],
+    evidence_refs: tuple[str, ...],
+    span_refs: tuple[str, ...],
+) -> None:
+    for name, refs in (
+        ("hypothesis_refs", hypothesis_refs),
+        ("object_refs", object_refs),
+        ("evidence_refs", evidence_refs),
+        ("span_refs", span_refs),
+    ):
+        if len(set(refs)) != len(refs):
+            raise PydanticCustomError(
+                "diagnosis_duplicate_goal_ref", "Use unique refs in this field.",
+                {"field": name},
+            )
+    if (
+        purpose
+        in {
+            VerificationPurpose.CONFIRM_MECHANISM,
+            VerificationPurpose.FALSIFY_MECHANISM,
+        }
+        and not hypothesis_refs
+    ):
+        raise PydanticCustomError(
+            "diagnosis_missing_goal_hypothesis",
+            "Confirming or falsifying needs a hypothesis ref.",
+            {"field": "hypothesis_refs"},
+        )
+    if (
+        purpose is VerificationPurpose.DISTINGUISH_HYPOTHESES
+        and len(hypothesis_refs) < 2
+    ):
+        raise PydanticCustomError(
+            "diagnosis_distinguish_hypotheses",
+            "Include at least two distinct hypothesis refs.",
+            {"field": "hypothesis_refs"},
+        )
+
+
+class VerificationTargetBinding(StrictModel):
+    hypothesis: BoundRef
+    mechanism_version: int = Field(ge=1)
+    mechanism: Ref
+    fault_targets: tuple[Ref, ...]
+
+
+class VerificationRequestPayload(StrictModel):
+    """Host-bound content of the formal verification REQUEST."""
+
+    conclusion_scope: Ref | None = None
+    causal_scope: CausalScope | None = None
+    verification_scope: VerificationScope = "PREMISE_ONLY"
+
     kind: Literal["VERIFICATION"] = "VERIFICATION"
+    targets: tuple[InvestigationTarget, ...] = Field(default=(), max_length=4)
+
+    request_ref: Ref
+    case_id: Ref
+    diagnosis_revision: int = Field(strict=True, ge=0)
+    question: str = Field(min_length=1)
+    purpose: VerificationPurpose
+
+    # Proposed references resolved by the Host. A reference is NOT authority.
+    requested_scope_ref: Ref
+    hypothesis_refs: tuple[Ref, ...] = ()
+    hypothesis_bindings: tuple[BoundRef, ...] = ()
+    target_bindings: tuple[VerificationTargetBinding, ...] = ()
+    object_refs: tuple[Ref, ...] = ()
+    span_refs: tuple[Ref, ...] = Field(default=(), max_length=8)
+    evidence_refs: tuple[Ref, ...] = ()
+    reference_cues: tuple[Ref, ...] = Field(default=(), max_length=12)
+    expected_decision_impact: str = Field(min_length=1)
+    mechanism_subject: Ref | None = None
+    mechanism_statement: Ref | None = None
+    mechanism_version: int | None = Field(default=None, ge=1)
+    mechanism_fault_targets: tuple[Ref, ...] = ()
+
+    @property
+    def subject_ref(self) -> str:
+        return self.mechanism_subject or self.request_ref
+
+    @property
+    def proposition(self) -> str:
+        return self.mechanism_statement or self.question
+
 
     @model_validator(mode="after")
-    def require_formal_evaluation(self) -> Self:
-        if not self.agent_reported or self.report_ref is None:
-            raise ValueError("Host execution status is not a formal verification REPORT")
+    def validate_purpose_and_refs(self) -> "VerificationRequestPayload":
+        _validate_request_fields(
+            purpose=self.purpose,
+            hypothesis_refs=self.hypothesis_refs,
+            object_refs=self.object_refs,
+            evidence_refs=self.evidence_refs,
+            span_refs=self.span_refs,
+        )
         return self
+
+
+class VerificationReport(StrictModel):
+    """An independent HVA submission, distinct from a Host execution status."""
+
+    request_ref: Ref
+    case_id: Ref
+    assignment_ref: Ref
+    report_ref: Ref
+    native_invocation: Ref | None = None
+    native_call_id: Ref | None = None
+    conclusion: EvidenceAssessment | None = None
+    rationale: ReportRationale | None = None
+    coverage: VerificationScope | None = None
+    target_ref: Ref | None = None
+    target_version: int | None = None
+    scope_revision: int | None = None
+    task_revision: int | None = None
+    mechanism: Ref | None = None
+    fault_targets: tuple[Ref, ...] = ()
+    basis_refs: tuple[Ref, ...] = ()
+    material: tuple[BoundRef, ...] = ()
+    claims: tuple[BoundRef, ...] = ()
+    claim_sources: dict[str, tuple[str, ...]] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    material_receipts: dict[str, tuple[str, ...]] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    reviewed_report_refs: tuple[Ref, ...] = ()
+    answer: str = Field(min_length=1)
+    evidence_refs: tuple[Ref, ...] = ()
+    discovered_object_refs: tuple[Ref, ...] = ()
+    reason_codes: tuple[Ref, ...] = ()
+    decision_impact: str = Field(min_length=1)
+
+    execution_outcome: Literal["COMPLETED", "PARTIAL"]
+    agent_reported: Literal[True]
+    stop_reason: Ref
+    closing_reason: Ref | None = None
+    interaction_error: Ref | None = None
+    goal_question: Ref | None = None
+    rounds: int = Field(ge=0)
+    unresolved_conditions: tuple[Ref, ...] = ()
+    limitations: tuple[Ref, ...] = ()
+    evidence_reason_codes: tuple[Ref, ...] = ()
+    observation_refs: tuple[Ref, ...] = ()
+    span_refs: tuple[Ref, ...] = ()
+    read_statuses: tuple[Ref, ...] = ()
+    read_coverages: tuple[Coverage | None, ...] = ()
+    reference_issues: tuple[VerificationReferenceIssue, ...] = ()
+    investigation: InvestigationProgress | None = None
+
+
+class VerificationReportPayload(VerificationReport):
+    kind: Literal["VERIFICATION"] = "VERIFICATION"
 
 
 class CommunicationSourceProof(StrictModel):

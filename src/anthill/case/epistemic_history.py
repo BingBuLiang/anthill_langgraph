@@ -7,15 +7,13 @@ from typing import Literal
 from pydantic import Field
 
 from anthill.case.sqlite_store import DomainTransaction
-from anthill.contracts.communication import CommunicationSourceProof
+from anthill.communication.messages import CommunicationSourceProof
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import TaskContract
 from anthill.contracts.context_pack import ContextEpochs, KnowledgeSlice
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.goals import (
-    VerificationAssignment,
-    VerificationReport,
-)
+from anthill.contracts.verification import VerificationAssignment
+from anthill.communication.messages import VerificationReport
 from anthill.knowledge.skills import SkillSessionState
 
 EPISTEMIC_SCHEMA_VERSION = 6
@@ -65,7 +63,7 @@ class EpistemicCommit(StrictModel):
         case_id = assignment.granted_scope.case_id
         if tx.get(case_id).task != self.task:
             raise ContractViolation("EPISTEMIC_TASK_CHANGED")
-        from anthill.case.orchestration.report_admission import (
+        from anthill.communication.delivery import (
             matches_assignment, verification_request, native_report_action, report_assignment_started,
         )
 

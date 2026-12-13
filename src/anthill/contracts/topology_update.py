@@ -16,7 +16,7 @@ from pydantic import (
 )
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.goals import ProposalText
+from anthill.contracts.verification import ProposalText
 
 class TopologyRemoval(StrictModel):
     ref: ProposalText

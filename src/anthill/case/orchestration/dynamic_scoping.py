@@ -15,7 +15,7 @@ from anthill.host.loop import run_agent_turns, invoke_native
 from anthill.host.session import RoleSession
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.references import ReferenceIssue
-from anthill.contracts.communication import ScopingRequestPayload
+from anthill.communication.messages import ScopingRequestPayload
 from anthill.contracts.context_pack import ContextPack, EpochMatch
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.host.budget import wire_balance

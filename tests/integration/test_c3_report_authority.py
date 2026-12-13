@@ -14,8 +14,8 @@ from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.host.policy import HostPolicy
-from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
-from anthill.contracts.communication import AgentEndpoint, CommunicationAction, communication_message_id
+from anthill.communication.delivery import committed_report, report_delivery_record_matches
+from anthill.communication.messages import AgentEndpoint, CommunicationAction, communication_message_id
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import OutputSpec
 from anthill.contracts.context_pack import ContextEpochs

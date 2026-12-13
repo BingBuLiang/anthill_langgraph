@@ -5,12 +5,8 @@ from hashlib import sha256
 from json import dumps
 
 from anthill.case.orchestration.cognition import evidence_pin, topology_ref
-from anthill.case.orchestration.report_admission import (
-    delivered_report_refs,
-    report_fingerprint,
-    report_is_current,
-    require_independent_reports,
-)
+from anthill.case.orchestration.report_admission import report_is_current, require_independent_reports
+from anthill.communication.delivery import delivered_report_refs, report_fingerprint
 from anthill.case.policies.fault_targets import (
     ensure_decision_fault_target,
     ensure_hypothesis_fault_targets,
@@ -32,7 +28,7 @@ from anthill.contracts.enums import EvidenceOrigin, ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.contracts.goals import VerificationReport
+from anthill.communication.messages import VerificationReport
 from anthill.contracts.network import STATIC_REPLAY_CONFIGURATION
 from anthill.contracts.observations import ObservationRecord
 from anthill.diagnosis.general_diagnosis.supervisor import (

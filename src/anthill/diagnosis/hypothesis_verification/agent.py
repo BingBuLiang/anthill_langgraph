@@ -9,7 +9,7 @@ from pydantic_core import to_jsonable_python
 
 from anthill.host.loop import run_agent_turns
 from anthill.host.session import RoleSession
-from anthill.case.orchestration.report_admission import report_fingerprint
+from anthill.communication.delivery import report_fingerprint
 from anthill.host.verification_host import VerificationHost
 from anthill.contracts.context_pack import ReadFeedback
 from anthill.contracts.enums import ObservationStatus
@@ -21,7 +21,7 @@ from anthill.contracts.errors import (
 )
 from anthill.contracts.evidence import Coverage
 from anthill.contracts.evidence_access import EvidenceAction
-from anthill.contracts.goals import (
+from anthill.contracts.verification import (
     InspectEvidenceAction,
     LoadSkillAction,
     ReadCliAction,
@@ -30,8 +30,8 @@ from anthill.contracts.goals import (
     RequestDiscoveryAction,
     VerificationAssignment,
     VerificationReferenceIssue,
-    VerificationReport,
 )
+from anthill.communication.messages import VerificationReport
 from anthill.contracts.cognition import SubmitClaims
 from anthill.contracts.scoping import ScopingResult
 from anthill.host.exceptions import ModelCallFailed

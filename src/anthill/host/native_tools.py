@@ -18,7 +18,7 @@ from anthill.contracts.cognition import (
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence_access import EvidenceAction, QueryTopologyAction
-from anthill.contracts.goals import InspectEvidenceAction
+from anthill.contracts.verification import InspectEvidenceAction
 from anthill.contracts.network import READ_CLI
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.validation import schema_issue, validation_detail

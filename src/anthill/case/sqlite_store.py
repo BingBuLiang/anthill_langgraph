@@ -26,17 +26,13 @@ from anthill.case.inventory import AttestedInventory
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.sqlite_schema import SCHEMA, SCHEMA_VERSION
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.communication import (
+from anthill.communication.messages import (
     AgentEndpoint,
     CommunicationAction,
     CommunicationEnvelope,
-    ReportEnvelope,
-    RequestEnvelope,
-    VerificationReportPayload,
-    VerificationRequestPayload,
     communication_message_id,
-    root_task_ref,
 )
+from anthill.communication.protocol import validate_communication
 from anthill.contracts.enums import BudgetResource, CaseStatus, DiagnosisDecision
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
@@ -657,49 +653,9 @@ class DomainTransaction:
             return saved
         case = self.get(case_id)
         scope = self.scope(case_id)
-        if envelope.task_ref != root_task_ref(case_id, case.task.revision):
-            raise ContractViolation("COMMUNICATION_TASK_MISMATCH")
-        if (
-            case.status is not CaseStatus.RUNNING
-            or case.revision != envelope.case_revision
-            or scope.revision != envelope.scope_revision
-            or scope.task_contract_revision != case.task.revision
-        ):
-            raise ContractViolation("COMMUNICATION_ACCEPTANCE_CONTEXT_CHANGED")
-        if isinstance(envelope, RequestEnvelope) and envelope.sender.role == "diagnosis.verifier":
-            assert envelope.correlation_ref is not None
-            parent = self.communication(case_id, envelope.correlation_ref, receiver=envelope.sender)
-            if (
-                not isinstance(parent, RequestEnvelope)
-                or not isinstance(parent.payload, VerificationRequestPayload)
-                or parent.task_ref != envelope.task_ref
-                or not any(
-                    event["kind"] == "verification_assignment"
-                    and isinstance(event["payload"], dict)
-                    and event["payload"].get("request_ref") == parent.message_id
-                    for event in self.diagnosis_events(case_id)
-                )
-            ):
-                raise ContractViolation("COMMUNICATION_PARENT_REQUEST_MISMATCH")
-        if isinstance(envelope, ReportEnvelope):
-            request = self.communication(case_id, envelope.correlation_ref, receiver=envelope.sender)
-            if (
-                not isinstance(request, RequestEnvelope)
-                or request.sender != envelope.receiver
-                or request.task_ref != envelope.task_ref
-                or request.payload.kind != envelope.payload.kind
-            ):
-                raise ContractViolation("COMMUNICATION_REQUEST_MISMATCH")
-            if isinstance(envelope.payload, VerificationReportPayload):
-                assert isinstance(request.payload, VerificationRequestPayload)
-                if envelope.payload.request_ref != request.message_id or not any(
-                    event["kind"] == "verification_assignment"
-                    and isinstance(event["payload"], dict)
-                    and event["payload"].get("request_ref") == request.message_id
-                    and event["payload"].get("assignment_ref") == envelope.payload.assignment_ref
-                    for event in self.diagnosis_events(case_id)
-                ):
-                    raise ContractViolation("COMMUNICATION_VERIFICATION_GOAL_MISMATCH")
+        validate_communication(
+            envelope, case, scope, lookup=self.communication, events=lambda: self.diagnosis_events(case_id),
+        )
         self._db.execute(
             """INSERT INTO communication_envelopes (
                 case_id, message_id, primitive, sender_role, receiver_role,

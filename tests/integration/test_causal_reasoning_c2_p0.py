@@ -22,7 +22,7 @@ from test_p3_s5_verification import s5 as s5
 from test_p3_s5_verification import sdk_role, working_windows
 
 from anthill.case.sqlite_schema import SCHEMA_VERSION
-from anthill.case.orchestration.report_admission import project_report_audit_events
+from anthill.communication.delivery import project_report_audit_events
 from anthill.case.diagnosis_trace import runtime_source_identity
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.ctbench.sdk_audit import archive_sdk_http
@@ -251,7 +251,7 @@ async def test_c2_p0_real_host(s5, tmp_path, slot, arm):
     [delivery] = rows("verification_report_delivered")
     feedback = p["feedback"]
     assignment = rows("verification_assignment")[0]
-    from anthill.contracts.communication import AgentEndpoint
+    from anthill.communication.messages import AgentEndpoint
     db = SQLiteDomainStore(directory / "state.sqlite3", read_only=True)
     with db.transaction(write=False) as tx:
         [case_id] = tx.case_ids()

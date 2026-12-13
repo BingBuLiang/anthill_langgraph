@@ -10,7 +10,7 @@ from native_tool_fixture import stored_material
 import pytest
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
+from anthill.communication.delivery import committed_report, report_delivery_record_matches
 from anthill.case.sqlite_store import SQLiteDomainStore
 import test_p3_s5_verification as s5_support
 from test_p3_s5_verification import events, recover, working_windows

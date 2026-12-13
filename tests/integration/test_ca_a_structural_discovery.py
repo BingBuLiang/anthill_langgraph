@@ -610,7 +610,7 @@ async def test_hva_replay_command_discovery_respects_authority_not_focus(s5, tmp
     result, store = await s5.run(fixture, tmp_path / "catalog-hva", offline_hva=hva)
     assert phases == [1, 2, 3, 4]
     assert not runtime.events(result, "verification_read")
-    from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
+    from anthill.communication.delivery import committed_report, report_delivery_record_matches
     with store.transaction(write=False) as tx:
         events = tx.diagnosis_events(result.case_id)
         [pointer] = [row["payload"] for row in events if row["kind"] == "verification_report"]

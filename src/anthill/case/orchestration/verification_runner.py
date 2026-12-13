@@ -39,14 +39,9 @@ from anthill.case.orchestration.cognition import (
     cognition_view, commit_cognition, evidence_pin, note_cognition_delivery,
     topology_ref,
 )
-from anthill.case.orchestration.report_admission import (
-    applicable_reports,
-    committed_report,
-    report_ref,
-    require_report_disclosure_sources,
-    report_wire,
-)
-from anthill.contracts.communication import (
+from anthill.case.orchestration.report_admission import applicable_reports, require_report_disclosure_sources
+from anthill.communication.delivery import committed_report, report_ref, report_wire
+from anthill.communication.messages import (
     AgentEndpoint, CommunicationAction, CommunicationSourceProof, ReportEnvelope, RequestEnvelope,
     VerificationReportPayload, VerificationRequestPayload, communication_message_id,
 )
@@ -83,7 +78,7 @@ from anthill.contracts.evidence_access import (
     ReadEvidenceAction,
     SearchEvidenceAction,
 )
-from anthill.contracts.goals import (
+from anthill.contracts.verification import (
     ReportVerification,
     InspectEvidenceAction,
     LoadSkillAction,
@@ -91,8 +86,8 @@ from anthill.contracts.goals import (
     ReadNetworkAction,
     VerificationAssignment,
     VerificationReferenceIssue,
-    VerificationReport,
 )
+from anthill.communication.messages import VerificationReport
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord, OutputStream, observation_fresh
 from anthill.contracts.paths import PathQuery, PathResult

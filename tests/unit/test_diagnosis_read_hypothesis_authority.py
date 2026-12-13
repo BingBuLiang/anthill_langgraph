@@ -16,7 +16,7 @@ from anthill.contracts.cognition import BoundRef, CognitionCommit, Hypothesis, P
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded
-from anthill.contracts.goals import VerificationTargetBinding
+from anthill.communication.messages import VerificationTargetBinding
 
 
 @pytest.mark.parametrize("variant", ("cli", "structured"))

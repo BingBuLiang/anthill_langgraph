@@ -7,7 +7,7 @@ from typing import Protocol
 
 from pydantic import JsonValue
 
-from anthill.contracts.communication import CommunicationAction, communication_message_id
+from anthill.communication.messages import CommunicationAction, communication_message_id
 from anthill.host.session import RoleSession
 from anthill.host.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
@@ -27,7 +27,7 @@ from anthill.case.policies.fault_targets import fault_search_targets
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
-from anthill.contracts.communication import AgentEndpoint, AgentRole, CommunicationSourceProof, RequestEnvelope
+from anthill.communication.messages import AgentEndpoint, AgentRole, CommunicationSourceProof, RequestEnvelope
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextEpochs,
@@ -51,7 +51,7 @@ from anthill.contracts.evidence_access import (
     EvidenceAction,
 )
 from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.goals import (
+from anthill.communication.messages import (
     VerificationReport,
 )
 from anthill.contracts.network import ReadRequest

@@ -24,7 +24,7 @@ from anthill.contracts.enums import (
     CaseStatus,
 )
 from anthill.contracts.errors import PermissionDenied
-from anthill.contracts.goals import (
+from anthill.communication.messages import (
     VerificationRequestPayload,
     VerificationPurpose,
 )

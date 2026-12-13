@@ -8,7 +8,7 @@ import pytest
 import test_runtime_p01 as runtime_fixture
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.contracts.communication import AgentEndpoint
+from anthill.communication.messages import AgentEndpoint
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI
 from anthill.infrastructure.agent_backends import model_debug

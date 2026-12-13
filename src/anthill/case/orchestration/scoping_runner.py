@@ -40,7 +40,7 @@ from anthill.host.verification_host import VerificationHost
 from anthill.case.references import ReferenceIssue, canonical_ref, resolve_evidence, topology_version
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.communication import (
+from anthill.communication.messages import (
     CommunicationSourceProof,
     AgentEndpoint, CommunicationAction, HandoffEnvelope, ReportEnvelope, RequestEnvelope,
     ContextStatement, NonBlank, ScopingHandoffPayload, ScopingReportPayload, ScopingRequestPayload,
@@ -70,7 +70,7 @@ from anthill.contracts.errors import (
     PermissionDenied,
     UnsupportedCapability,
 )
-from anthill.contracts.goals import RequestDiscoveryAction, VerificationAssignment
+from anthill.contracts.verification import RequestDiscoveryAction, VerificationAssignment
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.contracts.paths import PathQuery, PathResult

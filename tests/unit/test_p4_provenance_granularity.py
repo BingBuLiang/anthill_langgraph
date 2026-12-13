@@ -37,7 +37,7 @@ from anthill.contracts.enums import (
     NegativeProofStatus,
     ObservationStatus,
 )
-from anthill.contracts.goals import VerificationRequestPayload
+from anthill.communication.messages import VerificationRequestPayload
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.evidence.interpreter import ObservationInterpreter

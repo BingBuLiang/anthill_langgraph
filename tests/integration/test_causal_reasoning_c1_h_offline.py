@@ -29,7 +29,7 @@ from test_p3_s5_verification import events, sdk_role, working_windows
 from test_p3_s5_verification import s5 as s5
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.orchestration.report_admission import committed_report
+from anthill.communication.delivery import committed_report
 from anthill.case.diagnosis_trace import runtime_source_identity
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.cognition import CognitionCommit

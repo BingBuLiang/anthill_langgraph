@@ -18,12 +18,9 @@ from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
 
 from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration import turn_admission
-from anthill.case.orchestration.report_admission import (
-    committed_report,
-    report_delivery_record_matches,
-    require_independent_reports,
-)
-from anthill.contracts.communication import AgentEndpoint, ReportEnvelope
+from anthill.case.orchestration.report_admission import require_independent_reports
+from anthill.communication.delivery import committed_report, report_delivery_record_matches
+from anthill.communication.messages import AgentEndpoint, ReportEnvelope
 from anthill.contracts.errors import ContractViolation
 
 ENTRY = "route-map FROM-ISP deny 5"

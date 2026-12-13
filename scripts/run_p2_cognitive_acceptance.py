@@ -31,10 +31,10 @@ from run_ctbench import _diagnose
 from anthill.workbench.projection import material_ranges
 from anthill.case.diagnosis_trace import runtime_source_identity
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.case.orchestration.report_admission import project_report_audit_events, report_wire
+from anthill.communication.delivery import project_report_audit_events, report_wire
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
-from anthill.contracts.goals import VerificationReport
+from anthill.communication.messages import VerificationReport
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.sdk_audit import archive_sdk_http
 from anthill.ctbench.session import CTBenchEnvironment

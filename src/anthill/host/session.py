@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from json import JSONDecodeError, loads
 
-from anthill.contracts.communication import CommunicationEnvelope
+from anthill.communication.messages import CommunicationEnvelope
 from anthill.contracts.errors import ContractViolation
 
 

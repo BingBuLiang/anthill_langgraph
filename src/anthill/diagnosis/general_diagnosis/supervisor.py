@@ -12,10 +12,10 @@ from pydantic import Field, JsonValue, model_validator
 from pydantic_core import PydanticCustomError, to_json
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.contracts.communication import CommunicationAction
+from anthill.communication.messages import CommunicationAction
 from anthill.host.loop import run_agent_turns, invoke_native
 from anthill.host.session import RoleSession
-from anthill.case.orchestration.report_admission import report_matches_delivery, report_wire
+from anthill.communication.delivery import report_matches_delivery, report_wire
 from anthill.contracts.scoping import ScopingResult
 from anthill.contracts.base import StrictModel
 from anthill.contracts.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
@@ -37,11 +37,8 @@ from anthill.contracts.diagnosis import (
 from anthill.contracts.enums import DiagnosisDecision, NextAction
 from anthill.contracts.errors import BudgetExceeded
 from anthill.contracts.evidence_access import EvidenceAction
-from anthill.contracts.goals import (
-    ProposalText,
-    ScopingProposal,
-    VerificationReport,
-)
+from anthill.contracts.verification import ProposalText, ScopingProposal
+from anthill.communication.messages import VerificationReport
 from anthill.contracts.scopes import (
     InvestigationTarget,
     ScopeExpansionRequest,

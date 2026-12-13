@@ -2,7 +2,7 @@
 
 import json
 
-from anthill.contracts.goals import ReportVerification
+from anthill.contracts.verification import ReportVerification
 from anthill.infrastructure.agent_backends import model_debug
 from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArchive
 

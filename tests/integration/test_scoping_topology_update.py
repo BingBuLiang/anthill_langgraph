@@ -16,7 +16,7 @@ from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.communication import AgentEndpoint
+from anthill.communication.messages import AgentEndpoint
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.client import CTBenchClient, HTTPReply

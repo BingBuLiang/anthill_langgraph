@@ -980,7 +980,7 @@ async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
     tmp_path, monkeypatch, fake_docker, corrupt_at_ack, repeat_unchanged,
 ) -> None:
     """A stale source fails closed; new actions can ask the same question with or without new material."""
-    from anthill.contracts.communication import AgentEndpoint, RequestEnvelope, ReportEnvelope
+    from anthill.communication.messages import AgentEndpoint, RequestEnvelope, ReportEnvelope
 
     from anthill.case.application import DEFAULT_QUOTAS
 

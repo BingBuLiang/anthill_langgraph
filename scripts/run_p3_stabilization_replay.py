@@ -18,7 +18,7 @@ from anthill.workbench.projection import material_ranges
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.case.orchestration.report_admission import delivered_report_refs
+from anthill.communication.delivery import delivered_report_refs
 from anthill.case.sqlite_schema import SCHEMA_VERSION
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord

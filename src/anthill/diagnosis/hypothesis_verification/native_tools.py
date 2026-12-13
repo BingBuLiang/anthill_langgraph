@@ -5,7 +5,7 @@ from collections.abc import Collection
 
 from anthill.contracts.cognition import SubmitClaims
 from anthill.contracts.diagnosis import CliReadProposal
-from anthill.contracts.goals import (
+from anthill.contracts.verification import (
     InspectEvidenceAction,
     LoadSkillAction,
     ReadCliAction,

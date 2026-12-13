@@ -10,9 +10,9 @@ from hashlib import sha256
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.contracts.communication import AgentEndpoint, RequestEnvelope, communication_message_id, root_task_ref
+from anthill.communication.messages import AgentEndpoint, RequestEnvelope, communication_message_id, root_task_ref
 from anthill.contracts.scopes import InvestigationTarget
-from anthill.contracts.goals import VerificationPurpose
+from anthill.communication.messages import VerificationPurpose
 from anthill.case.orchestration.cognition import (
     CognitionUpdate, commit_cognition, note_cognition_delivery,
 )
@@ -36,12 +36,15 @@ from anthill.case.orchestration.read_coordinator import (
 )
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.host.budget import protected_resources, wire_balance
-from anthill.case.orchestration.report_admission import (
-    delivered_report_refs, report_delivery_digest, report_matches_delivery, require_independent_reports,
+from anthill.case.orchestration.report_admission import require_independent_reports
+from anthill.communication.delivery import (
+    delivered_report_refs,
+    report_delivery_digest,
+    report_matches_delivery,
 )
 from anthill.case.references import ReferenceIssue, canonical_ref, note_topology_delivery
 from anthill.case.sqlite_store import DomainTransaction
-from anthill.contracts.communication import CommunicationAction
+from anthill.communication.messages import CommunicationAction
 from anthill.contracts.case import SymptomType
 from anthill.contracts.cognition import BoundRef, Producer
 from anthill.contracts.context_pack import (
@@ -64,7 +67,7 @@ from anthill.contracts.errors import (
     PermissionDenied,
     UnsupportedCapability,
 )
-from anthill.contracts.goals import (
+from anthill.communication.messages import (
     VerificationRequestPayload,
     VerificationTargetBinding,
 )

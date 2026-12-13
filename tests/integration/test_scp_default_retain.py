@@ -7,7 +7,7 @@ from pathlib import Path
 from native_tool_fixture import stored_material
 import pytest
 from anthill.workbench.projection import material_ranges
-from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
+from anthill.communication.delivery import committed_report, report_delivery_record_matches
 from test_causal_reasoning_c1_h_offline import LOCAL, make_fixture, run_offline
 from test_causal_reasoning_e0_worlds import GAP, MATERIAL, RIB, TABLE
 from test_p3_s5_verification import events, sdk_role, working_windows

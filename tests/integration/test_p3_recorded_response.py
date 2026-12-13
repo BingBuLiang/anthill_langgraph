@@ -18,6 +18,7 @@ from anthill.host.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
 from anthill.case.evidence_access import EvidenceAccess, Receipt
 from anthill.case.orchestration import report_admission
+from anthill.communication.delivery import committed_report
 from anthill.case.orchestration.cognition import evidence_pin, note_cognition_delivery
 from anthill.case.orchestration.decision_admission import admit_response, evidence_version
 from anthill.reasoning.epistemic_state import EpistemicState
@@ -29,7 +30,7 @@ from anthill.contracts.case import OutputSpec
 from anthill.contracts.cognition import CognitionCommit
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import CaseStatus
-from anthill.contracts.goals import VerificationReport
+from anthill.communication.messages import VerificationReport
 from anthill.diagnosis.general_diagnosis.native_tools import (
     diagnosis_native_action,
     diagnosis_native_tools,
@@ -416,7 +417,7 @@ async def test_recorded_response_uses_confirmed_historical_scope(
             # v13 never issued a formal v16 envelope. An authentic and once
             # delivered historic body is not an alternate RCA authority.
             with pytest.raises(report_admission.ContractViolation, match="VERIFICATION_REPORT_ENVELOPE_MISMATCH"):
-                report_admission.committed_report(tx, case_id, report_event["payload"])
+                committed_report(tx, case_id, report_event["payload"])
             assert not report_admission.report_disclosable(session, report, material)
             assert report_admission.independent_report_gate(
                 session, report.target_ref, material, tx=tx,

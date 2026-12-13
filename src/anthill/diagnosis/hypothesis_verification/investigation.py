@@ -1,7 +1,7 @@
 """Assignment-local observations for audit and model feedback."""
 
 
-from anthill.contracts.goals import (
+from anthill.contracts.verification import (
     InspectEvidenceAction,
     InvestigationFeedback,
     InvestigationProgress,

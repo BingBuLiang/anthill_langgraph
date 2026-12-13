@@ -7,7 +7,7 @@ from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.orchestration.report_admission import committed_report
+from anthill.communication.delivery import committed_report
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.orchestration import turn_admission, verification_runner
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector

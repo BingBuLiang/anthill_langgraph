@@ -13,7 +13,7 @@ from pydantic import JsonValue
 from pydantic_core import to_json
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.contracts.communication import ReportEnvelope, VerificationReportPayload
+from anthill.communication.messages import ReportEnvelope, VerificationReportPayload
 from anthill.host.loop import invoke_native
 from anthill.host.session import RoleSession
 from anthill.case.references import ReferenceIssue
@@ -26,7 +26,7 @@ from anthill.contracts.errors import (
     PermissionDenied,
     UnsupportedCapability,
 )
-from anthill.contracts.goals import (
+from anthill.contracts.verification import (
     MAX_REPORT_RATIONALE_LENGTH,
     InspectEvidenceAction,
     InvestigationProgress,
@@ -34,10 +34,9 @@ from anthill.contracts.goals import (
     ReportVerification,
     VerificationAction,
     VerificationAssignment,
-    VerificationRequestPayload,
     VerificationReferenceIssue,
-    VerificationReport,
 )
+from anthill.communication.messages import VerificationRequestPayload, VerificationReport
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import (
     project_workbench,

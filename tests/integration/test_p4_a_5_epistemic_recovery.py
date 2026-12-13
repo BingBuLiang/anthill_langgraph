@@ -193,7 +193,7 @@ async def test_four_states_flow_to_gda_without_auto_stop_and_survive_sqlite_reco
         (row["kind"], row["payload"]) for row in result.diagnosis_trace
         if row["kind"] in {"diagnosis_turn_rejected", "verification_report"}
     ]
-    from anthill.contracts.goals import VerificationReport
+    from anthill.communication.messages import VerificationReport
 
     report = VerificationReport.model_validate(next(
         row["payload"] for row in result.diagnosis_trace if row["kind"] == "verification_report"

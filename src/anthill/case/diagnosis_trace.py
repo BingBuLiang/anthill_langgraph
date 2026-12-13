@@ -328,7 +328,7 @@ def recover_diagnosis_trace(
         elif status is not None and isinstance(reason, str):
             rendered = render_diagnosis_stop(status, reason)
         projection = project(tx, case, events) if case is not None and project else None
-        from anthill.case.orchestration.report_admission import project_report_audit_events
+        from anthill.communication.delivery import project_report_audit_events
 
         projected_events = project_report_audit_events(tx, case_id, events)
         current_fields: dict[str, JsonValue] = {}

@@ -45,7 +45,7 @@ from anthill.contracts.errors import (
     CliCommandDenied,
     ContractViolation,
 )
-from anthill.contracts.goals import (
+from anthill.contracts.verification import (
     VerificationAssignment,
 )
 from anthill.contracts.network import READ_CLI, ReadRequest

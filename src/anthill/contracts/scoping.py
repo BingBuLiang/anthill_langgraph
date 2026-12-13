@@ -7,7 +7,7 @@ from pydantic import Field, JsonValue, RootModel, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.communication import ScopingHandoffPayload, ScopingReportPayload
+from anthill.communication.messages import ScopingHandoffPayload, ScopingReportPayload
 from anthill.contracts.relations import (
     RELATION_SPECS,
     OpenTopologyRelation,
@@ -22,7 +22,7 @@ from anthill.contracts.evidence_access import (
     ReadEvidenceAction,
     SearchEvidenceAction,
 )
-from anthill.contracts.goals import ProposalText
+from anthill.contracts.verification import ProposalText
 from anthill.contracts.network import ReadScope
 from anthill.contracts.relations import RelationOrigin
 from anthill.contracts.relations import PremiseStatus as PremiseStatus

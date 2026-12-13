@@ -17,9 +17,18 @@ from anthill.reasoning.epistemic_state import (
     EpistemicState,
 )
 from anthill.case.orchestration.report_admission import (
-    committed_report, hypothesis_report_pin, independent_report_gate, matches_assignment, verification_request, native_report_action,
+    hypothesis_report_pin,
+    independent_report_gate,
+    report_audit,
+    report_is_current,
+)
+from anthill.communication.delivery import (
+    committed_report,
+    matches_assignment,
+    verification_request,
+    native_report_action,
     report_assignment_started,
-    report_audit, report_is_current, report_delivery_record_matches,
+    report_delivery_record_matches,
 )
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.host.policy import HostPolicy
@@ -29,7 +38,7 @@ from anthill.contracts.cognition import CognitionCommit
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
-from anthill.contracts.goals import VerificationReport
+from anthill.communication.messages import VerificationReport
 from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import observation_fresh
 from anthill.evidence.interpreter import RAW_CLI_PARSER_VERSION

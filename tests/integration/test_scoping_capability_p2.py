@@ -283,7 +283,7 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
     with sqlite3.connect(store.path) as db:
         assert db.execute("select count(*) from communication_envelopes").fetchone() == (int(consume),)
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-        from anthill.contracts.communication import AgentEndpoint
+        from anthill.communication.messages import AgentEndpoint
         from anthill.contracts.scoping import ScopingResult
         from pydantic import ValidationError
 

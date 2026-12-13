@@ -13,11 +13,8 @@ from anthill.case.context_pack import ContextPack
 from anthill.host.grants import issue_verification_assignment
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import BudgetResource, NegativeProofStatus
-from anthill.contracts.goals import (
-    VerificationAction,
-    VerificationAssignment,
-    VerificationRequestPayload,
-)
+from anthill.contracts.verification import VerificationAction, VerificationAssignment
+from anthill.communication.messages import VerificationRequestPayload
 from anthill.contracts.network import ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.host.exceptions import ModelCallFailed

@@ -14,7 +14,8 @@ from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded
-from anthill.contracts.goals import VerificationAssignment, VerificationRequestPayload
+from anthill.contracts.verification import VerificationAssignment
+from anthill.communication.messages import VerificationRequestPayload
 from anthill.contracts.network import READ_CLI
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from test_p3_s5_verification import working_windows

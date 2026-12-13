@@ -13,12 +13,8 @@ from anthill.contracts.errors import (
     ContractViolation,
     PermissionDenied,
 )
-from anthill.contracts.goals import (
-    LocalBudgetGrant,
-    ResourceQuota,
-    VerificationAssignment,
-    VerificationRequestPayload,
-)
+from anthill.contracts.verification import LocalBudgetGrant, ResourceQuota, VerificationAssignment
+from anthill.communication.messages import VerificationRequestPayload
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.network.capabilities import READ_DEVICE_CONFIG
 

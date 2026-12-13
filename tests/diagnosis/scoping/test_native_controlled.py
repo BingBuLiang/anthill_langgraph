@@ -30,7 +30,7 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.evidence import Coverage, VersionAnchor
 from anthill.contracts.scopes import ScopeReadiness
-from anthill.contracts.communication import ScopingRequestPayload
+from anthill.communication.messages import ScopingRequestPayload
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 
 OP = "READ_BGP_PEER_STATUS"

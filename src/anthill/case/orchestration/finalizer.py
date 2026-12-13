@@ -6,8 +6,11 @@ from pydantic import JsonValue
 
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.report_admission import (
-    delivered_report_refs, independent_report_gate, report_audit, report_is_current,
+    independent_report_gate,
+    report_audit,
+    report_is_current,
 )
+from anthill.communication.delivery import delivered_report_refs
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.presentation import render_diagnosis_result, render_diagnosis_stop
 from anthill.case.sqlite_store import DomainTransaction
@@ -122,7 +125,7 @@ def finalize_diagnosis(
         termination["audit_error"] = f"{type(exc).__name__}: {exc}"
     audit_events = tuple(session.trace.events)
     if session.store is not None:
-        from anthill.case.orchestration.report_admission import project_report_audit_events
+        from anthill.communication.delivery import project_report_audit_events
 
         with session.store.transaction(write=False) as tx:
             audit_events = project_report_audit_events(tx, session.case.case_id, audit_events)

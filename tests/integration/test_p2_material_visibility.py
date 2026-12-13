@@ -14,8 +14,8 @@ from anthill.workbench.projection import material_ranges
 from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.enums import BudgetResource, CaseStatus
-from anthill.case.orchestration.report_admission import project_report_audit_events
-from anthill.contracts.goals import VerificationReport
+from anthill.communication.delivery import project_report_audit_events
+from anthill.communication.messages import VerificationReport
 from anthill.contracts.network import READ_CLI
 from anthill.network.containerlab import Capture, DockerExecTransport
 

@@ -12,7 +12,7 @@ from time import monotonic
 from dotenv import dotenv_values
 import httpx
 
-from anthill.contracts.communication import ContextStatement, ScopingHandoffPayload, UnresolvedPremise
+from anthill.communication.messages import ContextStatement, ScopingHandoffPayload, UnresolvedPremise
 from anthill.diagnosis.scoping.native_tools import ScopingToolAvailability, scoping_native_tools
 
 ROOT = Path.cwd()
