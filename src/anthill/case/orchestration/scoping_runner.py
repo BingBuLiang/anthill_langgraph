@@ -35,7 +35,7 @@ from anthill.case.orchestration.read_coordinator import (
     _complete_stdout_digest,
 )
 from anthill.host.diagnosis_session import DiagnosisSession
-from anthill.case.orchestration.topology_update import commit_topology_removals
+from anthill.host.topology_commit import commit_topology_removals
 from anthill.network.selectors import observation_target
 from anthill.host.verification_host import VerificationHost
 from anthill.evidence.references import ReferenceIssue, resolve_evidence

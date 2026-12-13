@@ -1,5 +1,6 @@
 """Verify a topology source against the authorized capture and current epochs."""
 
+import re
 from collections.abc import Callable, Collection
 from hashlib import sha256
 
@@ -228,3 +229,115 @@ def recheck_assertion_basis(
         for ref, selected in windows.items():
             if access.scoping_assertion_windows((ref,), material_cache, recheck_only=True) != selected:
                 raise ContractViolation("STRUCTURAL_SOURCE_CHANGED")
+
+
+def removal_basis(
+    refs: Collection[str], field: str, *, access, observed: dict[str, ObservationRecord],
+    evidence: dict[str, EvidenceRecord], lookup: Callable[[str], EvidenceRecord | None],
+    topology_sources: Callable[[str], str | None] | None, delivered_evidence: Collection[str],
+    permits: Callable[[ObservationRecord], bool], devices: frozenset[str],
+    current: Callable[[ObservationRecord | None], bool],
+) -> dict[str, tuple[str, ...]]:
+    """Resolve every proposed source to the actual delivered material and its observation roots."""
+    material_roots: dict[str, tuple[str, ...]] = {}
+
+    def delivered(ref: str, field: str) -> None:
+        record = evidence.get(ref)
+        if record is not None and record.fact.get("kind") != "raw_cli":
+            roots = tuple(sorted(source_observation_ids((record,))))
+            if not roots or any(
+                (row := observed.get(root)) is None or not permits(row) or row.device.upper() not in devices
+                for root in roots
+            ):
+                raise PermissionDenied(f"TOPOLOGY_SOURCE_UNAVAILABLE at {field}: outside current authorization")
+            if not all(current(observed.get(root)) for root in roots):
+                raise ContractViolation(f"TOPOLOGY_SOURCE_UNAVAILABLE at {field}: stale or inapplicable source")
+            if ref not in delivered_evidence:
+                raise ContractViolation(
+                    f"TOPOLOGY_SOURCE_UNAVAILABLE at {field}: source metadata is not a delivered fact. "
+                    "Use a displayed fact from evidence_summary or inspect authorized evidence."
+                )
+            if record.fact.get("stdout_digest") is not None and (
+                topology_sources is None or topology_sources(ref) != record.observation_id
+            ):
+                raise ContractViolation(f"TOPOLOGY_SOURCE_UNAVAILABLE at {field}: archive or scope no longer matches")
+            if (digest := record.fact.get("archive_digest")) is not None and (
+                not isinstance(digest, str) or access is None or not access.projection_is_current(record)
+                or not access.permits_topology_window(record.observation_id, digest)
+            ):
+                raise ContractViolation(f"TOPOLOGY_SOURCE_UNAVAILABLE at {field}")
+            material_roots[ref] = roots
+            return
+        if ref.startswith("ev:") and lookup(ref) is not None and record is None:
+            raise ContractViolation(f"TOPOLOGY_SOURCE_UNAVAILABLE at {field}: evidence is invalidated")
+        if access is not None and ref.startswith("span:"):
+            span, row = access.resolve_span(ref, field, delivered=True)
+            if current(row) and access.permits_topology_window(row.observation_id, span.blob_digest):
+                material_roots[ref] = (row.observation_id,)
+                return
+        if re.fullmatch(r"(?:[0-9a-f]{32}|[0-9a-f]{64})", ref):
+            ref = f"receipt:{ref}"
+        if ref.startswith("receipt:") and not re.fullmatch(r"receipt:(?:[0-9a-f]{32}|[0-9a-f]{64})", ref):
+            raise ContractViolation(f"TOPOLOGY_SOURCE_UNAVAILABLE at {field}: malformed Receipt. Copy source_ref.")
+        if access is not None and ref.startswith(("receipt:", "obs:")):
+            refs = access.delivered_answer_receipts(ref)
+            if ref.startswith("obs:") and len(refs) > 1:
+                raise ContractViolation(f"TOPOLOGY_SOURCE_WINDOW_AMBIGUOUS at {field}")
+            for confirmed in refs:
+                receipt = access.confirmed_stdout_receipt(confirmed)
+                if receipt is None or not current(observed.get(receipt.observation_id)):
+                    raise ContractViolation(f"TOPOLOGY_SOURCE_UNAVAILABLE at {field}: stale or outside authorization")
+                if topology_sources is None or topology_sources(confirmed) != receipt.observation_id:
+                    raise ContractViolation(f"TOPOLOGY_SOURCE_UNAVAILABLE at {field}: archive no longer matches")
+                material_roots[confirmed] = (receipt.observation_id,)
+            if refs:
+                return
+            detail = access.topology_receipt_problem(ref) if ref.startswith("receipt:") else (
+                "No eligible window was delivered for the observation. Use a delivered source_ref."
+            )
+            raise ContractViolation(f"TOPOLOGY_SOURCE_UNAVAILABLE at {field}: {detail}")
+        raise ContractViolation(
+            f"TOPOLOGY_SOURCE_UNAVAILABLE at {field}: use a delivered fact ID, source_ref or retained span."
+        )
+
+    if not refs:
+        raise ContractViolation(f"TOPOLOGY_SOURCE_REQUIRED at {field}: supply a non-empty applicable basis")
+    for index, ref in enumerate(refs):
+        delivered(ref, f"{field}.basis_refs[{index}]")
+    return material_roots
+
+
+def require_removal_coverage(
+    material_roots: dict[str, tuple[str, ...]], field: str, *,
+    evidence: dict[str, EvidenceRecord], observed: dict[str, ObservationRecord],
+    stdout_coverage: Callable | None,
+) -> None:
+    """A partial fact or any undelivered stdout hole cannot support a retraction."""
+    for material_ref in sorted(material_roots):
+        record = evidence.get(material_ref)
+        if record is not None and record.fact.get("kind") == VRP_TOPOLOGY_FACT:
+            raise ContractViolation(f"TOPOLOGY_REMOVAL_REQUIRES_COMPLETE_MATERIAL at {field}")
+        for root in material_roots[material_ref]:
+            observation = observed[root]
+            stdout = next((ref for ref in observation.raw_output_refs if ref.stream == "stdout"), None)
+            if observation.truncated or (stdout and (stdout.truncated or not stdout.capture_complete)):
+                raise ContractViolation(f"TOPOLOGY_REMOVAL_REQUIRES_COMPLETE_MATERIAL at {field}")
+            if stdout and not material_ref.startswith("ev:"):
+                coverage = stdout_coverage(root, expected_digest=stdout.digest) if stdout_coverage else None
+                if coverage is None or coverage["unread_ranges"]:
+                    raise ContractViolation(f"TOPOLOGY_REMOVAL_REQUIRES_DELIVERED_COVERAGE at {field}")
+
+
+def recheck_removal_basis(
+    tx: DomainTransaction, case_id: str, *, material_roots: dict[str, tuple[str, ...]],
+    observed: dict[str, ObservationRecord], topology_sources: Callable[[str], str | None] | None,
+) -> None:
+    for ref, roots in material_roots.items():
+        if tx.invalidations(case_id, ref):
+            raise ContractViolation("TOPOLOGY_SOURCE_CHANGED")
+        if any(tx.observation(case_id, root) != observed[root] for root in roots):
+            raise ContractViolation("TOPOLOGY_SOURCE_CHANGED")
+        if ref.startswith(("span:", "receipt:")) and (
+            topology_sources is None or not topology_sources(ref)
+        ):
+            raise ContractViolation("TOPOLOGY_SOURCE_CHANGED")

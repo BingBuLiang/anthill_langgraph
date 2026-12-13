@@ -10,8 +10,11 @@ from anthill.contracts.errors import ContractViolation
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import RouteObservation, TopologyProducer
 from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.topology_update import StructuralAssertion
-from anthill.evidence.topology_sources import assertion_basis, recheck_assertion_basis
+from anthill.contracts.topology_update import DirectedRemovals, StructuralAssertion
+from anthill.evidence.topology_sources import (
+    assertion_basis, recheck_assertion_basis, recheck_removal_basis, removal_basis,
+)
+from anthill.topology.removals import stage_topology_removals
 from anthill.topology.structural_assertions import locate_assertion_subjects, stage_structural_assertion
 
 if TYPE_CHECKING:
@@ -135,4 +138,74 @@ def commit_structural_assertion(
         "assurance": receipt["assurance"],
     }, commit=persist)
     session.case, session.network_context, session.scope = successor, graph, scope
+    return receipt
+
+
+def commit_topology_removals(
+    session: "DiagnosisSession", update: DirectedRemovals, *,
+    access: "EvidenceAccess | None", delivered_evidence: Collection[str],
+    visible_refs: Collection[str], devices: frozenset[str],
+    permits: Callable[[ObservationRecord], bool], delegation_id: str,
+    advance_footprint: Callable[[tuple[ObservationRecord, ...]], InvestigationScope] | None = None,
+) -> dict[str, JsonValue]:
+    if session.store is None:
+        raise ContractViolation("TOPOLOGY_STORE_UNAVAILABLE")
+    original = session.network_context
+    graph = original.model_copy(deep=True)
+    observed = {row.observation_id: row for row in session.committed_observations}
+    evidence = {row.evidence_id: row for row in session.ledger.active_for_case(graph.case_id)}
+    topology_sources = access.topology_sources() if access is not None else None
+
+    def current(row: ObservationRecord | None) -> bool:
+        return (
+            row is not None and row.case_id == graph.case_id
+            and row.status is ObservationStatus.SUCCEEDED
+            and permits(row) and row.device.upper() in devices
+            and (row.payload.get("config_epoch"), row.payload.get("state_epoch"))
+            == (session.epochs.config_epoch, session.epochs.state_epoch)
+        )
+
+    def resolve(refs: Collection[str], field: str) -> dict[str, tuple[str, ...]]:
+        return removal_basis(
+            refs, field, access=access, observed=observed, evidence=evidence, lookup=session.ledger.get,
+            topology_sources=topology_sources, delivered_evidence=delivered_evidence,
+            permits=permits, devices=devices, current=current,
+        )
+
+    receipt, removals, material_roots, graph_roots = stage_topology_removals(
+        original, graph, update, visible_refs=visible_refs, devices=devices,
+        known_devices=session.inventory.devices | session.case.task.denied_read_devices,
+        evidence=evidence, observed=observed, resolve=resolve, topology_sources=topology_sources,
+        stdout_coverage=access.stdout_coverage if access is not None else None,
+    )
+    if receipt["status"] == "NO_CHANGE":
+        return receipt
+    scope = session.scope
+    if advance_footprint and receipt["topology_refs"]:
+        scope = advance_footprint(tuple(observed[root] for root in sorted(graph_roots)))
+
+    successor = session.case.advance(CaseStatus.RUNNING)
+
+    def persist(tx: "DomainTransaction") -> None:
+        session.require_current_read_context(tx, tuple(ref for ref in material_roots if ref in evidence))
+        recheck_removal_basis(
+            tx, graph.case_id, material_roots=material_roots, observed=observed,
+            topology_sources=topology_sources,
+        )
+        tx.replace(successor, session.case.revision)
+        tx.replace_topology(original, graph)
+        if scope != session.scope:
+            tx.replace_scope(scope, session.scope.revision)
+
+    session.trace.append(
+        "scoping_topology_committed", {
+            **receipt, "delegation_id": delegation_id,
+            "topology_nodes_added": sorted(graph.nodes.keys() - original.nodes.keys()),
+            "topology_edges_added": sorted(graph.edges.keys() - original.edges.keys()),
+            "topology_attributes_changed": graph.changed_attributes(original),
+            "removals": removals,
+        }, commit=persist,
+    )
+    session.case, session.network_context = successor, graph
+    session.scope = scope
     return receipt
