@@ -18,7 +18,7 @@ r"""把已提交的结构化结果渲染为可读文本（Presenter）。
 
 from collections.abc import Mapping, Sequence
 
-from anthill.ctbench.output import requested_destination, scoring_line
+from anthill.ctbench.output import scoring_line
 from anthill.case.records import CaseStatus, OutputSpec, TaskContract
 from anthill.case.diagnosis import DiagnosisResult
 from anthill.host.scopes import InvestigationScope
@@ -183,69 +183,63 @@ def _join(values: frozenset[str] | Sequence[str]) -> str:
     return ", ".join(ordered) if ordered else "(none)"
 
 
-def render_diagnosis_result(
-    result: DiagnosisResult, output: OutputSpec | None, task: TaskContract | None = None,
-) -> str:
-    """Project committed fields and explicit task assignments without changing the result."""
+def render_diagnosis_result(result: DiagnosisResult, output: OutputSpec | None) -> str:
+    """Project only what was committed; never infer or choose task output fields."""
+    proposal = result.proposal
     if result.diagnostic_decision != "complete":
-        proposal = result.proposal
         return "\n".join((
             proposal.summary or "",
             *(f"Unresolved: {item}" for item in proposal.unresolved),
             *(f"Limitation: {item}" for item in proposal.limitations),
             *((f"Follow-up: {proposal.follow_up}",) if proposal.follow_up else ()),
         ))
-    anchors = result.proposal.anchors
     if output is not None and output.fault_reasons_by_locator:
+        if not proposal.output_selections:
+            raise ValueError("The committed Result has no CTBench output selections.")
         return "\n".join(
-            scoring_line(anchor, output, f"anchors[{index}]")
-            for index, anchor in enumerate(anchors)
+            scoring_line(proposal.locations[selection.location_index], selection, output,
+                         f"output_selections[{index}]")
+            for index, selection in enumerate(proposal.output_selections)
         )
-    task_destination = requested_destination(task)
     if output is not None and output.format == "LINE_RECORDS" and output.delimiter:
         lines: list[str] = []
-        for anchor in anchors:
-            reason = anchor.fault_reason
-            values = {
-                "fault-node": anchor.device,
-                "destination-IP": anchor.destination or task_destination,
-                "fault-port": anchor.fault_port,
-                "fault-reason": reason,
-            }
+        for selection in proposal.output_selections:
+            location = proposal.locations[selection.location_index]
+            reason = selection.fault_reason
             if output.allowed_fault_reasons and reason not in output.allowed_fault_reasons:
-                values["fault-reason"] = None
+                break
+            values = {
+                "fault-node": location.device, "destination-IP": selection.destination,
+                "fault-port": selection.fault_port, "fault-reason": reason,
+            }
             for fields in (output.fields, *output.alternate_field_sets):
                 record = tuple(values.get(field) for field in fields)
                 if all(value and output.delimiter not in value and "\n" not in value
                        and "\r" not in value for value in record):
                     lines.append(output.delimiter.join(value for value in record if value))
                     break
-        if len(lines) == len(anchors) and (output.one_fault_per_line or len(lines) == 1):
+            else:
+                break
+        if lines and len(lines) == len(proposal.output_selections) and (
+            output.one_fault_per_line or len(lines) == 1
+        ):
             return "\n".join(lines)
-        else:
-            conclusion = ""
-    else:
-        conclusion = ""
 
-    if not conclusion:
-        conclusion = "\n".join(
-            f"{anchor.device} / {anchor.localization} — "
-            f"{result.mechanisms[anchor.hypothesis_ref]}. {anchor.contribution}"
-            for anchor in anchors
-        )
-    details = [
-        f"Anchor {anchor.hypothesis_ref}: {anchor.device} / {anchor.localization} "
-        f"(Evidence ID: {anchor.evidence_ref})"
-        + (" [observed state, not configuration localization]"
-           if anchor.kind == "NON_CONFIGURATION" else "")
-        for anchor in anchors
-    ]
-    details.extend((
+    lines = [proposal.summary] if proposal.summary else []
+    for hypothesis, mechanism in result.mechanisms.items():
+        numbers = ", ".join(str(index + 1) for index in proposal.locations_by_target.get(hypothesis, ()))
+        lines.append(f"Mechanism {hypothesis}" + (f" (locations {numbers})" if numbers else "")
+                     + f": {mechanism}")
+    for index, location in enumerate(proposal.locations, 1):
+        place = f"{location.device} / {location.object}" if location.device else location.object
+        lines.append(f"Location {index} [{location.fault_kind}]: {place}")
+        lines.append(f"  References: {', '.join(location.references)}")
+    lines.extend((
         f"Evidence IDs: {', '.join(result.evidence_ids) or '(none)'}",
         f"Config Epoch: {result.config_epoch or '(none)'}",
     ))
-    summary = result.proposal.summary
-    return "\n".join((*((summary,) if summary else ()), conclusion, *details))
+    return "\n".join(lines)
+
 
 def render_diagnosis_stop(status: CaseStatus, reason: str) -> str:
     return f"{status.value}: {reason}"

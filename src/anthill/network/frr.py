@@ -2,7 +2,6 @@ r"""Compile authorized network reads into fixed FRR and Linux command arguments.
 
 from __future__ import annotations
 
-import hashlib
 import re
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
@@ -494,11 +493,6 @@ def _compile_peer(request: ReadRequest) -> FrrCommand:
         scope.afi_safi,
         peer,
     )
-
-
-def config_body_digest(raw_lines: tuple[str, ...]) -> str:
-    """Hash the normalized config body shared by the parser and capability."""
-    return "sha256:" + hashlib.sha256("\n".join(raw_lines).encode("utf-8")).hexdigest()
 
 
 def _cli_token(value: object, label: str) -> str:

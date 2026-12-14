@@ -4,12 +4,14 @@ from collections.abc import Callable
 
 from anthill.case.result_contract import (
     DiagnosisBasisBinding,
-    FaultAnchorBinding,
+    ResultBasisBinding,
+    SourceBinding,
 )
 from anthill.evidence.references import ReferenceIssue
 from anthill.reasoning.provenance import trace
 from anthill.evidence.references import canonical_ref
 from anthill.reasoning.records import BoundRef
+from anthill.topology.versions import topology_version as version_pin
 
 
 def bind_decision_basis(
@@ -24,7 +26,7 @@ def bind_decision_basis(
     """Resolve current exact Claim and Evidence citations."""
     claims = ()
     pending = [(reference, None, (), (), None)]
-    sources: dict[str, FaultAnchorBinding] = {}
+    sources: dict[str, SourceBinding] = {}
     if claim := state.claims.get(canonical_ref(reference)):
         bind_version(reference, field, claim.version, "CLAIM")
         ancestry = trace(
@@ -58,6 +60,9 @@ def bind_decision_basis(
                         (*(previous.citation_receipt_ids if previous else ()), *cited_receipts)
                     )
                 ),
+                "citation_actors": tuple(dict.fromkeys(
+                    (*(previous.citation_actors if previous else ()), *binding.citation_actors)
+                )),
                 "claims": tuple(
                     dict.fromkeys((*(previous.claims if previous else ()), *source_claims))
                 ),
@@ -78,24 +83,32 @@ def bind_decision_basis(
     )
 
 
-def index_cited_claims(bindings: list[DiagnosisBasisBinding]) -> tuple[DiagnosisBasisBinding, ...]:
-    """Index the Claims actually adopted in this decision by exact source identity."""
-    by_source = {}
+def freeze_result_sources(bindings: list[DiagnosisBasisBinding]):
+    """Freeze each exact source once and index Claim/basis citations into it."""
+    sources: dict[str, SourceBinding] = {}
+    indexes: dict[str, ResultBasisBinding] = {}
     for binding in bindings:
+        keys = []
         for source in binding.sources:
-            key = source.span.span_id if source.span else source.evidence_id
-            by_source.setdefault(key, {}).update(dict.fromkeys(source.claims))
-    indexed = {}
-    for binding in bindings:
-        if binding.reference.startswith(("span:", "receipt:", "ev:")):
-            claims = tuple(
-                dict.fromkeys(
-                    pin
-                    for source in binding.sources
-                    for pin in by_source[source.span.span_id if source.span else source.evidence_id]
-                )
-            )
+            key = source.span.span_id if source.span else f"{source.evidence_id}@{version_pin(source.version.model_dump(mode="json"))}"
+            keys.append(key)
+            if previous := sources.get(key):
+                source = source.model_copy(update={
+                    field: tuple(dict.fromkeys((*getattr(previous, field), *getattr(source, field))))
+                    for field in ("citation_receipt_ids", "citation_actors", "claims")
+                })
+            sources[key] = source
+        prior = indexes.get(binding.reference)
+        indexes[binding.reference] = ResultBasisBinding(
+            reference=binding.reference,
+            claims=tuple(dict.fromkeys((*(prior.claims if prior else ()), *binding.claims))),
+            source_refs=tuple(dict.fromkeys((*(prior.source_refs if prior else ()), *keys))),
+        )
+    for reference, index in indexes.items():
+        if reference.startswith(("span:", "ev:", "E")):
+            claims = tuple(dict.fromkeys(
+                pin for key in index.source_refs for pin in sources[key].claims
+            ))
             if claims:
-                binding = binding.model_copy(update={"claims": claims})
-        indexed.setdefault(binding.reference, binding)
-    return tuple(indexed.values())
+                indexes[reference] = index.model_copy(update={"claims": claims})
+    return sources, tuple(indexes.values())

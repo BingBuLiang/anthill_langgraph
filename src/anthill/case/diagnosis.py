@@ -1,10 +1,12 @@
 from typing import Literal
 
+from pydantic import Field
+
 from anthill.case.result_contract import (
-    DiagnosisBasisBinding,
     DiagnosisDecision,
     DiagnosisDecisionProposal,
-    FaultAnchorBinding,
+    ResultBasisBinding,
+    SourceBinding,
 )
 from anthill.contracts.base import StrictModel
 from anthill.evidence.records import VersionAnchor
@@ -17,10 +19,10 @@ class DiagnosisResult(StrictModel):
     case_revision: int
     proposal: DiagnosisDecisionProposal
     mechanisms: dict[str, str]
-    anchor_bindings: tuple[FaultAnchorBinding, ...] = ()
+    source_bindings: dict[str, SourceBinding] = Field(default_factory=dict)
     evidence_versions: dict[str, VersionAnchor]
     evidence_ids: tuple[str, ...] = ()
-    basis_bindings: tuple[DiagnosisBasisBinding, ...] = ()
+    basis_bindings: tuple[ResultBasisBinding, ...] = ()
     action_identity: tuple[str, str] | None = None
     action_digest: str | None = None
     config_epoch: str | None = None

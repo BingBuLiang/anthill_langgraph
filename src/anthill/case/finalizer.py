@@ -15,7 +15,7 @@ def finalize_diagnosis(store: SQLiteDomainStore, case_id: str) -> CaseRunResult:
     rendered = error = None
     if result:
         try:
-            rendered = render_diagnosis_result(result, case.task.output_spec, case.task)
+            rendered = render_diagnosis_result(result, case.task.output_spec)
         except (ValueError, TypeError) as exc:
             error = str(exc)
     elif terminal:

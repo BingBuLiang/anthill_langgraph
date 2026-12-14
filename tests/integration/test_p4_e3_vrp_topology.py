@@ -69,13 +69,7 @@ def test_real_vrp_ranges_and_explicit_relations():
     start = full_config.index(b"interface Vlanif120")
     section = full_config[start:full_config.index(b"#", start)]
     assert not parse_vrp_topology(local, command, full_config)
-    scoped_facts = parse_vrp_topology(local, command, section)
-    configured, = (fact for fact in scoped_facts if fact.binding)
-    assert configured.interface == "Vlanif120" and configured.configured
-    assert any(fact.object == configured.object and fact.attributes == {"configured_priority": 120}
-               for fact in scoped_facts)
-    assert all(fact.object.identity.get("name", "Vlanif120") == "Vlanif120"
-               for fact in scoped_facts)
+    assert not parse_vrp_topology(local, command, section)
     assert not parse_vrp_topology(local, "display ospf lsdb", capture(local, "display ospf lsdb"))
 
 

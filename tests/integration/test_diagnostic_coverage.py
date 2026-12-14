@@ -8,7 +8,7 @@ from test_runtime_evaluation import (
     CASE, FACT, GDA, HVA, WAIT, append_observation, diagnose, feedback_from_wire, proposal,
 )
 
-from anthill.case.records import CaseStatus
+from anthill.case.records import CaseStatus, OutputSpec
 from anthill.host.history import material_delivered
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -17,19 +17,36 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 @pytest.mark.parametrize("workbench", [False, True])
 @pytest.mark.parametrize("scenario", [
     "single", "both", "competing", "unverified", "omitted", "same_batch",
-    "duplicate", "unacknowledged", "revised", "truncated", "three", "partial", "bad_id", "replacement", "reverse", "late_refutation",
+    "duplicate", "unacknowledged", "revised", "truncated", "three", "partial", "bad_id", "replacement", "reverse", "late_refutation", "scored",
 ])
 async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario):
     store = SQLiteDomainStore(tmp_path / "coverage.db")
     turns = Counter()
     subjects, reviews, wires, drafts = [], [], [], []
-    verified = 3 if scenario == "three" else 2 if scenario in {"both", "competing", "omitted", "revised"} else 1
-    selected_count = verified if scenario in {"both", "omitted", "three"} else 1
+    verified = 3 if scenario == "three" else 2 if scenario in {"both", "competing", "omitted", "revised", "scored"} else 1
+    selected_count = verified if scenario in {"both", "omitted", "three", "scored"} else 1
     candidate_count = 2 if scenario in {"unverified", "partial"} else verified
 
     def submit(index=0):
         name, args = proposal(subjects[index], reviews[index:index+1])
-        args["selected"][0]["anchors"][0]["object"] = f"record {index}"
+        choice = args["selected"][0]
+        choice["locations"][0]["object"] = f"record {index}"
+        if scenario == "scored":
+            # Both scored locations resolve their device from the single cited source.
+            choice["locations"][0].pop("device")
+            if index == 0:
+                choice["locations"].append({
+                    "device": "EXAMPLE", "object": "related unscored interface",
+                    "fault_kind": "OPERATIONAL", "references": [FACT],
+                })
+                choice["output_selections"] = [
+                    {"location_index": 0, "destination": addr, "fault_reason": "missing static route"}
+                    for addr in ("203.0.113.4", "203.0.113.3")
+                ]
+            else:
+                choice["output_selections"] = [{
+                    "location_index": 0, "fault_port": "Eth4", "fault_reason": "interface IP error",
+                }]
         if scenario == "competing":
             args["alternative_hypotheses"] = [subjects[1]]
         return name, args
@@ -136,7 +153,10 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
             assert notice["result_ref"] == drafts[0] and notice["kind"] == "CONCLUDE"
             draft_count = 1
             assert [row["hypothesis"] for row in notice["selected"]] == subjects[:draft_count]
-            assert notice["selected"][0]["anchors"][0]["device"] == "EXAMPLE"
+            # The notice shows the submitted fields, not a distinct materialized Result.
+            assert notice["selected"][0]["locations"][0]["device"] == (
+                None if scenario == "scored" else "EXAMPLE"
+            )
             assert set(notice["not_selected"]) == set(subjects[draft_count:])
             assert [r["result_ref"] for r in view["submitted_results"]] == drafts
             for i, subject in enumerate(subjects):
@@ -149,7 +169,7 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
                 }] if i < verified else [])
             if scenario == "same_batch":
                 name, args = submit()
-                args["selected"][0]["anchors"][0]["object"] = "a revised result anchor"
+                args["selected"][0]["locations"][0]["object"] = "a revised FaultLocation"
                 return [(name, args), finish(drafts[0])]
             if scenario == "duplicate":
                 return [submit(), finish(drafts[0])]
@@ -162,7 +182,7 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
                 return [finish("result:unknown")]
             if scenario == "partial":
                 return [proposal(subjects[1], ["m:unknown"])]
-            if scenario in {"both", "three"}:
+            if scenario in {"both", "three", "scored"}:
                 return [submit(1)]
             if scenario == "revised":
                 return [("revise_hypothesis", {"ref": subjects[1], "mechanism": "A materially revised mechanism."})]
@@ -202,15 +222,25 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
             assert view["submitted_results"][-1]["unresolved"] == ["Second investigation failed."]
             return [finish(drafts)]
         assert set(notice["not_selected"]) == set(subjects[len(drafts):])
-        return [submit(len(drafts))] if len(drafts) < selected_count else [finish(drafts)]
+        if len(drafts) < selected_count:
+            return [submit(len(drafts))]
+        return [finish(list(reversed(drafts)) if scenario == "scored" else drafts)]
 
     def wire_reply(ctx, payload):
         if (scenario == "truncated" and ctx["capability"] == GDA
                 and turns[GDA] == verified + 3):
             payload["choices"][0]["finish_reason"] = "length"
 
+    output_spec = OutputSpec(
+        format="LINE_RECORDS", delimiter=";", fields=("fault-node", "destination-IP", "fault-reason"),
+        alternate_field_sets=(("fault-node", "fault-port", "fault-reason"),),
+        fault_reasons_by_locator={
+            "destination-IP": ("missing static route",), "fault-port": ("interface IP error",),
+        },
+    ) if scenario == "scored" else None
     result, _ = await diagnose(
         store, monkeypatch, respond, submitted=wires, workbench_enabled=workbench, wire_reply=wire_reply,
+        output_spec=output_spec,
     )
     if scenario == "late_refutation":
         assert result.status == CaseStatus.STOPPED and result.diagnosis_result is None
@@ -222,9 +252,21 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
     assert result.status == CaseStatus.COMPLETED
     assert len(result.diagnosis_result.proposal.selected_hypotheses) == selected_count
     if scenario == "partial":
-        assert result.diagnostic_decision == "partial" and result.diagnosis_result.proposal.anchors
+        assert result.diagnostic_decision == "partial" and result.diagnosis_result.proposal.locations
     if scenario == "replacement":
         assert result.diagnosis_result.proposal.summary == "Revised finding."
+    if scenario == "scored":
+        saved = result.diagnosis_result.proposal
+        assert len(saved.explained_symptoms) == 1
+        assert [item.object for item in saved.locations] == [
+            "record 1", "record 0", "related unscored interface",
+        ]
+        assert [item.location_index for item in saved.output_selections] == [0, 1, 1]
+        assert result.rendered_answer == (
+            "EXAMPLE;Eth4;interface IP error\n"
+            "EXAMPLE;203.0.113.4;missing static route\n"
+            "EXAMPLE;203.0.113.3;missing static route"
+        )
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
         finish_rows = [row for row in log if row["kind"] == "action" and row["name"] == "finish"]

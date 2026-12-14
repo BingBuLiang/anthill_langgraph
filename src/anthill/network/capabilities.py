@@ -21,17 +21,14 @@ from anthill.evidence.status import (
     EvidenceReadStatus,
     NegativeProofStatus,
 )
-from anthill.network.read_types import BgpPeerState, ConfigSection, PrefixQuerySemantics
+from anthill.network.read_types import BgpPeerState, PrefixQuerySemantics
 from anthill.contracts.errors import ContractViolation
 from anthill.network.errors import UnsupportedCapability
 from anthill.evidence.records import ConfigPath, Coverage
 from anthill.network.reads import ReadRequest, bgp_route_selection
 from anthill.knowledge import validate_protocol_vocabulary
-from anthill.network.config_slicer import slice_running_config
 from anthill.network.frr import (
     _PER_PEER_SEMANTICS,
-    CONFIG_PARSER_VERSION,
-    CONFIG_SEMANTIC_MODEL_VERSION,
     IP_ROUTE_PARSER_VERSION,
     IP_ROUTE_SEMANTIC_MODEL_VERSION,
     LLDP_PARSER_VERSION,
@@ -47,7 +44,7 @@ from anthill.network.frr import (
     SEMANTIC_MODEL_VERSION,
     VRRP_PARSER_VERSION,
     VRRP_SEMANTIC_MODEL_VERSION,
-    config_body_digest,
+    compile_read,
 )
 
 #: 能力声明里属于“功能域”而不是网络协议域的取值。
@@ -215,6 +212,20 @@ class ReadCapability(Protocol):
         """
         ...
 
+class DeviceConfigCapability:
+    """Execute a bounded configuration read. The result is archived stdout, not facts."""
+
+    operation = READ_DEVICE_CONFIG
+    protocol_domains = frozenset({"config", "bgp"})
+    required_parameters = ("section",)
+
+    @staticmethod
+    def validate_request(request: ReadRequest) -> None:
+        if request.operation != READ_DEVICE_CONFIG:
+            raise ContractViolation("request is not a device configuration read")
+        compile_read(request)
+
+
 class CapabilityRegistry:
     r"""系统只读能力注册表（$\mathcal C_t$）。
 
@@ -252,8 +263,8 @@ class CapabilityRegistry:
     3. **注册表不执行能力**：构造与查找均无 I/O，也不修改能力对象。
     """
 
-    def __init__(self, capabilities: Iterable[ReadCapability]) -> None:
-        self._operations: dict[str, ReadCapability] = {}
+    def __init__(self, capabilities: Iterable[ReadCapability | DeviceConfigCapability]) -> None:
+        self._operations: dict[str, ReadCapability | DeviceConfigCapability] = {}
         for capability in capabilities:
             operation = capability.operation
             if not operation:
@@ -265,7 +276,7 @@ class CapabilityRegistry:
 
     @staticmethod
     def _validate_declared_protocol_domains(
-        capability: ReadCapability, operation: str
+        capability: ReadCapability | DeviceConfigCapability, operation: str
     ) -> None:
         r"""能力声明的协议域必须属于协议知识词汇表（与 `InvestigationScope`
         ``protocol_domains`` 同一份来源），避免拼错协议名后静默失效。
@@ -295,7 +306,7 @@ class CapabilityRegistry:
         """
         return frozenset(self._operations)
 
-    def get(self, operation: str) -> ReadCapability:
+    def get(self, operation: str) -> ReadCapability | DeviceConfigCapability:
         r"""按操作标识查找能力对象。
 
         Args:
@@ -1883,159 +1894,6 @@ class VrrpStatusCapability(StrictModel):
     def validate_request(self, request: ReadRequest) -> None:
         self.requested_scope(request)
 
-class ConfigSectionArgs(StrictModel):
-    r"""`READ_DEVICE_CONFIG` 的操作参数：**必填** section。
-
-    - 显式声明 'bgp' 或 'all'；
-    - 不设置默认值，拒绝通过省略参数默认读取整机配置（§5.1）。
-    """
-
-    section: ConfigSection
-
-
-class ConfigSnapshotResponse(StrictModel):
-    r"""`READ_DEVICE_CONFIG` 适配器成功回显的规范化结果载荷契约（§5.6）。
-
-    Attributes:
-        section: 请求的配置切片（bgp 或 all）。
-        view: 实测视图种类（integrated-vtysh 或 bgpd）。
-        daemon: vtysh -d 指定的目标 daemon；整机配置为 None。
-        command: 实际执行的 argv 命令串（复核用，不进 fact）。
-        raw_lines: 剥离 banner 后的规范化配置正文行元组。
-        banner_offset: 原始输出到规范化正文的行偏移（满足 raw_line == line + banner_offset）。
-        source_config_digest: 规范化配置正文的 sha256 摘要（格式固定为 sha256:<64hex>）。
-        completeness: 覆盖完整性（COMPLETE 或 PARTIAL）。
-        config_epoch: 部署级版本标识，由适配器在留痕时附加。
-        state_epoch: 与该配置观测对齐的运行状态版本标签；运行状态观测为 None。
-        platform_version: 平台版本（例如从回显中识别出的 frr 版本）。
-        diagnostics: 诊断信息元组。
-    """
-
-    section: ConfigSection
-    view: Literal["integrated-vtysh", "bgpd"]
-    daemon: str | None
-    command: str
-    raw_lines: tuple[str, ...]
-    banner_offset: int = Field(ge=0)
-    source_config_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
-    completeness: CoverageCompleteness
-    config_epoch: str | None = None
-    state_epoch: str | None = None
-    platform_version: str | None = None
-    diagnostics: tuple[str, ...] = ()
-
-
-class DeviceConfigScope(StrictModel):
-    r"""`READ_DEVICE_CONFIG` 的规范化查询作用域。"""
-
-    device: str
-    section: ConfigSection
-
-    @property
-    def domain(self) -> str:
-        r"""返回用于 Ledger/Coverage 记录的配置域标识。"""
-        return f"{self.device}/config/{self.section.value}"
-
-
-class DeviceConfigCapability(StrictModel):
-    r"""设备运行配置只读读取能力（`READ_DEVICE_CONFIG`，Step 2-a）。
-
-    **它回答什么**
-    > 这台设备在指定 section（bgp 或 all）下的当前运行配置文本是什么？
-
-    **安全边界**
-    - section 必填（'bgp' 或 'all'），无默认值；
-    - 负向证明恒为 `OPEN_WORLD`：配置读取不能做负向闭域证明；
-    - 2-a 阶段仅完成观测与载荷解析（生成 `ConfigSnapshotResponse`）；
-      一份 Observation 派生多个结构化 EvidenceRecord 的工作属于 2-c。
-    """
-
-    operation: ClassVar[str] = READ_DEVICE_CONFIG
-    response_model: ClassVar[type[StrictModel]] = ConfigSnapshotResponse
-    evidence_kind: ClassVar[str] = "device-config"
-    protocol_domains: ClassVar[frozenset[str]] = frozenset({"config", "bgp"})
-    required_parameters: ClassVar[tuple[str, ...]] = ("section",)
-    negative_proof: ClassVar[NegativeProofStatus] = NegativeProofStatus.OPEN_WORLD
-    parser_version: str = Field(min_length=1)
-    semantic_model_version: str = Field(min_length=1)
-
-    def requested_scope(self, request: ReadRequest) -> DeviceConfigScope:
-        r"""从请求提取并校验配置查询作用域。"""
-        if request.operation != self.operation:
-            raise ContractViolation(
-                f"{self.operation} cannot validate request for {request.operation}"
-            )
-        if not isinstance(request.args, dict):
-            raise ContractViolation(f"{self.operation} request args must be a dictionary")
-        try:
-            args = ConfigSectionArgs.model_validate(request.args)
-            return DeviceConfigScope(device=request.device, section=args.section)
-        except (ValidationError, Exception) as exc:
-            raise ContractViolation(f"invalid {self.operation} request parameters: {exc}") from exc
-
-    def interpret_payload(
-        self, request: ReadRequest, payload: Mapping[str, Any]
-    ) -> CapabilityReadResult:
-        r"""把配置回显解释为能力结果。
-
-        2-c：一次配置观测经语义切片派生**多条** `EXPLICIT_CONFIG` 事实草稿
-        （BGP 邻居 / 邻居↔策略绑定 / route-map 条目 / prefix-list），各带精确
-        `source_span` 并共享同一 `source_config_digest`；banner / stderr 在
-        `parse_device_config` 已被剥离，不是配置，不含在内。没有可识别语义对象时
-        `evidence` 为空但 `status/coverage` 仍保留。
-        """
-        scope = self.requested_scope(request)
-        try:
-            body = ConfigSnapshotResponse.model_validate(payload)
-        except ValidationError as exc:
-            raise ContractViolation(f"invalid device config response: {exc}") from exc
-
-        expected_view = "bgpd" if scope.section is ConfigSection.BGP else "integrated-vtysh"
-        if body.section is not scope.section or body.view != expected_view:
-            raise ContractViolation("device config response does not match the requested view")
-        if body.source_config_digest != config_body_digest(body.raw_lines):
-            raise ContractViolation("device config response body does not match its digest")
-        if body.completeness is CoverageCompleteness.COMPLETE and next(
-            (line.strip() for line in reversed(body.raw_lines) if line.strip() not in ("", "!")),
-            None,
-        ) != "end":
-            raise ContractViolation("complete device config response is missing its end marker")
-
-        slices = slice_running_config(
-            body, device=request.device, section=scope.section.value, view=body.view
-        )
-        evidence = tuple(
-            CapabilityEvidenceDraft(
-                subject_key=slc.subject_key,
-                fact=slc.fact,
-                coverage=Coverage(
-                    domain=slc.coverage_domain,
-                    completeness=body.completeness,
-                    negative_proof=self.negative_proof,
-                ),
-                config_epoch=body.config_epoch,
-                state_epoch=body.state_epoch,
-                origin=EvidenceOrigin.EXPLICIT_CONFIG,
-                source_span=slc.source_span,
-                source_config_digest=body.source_config_digest,
-            )
-            for slc in slices
-        )
-        coverage = Coverage(
-            domain=scope.domain,
-            completeness=body.completeness,
-            negative_proof=self.negative_proof,
-        )
-        status = (
-            EvidenceReadStatus.ACQUIRED
-            if coverage.completeness is CoverageCompleteness.COMPLETE
-            else EvidenceReadStatus.INCOMPLETE
-        )
-        return CapabilityReadResult(status=status, coverage=coverage, evidence=evidence)
-
-    def validate_request(self, request: ReadRequest) -> None:
-        self.requested_scope(request)
-
 def containerlab_capabilities() -> CapabilityRegistry:
     r"""当前装配的只读能力；没有注册能力时不能核定出有效策略。
 
@@ -2075,10 +1933,7 @@ def containerlab_capabilities() -> CapabilityRegistry:
                 parser_version=PARSER_VERSION,
                 semantic_model_version=PEER_SESSION_SEMANTIC_MODEL_VERSION,
             ),
-            DeviceConfigCapability(
-                parser_version=CONFIG_PARSER_VERSION,
-                semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
-            ),
+            DeviceConfigCapability(),
             LldpNeighborsCapability(
                 parser_version=LLDP_PARSER_VERSION,
                 semantic_model_version=LLDP_SEMANTIC_MODEL_VERSION,

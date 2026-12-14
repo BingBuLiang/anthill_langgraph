@@ -291,28 +291,6 @@ class RawOutputStore:
             if not objects:
                 raise RawOutputError("RAW_OUTPUT_STRUCTURE_NOT_FOUND")
             start, end = min(objects, key=lambda item: item[1] - item[0])
-        elif kind == "config_block":
-            lines = data.splitlines(keepends=True)
-            offsets: list[int] = []
-            pos = 0
-            for line in lines:
-                offsets.append(pos)
-                pos += len(line)
-            index = next(i for i, start in enumerate(offsets) if start <= anchor < start + len(lines[i]))
-            def is_header(line: bytes) -> bool:
-                stripped = line.strip()
-                return bool(stripped) and not line.startswith((b" ", b"\t")) and stripped not in (b"!", b"#", b"end", b"exit")
-            while index >= 0 and not is_header(lines[index]):
-                if lines[index].strip() in (b"!", b"#", b"end", b"exit"):
-                    raise RawOutputError("RAW_OUTPUT_STRUCTURE_NOT_FOUND")
-                index -= 1
-            if index < 0:
-                raise RawOutputError("RAW_OUTPUT_STRUCTURE_NOT_FOUND")
-            start = offsets[index]
-            stop = index + 1
-            while stop < len(lines) and not is_header(lines[stop]) and lines[stop].strip() not in (b"!", b"#", b"end", b"exit"):
-                stop += 1
-            end = offsets[stop] if stop < len(lines) else size
         else:
             raise RawOutputError("RAW_OUTPUT_STRUCTURE_KIND_INVALID")
         return data, start, end

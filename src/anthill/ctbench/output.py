@@ -1,29 +1,16 @@
 """Validate and format fields for the benchmark output specification."""
 
+from __future__ import annotations
+
 import re
 from ipaddress import ip_address
+from typing import TYPE_CHECKING
 
+from anthill.case.records import OutputSpec
 from anthill.evidence.references import ReferenceIssue
-from anthill.case.records import OutputSpec, TaskContract
-from anthill.case.result_contract import FaultAnchor, ResponseAnchor
 
-
-def requested_destination(task: TaskContract | None) -> str | None:
-    """Use an explicitly assigned destination only when the task is unambiguous."""
-    if task is None:
-        return None
-    assignments = re.findall(
-        r"\b(?:use|and)\s+([0-9a-fA-F:.]+)\s+for\s+destination-IP\b",
-        task.question,
-        flags=re.IGNORECASE,
-    )
-    addresses = set()
-    for value in assignments:
-        try:
-            addresses.add(str(ip_address(value)))
-        except ValueError:
-            return None
-    return next(iter(addresses)) if len(addresses) == 1 else None
+if TYPE_CHECKING:
+    from anthill.case.result_contract import FaultLocation, TaskOutputSelection
 
 
 def scoring_locators(output: OutputSpec, reason: str | None) -> dict[str, str]:
@@ -33,12 +20,14 @@ def scoring_locators(output: OutputSpec, reason: str | None) -> dict[str, str]:
     }
 
 
-def scoring_line(anchor: FaultAnchor | ResponseAnchor, output: OutputSpec, field: str) -> str:
-    """Validate and render one explicit product scoring row."""
+def scoring_line(
+    location: FaultLocation, selection: TaskOutputSelection, output: OutputSpec, field: str,
+) -> str:
+    """Validate one explicitly selected CTBench row; never interpret its fault object."""
     def issue(key: str, message: str) -> ReferenceIssue:
         return ReferenceIssue("CTBENCH", "ANSWER_FIELDS", f"{field}.{key}", "", guidance=message)
 
-    labels = scoring_locators(output, anchor.fault_reason)
+    labels = scoring_locators(output, selection.fault_reason)
     if not labels:
         labels_note = "; ".join(
             f"{locator}: {', '.join(categories)}"
@@ -48,7 +37,7 @@ def scoring_line(anchor: FaultAnchor | ResponseAnchor, output: OutputSpec, field
         if labels_note:
             message += f" Allowed categories by locator: {labels_note}."
         raise issue("fault_reason", message)
-    values = {"destination-IP": anchor.destination, "fault-port": anchor.fault_port}
+    values = {"destination-IP": selection.destination, "fault-port": selection.fault_port}
     fields = {"destination-IP": "destination", "fault-port": "fault_port"}
     supplied = {locator for locator, value in values.items() if value is not None}
     if not supplied and len(labels) > 1:
@@ -74,16 +63,18 @@ def scoring_line(anchor: FaultAnchor | ResponseAnchor, output: OutputSpec, field
     else:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]*", value):
             raise issue(key, "Supply a single observed interface identifier without spaces.")
-        if isinstance(anchor, ResponseAnchor) and anchor.kind == "CONFIGURATION":
-            interface = re.fullmatch(r"interface[ \t]+(\S+)", anchor.object, re.IGNORECASE)
-            if interface and value.casefold() != interface[1].casefold():
-                raise issue(key, "Use the same interface identifier as the configuration object.")
-    for field_name, token in (("device", anchor.device), (key, value)):
-        if not token.isascii() or any(
+    delimiter = output.delimiter or ";"
+    device = location.device
+    if not device:
+        raise issue("location_index", "Select a fault location with a uniquely resolved device.")
+    for field_name, token in (("location_index", device), (key, value)):
+        if not token.isascii() or delimiter in token or any(
             c == ";" or c.isspace() or not c.isprintable() for c in token
         ):
             raise issue(field_name, "Supply one printable ASCII field with no delimiter or whitespace.")
-    return (output.delimiter or ";").join((anchor.device, value, label))
+    if not label.isascii() or not label.isprintable() or delimiter in label or ";" in label:
+        raise issue("fault_reason", "The configured category cannot be encoded as one CTBench field.")
+    return delimiter.join((device, value, label))
 
 
 def scoring_fields(text: str) -> tuple[list[tuple[str, ...]], str | None]:

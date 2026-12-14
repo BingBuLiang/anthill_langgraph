@@ -6,7 +6,7 @@ from pydantic import JsonValue, ValidationError
 
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,48}$")
 _SAFE_TAG_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,48}$")
-_VALUE_DETAILS = {"configuration_anchor_fields", "diagnosis_terminal_kind"}
+_VALUE_DETAILS = {"diagnosis_terminal_kind"}
 _CUSTOM_PREFIXES = (
     "diagnosis_",
     "evidence_",

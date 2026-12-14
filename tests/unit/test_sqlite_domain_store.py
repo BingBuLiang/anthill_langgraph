@@ -336,8 +336,8 @@ def test_material_preview_and_feedback_stay_with_visible_workbench(store):
         index = tx.material_index(CASE_ID)
     assert index == {"E1": "obs:captured", "E2": "span:confirmed", "E3": "receipt:own"}
     assert restore_material_ids(projected, index) == body
-    assert resolve({"selected": [{"anchor": {"device": "E1", "evidence": "e02"}}]}) == {
-        "selected": [{"anchor": {"device": "E1", "evidence": "span:confirmed"}}],
+    assert resolve({"selected": [{"locations": [{"device": "E1", "references": ["e02"]}]}]}) == {
+        "selected": [{"locations": [{"device": "E1", "references": ["span:confirmed"]}]}],
     }
     with pytest.raises(ModelCallFailed) as rejected:
         resolve({"source_refs": ["E23"]})

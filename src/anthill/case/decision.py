@@ -45,7 +45,7 @@ def evaluate_response[T](
             error(field if exc.field == "references" else exc.field, exc.code, exc.guidance, reference=exc.ref)
         except (PermissionDenied, ContractViolation) as exc:
             code = str(exc).partition(":")[0]
-            if isinstance(exc, RawOutputError) or code == "DECISION_ANCHOR_ARCHIVE_INTEGRITY":
+            if isinstance(exc, RawOutputError) or code == "EVIDENCE_ARCHIVE_INTEGRITY":
                 raise
             error(field, code, str(exc))
         return None
@@ -69,8 +69,9 @@ def evaluate_response[T](
     complete = isinstance(action, ConcludeAction)
     partial = isinstance(action, PartialAction)
     chosen = {}
-    anchors = []
-    bindings = []
+    locations = []
+    locations_by_target = {}
+    output_selections = ()
     alternatives = []
     symptoms = []
     reports_by_target = {}
@@ -80,40 +81,49 @@ def evaluate_response[T](
     limitations = action.limitations
     unresolved = action.unresolved
     summary = action.reason if isinstance(action, AbstainAction) else action.summary
-    bind_anchor = None
+    bind_location = None
     if complete or partial:
-        bind_basis, bind_anchor = sources()
+        bind_basis, bind_location = sources()
         for i, ref in enumerate(action.basis):
             field = f"basis[{i}]"
             if bound := check(field, bind_basis, ref, field):
                 basis_bindings.append(bound)
 
     if complete:
-        assert bind_anchor is not None
+        assert bind_location is not None
         adopted = set()
         [item] = action.selected
         output = case.task.output_spec
         path = "selected[0]"
         subject = hypothesis(item.hypothesis, f"{path}.hypothesis")
-        for j, location in enumerate(item.anchors):
-            field = f"{path}.anchors[{j}]"
-            anchor = check(field, bind_anchor, location, canonical_ref(item.hypothesis), field)
-            if output is not None and output.fault_reasons_by_locator:
-                supplied = check(field, check_output, location, output, field)
-                if supplied and anchor:
-                    check(field, check_output, anchor[0], output, field)
-            if subject and location.device.upper() not in {
-                name.upper() for name in subject.fault_targets
-            }:
+        for j, location in enumerate(item.locations):
+            field = f"{path}.locations[{j}]"
+            bound = check(field, bind_location, location, field)
+            if bound is None:
+                locations.append(None)
+                continue
+            located, citations = bound
+            basis_bindings.extend(citations)
+            if subject and located.device.upper() not in {name.upper() for name in subject.fault_targets}:
                 error(
-                    f"{field}.device",
-                    "RCA_ANCHOR_OUTSIDE_MECHANISM_FAULT_TARGETS",
-                    "Select an anchor within this hypothesis's allowed attribution targets.",
+                    f"{field}.device", "RCA_LOCATION_OUTSIDE_MECHANISM_FAULT_TARGETS",
+                    "Select a location within this hypothesis's allowed attribution targets.",
                 )
-            if anchor:
-                check(field, case.task.require_fault_targets, (anchor[0].device,))
-                anchors.append(anchor[0])
-                bindings.append(anchor[1])
+            check(field, case.task.require_fault_targets, (located.device,))
+            locations.append(located)
+        locations_by_target[canonical_ref(item.hypothesis)] = tuple(range(len(locations)))
+        output_selections = item.output_selections
+        scoring = output is not None and bool(output.fault_reasons_by_locator)
+        if scoring and not output_selections:
+            error(f"{path}.output_selections", "CTBENCH_ANSWER_FIELDS",
+                  "Provide the task's required output selections for this Result.")
+        for j, selection in enumerate(output_selections):
+            field = f"{path}.output_selections[{j}]"
+            if selection.location_index >= len(locations):
+                error(f"{field}.location_index", "RESULT_OUTPUT_LOCATION_INVALID",
+                      "Select an existing location index in this Result.")
+            elif scoring and (located := locations[selection.location_index]) is not None:
+                check(field, check_output, located, selection, output, field)
         for report_index, ref in enumerate(item.reports):
             if ref in adopted:
                 error(
@@ -213,7 +223,9 @@ def evaluate_response[T](
             BoundRef(ref=row.ref, version=row.version) for row in chosen.values()
         ),
         reports_by_target=reports_by_target,
-        anchors=tuple(anchors),
+        locations=tuple(locations),
+        locations_by_target=locations_by_target,
+        output_selections=output_selections,
         basis=action.basis if complete or partial else (),
         explained_symptoms=tuple(row.symptom for row in symptoms),
         symptom_explanations=tuple(symptoms),
@@ -223,7 +235,7 @@ def evaluate_response[T](
         unresolved=unresolved,
         follow_up=action.follow_up if not complete else None,
     )
-    return assemble(proposal, chosen, anchors, bindings, basis_bindings), None
+    return assemble(proposal, chosen, basis_bindings), None
 
 
 TERMINAL_PROPOSAL = TypeAdapter(TerminalAction)

@@ -25,8 +25,11 @@ SCP = "diagnosis.scoping"
 SECOND = "ev:review:state"
 
 
-@pytest.mark.parametrize("workbench", [True, False], ids=["workbench", "native"])
-@pytest.mark.parametrize("scenario", ["full", "partial", "borrowed", "swapped"])
+@pytest.mark.parametrize(("scenario", "workbench"), [
+    pytest.param(scenario, wb, id=f"{scenario}-{'workbench' if wb else 'native'}")
+    for scenario in ("full", "partial", "borrowed", "swapped", "stale-second", "stale-after-partial")
+    for wb in (True, False)
+] + [pytest.param("revised-second", False, id="revised-second-native")])
 async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
     tmp_path,
     monkeypatch,
@@ -34,6 +37,9 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
     workbench,
 ):
     store = SQLiteDomainStore(tmp_path / "multiroot.db")
+    invalid_at_finish = scenario in {"stale-second", "stale-after-partial"}
+    retained_partial = scenario == "stale-after-partial"
+    revised_at_finish = scenario == "revised-second"
     subjects, requests, continuations = [], [], []
     turns = Counter()
     preserved = {}
@@ -151,27 +157,47 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
             assert len(reports) == 2
             reviews = reports[::-1] if scenario == "swapped" else reports
             first = proposal(subjects[0], reviews[:1])
+            if retained_partial:
+                first = "propose_result", {
+                    "kind": "PARTIAL", "summary": "The first local condition is known.",
+                    "basis": [FACT], "hypotheses": [subjects[0]],
+                    "unresolved": ["The other root still needs confirmation."],
+                }
             second = proposal(subjects[1], reviews[:1] if scenario == "borrowed" else reviews[1:])
-            second[1]["selected"][0]["anchors"][0]["evidence"] = SECOND
+            second[1]["selected"][0]["locations"][0]["references"] = [SECOND]
             second[1]["basis"] = [SECOND]
             return [("request", {"receiver": SCP, "content": "Continue another lawful check."}), first, second]
         if turn == 5:
             assert ctx["outbound"] == continuations
             saved = [row["result"] for row in feedback if row["name"] == "propose_result" and "result" in row]
-            assert len(saved) == {"swapped": 0, "full": 2}.get(scenario, 1)
+            expected_saved = 2 if invalid_at_finish or revised_at_finish else {"swapped": 0, "full": 2}.get(scenario, 1)
+            assert len(saved) == expected_saved
             for notice in ctx["workbench"].get("diagnostic_coverage", []):
                 assert notice["open_requests"] == continuations
             with store.transaction(write=False) as tx:
                 for ref, subject in zip(saved, subjects[:len(saved)], strict=True):
                     draft = candidate_for(tx, CASE, ref)
                     assert draft["actor"] == GDA
-                    assert draft["proposal"]["selected"][0]["hypothesis"] == subject
+                    if draft["proposal"]["kind"] == "PARTIAL":
+                        assert draft["proposal"]["hypotheses"] == [subject]
+                    else:
+                        assert draft["proposal"]["selected"][0]["hypothesis"] == subject
                 assert all((ref in dict(delivered_messages(tx, CASE, GDA))) for ref in reports)
                 assert tx.get(CASE).status == CaseStatus.RUNNING
                 assert tx.get(CASE).diagnosis_result is None
                 preserved["history"] = tx.history(CASE, GDA)
                 preserved["request"] = tx.message(CASE, continuations[0])
                 preserved["case"] = tx.get(CASE)
+                preserved["saved"] = saved
+                preserved["proposals"] = [candidate_for(tx, CASE, ref) for ref in saved]
+            if revised_at_finish:
+                return [("revise_hypothesis", {
+                    "ref": subjects[1],
+                    "mechanism": "The second observed state is an effect of a different restriction.",
+                })]
+            if invalid_at_finish:
+                with store.transaction() as tx:
+                    tx.mark_evidence_invalid(CASE, SECOND, "No longer applicable.")
             return [
                 (
                     "finish",
@@ -184,11 +210,37 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
                 ),
                 WAIT,
             ]
+        if revised_at_finish:
+            if turn == 6:
+                [revision] = feedback
+                assert revision["outcome"] == "EXECUTED"
+                [revised] = revision["result"]["hypotheses"]
+                assert revised == subjects[1].rsplit("@", 1)[0] + "@2"
+                return [("finish", {
+                    "content": "Try both prior Results after revising the second mechanism.",
+                    "references": preserved["saved"],
+                }), WAIT]
+            if turn == 7:
+                assert feedback[0]["reason_code"] == "HYPOTHESIS_VERSION_NOT_CURRENT_OR_DELIVERED"
+                assert feedback[0]["detail"][0]["result_ref"] == preserved["saved"][1]
+                with store.transaction(write=False) as tx:
+                    assert tx.get(CASE).status == CaseStatus.RUNNING
+                    assert tx.get(CASE).diagnosis_result is None
+                    assert [candidate_for(tx, CASE, ref) for ref in preserved["saved"]] == (
+                        preserved["proposals"]
+                    )
+                    assert not any(e["kind"] == "finished" for e in tx.diagnosis_events(CASE))
+                preserved["rejected_without_commit"] = True
+            return [WAIT]
         if turn == 6:
             assert scenario != "full"
-            assert feedback[0]["reason_code"] == "FINISH_PROPOSAL_REQUIRED"
-            index = 0 if scenario == "swapped" else 1
-            assert feedback[0]["detail"][0]["field_path"] == f"references[{index}]"
+            if invalid_at_finish:
+                assert feedback[0]["reason_code"] == "EVIDENCE_NOT_FOUND"
+                assert feedback[0]["detail"][0]["result_ref"] == preserved["saved"][1]
+            else:
+                assert feedback[0]["reason_code"] == "FINISH_PROPOSAL_REQUIRED"
+                index = 0 if scenario == "swapped" else 1
+                assert feedback[0]["detail"][0]["field_path"] == f"references[{index}]"
             assert ctx["owner"] == GDA and ctx["outbound"] == continuations
             with store.transaction(write=False) as tx:
                 assert tx.get(CASE) == preserved["case"]
@@ -197,6 +249,12 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
                 history = tx.history(CASE, GDA)
                 assert history[:-1] == preserved["history"]
                 assert history[-1][0]["tool_calls"][0]["function"]["name"] == "finish"
+                assert all(candidate_for(tx, CASE, ref) for ref in preserved["saved"])
+            if invalid_at_finish:
+                return [("finish", {
+                    "content": "Select just the remaining applicable Result.",
+                    "references": preserved["saved"][:1],
+                })]
             return [
                 ("inform", {"receiver": SCP, "content": "Please continue the existing check."}),
                 WAIT,
@@ -223,6 +281,12 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
         store, monkeypatch, respond, submitted=wires, workbench_enabled=workbench,
     )
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        if revised_at_finish:
+            assert preserved["rejected_without_commit"]
+            assert tx.get(CASE).diagnosis_result is result.diagnosis_result is None
+            assert [candidate_for(tx, CASE, ref) for ref in preserved["saved"]] == preserved["proposals"]
+            assert not any(e["kind"] == "finished" for e in tx.diagnosis_events(CASE))
+            return
         assert not tx.relations(CASE)
         assert tx.get(CASE).diagnosis_result == result.diagnosis_result
         log = tx.diagnosis_events(CASE)
@@ -249,6 +313,11 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
         ]
         finish = [row for row in log if row["kind"] == "action" and row["name"] == "finish"]
         if scenario == "full":
+            assert admitted.locations_by_target == {
+                pin.rsplit("@", 1)[0]: (i,) for i, pin in enumerate(subjects)
+            }
+            assert len(admitted.locations) == 2
+            assert len(result.diagnosis_result.source_bindings) == 2
             assert result.status == CaseStatus.COMPLETED
             assert [row["outcome"] for row in finish] == ["ACCEPTED"]
             bound = {f"{row.ref}@{row.version}" for row in admitted.hypothesis_bindings}
@@ -260,6 +329,12 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
                 for target, ref in zip(subjects, reports, strict=True)
             }
             assert continued["outcome"] == "CANCELLED"
+        elif invalid_at_finish:
+            assert [row["outcome"] for row in finish] == ["REJECTED", "ACCEPTED"]
+            assert all(candidate_for(tx, CASE, ref) for ref in preserved["saved"])
+            assert admitted.selected_hypotheses == (subjects[0].rsplit("@", 1)[0],)
+            assert len(admitted.locations) == (0 if retained_partial else 1)
+            assert admitted.decision.value == ("PARTIAL" if retained_partial else "CONCLUDE")
         else:
             assert result.status == CaseStatus.ABSTAINED
             assert not admitted.selected_hypotheses and not admitted.hypothesis_bindings

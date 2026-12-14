@@ -4,6 +4,7 @@ import pytest
 
 from anthill.agents.models import InvalidRoleConfiguration
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.case.result_contract import FaultLocation
 
 PROMPT_FILES = {
     "diagnosis.scoping": "scoping.md",
@@ -18,8 +19,6 @@ HOST_LEAKS = (
     "candidate_domains[].domain",
     "protocol_domains",
     "scope_prior",
-    "fault_port",
-    "fault_reason",
     "line-record",
     "question_dispositions",
     "admission_correction_history",
@@ -82,13 +81,32 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
     instructions = AgentRoleRegistry.from_package().blueprint(role_id).instructions
     for leaked_detail in HOST_LEAKS:
         assert leaked_detail not in instructions
+    scoring = "For a task with explicit scoring categories,"
+    for paragraph in instructions.split("\n\n"):
+        if role_id != "diagnosis.general" or not paragraph.startswith(scoring):
+            assert "fault_port" not in paragraph and "fault_reason" not in paragraph
 
 
-def test_diagnosis_prompt_allows_scoped_config_fallback_with_real_anchor() -> None:
+def test_diagnosis_prompt_separates_grounded_locations_from_task_output() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.general").instructions
 
-    assert "current configuration" in instructions
-    assert "exact observed line and source" in instructions
+    location_guidance = next(p for p in instructions.split("\n\n") if p.startswith("As Case owner"))
+    assert set(FaultLocation.model_fields) == {"device", "object", "fault_kind", "references"}
+    for field in ("device", "object", "references"):
+        assert f"`{field}`" in location_guidance
+    for fault_kind in ("MISSING", "INCORRECT", "EXTRANEOUS", "OPERATIONAL"):
+        assert f"`{fault_kind}`" in location_guidance
+    assert "delivered Evidence, exact raw Spans, or exact-version grounded Claims" in location_guidance
+    assert "Reuse lawful Claim citations" in location_guidance
+    assert "without trying to read evidence outside your permissions" in location_guidance
+    assert "one proven complete configuration capture" in location_guidance
+    assert "fault_port" not in location_guidance and "fault_reason" not in location_guidance
+
+    output_guidance = next(
+        p for p in instructions.split("\n\n") if p.startswith("For a task with explicit scoring categories")
+    )
+    for field in ("output_selections", "location_index", "fault_reason", "destination", "fault_port"):
+        assert f"`{field}`" in output_guidance
     assert "In `targets` list each exact delivered version once" in instructions
     assert "Claim for a local proposition or a Hypothesis for a mechanism" in instructions
     assert "`references` for background only" in instructions

@@ -16,5 +16,8 @@ def commit_observation(tx, observation, result):
             ledger, case_id=case_id, new_records=result.records,
             source=f"observation:{observation.observation_id}",
             recorded_at=observation.collected_at, observation=observation,
+            read_capture=lambda digest, size: tx.raw_outputs(case_id).read_capture(
+                digest, size, account=lambda _: None,
+            ),
         ):
             tx.append_invalidation(case_id, event)

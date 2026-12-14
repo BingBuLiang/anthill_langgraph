@@ -6,7 +6,7 @@ from json import dumps
 
 from anthill.evidence.epochs import ContextEpochs
 from anthill.case.result_contract import (
-    FaultAnchorBinding,
+    SourceBinding,
 )
 from anthill.evidence.records import EvidenceRecord
 from anthill.evidence.excerpts import EvidenceSpan
@@ -27,8 +27,8 @@ def evidence_version(
 
 def bind_source(
     row: EvidenceRecord, source: ObservationRecord, span: EvidenceSpan | None = None,
-) -> FaultAnchorBinding:
-    return FaultAnchorBinding(
+) -> SourceBinding:
+    return SourceBinding(
         evidence_id=row.evidence_id,
         observation_id=source.observation_id,
         subject_key=row.subject_key,
@@ -47,7 +47,7 @@ def bind_material(
     ref: str, version: str | int | None, cited_receipts: tuple[str, ...], field: str, *,
     observations: dict[str, ObservationRecord], events: Callable, access, permits: Callable,
     resolve_evidence: Callable, material: Callable,
-) -> tuple[str, FaultAnchorBinding, tuple[str, ...]]:
+) -> tuple[str, SourceBinding, tuple[str, ...]]:
     direct = version is None
     retained_from = None
     if not direct and ref.startswith("receipt:") and ref == version:

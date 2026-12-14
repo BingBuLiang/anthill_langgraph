@@ -10,8 +10,8 @@ r"""将成功且作用域对齐的观测转换为带版本的网络事实。
 协议相关的响应模型、作用域复核、正负事实推导由 `ReadCapability` 契约
 提供，解释器不再按 BGP 分支硬编码。
 
-Step 2 / 2-c：一次观测可以派生**多条**事实草稿（配置语义切片），解释器为每条
-草稿绑定独立、稳定的 `evidence_id`：
+一次结构化状态观测可以派生多条事实草稿；配置读取只交付原文。对于携带源定位的
+草稿，解释器仍绑定独立、稳定的 `evidence_id`：
 
 - 非配置证据（无 `source_span`）保持历史公式 ``ev:{obs}:{kind}``；
 - 携带 `source_span` 的配置证据按 Step 2 决定 6 的公式
@@ -37,11 +37,13 @@ from anthill.contracts.errors import ContractViolation
 from anthill.evidence.errors import ObservationProcessingError
 from anthill.network.errors import UnsupportedCapability
 from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
+from anthill.network.frr import READ_DEVICE_CONFIG
 from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.evidence.observation_records import ObservationRecord, observation_version_scope
 from anthill.network.capabilities import (
     CapabilityEvidenceDraft,
     CapabilityRegistry,
+    DeviceConfigCapability,
     ReadCapability,
 )
 
@@ -153,8 +155,10 @@ class ObservationInterpreter:
             return InterpretationResult(
                 status=EvidenceReadStatus.ERROR, error_code=observation.raw_archive_error,
             )
+        raw_config = request.operation == READ_DEVICE_CONFIG
         unparsed = (
-            observation.normalization_status == "NOT_ATTEMPTED"
+            raw_config
+            or observation.normalization_status == "NOT_ATTEMPTED"
             or (request.operation == READ_CLI and observation.normalization_error in {None, "RAW_CLI_UNPARSED"})
         )
         if unparsed:
@@ -164,7 +168,16 @@ class ObservationInterpreter:
                     ObservationStatus.UNSUPPORTED: EvidenceReadStatus.UNSUPPORTED,
                 }.get(observation.status, EvidenceReadStatus.ERROR)
                 return InterpretationResult(status=status, error_code=observation.error_code)
-            if request.operation != READ_CLI and not observation.raw_output_refs:
+            if raw_config:
+                if error := observation.error_code:
+                    return InterpretationResult(status=EvidenceReadStatus.ERROR, error_code=error)
+                if observation.payload.get("cli_status") == "COMMAND_ERROR":
+                    return InterpretationResult(status=EvidenceReadStatus.ERROR, error_code="COMMAND_ERROR")
+                if observation.payload.get("cli_status") == "EMPTY_OUTPUT" or not any(
+                    ref.stream == "stdout" and ref.captured_bytes for ref in observation.raw_output_refs
+                ):
+                    return InterpretationResult(status=EvidenceReadStatus.INCOMPLETE)
+            elif request.operation != READ_CLI and not observation.raw_output_refs:
                 return InterpretationResult(status=EvidenceReadStatus.INCOMPLETE)
             coverage = Coverage(
                 domain=f"cli:{observation.device}:{observation.observation_id}",
@@ -232,6 +245,8 @@ class ObservationInterpreter:
             raise ObservationProcessingError(
                 observation.observation_id, "no registered capability"
             ) from exc
+        if isinstance(capability, DeviceConfigCapability):
+            raise ObservationProcessingError(observation.observation_id, "expected a structured read capability")
         if not observation.payload:
             return InterpretationResult(status=EvidenceReadStatus.INCOMPLETE)
 

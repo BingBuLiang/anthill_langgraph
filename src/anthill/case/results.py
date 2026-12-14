@@ -2,13 +2,14 @@
 
 from functools import partial
 from hashlib import sha256
+from json import dumps
 from re import fullmatch
 from secrets import token_urlsafe
 
 from pydantic import ValidationError
 
 from anthill.case.decision import TERMINAL_PROPOSAL, candidate_for, evaluate_response
-from anthill.case.decision_basis import index_cited_claims
+from anthill.case.decision_basis import freeze_result_sources
 from anthill.case.diagnosis import DiagnosisResult
 from anthill.case.result_contract import (
     DiagnosisBasisBinding, DiagnosisDecision, DiagnosisDecisionProposal, SymptomExplanation,
@@ -18,7 +19,7 @@ from anthill.ctbench.output import scoring_line
 from anthill.evidence.decision_basis import bind_source, evidence_version
 from anthill.evidence.references import ReferenceIssue, evidence_pin
 from anthill.evidence.epochs import current_epochs
-from anthill.host.decision_sources import evidence_source, response_sources
+from anthill.host.decision_sources import response_sources, source_is_current, validation_sources
 from anthill.host.history import delivered_messages, material_delivered
 from anthill.host.report_authority import (
     current_reports,
@@ -51,22 +52,43 @@ def _version_binder(received):
     return bind_version
 
 
+def source_identity(bindings):
+    """Stable exact citation identity; raw delivery is revalidated separately."""
+    sources, index = freeze_result_sources(bindings)
+    if not sources:
+        return None
+    source_ids = {
+        key: source.model_dump(mode="json", include={
+            "evidence_id", "observation_id", "origin", "version", "stdout_digest",
+            "source_config_digest", "config_path", "span",
+        }, exclude={"span": {"retained_by", "receipt_id"}})
+        for key, source in sources.items()
+    }
+    refs = {entry.reference: entry.model_dump(mode="json") for entry in index}
+    return sha256(dumps([source_ids, refs], sort_keys=True).encode()).hexdigest()
+
+
 def propose_result(tx, case_id, actor, action, *, topology_basis=None):
-    """Publish the Agent's structured anchors and reasoning without ending the task."""
+    """Publish one validated proposal without ending the task."""
     if tx.execution(case_id)[0] != actor:
         raise ContractViolation("FINISH_ROOT_REQUIRED")
     action = TERMINAL_PROPOSAL.validate_python(action)
-    _validate(tx, case_id, actor, action, topology_basis)
+    _, _, bindings = _validate(tx, case_id, actor, action, topology_basis)
+    pinned = source_identity(bindings)
     proposal = action.model_dump(mode="json")
     for row in tx.diagnosis_events(case_id):
-        if row["kind"] == "result_proposed" and row["actor"] == actor and row["proposal"] == proposal:
+        if (
+            row["kind"] == "result_proposed" and row["actor"] == actor
+            and row["proposal"] == proposal and row.get("source_identity") == pinned
+        ):
             return row["ref"]
     ref = f"result:{token_urlsafe(9)}"
-    tx.record(case_id, kind="result_proposed", actor=actor, ref=ref, proposal=proposal)
+    tx.record(case_id, kind="result_proposed", actor=actor, ref=ref, proposal=proposal,
+              source_identity=pinned)
     return ref
 
 
-def _validate(tx, case_id, actor, action, topology_basis, result_ref=None):
+def _validate(tx, case_id, actor, action, topology_basis, result_ref=None, *, validation=None):
     """Bind one RCA on the caller's snapshot, without requiring whole-task coverage."""
     case = tx.get(case_id)
     epochs = current_epochs(tx, case_id)
@@ -74,7 +96,12 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None):
     received = material_delivered(tx, case_id, actor)
 
     structure_version = _structure_version(tx, state, topology_basis)
-    current = current_reports(tx, case_id, actor, state, topology_version=structure_version)
+    validation = validation if validation is not None else validation_sources(tx, case_id, epochs)
+    lookup, _ = validation
+    current = current_reports(
+        tx, case_id, actor, state, topology_version=structure_version,
+        source_current=lambda pin: source_is_current(tx, case_id, pin, lookup=lookup),
+    )
     delivered = dict(delivered_messages(tx, case_id, actor))
     stamped_evidence = evidence_version(epochs, tx.evidence(case_id))
 
@@ -93,7 +120,7 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None):
             return DiagnosisBasisBinding(
                 reference=ref,
                 sources=tuple(
-                    bind_source(*evidence_source(tx, case_id, source, epochs=epochs))
+                    bind_source(*lookup(source))
                     for source in report["source_pins"]
                 ),
             )
@@ -105,7 +132,7 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None):
         if not ref.startswith(("ev:", "span:")):
             return None
         try:
-            record, _, span = evidence_source(tx, case_id, ref, epochs=epochs)
+            record, _, span = lookup(ref)
         except DomainError:
             return None
         return span.span_id if span else evidence_pin(record)
@@ -133,7 +160,7 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None):
                     continue
             raise ContractViolation("RCA_CONTESTED_MECHANISM")
 
-    def assemble(proposal, chosen, anchors, bindings, basis):
+    def assemble(proposal, chosen, basis):
         if proposal.relation_refs:
             valid = {edge.ref for edge in state.current_relations(material)} & received
             for i, ref in enumerate(proposal.relation_refs):
@@ -142,7 +169,7 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None):
                         "RCA", "RELATION_NOT_CURRENT_OR_DELIVERED", f"relation_refs[{i}]", "",
                         guidance="Use a current delivered relation in propose_result.",
                     )
-        return proposal, chosen, bindings, basis
+        return proposal, chosen, basis
 
     result, error = evaluate_response(
         action,
@@ -151,7 +178,7 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None):
         evidence_version=stamped_evidence,
         bind_version=bind_version,
         sources=partial(response_sources, tx, case_id, actor, epochs, state, bind_version,
-                        topology_version=structure_version),
+                        topology_version=structure_version, validation=validation),
         require_reports=require_reports,
         bind_report=adopt_report,
         check_output=scoring_line,
@@ -173,15 +200,13 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None):
         repair = "reasoning"
         guidance = "Check the Claim grounding or submit a different lawful basis with propose_result."
     elif code == "DIAGNOSIS_BASIS_NOT_DELIVERED":
-        if field.endswith("]") and ".anchors[" in field:
-            field += ".evidence"
         message = "The cited evidence was not delivered to the current GDA."
         guidance = (
             "Obtain authorized delivery or submit a corrected propose_result with a delivered basis. "
             "Repeating FINISH or editing finish.references alone cannot repair this Result."
         )
     elif code == "CTBENCH_ANSWER_FIELDS":
-        guidance = "Correct the Result anchor with propose_result. Changing finish.content cannot change anchors."
+        guidance = "Correct the output selection with propose_result. Changing finish.content cannot change it."
     elif code.startswith(("HYPOTHESIS_", "CLAIM_", "RCA_REPORT_", "RCA_INDEPENDENT_",
                           "RCA_STRUCTURE_", "RCA_CONTESTED_", "RCA_DECISIVE_")):
         repair = "reasoning"
@@ -229,7 +254,19 @@ def _combine(proposals, task):
     if len(proposals) == 1:
         return proposals[0]
     explanations = {}
+    locations = []
+    output_selections = []
+    locations_by_target = {}
     for p in proposals:
+        offset = len(locations)
+        locations.extend(p.locations)
+        locations_by_target.update({
+            target: tuple(offset + index for index in indices)
+            for target, indices in p.locations_by_target.items()
+        })
+        output_selections.extend(selection.model_copy(
+            update={"location_index": offset + selection.location_index}
+        ) for selection in p.output_selections)
         for item in p.symptom_explanations:
             explanations.setdefault(item.symptom, []).append(item)
     return DiagnosisDecisionProposal(
@@ -238,7 +275,8 @@ def _combine(proposals, task):
         summary="\n".join(dict.fromkeys(p.summary for p in proposals)),
         follow_up="\n".join(dict.fromkeys(p.follow_up for p in proposals if p.follow_up)) or None,
         reports_by_target=mechanisms,
-        anchors=tuple(anchor for p in proposals for anchor in p.anchors),
+        locations=tuple(locations), locations_by_target=locations_by_target,
+        output_selections=tuple(output_selections),
         symptom_explanations=tuple(SymptomExplanation(
             symptom=symptom,
             explanation="\n".join(dict.fromkeys(item.explanation for item in items)),
@@ -256,7 +294,8 @@ def admit_finish(tx, case_id, actor, content, result_ids, identity, *, topology_
     if tx.execution(case_id)[0] != actor:
         raise ContractViolation("FINISH_ROOT_REQUIRED")
     case = tx.get(case_id)
-    proposals, bindings, basis, mechanisms, refs = [], [], [], {}, set()
+    validation = validation_sources(tx, case_id, current_epochs(tx, case_id))
+    proposals, basis, mechanisms, refs = [], [], {}, set()
     for index, ref in enumerate(result_ids):
         if ref in refs:
             continue
@@ -274,11 +313,18 @@ def admit_finish(tx, case_id, actor, content, result_ids, identity, *, topology_
                 guidance="Resubmit each RCA separately with propose_result and select the new Results.",
                 details={"repair": "Result", "result_ref": ref},
             ) from error
-        proposal, chosen, anchors, sources = _validate(tx, case_id, actor, action, topology_basis, ref)
+        proposal, chosen, sources = _validate(
+            tx, case_id, actor, action, topology_basis, ref, validation=validation,
+        )
+        if candidate.get("source_identity") != source_identity(sources):
+            raise ReferenceIssue(
+                "RESULT", "SOURCE_IDENTITY_CHANGED", f"references[{index}]", "",
+                guidance="Sources for this saved Result changed or were not pinned. Submit a current Result.",
+                details={"repair": "Result", "result_ref": ref},
+            )
         refs.add(ref)
         proposals.append(proposal)
         mechanisms.update({key: row.mechanism for key, row in chosen.items()})
-        bindings.extend(anchors)
         basis.extend(sources)
     if not proposals:
         raise ReferenceIssue(
@@ -295,12 +341,12 @@ def admit_finish(tx, case_id, actor, content, result_ids, identity, *, topology_
             guidance="Choose compatible Results or resubmit more concise text with propose_result.",
             details={"message": f"Combined {field}: {issue['msg']}"},
         ) from error
-    versions = {source.evidence_id: source.version
-                for source in (*bindings, *(row for item in basis for row in item.sources))}
+    sources, index = freeze_result_sources(basis)
+    versions = {source.evidence_id: source.version for source in sources.values()}
     return DiagnosisResult(
         case_id=case_id, case_revision=case.revision + 1, action_identity=identity,
         action_digest=sha256(repr((content, tuple(result_ids))).encode()).hexdigest(),
-        proposal=proposal, mechanisms=mechanisms, anchor_bindings=tuple(bindings),
-        basis_bindings=index_cited_claims(basis), evidence_versions=versions,
+        proposal=proposal, mechanisms=mechanisms, source_bindings=sources,
+        basis_bindings=index, evidence_versions=versions,
         evidence_ids=tuple(sorted(versions)), config_epoch=current_epochs(tx, case_id).config_epoch,
     )

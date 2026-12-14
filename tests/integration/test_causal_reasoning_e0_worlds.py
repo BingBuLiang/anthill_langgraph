@@ -189,14 +189,11 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
                             {
                                 "hypothesis": target,
                                 "reports": [review],
-                                "anchors": [{
+                                "locations": [{
                                     "device": EDGE,
-                                    "kind": "NON_CONFIGURATION",
+                                    "fault_kind": "OPERATIONAL",
                                     "object": "IP routing table",
-                                    "entry": "Routing Table : _public_",
-                                    "evidence": rib_source,
-                                    "destination": CLIENT,
-                                    "fault_reason": "missing static route",
+                                    "references": [rib_source],
                                 }],
                             }
                         ],

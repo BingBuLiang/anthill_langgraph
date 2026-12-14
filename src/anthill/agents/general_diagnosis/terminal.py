@@ -5,9 +5,10 @@ from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.case.result_contract import (
+    FaultLocation,
     HypothesisRef,
-    ResponseAnchor,
     SymptomExplanation,
+    TaskOutputSelection,
 )
 from anthill.reasoning.records import Text
 
@@ -22,7 +23,11 @@ class SelectedMechanism(StrictModel):
         max_length=16,
         description="Delivered formal REPORT message IDs (m:) for this exact hypothesis version.",
     )
-    anchors: tuple[ResponseAnchor, ...] = Field(min_length=1)
+    locations: tuple[FaultLocation, ...] = Field(min_length=1, max_length=32)
+    output_selections: tuple[TaskOutputSelection, ...] = Field(
+        default=(), max_length=64,
+        description="When the task requires scoring rows, explicitly select their category and locator.",
+    )
 
 
 class ConcludeAction(StrictModel):
@@ -30,13 +35,12 @@ class ConcludeAction(StrictModel):
 
     kind: Literal["CONCLUDE"] = "CONCLUDE"
     summary: Text = Field(
-        description="Explain the fault mechanism and supporting reasoning in natural language. Anchor fault_reason is only the CTBench category label."
+        description="Explain the fault mechanism and supporting reasoning in natural language."
     )
     selected: tuple[SelectedMechanism, ...] = Field(min_length=1, max_length=1)
     basis: tuple[DirectBasisRef, ...] = Field(
-        min_length=1,
-        max_length=32,
-        description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID. Cite independent reports in selected[].reports.",
+        default=(), max_length=32,
+        description="Additional causal grounds; no need to repeat location citations here.",
     )
     explained_symptoms: tuple[SymptomExplanation, ...] = Field(
         min_length=1,

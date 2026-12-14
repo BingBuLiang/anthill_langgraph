@@ -219,9 +219,13 @@ def formal_reports(tx, case_id):
             yield msg
 
 
-def current_reports(tx, case_id, actor, state, *, topology_version=lambda ref: None):
+def current_reports(
+    tx, case_id, actor, state, *, topology_version=lambda ref: None, source_current=None,
+):
     """Keep every applicable reply, including counterevidence pending delivery."""
     active = {}
+    if source_current is None:
+        source_current = lambda pin: source_is_current(tx, case_id, pin)
     for msg in formal_reports(tx, case_id):
         if msg["receiver"] != actor:
             continue
@@ -246,7 +250,7 @@ def current_reports(tx, case_id, actor, state, *, topology_version=lambda ref: N
                     for source in (closure[pin]["evidence"] if pin.startswith("claim:") else (pin,))
                 )
             )
-            if any(not source_is_current(tx, case_id, pin) for pin in sources):
+            if any(not source_current(pin) for pin in sources):
                 continue
             active[msg["message_id"], verdict["target_ref"]] = {**verdict, "source_pins": sources}
     return active

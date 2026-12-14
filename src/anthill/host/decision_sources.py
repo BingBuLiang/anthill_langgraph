@@ -1,29 +1,24 @@
-"""Resolve exact evidence and verify operator-facing anchors under the Case transaction."""
+"""Resolve and bind lawful sources to Result citations under the Case transaction."""
 
-from dataclasses import replace
+from collections import defaultdict
+from functools import lru_cache
 from datetime import UTC, datetime
 from hashlib import sha256
 
 from anthill.case.decision_basis import bind_decision_basis
-from anthill.case.result_contract import FaultAnchor
+from anthill.evidence.coverage import complete_configuration_coverage
 from anthill.evidence.epochs import current_epochs
 from anthill.contracts.errors import ContractViolation, DomainError
-from anthill.ctbench.output import scoring_locators
-from anthill.evidence.anchors import bind_missing_entry, cited_lines
-from anthill.evidence.capture import capture_within_projection
+from anthill.evidence.capture import capture_within_projection, is_configuration_source
 from anthill.evidence.decision_basis import bind_source
 from anthill.evidence.observation_records import observation_fresh
 from anthill.evidence.references import ReferenceIssue, evidence_pin, resolve_evidence
 from anthill.evidence.status import EvidenceOrigin
 from anthill.host.history import material_delivered
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.network.config_scope import (
-    is_configuration_source,
-    match_config_entry,
-)
 
 
-def evidence_source(tx, case_id, ref, *, epochs=None, verify_archive=True):
+def evidence_source(tx, case_id, ref, *, epochs=None, verify_archive=True, read_capture=None):
     """Resolve only successful, authorized, active substantive findings or exact stdout spans."""
     epochs = epochs if epochs is not None else current_epochs(tx, case_id)
     case = tx.get(case_id)
@@ -69,49 +64,65 @@ def evidence_source(tx, case_id, ref, *, epochs=None, verify_archive=True):
         ):
             raise ContractViolation("EVIDENCE_ARCHIVE_UNAVAILABLE")
         if verify_archive:
-            window = tx.raw_outputs(case_id).read_range(
-                raw.digest,
-                raw.captured_bytes,
-                span.start_byte,
-                span.end_byte,
-                account=lambda _: None,
+            data = (
+                read_capture(raw.digest, raw.captured_bytes)[span.start_byte:span.end_byte]
+                if read_capture is not None else tx.raw_outputs(case_id).read_range(
+                    raw.digest, raw.captured_bytes, span.start_byte, span.end_byte,
+                    account=lambda _: None,
+                ).data
             )
-            if sha256(window.data).hexdigest() != span.slice_digest:
+            if sha256(data).hexdigest() != span.slice_digest:
                 raise ContractViolation("EVIDENCE_ARCHIVE_INTEGRITY")
     elif not evidence.fact or evidence.fact.get("kind") == "raw_cli":
         raise ContractViolation("EVIDENCE_SUBSTANTIVE_BASIS_REQUIRED")
     return evidence, source, span
 
 
-def source_is_current(tx, case_id, pin):
+def source_is_current(tx, case_id, pin, *, lookup=None):
     if not (pin.startswith("span:") or pin.startswith("ev:") and "@" in pin):
         return False
     try:
-        evidence_source(tx, case_id, pin)
+        lookup(pin) if lookup is not None else evidence_source(tx, case_id, pin)
     except DomainError:
         return False
     return True
 
 
-def response_sources(tx, case_id, actor, epochs, state, bind_version, *, topology_version=lambda ref: None):
-    case = tx.get(case_id)
-    received = material_delivered(tx, case_id, actor)
+def validation_sources(tx, case_id, epochs):
+    """Reuse verified bytes within a Result check, never across transactions."""
+    @lru_cache(maxsize=8)
+    def read_capture(digest, size):
+        return tx.raw_outputs(case_id).read_capture(digest, size, account=lambda _: None)
 
+    @lru_cache(maxsize=128)
+    def lookup(pin):
+        return evidence_source(tx, case_id, pin, epochs=epochs, read_capture=read_capture)
+
+    return lookup, read_capture
+
+
+def response_sources(
+    tx, case_id, actor, epochs, state, bind_version, *, topology_version=lambda ref: None,
+    validation=None,
+):
+    lookup, read_capture = validation if validation is not None else validation_sources(tx, case_id, epochs)
     names = tx.material_index(case_id)
 
-    def bind_reference(reference, version, receipts, field, *, verify_archive=True, producer=None):
-        # A shared Claim carries the original citation, not a grant to read its raw source.
-        delivered = received
+    @lru_cache(maxsize=None)
+    def received(reader):
+        return material_delivered(tx, case_id, reader)
+
+    def bind_reference(reference, version, receipts, field, *, producer=None):
+        reader = actor
         if producer:
-            party = tx.instances(case_id).get(producer.instance_handle)
+            reader = producer.instance_handle
+            party = tx.instances(case_id).get(reader)
             if not party or party["capability"] != producer.role:
                 raise ContractViolation("INVALID_CITATION_PRODUCER")
-            delivered = material_delivered(tx,case_id,producer.instance_handle)
         reference = names.get(reference, reference)
         candidates = [
-            pin
-            for pin in delivered
-            if pin == reference or pin.startswith("ev:") and pin.partition("@")[0] == reference
+            pin for pin in received(reader)
+            if pin == reference or (pin.startswith("ev:") and pin.partition("@")[0] == reference)
         ]
         if version is not None:
             expected = reference if reference == version else f"{reference}@{version}"
@@ -122,138 +133,77 @@ def response_sources(tx, case_id, actor, epochs, state, bind_version, *, topolog
                     "CLAIM", "SOURCE_NOT_DELIVERED", field, "",
                     guidance="The Claim source lacks a confirmed delivery to its original producer.",
                 )
-            raise ContractViolation("DIAGNOSIS_BASIS_NOT_DELIVERED")
-        evidence, observation, span = evidence_source(
-            tx,
-            case_id,
-            candidates[0],
-            epochs=epochs,
-            verify_archive=verify_archive,
-        )
+            raise ReferenceIssue(
+                "DIAGNOSIS_BASIS", "NOT_DELIVERED", field, reference,
+                guidance="Use a source actually delivered for this citation.",
+            )
+        evidence, observation, span = lookup(candidates[0])
         if producer and span and span.receipt_id not in receipts:
             raise ContractViolation("INVALID_CITATION_RECEIPT")
-        binding = bind_source(evidence, observation, span)
-        return span.span_id if span else evidence.evidence_id, binding, receipts
+        binding = bind_source(evidence, observation, span).model_copy(update={"citation_actors": (reader,)})
+        return candidates[0], binding, receipts
+
+    adopted = {}
 
     def bind_basis(reference, field):
-        return bind_decision_basis(
-            reference, field, state=state, bind_version=bind_version, bind_source=bind_reference,
-            topology_version=topology_version,
+        if reference not in adopted:
+            adopted[reference] = bind_decision_basis(
+                reference, field, state=state, bind_version=bind_version, bind_source=bind_reference,
+                topology_version=topology_version,
+            )
+        return adopted[reference]
+
+    def bind_location(location, field):
+        device = location.device
+        bounds = tuple(
+            bind_basis(ref, f"{field}.references[{i}]") for i, ref in enumerate(location.references)
         )
+        rows = {}
+        for leaf in (leaf for binding in bounds for leaf in binding.sources):
+            observation = tx.observation(case_id, leaf.observation_id)
+            if observation.payload.get("cli_status") not in {"COMMAND_ERROR", "EMPTY_OUTPUT"}:
+                rows.setdefault(observation.device.casefold(), []).append((observation, leaf))
 
-    def bind_anchor(anchor, hypothesis, field):
-        _, binding, _ = bind_reference(
-            anchor.evidence, None, (), field, verify_archive=anchor.fault_kind != "MISSING"
-        )
-        source = tx.observation(case_id, binding.observation_id)
-        if source is not None and source.payload.get("cli_status") in {"COMMAND_ERROR", "EMPTY_OUTPUT"}:
-            raise ReferenceIssue(
-                "CONFIGURATION_ANCHOR", "WRONG_SOURCE", f"{field}.evidence", anchor.evidence,
-                guidance="This capture contains no usable CLI output. Cite a successful source for the anchor.",
-            )
-        if source is None or source.device.casefold() != anchor.device.casefold():
-            raise ContractViolation("CONFIGURATION_ANCHOR_DEVICE_MISMATCH")
-        config = is_configuration_source(source, binding.origin is EvidenceOrigin.EXPLICIT_CONFIG)
-        if config != (anchor.kind == "CONFIGURATION"):
-            raise ContractViolation("CONFIGURATION_ANCHOR_WRONG_SOURCE")
-        if config and (
-            not epochs.config_epoch or binding.version.config_epoch != epochs.config_epoch
-        ):
-            raise ContractViolation("CONFIGURATION_ANCHOR_STALE")
+        def issue(code, key, guidance):
+            raise ReferenceIssue("FAULT_LOCATION", code, f"{field}.{key}", "", guidance=guidance)
 
-        def issue(code, attribute, *_, guidance):
-            return ReferenceIssue(
-                "CONFIGURATION_ANCHOR",
-                code,
-                f"{field}.{attribute}",
-                anchor.evidence,
-                guidance=guidance,
-            )
-
-        span = binding.span
-        raw = next((item for item in source.raw_output_refs if item.stream == "stdout"), None)
-        scope_name, scope_range, contribution = anchor.object, None, anchor.entry
-        if anchor.fault_kind == "MISSING":
-            windows = (
-                item
-                for ref in received
-                if ref.startswith("span:") and (item := tx.span(case_id, ref)) is not None
-            )
-            scope, interface = bind_missing_entry(
-                anchor,
-                binding,
-                source,
-                field,
-                config_epoch=epochs.config_epoch,
-                delivered_spans=windows,
-                read_capture=lambda digest, size: tx.raw_outputs(case_id).read_capture(
-                    digest,
-                    size,
-                    account=lambda _: None,
-                ),
-            )
-            scope_name, scope_range = scope.path, (scope.start, scope.end)
-            spec = anchor.expected_spec
-            assert spec is not None
-            contribution = f"Explicit {spec.match} absent: {' '.join(spec.tokens)}"
+        if device is None and len(rows) != 1:
+            issue("DEVICE_REQUIRED", "device", "Name the fault device when the usable sources are not unique.")
+        key = next(iter(rows)) if device is None else device.casefold()
+        if key not in rows:
+            issue("DEVICE_MISMATCH", "device", "Use a device identified by the cited sources.")
+        material = rows[key]
+        config = [
+            (source, leaf) for source, leaf in material
+            if is_configuration_source(source, leaf.origin is EvidenceOrigin.EXPLICIT_CONFIG)
+        ]
+        if location.fault_kind == "OPERATIONAL":
+            eligible = len(config) < len(material)
         else:
-            lines = None
-            if span is not None:
-                assert raw is not None
-                raw_store = tx.raw_outputs(case_id)
+            config = [(source, leaf) for source, leaf in config if epochs.config_epoch
+                      and leaf.version.config_epoch == epochs.config_epoch]
+            eligible = bool(config)
+        if not eligible:
+            issue("WRONG_SOURCE", "references", "Cite current material of the selected fault type on this device.")
 
-                def window(start, end):
-                    return replace(
-                        raw_store.read_range(
-                            raw.digest, raw.captured_bytes, start, end, account=lambda _: None
-                        ),
-                        ref=raw,
-                    )
+        if location.fault_kind == "MISSING":
+            # Completeness is checked for one actual reader and source, not a union of
+            # different captures or access rights. An adopted Claim is not a raw grant.
+            views = defaultdict(list)
+            captured = {}
+            for source, leaf in config:
+                if leaf.span is None:
+                    continue
+                for reader in leaf.citation_actors:
+                    view = (source.observation_id, leaf.span.blob_digest, reader)
+                    views[view].append(leaf.span)
+                    captured[view] = source
+            if not any(complete_configuration_coverage(
+                captured[view], spans, epochs.config_epoch, read_capture,
+            ) for view, spans in views.items()):
+                issue("SCOPE_INCOMPLETE", "references",
+                      "Cite confirmed spans covering one proven complete configuration capture.")
 
-                lines = cited_lines(span, window)
-            interface = match_config_entry(
-                anchor,
-                source,
-                config=config,
-                lines=lines,
-                blocks=binding.config_path.blocks if binding.config_path else (),
-                issue=issue,
-            )
-        assert contribution is not None
-        fault_port = anchor.fault_port
-        output = case.task.output_spec
-        if output is not None and output.fault_reasons_by_locator:
-            locators = scoring_locators(output, anchor.fault_reason)
-            if interface and (
-                locators.keys() == {"fault-port"} or "fault-port" in locators and fault_port
-            ):
-                if fault_port and fault_port.casefold() != interface.casefold():
-                    raise ReferenceIssue(
-                        "CTBENCH", "ANSWER_FIELDS", f"{field}.fault_port", "",
-                        guidance="Use the interface identifier established by the cited configuration.",
-                    )
-                fault_port = interface
-        return FaultAnchor(
-            hypothesis_ref=hypothesis,
-            kind=anchor.kind,
-            device=source.device,
-            localization=f"{scope_name} / {contribution}"[:1600],
-            evidence_ref=binding.evidence_id,
-            span_ref=span.span_id if span else None,
-            contribution=contribution[:1600],
-            destination=anchor.destination,
-            fault_port=fault_port,
-            fault_reason=anchor.fault_reason,
-            fault_kind=anchor.fault_kind,
-            expected_spec=anchor.expected_spec,
-        ), binding.model_copy(
-            update={
-                "anchor_object": scope_name,
-                "anchor_entry": anchor.entry,
-                "fault_kind": anchor.fault_kind,
-                "expected_spec": anchor.expected_spec,
-                "scope_range": scope_range,
-            }
-        )
+        return location.model_copy(update={"device": material[0][0].device}), bounds
 
-    return bind_basis, bind_anchor
+    return bind_basis, bind_location

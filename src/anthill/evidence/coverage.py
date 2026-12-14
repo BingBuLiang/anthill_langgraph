@@ -4,9 +4,12 @@ This module implements coverage-based reasoning rules, determining whether an
 observation's coverage is sufficient to prove negative claims (absence of entities).
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 
-from anthill.evidence.status import EvidenceOrigin
+from anthill.evidence.capture import configuration_capture, configuration_capture_complete
+from anthill.evidence.excerpts import EvidenceSpan
+from anthill.evidence.observation_records import ObservationRecord
+from anthill.evidence.status import EvidenceOrigin, ObservationStatus
 from anthill.evidence.records import EvidenceRecord
 
 
@@ -35,6 +38,44 @@ def range_gaps(
     if cursor < end:
         missing.append((cursor, end))
     return missing
+
+
+
+def complete_configuration_coverage(
+    source: ObservationRecord,
+    windows: Collection[EvidenceSpan],
+    config_epoch: str | None,
+    read_capture: Callable[[str, int], bytes],
+) -> bool:
+    """Check a single capture's complete range, not a proposition about its contents.
+
+    The caller supplies already authenticated and confirmed windows for a single
+    reader. Restricted views cannot prove a complete location scope from prose alone.
+    """
+    scope = configuration_capture(source)
+    if (
+        scope is None or scope[0] is not None
+        or not config_epoch or source.payload.get("config_epoch") != config_epoch
+        or source.raw_archive_status != "AVAILABLE"
+        or source.status is not ObservationStatus.SUCCEEDED
+        or source.truncated or source.error_code
+    ):
+        return False
+    stdout = [ref for ref in source.raw_output_refs if ref.stream == "stdout"]
+    if len(stdout) != 1:
+        return False
+    blob = stdout[0]
+    if blob.capture_complete is not True or blob.truncated or blob.captured_bytes <= 0:
+        return False
+    intervals = [
+        (span.start_byte, span.end_byte, span.slice_digest)
+        for span in windows
+        if span.observation_id == source.observation_id and span.stream == "stdout"
+        and span.blob_digest == blob.digest and span.end_byte <= blob.captured_bytes
+    ]
+    return not range_gaps((0, blob.captured_bytes), intervals) and configuration_capture_complete(
+        read_capture(blob.digest, blob.captured_bytes), scope[1],
+    )
 
 
 def unread_handoffs(

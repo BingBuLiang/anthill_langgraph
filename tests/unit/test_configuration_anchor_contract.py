@@ -1,4 +1,4 @@
-"""R5b grammar, binder/schema parity, and source-coverage negative controls."""
+"""FaultLocation schema parity and configuration capture envelope controls."""
 
 from hashlib import sha256
 from types import SimpleNamespace
@@ -8,211 +8,141 @@ import pytest
 from pydantic import ValidationError
 
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.case.decision import TERMINAL_PROPOSAL
+from anthill.case.result_contract import FaultLocation
+from anthill.evidence.capture import configuration_capture_complete
+from anthill.evidence.coverage import complete_configuration_coverage
 from anthill.evidence.epochs import ContextEpochs
-from anthill.case.result_contract import ResponseAnchor
-from anthill.evidence.status import ObservationStatus
 from anthill.evidence.excerpts import EvidenceSpan
 from anthill.evidence.observation_records import RawOutputRef
-from anthill.evidence.anchors import bind_missing_entry
-from anthill.evidence.references import ReferenceIssue
+from anthill.evidence.status import ObservationStatus
 from anthill.host.executor import runtime_hooks
 from anthill.network.capabilities import containerlab_capabilities
-from anthill.network.config_scope import configuration_coverage
 
-MISSING = {
-    "device": "EDGE",
-    "kind": "CONFIGURATION",
-    "fault_kind": "MISSING",
-    "object": "global",
-    "entry": None,
-    "evidence": "E1",
-    "expected_spec": {"match": "EXACT_ENTRY", "tokens": ["vlan", "120"]},
-}
+MISSING = {"fault_kind": "MISSING", "object": "设备缺少所需策略", "references": ["span:configured"]}
 
 
 @pytest.mark.parametrize(
     ("change", "accepted"),
     (
         ({}, True),
-        ({"fault_kind": "INCORRECT", "entry": "vlan 120", "expected_spec": None}, True),
-        (
-            {
-                "kind": "NON_CONFIGURATION",
-                "fault_kind": None,
-                "entry": "Routing table",
-                "expected_spec": None,
-            },
-            True,
-        ),
+        ({"device": "EDGE"}, True),
+        ({"fault_kind": "OPERATIONAL", "references": ["ev:state"]}, True),
+        ({"object": "custom policy / 嵌套规则", "references": ["claim:edge@1"]}, True),
+        ({"fault_kind": "INCORRECT", "references": ["E1"]}, True),
+        ({"fault_kind": "EXTRANEOUS", "references": ["claim:edge@12", "span:archive"]}, True),
+        ({"references": ["claim:edge"]}, False),
+        ({"references": ["result:unknown"]}, False),
+        ({"references": []}, False),
+        ({"fault_kind": "CONFIGURATION"}, False),
+        ({"kind": "CONFIGURATION"}, False),
         ({"entry": "interface Vlanif120"}, False),
-        ({"fault_kind": "EXTRANEOUS", "entry": None, "expected_spec": None}, False),
-        ({"kind": "NON_CONFIGURATION"}, False),
-        ({"kind": "NON_CONFIGURATION", "fault_kind": None, "entry": "Routing table"}, False),
-        (
-            {
-                "kind": "NON_CONFIGURATION",
-                "fault_kind": None,
-                "entry": "Routing table",
-                "expected_spec": None,
-                "scope_range": [0, 100],
-            },
-            False,
-        ),
-        (
-            {
-                "kind": "NON_CONFIGURATION",
-                "fault_kind": None,
-                "entry": "Routing table",
-                "expected_spec": None,
-                "verified_absence": True,
-            },
-            False,
-        ),
-        ({"fault_kind": None}, False),
-        ({"expected_spec": {"match": "EXACT_ENTRY", "tokens": []}}, False),
-        ({"expected_spec": {"match": "ENTRY_PREFIX", "tokens": ["vlan", ".*"]}}, False),
-        ({"expected_spec": {"match": "REGEX", "tokens": ["vlan", "120"]}}, False),
-        ({"expected_spec": {"match": "EXACT_ENTRY", "tokens": ["vlan", "${TARGET}"]}}, False),
+        ({"evidence": "span:legacy"}, False),
+        ({"fault_reason": "a task output belongs elsewhere"}, False),
+        ({"fault_port": "edge"}, False),
+        ({"scope_range": [0, 100]}, False),
+        ({"expected_spec": {"match": "EXACT_ENTRY", "tokens": ["vlan", "120"]}}, False),
     ),
 )
-def test_anchor_native_schema_and_binder_agree(change, accepted):
-    schema_library = pytest.importorskip("jsonschema")
-    roles = AgentRoleRegistry.from_package()
+def test_native_location_schema_only_exposes_generic_fields(change, accepted):
+    jsonschema = pytest.importorskip("jsonschema")
     tool = runtime_hooks(
-        roles=roles,
-        read_gateway=None,
-        capabilities=containerlab_capabilities(),
+        roles=AgentRoleRegistry.from_package(), read_gateway=None, capabilities=containerlab_capabilities(),
         epochs=ContextEpochs(),
     )["tools"]["propose_result"][0]["function"]
+    schema = tool["parameters"]
+    location = MISSING | change
     use = {
         "kind": "CONCLUDE",
         "summary": "Controlled example.",
-        "selected": [
-            {"hypothesis": "hyp:edge@1", "reports": ["m:fixture"], "anchors": [MISSING | change]}
+        "selected": [{
+            "hypothesis": "hyp:edge@1", "reports": ["m:fixture"], "locations": [location],
+            "output_selections": [{"location_index": 0, "fault_reason": "policy error", "fault_port": "P1"}],
+        }],
+        "explained_symptoms": [
+            {"symptom": "symptom-1", "explanation": "The control failed.", "hypotheses": ["hyp:edge@1"]}
         ],
-        "basis": ["E1"],
-        "explained_symptoms": [dict(symptom="symptom-1",explanation="The control failed.",hypotheses=["hyp:edge@1"])],
     }
-    assert schema_library.Draft202012Validator(tool["parameters"]).is_valid(use) is accepted
+    assert set(schema["$defs"]["FaultLocation"]["properties"]) == {
+        "device", "object", "fault_kind", "references",
+    }
+    assert "anchors" not in schema["$defs"]["SelectedMechanism"]["properties"]
+    assert jsonschema.Draft202012Validator(schema).is_valid(use) is accepted
     if accepted:
-        from anthill.case.decision import TERMINAL_PROPOSAL
-
-        assert TERMINAL_PROPOSAL.validate_python(use).selected[
-            0
-        ].anchors[0] == ResponseAnchor.model_validate(
-            MISSING | change,
+        assert TERMINAL_PROPOSAL.validate_python(use).selected[0].locations[0] == (
+            FaultLocation.model_validate(location)
         )
     else:
-        from anthill.case.decision import TERMINAL_PROPOSAL
-
         with pytest.raises(ValidationError):
             TERMINAL_PROPOSAL.validate_python(use)
 
 
-@pytest.mark.parametrize(
-    ("data", "scope", "status"),
-    (
-        (
-            b"router bgp 65000\n address-family ipv4 unicast\n  network 192.0.2.0/24\n"
-            b" exit-address-family\n!\nend\n",
-            "router bgp 65000 / address-family ipv4 unicast",
-            None,
-        ),
-        (b"#\nreturn\n", "global", "SCOPE_INCOMPLETE"),
-        (b"interface eth0\n description first line \\\n continued\nend\n", "global", "UNSUPPORTED"),
-        (b'interface eth0\n description "<redacted>"\n!\nend\n', "global", "SCOPE_INCOMPLETE"),
-        (b"interface eth0\n ---- More ----\n!\nend\n", "global", "SCOPE_INCOMPLETE"),
-        (b"interface eth0\n first\n  ambiguous\n!\nend\n", "global", "UNSUPPORTED"),
-        (b"interface eth0\n shutdown\n!\nend\n", "interface eth1", "SCOPE_NOT_FOUND"),
-        (b"vlan 10\nend\nvlan 20\nend\n", "global", "SCOPE_INCOMPLETE"),
-    ),
-)
-def test_explicit_cli_view_boundaries(data, scope, status):
-    if status == "UNSUPPORTED":
-        view = configuration_coverage(data, scope, ("frr", None, False))
-        assert view.entries is None
-        assert (view.start, view.end) == (0, len(data))
-    elif status is None:
-        view = configuration_coverage(data, scope, ("frr", None, False))
-        assert view.entries == (("network", "192.0.2.0/24"),)
-        assert b"exit-address-family" not in data[view.start : view.end]
-    else:
-        with pytest.raises(ValueError, match=status):
-            configuration_coverage(
-                data, scope, ("vrp" if b"return" in data else "frr", None, False)
-            )
+def test_location_object_must_not_be_blank():
+    with pytest.raises(ValidationError, match="object"):
+        FaultLocation.model_validate(MISSING | {"object": " \t "})
 
 
 @pytest.mark.parametrize(
-    "control",
-    (
-        "failed",
-        "truncated",
-        "unknown-completeness",
-        "partial-delivery",
-        "no-receipt",
-        "stale",
-        "unknown-epoch",
-    ),
+    ("data", "terminator", "complete"),
+    [
+        ("设备 policy\n\t未知内容 <示例>\nend".encode(), b"end", True),
+        (b"interface eth0\n description first line \\\n continued\nend\n", b"end", True),
+        (b"<edge>display current-configuration\n#\nsysname edge\n#\nreturn\n<edge>", b"return", True),
+        (b"<edge>display current-configuration\n#\nsysname edge\n#\n<edge>", b"return", False),
+        (b"#\nreturn\n", b"return", False),
+        (b'interface eth0\n description "<redacted>"\n!\nend\n', b"end", False),
+        (b"interface eth0\n ---- More ----\n!\nend\n", b"end", False),
+        (b"vlan 10\nend\nvlan 20\nend\n", b"end", False),
+        (b"interface eth0\n\t[ omitted ]\nend\n", b"end", False),
+        (b"interface eth0\n\t***\nend\n", b"end", False),
+        (b"interface eth0\n\tError: capture unavailable\nend\n", b"end", False),
+    ],
 )
-def test_missing_guard_never_fetches_ineligible_scope(control):
+def test_capture_framing_only(data, terminator, complete):
+    assert configuration_capture_complete(data, terminator) is complete
+
+
+@pytest.mark.parametrize("defect", [
+    None, "stale", "unknown", "truncated", "unavailable", "failure", "gap", "different-capture",
+    "different-digest", "restricted-view",
+])
+def test_complete_range_verifies_a_single_observation_and_never_reads_an_ineligible_source(defect):
     data = b"vlan 10\nend\n"
     digest = sha256(data).hexdigest()
-    stdout = RawOutputRef(
-        stream="stdout",
-        digest=digest,
-        captured_bytes=len(data),
-        capture_complete=(None if control == "unknown-completeness" else control != "truncated"),
-        truncated=control == "truncated",
+    request = SimpleNamespace(
+        operation="READ_DEVICE_CONFIG", args={"section": "bgp" if defect == "restricted-view" else "all"},
     )
-    request = SimpleNamespace(args={"section": "all"})
-    observation = SimpleNamespace(
-        request=request,
-        matches_request=lambda req: req is request,
-        operation="READ_DEVICE_CONFIG",
-        payload={
-            "command": "show running-config",
-            "config_epoch": {"stale": "old", "unknown-epoch": None}.get(control, "now"),
+    raw = RawOutputRef(
+        stream="stdout", digest=digest, captured_bytes=len(data),
+        capture_complete=None if defect == "unknown" else defect != "truncated",
+        truncated=defect == "truncated",
+    )
+    source = SimpleNamespace(
+        observation_id="obs:current", request=request, matches_request=lambda req: req is request,
+        operation="READ_DEVICE_CONFIG", payload={
+            "command": "show running-config bgp" if defect == "restricted-view" else "show running-config",
+            "config_epoch": "old" if defect == "stale" else "now",
         },
-        status=ObservationStatus.FAILED if control == "failed" else ObservationStatus.SUCCEEDED,
-        truncated=control == "truncated",
-        error_code=None,
-        raw_output_refs=(stdout,),
+        status=ObservationStatus.FAILED if defect == "failure" else ObservationStatus.SUCCEEDED,
+        truncated=defect == "truncated", error_code=None,
+        raw_archive_status="UNAVAILABLE" if defect == "unavailable" else "AVAILABLE",
+        raw_output_refs=(raw,),
     )
-    span = EvidenceSpan(
-        span_id="span:one",
-        observation_id="obs",
-        stream="stdout",
-        blob_digest=digest,
-        slice_digest=digest,
-        start_byte=0,
-        end_byte=len(data) - (control == "partial-delivery"),
-        retained_by="i:agent",
-        receipt_id="receipt",
-    )
-    binding = SimpleNamespace(span=span)
-    read = Mock(side_effect=AssertionError("must not read even local unqualified bytes"))
-    with pytest.raises(ReferenceIssue) as error:
-        bind_missing_entry(
-            ResponseAnchor.model_validate(MISSING),
-            binding,
-            observation,
-            "anchor",
-            config_epoch="now",
-            delivered_spans=() if control == "no-receipt" else (span,),
-            read_capture=read,
+    def span(start, stop, oid, blob):
+        return EvidenceSpan(
+            span_id=f"span:{start}", observation_id=oid, stream="stdout", start_byte=start,
+            end_byte=stop, blob_digest=blob, slice_digest=sha256(data[start:stop]).hexdigest(),
+            retained_by="i:recipient", receipt_id="fixture-receipt",
         )
-    assert error.value.code == (
-        "CONFIGURATION_ANCHOR_STALE"
-        if control in {"stale", "unknown-epoch"}
-        else "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE"
+    first = span(0, 4, source.observation_id, digest)
+    last = span(
+        5 if defect == "gap" else 4, len(data),
+        "obs:other" if defect == "different-capture" else source.observation_id,
+        "1" * 64 if defect == "different-digest" else digest,
     )
-    read.assert_not_called()
-
-
-def test_device_prompt_does_not_hide_a_literal_or_replace_the_terminator():
-    data = b"<edge>display current-configuration\n#\nsysname edge\n#\nreturn\n<edge>"
-    view = configuration_coverage(data, "global", ("vrp", None, False))
-    assert view.entries == (("sysname", "edge"),)
-    with pytest.raises(ValueError, match="SCOPE_INCOMPLETE"):
-        configuration_coverage(data.replace(b"return\n", b""), "global", ("vrp", None, False))
+    read_capture = Mock(return_value=data)
+    assert complete_configuration_coverage(source, (first, last), "now", read_capture) == (defect is None)
+    if defect is None:
+        read_capture.assert_called_once_with(digest, len(data))
+    else:
+        read_capture.assert_not_called()

@@ -16,7 +16,7 @@ _FIELDS = frozenset("""
     evidence sources source_ref source_refs observation_id observation_ids observation_refs
     capture_ref source_captures evidence_id evidence_ref evidence_refs span_ref span_refs
     basis basis_refs grounds keep_refs reference_cues supporting_evidence_refs
-    anchor_evidence_ref receipt_id window_source_refs
+    receipt_id window_source_refs
 """.split())
 _DISPLAY = _FIELDS | {"ref", "refs", "version", "material_ref", "material_refs", "domain", "subject_key"}
 _FEEDBACK = _DISPLAY | {"reference", "invalid_refs"}
@@ -43,6 +43,10 @@ def map_material_refs(value, transform, *, fields=_FIELDS, key=""):
                 result[k] = transform(k, v)
             elif k == "source" and "quote" in value and isinstance(v, str):
                 result[k] = transform(k, v)
+            elif key == "locations" and k == "references":
+                # Result location citations are typed material slots. Communication
+                # references elsewhere preserve their own exact domain contract.
+                result[k] = map_material_refs(v, transform, fields=fields | {k}, key=k)
             elif k == "ref" and value.get("kind") == "observation" and isinstance(v, str):
                 result[k] = transform(k, v)
             else:

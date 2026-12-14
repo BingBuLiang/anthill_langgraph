@@ -87,15 +87,14 @@ def append_observation(store, fact=FACT, *, epochs=None):
 
 
 def proposal(target, refs, *, second=None):
-    anchor = {
+    location = {
         "device": "EXAMPLE",
-        "object": "state record",
-        "entry": "closed",
-        "kind": "NON_CONFIGURATION",
-        "evidence": FACT,
+        "object": "closed state record",
+        "fault_kind": "OPERATIONAL",
+        "references": [FACT],
     }
     selected = [
-        {"hypothesis": t, "reports": refs, "anchors": [anchor]} for t in (target, second) if t
+        {"hypothesis": t, "reports": refs, "locations": [location]} for t in (target, second) if t
     ]
     return "propose_result", {
         "kind": "CONCLUDE",

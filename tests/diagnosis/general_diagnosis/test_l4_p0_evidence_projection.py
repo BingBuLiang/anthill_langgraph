@@ -32,12 +32,11 @@ from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
 from anthill.host.scopes import InvestigationScope
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import (
-    CONFIG_PARSER_VERSION,
-    CONFIG_SEMANTIC_MODEL_VERSION,
     READ_DEVICE_CONFIG,
     CapabilityRegistry,
     DeviceConfigCapability,
 )
+from anthill.network.frr import CONFIG_PARSER_VERSION
 from anthill.topology.pool import TopologyPool
 
 _RTR = "rtr-1"
@@ -116,10 +115,7 @@ def _materials(records: tuple[EvidenceRecord, ...]) -> dict[str, Any]:
         ledger=ledger,
         capabilities=CapabilityRegistry(
             [
-                DeviceConfigCapability(
-                    parser_version=CONFIG_PARSER_VERSION,
-                    semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
-                )
+                DeviceConfigCapability()
             ]
         ),
         budget=BudgetLedger({BudgetResource.NETWORK_READ: 4}),

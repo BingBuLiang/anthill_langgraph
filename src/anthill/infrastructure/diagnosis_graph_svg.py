@@ -206,7 +206,6 @@ def render_svg(view):
             )
         notes.append(scope_text)
     visible_kinds = {
-        "missing_anchor",
         "external_basis",
         "unresolved_precondition",
         "missing_reference",

@@ -1,6 +1,7 @@
 """Synthetic L5 component tests for policy scope and presentation."""
 
 from datetime import UTC, datetime
+from hashlib import sha256
 
 import pytest
 from pydantic import ValidationError
@@ -8,16 +9,19 @@ from pydantic import ValidationError
 from anthill.case.records import CaseRecord, DiagnosisGoal, OutputSpec, TaskContract
 from anthill.reasoning.records import Hypothesis, Producer, CognitionCommit
 from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.excerpts import EvidenceSpan
 from anthill.case.diagnosis import DiagnosisResult
-from anthill.case.result_contract import ResponseAnchor
+from anthill.case.result_contract import FaultLocation
+from anthill.case.decision_basis import freeze_result_sources
 from anthill.evidence.status import EvidenceOrigin, ObservationStatus
 from anthill.evidence.records import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
 from anthill.network.reads import ReadRequest
-from anthill.evidence.observation_records import ObservationRecord
+from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
 from anthill.ctbench.output import scoring_line
 from anthill.entrypoints.presentation import render_diagnosis_result
 from anthill.evidence.references import evidence_pin
 from anthill.host.decision_sources import response_sources
+from anthill.host.history import confirm_delivery
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.capabilities import BgpRouteScope
 from anthill.case.decision import TERMINAL_PROPOSAL, evaluate_response
@@ -26,6 +30,7 @@ from anthill.reasoning.graph import EpistemicState
 DEVICE = "edge-a"
 PREFIX = "198.51.100.0/24"
 DESTINATION = "198.51.100.10"
+CONFIG_LINE = "route-map IMPORT-UPLINK deny 5"
 PEER = "192.0.2.18"
 POLICY = {
     "device": DEVICE,
@@ -80,7 +85,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
             coverage=Coverage(domain=subject, completeness="COMPLETE", negative_proof="OPEN_WORLD"),
             origin=EvidenceOrigin.EXPLICIT_CONFIG if config else EvidenceOrigin.OBSERVED_STATE,
             source_span=ConfigPath(
-                blocks=("route-map IMPORT-UPLINK deny 5",),
+                blocks=(CONFIG_LINE,),
                 section="bgp",
                 view="running",
                 line_start=3,
@@ -139,9 +144,6 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
                 "session_state": "Established",
             },
         )
-    request = ReadRequest(
-        request_id="request:fixture", case_id=case.case_id, device=DEVICE, operation="READ_CLI"
-    )
     state = EpistemicState(case_id=case.case_id)
     producer = Producer(role="diagnosis.general", instance_handle="i:gda")
     state.record_cognition(
@@ -167,7 +169,37 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
     with store.transaction() as tx:
         tx.create(case)
         tx.record(case.case_id, kind="initialized", **EPOCHS.model_dump())
+        spans = {}
+        captured = {}
         for row in records.values():
+            config = row.origin == EvidenceOrigin.EXPLICIT_CONFIG
+            command = "show running-config" if config else "show ip bgp"
+            request = ReadRequest(
+                request_id=f"request:{row.evidence_id}", case_id=case.case_id, device=DEVICE,
+                operation="READ_CLI", args={"command": command},
+            )
+            raw = ()
+            if config:
+                header = f"hostname {DEVICE}\n! {row.evidence_id}\n".encode()
+                line = (CONFIG_LINE + "\n").encode()
+                data = header + line + b"!\nend\n"
+                digest = store.raw_outputs(case.case_id).put(data)
+                raw = (RawOutputRef(
+                    stream="stdout", digest=digest, captured_bytes=len(data), capture_complete=True,
+                ),)
+                span = EvidenceSpan(
+                    span_id=f"span:{row.evidence_id}",
+                    observation_id=row.observation_id,
+                    stream="stdout",
+                    start_byte=len(header),
+                    end_byte=len(header) + len(line),
+                    blob_digest=digest,
+                    slice_digest=sha256(line).hexdigest(),
+                    retained_by=actor,
+                    receipt_id=f"receipt:{row.evidence_id}",
+                )
+                spans[row.evidence_id] = span
+                captured[row.evidence_id] = f"ev:{row.observation_id}:raw-cli"
             tx.append_observation(
                 ObservationRecord(
                     observation_id=row.observation_id,
@@ -178,32 +210,54 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
                     status=ObservationStatus.SUCCEEDED,
                     collected_at=row.version.observed_at,
                     request=request,
+                    raw_archive_status="AVAILABLE" if config else None,
+                    raw_output_refs=raw,
+                    payload={
+                        "source": "CTBENCH_STATIC_REPLAY",
+                        "executed_command": command,
+                        "config_epoch": EPOCHS.config_epoch,
+                    },
                 )
             )
             tx.append_evidence(row)
-        tx.record(
-            case.case_id,
-            kind="material_delivered",
-            actor=actor,
-            turn="wire",
-            refs=[f"{row.evidence_id}@{evidence_pin(row)}" for row in records.values()],
+            if config:
+                tx.append_evidence(EvidenceRecord(
+                    case_id=case.case_id, observation_id=row.observation_id,
+                    evidence_id=captured[row.evidence_id], subject_key=row.observation_id,
+                    origin=EvidenceOrigin.EXPLICIT_CONFIG, fact={"kind": "raw_cli"},
+                    coverage=row.coverage, version=row.version, parser_version="fixture",
+                ))
+                tx.retain_span(case.case_id, spans[row.evidence_id])
+        materials = [f"{row.evidence_id}@{evidence_pin(row)}" for row in records.values()]
+        materials.extend(span.span_id for span in spans.values())
+        assert confirm_delivery(
+            tx, case.case_id, actor, "wire",
+            {"events": [], "workbench": {
+                "material_refs": materials,
+                "evidence_working_set": [
+                    {"material_ref": span.span_id, "text": CONFIG_LINE + "\n"}
+                    for span in spans.values()
+                ],
+            }},
+            [], materials,
         )
-    anchor = ResponseAnchor(
-        device=DEVICE,
-        object="IMPORT-UPLINK",
-        entry="route-map IMPORT-UPLINK deny 5",
-        fault_kind="INCORRECT",
-        evidence=entry.evidence_id,
-        destination=DESTINATION,
-        fault_reason="import-policy",
+        [receipt] = [row for row in tx.diagnosis_events(case.case_id)
+                     if row["kind"] == "material_delivered"]
+        assert set(receipt["raw_spans"]) == {span.span_id for span in spans.values()}
+
+    location = FaultLocation(
+        device=DEVICE, object="IMPORT-UPLINK", fault_kind="INCORRECT",
+        references=(spans[entry.evidence_id].span_id,),
     )
+    selection = {"location_index": 0, "destination": DESTINATION, "fault_reason": "import-policy"}
     payload = {
         "kind": "CONCLUDE",
         "summary": "The entry rejects the peer's prefix.",
         "selected": [
             {
                 "hypothesis": "hyp:test@1",
-                "anchors": [anchor.model_dump()],
+                "locations": [location.model_dump()],
+                "output_selections": [selection],
                 "reports": ["m:independent"],
             }
         ],
@@ -224,20 +278,16 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
         # Actual independent report and receipt are tested separately through SDK.
         with store.transaction(write=False) as tx:
 
-            def assemble(proposal, chosen, anchors, bindings, basis):
-                versions = {
-                    row.evidence_id: row.version
-                    for row in (
-                        *bindings,
-                        *(item for binding in basis for item in binding.sources),
-                    )
-                }
+            def assemble(proposal, chosen, basis):
+                sources, index = freeze_result_sources(basis)
+                versions = {row.evidence_id: row.version for row in sources.values()}
                 return DiagnosisResult(
                     case_id=case.case_id,
                     case_revision=case.revision + 1,
                     proposal=proposal,
                     mechanisms={ref: item.mechanism for ref, item in chosen.items()},
-                    anchor_bindings=bindings,
+                    source_bindings=sources,
+                    basis_bindings=index,
                     evidence_versions=versions,
                     evidence_ids=tuple(versions),
                     config_epoch=EPOCHS.config_epoch,
@@ -260,55 +310,48 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
 
     result, issue = admit(payload)
     assert issue is None
-    assert result.anchor_bindings[0].config_path == entry.source_span
-    expected_evidence = {entry.evidence_id, *({"ev:peer"} if history == "processed" else set())}
-    assert set(result.evidence_ids) == expected_evidence
+    first = spans[entry.evidence_id]
+    assert result.source_bindings[first.span_id].span == first
+    assert any(source.config_path == entry.source_span for source in result.source_bindings.values())
+    expected_basis = {entry.evidence_id, *({"ev:peer"} if history == "processed" else set())}
+    assert set(result.evidence_ids) == expected_basis | {captured[entry.evidence_id]}
     assert result.config_epoch == EPOCHS.config_epoch
-    assert (
-        render_diagnosis_result(result, case.task.output_spec)
-        == f"{DEVICE};{DESTINATION};import-policy"
-    )
-    assert result.proposal.anchors[0].evidence_ref == entry.evidence_id
+    assert render_diagnosis_result(result, case.task.output_spec) == f"{DEVICE};{DESTINATION};import-policy"
+    assert result.proposal.locations[0].references == (first.span_id,)
     with pytest.raises(ValidationError) as duplicate:
         admit(payload | {"selected": payload["selected"] * 2})
     assert duplicate.value.errors()[0]["loc"] == ("selected",)
 
-    different_source = anchor.model_copy(update={"evidence": binding.evidence_id})
-    selected = {
-        "hypothesis": "hyp:test@1",
-        "reports": ["m:independent"],
-        "anchors": [different_source.model_dump()],
-    }
-    anchored, issue = admit(payload | {"selected": [selected]})
+    second = spans[binding.evidence_id]
+    different_source = location.model_copy(update={"references": (second.span_id,)})
+    selected = payload["selected"][0] | {"locations": [different_source.model_dump()]}
+    rebound, issue = admit(payload | {"selected": [selected]})
     assert issue is None
-    assert anchored.proposal.anchors[0].evidence_ref == binding.evidence_id
-    assert set(anchored.evidence_ids) == expected_evidence | {binding.evidence_id}
-    assert anchored.anchor_bindings[0].subject_key == binding.subject_key
-    assert anchored.anchor_bindings[0].config_path == binding.source_span
+    assert rebound.proposal.locations[0].references == (second.span_id,)
+    assert set(rebound.evidence_ids) == expected_basis | {captured[binding.evidence_id]}
+    assert rebound.source_bindings[second.span_id].observation_id == binding.observation_id
+    assert rebound.source_bindings[second.span_id].span == second
+    assert rebound.source_bindings[second.span_id].stdout_digest != result.source_bindings[first.span_id].stdout_digest
 
-    _, missing = admit(
-        payload
-        | {
-            "selected": [
-                selected
-                | {"anchors": [different_source.model_dump() | {"evidence": "ev:foreign"}]},
-            ]
-        }
-    )
+    # Delivered historic typed evidence remains lawful; it does not require a CLI declaration.
+    typed, issue = admit(payload | {"selected": [
+        selected | {"locations": [different_source.model_dump() | {"references": [binding.evidence_id]}]},
+    ]})
+    assert issue is None
+    assert any(source.evidence_id == binding.evidence_id for source in typed.source_bindings.values())
+
+    _, missing = admit(payload | {"selected": [
+        selected | {"locations": [different_source.model_dump() | {"references": ["ev:foreign"]}]},
+    ]})
     assert missing["code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED"
     with store.transaction() as tx:
-        tx.mark_evidence_invalid(case.case_id, binding.evidence_id, "Withdrawn.")
+        tx.mark_evidence_invalid(case.case_id, captured[binding.evidence_id], "Withdrawn.")
     _, invalid = admit(payload | {"selected": [selected]})
     assert invalid["code"] == "EVIDENCE_NOT_FOUND"
-    _, issue = admit(
-        payload
-        | {
-            "selected": [
-                selected | {"anchors": [anchor.model_dump() | {"device": "unrelated"}]},
-            ]
-        }
-    )
-    assert any(row["code"] == "CONFIGURATION_ANCHOR_DEVICE_MISMATCH" for row in issue["errors"])
+    _, issue = admit(payload | {"selected": [
+        selected | {"locations": [location.model_dump() | {"device": "unrelated"}]},
+    ]})
+    assert any(row["code"] == "FAULT_LOCATION_DEVICE_MISMATCH" for row in issue["errors"])
 
 
 def test_conclude_cannot_delegate_or_omit_causal_basis() -> None:

@@ -149,3 +149,14 @@ def test_committed_case_authority_and_legacy_observations(tmp_path) -> None:
         reopened.read_raw_output(first, digest, "stdout", line=1)
     with pytest.raises(RawOutputError, match="RAW_OUTPUT_UNAVAILABLE"):
         reopened.read_raw_output(first, "obs:old", "stdout", line=1)
+
+
+def test_nonsemantic_structure_and_line_location(tmp_path):
+    archive = RawOutputStore(tmp_path / "locations", "case:locations")
+    data = b'{"body":{"key":1}}\n'
+    digest = archive.put(data)
+    captured, start, end = archive.structure_range(digest, len(data), "json_object", 10)
+    assert captured[start:end] == b'{"key":1}'
+    assert archive.read_lines(digest, len(data), 1).data == data
+    with pytest.raises(RawOutputError, match="RAW_OUTPUT_STRUCTURE_KIND_INVALID"):
+        archive.structure_range(digest, len(data), "config_block", 10)

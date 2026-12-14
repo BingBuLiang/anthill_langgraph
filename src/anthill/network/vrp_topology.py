@@ -1,7 +1,7 @@
 """Positive local topology facts from a bounded, already admitted VRP stdout."""
 from collections.abc import Iterator, Sequence
 from hashlib import sha256
-from ipaddress import IPv4Address, IPv4Network, IPv6Address, ip_address, ip_interface
+from ipaddress import IPv4Address, IPv6Address, ip_address, ip_interface
 from itertools import pairwise
 import re
 from typing import Literal
@@ -26,7 +26,6 @@ SEMANTIC_VERSION = "local-topology-v1"
 _INTERFACE = r"[A-Za-z][A-Za-z0-9._/-]*"
 _STATE = r"(?:[*^!]?(?:up|down)|--)(?:\([a-z]+\))?"
 _PORT = re.compile(rf"({_INTERFACE})\(([UD])\)")
-_CONFIG = re.compile(rf"display current-configuration interface ({_INTERFACE})")
 _MAX_STDOUT = 64 * 1024
 type ByteRange = tuple[int, int]
 type Line = tuple[str, int, int]
@@ -147,13 +146,13 @@ def _vlan_table(device: str, lines: Sequence[Line]) -> Iterator[VrpFact]:
 
 def _vrrp_fact(
     device: str, name: str, vrid: int, address: IPv4Address | IPv6Address,
-    ranges: Sequence[ByteRange], attributes: dict[str, JsonValue], *, configured: bool = False,
+    ranges: Sequence[ByteRange], attributes: dict[str, JsonValue],
 ) -> VrpFact:
     return VrpFact(
         object=_object(device, ObjectType.VRRP_INSTANCE, interface=name,
                        vrid=str(vrid), family=f"ipv{address.version}"),
         ranges=tuple(dict.fromkeys(ranges)), attributes=attributes,
-        binding="vrrp_interface", interface=name, configured=configured,
+        binding="vrrp_interface", interface=name,
     )
 
 
@@ -198,50 +197,6 @@ def _vrrp_blocks(device: str, lines: Sequence[Line]) -> Iterator[VrpFact]:
                     yield VrpFact(object=binding.object, ranges=(*base, location), attributes={name_key: int(value)})
 
 
-def _interface_config(device: str, name: str, lines: Sequence[Line]) -> Iterator[VrpFact]:
-    if not lines or lines[0][0] != f"interface {name}":
-        return
-    header = lines[0][1:]
-    ref = _object(device, ObjectType.INTERFACE, name=name)
-    yield VrpFact(object=ref, ranges=(header,), attributes={}, configured=True)
-    prefixes = {}
-    groups = {}
-    priorities = {}
-    for text, start, end in lines[1:]:
-        if match := re.fullmatch(r"ip address (\S+) (\S+)(?: sub)?", text):
-            try:
-                prefix = IPv4Network(f"0.0.0.0/{match[2]}").prefixlen
-                prefixes[str(ip_interface(f"{match[1]}/{prefix}"))] = (start, end)
-            except ValueError:
-                continue
-        elif match := re.fullmatch(r"vrrp vrid (\d{1,3}) virtual-ip (\S+)", text):
-            vrid = int(match[1])
-            try:
-                address = ip_address(match[2])
-            except ValueError:
-                continue
-            if address.version == 4 and 1 <= vrid <= 255:
-                groups.setdefault(vrid, []).append((address, (start, end)))
-        elif match := re.fullmatch(r"vrrp vrid (\d{1,3}) priority (\d{1,3})", text):
-            if 1 <= int(match[2]) <= 254:
-                priorities.setdefault(int(match[1]), []).append((int(match[2]), (start, end)))
-    if prefixes:
-        yield VrpFact(object=ref, ranges=(header, *prefixes.values()),
-                      attributes={"configured_ip_prefixes": list(prefixes)}, configured=True)
-    for vrid, addresses in groups.items():
-        ranges = (header, *(where for _, where in addresses))
-        addresses = list(dict.fromkeys(address for address, _ in addresses))
-        binding = _vrrp_fact(
-            device, name, vrid, addresses[0], ranges,
-            {"configured_virtual_ips": list(map(str, addresses))}, configured=True,
-        )
-        yield binding
-        if len(priorities.get(vrid, ())) == 1:
-            priority, where = priorities[vrid][0]
-            yield VrpFact(object=binding.object, ranges=(*ranges, where),
-                          attributes={"configured_priority": priority}, configured=True)
-
-
 def parse_vrp_topology(device: str, command: str, stdout: bytes) -> tuple[VrpFact, ...]:
     """Parse explicit local fields and bindings, using offsets into the supplied bytes."""
     if not 0 < len(stdout) <= _MAX_STDOUT:
@@ -261,11 +216,6 @@ def parse_vrp_topology(device: str, command: str, stdout: bytes) -> tuple[VrpFac
         return tuple(_vlan_table(device, lines))
     if command == "display vrrp verbose":
         return tuple(_vrrp_blocks(device, lines))
-    if match := _CONFIG.fullmatch(command):
-        if any(line.strip() and not line.startswith((b" ", b"\t"))
-               for line in stdout.splitlines()[1:]):
-            return ()
-        return tuple(_interface_config(device, match[1], lines))
     return ()
 
 
@@ -281,10 +231,10 @@ def vrp_stdout(observation: ObservationRecord) -> RawOutputRef | None:
         or observation.raw_archive_status != "AVAILABLE"
     ):
         return None
-    if match := _CONFIG.fullmatch(str(request.args.get("command"))):
-        projection = observation.payload.get("capture_projection")
-        if not isinstance(projection, dict) or projection.get("interface") != match[1]:
-            return None
+    if request.args.get("command") not in (
+        "display interface brief", "display ip interface brief", "display vlan", "display vrrp verbose",
+    ):
+        return None
     return next((raw for raw in observation.raw_output_refs if raw.stream == "stdout"
                  and raw.capture_complete is True and not raw.truncated
                  and 0 < raw.captured_bytes <= _MAX_STDOUT), None)
@@ -309,7 +259,7 @@ def vrp_facts(observation: ObservationRecord) -> dict[str, VrpFact]:
         except (ValidationError, ContractViolation):
             continue
         if (
-            fact.object.identity.get("device") == observation.device
+            not fact.configured and fact.object.identity.get("device") == observation.device
             and fact.ranges and all(0 <= start < end <= raw.captured_bytes for start, end in fact.ranges)
         ):
             facts[f"ev:{observation.observation_id}:vrp:{vrp_fact_digest(fact)}"] = fact
@@ -325,7 +275,7 @@ def vrp_evidence_fact(
         or evidence.observation_id != observation.observation_id or evidence.capability != READ_CLI
         or evidence.parser_version != PARSER_VERSION or evidence.semantic_model_version != SEMANTIC_VERSION
         or evidence.fact.get("kind") != FACT
-        or evidence.origin != (EvidenceOrigin.EXPLICIT_CONFIG if fact.configured else EvidenceOrigin.OBSERVED_STATE)
+        or evidence.origin != EvidenceOrigin.OBSERVED_STATE
     ):
         return None
     raw = vrp_stdout(observation)

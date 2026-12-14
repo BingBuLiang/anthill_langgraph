@@ -144,6 +144,35 @@ async def test_config_replay_preserves_http_capture_and_validates_identity(tmp_p
     assert len(client.requests) == 3
 
 
+async def test_allowed_vrp_interface_config_stays_exact_raw_stdout(tmp_path):
+    command = "display current-configuration interface Vlanif120"
+    data = "interface Vlanif120\n ip address 192.0.2.1 255.255.255.0\n vrrp vrid 1 priority 120\n"
+
+    class ScopedReplay(ReplayClient):
+        async def request(self, path, payload=None):
+            if path.endswith("/execute"):
+                assert payload["command"] == command
+                return HTTPReply(200, json.dumps({
+                    "status": "success", "device_name": "Core_SW_01",
+                    "command_executed": command, "result": data,
+                }).encode())
+            return await super().request(path, payload)
+
+    archive = RawOutputStore(tmp_path / "outputs", "case:ctbench")
+    env = CTBenchEnvironment(ScopedReplay(), 1, {"CORE_SW_01": (command,)},
+                             replay_platforms={"CORE_SW_01": "huawei-vrp-ctbench"})
+    session = (await env.connect()).with_raw_outputs(archive)
+    observation = await session.read(ReadRequest(
+        request_id="request:config", case_id="case:ctbench", device="CORE_SW_01",
+        operation=READ_CLI, args={"command": command},
+    ))
+    [stdout] = observation.raw_output_refs
+    assert observation.status == ObservationStatus.SUCCEEDED
+    assert "vrp_cli_topology" not in observation.payload
+    assert not vrp_facts(observation)
+    assert archive.read_range(stdout.digest, stdout.captured_bytes, 0, stdout.captured_bytes).data == data.encode()
+
+
 @pytest.mark.parametrize("reply, code, truncated", [
     (HTTPReply(0, b"", error="CONNECTION_FAILED"), "CONNECTION_FAILED", False),
     (HTTPReply(200, b'{"partial":', truncated=True), "OUTPUT_TRUNCATED", True),

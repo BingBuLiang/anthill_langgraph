@@ -156,9 +156,7 @@ def recover_diagnosis_trace(store: SQLiteDomainStore, case_id: str) -> dict:
     result = case.diagnosis_result
     termination = snapshot["termination"]
     if result:
-        snapshot["rendered_answer"] = render_diagnosis_result(
-            result, case.task.output_spec, case.task,
-        )
+        snapshot["rendered_answer"] = render_diagnosis_result(result, case.task.output_spec)
     elif termination:
         snapshot["rendered_answer"] = render_diagnosis_stop(case.status, termination["reason_code"])
     else:

@@ -61,6 +61,7 @@ from anthill.network.frr import (
     READ_BGP_PEER,
     READ_BGP_PEER_STATUS,
     READ_BGP_ROUTE,
+    READ_DEVICE_CONFIG,
     READ_IP_ROUTE,
     compile_read,
 )
@@ -163,6 +164,10 @@ class ContainerlabReadGateway:
             )
 
         payload = {"command": command.command}
+        if request.operation == READ_DEVICE_CONFIG and capture.status == "SUCCESS" and not capture.truncated:
+            payload["cli_status"] = cli_output_status(
+                command.command, capture.stdout.decode("utf-8", errors="replace"),
+            )
         if request.operation in {READ_BGP_ROUTE, READ_IP_ROUTE}:
             payload["capture_scope"] = command.capture_scope()
         return self._capture_record(request, capture, payload, started)

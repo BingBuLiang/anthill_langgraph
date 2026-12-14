@@ -9,6 +9,7 @@ from uuid import UUID
 
 import pytest
 from test_runtime_evaluation import WAIT, diagnose, feedback_from_wire
+from test_q1_result_contract import _reexpress_archived_locations
 
 from anthill.ctbench import session
 from anthill.ctbench.client import HTTPReply
@@ -185,6 +186,10 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
             [choice] = proposal["selected"]
             assert choice.pop("evaluations") == old_report["references"]
             choice["reports"] = [report["message_id"]]
+            # Re-express only the archived proposal shape; the original file is immutable.
+            [anchor] = choice["anchors"]
+            assert anchor["fault_kind"] == "MISSING" and anchor["expected_spec"]
+            _reexpress_archived_locations(proposal)
             return [("propose_result", proposal)]
         return [WAIT]
 

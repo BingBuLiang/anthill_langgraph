@@ -1,4 +1,8 @@
-"""Replay CTBench terminal actions against the recorded evidence and delivery journal."""
+"""Replay CTBench terminal actions against the recorded evidence and delivery journal.
+
+Frozen observations stay immutable. Where named below, the fixture re-expresses
+retired Result fields in the temporary branch; this is not an exact old-wire replay.
+"""
 from copy import deepcopy
 from hashlib import sha256
 from json import dumps, loads
@@ -14,8 +18,9 @@ from test_interaction_history_completion import copy_history_fixture
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.records import CaseStatus, OutputSpec
-from anthill.case.result_contract import ResponseAnchor
-from anthill.case.results import admit_finish
+from anthill.case.result_contract import FaultLocation, TaskOutputSelection
+from anthill.case.decision import TERMINAL_PROPOSAL
+from anthill.case.results import _validate, admit_finish, source_identity
 from anthill.ctbench.output import scoring_line
 from anthill.evidence.epochs import current_epochs
 from anthill.evidence.references import ReferenceIssue
@@ -25,11 +30,34 @@ from anthill.host.history import confirm_delivery, record_reply, repetition_feed
 from anthill.host.native_tools import communication_tools, native_actions
 from anthill.host.session import load_context
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
-from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
+from anthill.infrastructure.diagnosis_graph_export import load_snapshot
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
-def _branch_reports(db):
+def _reexpress_archived_locations(proposal):
+    """Translate only test proposal shape. Keep actual archived sources and scoring choices."""
+    for choice in proposal["selected"]:
+        anchors = choice.pop("anchors")
+        choice["locations"] = [
+            {
+                "device": item["device"], "object": item["object"],
+                "fault_kind": item.get("fault_kind") or "OPERATIONAL",
+                "references": [item["evidence"]],
+            }
+            for item in anchors
+        ]
+        choice["output_selections"] = [
+            {"location_index": index, **{
+                key: item[key] for key in ("destination", "fault_port", "fault_reason")
+                if item.get(key) is not None
+            }}
+            for index, item in enumerate(anchors)
+            if any(item.get(key) is not None for key in ("destination", "fault_port", "fault_reason"))
+        ]
+
+
+def _branch_reports(db, *, reexpress_q1=False):
     """Use only the archived judgments actually carried by confirmed REPORTs in this test copy."""
     rows = [(seq, loads(payload)) for seq, payload in db.execute(
         "SELECT sequence,payload FROM diagnosis_events ORDER BY sequence"
@@ -68,6 +96,8 @@ def _branch_reports(db):
                            (dumps(reviews), dumps({"claim_basis": basis}), mid))
                 event["references"][key] = [r["target_ref"] for r in reviews]
         elif event["kind"] == "result_proposed":
+            if reexpress_q1:
+                _reexpress_archived_locations(event["proposal"])
             for choice in event["proposal"]["selected"]:
                 choice["reports"] = [adopted[ref] for ref in choice.pop("evaluations")]
         else:
@@ -126,21 +156,23 @@ async def _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, turn, re
     ({"fault_reason": "An explanatory sentence"}, "fault_reason"),
     ({"fault_port": None}, "fault_port"),
     ({"fault_port": "Vlanif 120"}, "fault_port"),
-    ({"fault_port": "Vlanif121"}, "fault_port"),
     ({"fault_port": None, "destination": "192.0.2.0/24", "fault_reason": "blackhole route"}, "destination"),
     ({"destination": "192.0.2.6"}, "destination"),
 ])
-def test_scoring_rejects_invalid_anchor_fields(change, field):
+def test_scoring_rejects_invalid_explicit_output_fields(change, field):
     output = OutputSpec(format="LINE_RECORDS", fields=("fault-node", "fault-port", "fault-reason"),
                         fault_reasons_by_locator={"fault-port": ("interface IP error",),
                                                   "destination-IP": ("blackhole route",)})
-    values = dict(device="DEVICE", object="interface Vlanif120", entry="ip address 192.0.2.1 255.255.255.0",
-                  evidence="span:example", fault_kind="INCORRECT",
-                  fault_port="Vlanif120", fault_reason="interface IP error")
+    location = FaultLocation(device="DEVICE", object="interface Vlanif120", fault_kind="INCORRECT",
+                             references=("span:example",))
+    values = dict(location_index=0, fault_port="Vlanif120", fault_reason="interface IP error")
+    path = "selected[0].output_selections[0]"
     with pytest.raises(ReferenceIssue) as rejected:
-        scoring_line(ResponseAnchor(**(values | change)), output, "selected[0].anchors[0]")
-    assert rejected.value.field == f"selected[0].anchors[0].{field}"
-    assert scoring_line(ResponseAnchor(**values), output, "anchor") == "DEVICE;Vlanif120;interface IP error"
+        scoring_line(location, TaskOutputSelection(**(values | change)), output, path)
+    assert rejected.value.field == f"{path}.{field}"
+    # The adapter validates the explicit field, not the location's natural-language object.
+    assert scoring_line(location, TaskOutputSelection(**(values | {"fault_port": "Vlanif121"})),
+                        output, path) == "DEVICE;Vlanif121;interface IP error"
 
 
 async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
@@ -149,7 +181,7 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
         pytest.skip("Set ANTHILL_Q1_RESULT_TRACE to replay the archived Q1 case.")
     archived = Path(trace).resolve() / "state.sqlite3"
     replay = tmp_path / "state.sqlite3"
-    with sqlite3.connect(archived.as_uri() + "?immutable=1", uri=True) as source:
+    with sqlite3.connect(archived.as_uri() + "?mode=ro&immutable=1", uri=True) as source:
         with sqlite3.connect(replay) as branch:
             copy_history_fixture(source, branch)
             turns = branch.execute("SELECT turn,actor,reply FROM model_turns WHERE reply IS NOT NULL ORDER BY rowid")
@@ -159,6 +191,11 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
             assert proposal_call["function"]["name"] == "propose_result"
             assert finish_call["function"]["name"] == "finish"
             proposal = loads(proposal_call["function"]["arguments"])
+            # The original wire omitted the field; only the saved Result added it.
+            [wire_choice] = proposal["selected"]
+            [wire_anchor] = wire_choice["anchors"]
+            assert "expected_spec" not in wire_anchor
+            _reexpress_archived_locations(proposal)
             finish = loads(finish_call["function"]["arguments"])
             case, actor, limits = branch.execute("SELECT case_id,owner,limits FROM cases").fetchone()
             assert actor == turns[28][1] == turns[31][1] == "diagnosis.general"
@@ -190,7 +227,7 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
             # Branch only the execution cursor and lifecycle at turn 32. All source,
             # claim, HVA, message, delivery and Result records are from the archive.
             branch.execute("DELETE FROM diagnosis_events WHERE sequence>=?", (cutoff,))
-            mapping = _branch_reports(branch)
+            mapping = _branch_reports(branch, reexpress_q1=True)
             for choice in proposal["selected"]:
                 choice["reports"] = [mapping[ref] for ref in choice.pop("evaluations")]
             branch.executemany("DELETE FROM model_turns WHERE turn=?", [(t[0],) for t in turns[31:]])
@@ -218,7 +255,7 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
     bad = await act("replay-q1-turn29", "propose_result", proposal)
     assert bad["outcome"] == "REJECTED" and "result" not in bad
     assert bad["reason_code"] == "CTBENCH_ANSWER_FIELDS"
-    assert bad["detail"][0]["field_path"] == "selected[0].anchors[0].fault_reason"
+    assert bad["detail"][0]["field_path"] == "selected[0].output_selections[0].fault_reason"
     assert "category" in bad["detail"][0]["message"]
     with store.transaction(write=False) as tx:
         assert sum(e["kind"] == "result_proposed" for e in tx.diagnosis_events(case)) == initial_results
@@ -228,16 +265,16 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
     )
     assert legacy["reason_code"] == "CTBENCH_ANSWER_FIELDS", legacy
     [detail] = legacy["detail"]
-    assert detail["field_path"] == "selected[0].anchors[0].fault_reason"
+    assert detail["field_path"] == "selected[0].output_selections[0].fault_reason"
     assert "category" in detail["message"]
     assert "propose_result" in detail["next_step"] and "finish.content" in detail["next_step"]
 
     corrected = deepcopy(proposal)
-    anchor = corrected["selected"][0]["anchors"][0]
-    anchor.update(fault_reason="interface IP error")
+    selection = corrected["selected"][0]["output_selections"][0]
+    selection.update(fault_reason="interface IP error")
     missing_port = await act("replay-q1-without-port", "propose_result", corrected)
-    assert missing_port["detail"][0]["field_path"] == "selected[0].anchors[0].fault_port"
-    anchor["fault_port"] = "Vlanif120"
+    assert missing_port["detail"][0]["field_path"] == "selected[0].output_selections[0].fault_port"
+    selection["fault_port"] = "Vlanif120"
     admitted = await act("replay-q1-corrected-proposal", "propose_result", corrected)
     assert admitted["outcome"] == "EXECUTED", admitted
     final = await act("replay-q1-corrected-finish", "finish", {
@@ -249,8 +286,17 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
         assert result.status is CaseStatus.COMPLETED
         adopted = corrected["selected"][0]["reports"]
         assert result.diagnosis_result.proposal.report_refs == tuple(adopted)
-        [bound] = result.diagnosis_result.proposal.anchors
+        committed = result.diagnosis_result
+        [location] = committed.proposal.locations
+        [bound] = committed.proposal.output_selections
+        assert location.references and bound.location_index == 0
         assert (bound.fault_port, bound.fault_reason) == ("Vlanif120", "interface IP error")
+        expected = committed.model_dump(mode="json")
+    trace = recover_diagnosis_trace(store, case)
+    assert trace["diagnosis_result"] == expected
+    assert trace["rendered_answer"] == f"{location.device};Vlanif120;interface IP error"
+    assert load_snapshot(replay, case)["diagnosis_result"] == expected
+    assert "anchors" not in expected["proposal"] and "anchor_bindings" not in expected
 
 
 async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
@@ -279,7 +325,7 @@ async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
                 WHERE json_extract(payload,'$.kind')='invoked' AND json_extract(payload,'$.turn')=?
             """, (first[0],)).fetchone()
             db.execute("DELETE FROM diagnosis_events WHERE sequence>=?", (cutoff,))
-            report = _branch_reports(db)[evaluation]
+            report = _branch_reports(db, reexpress_q1=True)[evaluation]
             db.execute("DELETE FROM model_turns WHERE turn IN (?,?)", (first[0], retry[0]))
             db.execute("UPDATE instances SET status='SUSPENDED'")
             db.execute("UPDATE instances SET status='RUNNING',ready=1 WHERE capability=?", (actor,))
@@ -295,6 +341,19 @@ async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
         [proposal] = [e for e in tx.diagnosis_events(case) if e["kind"] == "result_proposed"]
         assert proposal["ref"] == result_ref
         assert proposal["proposal"]["selected"][0]["reports"] == [report]
+        # Reconstitute the new source pin from real admission in the rewound branch.
+        action = TERMINAL_PROPOSAL.validate_python(proposal["proposal"])
+        _, _, bindings = _validate(tx, case, actor, action, None)
+        proposal["source_identity"] = source_identity(bindings)
+        assert proposal["source_identity"]
+    # Only this scratch SQLite copy receives the re-expressed historical event.
+    with sqlite3.connect(replay) as db:
+        result = db.execute(
+            "UPDATE diagnosis_events SET payload=? WHERE json_extract(payload,'$.ref')=? "
+            "AND json_extract(payload,'$.kind')='result_proposed'",
+            (dumps(proposal), result_ref),
+        )
+        assert result.rowcount == 1
     hooks = runtime_hooks(roles=roles, read_gateway=None, capabilities=None, epochs=epochs,
                           allow_model_raw_output=True, store=store, workbench_enabled=False)
 
@@ -350,8 +409,14 @@ async def test_q37_undelivered_basis_rejected_before_result_save(tmp_path, monke
             db.execute("DELETE FROM diagnosis_events WHERE sequence>=?", (cutoff,))
             mapping = _branch_reports(db)
             args = loads(call["function"]["arguments"])
-            for choice in args["selected"]:
-                choice["reports"] = [mapping[ref] for ref in choice.pop("evaluations")]
+            [choice] = args["selected"]
+            [anchor] = choice["anchors"]
+            assert (anchor["kind"], anchor["fault_kind"], anchor["entry"]) == (
+                "CONFIGURATION", "MISSING", None,
+            )
+            assert anchor["expected_spec"] == {"match": "ENTRY_PREFIX", "tokens": ["ip", "route-static"]}
+            _reexpress_archived_locations(args)
+            choice["reports"] = [mapping[ref] for ref in choice.pop("evaluations")]
             call["function"]["arguments"] = dumps(args)
             db.execute("DELETE FROM model_turns WHERE rowid IN (SELECT rowid FROM model_turns ORDER BY rowid LIMIT -1 OFFSET 68)")
             db.execute("UPDATE instances SET status='RUNNING',ready=1 WHERE capability=?", (actor,))

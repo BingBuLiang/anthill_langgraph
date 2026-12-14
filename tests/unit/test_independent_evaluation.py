@@ -1,6 +1,7 @@
 """Transaction admission regressions; Mock SDK/Case wire checks live in the integration suite."""
 
 from datetime import UTC, datetime
+from hashlib import sha256
 
 import pytest
 
@@ -9,7 +10,9 @@ from anthill.case.results import admit_finish, propose_result
 from anthill.contracts.errors import ContractViolation
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.evidence.epochs import ContextEpochs
-from anthill.evidence.observation_records import ObservationRecord
+from anthill.evidence.excerpts import EvidenceSpan
+from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.evidence.receipts import Receipt, retained_span_id
 from anthill.evidence.records import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
 from anthill.evidence.references import evidence_pin
 from anthill.evidence.status import EvidenceOrigin
@@ -17,7 +20,7 @@ from anthill.host.report_authority import formal_reports, validate_report
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.reads import ReadRequest
+from anthill.network.reads import READ_CLI, STATIC_REPLAY_CONFIGURATION, ReadRequest
 from anthill.reasoning.records import (
     BoundRef,
     Claim,
@@ -60,11 +63,15 @@ def submit_hypothesis(tx, reference, version, text, rationale="The record explai
 @pytest.fixture
 def authority(tmp_path, request):
     store = SQLiteDomainStore(tmp_path / "case.db")
+    variant = getattr(request, "param", None)
+    operations = {"READ_STATUS"}
+    if variant == "archived-config":
+        operations.add(READ_CLI)
     task = TaskContract(
         question="Check the record.",
-        goal=getattr(request, "param", DiagnosisGoal.single_symptom("Missing entry.")),
+        goal=variant if isinstance(variant, DiagnosisGoal) else DiagnosisGoal.single_symptom("Missing entry."),
         readable_devices=frozenset({"EXAMPLE"}),
-        allowed_operations=frozenset({"READ_STATUS"}),
+        allowed_operations=frozenset(operations),
     )
     new = CaseRecord(case_id=CASE, task=task)
     now = datetime.now(UTC)
@@ -189,13 +196,10 @@ def assess(
     return identity
 
 
-def single_proposal(target, refs, anchor=None):
-    anchor = anchor or {
-        "device": "EXAMPLE",
-        "object": "state record",
-        "entry": "closed",
-        "evidence": FACT,
-        "kind": "NON_CONFIGURATION",
+def single_proposal(target, refs, location=None):
+    location = location or {
+        "device": "EXAMPLE", "object": "state record",
+        "references": [FACT], "fault_kind": "OPERATIONAL",
     }
     return {
         "kind": "CONCLUDE",
@@ -204,7 +208,7 @@ def single_proposal(target, refs, anchor=None):
             {
                 "hypothesis": target,
                 "reports": list(refs),
-                "anchors": anchor if isinstance(anchor, list) else [anchor],
+                "locations": location if isinstance(location, list) else [location],
             }
         ],
         "basis": [FACT],
@@ -219,11 +223,11 @@ def single_proposal(target, refs, anchor=None):
 
 
 def finish(
-    tx, refs, *, target=TARGET, other_refs=None, anchor=None, extra=None, topology_basis=None,
+    tx, refs, *, target=TARGET, other_refs=None, location=None, extra=None, topology_basis=None,
 ):
-    actions = [single_proposal(target, refs, anchor)]
+    actions = [single_proposal(target, refs, location)]
     if other_refs is not None:
-        actions.append(single_proposal("hyp:two@1", other_refs, anchor))
+        actions.append(single_proposal("hyp:two@1", other_refs, location))
     candidates = [propose_result(tx, CASE, ROOT, item | (extra or {}), topology_basis=topology_basis)
                   for item in actions]
     return admit_finish(
@@ -469,11 +473,11 @@ def test_t40_multiple_mechanisms_require_independent_support_per_exact_version(a
             b = propose_result(tx, CASE, ROOT, action)
             result = admit_finish(tx, CASE, ROOT, "Close.", [a, b, a], ("root-turn", "finish"))
             assert result.proposal.explained_symptoms == ("symptom-1", "symptom-2")
-            assert len(result.anchor_bindings) == 2
+            assert len(result.proposal.locations) == 2
         else:
             result = finish(tx, [first], other_refs=[second])
             assert result.proposal.symptom_explanations[0].hypotheses == ("hyp:one", "hyp:two")
-            assert len(result.anchor_bindings) == 2
+            assert len(result.proposal.locations) == 2
 
 
 def test_faked_report_without_native_execution_cannot_be_adopted(authority):
@@ -495,111 +499,108 @@ def test_unreceived_material_cannot_be_used_even_with_a_resolver(authority):
 
 
 @pytest.mark.parametrize(
-    "entry,error",
+    "mode,error",
     [
-        ("description archive-label", None),
-        ("description invented-label", "CONFIGURATION_ANCHOR_RANGE_MISMATCH"),
+        ("delivered", None),
+        ("undelivered", "DIAGNOSIS_BASIS_NOT_DELIVERED"),
+        ("wrong-device", "FAULT_LOCATION_DEVICE_MISMATCH"),
     ],
 )
-def test_t39_config_anchor_must_match_the_current_normalized_source(authority, entry, error):
+@pytest.mark.parametrize("authority", ["archived-config"], indirect=True)
+def test_t39_config_locations_freeze_only_valid_sources(authority, mode, error):
     store, evidence = authority
     now = datetime.now(UTC)
-    identifier = "ev:cfg:entry"
+    raw_lines = (
+        b"interface EXAMPLE\n", b" description archive-label\n",
+        b"interface OTHER\n", b" description second\n", b"end\n",
+    )
+    data = b"".join(raw_lines)
+    digest = store.raw_outputs(CASE).put(data)
+    raw = RawOutputRef(stream="stdout", digest=digest, captured_bytes=len(data), capture_complete=True)
+    command = "show running-config"
     request = ReadRequest(
-        request_id="config", case_id=CASE, device="EXAMPLE", operation="READ_STATUS"
+        request_id="config", case_id=CASE, device="EXAMPLE", operation=READ_CLI,
+        args={"command": command},
     )
     source = ObservationRecord(
-        observation_id="cfg",
-        request_id="config",
-        case_id=CASE,
-        device="EXAMPLE",
-        operation="READ_STATUS",
-        status="SUCCEEDED",
-        request=request,
-        collected_at=now,
+        observation_id="cfg", request_id="config", case_id=CASE, device="EXAMPLE",
+        operation=READ_CLI, status="SUCCEEDED", request=request, collected_at=now,
+        raw_archive_status="AVAILABLE", raw_output_refs=(raw,),
+        payload={"config_epoch": EPOCH, "source": "CTBENCH_STATIC_REPLAY",
+                 "command_family": STATIC_REPLAY_CONFIGURATION, "executed_command": command},
     )
+    coverage = Coverage(domain="EXAMPLE/config", completeness="UNKNOWN", negative_proof="OPEN_WORLD")
     record = EvidenceRecord(
-        evidence_id=identifier,
-        observation_id=source.observation_id,
-        case_id=CASE,
-        subject_key="EXAMPLE/label",
-        fact={"kind": "config_entry", "label": "archive-label"},
-        coverage=Coverage(
-            domain="EXAMPLE/config", completeness="COMPLETE", negative_proof="OPEN_WORLD"
-        ),
+        evidence_id="ev:cfg:raw-cli", observation_id=source.observation_id, case_id=CASE,
+        subject_key="EXAMPLE/raw-config", fact={"kind": "raw_cli"}, coverage=coverage,
         version=VersionAnchor(observed_at=now, config_epoch=EPOCH),
-        origin=EvidenceOrigin.EXPLICIT_CONFIG,
-        parser_version="fixture",
-        source_span=ConfigPath(
-            blocks=("interface EXAMPLE", "description archive-label"),
-            section="interfaces",
-            view="config",
-            line_start=2,
-            line_end=2,
-            raw_line_start=2,
-            raw_line_end=2,
-        ),
-        source_config_digest="sha256:" + "f" * 64,
+        origin=EvidenceOrigin.OBSERVED_STATE, capability=READ_CLI, parser_version="fixture",
     )
+    # Existing derived evidence is still usable as a historical basis and keeps its identity.
+    historical = record.model_copy(update={
+        "evidence_id": "ev:cfg:entry", "subject_key": "EXAMPLE/label",
+        "fact": {"kind": "config_entry", "label": "archive-label"},
+        "origin": EvidenceOrigin.EXPLICIT_CONFIG,
+        "source_config_digest": "sha256:" + "f" * 64,
+        "source_span": ConfigPath(
+            blocks=("interface EXAMPLE", "description archive-label"),
+            section="interfaces", view="config", line_start=2, line_end=2,
+            raw_line_start=2, raw_line_end=2,
+        ),
+    })
     with store.transaction() as tx:
         tx.append_observation(source)
         tx.append_evidence(record)
+        tx.append_evidence(historical)
+
+        def retain(index):
+            start = len(b"".join(raw_lines[:index]))
+            end = start + len(raw_lines[index])
+            receipt = Receipt(
+                case_id=CASE, observation_id=source.observation_id, stream="stdout",
+                start=start, end=end, blob_digest=digest, slice_digest=sha256(data[start:end]).hexdigest(),
+                raw_ref=raw, epoch_match="MATCH", epochs=(EPOCH, None), task_revision=tx.get(CASE).revision,
+            )
+            span, _ = tx.retain_span(CASE, EvidenceSpan(
+                span_id=retained_span_id(receipt), observation_id=source.observation_id, stream="stdout",
+                start_byte=start, end_byte=end, blob_digest=digest, slice_digest=receipt.slice_digest,
+                retained_by=ROOT, receipt_id=f"fixture:{index}",
+            ))
+            return span
+
+        first, second = retain(1), retain(3)
+        delivered = [first.span_id, second.span_id] if mode != "undelivered" else [second.span_id]
         tx.record(
-            CASE,
-            kind="material_delivered",
-            actor=ROOT,
-            turn="root-turn",
-            refs=[f"{identifier}@{evidence_pin(record)}"],
+            CASE, kind="material_delivered", actor=ROOT, turn="root-turn",
+            refs=[*delivered, f"{historical.evidence_id}@{evidence_pin(historical)}"],
+            raw_spans=delivered,
         )
         ref = assess(tx, evidence)
-        anchor = {
-            "device": "EXAMPLE",
-            "object": "interface EXAMPLE",
-            "entry": entry,
-            "evidence": identifier,
-            "kind": "CONFIGURATION",
-            "fault_kind": "INCORRECT",
+        location = {
+            "device": "OTHER" if mode == "wrong-device" else "EXAMPLE",
+            "object": "Natural-language diagnosis at the first interface",
+            "references": [first.span_id], "fault_kind": "INCORRECT",
         }
         if error:
             with pytest.raises(ContractViolation, match=error):
-                finish(tx, [ref], anchor=anchor)
+                finish(tx, [ref], location=location)
         else:
-            second = record.model_copy(
-                update={
-                    "evidence_id": "ev:cfg:second",
-                    "subject_key": "EXAMPLE/second",
-                    "source_span": record.source_span.model_copy(
-                        update={
-                            "blocks": ("interface OTHER", "description second"),
-                            "line_start": 4,
-                            "line_end": 4,
-                            "raw_line_start": 4,
-                            "raw_line_end": 4,
-                        }
-                    ),
-                }
-            )
-            tx.append_evidence(second)
-            tx.record(
-                CASE,
-                kind="material_delivered",
-                actor=ROOT,
-                turn="root-turn",
-                refs=[f"{second.evidence_id}@{evidence_pin(second)}"],
-            )
-            other = anchor | {
-                "object": "interface OTHER",
-                "entry": "description second",
-                "evidence": second.evidence_id,
-            }
-            result = finish(tx, [ref], anchor=[anchor, other])
-            assert [r.anchor_entry for r in result.anchor_bindings] == [entry, "description second"]
-            assert [a.hypothesis_ref for a in result.proposal.anchors] == ["hyp:one", "hyp:one"]
+            other = location | {"object": "A second location", "references": [second.span_id]}
+            result = finish(tx, [ref], location=[location, other],
+                            extra={"basis": [FACT, historical.evidence_id]})
+            assert [item.object for item in result.proposal.locations] == [location["object"], other["object"]]
+            assert result.proposal.locations_by_target == {"hyp:one": (0, 1)}
             tx.complete(CASE, ROOT, result, ("root-turn", "finish"))
             assert tx.get(CASE).diagnosis_result == result
-            binding = result.anchor_bindings[0]
-            assert binding.anchor_entry == entry
-            assert binding.source_config_digest == record.source_config_digest
+            binding = result.source_bindings[first.span_id]
+            assert binding.span == first and result.source_bindings[second.span_id].span == second
+            assert binding.stdout_digest == digest and binding.source_config_digest is None
+            [old_binding] = [
+                source for source in result.source_bindings.values()
+                if source.evidence_id == historical.evidence_id
+            ]
+            assert old_binding.source_config_digest == historical.source_config_digest
+            assert old_binding.config_path == historical.source_span
             assert result.config_epoch == EPOCH
 
 

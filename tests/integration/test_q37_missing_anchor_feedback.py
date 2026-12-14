@@ -16,7 +16,7 @@ from test_runtime_evaluation import CASE, GDA, WAIT, diagnose, feedback_from_wir
 
 
 @pytest.mark.parametrize("workbench", [False, True])
-async def test_missing_anchor_reports_only_the_invalid_entry(tmp_path, monkeypatch, workbench):
+async def test_archived_anchor_wire_is_not_accepted_as_a_location(tmp_path, monkeypatch, workbench):
     trace = os.environ.get("ANTHILL_Q37_ANCHOR_TRACE")
     if not trace:
         pytest.skip("Set ANTHILL_Q37_ANCHOR_TRACE to replay the archived Q37 proposal.")
@@ -50,12 +50,9 @@ async def test_missing_anchor_reports_only_the_invalid_entry(tmp_path, monkeypat
             [feedback] = feedback_from_wire(context, wires[-1])
             assert feedback["outcome"] == "REJECTED" and "result" not in feedback
             assert feedback["reason_code"] == "INVALID_ACTION"
-            [issue] = feedback["detail"]
-            assert issue["field_path"] == "selected[0].anchors[0].entry"
-            assert issue["actual_value"] == anchor["entry"]
-            assert "MISSING" in issue["requirement"]
-            for key in ("requirement", "next_step"):
-                assert "null" in issue[key] and "expected_spec" in issue[key]
+            paths = {item["field_path"] for item in feedback["detail"]}
+            assert "selected[0].locations" in paths
+            assert "selected[0].anchors[0].entry" not in paths
         return [WAIT]
 
     await diagnose(store, monkeypatch, respond, submitted=wires, workbench_enabled=workbench)
@@ -67,17 +64,18 @@ async def test_missing_anchor_reports_only_the_invalid_entry(tmp_path, monkeypat
         assert not any(e["kind"] == "result_proposed" for e in tx.diagnosis_events(CASE))
         assert tx.get(CASE).diagnosis_result is None
 
-def test_only_requirements_for_selected_anchor_type_are_reported():
+def test_location_feedback_names_the_invalid_field_without_configuration_rules():
+    location = {
+        "device": "EXAMPLE", "object": "global but not a configuration command",
+        "fault_kind": "MISSING", "references": ["span:example"],
+    }
     deposit = {
-        "kind": "CONCLUDE", "summary": "Check the selected anchor.",
+        "kind": "CONCLUDE", "summary": "Check the selected location.",
         "basis": ["span:example"], "explained_symptoms": [
             {"symptom": "symptom-1", "explanation": "State change.", "hypotheses": ["hyp:target@1"]},
         ],
         "selected": [{
-            "hypothesis": "hyp:target@1", "reports": ["m:independent"], "anchors": [{
-                "kind": "CONFIGURATION", "device": "EXAMPLE", "object": "global",
-                "entry": "existing command", "evidence": "span:example", "fault_kind": "MISSING",
-            }],
+            "hypothesis": "hyp:target@1", "reports": ["m:independent"], "locations": [location],
         }],
     }
     schema = TERMINAL_PROPOSAL.json_schema()
@@ -87,18 +85,12 @@ def test_only_requirements_for_selected_anchor_type_are_reported():
             TERMINAL_PROPOSAL.validate_python(deposit)
         return {r["field_path"]: r for r in validation_detail(rejected.value, schema, redact_unknown=True)}
 
-    prefix = "selected[0].anchors[0]."
-    both = feedback()
-    assert set(both) == {prefix + "entry", prefix + "expected_spec"}
-    assert both[prefix + "entry"]["actual_value"] == "existing command"
-    assert both[prefix + "expected_spec"]["actual_value"] == "<omitted>"
-    anchor = deposit["selected"][0]["anchors"][0]
-    anchor["kind"] = "NON_CONFIGURATION"
-    wrong_kind = feedback()
-    assert set(wrong_kind) == {prefix + "fault_kind"}
-    assert wrong_kind[prefix + "fault_kind"]["actual_value"] == "MISSING"
-    anchor.pop("fault_kind")
     assert TERMINAL_PROPOSAL.validate_python(deposit).kind == "CONCLUDE"
+    location["references"] = []
+    assert set(feedback()) == {"selected[0].locations[0].references"}
+    location["references"] = ["span:example"]
+    location["fault_kind"] = "unsupported"
+    assert set(feedback()) == {"selected[0].locations[0].fault_kind"}
+    location["fault_kind"] = "MISSING"
     deposit["kind"] = "unsupported"
-    wrong_action = feedback()
-    assert set(wrong_action) == {"kind"} and wrong_action["kind"]["actual_value"] == "unsupported"
+    assert set(feedback()) == {"kind"}

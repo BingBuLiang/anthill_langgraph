@@ -78,15 +78,9 @@ def diagnosis_context(tx, case, actor, structure, *, graph_pins):
             "result_ref": row["ref"],
             "kind": action["kind"],
             "selected": [
-                {"hypothesis": pin, "anchors": [
-                    {key: value for key, value in anchor.items()
-                     if value is not None and key in {
-                         "device", "object", "entry", "expected_spec", "kind", "fault_kind",
-                         "fault_reason", "fault_port", "destination",
-                     }}
-                    for anchor in anchors
-                ]}
-                for pin, anchors in selected.items()
+                {"hypothesis": pin, "locations": proposal["locations"],
+                 "output_selections": proposal["output_selections"]}
+                for pin, proposal in selected.items()
             ],
             "not_selected": [pin for pin in candidates if pin not in selected_pins],
             "open_requests": [ref for ref, (sender, _) in tx.relations(case_id).items() if sender == actor],
@@ -109,5 +103,7 @@ def _selected(proposal, candidates):
     # A saved Result can become stale. Show only its current candidate links.
     items = proposal.get("selected", ())
     if proposal.get("kind") == "PARTIAL":
-        items = [{"hypothesis": pin, "anchors": []} for pin in proposal["hypotheses"]]
-    return {item["hypothesis"]: item["anchors"] for item in items if item["hypothesis"] in candidates}
+        items = [{"hypothesis": pin} for pin in proposal["hypotheses"]]
+    return {item["hypothesis"]: {
+        "locations": item.get("locations", []), "output_selections": item.get("output_selections", []),
+    } for item in items if item["hypothesis"] in candidates}

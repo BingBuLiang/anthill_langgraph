@@ -1,266 +1,121 @@
-r"""P0-3：一次配置观测派生多条 EXPLICIT_CONFIG 证据（多证据生产验收，7 条）。
+"""Configuration is an open-world raw observation, with immutable old pins."""
 
-原料走**真实装配**：`tests/fixtures/config_evidence.py` 用生产解析器
-使用结构化的历史配置观测测试数据，再经
-`containerlab_capabilities()` + `ObservationInterpreter` 派生记录；
-**测试不手造 `EvidenceRecord`**。
-
-守护的 P0 不变量（对应验收矩阵“多证据生产”）：
-
-| # | 判据 |
-|---|------|
-| P1 | 一次观测派生 10 条 EXPLICIT_CONFIG（1 bgp_peer + 2 绑定 + 4 序列 + 3 前缀表） |
-| P2 | `evidence_id` 稳定、可观测定界、逐对象互异、幂等 |
-| P3 | 逐对象 `subject_key` / `coverage_domain` 与 §4.7 三者映射一致 |
-| P4 | `source_span` 双行号 = banner_offset 恒定偏移（每一条记录） |
-| P5 | `source_config_digest` = sha256:<64hex>，覆盖剥离 banner 后的正文，全记录同值 |
-| P6 | `fact` 只放结构化事实，绝不复制配置正文 |
-| P7 | 整链（观测→切片→Checker）真实装配：FROM-ISP 导入策略闭包产出正确动作 |
-"""
-
-import hashlib
-import json
-import sys
-from pathlib import Path
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from anthill.evidence.status import (
-    CoverageCompleteness,
-    EvidenceOrigin,
-)
-from anthill.network.config_slicer import ConfigSliceKind
-from anthill.network.frr import CONFIG_PARSER_VERSION
-
-# 共享生产链路原料（tests/fixtures 为命名空间包，无 __init__）。
-sys.path.append(str(Path(__file__).resolve().parents[1]))
-from fixtures.config_evidence import (  # noqa: E402
-    SAMPLE_BGP_RAW,
-    produce_sample_records,
-    sample_config_payload,
-)
-
-CASE = "case-cfg"
-OBS = "obs:cfg:bgp:1"
-@pytest.fixture
-def records():
-    return produce_sample_records(case_id=CASE, observation_id=OBS)
+from anthill.evidence.interpreter import ObservationInterpreter
+from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
+from anthill.evidence.records import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
+from anthill.evidence.status import CoverageCompleteness, EvidenceReadStatus, NegativeProofStatus
+from anthill.network.capabilities import containerlab_capabilities
+from anthill.network.frr import READ_DEVICE_CONFIG
+from anthill.network.raw_outputs import RawOutputError, RawOutputStore
+from anthill.network.reads import ReadRequest
+from tests.fixtures.config_evidence import SAMPLE_CONFIG, archived_config
 
 
-def expected_kinds() -> dict[str, int]:
-    return {
-        ConfigSliceKind.BGP_PEER.value: 1,
-        ConfigSliceKind.PEER_POLICY_BINDING.value: 2,
-        ConfigSliceKind.ROUTE_MAP_SEQUENCE.value: 4,
-        ConfigSliceKind.PREFIX_LIST.value: 3,
-    }
-
-
-# --------------------------------------------------------------------------- #
-# P1 一次观测派生多条证据
-# --------------------------------------------------------------------------- #
-
-
-def test_p1_one_observation_produces_multi_explicit_config(records) -> None:
-    payload = sample_config_payload()
-    assert len(payload["raw_lines"]) == 38  # 与真实 CE 回显一致（e2e 守护）
-    assert len(records) == 10
-
-    kinds: dict[str, int] = {}
-    for record in records:
-        kinds[record.fact["kind"]] = kinds.get(record.fact["kind"], 0) + 1
-        assert record.observation_id == OBS
-        assert record.case_id == CASE
-        assert record.origin is EvidenceOrigin.EXPLICIT_CONFIG
-        assert record.parser_version == CONFIG_PARSER_VERSION
-
-    assert kinds == expected_kinds()
-
-
-# --------------------------------------------------------------------------- #
-# P2 evidence_id 稳定 / 观测定界 / 逐对象互异 / 幂等
-# --------------------------------------------------------------------------- #
-
-
-def test_p2_evidence_id_is_stable_observation_scoped_and_idempotent(records) -> None:
-    prefix = f"ev:{OBS}:device-config:"
-    for record in records:
-        assert record.evidence_id.startswith(prefix), record.evidence_id
-        digest_part = record.evidence_id.removeprefix(prefix)
-        assert len(digest_part) == 16  # H(obs, kind, locator, normalizedFact) 截断
-    assert len({record.evidence_id for record in records}) == 10
-
-    # 幂等：同一观测重复解释 → 完全相同的 evidence_id 集合。
-    again = produce_sample_records(case_id=CASE, observation_id=OBS)
-    assert {record.evidence_id for record in again} == {r.evidence_id for r in records}
-
-
-# --------------------------------------------------------------------------- #
-# P3 逐对象 subject_key / coverage_domain
-# --------------------------------------------------------------------------- #
-
-
-def test_p3_per_object_subject_keys_and_coverage_domains(records) -> None:
-    policy_keys = {
-        record.subject_key
-        for record in records
-        if record.fact["kind"] == "route_map_sequence"
-    }
-    # 1 条绑定（neighbor ... in）→ FROM-ISP import；1 条绑定（neighbor ... out）→
-    # TO-ISP export：两条策略各有其作用域主体键，互不顶替。
-    assert policy_keys == {
-        json.dumps(
-            ["ROUTING_POLICY", "CE", "default", "ipv4", "bgp_import", "FROM-ISP"],
-            separators=(",", ":"),
-        ),
-        json.dumps(
-            ["ROUTING_POLICY", "CE", "default", "ipv4", "bgp_export", "TO-ISP"],
-            separators=(",", ":"),
-        ),
-    }
-
-    # 按策略/阶段分组计数：FROM-ISP import 3 条序列 + TO-ISP export 1 条序列。
-    from collections import Counter
-
-    grouped = Counter((record.subject_key, record.fact["sequence"]) for record in records
-                      if record.fact["kind"] == "route_map_sequence")
-    assert len(grouped) == 4
-
-    pl_names = {
-        record.fact["name"]
-        for record in records
-        if record.fact["kind"] == "prefix_list"
-    }
-    assert pl_names == {"CLIENT", "P", "Q"}
-    for record in records:
-        if record.fact["kind"] == "prefix_list":
-            assert record.subject_key == json.dumps(
-                ["PREFIX_LIST", "CE", record.fact["name"]], separators=(",", ":")
-            )
-        # 每个切片都有非空的覆盖域（§4.7 Coverage Domain）。
-        assert record.coverage.domain
-        assert record.coverage.completeness is CoverageCompleteness.COMPLETE
-
-
-# --------------------------------------------------------------------------- #
-# P4 source_span 双行号 banner 偏移恒定
-# --------------------------------------------------------------------------- #
-
-
-def test_p4_source_span_preserves_banner_offset_invariant(records) -> None:
-    banner_offset = sample_config_payload()["banner_offset"]
-    assert banner_offset == 3
-    for record in records:
-        span = record.source_span
-        assert span is not None
-        assert span.raw_line_start - span.line_start == banner_offset
-        assert span.raw_line_end - span.line_end == banner_offset
-        assert 1 <= span.line_start <= span.line_end <= 38
-
-
-# --------------------------------------------------------------------------- #
-# P5 source_config_digest 覆盖剥离 banner 后的正文
-# --------------------------------------------------------------------------- #
-
-
-def test_p5_source_config_digest_covers_stripped_body(records) -> None:
-    payload = sample_config_payload()
-    body = "\n".join(payload["raw_lines"])
-    expected = "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
-    assert expected == payload["source_config_digest"]
-
-    digests = {record.source_config_digest for record in records}
-    assert digests == {expected}
-    assert expected.startswith("sha256:")
-    assert len(expected) == len("sha256:") + 64
-
-    # 与含 banner 的原始回显摘要不同：确认只覆盖剥离 banner 后的正文。
-    raw_digest = hashlib.sha256(SAMPLE_BGP_RAW).hexdigest()
-    assert expected != "sha256:" + raw_digest
-
-
-# --------------------------------------------------------------------------- #
-# P6 fact 只放结构化语义，不复制配置正文
-# --------------------------------------------------------------------------- #
-
-
-def test_p6_facts_are_structured_and_never_copy_config_body(records) -> None:
-    for record in records:
-        assert "route-map FROM-ISP deny 5" not in json.dumps(
-            record.fact, ensure_ascii=False
-        )
-        assert "neighbor 192.0.2.6" not in json.dumps(record.fact, ensure_ascii=False)
-        assert "prefix-list P seq 5" not in json.dumps(record.fact, ensure_ascii=False)
-
-    seq = [r for r in records if r.fact["kind"] == "route_map_sequence"]
-    assert {r.fact["sequence"] for r in seq} == {5, 10, 20}
-    assert {r.fact["action"] for r in seq} == {"DENY", "PERMIT"}
-    pl = {r.fact["name"]: r.fact["entries"] for r in records if r.fact["kind"] == "prefix_list"}
-    assert pl["P"][0]["prefix"] == "10.10.10.0/24"
-
-
-# --------------------------------------------------------------------------- #
-# P7 整链真实装配：Checker 从切片装配出策略闭包并求值
-# --------------------------------------------------------------------------- #
-
-
-def test_binding_relations_are_scoped_and_new_complete_config_supersedes_old_sources() -> None:
-    from datetime import UTC, datetime, timedelta
-
-    from fixtures.config_evidence import produce_config_material
-
-    from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
-
-    alternate_router = b"""router bgp 65010 vrf blue
- address-family ipv4 unicast
-  neighbor 192.0.2.6 route-map FROM-ISP out
- exit-address-family
- address-family ipv6 unicast
-  neighbor 2001:db8::6 route-map FROM-ISP in
- exit-address-family
- address-family ipv4 multicast
-  neighbor 192.0.2.7 route-map FROM-ISP in
- exit-address-family
-exit
-!
-"""
-    raw = SAMPLE_BGP_RAW.replace(
-        b"ip prefix-list CLIENT", alternate_router + b"ip prefix-list CLIENT"
+def request(section="bgp", device="CE", case_id="case-cfg"):
+    return ReadRequest(
+        case_id=case_id, device=device, operation=READ_DEVICE_CONFIG,
+        args={"section": section}, request_id="cfg-new",
     )
+
+
+@pytest.mark.parametrize("normalization", [None, "NOT_ATTEMPTED", "READY"])
+def test_config_returns_one_raw_locator_for_original_stdout(tmp_path, normalization):
+    req = request()
+    archive = RawOutputStore(tmp_path / "outputs", req.case_id)
+    obs = archived_config(archive, req, normalization_status=normalization)
+    interpreter = ObservationInterpreter(containerlab_capabilities())
+    result = interpreter.interpret_result(req, obs)
+    assert result.status == EvidenceReadStatus.ACQUIRED
+    [record] = result.records
+    assert record.evidence_id == f"ev:{obs.observation_id}:raw-cli"
+    assert interpreter.interpret_result(req, obs).records == (record,)
+    assert record.fact["kind"] == "raw_cli"
+    assert record.fact["source_operation"] == READ_DEVICE_CONFIG
+    assert record.version.config_epoch == "C1"
+    assert record.source_span is None and record.source_config_digest is None
+    assert result.coverage.completeness == CoverageCompleteness.UNKNOWN
+    assert result.coverage.negative_proof == NegativeProofStatus.OPEN_WORLD
+    assert not result.coverage.can_prove_absence(result.coverage.domain)
+    assert "opaque-vendor" not in record.model_dump_json()
+    [ref] = obs.raw_output_refs
+    assert archive.read_range(ref.digest, ref.captured_bytes, 0, ref.captured_bytes).data == SAMPLE_CONFIG
+    window = archive.read_lines(ref.digest, ref.captured_bytes, 4)
+    assert window.start_line == 4
+    assert window.data == "hostname 测试\n".encode()
+
+
+@pytest.mark.parametrize(("data", "status", "cli_status"), [
+    (b"", "SUCCEEDED", None),
+    (b"% Unknown command", "SUCCEEDED", "COMMAND_ERROR"),
+    (b"unauthorized", "PERMISSION_DENIED", None),
+])
+def test_empty_failed_or_denied_config_does_not_create_evidence(tmp_path, data, status, cli_status):
+    req = request()
+    archive = RawOutputStore(tmp_path / "outputs", req.case_id)
+    obs = archived_config(archive, req, data, status=status, payload={"cli_status": cli_status})
+    result = ObservationInterpreter(containerlab_capabilities()).interpret_result(req, obs)
+    assert not result.records
+    assert result.status != EvidenceReadStatus.ACQUIRED
+
+
+@pytest.mark.parametrize("mode", [
+    "complete", "not_source_complete", "missing_epoch", "wrong_device", "wrong_case",
+    "wrong_section", "wrong_executed_command", "older", "truncated", "corrupt_archive",
+])
+def test_same_attested_complete_scope_alone_supersedes_legacy_source(tmp_path, mode):
+    req = request(
+        section="all" if mode == "wrong_section" else "bgp",
+        device="PE" if mode == "wrong_device" else "CE",
+        case_id="other" if mode == "wrong_case" else "case-cfg",
+    )
+    archive = RawOutputStore(tmp_path / "outputs", req.case_id)
     now = datetime.now(UTC)
-    observation, evidence = produce_config_material(raw, CASE, OBS, "CE", collected_at=now)
-    bindings = [r for r in evidence if r.fact["kind"] == "peer_policy_binding"]
-    assert {
-        (r.fact["vrf"], r.fact["afi_safi"], r.fact["peer"],
-         "bgp_import" if r.fact["direction"] == "in" else "bgp_export") for r in bindings
-    } == {
-        ("default", "ipv4", "192.0.2.6", "bgp_import"),
-        ("default", "ipv4", "192.0.2.6", "bgp_export"),
-        ("blue", "ipv4", "192.0.2.6", "bgp_export"),
-        ("blue", "ipv6", "2001:db8::6", "bgp_import"),
-    }
-    source_ids = {r.evidence_id for r in bindings}
+    old = EvidenceRecord(
+        evidence_id="ev:pre-removal:policy",
+        observation_id="obs:pre-removal",
+        case_id="case-cfg",
+        subject_key="archived:config",
+        fact={"kind": "peer_policy_binding", "device": "CE"},
+        coverage=Coverage(domain="CE/config/bgp", completeness="COMPLETE", negative_proof="OPEN_WORLD"),
+        version=VersionAnchor(observed_at=now, config_epoch="C1", state_epoch="S1"),
+        origin="EXPLICIT_CONFIG", capability=READ_DEVICE_CONFIG, parser_version="historical-v1",
+        source_config_digest="sha256:" + "1" * 64,
+        source_span=ConfigPath(
+            blocks=("router bgp 65000",), section="bgp", view="bgpd",
+            line_start=1, line_end=1, raw_line_start=2, raw_line_end=2,
+        ),
+    )
+    data = SAMPLE_CONFIG.removesuffix(b"end\n") if mode == "not_source_complete" else SAMPLE_CONFIG
+    payload = {
+        "missing_epoch": {"config_epoch": None},
+        "wrong_executed_command": {"command": "show running-config"},
+    }.get(mode, {})
+    obs = archived_config(
+        archive, req, data,
+        collected_at=now + timedelta(seconds=(-1 if mode == "older" else 1)),
+        payload=payload, truncated=mode == "truncated",
+    )
+    if mode == "corrupt_archive":
+        [ref] = obs.raw_output_refs
+        [blob] = list(tmp_path.rglob(ref.digest))
+        blob.write_bytes(b"x" * ref.captured_bytes)
+        with pytest.raises(RawOutputError):
+            archive.read_capture(ref.digest, ref.captured_bytes, account=lambda _: None)
     ledger = InMemoryEvidenceLedger()
-    for record in evidence:
-        ledger.append_once(record)
-    partial, partial_records = produce_config_material(
-        b"Building configuration...\nCurrent configuration:\n!\n",
-        CASE, "partial", "CE", collected_at=now + timedelta(seconds=1),
+    ledger.append_once(old)
+    events = supersede_stale_evidence(
+        ledger, case_id=old.case_id, new_records=(), observation=obs,
+        read_capture=lambda digest, size: archive.read_capture(digest, size, account=lambda _: None),
     )
-    assert not any(r.fact["kind"] == "peer_policy_binding" for r in partial_records)
-    assert not supersede_stale_evidence(
-        ledger, case_id=CASE, new_records=partial_records, observation=partial,
-    )
-    assert source_ids.issubset({item.evidence_id for item in ledger.active_for_case(CASE)})
-
-    newer, newer_records = produce_config_material(
-        b"Building configuration...\nCurrent configuration:\n!\nend\n",
-        CASE, "newer", "CE", collected_at=now + timedelta(seconds=2),
-    )
-    assert not any(r.fact["kind"] == "peer_policy_binding" for r in newer_records)
-    invalidations = supersede_stale_evidence(
-        ledger, case_id=CASE, new_records=newer_records, observation=newer,
-    )
-    assert source_ids <= {item.evidence_id for item in invalidations}
-    assert not source_ids & {item.evidence_id for item in ledger.active_for_case(CASE)}
-    assert source_ids <= {item.evidence_id for item in ledger.all_for_case(CASE)}
+    assert ledger.all_for_case(old.case_id) == (old,)
+    if mode == "complete":
+        [event] = events
+        assert event.evidence_id == old.evidence_id
+        assert event.related_observation_id == obs.observation_id
+        assert not ledger.active_for_case(old.case_id)
+    else:
+        assert not events and ledger.active_for_case(old.case_id) == (old,)

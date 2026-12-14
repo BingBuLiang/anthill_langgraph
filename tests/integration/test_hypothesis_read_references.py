@@ -6,7 +6,7 @@ import pytest
 from test_p4_a_2_vertical_slices import RecordEnvironment, read
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose
 from test_runtime_p2a import PROPOSE
-from tests.fixtures.config_evidence import sample_config_payload
+from tests.fixtures.config_evidence import SAMPLE_CONFIG, archived_config
 
 from anthill.host.resources import BudgetResource
 from anthill.host.policy import HostPolicy
@@ -119,9 +119,12 @@ async def test_gda_can_read_only_authorized_config_after_proposal_without_handof
 ):
     store = SQLiteDomainStore(tmp_path / "proposal.db")
     env = RecordEnvironment()
-    env.adapter = FakeReadGateway({
-        ("EXAMPLE", READ_DEVICE_CONFIG): sample_config_payload(device="EXAMPLE"),
-    })
+    class ConfigAdapter(FakeReadGateway):
+        async def read(self, request):
+            self.calls.append(request)
+            return archived_config(store.raw_outputs(CASE), request)
+
+    env.adapter = ConfigAdapter({})
     target = None
     turns = 0
 
@@ -164,5 +167,11 @@ async def test_gda_can_read_only_authorized_config_after_proposal_without_handof
         assert accepted["outcome"] == "EXECUTED"
         [attribution] = [e for e in events if e["kind"] == "read_attribution"]
         assert attribution["observation_id"] == observation.observation_id
-        assert attribution["hypothesis_refs"] == [target] and tx.evidence(CASE)
+        assert attribution["hypothesis_refs"] == [target]
+        [record] = tx.evidence(CASE)
+        assert record.fact["kind"] == "raw_cli"
+        [stdout] = observation.raw_output_refs
+        assert tx.raw_outputs(CASE).read_range(
+            stdout.digest, stdout.captured_bytes, 0, stdout.captured_bytes,
+        ).data == SAMPLE_CONFIG
         assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1

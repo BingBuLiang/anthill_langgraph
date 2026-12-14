@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from enum import StrEnum
 from threading import Lock
@@ -10,11 +10,15 @@ from threading import Lock
 from pydantic import AwareDatetime, Field
 
 from anthill.contracts.base import StrictModel
-from anthill.evidence.status import CoverageCompleteness, EvidenceOrigin, ObservationStatus
+from anthill.evidence.capture import (
+    complete_stdout_digest, configuration_capture, configuration_capture_complete,
+)
+from anthill.evidence.status import EvidenceOrigin
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.records import EvidenceRecord, VersionAnchor
 from anthill.evidence.observation_records import ObservationRecord
-from anthill.network.capabilities import READ_DEVICE_CONFIG, ConfigSnapshotResponse
+from anthill.network.frr import READ_DEVICE_CONFIG
+from anthill.network.raw_outputs import RawOutputError
 
 
 class InvalidationKind(StrEnum):
@@ -274,11 +278,12 @@ def supersede_stale_evidence(
     source: str | None = None,
     recorded_at: AwareDatetime | None = None,
     observation: ObservationRecord | None = None,
+    read_capture: Callable[[str, int], bytes] | None = None,
 ) -> tuple[EvidenceInvalidation, ...]:
     r"""对已提交的新证据做“被取代而不再代表当前状态”的失效判定（P1-5 生产触发）。
 
     成功且完整的新配置观测接替同设备、同 section 和视图的旧配置记录。
-    这条规则也适用于新快照没有对应切片的情况，旧来源只退出当前复用，历史照常保留。
+    只使用采集范围、版本和经过验证的完整归档；旧来源只退出当前复用，历史照常保留。
 
     未传入配置观测时，沿用逐主体的版本比较：
 
@@ -306,14 +311,40 @@ def supersede_stale_evidence(
         本次新产生的失效事件元组（常为空——绝大多数读取不构成版本变化）。
     """
     if observation is not None and observation.operation == READ_DEVICE_CONFIG:
-        if observation.case_id != case_id or observation.status is not ObservationStatus.SUCCEEDED:
+        capture = configuration_capture(observation)
+        digest = complete_stdout_digest(observation)
+        epoch = observation.payload.get("config_epoch")
+        if (
+            observation.case_id != case_id or observation.error_code is not None
+            or observation.payload.get("cli_status") in {"COMMAND_ERROR", "EMPTY_OUTPUT"}
+            or not isinstance(epoch, str) or not epoch.strip()
+            or capture is None or digest is None or read_capture is None
+        ):
             return ()
-        if observation.normalization_status not in {None, "READY", "PARTIAL"}:
+        stdout = next(ref for ref in observation.raw_output_refs if ref.stream == "stdout")
+        if stdout.truncated:
             return ()
-        snapshot = ConfigSnapshotResponse.model_validate(observation.payload)
-        if snapshot.completeness is not CoverageCompleteness.COMPLETE:
-            return ()
+        restriction, terminator = capture
+        section, view = ("all", "integrated-vtysh") if restriction is None else ("bgp", "bgpd")
         device = observation.device.strip().upper()
+        superseded = tuple(
+            old for old in ledger.active_for_case(case_id)
+            if old.capability == READ_DEVICE_CONFIG
+            and old.origin is EvidenceOrigin.EXPLICIT_CONFIG
+            and old.fact.get("device") == device
+            and old.source_span is not None
+            and old.source_span.view == view
+            and old.source_span.section == section
+            and old.version.observed_at < observation.collected_at
+        )
+        if not superseded:
+            return ()
+        try:
+            data = read_capture(digest, stdout.captured_bytes)
+        except RawOutputError:
+            return ()
+        if not configuration_capture_complete(data, terminator):
+            return ()
         return tuple(
             ledger.mark_invalid(
                 old.evidence_id,
@@ -325,14 +356,7 @@ def supersede_stale_evidence(
                 old_version=old.version,
                 related_observation_id=observation.observation_id,
             )
-            for old in ledger.active_for_case(case_id)
-            if old.capability == READ_DEVICE_CONFIG
-            and old.origin is EvidenceOrigin.EXPLICIT_CONFIG
-            and old.fact.get("device") == device
-            and old.source_span is not None
-            and old.source_span.view == snapshot.view
-            and old.source_span.section == snapshot.section
-            and old.version.observed_at < observation.collected_at
+            for old in superseded
         )
     now = recorded_at or datetime.now(UTC)
     events: list[EvidenceInvalidation] = []
