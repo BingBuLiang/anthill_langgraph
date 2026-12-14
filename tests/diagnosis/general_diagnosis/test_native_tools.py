@@ -94,14 +94,14 @@ def test_role_specific_communication_models_and_parser(role):
 
     menu = {t["function"]["name"]: t["function"]["parameters"]
             for t in communication_tools(capability=role)}
-    assert menu.keys() == ACTIONS.keys()
+    assert menu.keys() == (ACTIONS.keys() - {"cancel"}) | {"cancel_request"}
     assert ("targets" in menu["request"]["properties"]) == (role == "diagnosis.general")
     assert ("reviews" in menu["report"]["properties"]) == (role == "diagnosis.verifier")
     ordinary = {"request_id": "r:x", "content": "  Observed.  "}
     request = {"receiver": "diagnosis.verifier", "content": "Check the observed state."}
     for name, args in {
         "request": request, "report": ordinary, "inform": request, "handoff": request,
-        "cancel": {"request_id": "r:x"}, "wait": {},
+        "cancel_request": {"request_id": "r:x"}, "wait": {},
         "finish": {"content": "Adopt the finding.", "references": ["result:one"]},
     }.items():
         schema = menu[name]
@@ -111,13 +111,17 @@ def test_role_specific_communication_models_and_parser(role):
         if name == "finish":
             with pytest.raises(ValueError, match="INVALID_ACTION"):
                 native_action(call(name, json.dumps(args)), {}, capability=role)
+        if name == "cancel_request":
+            assert validate_action("cancel", args) == args
+            with pytest.raises(ValueError):
+                native_action(call("cancel", json.dumps(args)), {}, capability=role)
         assert all("description" in field for field in schema["properties"].values())
         assert native_action(call(name, json.dumps(wire)), {}, capability=role) == (name, args)
         for bad in [args | {"producer": "fake"}, *(
             args | {field: value} for field in args for value in [False, 1, None, {}, " "]
         )]:
             with pytest.raises(ValueError):
-                validate_action(name, bad)
+                validate_action("cancel" if name == "cancel_request" else name, bad)
     assigned = request | {"targets": ["hyp:H@1", "claim:C@2"]}
     formal = {"request_id": "r:x", "reviews": [{
         "target_ref": "hyp:H@1", "coverage": "FULL_MECHANISM", "verdict": "SUPPORTED",

@@ -979,7 +979,7 @@ async def test_t35_only_caller_can_cancel_and_first_terminal_wins(store, report_
         return perform, commit
 
     def cancel(ref):
-        return "cancel", {"request_id": ref}
+        return "cancel_request", {"request_id": ref}
 
     async def respond(ctx, n, wire):
         actor = ctx["capability"]
@@ -990,8 +990,8 @@ async def test_t35_only_caller_can_cancel_and_first_terminal_wins(store, report_
                 assert ctx["owner"] == "relay"
                 assert ctx["outbound"] == ids[int(report_first):]
                 return [
-                    cancel("r:unknown"), ("cancel", {"request_id": None} if report_first else {}),
-                    ("cancel", {"request_id": ids[0], "receiver": "worker"}),
+                    cancel("r:unknown"), ("cancel_request", {"request_id": None} if report_first else {}),
+                    ("cancel_request", {"request_id": ids[0], "receiver": "worker"}),
                     cancel(ids[0]), cancel(ids[0]), inform("worker"), WAIT,
                 ]
             return [WAIT]
@@ -1027,12 +1027,12 @@ async def test_t35_only_caller_can_cancel_and_first_terminal_wins(store, report_
             "REPORTED" if report_first else "CANCELLED", "REPORTED",
         ]
         assert len(journal_messages(tx, "REPORT")) == 1 + report_first
-        assert [e.get("reason_code", e["outcome"]) for e in actions(log, "cancel")] == [
+        assert [e.get("reason_code", e["outcome"]) for e in actions(log, "cancel_request")] == [
             "POLICY_DENIED", "POLICY_DENIED", "REQUEST_CLOSED", "INVALID_ACTION",
             "INVALID_ACTION", "REQUEST_CLOSED" if report_first else "ACCEPTED", "REQUEST_CLOSED",
         ]
         assert actions(log, "report")[-2]["reason_code"] == "REQUEST_CLOSED"
-        for event in actions(log, "cancel") + actions(log, "report"):
+        for event in actions(log, "cancel_request") + actions(log, "report"):
             assert dispatch(tx, CASE, event["turn"], event["ordinal"], roles=None,
                             authorize=None, resolve=None) == event
         assert tx.diagnosis_events(CASE) == log

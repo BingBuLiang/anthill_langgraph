@@ -1,15 +1,18 @@
 """First receipt, read reuse and finite-resource checks at the real execution boundary."""
 
+import json
 from collections import Counter
 
 import pytest
 from test_p2_material_visibility import MARKER, READ, Replay
-from test_realignment_p4b_execution import REFRESH, SIZE, recorded, restore
+from test_realignment_p4b_execution import SIZE, recorded, restore
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, feedback_from_wire
 from test_runtime_p2a import ABSTAIN, PROPOSE, finish
 
 from anthill.host.resources import BudgetResource as Budget
 from anthill.case.records import CaseStatus
+from anthill.ctbench.client import HTTPReply
+from anthill.ctbench.session import CTBenchEnvironment
 from anthill.host.history import delivered_messages
 from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -188,8 +191,23 @@ async def test_finite_raw_authority_preserves_review_without_forging_support(
 @pytest.mark.parametrize("illegal", [True, False])
 async def test_learn_and_two_independent_observes_in_one_batch(tmp_path, monkeypatch, illegal):
     store = SQLiteDomainStore(tmp_path / "mixed.db")
-    replay = Replay()
-    second = ("read_cli", READ[1] | {"device": "UNAUTHORIZED"}) if illegal else REFRESH
+    second_command = "display interface description"
+    class TwoCaptures(Replay):
+        def environment(self):
+            return CTBenchEnvironment(self, 98, {"EXAMPLE": (READ[1]["command"], second_command)})
+
+        async def request(self, path, payload=None):
+            if payload and payload.get("command") == second_command:
+                assert payload["device_name"] == "EXAMPLE"
+                self.reads += 1
+                return HTTPReply(200, json.dumps({
+                    "status": "success", "device_name": "EXAMPLE", "command_executed": second_command,
+                    "result": "A second, separate static capture.\n",
+                }).encode())
+            return await super().request(path, payload)
+
+    replay = TwoCaptures()
+    second = ("read_cli", READ[1] | ({"device": "UNAUTHORIZED"} if illegal else {"command": second_command}))
     submitted = []
     calls = 0
 

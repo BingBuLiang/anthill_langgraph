@@ -4,6 +4,7 @@ import json
 from collections import Counter
 
 import pytest
+from test_p30_nested_resource_budget import ReadEnvironment
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose
 from test_runtime_p2a import ABSTAIN, PROPOSE, finish
 
@@ -20,7 +21,7 @@ async def test_gda_preserves_tools_after_repeated_invalid_batches(tmp_path, monk
 
     def respond(ctx):
         items = ctx["workbench"]["feedback"]
-        assert {"read_network", "record_hypotheses", "save_diagnosis", "request"} <= menus[-1]
+        assert {"read_network_state", "record_hypotheses", "save_diagnosis", "request"} <= menus[-1]
         if 1 < len(menus) <= 7:
             assert [item["ordinal"] for item in items] == [0, 1]
             assert all(item["outcome"] == "REJECTED" for item in items)
@@ -30,7 +31,9 @@ async def test_gda_preserves_tools_after_repeated_invalid_batches(tmp_path, monk
             return [ABSTAIN]
         return [finish(items)]
 
-    result, _ = await diagnose(store, monkeypatch, respond, menus=menus)
+    result, _ = await diagnose(
+        store, monkeypatch, respond, menus=menus, environment=ReadEnvironment()
+    )
     assert len(menus) == 8 and result.status == CaseStatus.ABSTAINED
     with store.transaction(write=False) as tx:
         assert len(tx.instances(CASE)) == 1 and not tx.relations(CASE)
@@ -44,7 +47,7 @@ async def test_repeated_hypothesis_revisions_leave_investigation_open(tmp_path, 
     def respond(ctx):
         n = len(menus)
         items = ctx["workbench"]["feedback"]
-        assert {"read_network", "record_hypotheses", "revise_hypothesis"} <= menus[-1]
+        assert {"read_network_state", "record_hypotheses", "revise_hypothesis"} <= menus[-1]
         if n == 1:
             return [PROPOSE]
         if n <= 5:
@@ -55,7 +58,9 @@ async def test_repeated_hypothesis_revisions_leave_investigation_open(tmp_path, 
             return [ABSTAIN]
         return [finish(items)]
 
-    result, _ = await diagnose(store, monkeypatch, respond, menus=menus)
+    result, _ = await diagnose(
+        store, monkeypatch, respond, menus=menus, environment=ReadEnvironment()
+    )
     assert len(menus) == 6 and result.status == CaseStatus.ABSTAINED
     with store.transaction(write=False) as tx:
         assert (

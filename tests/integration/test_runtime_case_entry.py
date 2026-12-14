@@ -28,7 +28,7 @@ class OfflineNetwork:
         return self
 
     def gateway(self, **kwargs):
-        raise AssertionError("a communication-only fixture must not access a network")
+        return None  # No executable reads in this communication-only environment.
 
 
 def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclude=False):
@@ -63,6 +63,8 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
         context = json.loads(body["messages"][-1]["content"])
         if "capability" in context:
             capability = context["capability"]
+            menu = {tool["function"]["name"] for tool in body["tools"]}
+            assert not {"read_cli", "read_network_state", "list_commands"} & menu
             wires.append(context)
             counts[capability] += 1
             if capability == SCOPING:
@@ -76,7 +78,7 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
                     name, args = "request", {"receiver": SCOPING, "content": "Review the draft."}
                 elif interruption == "cancel" and counts[GENERAL] == 2:
                     [request_id] = context["outbound"]
-                    name, args = "cancel", {"request_id": request_id}
+                    name, args = "cancel_request", {"request_id": request_id}
                 elif conclude and counts[GENERAL] == 1 + (interruption == "terminal"):
                     name, args = "save_diagnosis", {
                         "kind": "ABSTAIN",
@@ -138,7 +140,7 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
                 def fail_after_commit(self, case_id, turn):
                     end(self, case_id, turn)
                     if interruption == "cancel" and any(
-                        e["name"] == "cancel" for e in self.actions(case_id, turn)
+                        e["name"] == "cancel_request" for e in self.actions(case_id, turn)
                     ):
                         raise RuntimeError("interrupted around cancel commit")
                     if interruption == "after" or self.get(case_id).status == "ABSTAINED":
@@ -275,7 +277,7 @@ def test_t35_cli_recovers_cancel_and_replays_single_system_receipt(monkeypatch, 
     assert [m["primitive"] for m in replay["messages"]] == ["HANDOFF", "REQUEST"]
     assert receipt["request_id"] == replay["messages"][1]["message_id"]
     assert [e for e in replay["events"] if e["kind"] == "closed"] == [receipt]
-    [action] = [e for e in replay["events"] if e.get("name") == "cancel"]
+    [action] = [e for e in replay["events"] if e.get("name") == "cancel_request"]
     assert action["outcome"] == "ACCEPTED"
     seq = replay["events"].index(receipt) + 1
     assert sum(seq in e["confirmed"] for e in replay["deliveries"] if e["recipient"] == SCOPING) == 1

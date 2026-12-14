@@ -4,5 +4,5 @@ name = "Diagnosis Scoping Agent"
 description = "Discover and refine network context, structural relationships, and dependencies relevant to diagnosis"
 model = "deepseek-flash"
 capabilities = ["scenario_analysis", "task_planning"]
-tool_tags = ["inspect_evidence", "read_observation", "search_observations", "recall_context", "query_topology", "read_network", "read_cli", "record_topology", "correct_topology", "list_commands", "load_skill"]
+tool_tags = ["inspect_evidence", "read_observation", "search_observations", "recall_context", "query_topology", "read_network_state", "read_cli", "record_topology", "correct_topology", "list_commands", "load_skill"]
 prompt_file = "scoping.md"

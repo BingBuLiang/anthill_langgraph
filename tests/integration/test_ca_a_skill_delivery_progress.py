@@ -24,7 +24,9 @@ SKILL = "diagnostic.l3_reachability"
 class AdvisoryEnvironment(OfflineEnvironment):
     def gateway(self, **kwargs):
         # Skill catalog applicability needs deployed platform metadata, not a physical read.
-        return SimpleNamespace(device_platforms={"EXAMPLE": "frr"})
+        return SimpleNamespace(
+            device_platforms={"EXAMPLE": "frr"}, supported_operations=frozenset(), supports_cli=False,
+        )
 
 
 @pytest.mark.parametrize("kind", ["catalog", "load", "repeated"])
@@ -126,7 +128,9 @@ async def test_repeated_invalid_discovery_triggers_scoping_handoff_without_inven
     )
     assert result.status is CaseStatus.STOPPED
     assert turns == 4 and captures
-    assert all({"record_topology", "correct_topology", "read_network", "handoff"} <= menu for menu in menus[:3])
+    for menu in menus[:3]:
+        assert {"record_topology", "correct_topology", "handoff"} <= menu
+        assert not {"read_network_state", "read_cli", "list_commands"} & menu
     assert menus[3] == {"handoff"}
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 1

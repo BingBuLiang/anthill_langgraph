@@ -94,7 +94,7 @@ async def test_permission_and_command_denials_do_not_acquire_initial_evidence(
         n = len(submitted)
         if n == 1:
             return [
-                ("read_network", {**READ[1], "device": "PRIVATE"}),
+                ("read_network_state", {**READ[1], "device": "PRIVATE"}),
                 ("read_cli", {"device": "EXAMPLE", "command": "configure terminal",
                               "purpose": "Invalid fixture command."}),
             ]
@@ -134,7 +134,7 @@ async def test_read_material_rolls_back_on_journal_failure_retaining_charge(tmp_
     n = 0
 
     def fail_once(tx, case_id, **event):
-        if event.get("kind") == "action" and event.get("name") == "read_network":
+        if event.get("kind") == "action" and event.get("name") == "read_network_state":
             raise RuntimeError("store failure after remote read, before journal commit")
         return record(tx, case_id, **event)
 
@@ -151,5 +151,5 @@ async def test_read_material_rolls_back_on_journal_failure_retaining_charge(tmp_
         assert not tx.observations(CASE) and not tx.evidence(CASE) and not tx.topology(CASE).edges
         ledger = tx.budget(CASE)[1]
         assert sum(row.get(Budget.NETWORK_READ, 0) for row in ledger.reservations.values()) == 1
-        assert not any(row["kind"] == "action" and row["name"] == "read_network"
+        assert not any(row["kind"] == "action" and row["name"] == "read_network_state"
                        for row in tx.diagnosis_events(CASE))

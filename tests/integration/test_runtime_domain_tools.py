@@ -79,7 +79,7 @@ async def test_production_read_commits_authorized_evidence_and_actual_delivery(m
         ctx = json.loads(sdk["messages"][-1]["content"])
         if calls == 1:
             commands = [
-                ("read_network", {"device": device, "operation": READ_LLDP_NEIGHBORS,
+                ("read_network_state", {"device": device, "operation": READ_LLDP_NEIGHBORS,
                                   "purpose": "Review the fixture."})
                 for device in ("PRIVATE", "EXAMPLE")
             ]
@@ -115,7 +115,7 @@ async def test_production_read_commits_authorized_evidence_and_actual_delivery(m
         assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1
         events = tx.diagnosis_events(CASE)
         reads = [event for event in events if event["kind"] == "action"
-                 and event["name"] == "read_network"]
+                 and event["name"] == "read_network_state"]
         assert [event["outcome"] for event in reads] == ["REJECTED", "EXECUTED"]
         assert reads[0]["reason_code"] == "POLICY_DENIED"
         assert reads[1]["result"]["observation_id"] == observation.observation_id

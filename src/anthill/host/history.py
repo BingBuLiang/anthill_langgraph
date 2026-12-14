@@ -83,6 +83,8 @@ def delivered_requests(tx, case_id, actor):
 
 
 # Old journal events remain readable; these sets are never used for tool registration.
+STRUCTURED_READ_EVENTS = frozenset({"read_network_state", "read_network"})
+CANCEL_EVENTS = frozenset({"cancel_request", "cancel"})
 COGNITION_WRITE_TOOLS = frozenset({"record_claims", "record_hypotheses", "revise_hypothesis"})
 COGNITION_WRITE_EVENTS = COGNITION_WRITE_TOOLS | {"submit_claims", "propose_hypotheses"}
 
@@ -148,7 +150,7 @@ def scoping_handoff(journal, *, observations=()):
                     ranges = archive_intervals.setdefault(key, [])
                     new_region = bool(range_gaps((start, end), ranges))
                     ranges.append((start, end, ""))
-            if name in {"read_cli", "read_network"}:
+            if name in STRUCTURED_READ_EVENTS | {"read_cli"}:
                 if new_observation(result):
                     # A refreshed request can produce the same capture under a new observation ID.
                     request = result.get("request", {})
@@ -264,6 +266,10 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             changed[row["request_id"]] = pos
 
     def current_name(name):
+        if name in CANCEL_EVENTS:
+            return "cancel_request"
+        if name in STRUCTURED_READ_EVENTS:
+            return "read_network_state"
         if name == "propose_result":
             return "save_diagnosis"
         if name == "submit_claims":
@@ -283,7 +289,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
         pending, seen = [args], set()
         if isinstance(result, dict):
             # For cached reads, the acquisition itself is the first execution.
-            if name in OBSERVATION_READ_ACTIONS | {"read_cli", "read_network"}:
+            if name in OBSERVATION_READ_ACTIONS | STRUCTURED_READ_EVENTS | {"read_cli"}:
                 start = max(start, attachments.get(result.get("material_ref"), 0))
             elif result.get("material_ref"):
                 pending.append(result["material_ref"])
@@ -309,7 +315,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
         except (TypeError, ValueError, RecursionError):
             return (current_name(name), fn["arguments"]), {}
         if isinstance(args, dict):
-            if name in {"read_cli", "read_network"}:
+            if name in STRUCTURED_READ_EVENTS | {"read_cli"}:
                 args.pop("purpose", None)
                 if args.pop("refresh_reason", None):
                     args["refresh_reason"] = True
@@ -344,7 +350,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
         name, result = event["name"], event.get("result")
         fresh = False
         if isinstance(result, dict):
-            if name in OBSERVATION_READ_ACTIONS | {"read_cli", "read_network"}:
+            if name in OBSERVATION_READ_ACTIONS | STRUCTURED_READ_EVENTS | {"read_cli"}:
                 fresh = ("text" in result or result.get("raw_delivery") == "ATTACHED"
                          or bool(result.get("physical_reads")))
                 if name == "read_observation" and result.get("reused"):
@@ -398,7 +404,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             signature, fresh = outcome(event)
             if key not in latest:
                 if fresh or (
-                    key[0] in ACTIONS and key[0] != "request" and event["outcome"] == "ACCEPTED"
+                    key[0] in (ACTIONS.keys() | {"cancel_request"}) and key[0] != "request" and event["outcome"] == "ACCEPTED"
                 ):
                     stopped.add(key)
                     continue

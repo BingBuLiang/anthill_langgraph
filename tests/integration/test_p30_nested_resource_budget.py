@@ -18,9 +18,11 @@ from anthill.network.gateway import GatekeepingReadGateway
 
 SCOPE = "diagnosis.scoping"
 DEVICE = "EXAMPLE"
-READ = ("read_network", {"device": DEVICE, "operation": READ_LLDP_NEIGHBORS,
-                         "purpose": "Inspect the local fixture.",
-                         "refresh_reason": "Measure each independent charge."})
+READ = ("read_network_state", {
+    "device": DEVICE, "operation": READ_LLDP_NEIGHBORS,
+    "purpose": "Inspect the local fixture.",
+    "refresh_reason": "Measure each independent charge.",
+})
 
 
 class ReadEnvironment(OfflineEnvironment):
@@ -95,7 +97,7 @@ async def test_nested_resources_conserve_case_reads_and_accesses(
         assert len(observations) == expected
         assert all(rows[row.initiator]["capability"] == SCOPE for row in observations)
         events = tx.diagnosis_events(CASE)
-        actions = [e for e in events if e["kind"] == "action" and e["name"] == "read_network"]
+        actions = [e for e in events if e["kind"] == "action" and e["name"] == "read_network_state"]
         assert [a["outcome"] for a in actions] == (
             ["EXECUTED"] * expected + ["REJECTED"] * (2 - expected)
         )

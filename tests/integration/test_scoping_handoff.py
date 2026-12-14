@@ -163,7 +163,7 @@ async def test_last_regular_call_and_two_corrections(tmp_path, monkeypatch, regu
             assert ctx["events"][0]["message"]["content"] == PARTIAL[1]["content"]
             return [ABSTAIN]
         if "handoff" not in ctx:
-            assert len(menus) <= regular and "read_network" in menus[-1]
+            assert len(menus) <= regular and "read_network_state" in menus[-1]
             return [READ]
         offer = ctx["handoff"]
         assert menus[-1] == {"handoff"} and offer["reason_code"] == "REGULAR_CALLS_EXHAUSTED"
@@ -261,7 +261,7 @@ async def test_case_cap_leaves_unused_corrections_for_gda(tmp_path, monkeypatch)
 
     def respond(ctx):
         if len(menus) == 1:
-            assert "read_network" in menus[-1]
+            assert "read_network_state" in menus[-1]
             return [READ]
         if ctx["capability"] == SCOPE:
             assert ctx["handoff"]["reason_code"] == "CASE_CALL_RESERVE"
@@ -282,7 +282,7 @@ async def test_case_cap_leaves_unused_corrections_for_gda(tmp_path, monkeypatch)
         assert ledger.used[Budget.LLM_CALL] == 4 and ledger.used[Budget.LLM_TOKEN] == 100
 
 
-async def test_repeated_search_and_identical_refresh_do_not_reset_stall(tmp_path, monkeypatch):
+async def test_repeated_search_and_changed_purpose_do_not_reset_stall(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "search.db")
     menus = []
     lookup = None
@@ -304,8 +304,10 @@ async def test_repeated_search_and_identical_refresh_do_not_reset_stall(tmp_path
         if n == 4:
             assert ctx["workbench"]["feedback"][0]["result"]["status"] == "REUSED_QUERY"
             name, args = read("ip addr")
-            return [(name, {**args, "refresh_reason": "Check for changes."})]
+            return [(name, {**args, "purpose": "Check the same interface again."})]
         assert n == 5 and menus[-1] == {"handoff"}
+        cached = ctx["workbench"]["feedback"][0]["result"]
+        assert cached["reused"] and cached["physical_reads"] == 0
         assert ctx["handoff"]["reason_code"] == "SCOPING_STALLED"
         return [PARTIAL]
 
@@ -313,7 +315,27 @@ async def test_repeated_search_and_identical_refresh_do_not_reset_stall(tmp_path
         store, monkeypatch, respond, {"EXAMPLE": {"ip addr": ADDRESS}},
         root=SCOPE, menus=menus, allow_model_raw_output=True,
     )
-    assert reads == [("EXAMPLE", "ip addr")] * 2
+    assert reads == [("EXAMPLE", "ip addr")]
+
+
+async def test_identical_dynamic_refresh_does_not_reset_stall(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "identical.db")
+    env, menus = ReadEnvironment(), []
+
+    def respond(ctx):
+        if ctx["capability"] == GDA:
+            return [WAIT]
+        if len(menus) <= 4:
+            assert "read_network_state" in menus[-1]
+            return [READ]  # The dynamic adapter permits explicit refresh.
+        assert len(menus) == 5 and menus[-1] == {"handoff"}
+        assert ctx["handoff"]["reason_code"] == "SCOPING_STALLED"
+        return [PARTIAL]
+
+    await diagnose(store, monkeypatch, respond, root=SCOPE, environment=env, menus=menus)
+    assert len(env.backend.calls) == 4
+    with store.transaction(write=False) as tx:
+        assert len(tx.observations(CASE)) == 4
 
 
 @pytest.mark.parametrize("limit", [3, 5])
@@ -325,7 +347,7 @@ async def test_explicit_regular_limit_finishes_first_and_hard_cap_still_wins(
 
     def respond(ctx):
         if len(menus) <= 3:
-            assert "read_network" in menus[-1]
+            assert "read_network_state" in menus[-1]
             return [READ]
         assert menus[-1] == {"handoff"}
         return [INVALID]

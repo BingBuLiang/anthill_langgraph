@@ -136,7 +136,8 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
             assert "CANCEL" not in wire["messages"][0]["content"]
             tools = {entry["function"]["name"]: entry["function"]["parameters"]
                      for entry in wire["tools"]}
-            assert not {"cancel", "report"} & tools.keys()
+            assert not {"cancel", "cancel_request", "report"} & tools.keys()
+            assert not {"read_network", "read_network_state"} & tools.keys()
             assert "handoff" in tools
             name = "wait"
         else:

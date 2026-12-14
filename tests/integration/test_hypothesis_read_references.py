@@ -97,7 +97,7 @@ async def test_read_binding_is_authorized_against_the_actual_actor_and_wire(
         reports = [
             e
             for e in tx.diagnosis_events(CASE)
-            if e["kind"] == "action" and e.get("name") in {"read_cli", "read_network"}
+            if e["kind"] == "action" and e.get("name") in {"read_cli", "read_network_state"}
         ]
         [event] = reports
         if allowed:
@@ -120,6 +120,8 @@ async def test_gda_can_read_only_authorized_config_after_proposal_without_handof
     store = SQLiteDomainStore(tmp_path / "proposal.db")
     env = RecordEnvironment()
     class ConfigAdapter(FakeReadGateway):
+        supported_operations = frozenset({READ_DEVICE_CONFIG})
+
         async def read(self, request):
             self.calls.append(request)
             return archived_config(store.raw_outputs(CASE), request)
@@ -138,7 +140,7 @@ async def test_gda_can_read_only_authorized_config_after_proposal_without_handof
             [item] = ctx["workbench"]["feedback"]
             [target] = item["result"]["hypotheses"]
             return [
-                ("read_network", {
+                ("read_network_state", {
                     "device": "EXAMPLE", "operation": READ_DEVICE_CONFIG,
                     "args": {"section": section}, "hypothesis_refs": [target],
                     "purpose": "Check the proposed cause against the offline fixture.",
@@ -162,7 +164,7 @@ async def test_gda_can_read_only_authorized_config_after_proposal_without_handof
         [observation] = tx.observations(CASE)
         assert observation.initiator == agent and observation.operation == READ_DEVICE_CONFIG
         events = tx.diagnosis_events(CASE)
-        denied, accepted = [e for e in events if e.get("name") == "read_network" and e["kind"] == "action"]
+        denied, accepted = [e for e in events if e.get("name") == "read_network_state" and e["kind"] == "action"]
         assert denied["outcome"] == "REJECTED" and denied["reason_code"] == "POLICY_DENIED"
         assert accepted["outcome"] == "EXECUTED"
         [attribution] = [e for e in events if e["kind"] == "read_attribution"]

@@ -5,14 +5,14 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from uuid import uuid4
 
 from anthill.case.records import CaseRecord
-from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.network.errors import CliCommandDenied, UnsupportedCapability
-from anthill.network.reads import READ_CLI, ReadRequest
-from anthill.evidence.observations import InMemoryObservationStore
 from anthill.evidence.observation_records import ObservationRecord
+from anthill.evidence.observations import InMemoryObservationStore
+from anthill.evidence.status import ObservationStatus
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
+from anthill.network.errors import CliCommandDenied, UnsupportedCapability
+from anthill.network.reads import READ_CLI, ReadRequest
 
 if TYPE_CHECKING:
     from anthill.host.permissions import ReadPermissionPolicy
@@ -43,7 +43,8 @@ class ReadGateway(Protocol):
        属于工具执行层状态，绝不能被上层诊断逻辑解释为“没有路由”或“对象不存在”。
 
     3. **可追溯性与完整原始记录**：
-       返回的 `ObservationRecord` 必须包含完整原始回显，供后续提取 `EvidenceRecord` 与 `EvidenceSpan`。
+       返回的 `ObservationRecord` 必须包含完整原始回显，
+       供后续提取 `EvidenceRecord` 与 `EvidenceSpan`。
     """
 
     async def read(self, request: ReadRequest) -> ObservationRecord:
@@ -69,7 +70,8 @@ class GatekeepingReadGateway:
     - $\mathcal C$ 为已注册的能力集合 `CapabilityRegistry`；
     - $\Pi_{\mathrm{read}}$ 为只读权限策略 `ReadPermissionPolicy`；
     - $\mathcal M_{\mathrm{store}}$ 为观测存储库 `InMemoryObservationStore`；
-    - $G_{\mathrm{adapter}}$ 为底层网络执行适配器 `ReadGateway`。
+    - $G_{\mathrm{adapter}}$ 为底层网络执行适配器 `ReadGateway`；
+    - $A$ 为适配器声明的操作集合，未声明时不另行收窄已注册能力。
 
     对输入的读取请求 $q = (\mathrm{rid}, \mathrm{cid}, d, o, \sigma, a)$，
     网关按以下守卫顺序执行检查：
@@ -81,7 +83,7 @@ class GatekeepingReadGateway:
     & \mathrm{cid} \neq \mathrm{case.case\_id}
       \lor \neg \Pi_{\mathrm{read}}.\operatorname{Permit}(K, q), \\
     \operatorname{Fail}(q, \mathrm{UNSUPPORTED}),
-    & o \notin \mathcal C.\operatorname{Operations}, \\
+    & o \notin \mathcal C.\operatorname{Operations} \cap A, \\
     \operatorname{Fail}(q, \mathrm{INVALID\_REQUEST}),
     & \neg \mathcal C[o].\operatorname{Validate}(q), \\
     \operatorname{InvokeAdapter}(q), & \text{otherwise}.
@@ -189,6 +191,8 @@ class GatekeepingReadGateway:
         self._permissions.check(self._case.task, request)
         if self._cli_policy is None:
             raise UnsupportedCapability("READ_CLI safety policy is not configured on this gateway")
+        if not self.supports_cli:
+            raise UnsupportedCapability("READ_CLI is not supported by this adapter")
         if set(request.args.keys()) != {"command"} or not isinstance(
             request.args.get("command"), str
         ):
@@ -201,7 +205,9 @@ class GatekeepingReadGateway:
             if decision.reason_code == "UNSUPPORTED_PLATFORM":
                 raise UnsupportedCapability(decision.reason)
             allowed_commands = ()
-            commands_for = getattr(self._cli_policy, "commands_for", None)
+            commands_for: Callable[[str], tuple[str, ...]] | None = getattr(
+                self._cli_policy, "commands_for", None
+            )
             if decision.reason_code == "COMMAND_FAMILY_DENIED" and callable(commands_for):
                 allowed_commands = tuple(commands_for(request.device))
             raise CliCommandDenied(
@@ -223,6 +229,24 @@ class GatekeepingReadGateway:
     def supported_operations(self) -> frozenset[str] | None:
         operations = getattr(self._adapter, "supported_operations", None)
         return None if operations is None else frozenset(operations)
+
+    @property
+    def supports_refresh(self) -> bool:
+        """Replay catalogs describe a snapshot unless the adapter explicitly says otherwise."""
+        declared = getattr(self._adapter, "supports_refresh", None)
+        if isinstance(declared, bool):
+            return declared
+        return getattr(self._adapter, "command_catalog", None) is None
+
+    @property
+    def supports_cli(self) -> bool:
+        """Availability only: each command still needs task, device and policy admission."""
+        operations = self.supported_operations
+        return (
+            self._cli_policy is not None
+            and getattr(self._adapter, "supports_cli", None) is not False
+            and (operations is None or READ_CLI in operations)
+        )
 
     def replay_commands(
         self, device: str, *, case_id: str, authorized: bool,
@@ -249,9 +273,11 @@ class GatekeepingReadGateway:
 
     def cli_command_examples(self, device: str) -> tuple[str, ...]:
         """Finite candidates for checking whether an authorized device CLI path exists."""
-        if self._cli_policy is None:
+        if not self.supports_cli:
             return ()
-        catalog = getattr(self._cli_policy, "commands_for", None)
+        catalog: Callable[[str], tuple[str, ...]] | None = getattr(
+            self._cli_policy, "commands_for", None
+        )
         if callable(catalog):
             return tuple(catalog(device))[:32]
         return ("show version",)
@@ -263,6 +289,9 @@ class GatekeepingReadGateway:
         if request.operation == READ_CLI:
             self.admit_cli_request(request)
             return
+        operations = self.supported_operations
+        if operations is not None and request.operation not in operations:
+            raise UnsupportedCapability(f"{request.operation} is not supported by this adapter")
         self._capabilities.get(request.operation).validate_request(request)
 
     def was_dispatched(self, request_id: str) -> bool:

@@ -45,7 +45,7 @@ async def test_read_and_evidence_access_counts_cross_historical_caps(
         assert ledger.limits[Budget.LLM_CALL] == 36 and not ledger.reservations
         assert ledger.used[Budget.LLM_CALL] == len(wires)
         calls = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "action"]
-        read_actions = [e for e in calls if e["name"] == "read_network"]
+        read_actions = [e for e in calls if e["name"] == "read_network_state"]
         access_actions = [e for e in calls if e["name"] == "inspect_evidence"]
         assert len(read_actions) == 26
         assert sum(e["outcome"] == "EXECUTED" for e in read_actions) == expected_reads

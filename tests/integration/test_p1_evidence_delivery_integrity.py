@@ -26,7 +26,9 @@ async def test_mixed_read_batch_keeps_actual_outcomes_and_scope(tmp_path, monkey
             assert len(feedback) == 2
             valid, invalid = (feedback[::-1] if bad_first else feedback)
             assert valid["outcome"] == "EXECUTED" and invalid["outcome"] == "REJECTED"
-            assert valid["result"]["physical_reads"] == 1 and "result" not in invalid
+            assert valid["result"]["physical_reads"] == 1
+            assert invalid["result"]["status"] == "REJECTED"
+            assert not {"observation_id", "material_ref", "text", "physical_reads"} & invalid["result"].keys()
         assert MARKER not in str(ctx)
         return [WAIT]
 

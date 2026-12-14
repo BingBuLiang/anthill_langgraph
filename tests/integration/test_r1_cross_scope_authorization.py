@@ -64,7 +64,7 @@ async def test_delegation_uses_persisted_actual_read_authority(mode, tmp_path, m
         if n == 1:
             [request] = context["inbound"]
             identities.update(worker=context["instance_handle"], request=request)
-            return [("read_network", {
+            return [("read_network_state", {
                 "device": target, "operation": operation,
                 "purpose": "Review the inert live-role fixture.",
             })]

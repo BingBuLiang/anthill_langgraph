@@ -91,8 +91,15 @@ async def test_q37_catalog_and_batch_feedback_on_actual_native_wire(
                 assert row["outcome"] == "REJECTED" and row["reason_code"] == "COMMAND_FAMILY_DENIED"
                 [issue] = row["detail"]
                 assert issue["device"] == device and issue["code"] == "COMMAND_FAMILY_DENIED"
-                assert issue["reason"] and set(issue["allowed_commands"]) == set(catalog[device])
-                assert args["command"] not in issue["allowed_commands"]
+                choices = issue["allowed_commands"]
+                assert issue["reason"] and set(choices) <= set(catalog[device])
+                result = row["result"]
+                assert result["status"] == "REJECTED" and result["code"] == "COMMAND_NOT_SUPPORTED"
+                if len(catalog[device]) <= 3:
+                    assert set(choices) == set(catalog[device])
+                else:
+                    assert len(choices) <= 4 and "list_commands" in result["guidance"]
+                assert args["command"] not in choices
         if root != GDA and n == 4:
             assert context["handoff"]["reason_code"] == "SCOPING_STALLED"
             return [("handoff", {"receiver": GDA, "content": "Commands denied. Routes unknown."})]
@@ -138,14 +145,21 @@ async def test_command_error_is_archived_and_reused_without_claiming_policy_outp
 
     def respond(ctx):
         menu = {item["function"]["name"]: item["function"] for item in wires[-1]["tools"]}
-        assert "read_cli" in menu and "read_network" not in menu
+        assert "read_cli" in menu and not {"read_network", "read_network_state"} & menu.keys()
+        fields = menu["read_cli"]["parameters"]["properties"]
+        assert "refresh_reason" not in fields and "hypothesis_refs" in fields
         for name in ("query_topology", "read_observation", "search_observations", "recall_context"):
             assert "operation" not in menu[name]["parameters"]["properties"]
         assert "purpose" not in menu["load_skill"]["parameters"]["properties"]
         if len(wires) == 1:
             return [read(command)]
         if len(wires) in (2, 3):
-            [item] = feedback_from_wire(ctx, wires[-1])
+            feedback = feedback_from_wire(ctx, wires[-1])
+            if len(wires) == 2:
+                [item] = feedback
+            else:
+                item, refresh = feedback
+                assert refresh["outcome"] == "REJECTED"
             value = item["result"]
             assert value["status"] == "SUCCEEDED"
             assert value["cli_status"] == "COMMAND_ERROR"
@@ -156,7 +170,9 @@ async def test_command_error_is_archived_and_reused_without_claiming_policy_outp
             assert sum(m.get("content", "").count("Incomplete command") for m in wires[-1]["messages"]
                        if m.get("content")) == 1
             if len(wires) == 2:
-                return [read(command)]
+                name, args = read(command)
+                return [(name, {**args, "purpose": "Revisit the capture."}),
+                        (name, {**args, "refresh_reason": "Request another snapshot."})]
         return [WAIT]
 
     _, _, reads = await run_captures(

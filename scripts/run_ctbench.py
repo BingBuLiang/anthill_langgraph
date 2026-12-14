@@ -47,11 +47,8 @@ from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.raw_outputs import RawOutputStore
 
 REPLAY_GUIDANCE = (
-    "These are static CTBench captures. For device acquisition, use authorized READ_CLI requests "
-    "from "
-    "the public replay command catalog. A capture missing for a device leaves a knowledge gap. "
-    "Revisit archived stdout with restore_evidence when available. Keep causal claims within what the "
-    "captured configuration and runtime output directly support."
+    "These are static CTBench captures. Use read_cli with the authorized replay catalog. "
+    "A missing capture leaves a gap. Limit conclusions to what the observations support."
 )
 DEFAULT_CASE_CALL_LIMIT = 70
 

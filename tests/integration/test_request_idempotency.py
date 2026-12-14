@@ -155,7 +155,7 @@ def test_exact_bindings_close_reopen_and_concurrent_writers(tmp_path):
     versions["a"] = "a@2"
     assert not send("updated", request)["reused"]
     versions["a"] = "a@1"
-    assert send("cancel", ("cancel", {"request_id": original}))["outcome"] == "ACCEPTED"
+    assert send("cancel", ("cancel_request", {"request_id": original}))["outcome"] == "ACCEPTED"
     assert send("again", request)["request_id"] != original
 
 

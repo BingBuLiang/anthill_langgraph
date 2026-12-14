@@ -18,7 +18,7 @@ from anthill.host.dispatch import (
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import communication_tools, native_actions, tool_arguments
 from anthill.host.history import (
-    TOPOLOGY_WRITE_EVENTS,
+    CANCEL_EVENTS, STRUCTURED_READ_EVENTS, TOPOLOGY_WRITE_EVENTS,
     HANDOFF_ATTEMPTS, SCOPING, confirm_delivery, record_reply, scoping_handoff, structure_changed,
 )
 from anthill.host.report_authority import GENERAL
@@ -28,8 +28,8 @@ from anthill.host.session import load_context
 
 def _recovery_progress(event):
     if event["outcome"] == "ACCEPTED":
-        return not event.get("reused") and event["name"] in {
-            "request", "report", "inform", "handoff", "cancel",
+        return not event.get("reused") and event["name"] in CANCEL_EVENTS | {
+            "request", "report", "inform", "handoff",
         }
     if event["outcome"] != "EXECUTED" or event.get("status") == "UNCHANGED":
         return False
@@ -41,6 +41,10 @@ def _recovery_progress(event):
     if not isinstance(result, dict):
         return True
     if event["name"] in OBSERVATION_READ_ACTIONS and result.get("reused"):
+        return False
+    if event["name"] in STRUCTURED_READ_EVENTS | {"read_cli"} and (
+        result.get("error_code") or result.get("cli_status") not in {None, "OUTPUT_PRESENT"}
+    ):
         return False
     return not (
         result.get("status") in {"REJECTED", "FAILED", "READ_FAILED", "UNCHANGED",
@@ -158,7 +162,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         # Freeze unambiguous IDs on the model turn, before earlier calls can alter
         # the open set. Dispatch still checks recipients, delivery and versions.
         bindings = {}
-        for name, direction in (("report", "inbound"), ("cancel", "outbound")):
+        for name, direction in (("report", "inbound"), ("cancel_request", "outbound")):
             if len(context[direction]) == 1:
                 bindings[name] = context[direction][0]
         if "report" in bindings:
@@ -169,7 +173,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         if not context["inbound"]:
             hidden.add("report")
         if not context["outbound"]:
-            hidden.add("cancel")
+            hidden.add("cancel_request")
         if actor != owner:
             hidden.update(("handoff", "save_diagnosis", "finish"))
         elif "save_diagnosis" not in tools:
@@ -285,7 +289,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
 
 async def _turn(
     store, case_id, actor, row, roles, invoke, authorize, resolve, project, tools, retry,
-    validate_report, admit_finish,
+    validate_report, admit_finish, select_tools=None,
 ):
     """Resume from the committed action prefix, never by issuing a second model request."""
     definition = roles.get(row["capability"])
@@ -294,6 +298,8 @@ async def _turn(
         with store.transaction(write=False) as tx:
             available = {tag: tool for tag, tool in available.items()
                          if authorize(tx, case_id, actor, "menu", tag)}
+            if select_tools:
+                available = select_tools(tx, case_id, actor, available)
     turn = row["turn"] or await _invoke(
         store, case_id, actor, roles, invoke, authorize, resolve, project, available, retry,
     )
@@ -394,7 +400,7 @@ def recover_terminal(store, case_id):
 async def run_case(
     store, case_id, *, root, roles, invoke, authorize, resolve, project, limits, quotas,
     tools=None, retry=None, validate_report=None, admit_finish=None, budget=None,
-    recover=False, recover_context=None,
+    recover=False, recover_context=None, select_tools=None,
 ):
     """Run one Case; an explicit restart safely continues its durable execution."""
     for role in roles.ids():
@@ -427,7 +433,7 @@ async def run_case(
                         continue
                 await _turn(
                     store, case_id, actor, rows[actor], roles, invoke, authorize, resolve, project,
-                    tools or {}, retry, validate_report, admit_finish,
+                    tools or {}, retry, validate_report, admit_finish, select_tools,
                 )
         except asyncio.CancelledError:
             with store.transaction() as tx:

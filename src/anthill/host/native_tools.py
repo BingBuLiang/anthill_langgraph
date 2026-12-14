@@ -296,6 +296,7 @@ def _communication_options(capability):
 def communication_tools(*, capability=None, bindings=None) -> list[dict]:
     tools = []
     for name in ACTIONS:
+        exposed_name = "cancel_request" if name == "cancel" else name
         schema = (FinishProposal.model_json_schema() if name == "finish"
                   else action_schema(name, **_communication_options(capability)))
         if name == "request" and capability == GENERAL:
@@ -304,7 +305,7 @@ def communication_tools(*, capability=None, bindings=None) -> list[dict]:
                 "required": ["targets"], "properties": {"targets": {"minItems": 1}},
             }]
             schema["properties"]["receiver"]["description"] = "Defaults to HVA for verification targets."
-        if bindings and name in bindings:
+        if bindings and exposed_name in bindings:
             for branch in (schema, schema.get("then", {}), schema.get("else", {})):
                 if "request_id" in branch.get("required", ()):
                     branch["required"].remove("request_id")
@@ -315,7 +316,7 @@ def communication_tools(*, capability=None, bindings=None) -> list[dict]:
             {
                 "type": "function",
                 "function": {
-                    "name": name,
+                    "name": exposed_name,
                     "description": schema.pop("description"),
                     "parameters": compact_schema(schema),
                 },
@@ -343,9 +344,9 @@ def native_actions(message: dict, finish_reason: str) -> list[dict]:
 def native_action(call: dict, tools, *, capability=None, bindings=None) -> tuple[str, dict]:
     name, arguments = tool_arguments(
         call,
-        ACTIONS.keys() | set(tools),
+        (ACTIONS.keys() - {"cancel"}) | {"cancel_request"} | set(tools),
     )
-    if name not in ACTIONS:
+    if name not in ACTIONS and name != "cancel_request":
         return name, arguments
     if name == "request" and capability == GENERAL and arguments.get("targets"):
         arguments.setdefault("receiver", VERIFIER)
@@ -360,10 +361,12 @@ def native_action(call: dict, tools, *, capability=None, bindings=None) -> tuple
     try:
         if name == "finish":
             return name, FinishProposal.model_validate(arguments, strict=True).internal()
-        return name, validate_action(name, arguments, **_communication_options(capability))
+        return name, validate_action("cancel" if name == "cancel_request" else name,
+                                     arguments, **_communication_options(capability))
     except ValidationError as error:
         schema = (FinishProposal.model_json_schema() if name == "finish"
-                  else action_schema(name, **_communication_options(capability)))
+                  else action_schema("cancel" if name == "cancel_request" else name,
+                                     **_communication_options(capability)))
         raise ModelCallFailed(
             "INVALID_ACTION", code="INVALID_ACTION", stage="TOOL_ARGUMENT_VALIDATION",
             detail=validation_detail(error, schema, redact_unknown=True),

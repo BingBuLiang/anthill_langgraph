@@ -164,20 +164,22 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
 def _send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_report):
     owner, _ = tx.execution(case_id)
     relations = tx.relations(case_id)
+    primitive = "cancel" if name == "cancel_request" else name
     target = resolve_receiver(
-        name, args, capabilities=roles.ids(), actor=actor, relations=relations,
+        primitive, args, capabilities=roles.ids(), actor=actor, relations=relations,
     )
     if name == "handoff" and actor != owner:
         raise ValueError("POLICY_DENIED")
-    if not authorize(tx, case_id, actor, name, target):
+    if not authorize(tx, case_id, actor, primitive, target):
         raise ValueError("POLICY_DENIED")
     row = tx.instances(case_id).get(target)
     if row is not None and row["status"] == "DONE":
         raise ValueError("TARGET_UNAVAILABLE")
     request = args.get("request_id")
-    if name == "cancel":
+    if name == "cancel_request":
         _close(tx, case_id, actor, request, target,
-               outcome="CANCELLED", reason_code="CALLER_CANCELLED")
+               outcome="CANCELLED", reason_code="CALLER_CANCELLED",
+               **({"reason": args["reason"]} if args.get("reason") else {}))
         return {"request_id": request}
     pins = _pins(tx, case_id, actor, args, resolve)
     targets = request_targets(tx, case_id, actor, target, args.get("targets", ()))
@@ -275,7 +277,7 @@ def dispatch(
         if not authorize(tx, case_id, actor, "dispatch", name):
             raise ValueError("POLICY_DENIED")
         bindings = None
-        if name in {"report", "cancel"}:
+        if name in {"report", "cancel_request"}:
             bindings = tx.invocation(case_id, turn).get("bindings")
         name, args = native_action(
             call, tools, capability=instances[actor]["capability"], bindings=bindings,
@@ -283,7 +285,7 @@ def dispatch(
         if handoff_only and args["receiver"] != GENERAL:
             raise ValueError("INVALID_TARGET")
         with tx.savepoint():
-            if name in ACTIONS:
+            if name in (ACTIONS.keys() | {"cancel_request"}):
                 if name == "wait":
                     result = {}
                 elif name == "finish":
@@ -346,9 +348,23 @@ def dispatch(
                   and str(first["field_path"]).startswith("targets[")):
                 feedback["reason_code"] = "REQUEST_TARGET_UNAVAILABLE"
     except CliCommandDenied as error:
-        issue = cli_admission_issue(error)
+        asked = args.get("command") if name == "read_cli" else None
+        issue = cli_admission_issue(error, requested=asked)
         assert issue is not None
-        feedback = {"outcome": "REJECTED", "reason_code": error.code, "detail": [issue]}
+        available = issue["allowed_commands"]
+        guidance = "Choose a supported read-only command for this device."
+        if len(available) > 4:
+            base = (asked or "").partition("|")[0].strip().casefold()
+            first = base.split()[0] if base else ""
+            relevant = [cmd for cmd in available if cmd.casefold() == base]
+            relevant.extend(cmd for cmd in available if first and cmd.casefold().split()[0] == first
+                            and cmd not in relevant)
+            issue["allowed_commands"] = relevant[:4]
+            guidance = "Use list_commands to see the authorized catalog for this device."
+        issue["guidance"] = guidance
+        feedback = {"outcome": "REJECTED", "reason_code": error.code, "detail": [issue],
+                    "result": {"status": "REJECTED", "code": "COMMAND_NOT_SUPPORTED",
+                               "guidance": guidance}}
     except PermissionDenied as error:
         code = str(error)
         guidance = _PUBLIC_PERMISSION_GUIDANCE.get(code)
@@ -391,7 +407,7 @@ def dispatch(
                 ) if key in error.details} if report_targets else {}),
             }]
     except (DomainError, RuntimeError):
-        if name in ACTIONS:
+        if name in (ACTIONS.keys() | {"cancel_request"}):
             raise
         feedback = {"outcome": "FAILED", "reason_code": "TOOL_ERROR"}
     except ValueError as error:
@@ -417,6 +433,15 @@ def dispatch(
                 item["unexplained_symptoms"] = issue["unexplained_symptoms"]
             errors.append(item)
         feedback["result"] = {"status": "REJECTED", "errors": errors}
+    if name in {"read_cli", "read_network_state", "cancel_request"} and feedback["outcome"] == "REJECTED":
+        if "result" not in feedback:
+            errors = [{
+                "field": row.get("field_path") or "$",
+                "code": row.get("code") or row.get("error_type") or feedback["reason_code"],
+                "guidance": row.get("next_step") or row.get("message") or feedback.get("guidance")
+                or "Use the authorized parameters and retry.",
+            } for row in (feedback.get("detail") or ({},))]
+            feedback["result"] = {"status": "REJECTED", "errors": errors}
     if name in COGNITION_WRITE_TOOLS and feedback["outcome"] == "REJECTED":
         errors = []
         for issue in feedback.get("detail") or ({"field_path": "$"},):

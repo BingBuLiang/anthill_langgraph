@@ -41,11 +41,11 @@ async def test_scoping_read_reuse_and_physical_budget_follow_native_runtime(refr
         def gateway(self, **settings):
             return GatekeepingReadGateway(reads, **settings)
 
-    observations = []
+    wires, observations = [], []
     turn = 0
 
     def observe(force=False):
-        return "read_network", {
+        return "read_network_state", {
             "device": DEVICE, "operation": READ_LLDP_NEIGHBORS,
             "purpose": "Inspect the persisted records.",
             **({"refresh_reason": "Independently recheck the current record."} if force else {}),
@@ -57,6 +57,10 @@ async def test_scoping_read_reuse_and_physical_budget_follow_native_runtime(refr
         feedback = context["workbench"]["feedback"]
         assert context["capability"] == "diagnosis.scoping"
         if turn == 1:
+            [fields] = [tool["function"]["parameters"]["properties"] for tool in wires[-1]["tools"]
+                        if tool["function"]["name"] == "read_network_state"]
+            assert fields["operation"]["enum"] == [READ_LLDP_NEIGHBORS]
+            assert "refresh_reason" in fields and "hypothesis_refs" not in fields
             return [observe()]
         if turn in (2, 3, 4):
             [event] = feedback
@@ -76,7 +80,7 @@ async def test_scoping_read_reuse_and_physical_budget_follow_native_runtime(refr
         return [WAIT]
 
     result, _ = await diagnose(
-        store, monkeypatch, respond, environment=Network(), capabilities=capabilities,
+        store, monkeypatch, respond, environment=Network(), capabilities=capabilities, submitted=wires,
         root="diagnosis.scoping", quotas={key: physical, BudgetResource.LLM_CALL: 10},
         host_policy=HostPolicy(readable_devices=frozenset({DEVICE}),
                                allowed_operations=frozenset({READ_LLDP_NEIGHBORS})),

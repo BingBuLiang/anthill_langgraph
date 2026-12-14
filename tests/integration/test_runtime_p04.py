@@ -92,12 +92,12 @@ async def test_unsupported_bgp_view_is_reported_by_real_execution(tmp_path, monk
         turns += 1
         work = ctx["workbench"]
         if turns == 1:
-            return [("read_network", read)]
+            return [("read_network_state", read)]
         if turns == 2:
             [row] = work["feedback"]
             assert "request" not in row["result"]
             assert row["result"]["evidence_status"] == "INCOMPLETE"
-            return [("read_network", read | {"refresh_reason": "Repeat the unsupported view."})]
+            return [("read_network_state", read | {"refresh_reason": "Repeat the unsupported view."})]
         if turns == 3:
             errors = {row.get("normalization_error") for row in work["observation_summary"]}
             assert errors == {unavailable}

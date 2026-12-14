@@ -73,6 +73,7 @@ class Cancel(StrictModel):
     """Withdraw your open outbound request."""
 
     request_id: ProposalText = Field(description="Original request ID.")
+    reason: ProposalText | None = Field(None, description="Optional reason for withdrawing this request.")
 
 
 class Wait(StrictModel):
@@ -84,7 +85,7 @@ class Finish(StrictModel):
 
     content: ProposalText = Field(description="Closing statement.")
     references: list[_Result] = Field(
-        min_length=1, description="Result IDs saved by propose_result."
+        min_length=1, description="Result IDs saved by save_diagnosis."
     )
 
 

@@ -1,5 +1,6 @@
 """Bind authorised domain operations to the single instance Runtime."""
 
+from copy import deepcopy
 from datetime import UTC, datetime
 from hashlib import sha256
 from json import dumps
@@ -20,7 +21,7 @@ from anthill.evidence.capture import capture_within_projection
 from anthill.host.budget import reservation_key
 from anthill.host.history import (
     delivered_messages, delivered_requests, material_delivered, raw_span_visible, read,
-    source_only_refs, COGNITION_WRITE_EVENTS,
+    source_only_refs, COGNITION_WRITE_EVENTS, STRUCTURED_READ_EVENTS,
 )
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.excerpts import EvidenceSpan
@@ -44,7 +45,7 @@ from anthill.host.diagnosis_read import (
     bind_read_hypotheses,
     diagnosis_read_request,
 )
-from anthill.host.native_tools import compact_schema
+from anthill.host.native_tools import compact_schema, tool_failure
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.host.scope import initialize_scope
 from anthill.host.read_coordinator import commit_observation
@@ -172,12 +173,47 @@ def runtime_hooks(
             return pin
         return pin if pin in material_delivered(tx, case_id, actor) else None
 
+    def read_access(tx, case_id, actor):
+        case = tx.get(case_id)
+        gateway = read_gateway(case, InMemoryObservationStore(), actor) if read_gateway else None
+        if gateway is None:
+            return frozenset(), False, False
+        allowed = case.task.allowed_operations - case.task.denied_operations
+        declared = getattr(gateway, "supported_operations", None)
+        if declared is not None:
+            allowed &= declared
+        cli = READ_CLI in allowed and getattr(
+            gateway, "supports_cli", callable(getattr(gateway, "admit_cli_request", None)),
+        )
+        refresh = getattr(gateway, "supports_refresh", command_catalog is None)
+        structured = frozenset(getattr(capabilities, "operations", ()))
+        return frozenset((allowed - {READ_CLI}) & structured), cli, refresh
+
+    def select_tools(tx, case_id, actor, available):
+        names = {"read_cli", "read_network_state"} & available.keys()
+        if not names:
+            return available
+        operations, _, refresh = read_access(tx, case_id, actor)
+        scoped = tx.instances(case_id)[actor]["capability"] == "diagnosis.scoping"
+        view = dict(available)
+        for name in names:
+            wire, *binders = available[name]
+            wire = deepcopy(wire)
+            fields = wire["function"]["parameters"]["properties"]
+            if not refresh:
+                fields.pop("refresh_reason", None)
+            if scoped:
+                fields.pop("hypothesis_refs", None)
+            if name == "read_network_state":
+                fields["operation"]["enum"] = sorted(operations)
+            view[name] = (wire, *binders)
+        return view
+
     def authorize(tx, case_id, actor, op, target):
         if op in {"menu", "dispatch"}:
-            if target in {"read_network", "read_cli"}:
-                task = tx.get(case_id).task
-                allowed = task.allowed_operations - task.denied_operations
-                return READ_CLI in allowed if target == "read_cli" else bool(allowed - {READ_CLI})
+            if target in {"read_network_state", "read_cli"}:
+                operations, cli, _ = read_access(tx, case_id, actor)
+                return cli if target == "read_cli" else bool(operations)
             if target in {"read_observation", "search_observations"}:
                 if not allow_model_raw_output or store is None:
                     if op == "dispatch":
@@ -599,6 +635,14 @@ def runtime_hooks(
         request_id = f"read:{uuid4().hex}"
         observations = InMemoryObservationStore()
         gateway = read_gateway(case, observations, actor)
+        operations, cli, refresh = read_access(tx, case_id, actor)
+        capability = tx.instances(case_id)[actor]["capability"]
+        if not refresh and "refresh_reason" in proposal.model_fields_set:
+            raise tool_failure("UNSUPPORTED_FIELD", "refresh_reason",
+                               "This environment is static. Omit refresh_reason and reuse its observations.")
+        if capability == "diagnosis.scoping" and "hypothesis_refs" in proposal.model_fields_set:
+            raise tool_failure("UNSUPPORTED_FIELD", "hypothesis_refs",
+                               "Scoping reads describe the network; omit hypothesis_refs.")
         requests = delivered_requests(tx, case_id, actor) & tx.relations(case_id).keys()
         binding = next(iter(requests)) if len(requests) == 1 else None
         if isinstance(proposal, CliReadProposal):
@@ -626,6 +670,12 @@ def runtime_hooks(
             if proposal.operation == READ_CLI:
                 raise PermissionDenied("USE_READ_CLI")
             request = diagnosis_read_request(case_id, request_id, proposal, task_ref=binding)
+            ReadPermissionPolicy.for_task(case.task).check(case.task, request)
+            if proposal.operation not in operations:
+                raise tool_failure(
+                    "OPERATION_NOT_SUPPORTED", "operation",
+                    "Choose a supported structured operation: " + ", ".join(sorted(operations)) + ".",
+                )
             gateway.validate_request(request)
         # The request is context, never an access grant.
         ReadPermissionPolicy.for_task(case.task).check(case.task, request)
@@ -648,6 +698,24 @@ def runtime_hooks(
 
         bound = bind_read_hypotheses(proposal.hypothesis_refs, current_refs, bind)
         bound = tuple(current_refs.get(ref, ref) for ref in bound)
+        if capability == VERIFIER and not bound and binding:
+            targets = tx.message(case_id, binding).get("targets", ())
+            if len(targets) == 1 and targets[0] in current_refs.values():
+                bound = (targets[0],)  # Association only; this creates no support or verification.
+        def attribute(fresh, observation_id):
+            latest = EpistemicState.from_events(case_id, fresh.diagnosis_events(case_id))
+            current = all(
+                (hyp := latest.hypothesis(ref.partition("@")[0])) is not None
+                and hyp.version == int(ref.rpartition("@")[2])
+                for ref in bound
+            )
+            if bound:
+                fresh.record(case_id, kind="read_attribution", actor=actor,
+                             observation_id=observation_id,
+                             hypothesis_refs=list(bound) if current else [],
+                             source_context_changed=not current)
+            return current
+
         seconds = max(0, tx.execution(case_id)[1]["deadline"] - time())
         if read_seconds is not None:
             seconds = min(seconds, read_seconds)
@@ -675,6 +743,8 @@ def runtime_hooks(
                     result = value.model_copy(update={
                         "request": request, "adapter_calls": 0, "physical_reads": 0, "reused": True,
                     }).model_dump(mode="json")
+                    if not attribute(fresh, value.observation_id):
+                        return {"observation_id": value.observation_id, "status": "READ_CONTEXT_CHANGED"}
                     return cli_stdout(fresh, case_id, actor, fresh.observation(case_id, value.observation_id), result)
 
                 return load, commit_reuse
@@ -711,19 +781,8 @@ def runtime_hooks(
             commit_observation(fresh, observation, result)
             if error:
                 return {"status": error}
-            latest = EpistemicState.from_events(case_id, fresh.diagnosis_events(case_id))
-            current = all(
-                (hyp := latest.hypothesis(ref.partition("@")[0])) is not None
-                and hyp.version == int(ref.rpartition("@")[2])
-                for ref in bound
-            )
-            if bound:
-                fresh.record(case_id, kind="read_attribution", actor=actor,
-                             observation_id=feedback.observation_id,
-                             hypothesis_refs=list(bound) if current else [],
-                             source_context_changed=not current)
             result = feedback.model_dump(mode="json")
-            if not current:
+            if not attribute(fresh, feedback.observation_id):
                 return {"observation_id": result["observation_id"], "status": "READ_CONTEXT_CHANGED"}
             return cli_stdout(fresh, case_id, actor, observation, result)
         return run, commit
@@ -1212,8 +1271,8 @@ def runtime_hooks(
             "load_skill", SkillLoadProposal, load_skill,
             "Find guidance by query or read a skill and optional section.",
         )),
-        ("read_network", _tool(
-            "read_network", DiagnosisReadProposal, prepare_read,
+        ("read_network_state", _tool(
+            "read_network_state", DiagnosisReadProposal, prepare_read,
             "Read an authorized structured operation. Use read_cli for commands.", external=True,
         )),
         ("recall_context", _tool(
@@ -1235,7 +1294,8 @@ def runtime_hooks(
             "Read authorized CLI output. Command errors and empty responses leave state unknown.", external=True,
         )),
     ])
-    return {"validate_report": report, "tools": tools, "authorize": authorize, "resolve": resolve, "project": project}
+    return {"validate_report": report, "tools": tools, "authorize": authorize, "resolve": resolve,
+            "project": project, "select_tools": select_tools}
 
 
 def _feedback_current(event, material, tx, case_id, structure):
@@ -1418,7 +1478,8 @@ def _project_skill_result(result, call, visible, turn, ordinal):
         "applicability_status", "version_verified", "source_ref", "content_digest",
     ) if key in result}
     if digest in visible:
-        return {**projected, "status": "ALREADY_VISIBLE", "content_in": visible[digest]}
+        return {**projected, "status": "ALREADY_VISIBLE", "content_in": visible[digest],
+                "guidance": "Use the currently available skill content."}
     visible[digest] = {"turn": turn, "ordinal": ordinal}
     return {**projected, "content": body}
 
@@ -1433,7 +1494,7 @@ def _project_feedback(event):
     if not isinstance(result, dict):
         return event
     hidden = {"blob_digest", "archive_revision", "adapter_calls", "usage_uncertain"}
-    if event["name"] in {"read_cli", "read_network"}:
+    if event["name"] in STRUCTURED_READ_EVENTS | {"read_cli"}:
         hidden.add("request")
     value = {
         key: item for key, item in result.items()
@@ -1442,6 +1503,8 @@ def _project_feedback(event):
     for key in ("hypotheses", "claims"):
         if value.get(key) == []:
             del value[key]
+    if event["name"] == "read_cli" and result.get("raw_delivery") == "ALREADY_VISIBLE":
+        value["guidance"] = "This command returned the same snapshot. Use the existing observation."
     if event["name"] == "search_observations" and "match_locations" in result:
         observation = result["observation_id"]
         value = {

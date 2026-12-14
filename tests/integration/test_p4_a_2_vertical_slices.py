@@ -49,7 +49,7 @@ def read(*, role="structured", device="EXAMPLE", hypothesis=None):
         args["hypothesis_refs"] = [hypothesis]
     if role == "cli":
         return "read_cli", args | {"command": "show version"}
-    return "read_network", args | {"operation": READ_LLDP_NEIGHBORS}
+    return "read_network_state", args | {"operation": READ_LLDP_NEIGHBORS}
 
 
 @pytest.mark.parametrize(
@@ -115,7 +115,7 @@ async def test_duplicate_current_structured_query_reuses_authorized_observation(
         reads = [
             e
             for e in tx.diagnosis_events(CASE)
-            if e.get("name") == "read_network" and e["kind"] == "action"
+            if e.get("name") == "read_network_state" and e["kind"] == "action"
         ]
         assert len(reads) == 2 and all(e["outcome"] == "EXECUTED" for e in reads)
         assert reads[0]["result"]["observation_id"] == reads[1]["result"]["observation_id"]

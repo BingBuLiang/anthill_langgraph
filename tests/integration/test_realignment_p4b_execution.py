@@ -81,10 +81,10 @@ async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(
 @pytest.mark.parametrize(
     "order",
     [
-        ("repeat", "fresh", "denied"),
-        ("denied", "repeat", "fresh"),
-        ("fresh", "repeat", "denied"),
-        ("denied", "fresh", "repeat"),
+        ("repeat", "cached", "denied"),
+        ("denied", "repeat", "cached"),
+        ("cached", "repeat", "denied"),
+        ("denied", "cached", "repeat"),
     ],
 )
 async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkeypatch, order):
@@ -105,23 +105,27 @@ async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkey
             assert "text" not in items[0]["result"]
             proposals = {
                 "repeat": restore(store, (0, SIZE)),
-                "fresh": REFRESH,
+                "cached": ("read_cli", READ[1] | {"purpose": "Review the same snapshot."}),
                 "denied": ("read_cli", READ[1] | {"device": "OUTSIDE"}),
             }
-            return [proposals[key] for key in order]
+            return [proposals[key] for key in order] + [REFRESH]
         if n == 4:
-            by_kind = dict(zip(order, items, strict=True))
+            by_kind = dict(zip((*order, "refresh"), items, strict=True))
             assert by_kind["repeat"]["result"]["status"] == "ALREADY_VISIBLE"
             assert "text" not in by_kind["repeat"]["result"]
-            assert by_kind["fresh"]["outcome"] == "EXECUTED"
+            assert by_kind["cached"]["outcome"] == "EXECUTED"
+            cached = by_kind["cached"]["result"]
+            assert cached["reused"] and cached["physical_reads"] == 0
+            assert cached["raw_delivery"] == "ALREADY_VISIBLE"
+            assert by_kind["refresh"]["outcome"] == "REJECTED"
             assert by_kind["denied"]["outcome"] == "REJECTED"
             return [ABSTAIN]
         return [finish(items)]
 
     result, _ = await recorded(store, monkeypatch, replay, respond, menus=menus)
-    assert result.status == CaseStatus.ABSTAINED and replay.reads == 2
+    assert result.status == CaseStatus.ABSTAINED and replay.reads == 1
     with store.transaction(write=False) as tx:
-        assert len(tx.observations(CASE)) == 2
+        assert len(tx.observations(CASE)) == 1
         assert not any(e["kind"] == "cognition_committed" for e in tx.diagnosis_events(CASE))
 
 

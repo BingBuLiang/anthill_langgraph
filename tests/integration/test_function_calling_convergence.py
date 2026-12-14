@@ -71,6 +71,7 @@ def test_q1_frozen_dispatch(tmp_path, monkeypatch, number, column, migrate):
         hooks = runtime_hooks(roles=roles, store=store, read_gateway=None, capabilities=None,
                               epochs=current_epochs(tx, cid), allow_model_raw_output=True)
         hooks.pop("project")
+        hooks.pop("select_tools")
         result = dispatch(tx, cid, turn, 0, roles=roles, **hooks)
         saved = [e for e in tx.diagnosis_events(cid) if e["kind"] == "result_proposed"]
         if migrate:

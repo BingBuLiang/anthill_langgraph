@@ -126,9 +126,13 @@ async def test_real_model_input_warns_after_two_without_blocking(tmp_path, monke
         assert len(actions) == 4 and all(row["outcome"] == "EXECUTED" for row in actions)
 
 
-@pytest.mark.parametrize("tool", ACTIONS)
+@pytest.mark.parametrize("tool", [*ACTIONS, "cancel_request"])
 def test_communication_failures_and_accepted_request_facts(tool):
-    args = {field: [] if field == "references" else "example" for field in ACTIONS[tool].model_fields}
+    # Old journal entries retain their exact tool name; advice uses today's SDK name.
+    internal = "cancel" if tool == "cancel_request" else tool
+    public = "cancel_request" if internal == "cancel" else tool
+    args = {field: [] if field == "references" else "example"
+            for field in ACTIONS[internal].model_fields}
 
     def detect(outcome, *, changed_error=False):
         trials = []
@@ -140,8 +144,8 @@ def test_communication_failures_and_accepted_request_facts(tool):
             trials.append((reply, [action]))
         return repetition_feedback(trials)
 
-    assert detect("REJECTED")["tool"] == tool
-    assert detect("FAILED")["tool"] == tool
+    assert detect("REJECTED")["tool"] == public
+    assert detect("FAILED")["tool"] == public
     if tool == "request":
         assert detect("ACCEPTED")["count"] == 3
         assert "Equivalent REQUEST" in detect("ACCEPTED")["reason"]

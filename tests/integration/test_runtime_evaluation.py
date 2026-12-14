@@ -44,7 +44,7 @@ class OfflineEnvironment:
         return self
 
     def gateway(self, **kwargs):
-        raise AssertionError("Fixture has no physical gateway")
+        return None  # No executable reads in this communication-only environment.
 
 
 def append_observation(store, fact=FACT, *, epochs=None):
@@ -341,7 +341,10 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                 if scenario == "cancelled":
                     [request_id] = ctx["outbound"]
                     assert not refs
-                    return [proposal(targets[0], ["m:unconfirmed"]), ("cancel", {"request_id": request_id})]
+                    return [
+                        proposal(targets[0], ["m:unconfirmed"]),
+                        ("cancel_request", {"request_id": request_id}),
+                    ]
                 if scenario == "stale":
                     return [
                         (
@@ -451,6 +454,9 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
         return [WAIT]
 
     result, wires = await diagnose(store, monkeypatch, respond, submitted=submitted)
+    for wire in submitted:
+        menu = {tool["function"]["name"] for tool in wire["tools"]}
+        assert not {"read_cli", "read_network_state", "list_commands"} & menu
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         case = tx.get(CASE)
         log = tx.diagnosis_events(CASE)
