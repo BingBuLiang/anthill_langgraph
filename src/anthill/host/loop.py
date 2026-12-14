@@ -16,8 +16,11 @@ from anthill.host.dispatch import (
     terminate,
 )
 from anthill.host.exceptions import ModelCallFailed
-from anthill.host.native_tools import communication_tools, native_actions
-from anthill.host.history import confirm_delivery, record_reply, structure_changed
+from anthill.host.native_tools import communication_tools, native_actions, tool_arguments
+from anthill.host.history import (
+    HANDOFF_ATTEMPTS, SCOPING, confirm_delivery, record_reply, scoping_handoff, structure_changed,
+)
+from anthill.host.report_authority import GENERAL
 from anthill.host.session import load_context
 
 
@@ -42,6 +45,45 @@ def _recovery_progress(event):
     )
 
 
+def _voluntary_handoff(calls):
+    """Only pure initial transfers to GDA, including repairable argument errors, are exempt."""
+    actions = [c for c in calls if c["function"]["name"] != "wait"]
+    if not actions or any(c["function"]["name"] != "handoff" for c in actions):
+        return False
+    for call in actions:
+        try:
+            _, args = tool_arguments(call, {"handoff"})
+        except ModelCallFailed:
+            continue  # Dispatch records the actual argument failure and its location.
+        if args.get("receiver", GENERAL) != GENERAL:
+            return False
+    return True
+
+
+def _handoff_offer(tx, case_id, owner):
+    if owner != SCOPING or tx.handoff_count(case_id):
+        return None
+    journal = tx.diagnosis_events(case_id)
+    pending = scoping_handoff(journal, observations=tx.observations(case_id))
+    if pending:
+        reason, attempt = pending
+    else:
+        _, ledger = tx.budget(case_id)
+        regular = BudgetResource.LLM_REGULAR_CALL
+        if ledger.limits.get(regular) is not None:
+            if ledger.available(regular) > 0:
+                return None
+            reason, attempt = "REGULAR_CALLS_EXHAUSTED", 1
+        else:
+            # With only a hard Case cap, fund the first ordinary turn before setting
+            # aside up to three remaining calls. Never raise the actual ceiling.
+            if (ledger.available(BudgetResource.LLM_CALL) > HANDOFF_ATTEMPTS
+                    or not any(e["kind"] == "response" and e["actor"] == owner for e in journal)):
+                return None
+            reason, attempt = "CASE_CALL_RESERVE", 1
+    return {"reason_code": reason, "attempt": attempt}
+
+
 def _quiescence(tx, case_id, owner, limits):
     """Recheck execution facts atomically before offering the owner a single recovery."""
     active = {key: row for key, row in tx.instances(case_id).items() if row["status"] != "DONE"}
@@ -54,6 +96,9 @@ def _quiescence(tx, case_id, owner, limits):
     _, budget = tx.budget(case_id)
     if time() >= limits["deadline"]:
         terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
+        return
+    if _handoff_offer(tx, case_id, owner):
+        tx.change_status(case_id, owner, "SUSPENDED", "RUNNING")
         return
     if (budget.available(BudgetResource.LLM_CALL) < 1
             or budget.available(BudgetResource.LLM_TOKEN) < limits["token_bound"]):
@@ -83,15 +128,23 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
             return
         definition = roles.get(row["capability"])
+        initial = actor == owner == SCOPING and not tx.handoff_count(case_id)
+        handoff = _handoff_offer(tx, case_id, owner) if initial else None
+        if handoff and handoff["attempt"] > HANDOFF_ATTEMPTS:
+            terminate(tx, case_id, actor, "HANDOFF_ATTEMPTS_EXHAUSTED")
+            return
         try:
             context = load_context(tx, case_id, actor, roles, authorize, resolve, project)
         except (ContractViolation, PermissionDenied):
             terminate(tx, case_id, actor, "POLICY_DENIED")
             return
         try:
-            reserve(tx, case_id, turn, limits["token_bound"])
+            reserve(tx, case_id, turn, limits["token_bound"], handoff=bool(handoff))
         except BudgetExceeded:
             reason = "COST_BOUND_UNAVAILABLE" if not limits["token_bound"] else "BUDGET_EXHAUSTED"
+            if handoff:
+                tx.record(case_id, kind="handoff_blocked", actor=actor, reason_code=reason,
+                          attempts_left=HANDOFF_ATTEMPTS + 1 - handoff["attempt"])
             terminate(tx, case_id, owner, reason)
             return
         tx.claim_turn(case_id, actor, turn)
@@ -115,8 +168,17 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             hidden.update(("handoff", "propose_result", "finish"))
         elif "propose_result" not in tools:
             hidden.add("finish")
+        if handoff:
+            context.pop("investigation_feedback", None)
+            context["handoff"] = {
+                **handoff, "receiver": GENERAL,
+                "remaining_corrections": HANDOFF_ATTEMPTS - handoff["attempt"],
+                "guidance": "Use handoff now. Share the supported context and references, "
+                            "including any unresolved questions. Partial findings are welcome.",
+            }
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
+            **({"handoff": handoff} if handoff else {}),
             basis=context.get("workbench", {}).get("source_revision"),
             **({"bindings": bindings} if bindings else {}),
         )
@@ -126,13 +188,15 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
     confirmed = materials = ()
     error = None
     try:
+        menu = communication_tools(capability=context["capability"], bindings=bindings)
+        if handoff:
+            menu = [item for item in menu if item["function"]["name"] == "handoff"]
+        else:
+            menu = [item for item in menu if item["function"]["name"] not in hidden]
+            menu.extend(t[0] for name, t in tools.items() if name not in hidden)
         async with asyncio.timeout(limits["deadline"] - time()):
             message, finish, tokens, confirmed, materials = await invoke(
-                definition, context,
-                [item for item in communication_tools(capability=context["capability"], bindings=bindings)
-                 if item["function"]["name"] not in hidden]
-                + [t[0] for name, t in tools.items() if name not in hidden],
-                limits["token_bound"],
+                definition, context, menu, limits["token_bound"],
             )
         calls = native_actions(message, finish)
         message = {**message, "tool_calls": calls}
@@ -154,13 +218,14 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             tx.record(case_id, kind="invalid_usage", turn=turn, reported=tokens)
             tokens = None
             terminate(tx, case_id, owner, "COST_BOUND_EXCEEDED")
-        settle(tx, case_id, turn, tokens, dispatched=dispatched)
+        voluntary = initial and not error and not handoff and _voluntary_handoff(calls)
+        settle(tx, case_id, turn, tokens, dispatched=dispatched, handoff=bool(handoff) or voluntary)
         instances = tx.instances(case_id)
         if instances[owner]["status"] == "DONE" or instances[actor]["status"] == "DONE":
             tx.record(case_id, kind="late_return", turn=turn, actor=actor)
             tx.end_turn(case_id, turn)
             return
-        # The inbox persists a single correction across turns and process restarts.
+        # Ordinary truncation retries and handoff corrections have separate bounds.
         truncated = finish == "length"
         correcting = truncated and any(
             item.get("system", {}).get("kind") == "retry"
@@ -179,7 +244,17 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
                 terminate(tx, case_id, owner, error)
             elif time() >= limits["deadline"]:
                 terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
-            elif truncated and error == "INVALID_MODEL_OUTPUT" and not correcting:
+            elif handoff and error == "INVALID_MODEL_OUTPUT" and tokens is not None:
+                if handoff["attempt"] >= HANDOFF_ATTEMPTS:
+                    terminate(tx, case_id, actor, "HANDOFF_ATTEMPTS_EXHAUSTED")
+                else:
+                    sequence = tx.record(
+                        case_id, kind="retry", actor=actor, turn=turn,
+                        reason_code="OUTPUT_TRUNCATED" if truncated else error,
+                        guidance="Retry one complete, concise handoff.",
+                    )
+                    tx.enqueue(case_id, actor, sequence)
+            elif not handoff and truncated and error == "INVALID_MODEL_OUTPUT" and not correcting:
                 sequence = tx.record(
                     case_id, kind="retry", actor=actor, turn=turn, reason_code="OUTPUT_TRUNCATED",
                     guidance=(
@@ -261,7 +336,9 @@ async def _turn(
         if handed_off and not any(actor in pair for pair in tx.relations(case_id).values()):
             wait = True
         if wait and not finish_rejected and not tx.pending(case_id, actor):
-            tx.change_status(case_id, actor, "RUNNING", "SUSPENDED")
+            owner, _ = tx.execution(case_id)
+            if actor != owner or not _handoff_offer(tx, case_id, owner):
+                tx.change_status(case_id, actor, "RUNNING", "SUSPENDED")
         tx.end_turn(case_id, turn)
 
 

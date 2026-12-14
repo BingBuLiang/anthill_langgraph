@@ -17,7 +17,9 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
 
     definition = AgentRoleRegistry.from_package().get(ROLE)
     prompt = definition.instructions
-    assert "actual forwarding" in prompt and "Ground each assertion in delivered evidence" in prompt
+    assert "actual forwarding" in prompt
+    assert ("Ground each assertion in delivered evidence" in prompt
+            or "Ground structural knowledge in available evidence and preserve its sources" in prompt)
     assert not any(token in prompt.casefold() for token in ("q37", "core_sw", "vlanif110"))
     replay = Replay()
     turns = []
@@ -37,6 +39,10 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
         static = json.dumps([body["messages"][0], body["tools"]]).lower()
         assert not any(token in static for token in ("edge_a ", "vlanif100", "vlanif120", "core_sw_01", "fw_02"))
         schemas = {row["function"]["name"]: row["function"] for row in body["tools"]}
+        if len(turns) > 2:
+            assert set(schemas) == {"handoff"}
+            assert ctx["handoff"]["reason_code"] == "WAIT"
+            return response(WAIT)
         assert {"read_cli", "query_topology", "assert_structure", "handoff"} <= schemas.keys()
         named = {"read_cli", "read_network", "query_topology", "inspect_evidence", "restore_evidence", "assert_structure"}
         assert all(schemas[name]["description"] for name in named if name in schemas)
@@ -62,7 +68,7 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
         CTBenchCase(98, "wire-test", "Destination 192.0.2.10 is unreachable from EXAMPLE."),
         provider,
     )
-    assert replay.reads == 1 and len(turns) >= 2
+    assert replay.reads == 1 and len(turns) == 5
     assert all("handoff_readiness" not in json.dumps(body) for body, _ in wires)
     with store.transaction(write=False) as tx:
         budget = tx.budget(result.case_id)[1]

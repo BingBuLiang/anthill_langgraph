@@ -14,7 +14,7 @@ from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.reads import READ_CLI
 
 from test_ca_a_structural_discovery import RecordedInventory
-from test_runtime_evaluation import CASE, WAIT, diagnose, feedback_from_wire
+from test_runtime_evaluation import CASE, GDA, WAIT, diagnose, feedback_from_wire
 
 
 CISCO, HTTP, DNS = "BJHQ_CSR1000V_GW_01", "HQ_HTTP_SERVER_01", "HQ_DNS_SERVER_01"
@@ -43,9 +43,10 @@ def rejected_batches():
     return batches
 
 
+@pytest.mark.parametrize("root", ["diagnosis.scoping", GDA])
 @pytest.mark.parametrize("workbench", [False, True])
 async def test_q37_catalog_and_batch_feedback_on_actual_native_wire(
-    tmp_path, monkeypatch, workbench,
+    tmp_path, monkeypatch, workbench, root,
 ):
     catalog = {device: commands for device, commands in capture_commands(QUESTION).items()
                if device in READABLE | {DENIED}}
@@ -71,6 +72,8 @@ async def test_q37_catalog_and_batch_feedback_on_actual_native_wire(
 
     def respond(context):
         n = len(wires)
+        if root != GDA and context["capability"] == GDA:
+            return [WAIT]
         repeat = context.get("repetition_feedback")
         if 3 <= n <= 6:
             assert repeat["kind"] == "REPEATED_TOOL_BATCH"
@@ -90,6 +93,9 @@ async def test_q37_catalog_and_batch_feedback_on_actual_native_wire(
                 assert issue["device"] == device and issue["code"] == "COMMAND_FAMILY_DENIED"
                 assert issue["reason"] and set(issue["allowed_commands"]) == set(catalog[device])
                 assert args["command"] not in issue["allowed_commands"]
+        if root != GDA and n == 4:
+            assert context["handoff"]["reason_code"] == "SCOPING_STALLED"
+            return [("handoff", {"receiver": GDA, "content": "Commands denied. Routes unknown."})]
         if n <= 5:
             return batches[n-1]
         if n == 6:
@@ -105,14 +111,18 @@ async def test_q37_catalog_and_batch_feedback_on_actual_native_wire(
         return [WAIT]
 
     await diagnose(
-        store, monkeypatch, respond, environment=environment, root="diagnosis.scoping",
+        store, monkeypatch, respond, environment=environment, root=root,
         host_policy=HostPolicy(readable_devices=READABLE, allowed_operations=frozenset({READ_CLI})),
         capabilities=CapabilityRegistry(()), allow_model_raw_output=True, workbench_enabled=workbench,
         submitted=wires, question=f"Destination 114.114.114.114 is unreachable from {CISCO}.",
     )
-    assert client.reads == [(CISCO, valid)] and len(wires) >= 8
+    if root == GDA:
+        assert client.reads == [(CISCO, valid)] and len(wires) >= 8
+    else:
+        assert not client.reads and len(wires) == 6
     with store.transaction(write=False) as tx:
-        assert sum(row["kind"] == "external_started" for row in tx.diagnosis_events(CASE)) == 1
+        assert sum(row["kind"] == "external_started" for row in tx.diagnosis_events(CASE)) == len(client.reads)
+        assert tx.handoff_count(CASE) == int(root != GDA)
 
 
 @pytest.mark.parametrize("workbench", [False, True])
@@ -139,6 +149,9 @@ async def test_command_error_is_archived_and_reused_without_claiming_policy_outp
             value = item["result"]
             assert value["status"] == "SUCCEEDED"
             assert value["cli_status"] == "COMMAND_ERROR"
+            if workbench:
+                [obs] = ctx["workbench"]["observation_summary"]
+                assert obs["status"] == "SUCCEEDED" and obs["cli_status"] == "COMMAND_ERROR"
             assert value["raw_delivery"] == ("ATTACHED" if len(wires) == 2 else "ALREADY_VISIBLE")
             assert sum(m.get("content", "").count("Incomplete command") for m in wires[-1]["messages"]
                        if m.get("content")) == 1

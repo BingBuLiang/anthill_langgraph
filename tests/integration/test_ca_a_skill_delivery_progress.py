@@ -79,7 +79,7 @@ async def test_scoping_skill_information_is_available_without_forcing_an_action(
         assert len(loaded) == {"catalog": 0, "load": 1, "repeated": 2}[kind]
 
 
-async def test_repeated_invalid_discovery_does_not_force_scoping_handoff_or_drop_valid_actions(
+async def test_repeated_invalid_discovery_triggers_scoping_handoff_without_inventing_structure(
     tmp_path,
     monkeypatch,
 ):
@@ -126,7 +126,8 @@ async def test_repeated_invalid_discovery_does_not_force_scoping_handoff_or_drop
     )
     assert result.status is CaseStatus.STOPPED
     assert turns == 4 and captures
-    assert all({"assert_structure", "read_network", "handoff"} <= menu for menu in menus[:4])
+    assert all({"assert_structure", "read_network", "handoff"} <= menu for menu in menus[:3])
+    assert menus[3] == {"handoff"}
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 1
         assert not tx.topology(CASE).nodes

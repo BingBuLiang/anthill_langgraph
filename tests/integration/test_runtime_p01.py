@@ -72,7 +72,10 @@ async def test_incomplete_tool_response_is_never_executed(tmp_path, monkeypatch,
         wire_reply=wire_reply,
     )
     assert result.status == CaseStatus.STOPPED
-    expected_calls = 2 if finish_reason in {"stop", "length"} else 1
+    expected_calls = {"stop": 4, "length": 2}.get(finish_reason, 1)
+    if finish_reason == "stop":
+        assert [w["handoff"]["attempt"] for w in wires[1:]] == [1, 2, 3]
+        assert result.termination["reason_code"] == "HANDOFF_ATTEMPTS_EXHAUSTED"
     assert len(wires) == expected_calls
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 0 and len(tx.instances(CASE)) == 1

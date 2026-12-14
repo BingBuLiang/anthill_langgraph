@@ -15,7 +15,9 @@ from anthill.host.diagnosis_context import result_feedback
 from anthill.evidence.references import ReferenceIssue
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import native_action
-from anthill.host.report_authority import request_targets
+from anthill.host.history import SCOPING
+from anthill.host.report_authority import GENERAL, request_targets
+from anthill.host.resources import BudgetResource
 from anthill.host.validation import validation_detail
 from anthill.network.cli_policy import cli_admission_issue
 from anthill.network.errors import CliCommandDenied
@@ -55,7 +57,10 @@ def start(tx, case_id, root, roles, authorize, limits, quotas, *, budget=None):
     tx.add_instance(case_id, actor, fingerprint=definition.configuration_fingerprint)
     tx.replace(case.advance(CaseStatus.RUNNING), case.revision)
     tx.initialize_execution(case_id, actor, limits)
-    tx.create_budget(case_id, budget if budget is not None else BudgetLedger(quotas))
+    ledger = budget if budget is not None else BudgetLedger(quotas)
+    if actor == SCOPING:
+        ledger.limits.setdefault(BudgetResource.LLM_REGULAR_CALL, None)
+    tx.create_budget(case_id, ledger)
     tx.record(case_id, kind="started", actor=actor)
     return actor
 
@@ -250,6 +255,9 @@ def dispatch(
     tools = tools or {}
     feedback: dict[str, object]
     try:
+        handoff_only = actor == SCOPING and tx.invocation(case_id, turn).get("handoff")
+        if handoff_only and name != "handoff":
+            raise ContractViolation("HANDOFF_REQUIRED")
         if not authorize(tx, case_id, actor, "dispatch", name):
             raise ValueError("POLICY_DENIED")
         bindings = None
@@ -258,6 +266,8 @@ def dispatch(
         name, args = native_action(
             call, tools, capability=instances[actor]["capability"], bindings=bindings,
         )
+        if handoff_only and args["receiver"] != GENERAL:
+            raise ValueError("INVALID_TARGET")
         with tx.savepoint():
             if name in ACTIONS:
                 if name == "wait":

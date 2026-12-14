@@ -72,12 +72,15 @@ async def test_no_fabricated_handoff_when_case_call_budget_expires(tmp_path, mon
         quotas={Budget.LLM_CALL: 1, Budget.NETWORK_READ: 1},
     )
     assert len(wires) == len(env.backend.calls) == 1
+    assert "handoff" not in wires[0]
     assert not result.diagnosis_result
     assert result.termination["reason_code"] == "BUDGET_EXHAUSTED"
     with store.transaction(write=False) as tx:
         assert not tx.handoff_count(CASE)
-        assert len(tx.observations(CASE)) == 1
-        assert not tx.relations(CASE)
+        assert len(tx.observations(CASE)) == 1 and not tx.relations(CASE)
+        [blocked] = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "handoff_blocked"]
+        assert blocked["attempts_left"] == 3 and blocked["reason_code"] == "BUDGET_EXHAUSTED"
+        assert tx.budget(CASE)[1].used[Budget.LLM_CALL] == 1
 
 
 async def test_permission_and_command_denials_do_not_acquire_initial_evidence(
@@ -116,8 +119,8 @@ async def test_permission_and_command_denials_do_not_acquire_initial_evidence(
     result, _ = await diagnose(
         store, monkeypatch, respond, root=SCOPE, environment=env, host_policy=policy, submitted=submitted,
     )
-    assert len(submitted) >= 2
-    assert not env.backend.calls and result.termination["reason_code"] == "GLOBAL_QUIESCENCE"
+    assert len(submitted) == 5
+    assert not env.backend.calls and result.termination["reason_code"] == "HANDOFF_ATTEMPTS_EXHAUSTED"
     with store.transaction(write=False) as tx:
         assert not tx.observations(CASE) and not tx.evidence(CASE)
         ledger = tx.budget(CASE)[1]

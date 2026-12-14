@@ -81,7 +81,9 @@ async def test_scoping_read_reuse_and_physical_budget_follow_native_runtime(refr
         host_policy=HostPolicy(readable_devices=frozenset({DEVICE}),
                                allowed_operations=frozenset({READ_LLDP_NEIGHBORS})),
     )
-    assert result.status is CaseStatus.STOPPED and result.termination["reason_code"] == "GLOBAL_QUIESCENCE"
+    assert result.status is CaseStatus.STOPPED
+    assert result.termination["reason_code"] == "HANDOFF_ATTEMPTS_EXHAUSTED"
+    assert turn == 7
     assert len(reads.calls) == physical
     assert len(set(observations)) == physical
     assert observations[-1] == observations[-2]

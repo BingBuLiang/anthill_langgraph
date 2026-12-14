@@ -353,6 +353,12 @@ def runtime_hooks(
                 capabilities=capabilities, epochs=epochs,
                 store=store, material=material, allow_raw=allow_model_raw_output,
             )
+            # The transport status alone cannot distinguish CLI errors from command output.
+            cli_status = {obs.observation_id: obs.payload["cli_status"] for obs in view[4]
+                          if obs.operation == READ_CLI and obs.payload.get("cli_status")}
+            for summary in output.get("observation_summary", ()):
+                if status := cli_status.get(summary["observation_id"]):
+                    summary["cli_status"] = status
         if "load_skill" in roles.get(tx.instances(case_id)[actor]["capability"]).tool_tags:
             output["skill_catalog"] = skills.catalog()
         resident = {
@@ -1055,7 +1061,9 @@ def runtime_hooks(
         )),
         ("assert_structure", _tool(
             "assert_structure", Changes, assert_structure,
-            "Apply ordered facts with sources and basis. Define nodes before edges. Revise whole properties or explicitly retract with reasons.",
+            "Record incremental structure as observations arrive. Define nodes before edges. "
+            "Cite delivered current facts or exact spans in sources. Use task:question only with "
+            "basis=unresolved and a note describing the gap. Revise whole properties or retract with reasons.",
         )),
         ("load_skill", _tool(
             "load_skill", SkillLoadProposal, load_skill,

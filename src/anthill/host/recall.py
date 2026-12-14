@@ -122,6 +122,7 @@ def observation_card(row: ObservationRecord, epochs: ContextEpochs, *, has_captu
     return {
         "observation_id": row.observation_id, "device": row.device,
         "operation": row.operation, "status": row.status.value,
+        **({"cli_status": row.payload["cli_status"]} if "cli_status" in row.payload else {}),
         "collected_at": row.collected_at.isoformat() if row.collected_at else None,
         "epoch_match": "CURRENT" if all(
             row.payload.get(key) == value for key, value in epochs.model_dump().items()

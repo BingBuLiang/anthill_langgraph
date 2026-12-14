@@ -7,6 +7,9 @@ from anthill.communication.messages import ACTIONS
 from anthill.contracts.errors import PermissionDenied
 from anthill.topology.versions import entity_ref, topology_version
 
+SCOPING = "diagnosis.scoping"
+HANDOFF_ATTEMPTS = 3
+
 
 def material_delivered(tx, case_id, actor):
     """Host-confirmed model input, never a mere tool execution or queued projection."""
@@ -75,6 +78,81 @@ def structure_changed(result):
     return any(row.get("ok") and row.get("changed") for row in result.get("operations", ()))
 
 
+def new_observation(result):
+    """A new usable network read, independent of transport or archive success."""
+    return bool(
+        result.get("observation_id") and result.get("status") == "SUCCEEDED"
+        and result.get("evidence_status") in {"ACQUIRED", "INCOMPLETE"}
+        and result.get("cli_status") in {None, "OUTPUT_PRESENT"}
+        and not result.get("error_code") and not result.get("reused")
+        and result.get("raw_delivery") != "ALREADY_VISIBLE"
+        and (result.get("adapter_calls") if result.get("physical_reads") is None
+             else result["physical_reads"])
+    )
+
+
+def scoping_handoff(journal, *, observations=()):
+    """Derive the next initial handoff attempt from committed exchanges, including on restart."""
+    by_id = {obs.observation_id: obs for obs in observations}
+    seen = set()
+    pending = None
+    idle = 0
+    for event in journal:
+        if event.get("actor") != SCOPING:
+            continue
+        kind = event["kind"]
+        if kind == "invoked" and (offer := event.get("handoff")):
+            # The caller has checked the owner. Only unsuccessful attempts can still be active.
+            pending = offer["reason_code"], offer["attempt"] + 1
+        elif kind == "response":
+            idle += 1
+            if event["outcome"] == "NO_ACTION" and not pending:
+                pending = "NO_ACTION", 1
+        elif kind == "action":
+            name = event["name"]
+            if (name == "handoff" and event["outcome"] == "REJECTED"
+                    and pending in (None, ("WAIT", 1))):
+                pending = "HANDOFF_REJECTED", 2
+            if name == "wait" and event["outcome"] == "ACCEPTED" and not pending:
+                pending = "WAIT", 1
+            result = event.get("result")
+            if event["outcome"] != "EXECUTED" or not isinstance(result, dict):
+                continue
+            if name in {"read_cli", "read_network"}:
+                if new_observation(result):
+                    # A refreshed request can produce the same capture under a new observation ID.
+                    request = result.get("request", {})
+                    observation = by_id.get(result["observation_id"])
+                    digest = result.get("_archive_digest")
+                    if not digest and observation:
+                        digest = sha256(dumps(observation.payload, sort_keys=True).encode()).hexdigest()
+                    key = (name, request.get("device"), request.get("operation"),
+                           dumps(request.get("args"), sort_keys=True), digest or result["observation_id"])
+                    if key not in seen:
+                        idle = 0
+                        seen.add(key)
+                if ref := result.get("material_ref"):
+                    seen.add(ref)
+            elif name == "assert_structure" and structure_changed(result):
+                idle = 0
+            elif name in {"inspect_evidence", "restore_evidence", "load_skill"}:
+                # Skill actions keep the original body even when the wire says ALREADY_VISIBLE.
+                ref = result.get("content_digest" if name == "load_skill" else "material_ref")
+                observation = by_id.get(result.get("observation_id"))
+                if observation and observation.payload.get("cli_status") not in {None, "OUTPUT_PRESENT"}:
+                    continue
+                if (ref and ref not in seen and not result.get("reused_result")
+                        and not result.get("reused") and result.get("raw_delivery") != "ALREADY_VISIBLE"
+                        and result.get("status") not in {"ALREADY_VISIBLE", "REUSED", "FAILED"}):
+                    idle = 0
+                    seen.add(ref)
+    if pending:
+        return pending
+    if idle >= 3:
+        return "SCOPING_STALLED", 1
+    return None
+
+
 def topology_discovery_feedback(journal, actor):
     """Advisory projection from recorded actions, never a condition on execution."""
     threshold = 3
@@ -92,12 +170,7 @@ def topology_discovery_feedback(journal, actor):
             if structure_changed(result):
                 observed = at_last_invocation = 0
         elif (event["actor"] == actor and event["name"] in {"read_cli", "read_network"}
-              and result.get("observation_id") and result.get("status") == "SUCCEEDED"
-              and result.get("evidence_status") in {"ACQUIRED", "INCOMPLETE"}
-              and result.get("cli_status") in {None, "OUTPUT_PRESENT"}
-              and not result.get("error_code") and not result.get("reused")
-              and (result.get("adapter_calls") if result.get("physical_reads") is None
-                   else result["physical_reads"])):
+              and new_observation(result)):
             observed += 1
     if observed // threshold <= at_last_invocation // threshold:
         return None

@@ -13,7 +13,10 @@ class BudgetResource(StrEnum):
     """对网络设备的采集或读取操作次数（网络 I/O 成本）。"""
 
     LLM_CALL = "LLM_CALL"
-    """对大型语言模型（LLM）的单次请求调用次数。"""
+    """Case 全部模型调用的硬上限，包含交接与纠正。"""
+
+    LLM_REGULAR_CALL = "LLM_REGULAR_CALL"
+    """常规模型轮次，不含首次 Scoping 的纯交接与交接纠正。"""
 
     LLM_TOKEN = "LLM_TOKEN"
     """语言模型调用的 Token 消耗量。"""

@@ -7,7 +7,7 @@ from anthill.contracts.errors import ContractViolation
 from anthill.evidence.epochs import current_epochs
 from anthill.host.decision_sources import source_is_current
 from anthill.host.history import (
-    delivered_requests, material_delivered, repetition_feedback, source_only_refs,
+    SCOPING, delivered_requests, material_delivered, repetition_feedback, source_only_refs,
     topology_discovery_feedback, visible_message,
 )
 
@@ -84,7 +84,7 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
                 if indirect:
                     item["source_only_refs"] = indirect
     source = context["workbench"].get("source_revision")
-    is_scoping = row["capability"] == "diagnosis.scoping"
+    is_scoping = row["capability"] == SCOPING
     journal = tx.diagnosis_events(case_id) if is_scoping or source else ()
     if is_scoping and (notice := topology_discovery_feedback(journal, actor)):
         context["investigation_feedback"] = notice

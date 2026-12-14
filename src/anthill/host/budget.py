@@ -454,17 +454,22 @@ def diagnosis_budget(
 
 
 def reserve(
-    tx, case_id: str, turn: str, token_bound: int | None,
+    tx, case_id: str, turn: str, token_bound: int | None, *, handoff=False,
 ) -> None:
     """Claim the entire authorized per-call ceiling before leaving the write transaction."""
     if type(token_bound) is not int or token_bound <= 0:
         raise BudgetExceeded("COST_BOUND_UNAVAILABLE")
     revision, ledger = tx.budget(case_id)
-    ledger.reserve(turn, {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: token_bound})
+    request = {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: token_bound}
+    if not handoff and BudgetResource.LLM_REGULAR_CALL in ledger.limits:
+        request[BudgetResource.LLM_REGULAR_CALL] = 1
+    ledger.reserve(turn, request)
     tx.replace_budget(case_id, ledger, expected_revision=revision)
 
 
-def settle(tx, case_id: str, turn: str, tokens: int | None, *, dispatched: bool = True) -> None:
+def settle(
+    tx, case_id: str, turn: str, tokens: int | None, *, dispatched: bool = True, handoff=False,
+) -> None:
     """Release only proven pre-dispatch rejections; uncertain charges stay reserved."""
     revision, ledger = tx.budget(case_id)
     if not dispatched:
@@ -474,5 +479,9 @@ def settle(tx, case_id: str, turn: str, tokens: int | None, *, dispatched: bool 
         tx.record(case_id, kind="usage_uncertain", turn=turn)
         return
     else:
-        ledger.commit(turn, {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: tokens})
+        actual = {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: tokens}
+        # A voluntary handoff is recognizable only after a complete model reply.
+        if not handoff and BudgetResource.LLM_REGULAR_CALL in ledger.planned[turn]:
+            actual[BudgetResource.LLM_REGULAR_CALL] = 1
+        ledger.commit(turn, actual)
     tx.replace_budget(case_id, ledger, expected_revision=revision)

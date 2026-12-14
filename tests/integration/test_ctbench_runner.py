@@ -177,7 +177,9 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
             "destination-IP": ("missing route",), "fault-port": ("wrong address",),
         }
         events = tx.diagnosis_events(case_id)
-        assert events[-1]["reason_code"] == "GLOBAL_QUIESCENCE"
+        assert events[-1]["reason_code"] == "HANDOFF_ATTEMPTS_EXHAUSTED"
+        attempts = [e["handoff"] for e in events if e["kind"] == "invoked" and "handoff" in e]
+        assert attempts == [{"reason_code": "WAIT", "attempt": n} for n in (1, 2, 3)]
     trajectory = json.loads((directory / "multi_agent_trace.json").read_text())
     assert trajectory["events"][-1]["kind"] == "stopped"
     assert [event["sequence"] for event in trajectory["events"]] == list(
@@ -187,7 +189,7 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
     assert (directory / "topology_pool.json").is_file()
     audit = summarize(directory)
     assert audit["case_id"] == case_id and audit["budget_stage"] == "execution"
-    assert audit["stop"]["reason_code"] == "GLOBAL_QUIESCENCE"
+    assert audit["stop"]["reason_code"] == "HANDOFF_ATTEMPTS_EXHAUSTED"
     assert audit["recorded_wire_hashes_missing_sample"] == 0
     assert len(audit["attempts"]) == len(wires)
     samples = [row["components"] for row in audit["sdk"] if "components" in row]

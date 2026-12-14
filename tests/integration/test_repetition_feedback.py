@@ -7,7 +7,7 @@ import sqlite3
 
 import pytest
 from test_p2_material_visibility import READ, READ_POLICY, Replay
-from test_runtime_evaluation import CASE, WAIT, diagnose, feedback_from_wire
+from test_runtime_evaluation import CASE, GDA, WAIT, diagnose, feedback_from_wire
 
 from anthill.communication.messages import ACTIONS
 from anthill.host.history import repetition_feedback
@@ -216,7 +216,7 @@ def test_incomplete_or_changed_action_only_breaks_its_own_series():
         assert repetition_feedback(history)["count"] == 3
 
 
-async def test_repeated_denied_batch_warns_without_forcing_handoff(tmp_path, monkeypatch):
+async def test_gda_repeated_denied_batch_warns_without_forcing_handoff(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "batch.sqlite3")
     replay = Replay()
     wires = []
@@ -236,7 +236,7 @@ async def test_repeated_denied_batch_warns_without_forcing_handoff(tmp_path, mon
                     for command in ("display version", "display clock")]
         return [READ] if n == 6 else [WAIT]  # A different authorized action is still executable.
 
-    await diagnose(store, monkeypatch, respond, root="diagnosis.scoping", submitted=wires,
+    await diagnose(store, monkeypatch, respond, root=GDA, submitted=wires,
                    environment=replay.environment(), host_policy=READ_POLICY,
                    capabilities=CapabilityRegistry(()), workbench_enabled=False)
     assert replay.reads == 1 and len(wires) >= 7
@@ -286,7 +286,8 @@ def test_recorded_q37_already_visible_read_batches(tmp_path):
 
 
 @pytest.mark.parametrize("workbench", [False, True])
-async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypatch, workbench):
+@pytest.mark.parametrize("root", ["diagnosis.scoping", GDA])
+async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypatch, workbench, root):
     from test_ca_a_structural_discovery import run_captures
 
     devices = ("FW_01", "FW_02", "CORE_SW_01", "CORE_SW_02")
@@ -303,6 +304,8 @@ async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypa
     def respond(ctx):
         n = len(wires)
         hint = ctx.get("repetition_feedback")
+        if root != GDA and ctx["capability"] == GDA:
+            return [WAIT]
         if 3 <= n <= 7:
             assert hint["kind"] == "REPEATED_TOOL_BATCH"
             assert [item["count"] for item in hint["actions"]] == [n - 1] * 4
@@ -317,6 +320,9 @@ async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypa
                 row["result"]["raw_delivery"] == "ALREADY_VISIBLE" and row["result"]["physical_reads"] == 0
                 for row in visible
             )
+        if root != GDA and n == 5:
+            assert ctx["handoff"]["reason_code"] == "SCOPING_STALLED"
+            return [("handoff", {"receiver": GDA, "content": "Interface state remains unknown."})]
         if n <= 6:
             # The same four cache hits in a different order are still the same batch.
             return [ask(device) for device in (devices[::-1] if n == 2 else devices)]
@@ -327,14 +333,19 @@ async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypa
         return [WAIT]
 
     _, _, physical = await run_captures(
-        store, monkeypatch, respond, captures, root="diagnosis.scoping",
+        store, monkeypatch, respond, captures, root=root,
         submitted=wires, workbench_enabled=workbench, allow_model_raw_output=True,
         question=f"Destination 192.0.2.10 is unreachable from {devices[0]}.",
     )
-    assert physical == [(device, command) for device in devices] + [(devices[0], alternative)]
-    assert len(wires) >= 8
+    expected = [(device, command) for device in devices]
+    if root == GDA:
+        expected.append((devices[0], alternative))
+        assert len(wires) >= 8
+    else:
+        assert len(wires) == 7
+    assert physical == expected
     with store.transaction(write=False) as tx:
-        assert tx.handoff_count(CASE) == 0
+        assert tx.handoff_count(CASE) == int(root != GDA)
 
 
 def test_cached_batch_streak_resets_on_new_material_or_delivery():
@@ -437,7 +448,7 @@ async def test_interleaving_on_actual_sdk_wire(tmp_path, monkeypatch, workbench)
         return [("read_cli", {**READ[1], "command": command,
                                "purpose": f"Verification attempt {turn}"})]
 
-    await diagnose(store, monkeypatch, respond, root="diagnosis.scoping", submitted=wires,
+    await diagnose(store, monkeypatch, respond, root=GDA, submitted=wires,
                    environment=replay.environment(), host_policy=READ_POLICY,
                    capabilities=CapabilityRegistry(()), workbench_enabled=workbench)
     assert seen[-2:] == [("A", 9), ("B", 3)]

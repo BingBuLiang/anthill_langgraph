@@ -38,7 +38,13 @@ async def test_topology_advice_on_actual_sdk_once_per_new_batch(
             assert "otherwise continue" in notice["guidance"]
             menu = {item["function"]["name"] for item in wires[-1]["tools"]}
             assert {"read_cli", "assert_structure", "handoff", "wait"} <= menu
-            assert "Use the Topology Pool only for network structure" in wires[-1]["messages"][0]["content"]
+            prompt = wires[-1]["messages"][0]["content"]
+            assert "unresolved structure distinct" in prompt
+            assert ("Keep causal explanations separate from topology" in prompt
+                    or "Use the Topology Pool only for network structure" in prompt)
+            structure = next(t["function"] for t in wires[-1]["tools"]
+                             if t["function"]["name"] == "assert_structure")
+            assert "incremental" in structure["description"] and "task:question" in structure["description"]
         else:
             assert notice is None
         if turn == 1:
@@ -53,7 +59,10 @@ async def test_topology_advice_on_actual_sdk_once_per_new_batch(
         store, monkeypatch, respond, {d: {COMMAND: ADDRESS} for d in DEVICES},
         root=root, workbench_enabled=workbench, submitted=wires,
     )
-    assert len(wires) == 5  # Includes the existing GLOBAL_QUIESCENCE notification turn.
+    assert len(wires) == (7 if warn else 5)
+    if warn:
+        for wire in wires[4:]:
+            assert [t["function"]["name"] for t in wire["tools"]] == ["handoff"]
     assert len(reads) == 6
     with store.transaction(write=False) as tx:
         assert not tx.topology(CASE).nodes
@@ -109,7 +118,9 @@ async def test_only_real_topology_delta_resets_new_observation_count(tmp_path, m
     _, _, reads = await run_captures(
         store, monkeypatch, respond, captures, root=SCOPING, submitted=wires,
     )
-    assert len(wires) == 8  # Includes the existing GLOBAL_QUIESCENCE notification turn.
+    assert len(wires) == 10  # Initial WAIT triggers handoff and two correction attempts.
+    for wire in wires[7:]:
+        assert [t["function"]["name"] for t in wire["tools"]] == ["handoff"]
     assert len(reads) == 6  # Five useful captures plus one actual CLI error, no cache redispatch.
     with store.transaction(write=False) as tx:
         assert set(tx.topology(CASE).nodes) == {DEVICES[0]}

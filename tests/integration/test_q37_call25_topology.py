@@ -5,10 +5,10 @@ import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
-from test_runtime_evaluation import WAIT, diagnose, feedback_from_wire
+from test_runtime_evaluation import GDA, WAIT, diagnose, feedback_from_wire
 from test_q1_result_contract import _reexpress_archived_locations
 
 from anthill.ctbench import session
@@ -37,7 +37,7 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
         (case_id,) = db.execute("SELECT case_id FROM cases").fetchone()
         (case_data,) = db.execute("SELECT payload FROM cases").fetchone()
         (ledger,) = db.execute("SELECT payload FROM budget_ledgers").fetchone()
-        turns = iter([UUID(turn) for turn, in db.execute("SELECT turn FROM model_turns ORDER BY rowid")])
+        original_turns = [UUID(turn) for turn, in db.execute("SELECT turn FROM model_turns ORDER BY rowid")]
         rows = [
             json.loads(r) for (r,) in db.execute("SELECT payload FROM observations ORDER BY rowid")
         ]
@@ -118,6 +118,9 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(session, "uuid4", lambda: next(ids))
     store = SQLiteDomainStore(tmp_path / "q37.db")
+    # Calls 14–16 all failed. Resume the remaining original exploration as a
+    # directed request, preserving the archived IDs for all original actions.
+    turns = iter([*original_turns[:16], uuid4(), uuid4(), *original_turns[16:]])
     monkeypatch.setattr(loop, "uuid4", lambda: next(turns))
     wires = []
 
@@ -145,6 +148,17 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
 
     def respond(ctx):
         n = len(wires)
+        if n == 17:
+            assert ctx["handoff"]["reason_code"] == "SCOPING_STALLED"
+            return [("handoff", {"receiver": GDA, "content": "Topology remains unresolved."})]
+        if n == 18:
+            assert ctx["capability"] == GDA and ctx["events"][0]["message"]["primitive"] == "HANDOFF"
+            return [("request", {"receiver": initial["capability"],
+                                 "content": "Check the remaining structure."}), WAIT]
+        if n > 18:
+            n -= 2
+        if 17 <= n <= 26:
+            assert ctx["inbound"] and "handoff" not in ctx
         assert "evaluations" not in ctx["workbench"]
         assert all(t["function"]["name"] != "evaluate_independently" for t in wires[-1]["tools"])
         graph = ctx["workbench"]["topology"]
@@ -175,6 +189,11 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
                 "EMPLOYEE_WIFI_CLIENT02",
                 "GOOGLEWEBSERVER01",
             }
+            message = archived_args(26)
+            assert message.pop("receiver") == GDA
+            return [("report", message), WAIT]
+        if n == 27:
+            assert ctx["events"][0]["message"]["primitive"] == "REPORT"
         if n == 31:
             # Anonymous proposals receive a Host ID. Use its actual delivered version.
             [current] = feedback_from_wire(ctx, wires[-1])[0]["result"]["hypotheses"]
@@ -216,8 +235,13 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
         return [WAIT]
 
     def replay(ctx, payload):
-        if len(wires) <= len(batches):
-            payload["choices"][0]["message"]["tool_calls"] = batches[len(wires) - 1]
+        n = len(wires)
+        if n in (17, 18, 28):
+            return  # Initial handoff, request and the original handoff re-expressed as a report.
+        if n > 18:
+            n -= 2
+        if n <= len(batches):
+            payload["choices"][0]["message"]["tool_calls"] = batches[n - 1]
 
     await diagnose(
         store,
@@ -237,7 +261,7 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
             readable_devices=frozenset(names), allowed_operations=frozenset({READ_CLI})
         ),
     )
-    assert len(wires) >= 41 and client.index == len(rows)
+    assert len(wires) >= 43 and client.index == len(rows)
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         saved = tx.topology(case_id)
         assert len(saved.nodes) == len(saved.edges) == 8
