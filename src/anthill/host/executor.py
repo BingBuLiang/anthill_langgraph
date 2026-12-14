@@ -30,6 +30,7 @@ from anthill.evidence.status import ObservationStatus
 from anthill.host.topology_sources import assertion_basis, topology_source_lookup
 from anthill.host.cognition import commit_cognition
 from anthill.host.decision_sources import evidence_source
+from anthill.host.diagnosis_context import diagnosis_context
 from anthill.host.diagnosis_read import (
     AdmittedDiagnosisRead,
     bind_read_hypotheses,
@@ -41,6 +42,7 @@ from anthill.host.permissions import ReadPermissionPolicy
 from anthill.host.scope import initialize_scope, task_protocol_domains
 from anthill.host.read_coordinator import commit_observation
 from anthill.host.report_authority import (
+    GENERAL,
     EvaluateIndependently,
     evaluation_delivered,
     evaluation_for,
@@ -344,6 +346,17 @@ def runtime_hooks(
                 "ref": ref, **evaluation, "references": references,
                 **({"references_withheld": True} if references != evaluation["references"] else {}),
             })
+        if tx.instances(case_id)[actor]["capability"] == GENERAL:
+            graph_pins = {node["version_ref"] for node in output.get("cognition", {}).get("nodes", ())
+                          if node.get("kind") == "hypothesis"}
+            diagnostic = diagnosis_context(
+                tx, view[0], actor, history[-1][1] if history else (), structure, graph_pins=graph_pins,
+            )
+            output.update(diagnostic)
+            refs.update(row["version_ref"] for row in diagnostic["diagnostic_hypotheses"])
+            # The existing wire receipt prevents repeating an acknowledged advisory
+            # when a truncated response leaves the previous action history unchanged.
+            refs.update(row["result_ref"] for row in diagnostic.get("diagnostic_coverage", ()))
         feedback = []
         for _, events in history[-1:]:
             for row in events:
@@ -1288,11 +1301,15 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
         windows = context["workbench"].get("evidence_working_set", ())
         restored = [row for row in context["workbench"].get("feedback", ())
                     if row["name"] in {"restore_evidence", "read_cli"} and "text" in row.get("result", {})]
-        if topology_pins or sent_evaluations or catalogs or history or queries or restored or windows:
+        diagnostic_keys = {"diagnostic_hypotheses", "current_result_ref", "diagnostic_coverage"}
+        diagnostic = {key: context["workbench"][key] for key in diagnostic_keys if key in context["workbench"]}
+        if topology_pins or sent_evaluations or catalogs or history or queries or restored or windows or diagnostic:
             current = project(tx, case_id, actor, tx.history(case_id, actor)) if project else {}
             if (windows and current.get("evidence_working_set") != windows
                     or any(row not in current.get("feedback", ()) for row in restored)):
                 raise PermissionDenied("MODEL_INPUT_ARCHIVE_CHANGED")
+            if diagnostic != {key: current[key] for key in diagnostic_keys if key in current}:
+                raise PermissionDenied("MODEL_INPUT_DIAGNOSIS_CONTEXT_CHANGED")
             if history and current.get("native_history") != history:
                 raise PermissionDenied("MODEL_INPUT_HISTORY_CHANGED")
             if any(row not in current.get("feedback", ()) for row in queries):
