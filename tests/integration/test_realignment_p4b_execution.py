@@ -18,10 +18,10 @@ REFRESH = ("read_cli", READ[1] | {"refresh_reason": "Compare a fresh sample."})
 def restore(store, bounds=None):
     with store.transaction(write=False) as tx:
         observation = tx.observations(CASE)[0]
-    args = {"observation_id": observation.observation_id}
+    args = {"observation": observation.observation_id}
     if bounds is not None:
         args["byte_range"] = list(bounds)
-    return "restore_evidence", args
+    return "read_observation", args
 
 
 async def recorded(store, monkeypatch, replay, respond, **kwargs):
@@ -51,7 +51,7 @@ async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(
         if items[0]["name"] == "read_cli":
             assert items[0]["result"]["raw_delivery"] == "ARCHIVE_DELIVERY_BUDGET"
             return [restore(store, (0, 10))]
-        if items[0]["name"] == "restore_evidence":
+        if items[0]["name"] == "read_observation":
             with store.transaction(write=False) as tx:
                 used = tx.budget(CASE)[1].used
                 charges.append((used[Budget.MODEL_RAW_BYTES], used[Budget.ARCHIVE_SCAN_BYTES]))
@@ -94,15 +94,17 @@ async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkey
 
     def respond(ctx):
         items = ctx["workbench"]["feedback"]
-        assert {"restore_evidence", "read_cli", "propose_hypotheses"} <= menus[-1]
+        assert {"read_observation", "read_cli", "propose_hypotheses"} <= menus[-1]
         n = len(menus)
         if n == 1:
             return [READ]
         if n == 2:
             return [restore(store)]
         if n == 3:
+            assert items[0]["result"]["status"] == "ALL_OBSERVATION_TEXT_DELIVERED"
+            assert "text" not in items[0]["result"]
             proposals = {
-                "repeat": restore(store),
+                "repeat": restore(store, (0, SIZE)),
                 "fresh": REFRESH,
                 "denied": ("read_cli", READ[1] | {"device": "OUTSIDE"}),
             }

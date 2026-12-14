@@ -85,7 +85,7 @@ async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_pa
                 assert set(requests) == set(BYTES)
                 assert set(ctx["inbound"]) == set(requests.values())
                 assert all(raw.decode() not in wire for raw in BYTES.values())
-                return [("restore_evidence", {"observation_id": oid}) for oid in BYTES]
+                return [("read_observation", {"observation": oid}) for oid in BYTES]
             first, second = feedback_from_wire(ctx, submitted[-1])
             if limited:
                 assert first["outcome"] == "REJECTED" and first["reason_code"] == "BUDGET_EXHAUSTED"

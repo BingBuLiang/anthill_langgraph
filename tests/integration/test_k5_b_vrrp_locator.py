@@ -66,7 +66,10 @@ async def test_vrrp_capture_remains_accessible_to_explicit_property_write(tmp_pa
             return response(read(CLI))
         if len(turns) == 2:
             [read_event] = feedback_from_wire(ctx, body)
-            return response(("restore_evidence", {"observation_id": read_event["result"]["observation_id"]}))
+            return response(("read_observation", {
+                "observation": read_event["result"]["observation_id"],
+                "byte_range": [0, len(replay.captures[CLI])],
+            }))
         if len(turns) == 3:
             [restored] = feedback_from_wire(ctx, body)
             return response(("record_topology", {

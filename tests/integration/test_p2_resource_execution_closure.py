@@ -51,7 +51,7 @@ async def test_overlap_and_independent_principals_charge_once_each(
             if n == 2:
                 assert raw["raw_delivery"] == "ATTACHED"
                 pins.append(raw["material_ref"])
-                return [restore(store)]
+                return [restore(store, (0, SIZE))]
             if n == 3:
                 repeated = items[0]["result"]
                 assert repeated["status"] == "ALREADY_VISIBLE" and "text" not in repeated
@@ -72,7 +72,7 @@ async def test_overlap_and_independent_principals_charge_once_each(
             return [restore(store)]
         if n == 2:
             assert raw["material_ref"] == pins[0]
-            return [restore(store)]
+            return [restore(store, (0, SIZE))]
         if n == 3:
             assert items[0]["result"]["status"] == "ALREADY_VISIBLE"
             assert "text" not in items[0]["result"]

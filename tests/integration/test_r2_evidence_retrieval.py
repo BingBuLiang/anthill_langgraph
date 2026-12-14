@@ -17,7 +17,7 @@ async def test_gda_reuses_confirmed_zero_text_matches_without_creating_a_citatio
     store = SQLiteDomainStore(tmp_path / "literal.db")
     raw = b"One directory entry contains a blue folder.\n"
     observation = "obs:fixture"
-    query = ("search_evidence", {"observation_ids": [observation], "query": "purple"})
+    query = ("search_observations", {"observations": [observation], "query": "purple"})
     feedbacks = []
     turn = 0
 
@@ -44,8 +44,10 @@ async def test_gda_reuses_confirmed_zero_text_matches_without_creating_a_citatio
             [event] = context["workbench"]["feedback"]
             assert event["outcome"] == "EXECUTED", event
             page = event["result"]
-            assert page["matching"] == "literal" and not page["match_locations"]
-            assert page["scanned_range"] == [0, len(raw)]
+            assert page["observation"] == observation and page["matches"] == []
+            assert page["status"] == ("OK" if turn == 2 else "REUSED_QUERY")
+            assert not {"matching", "scanned_range", "match_locations"} & page.keys()
+            assert "not a citation or absence" in page["meaning"]
             assert not page.get("material_ref") and not page.get("next_cursor")
             feedbacks.append(page)
         return [query] if turn <= 3 else [WAIT]
@@ -58,6 +60,12 @@ async def test_gda_reuses_confirmed_zero_text_matches_without_creating_a_citatio
     assert result.status is CaseStatus.STOPPED and result.diagnosis_result is None
     assert len(feedbacks) == 3
     with store.transaction(write=False) as tx:
+        scans = [row["result"] for row in tx.diagnosis_events(CASE)
+                 if row["kind"] == "action" and row["name"] == "search_observations"]
+        assert len(scans) == 3
+        for scan in scans:
+            assert scan["matching"] == "literal" and not scan["match_locations"]
+            assert scan["scanned_range"] == [0, len(raw)]
         _, ledger = tx.budget(CASE)
         assert ledger.used[BudgetResource.EVIDENCE_ACCESS] == 3
         assert ledger.used[BudgetResource.ARCHIVE_SCAN_BYTES] == len(raw)

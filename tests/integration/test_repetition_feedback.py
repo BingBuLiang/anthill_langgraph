@@ -24,13 +24,13 @@ def exchange(turn, name, arguments, *, result=None, error=None):
 
 
 def test_restore_starts_new_series_without_repeating_text():
-    old = exchange("a", "restore_evidence", {"observation_id": "obs:x", "before": 0},
+    old = exchange("a", "read_observation", {"observation": "obs:x", "lines": None, "byte_range": [0, 13]},
                    result={"text": "resident text", "material_ref": "span:x", "start_byte": 0, "end_byte": 13})
-    visible = exchange("b", "restore_evidence", {"observation_id": "obs:x"},
+    visible = exchange("b", "read_observation", {"observation": "obs:x", "byte_range": [0, 13]},
                        result={"status": "ALREADY_VISIBLE", "material_ref": "span:x",
                                "start_byte": 0, "end_byte": 13})
     assert repetition_feedback([old, visible])["count"] == 2
-    history = [old, visible, exchange("d", "restore_evidence", {"observation_id": "obs:y"},
+    history = [old, visible, exchange("d", "read_observation", {"observation": "obs:y"},
                                       error="POLICY_DENIED"), visible]
     feedback = repetition_feedback(history)
     assert feedback["count"] == 3 and feedback["status"] == "ALREADY_VISIBLE"
@@ -81,7 +81,9 @@ def test_recorded_q1_action_replays_three_times(tool):
         samples = [exchange(str(i), tool, {"ref": "example"}, error="POLICY_DENIED") for i in range(3)]
     assert repetition_feedback(samples[:1]) is None
     message = repetition_feedback(samples)
-    assert message["tool"] == tool and message["count"] == 3
+    expected = "read_observation" if tool == "restore_evidence" else tool
+    assert message["tool"] == expected and message["count"] == 3
+    assert all(rows[0]["name"] == tool for _, rows in samples)
     assert "HANDOFF" not in json.dumps(message)
 
 
@@ -90,7 +92,7 @@ async def test_real_model_input_warns_after_two_without_blocking(tmp_path, monke
     store = SQLiteDomainStore(tmp_path / "repetition.sqlite3")
     replay = Replay()
     wires = []
-    calls = ("restore_evidence", {})
+    calls = ("read_observation", {})
     seen = []
 
     def respond(ctx):
@@ -101,12 +103,15 @@ async def test_real_model_input_warns_after_two_without_blocking(tmp_path, monke
             return [READ]
         if n == 2:
             [read] = feedback_from_wire(ctx, wires[-1])
-            calls = ("restore_evidence", {"observation_id": read["result"]["observation_id"]})
+            window = read["result"]
+            calls = ("read_observation", {
+                "observation": window["observation_id"], "byte_range": [window["start_byte"], window["end_byte"]],
+            })
         if n < 5:
             assert feedback is None if n < 4 else feedback["count"] == 2
             return [calls]
         if n == 5:
-            assert feedback["tool"] == "restore_evidence" and feedback["count"] == 3
+            assert feedback["tool"] == "read_observation" and feedback["count"] == 3
             seen.append(feedback)
             return [calls]  # Advisory: the fourth call still executes normally.
         return [WAIT]
@@ -117,7 +122,7 @@ async def test_real_model_input_warns_after_two_without_blocking(tmp_path, monke
     assert seen and replay.reads == 1
     with store.transaction(write=False) as tx:
         actions = [row for row in tx.diagnosis_events(CASE)
-                   if row.get("kind") == "action" and row.get("name") == "restore_evidence"]
+                   if row.get("kind") == "action" and row.get("name") == "read_observation"]
         assert len(actions) == 4 and all(row["outcome"] == "EXECUTED" for row in actions)
 
 

@@ -5,26 +5,26 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
+from anthill.evidence.proposals import ReadObservation, SearchObservations
 from anthill.host.validation import validation_detail
 from anthill.topology.pool import Query
 
 
 def test_af1_registered_archive_schemas_and_precise_errors():
-    schema = ReadEvidenceAction.model_json_schema()
+    schema = ReadObservation.model_json_schema()
     assert "operation" not in schema["properties"]
-    request = {"observation_id": "obs:1",
+    request = {"observation": "obs:1",
                "byte_range": [0, 800]}
     with pytest.raises(ValidationError) as exc:
-        ReadEvidenceAction.model_validate({**request, "line": 1})
+        ReadObservation.model_validate({**request, "lines": [1, 1]})
     [detail] = validation_detail(exc.value, schema, redact_unknown=True)
     assert detail["error_type"] == "evidence_read_window_conflict"
     assert detail["field_path"] == "byte_range"
-    assert "byte_range or line" in detail["message"]
+    assert "byte_range or lines" in detail["message"]
 
     token = "private-fixture-value"
     with pytest.raises(ValidationError) as foreign:
-        ReadEvidenceAction.model_validate({**request, "receipt_id": token})
+        ReadObservation.model_validate({**request, "receipt_id": token})
     [detail] = validation_detail(foreign.value, schema, redact_unknown=True)
     assert detail["error_type"] == "extra_forbidden"
     assert detail["field_path"] == "<extra>"
@@ -32,8 +32,8 @@ def test_af1_registered_archive_schemas_and_precise_errors():
     assert "receipt_id" not in json.dumps(detail)
 
     for model, payload in (
-        (SearchEvidenceAction, {"observation_ids": ["obs:1"], "query": "fixture"}),
-        (ReadEvidenceAction, request),
+        (SearchObservations, {"observations": ["obs:1"], "query": "fixture"}),
+        (ReadObservation, request),
     ):
         model.model_validate(payload)
         with pytest.raises(ValidationError):
@@ -42,7 +42,7 @@ def test_af1_registered_archive_schemas_and_precise_errors():
         {"node": "example"}, {"address": "192.0.2.1"},
     ):
         Query.model_validate(payload)
-        for model in (ReadEvidenceAction, SearchEvidenceAction):
+        for model in (ReadObservation, SearchObservations):
             with pytest.raises(ValidationError):
                 model.model_validate(payload)
     for payload in (
@@ -52,6 +52,6 @@ def test_af1_registered_archive_schemas_and_precise_errors():
         {"operation": "select_structure"},
         {"operation": "get_cognition_graph"},
     ):
-        for model in (ReadEvidenceAction, SearchEvidenceAction):
+        for model in (ReadObservation, SearchObservations):
             with pytest.raises(ValidationError):
                 model.model_validate(payload)

@@ -22,6 +22,7 @@ from anthill.host.history import (
     HANDOFF_ATTEMPTS, SCOPING, confirm_delivery, record_reply, scoping_handoff, structure_changed,
 )
 from anthill.host.report_authority import GENERAL
+from anthill.evidence.proposals import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.host.session import load_context
 
 
@@ -35,11 +36,15 @@ def _recovery_progress(event):
     result = event.get("result")
     if event["name"] in TOPOLOGY_WRITE_EVENTS:
         return isinstance(result, dict) and structure_changed(result)
+    if event["name"] in OBSERVATION_SEARCH_ACTIONS:
+        return False  # A locator is not newly delivered raw material.
     if not isinstance(result, dict):
         return True
+    if event["name"] in OBSERVATION_READ_ACTIONS and result.get("reused"):
+        return False
     return not (
         result.get("status") in {"REJECTED", "FAILED", "READ_FAILED", "UNCHANGED",
-                                 "ALREADY_VISIBLE", "REUSED_QUERY"}
+                                 "ALREADY_VISIBLE", "REUSED_QUERY", "ALL_OBSERVATION_TEXT_DELIVERED"}
         or str(result.get("status", "")).startswith(("ARCHIVE_", "TOOL_ERROR"))
         or result.get("raw_delivery") == "ALREADY_VISIBLE"
         or result.get("reused_result")

@@ -21,7 +21,7 @@ async def test_gda_window_requires_its_own_hva_wire_delivery(tmp_path, monkeypat
     env.snapshot = SimpleNamespace(config_epoch=EPOCH, state_epoch=None)
     refs = {}
     counts = Counter()
-    restore = ("restore_evidence", {"observation_id": OBS})
+    restore = ("read_observation", {"observation": OBS})
 
     def evaluate(request_id, content):
         return "report", {
@@ -167,7 +167,7 @@ async def test_raw_archive_does_not_broaden_an_exact_typed_query(tmp_path, monke
                         },
                     )
                 )
-            return [("restore_evidence", {"observation_id": observation_id})]
+            return [("read_observation", {"observation": observation_id})]
         if n == 2:
             [rejected] = feedback_from_wire(ctx, submitted[-1])
             assert rejected["outcome"] == "REJECTED"

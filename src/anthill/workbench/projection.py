@@ -3,6 +3,7 @@
 from json import dumps
 from anthill.host.decision_sources import material_delivered
 from anthill.host.evidence_access import verified_restore
+from anthill.evidence.proposals import OBSERVATION_READ_ACTIONS
 from anthill.infrastructure.agent_backends.structured_openai import MAX_INPUT_BYTES
 from anthill.evidence.receipts import Receipt
 from anthill.reasoning.graph import EpistemicState
@@ -262,7 +263,7 @@ def project_archive_windows(tx, case_id, actor, history, output, *, epochs, mate
     for turn, (_, entries) in enumerate(history, 1):
         for action in entries:
             result = action.get("result")
-            if action["name"] not in {"restore_evidence", "read_cli"} or not isinstance(result, dict) or "text" not in result:
+            if action["name"] not in OBSERVATION_READ_ACTIONS | {"read_cli"} or not isinstance(result, dict) or "text" not in result:
                 continue
             pin = result.get("material_ref")
             if not pin or (turn != len(history) and pin not in authorized):

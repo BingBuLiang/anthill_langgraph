@@ -65,7 +65,7 @@ def archive_raw(
 
 
 def restore(ref):
-    return "restore_evidence", {"observation_id": ref}
+    return "read_observation", {"observation": ref}
 
 
 def record_nodes(sources, *nodes, basis="observed", **extra):

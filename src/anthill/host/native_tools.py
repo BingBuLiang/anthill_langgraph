@@ -101,7 +101,7 @@ def project_material_arguments(
 
             # Suggestions come only from this authorized request, never a Case search.
             preferred = (
-                "ref" if key in {"observation_id", "observation_ids", "reference_cues", "source"} else "evidence_ref"
+                "ref" if key in {"observation", "observations", "observation_id", "observation_ids", "reference_cues", "source"} else "evidence_ref"
             )
             options = sorted(
                 candidates,

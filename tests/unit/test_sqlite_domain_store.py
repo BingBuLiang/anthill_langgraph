@@ -285,6 +285,8 @@ def test_material_names_are_case_stable_and_never_recycle(store):
         "device": "E1", "statement": "E2", "attributes": {"source": "E3"},
         "source_refs": [span, "receipt:1"],
     }
+    assert resolve({"observation": "E1", "lines": [1, 2]}) == {"observation": "obs:1", "lines": [1, 2]}
+    assert resolve({"observations": ["E1"], "query": "E1"}) == {"observations": ["obs:1"], "query": "E1"}
     assert resolve({"request": {"observation_ids": ["E1"]}})["request"]["observation_ids"] == ["obs:1"]
     assert resolve({"source": "E1", "quote": "E2"}) == {"source": "obs:1", "quote": "E2"}
     history = {"request": {"observation_ids": [" e001 ", "E404"]}, "source": "E1"}

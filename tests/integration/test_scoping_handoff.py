@@ -101,7 +101,7 @@ async def test_initial_handoff_through_independent_review_and_finish(
                 assert msg["targets"] == [target]
             [obs] = ctx["workbench"]["observation_summary"]
             assert obs["observation_id"] == source["observation_id"]
-            return [("restore_evidence", {"observation_id": obs["observation_id"]})]
+            return [("read_observation", {"observation": obs["observation_id"]})]
         if n == 2:
             pin = items[0]["result"]["material_ref"]
             assert visible_text_from_wire(ctx, submitted[-1], pin) == capture
@@ -296,7 +296,7 @@ async def test_repeated_search_and_identical_refresh_do_not_reset_stall(tmp_path
             return [read("ip addr")]
         if n == 2:
             oid = ctx["workbench"]["feedback"][0]["result"]["observation_id"]
-            lookup = "search_evidence", {"observation_ids": [oid], "query": "eth0"}
+            lookup = "search_observations", {"observations": [oid], "query": "eth0"}
             return [lookup]
         if n == 3:
             assert ctx["workbench"]["feedback"][0]["result"]["status"] == "OK"

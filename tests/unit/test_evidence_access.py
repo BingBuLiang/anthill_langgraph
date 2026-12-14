@@ -64,7 +64,7 @@ async def test_exact_native_restore_replays_trace_without_repeating_visible_raw(
     from anthill.network.raw_outputs import RawOutputStore
 
     path = os.environ.get("ANTHILL_Q1_REPLAY_DIR")
-    args = {"line": 3, "before": 1, "after": 1}
+    args = {"lines": [2, 4]}
     data = b"one\ntwo\nthree\nfour\nfive\n"
     if path:
         run = Path(path).resolve()
@@ -72,8 +72,13 @@ async def test_exact_native_restore_replays_trace_without_repeating_visible_raw(
         response = json.loads((run / "sdk/0025-response.json").read_text())["body"]
         call = response["choices"][0]["message"]["tool_calls"][0]["function"]
         assert call["name"] == "restore_evidence"
-        args = json.loads(call["arguments"])
-        [oid] = args.pop("observation_ids")
+        legacy = json.loads(call["arguments"])
+        [oid] = legacy.pop("observation_ids")
+        # Only the immutable Q1 replay uses the old anchor/context selector.
+        if "line" in legacy:
+            line = legacy.pop("line")
+            legacy["lines"] = [max(1, line - legacy.pop("before", 0)), line + legacy.pop("after", 0)]
+        args = legacy
         with sqlite3.connect((run / "state.sqlite3").as_uri() + "?immutable=1", uri=True) as db:
             case = CaseRecord.model_validate_json(db.execute("select payload from cases").fetchone()[0])
             source = json.loads(db.execute("select payload from observations where observation_id=?", (oid,)).fetchone()[0])
@@ -125,7 +130,7 @@ async def test_same_blob_different_observations_and_cases_are_independent(tmp_pa
         record, call, _, actor, hooks = archive_case(store, case_id)
         for oid in ("obs:one", "obs:two"):
             record(oid=oid)
-            event = await call(observation_id=oid)
+            event = await call(observation=oid)
             pin = event["result"]["material_ref"]
             assert pin not in pins
             pins.add(pin)
@@ -140,12 +145,16 @@ async def test_utf8_boundaries_retry_and_incomplete_coverage(tmp_path):
     record, call, _, _, _ = archive_case(store)
     record(data="甲乙丙".encode(), truncated=True)
     bad = await call(byte_range=(1, 6))
-    assert bad["result"] == {"status": "FAILED", "reason_code": "ARCHIVE_INVALID_UTF8_RANGE"}
+    result = bad["result"]
+    assert result["status"] == "FAILED" and result["reason_code"] == "ARCHIVE_INVALID_UTF8_RANGE"
+    [issue] = result["errors"]
+    assert issue["field"] == "byte_range" and issue["code"] == result["reason_code"]
+    assert issue["guidance"] and "text" not in result and "material_ref" not in result
     with store.transaction(write=False) as tx:
         assert not tx.spans(CASE) and not tx.budget(CASE)[1].reservations
     good = await call(byte_range=(3, 6))
     assert good["result"]["text"] == "乙"
-    absent = (await call("search_evidence", query="丁"))["result"]
+    absent = (await call("search_observations", query="丁"))["result"]
     assert absent["truncated"] and absent["match_locations"] == []
     assert "not a citation or absence" in absent["meaning"]
     with store.transaction(write=False) as tx:
@@ -156,13 +165,16 @@ async def test_search_overlap_cursor_and_actual_read_budget(tmp_path):
     store = SQLiteDomainStore(tmp_path / "pages.db")
     record, call, _, actor, _ = archive_case(store)
     record(data=b"a" * 17)
-    result = (await call("search_evidence", query="aaa"))["result"]
+    result = (await call("search_observations", query="aaa"))["result"]
     cursor = result["next_cursor"]
     assert cursor and "text" not in result and "material_ref" not in result
-    for args in ({"query": "aa"}, {"query": "aaa", "byte_range": [0, 12]}):
-        rejected = await call("search_evidence", cursor=cursor, **args)
+    record(oid="obs:another", data=b"a" * 17)
+    for args in ({"query": "aa"}, {"query": "aaa", "observations": ["obs:another"]}):
+        rejected = await call("search_observations", cursor=cursor, **args)
         assert rejected["outcome"] == "REJECTED" and rejected["reason_code"] == "ARCHIVE_CURSOR_INVALID"
-    page = (await call("search_evidence", query="aaa", cursor=cursor))["result"]
+    extra = await call("search_observations", query="aaa", cursor=cursor, byte_range=[0, 12])
+    assert extra["outcome"] == "REJECTED" and extra["reason_code"] == "INVALID_ACTION"
+    page = (await call("search_observations", query="aaa", cursor=cursor))["result"]
     assert page["next_cursor"] is None
     assert [m["match_range"] for m in result["match_locations"] + page["match_locations"]] == [
         [i, i + 3] for i in range(15)
@@ -171,7 +183,7 @@ async def test_search_overlap_cursor_and_actual_read_budget(tmp_path):
         assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 34
         assert not material_delivered(tx, CASE, actor)
         tx.mark_evidence_invalid(CASE, "ev:obs:1:raw-cli", "withdrawn")
-    stale = await call("search_evidence", query="aaa", cursor=cursor)
+    stale = await call("search_observations", query="aaa", cursor=cursor)
     assert stale["outcome"] == "REJECTED" and stale["reason_code"] == "ARCHIVE_SOURCE_STALE"
     with store.transaction(write=False) as tx:
         assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 34
@@ -235,7 +247,11 @@ async def test_implicit_read_advances_only_after_confirmed_delivery(tmp_path):
     first = (await call())["result"]
     assert (first["start_byte"], first["end_byte"]) == (0, 8192)
     assert (await call())["result"]["material_ref"] == first["material_ref"]
-    second = (await call(presented=context()))["result"]
+    assert first["continuation"] == {"observation": "obs:1"}
+    second = (await call(presented=context(), **first["continuation"]))["result"]
     assert second["start_byte"] == first["end_byte"]
     assert second["text"] == "remaining"
     assert second["material_ref"] != first["material_ref"]
+    done = (await call(presented=context()))["result"]
+    assert done["status"] == "ALL_OBSERVATION_TEXT_DELIVERED"
+    assert not {"text", "material_ref", "continuation"} & done.keys()

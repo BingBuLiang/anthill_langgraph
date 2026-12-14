@@ -74,7 +74,9 @@ async def test_archive_locator_differs_from_authorized_restored_material(
                 [observation] = tx.observations(CASE)
                 assert observation.raw_output_refs and observation.observation_id == first["observation_id"]
                 assert not material_delivered(tx, CASE, actor).intersection(refs)
-            return [("restore_evidence", {"observation_id": observation.observation_id})]
+            return [("read_observation", {
+                "observation": observation.observation_id, "byte_range": [0, len((MARKER + "\n").encode())],
+            })]
         if stage == 3:
             [feedback] = ctx["workbench"]["feedback"]
             if allow_raw:
@@ -133,7 +135,7 @@ async def test_case_without_workbench_preserves_native_history_and_scoped_delive
             if n == 1:
                 request = ctx["events"][0]["message"]
                 assert request["references"] == [pins[1]]
-                return [("recall", {"ref": pins[1]})]
+                return [("recall_context", {"ref": pins[1]})]
             assert feedback[0]["result"]["cognition_graph"]["nodes"][0]["statement"] == "Report available."
             assert pins[0] not in ctx["workbench"]["material_refs"]
             return [("report", {"request_id": ctx["inbound"][0], "content": "Only a claim was delivered."}), WAIT]
@@ -145,7 +147,9 @@ async def test_case_without_workbench_preserves_native_history_and_scoped_delive
             first = feedback[0]["result"]
             assert first["raw_delivery"] == "ATTACHED" and first["text"] == MARKER + "\n"
             pins.append(first["material_ref"])
-            return [("restore_evidence", {"observation_id": first["observation_id"]})]
+            return [("read_observation", {
+                "observation": first["observation_id"], "byte_range": [first["start_byte"], first["end_byte"]],
+            })]
         if n == 3:
             repeated = feedback[0]["result"]
             assert repeated["status"] == "ALREADY_VISIBLE" and "text" not in repeated
@@ -215,9 +219,9 @@ async def test_partial_reply_and_out_of_catalog_read_are_not_disclosed(tmp_path,
                 [obs] = tx.observations(CASE)
                 [stream] = obs.raw_output_refs
                 assert stream.stream == "stderr" and not stream.capture_complete
-                return [("restore_evidence", {"observation_id": obs.observation_id})]
+                return [("read_observation", {"observation": obs.observation_id})]
         if len(calls) == 4:
-            assert feedback[0]["name"] == "restore_evidence"
+            assert feedback[0]["name"] == "read_observation"
             assert feedback[0]["outcome"] == "REJECTED"
             assert feedback[0]["reason_code"] == "ARCHIVE_SOURCE_UNAVAILABLE"
         return [WAIT]
@@ -265,7 +269,9 @@ async def test_interface_only_catalog_limits_read_and_restore(tmp_path, monkeypa
         if len(wires) == 4:
             [window] = ctx["workbench"]["evidence_working_set"]
             assert window["text"] == local and window["evidence_ref"] == event["result"]["material_ref"]
-            return [("restore_evidence", {"observation_id": event["result"]["observation_id"]})]
+            return [("read_observation", {
+                "observation": event["result"]["observation_id"], "byte_range": [0, len(local.encode())],
+            })]
         if len(wires) == 5:
             repeated = event["result"]
             assert repeated["status"] == "ALREADY_VISIBLE" and "text" not in repeated
@@ -326,7 +332,7 @@ async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path
             with store.transaction(write=False) as tx:
                 assert not any(e["kind"] == "result_proposed" for e in tx.diagnosis_events(CASE))
                 assert source["material_ref"] not in material_delivered(tx, CASE, GDA)
-            return [("restore_evidence", {"observation_id": source["observation_id"]})]
+            return [("read_observation", {"observation": source["observation_id"]})]
         if n == 3:
             assert MARKER in json.dumps(calls[-1])
             return [draft()]

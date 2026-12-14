@@ -139,7 +139,7 @@ async def test_command_error_is_archived_and_reused_without_claiming_policy_outp
     def respond(ctx):
         menu = {item["function"]["name"]: item["function"] for item in wires[-1]["tools"]}
         assert "read_cli" in menu and "read_network" not in menu
-        for name in ("query_topology", "restore_evidence", "search_evidence", "recall"):
+        for name in ("query_topology", "read_observation", "search_observations", "recall_context"):
             assert "operation" not in menu[name]["parameters"]["properties"]
         assert "purpose" not in menu["load_skill"]["parameters"]["properties"]
         if len(wires) == 1:

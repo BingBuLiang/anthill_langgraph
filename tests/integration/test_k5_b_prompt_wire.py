@@ -44,7 +44,8 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
             assert ctx["handoff"]["reason_code"] == "WAIT"
             return response(WAIT)
         assert {"read_cli", "query_topology", "record_topology", "correct_topology", "handoff"} <= schemas.keys()
-        named = {"read_cli", "read_network", "query_topology", "inspect_evidence", "restore_evidence",
+        named = {"read_cli", "read_network", "query_topology", "inspect_evidence", "read_observation",
+                 "search_observations", "recall_context",
                  "record_topology", "correct_topology"}
         assert all(schemas[name]["description"] for name in named if name in schemas)
         assert "No match does not prove absence" in schemas["query_topology"]["description"]

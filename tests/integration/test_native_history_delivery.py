@@ -48,7 +48,7 @@ async def test_history_delivery_and_safe_span_guidance(tmp_path, monkeypatch, wo
             assert len(errors) == 2
             for error in errors:
                 assert error["reason_code"] == "EXCERPT_REQUIRES_AUTHORIZED_ARCHIVE"
-                assert "restore_evidence" in error["guidance"] and "observation_id" in error["guidance"]
+                assert "read_observation" in error["guidance"] and "observation" in error["guidance"]
                 assert pin not in error["guidance"] and "does-not-exist" not in error["guidance"]
         return [WAIT]
 

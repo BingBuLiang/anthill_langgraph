@@ -113,10 +113,10 @@ async def runtime_anchor(
     spans = []
 
     def request_window(bounds=None):
-        arguments = {"observation_id": OBS}
+        arguments = {"observation": OBS}
         if bounds is not None:
             arguments["byte_range"] = bounds
-        return "restore_evidence", arguments
+        return "read_observation", arguments
 
     def respond(ctx):
         for event in ctx["events"]:

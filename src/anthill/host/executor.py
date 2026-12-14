@@ -29,7 +29,10 @@ from anthill.evidence.observations import InMemoryObservationStore
 from anthill.evidence.read_reuse import diagnosis_read_key, reusable_observation
 from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_id
 from anthill.evidence.references import evidence_pin
-from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
+from anthill.evidence.proposals import (
+    CONTEXT_RECALL_ACTIONS, OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS,
+    ReadObservation, SearchObservations, compile_read_observation, compile_search_observations,
+)
 from anthill.evidence.status import ObservationStatus
 from anthill.host.topology_sources import source_lookup
 from anthill.host.cognition import commit_cognition
@@ -174,7 +177,7 @@ def runtime_hooks(
                 task = tx.get(case_id).task
                 allowed = task.allowed_operations - task.denied_operations
                 return READ_CLI in allowed if target == "read_cli" else bool(allowed - {READ_CLI})
-            if target in {"restore_evidence", "search_evidence"}:
+            if target in {"read_observation", "search_observations"}:
                 if not allow_model_raw_output or store is None:
                     if op == "dispatch":
                         raise PermissionDenied("ARCHIVE_TEXT_DISABLED")
@@ -252,7 +255,7 @@ def runtime_hooks(
         return None
 
     def message_target(event):
-        if event["name"] == "recall" and "result" in event:
+        if event["name"] in CONTEXT_RECALL_ACTIONS and "result" in event:
             target = event["result"]["target"]
             if target["kind"] == "message":
                 return target["ref"]
@@ -326,7 +329,7 @@ def runtime_hooks(
                     if safe:
                         replayed[event["turn"], ordinal] = call["id"]
                         result = value.get("result")
-                        if (event["name"] in {"restore_evidence", "read_cli"}
+                        if (event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}
                                 and isinstance(result, dict)
                                 and isinstance(text := result.get("text"), str)
                                 and (pin := result.get("material_ref"))):
@@ -392,7 +395,7 @@ def runtime_hooks(
                     continue  # Its historical command catalog is no longer authorized.
                 if _feedback_current(row, material, tx, case_id, structure):
                     feedback.append(_project_feedback(row))
-                elif row["name"] in {"restore_evidence", "read_cli"}:
+                elif row["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}:
                     feedback.append({**row, "result": {"status": "ARCHIVE_SOURCE_UNAVAILABLE",
                         "guidance": "The previous result cannot be safely delivered; obtain current evidence."}})
         for event in feedback:
@@ -449,6 +452,8 @@ def runtime_hooks(
 
     def inspect(tx, case_id, actor, args):
         ref = args.ref
+        if ref.startswith("obs:"):
+            raise PermissionDenied("OBSERVATION_REQUIRES_OBSERVATION_TOOL")
         if ref.startswith("span:"):
             # This is a type error, regardless of whether the supplied Span exists.
             raise PermissionDenied("EXCERPT_REQUIRES_AUTHORIZED_ARCHIVE")
@@ -514,7 +519,7 @@ def runtime_hooks(
         for _, events in reversed(tx.history(case_id, actor)):
             for event in reversed(events):
                 old = event.get("result")
-                if (event["name"] not in {"read_cli", "restore_evidence"}
+                if (event["name"] not in OBSERVATION_READ_ACTIONS | {"read_cli"}
                         or not isinstance(old, dict) or old.get("observation_id") != oid
                         or old.get("start_byte") != 0 or old.get("end_byte") != end
                         or not old.get("material_ref")):
@@ -754,7 +759,8 @@ def runtime_hooks(
         ).model_dump(mode="json", exclude_unset=True)
         return {**result, "reused_result": False, "_skill_search": key}
 
-    def restore(tx, case_id, actor, selection):
+    def read_observation(tx, case_id, actor, proposal):
+        selection = compile_read_observation(proposal)
         if not allow_model_raw_output or store is None:
             raise PermissionDenied("ARCHIVE_TEXT_DISABLED")
         case = tx.get(case_id)
@@ -779,15 +785,30 @@ def runtime_hooks(
                 (0, ref.captured_bytes),
                 _delivered_archive_ranges(tx, case_id, actor, observation_id, stream, ref.digest),
             )
-            start, end = gaps[0] if gaps else (0, ref.captured_bytes)
+            if not gaps:
+                _charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
+
+                async def no_unseen_text():
+                    return None
+
+                def already_delivered(fresh, value, error):
+                    return {
+                        "status": "ALL_OBSERVATION_TEXT_DELIVERED", "observation_id": observation_id,
+                        "guidance": "Use existing material or specify the lines or byte_range to restore.",
+                    }
+
+                return no_unseen_text, already_delivered
+            start, end = gaps[0]
             bounds = start, min(end, start + MAX_WINDOW_BYTES)
         if bounds is None:  # line selector, resolved by the archive reader
             bounds = (0, min(ref.captured_bytes, MAX_WINDOW_BYTES))
         if bounds[1] > ref.captured_bytes or bounds[1] - bounds[0] > MAX_WINDOW_BYTES:
             def invalid_range(fresh, value, error):
                 return {"status": "ARCHIVE_RANGE_INVALID", "max_window_bytes": MAX_WINDOW_BYTES,
-                        "captured_bytes": ref.captured_bytes,
-                        "guidance": "Use a half-open range within the capture and window limit."}
+                        "captured_bytes": ref.captured_bytes, "errors": [{
+                            "field": "byte_range", "code": "ARCHIVE_RANGE_INVALID",
+                            "guidance": "Use a half-open range within the capture and window limit.",
+                        }]}
             async def no_read():
                 return None
             return no_read, invalid_range
@@ -812,6 +833,41 @@ def runtime_hooks(
                 and unchanged
             )
 
+        def public_window(result):
+            projected = dict(result)
+            projected["status"] = "OK"
+            start, end = result["start_byte"], result["end_byte"]
+            projected["byte_range"] = [start, end]
+            projected.pop("continuation", None)
+            projected.pop("window_truncated", None)
+            projected.pop("requested_lines", None)
+            projected.pop("lines_read", None)
+            if proposal.lines is not None:
+                first, last = proposal.lines
+                body = result["text"]
+                through = first + body.count("\n") - int(body.endswith("\n"))
+                projected.update(requested_lines=[first, last], lines_read=[first, through])
+                expected_end = result.get("_selection_end_byte")
+                # Old cached line results did not record the original selection end.
+                if expected_end is None and end - start == MAX_WINDOW_BYTES:
+                    projected.update(window_truncated=True,
+                                     continuation={"observation": observation_id})
+                elif expected_end is not None and end < expected_end:
+                    following = result.get("_next_window_end_byte")
+                    projected.update(window_truncated=True, continuation={
+                        "observation": observation_id,
+                        **({"byte_range": [end, following]} if following and following > end else {}),
+                    })
+                elif through < last and end < ref.captured_bytes:
+                    projected.update(window_truncated=True, continuation={
+                        "observation": observation_id, "lines": [through + 1, last],
+                    })
+                elif through < last:
+                    projected["guidance"] = "The capture ends before the last requested line."
+            elif proposal.byte_range is None and end < ref.captured_bytes:
+                projected["continuation"] = {"observation": observation_id}
+            return projected
+
         def visible_feedback(current_tx, result):
             pin = result.get("material_ref")
             if pin and raw_span_visible(current_tx, case_id, actor, pin):
@@ -821,13 +877,15 @@ def runtime_hooks(
                     "start_byte": result["start_byte"], "end_byte": result["end_byte"],
                     "captured_bytes": ref.captured_bytes,
                     "next_byte": result["end_byte"] if result["end_byte"] < ref.captured_bytes else None,
-                    "detail": "The exact archived text is already visible. No new evidence.",
+                    **{key: result[key] for key in ("byte_range", "requested_lines", "lines_read",
+                                                      "window_truncated", "continuation") if key in result},
+                    "guidance": "Use the existing material. This read produced no new text.",
                 }
             return None
 
         for _, events in reversed(tx.history(case_id, actor)):
             hit = next((
-                result for event in reversed(events) if event["name"] in {"restore_evidence", "read_cli"}
+                result for event in reversed(events) if event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}
                 and isinstance(result := event.get("result"), dict)
                 and "text" in result
                 and result.get("observation_id") == observation_id
@@ -855,7 +913,8 @@ def runtime_hooks(
                     return {"status": error}
                 if not current(fresh):
                     raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
-                return visible_feedback(fresh, value) or {**value, "reused": True}
+                projected = public_window(value)
+                return visible_feedback(fresh, projected) or {**projected, "reused": True}
 
             return reuse, commit_reuse
         lease = f"archive:{actor}:{uuid4().hex}"
@@ -866,7 +925,7 @@ def runtime_hooks(
                 (result["start_byte"], result["end_byte"], "")
                 for event in current_tx.diagnosis_events(case_id)
                 if event["kind"] == "action" and event["actor"] == actor
-                and event["name"] in {"restore_evidence", "read_cli"} and event["outcome"] == "EXECUTED"
+                and event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"} and event["outcome"] == "EXECUTED"
                 and isinstance(result := event.get("result"), dict)
                 and result.get("_archive_digest") == ref.digest
                 and result.get("observation_id") == observation_id and result.get("stream") == stream
@@ -907,20 +966,30 @@ def runtime_hooks(
             if value is None or error or not current(fresh):
                 settle(0)
                 return {"status": error or "ARCHIVE_SOURCE_STALE"}
+            data = value.data
             try:
-                text = value.data.decode("utf-8")
-            except UnicodeDecodeError:
-                settle(0)
-                return {"status": "FAILED", "reason_code": "ARCHIVE_INVALID_UTF8_RANGE"}
+                text = data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                if (proposal.byte_range is None and exc.reason == "unexpected end of data"
+                        and exc.start and value.end_byte < ref.captured_bytes):
+                    data = data[:exc.start]
+                    text = data.decode("utf-8")
+                else:
+                    settle(0)
+                    return {"status": "FAILED", "reason_code": "ARCHIVE_INVALID_UTF8_RANGE",
+                            "errors": [{"field": "byte_range" if proposal.byte_range else "observation",
+                                        "code": "ARCHIVE_INVALID_UTF8_RANGE",
+                                        "guidance": "Align byte endpoints to UTF-8 characters or choose another range."}]}
             feedback = {"text": text, "observation_id": observation_id, "stream": stream,
-                        "start_byte": value.start_byte, "end_byte": value.start_byte + len(value.data),
+                        "start_byte": value.start_byte, "end_byte": value.start_byte + len(data),
                         "_archive_stamp": list(stamp), "_archive_selectors": selectors,
-                        "_archive_digest": ref.digest}
-            if len(value.data) <= MAX_WINDOW_BYTES and text.encode() == value.data and _substantive_text(text):
-                raw_digest = sha256(value.data).hexdigest()
+                        "_archive_digest": ref.digest, "_selection_end_byte": value.selection_end_byte,
+                        "_next_window_end_byte": value.next_window_end_byte}
+            if len(data) <= MAX_WINDOW_BYTES and text.encode() == data and _substantive_text(text):
+                raw_digest = sha256(data).hexdigest()
                 receipt = Receipt(
                     case_id, observation_id, stream, value.start_byte,
-                    value.start_byte + len(value.data), ref.digest, raw_digest, ref, "CURRENT",
+                    value.start_byte + len(data), ref.digest, raw_digest, ref, "CURRENT",
                     tuple(epochs.model_dump().values()), case.task.revision,
                 )
                 span = EvidenceSpan(
@@ -948,7 +1017,8 @@ def runtime_hooks(
             feedback.update(captured_bytes=ref.captured_bytes,
                             next_byte=feedback["end_byte"] if feedback["end_byte"] < ref.captured_bytes else None)
             settle(new_bytes(fresh, (feedback["start_byte"], feedback["end_byte"])))
-            return visible_feedback(fresh, feedback) or feedback
+            projected = public_window(feedback)
+            return visible_feedback(fresh, projected) or projected
         return run, commit
 
     def apply_topology(tx, case_id, actor, action, compile_proposal):
@@ -1068,9 +1138,9 @@ def runtime_hooks(
             feedback["_selection_version"] = topology_version(visible_graph(graph).citation_basis())
         return feedback
 
-    def search_archive(tx, case_id, actor, selection):
+    def search_archive(tx, case_id, actor, proposal):
         return prepare_archive_search(
-            tx, case_id, actor, selection, store=store, allow_text=allow_model_raw_output,
+            tx, case_id, actor, compile_search_observations(proposal), store=store, allow_text=allow_model_raw_output,
             epochs=epochs, reserve=_reserve,
         )
 
@@ -1090,7 +1160,7 @@ def runtime_hooks(
     tools = dict([
         ("inspect_evidence", _tool(
             "inspect_evidence", InspectEvidenceAction, inspect,
-            "Inspect a normalized evidence fact by reference.",
+            "Inspect a recorded evidence fact by reference.",
         )),
         ("list_commands", _tool(
             "list_commands", ListCommands, list_commands,
@@ -1136,17 +1206,19 @@ def runtime_hooks(
             "read_network", DiagnosisReadProposal, prepare_read,
             "Read an authorized structured operation. Use read_cli for commands.", external=True,
         )),
-        ("recall", _tool(
-            "recall", RecallEvidenceAction, recall,
-            "Look up a message, own turn, observation, symptom, topology or versioned judgment by reference.",
+        ("recall_context", _tool(
+            "recall_context", RecallEvidenceAction, recall,
+            "Recall an authorized historical message, interaction, observation metadata, topology or judgment by reference.",
         )),
-        ("search_evidence", _tool(
-            "search_evidence", SearchEvidenceAction, search_archive,
-            "Locate literal matches in known captures. Matches alone are not evidence.", external=True,
+        ("search_observations", _tool(
+            "search_observations", SearchObservations, search_archive,
+            "Find literal text locations in known network observations. Search matches are not evidence citations.",
+            external=True,
         )),
-        ("restore_evidence", _tool(
-            "restore_evidence", ReadEvidenceAction, restore,
-            "Continue at the first missing window or read specific lines or bytes.", external=True,
+        ("read_observation", _tool(
+            "read_observation", ReadObservation, read_observation,
+            "Read original network output by observation reference and optional line range. "
+            "Omit the range to continue reading unseen text.", external=True,
         )),
         ("read_cli", _tool(
             "read_cli", CliReadProposal, prepare_read,
@@ -1174,9 +1246,9 @@ def _feedback_current(event, material, tx, case_id, structure):
                         continue
                     if not material(tx, case_id, ref):
                         return False
-    if event["name"] == "search_evidence":
+    if event["name"] in OBSERVATION_SEARCH_ACTIONS:
         return search_locator_current(tx, case_id, result)
-    if event["name"] in {"restore_evidence", "read_cli"} and "text" in result:
+    if event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"} and "text" in result:
         return verified_restore(tx, case_id, result, material) is not None
     if pin := result.get("material_ref"):
         return material(tx, case_id, pin) == pin
@@ -1214,10 +1286,8 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
             not authorize(tx, case_id, actor, "discover", role) for role in context["capabilities"]
         ):
             raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
-        for event in context["workbench"].get("feedback", ()):
-            if event["name"] == "search_evidence" and isinstance(result := event.get("result"), dict):
-                if not search_locator_current(tx, case_id, result):
-                    raise PermissionDenied("MODEL_INPUT_SEARCH_SOURCE_CHANGED")
+        searches = [row for row in context["workbench"].get("feedback", ())
+                    if row["name"] in OBSERVATION_SEARCH_ACTIONS and "result" in row]
         pins = context["workbench"].get("material_refs", ())
         topology_pins = {pin for pin in pins if pin.startswith("topology:")}
         catalogs = [row for row in context["workbench"].get("feedback", ())
@@ -1227,10 +1297,10 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
                    if row["name"] == "query_topology" and "result" in row]
         windows = context["workbench"].get("evidence_working_set", ())
         restored = [row for row in context["workbench"].get("feedback", ())
-                    if row["name"] in {"restore_evidence", "read_cli"} and "text" in row.get("result", {})]
+                    if row["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"} and "text" in row.get("result", {})]
         diagnostic_keys = {"diagnostic_hypotheses", "current_result_ref", "diagnostic_coverage", "submitted_results"}
         diagnostic = {key: context["workbench"][key] for key in diagnostic_keys if key in context["workbench"]}
-        if topology_pins or catalogs or history or queries or restored or windows or diagnostic:
+        if topology_pins or catalogs or history or queries or searches or restored or windows or diagnostic:
             current = project(tx, case_id, actor, tx.history(case_id, actor)) if project else {}
             if (windows and current.get("evidence_working_set") != windows
                     or any(row not in current.get("feedback", ()) for row in restored)):
@@ -1239,6 +1309,8 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
                 raise PermissionDenied("MODEL_INPUT_DIAGNOSIS_CONTEXT_CHANGED")
             if history and current.get("native_history") != history:
                 raise PermissionDenied("MODEL_INPUT_HISTORY_CHANGED")
+            if any(row not in current.get("feedback", ()) for row in searches):
+                raise PermissionDenied("MODEL_INPUT_SEARCH_SOURCE_CHANGED")
             if any(row not in current.get("feedback", ()) for row in queries):
                 raise PermissionDenied("MODEL_INPUT_TOPOLOGY_CHANGED")
             if any(row not in current.get("feedback", ()) for row in catalogs):
@@ -1360,6 +1432,18 @@ def _project_feedback(event):
     for key in ("hypotheses", "claims"):
         if value.get(key) == []:
             del value[key]
+    if event["name"] == "search_observations" and "match_locations" in result:
+        observation = result["observation_id"]
+        value = {
+            "status": result["status"], "observation": observation,
+            "matches": [{
+                "line": row["restore"]["line"],
+                "read": {"observation": observation,
+                         "lines": [max(1, row["restore"]["line"] - row["restore"]["before"]),
+                                   row["restore"]["line"] + row["restore"]["after"]]},
+            } for row in result["match_locations"]],
+            "next_cursor": result["next_cursor"], "meaning": result["meaning"],
+        }
     if event["name"] == "assert_structure":
         value["operations"] = [
             {key: item for key, item in row.items() if key != "old"}

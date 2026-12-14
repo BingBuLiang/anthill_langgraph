@@ -31,10 +31,14 @@ _PUBLIC_PERMISSION_GUIDANCE = {
     "DEVICE_OUTSIDE_SCOPE": "Choose a device in readable_devices and an authorized operation.",
     "EVIDENCE_UNAVAILABLE": "Use a current evidence reference available to you.",
     "EXCERPT_REQUIRES_AUTHORIZED_ARCHIVE": (
-        "inspect_evidence does not accept Span references. If the text is no longer visible, "
-        "use restore_evidence with the authorized observation_id and its byte_range or line selector."
+        "inspect_evidence accepts an Evidence Fact reference, not a Span. For original text, "
+        "reuse the delivered Span or call read_observation with its authorized observation and range."
     ),
-    "RECALL_CURSOR_INVALID": "Restart recall or use the cursor returned for the same target.",
+    "OBSERVATION_REQUIRES_OBSERVATION_TOOL": (
+        "Use read_observation for original output or recall_context for authorized observation metadata. "
+        "Use inspect_evidence only with an Evidence Fact reference."
+    ),
+    "RECALL_CURSOR_INVALID": "Restart recall_context or use the cursor returned for the same target.",
     "RECALL_UNAVAILABLE": "Use a visible message, own turn or exact material reference.",
     "USE_READ_CLI": "For CLI reads, use read_cli with device, command, and purpose.",
 }

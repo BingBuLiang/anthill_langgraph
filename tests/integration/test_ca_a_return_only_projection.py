@@ -59,7 +59,7 @@ async def test_scoping_restore_remains_private_after_followup_and_handoff(tmp_pa
             if n == 1:
                 store_capture(store)
                 refs["producer"] = context["instance_handle"]
-                return [("restore_evidence", {"observation_id": OBS})]
+                return [("read_observation", {"observation": OBS})]
             if n == 2:
                 [action] = workbench["feedback"]
                 refs["span"] = action["result"]["material_ref"]
@@ -92,7 +92,7 @@ async def test_scoping_restore_remains_private_after_followup_and_handoff(tmp_pa
                                allowed_operations=frozenset({READ_LLDP_NEIGHBORS})),
     )
     assert result.status is CaseStatus.STOPPED and result.diagnosis_result is None
-    assert all({"restore_evidence", "query_topology", "handoff"} <= menu for menu in menus[:3])
+    assert all({"read_observation", "query_topology", "handoff"} <= menu for menu in menus[:3])
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 1
         assert tx.span(CASE, refs["span"]).retained_by == refs["producer"]

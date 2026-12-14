@@ -5,6 +5,14 @@ from json import dumps, loads
 
 from anthill.communication.messages import ACTIONS
 from anthill.contracts.errors import PermissionDenied
+from pydantic import ValidationError
+
+from anthill.evidence.coverage import range_gaps
+from anthill.evidence.proposals import (
+    CONTEXT_RECALL_ACTIONS, OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS,
+    ReadObservation, SearchObservations, compile_read_observation, compile_search_observations,
+)
+from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
 from anthill.topology.versions import entity_ref, topology_version
 
 SCOPING = "diagnosis.scoping"
@@ -100,6 +108,7 @@ def scoping_handoff(journal, *, observations=()):
     """Derive the next initial handoff attempt from committed exchanges, including on restart."""
     by_id = {obs.observation_id: obs for obs in observations}
     seen = set()
+    archive_intervals = {}
     pending = None
     idle = 0
     for event in journal:
@@ -123,6 +132,18 @@ def scoping_handoff(journal, *, observations=()):
             result = event.get("result")
             if event["outcome"] != "EXECUTED" or not isinstance(result, dict):
                 continue
+            new_region = None
+            if name in OBSERVATION_READ_ACTIONS | {"read_cli"} and "text" in result:
+                observation = by_id.get(result.get("observation_id"))
+                digest = result.get("_archive_digest")
+                start, end = result.get("start_byte"), result.get("end_byte")
+                if (digest and result.get("observation_id") and type(start) is int and type(end) is int
+                        and 0 <= start < end
+                        and (not observation or observation.payload.get("cli_status") in {None, "OUTPUT_PRESENT"})):
+                    key = (result["observation_id"], result.get("stream"), digest)
+                    ranges = archive_intervals.setdefault(key, [])
+                    new_region = bool(range_gaps((start, end), ranges))
+                    ranges.append((start, end, ""))
             if name in {"read_cli", "read_network"}:
                 if new_observation(result):
                     # A refreshed request can produce the same capture under a new observation ID.
@@ -140,13 +161,13 @@ def scoping_handoff(journal, *, observations=()):
                     seen.add(ref)
             elif name in TOPOLOGY_WRITE_EVENTS and structure_changed(result):
                 idle = 0
-            elif name in {"inspect_evidence", "restore_evidence", "load_skill"}:
+            elif name in OBSERVATION_READ_ACTIONS | {"inspect_evidence", "load_skill"}:
                 # Skill actions keep the original body even when the wire says ALREADY_VISIBLE.
                 ref = result.get("content_digest" if name == "load_skill" else "material_ref")
                 observation = by_id.get(result.get("observation_id"))
                 if observation and observation.payload.get("cli_status") not in {None, "OUTPUT_PRESENT"}:
                     continue
-                if (ref and ref not in seen and not result.get("reused_result")
+                if (ref and ref not in seen and new_region is not False and not result.get("reused_result")
                         and not result.get("reused") and result.get("raw_delivery") != "ALREADY_VISIBLE"
                         and result.get("status") not in {"ALREADY_VISIBLE", "REUSED", "FAILED"}):
                     idle = 0
@@ -238,12 +259,21 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
         elif kind == "closed":
             changed[row["request_id"]] = pos
 
+    def current_name(name):
+        if name in OBSERVATION_READ_ACTIONS:
+            return "read_observation"
+        if name in OBSERVATION_SEARCH_ACTIONS:
+            return "search_observations"
+        if name in CONTEXT_RECALL_ACTIONS:
+            return "recall_context"
+        return name
+
     def since(name, args, result):
         start = max(boundary, changed.get(name, 0))
         pending, seen = [args], set()
         if isinstance(result, dict):
             # For cached reads, the acquisition itself is the first execution.
-            if name in {"read_cli", "read_network", "restore_evidence"}:
+            if name in OBSERVATION_READ_ACTIONS | {"read_cli", "read_network"}:
                 start = max(start, attachments.get(result.get("material_ref"), 0))
             elif result.get("material_ref"):
                 pending.append(result["material_ref"])
@@ -267,7 +297,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
         try:
             args = loads(fn["arguments"])
         except (TypeError, ValueError, RecursionError):
-            return (name, fn["arguments"]), {}
+            return (current_name(name), fn["arguments"]), {}
         if isinstance(args, dict):
             if name in {"read_cli", "read_network"}:
                 args.pop("purpose", None)
@@ -276,12 +306,19 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                 for key in ("hypothesis_refs", "evidence_refs"):
                     if args.get(key) == []:
                         args.pop(key)
-            if name in {"restore_evidence", "search_evidence", "query_topology", "recall"}:
+            if name in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS:
+                try:
+                    if name in OBSERVATION_READ_ACTIONS:
+                        internal = (compile_read_observation(ReadObservation.model_validate(args))
+                                    if name == "read_observation" else ReadEvidenceAction.model_validate(args))
+                    else:
+                        internal = (compile_search_observations(SearchObservations.model_validate(args))
+                                    if name == "search_observations" else SearchEvidenceAction.model_validate(args))
+                    args = internal.model_dump(mode="json", exclude_none=True)
+                except ValidationError:
+                    pass  # Preserve the rejected payload's identity without treating it as executable.
+            elif name in CONTEXT_RECALL_ACTIONS | {"query_topology"}:
                 args = {k: v for k, v in args.items() if v is not None}
-                if name == "restore_evidence":
-                    for key in ("before", "after"):
-                        if args.get(key) == 0:
-                            args.pop(key)
             content = args.get("content")
             if name == "finish" and isinstance(content, str) and content.strip():
                 args.pop("content")  # FINISH selects immutable Results.
@@ -289,16 +326,18 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                 for field in ("references", "targets"):
                     if isinstance(args.get(field), list):
                         args[field] = sorted(args[field], key=str)
-        return (name, dumps(args, sort_keys=True)), args
+        return (current_name(name), dumps(args, sort_keys=True)), args
 
     def outcome(event):
         name, result = event["name"], event.get("result")
         fresh = False
         if isinstance(result, dict):
-            if name in {"restore_evidence", "read_cli", "read_network"}:
+            if name in OBSERVATION_READ_ACTIONS | {"read_cli", "read_network"}:
                 fresh = ("text" in result or result.get("raw_delivery") == "ATTACHED"
                          or bool(result.get("physical_reads")))
-                if result.get("material_ref") and (name == "restore_evidence" or
+                if name == "read_observation" and result.get("reused"):
+                    fresh = False
+                if result.get("material_ref") and (name in OBSERVATION_READ_ACTIONS or
                         result.get("raw_delivery") in {"ATTACHED", "ALREADY_VISIBLE"}):
                     result = {key: result.get(key) for key in (
                         "material_ref", "observation_id", "stream", "start_byte", "end_byte",
@@ -311,7 +350,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                     }}
             elif name in TOPOLOGY_WRITE_EVENTS:
                 fresh = structure_changed(result)
-            elif name in {"search_evidence", "query_topology"}:
+            elif name in OBSERVATION_SEARCH_ACTIONS | {"query_topology"}:
                 ignored = {"reused_result", "_selection_version"}
                 result = {k: v for k, v in result.items() if k not in ignored}
         signature = (event["outcome"], event.get("reason_code"), event.get("detail"),
@@ -321,7 +360,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
     # Scan backwards once for the latest distinct actions. A changed result or actual
     # acquisition starts a new series for that key only. Include its first execution.
     counts, latest, stopped = {}, {}, set()
-    tools = {event["name"] for event in history[-1][1]}
+    tools = {current_name(event["name"]) for event in history[-1][1]}
     for offset, (reply, events) in enumerate(reversed(history)):
         calls = reply.get("tool_calls", ())
         if not offset and len(calls) != len(events):
@@ -330,7 +369,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             break
         for i in reversed(range(len(calls))):
             call = calls[i]
-            if offset and call["function"]["name"] not in tools:
+            if offset and current_name(call["function"]["name"]) not in tools:
                 continue
             key, args = identify(call)
             if key[0] == "request" and i < len(events) and events[i].get("request_id"):
@@ -338,7 +377,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                 key = ("request", events[i]["request_id"])
             if key in stopped or offset and key not in latest:
                 continue
-            if i >= len(events) or events[i]["name"] != key[0]:
+            if i >= len(events) or current_name(events[i]["name"]) != key[0]:
                 stopped.add(key)
                 continue
             event = events[i]

@@ -30,23 +30,23 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
             with store.transaction(write=False) as tx:
                 [row] = tx.observations(CASE)
                 saved.append(row)
-            return [("search_evidence", {"observation_ids": [row.observation_id], "query": query})]
+            return [("search_observations", {"observations": [row.observation_id], "query": query})]
         if len(turns) == 3:
             [feedback] = ctx["workbench"]["feedback"]
             outcome = feedback["result"]
-            assert outcome["observation_id"] == saved[0].observation_id
-            assert outcome["matching"] == "literal"
+            assert outcome["observation"] == saved[0].observation_id
+            assert outcome["status"] == "OK"
+            assert not {"observation_id", "match_locations", "scanned_range", "blob_digest"} & outcome.keys()
             assert "not a citation or absence" in outcome["meaning"]
             assert "text" not in outcome and "material_ref" not in outcome
             if query in MARKER:
-                [hit] = outcome["match_locations"]
-                start = MARKER.index(query)
-                assert hit["match_range"] == [start, start + len(query)]
-                assert hit["restore"]["line"] == 1
+                [hit] = outcome["matches"]
+                assert hit["line"] == 1
+                assert hit["read"] == {"observation": saved[0].observation_id, "lines": [1, 2]}
             else:
-                assert not outcome["match_locations"]
-            return [("search_evidence", {
-                "observation_ids": [saved[0].observation_id], "query": query,
+                assert not outcome["matches"]
+            return [("search_observations", {
+                "observations": [saved[0].observation_id], "query": query,
                 "cursor": "0.0." + "a" * 32,
             })]
         if len(turns) == 4:
@@ -77,6 +77,13 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
         pointer = turns[2]["workbench"]["feedback"][0]
         assert "blob_digest" not in pointer["result"]
         page = tx.actions(CASE, pointer["turn"])[pointer["ordinal"]]["result"]
+        assert page["matching"] == "literal" and page["observation_id"] == saved[0].observation_id
+        if query in MARKER:
+            [location] = page["match_locations"]
+            start = MARKER.index(query)
+            assert location["match_range"] == [start, start + len(query)]
+        else:
+            assert page["match_locations"] == []
         assert search_locator_current(tx, CASE, page)
         tx.record(CASE, kind="runtime_epochs", config_epoch="other-deployment", state_epoch=None)
         assert not search_locator_current(tx, CASE, page)

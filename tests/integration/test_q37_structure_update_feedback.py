@@ -20,8 +20,11 @@ async def test_real_capture_mixed_assertions_preserve_only_independent_facts(tmp
             return response(read(RIB), read(BRIEF))
         if n == 2:
             return response(*[
-                ("restore_evidence", {"observation_id": step["result"]["observation_id"]})
-                for step in feedback_from_wire(ctx, body)
+                ("read_observation", {
+                    "observation": step["result"]["observation_id"],
+                    "byte_range": [0, len(replay.captures[command])],
+                })
+                for step, command in zip(feedback_from_wire(ctx, body), (RIB, BRIEF), strict=True)
             ])
         if n == 3:
             rib, address = [step["result"]["material_ref"] for step in feedback_from_wire(ctx, body)]

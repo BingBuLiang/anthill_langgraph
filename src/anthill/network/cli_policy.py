@@ -382,7 +382,7 @@ def cli_admission_issue(
                       if pipe and cmd.casefold() == base.strip().casefold()), None)
         reason = (
             f"The filtered command is unavailable on {exc.device}. The catalog lists '{wider}' "
-            "without the filter. You can locate captured text with search_evidence when available."
+            "without the filter. You can locate captured text with search_observations when available."
             if wider else f"Choose an exact command listed for {exc.device}."
         )
     return {

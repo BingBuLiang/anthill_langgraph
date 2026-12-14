@@ -4,6 +4,7 @@ from hashlib import sha256
 from json import dumps
 
 from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.proposals import CONTEXT_RECALL_ACTIONS
 from anthill.contracts.errors import PermissionDenied
 from anthill.agents.inspection import RecallTarget
 from anthill.evidence.observation_records import ObservationRecord
@@ -106,7 +107,7 @@ def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, messa
     if selection.cursor is not None:
         issued = any(isinstance(result := item.get("result"), dict)
                      and result.get("next_cursor") == selection.cursor
-                     for _, batch in history for item in batch if item["name"] == "recall")
+                     for _, batch in history for item in batch if item["name"] in CONTEXT_RECALL_ACTIONS)
         if issued:
             offset = next((i for i in range(1, len(rows)) if cursor(i) == selection.cursor), 0)
         if not offset:
@@ -127,7 +128,7 @@ def observation_card(row: ObservationRecord, epochs: ContextEpochs, *, has_captu
         "epoch_match": "CURRENT" if all(
             row.payload.get(key) == value for key, value in epochs.model_dump().items()
         ) else "HISTORICAL",
-        **({"capture_ref": ref, "restore_with": "restore_evidence"}
+        **({"capture_ref": ref, "restore_with": "read_observation"}
            if has_capture
            else {}),
     }

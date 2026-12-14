@@ -8,7 +8,7 @@ from archive_fixture import archive_case
 from pydantic import ValidationError
 
 from anthill.contracts.errors import PermissionDenied
-from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
+from anthill.evidence.proposals import ReadObservation, SearchObservations
 from anthill.host.decision_sources import material_delivered
 from anthill.host.executor import validate_runtime_input
 from anthill.host.resources import BudgetResource as Budget
@@ -23,7 +23,7 @@ def replace_observation(store, observation):
                    (observation.model_dump_json(), observation.case_id, observation.observation_id))
 
 
-@pytest.mark.parametrize("name", ["restore_evidence", "search_evidence"])
+@pytest.mark.parametrize("name", ["read_observation", "search_observations"])
 @pytest.mark.parametrize("why", ["forbidden", "missing", "foreign", "uncommitted", "denied_device",
                                  "scope", "epoch", "invalidated", "stderr", "quota", "scan"])
 async def test_access_rejection_precedes_capture_read(tmp_path, name, why):
@@ -40,7 +40,7 @@ async def test_access_rejection_precedes_capture_read(tmp_path, name, why):
         with store.transaction() as tx:
             tx.mark_evidence_invalid(CASE, "ev:obs:1:raw-cli", "withdrawn")
     event = await call(name, **({"stream": "stderr"} if why == "stderr" else {}),
-                       **({"query": "beta"} if name == "search_evidence" else {}))
+                       **({"query": "beta"} if name == "search_observations" else {}))
     assert event["outcome"] == "REJECTED", event
     if why in quotas:
         expected = "BUDGET_EXHAUSTED"
@@ -50,7 +50,7 @@ async def test_access_rejection_precedes_capture_read(tmp_path, name, why):
         expected = "ARCHIVE_TEXT_DISABLED"
     elif why in {"epoch", "invalidated"}:
         expected = "ARCHIVE_SOURCE_STALE"
-    elif why == "denied_device" and name == "search_evidence":
+    elif why == "denied_device" and name == "search_observations":
         expected = "POLICY_DENIED"
     else:
         expected = "ARCHIVE_SOURCE_UNAVAILABLE"
@@ -63,7 +63,7 @@ async def test_access_rejection_precedes_capture_read(tmp_path, name, why):
         assert "alpha beta" not in json.dumps(tx.diagnosis_events(CASE))
 
 
-@pytest.mark.parametrize("name", ["restore_evidence", "search_evidence"])
+@pytest.mark.parametrize("name", ["read_observation", "search_observations"])
 @pytest.mark.parametrize("change", ["epoch", "invalidate", "replace", "command"])
 async def test_detached_result_must_still_match_at_commit(tmp_path, name, change):
     store = SQLiteDomainStore(tmp_path / "detached.db")
@@ -81,10 +81,11 @@ async def test_detached_result_must_still_match_at_commit(tmp_path, name, change
             field = "state_epoch" if change == "epoch" else "command"
             replace_observation(store, row.model_copy(update={"payload": {**row.payload, field: "changed"}}))
 
-    args = {"query": "not-found"} if name == "search_evidence" else {}
+    args = {"query": "not-found"} if name == "search_observations" else {}
     event = await call(name, pause=change_source, **args)
     assert event["result"]["status"] == "ARCHIVE_SOURCE_STALE", event
     assert "alpha beta" not in str(event) and "match_locations" not in event["result"]
+    assert "matches" not in event["result"]
     with store.transaction(write=False) as tx:
         assert not tx.spans(CASE) and not material_delivered(tx, CASE, actor)
         ledger = tx.budget(CASE)[1]
@@ -93,12 +94,12 @@ async def test_detached_result_must_still_match_at_commit(tmp_path, name, change
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-@pytest.mark.parametrize("name", ["restore_evidence", "search_evidence"])
+@pytest.mark.parametrize("name", ["read_observation", "search_observations"])
 async def test_wire_rechecks_revoked_observation_authority(tmp_path, enabled, name):
     store = SQLiteDomainStore(tmp_path / "wire.db")
     record, call, context, actor, hooks = archive_case(store, enabled=enabled)
     record()
-    await call(name, **({"query": "beta"} if name == "search_evidence" else {}))
+    await call(name, **({"query": "beta"} if name == "search_observations" else {}))
     prepared = context()
     assert prepared["workbench"]["feedback"][0]["name"] == name
 
@@ -113,17 +114,18 @@ async def test_wire_rechecks_revoked_observation_authority(tmp_path, enabled, na
         validate()
     current = context()
     assert "alpha beta" not in str(current) and "match_locations" not in str(current)
+    assert '"matches"' not in str(current["workbench"]["native_history"])
     with store.transaction(write=False) as tx:
         assert not material_delivered(tx, CASE, actor)
 
 
 @pytest.mark.parametrize("field", ["case_id", "digest", "path", "actor", "blob_digest", "receipt_id",
                                    "material_ref", "slice_digest", "retained_by", "capture_complete"])
-@pytest.mark.parametrize("model", [ReadEvidenceAction, SearchEvidenceAction])
+@pytest.mark.parametrize("model", [ReadObservation, SearchObservations])
 def test_evidence_action_schema_has_no_agent_authority_fields(field, model):
-    request = {"observation_id": "obs:1", "byte_range": [0, 1]}
-    if model is SearchEvidenceAction:
-        request = {"observation_ids": ["obs:1"], "query": "hit"}
+    request = {"observation": "obs:1", "byte_range": [0, 1]}
+    if model is SearchObservations:
+        request = {"observations": ["obs:1"], "query": "hit"}
     model.model_validate(request)
     with pytest.raises(ValidationError, match="extra_forbidden"):
         model.model_validate({**request, field: "fake"})

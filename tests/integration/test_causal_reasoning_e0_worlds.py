@@ -97,7 +97,10 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
         return "read_cli", {"device": EDGE, "command": command, "purpose": "Read the local sample."}
 
     def restore(observation):
-        return "restore_evidence", {"observation_id": observation.observation_id}
+        [capture] = [ref for ref in observation.raw_output_refs if ref.stream == "stdout"]
+        return "read_observation", {
+            "observation": observation.observation_id, "byte_range": [0, capture.captured_bytes],
+        }
 
     def respond(ctx):
         nonlocal target, review, rib_source

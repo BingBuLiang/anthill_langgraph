@@ -59,7 +59,7 @@ async def test_raw_budget_preserves_large_archive_and_limits_delivery(tmp_path, 
         quotas={Budget.MODEL_RAW_BYTES: CEILING},
     )
     assert turns[SCOPING] == 3
-    assert [e["outcome"] for e in records(store, "restore_evidence")] == (
+    assert [e["outcome"] for e in records(store, "read_observation")] == (
         ["EXECUTED"] * 12 + ["REJECTED"]
     )
     with store.transaction(write=False) as tx:

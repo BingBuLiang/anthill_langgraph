@@ -44,7 +44,7 @@ def historical_messages(wire):
 
 
 def recall(ref, kind="message"):
-    return "recall", {"ref": ref}
+    return "recall_context", {"ref": ref}
 
 
 @pytest.mark.parametrize("workbench", [False, True])
@@ -113,7 +113,7 @@ async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monke
                 m["message_id"] for m in messages
             ]
         assert all("messages" not in e.get("result", {}) for e in tx.diagnosis_events(CASE)
-                   if e.get("name") == "recall")
+                   if e.get("name") == "recall_context")
 
 
 def copy_history_fixture(source, db):

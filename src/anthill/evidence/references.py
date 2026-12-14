@@ -17,7 +17,7 @@ _GUIDANCE = {
     "SOURCE_UNAVAILABLE": "Retrieve a successful observation from an authorized source.",
     "WRONG_SOURCE": "Read configuration on the anchored device and cite that evidence.",
     "DEVICE_MISMATCH": "Use configuration evidence from the device named in this anchor.",
-    "NOT_DELIVERED": "Use inspect_evidence for a fact or restore_evidence for archived text before citing it.",
+    "NOT_DELIVERED": "Use inspect_evidence for a fact or read_observation for archived text before citing it.",
     "STALE": "Obtain current evidence or reassess using current dependencies.",
     "NO_DIRECTIONAL_BASIS": (
         "Use this Topology reference as a neutral GROUNDS source. For SUPPORTS or REFUTES, "

@@ -195,8 +195,8 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
 
     async def mock(request):
         wires.append(json.loads(request.content))
-        name, args = ("restore_evidence", {
-            "observation_id": observation.observation_id, "byte_range": [0, len(data)],
+        name, args = ("read_observation", {
+            "observation": observation.observation_id, "byte_range": [0, len(data)],
         }) if len(wires) == 1 else ("wait", {})
         return httpx.Response(200, json={
             "id": "completion", "created": 0, "model": "offline", "object": "chat.completion",
@@ -221,7 +221,7 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
     assert outcome["reason_code"] == "GLOBAL_QUIESCENCE"
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         rows = tx.diagnosis_events(CASE)
-        [restore] = [event for event in rows if event.get("name") == "restore_evidence"
+        [restore] = [event for event in rows if event.get("name") == "read_observation"
                      and event["kind"] == "action"]
         [receipt] = [json.loads(row["content"]) for row in wires[1]["messages"] if row["role"] == "tool"]
         assert receipt["outcome"] == restore["outcome"]

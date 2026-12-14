@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 # Only typed reference slots cross the boundary. Never substitute within strings.
 _FIELDS = frozenset("""
-    evidence sources source_ref source_refs observation_id observation_ids observation_refs
+    evidence sources source_ref source_refs observation observation_id observations observation_ids observation_refs
     capture_ref source_captures evidence_id evidence_ref evidence_refs span_ref span_refs
     basis basis_refs grounds keep_refs reference_cues supporting_evidence_refs
     receipt_id window_source_refs
@@ -23,7 +23,7 @@ _FEEDBACK = _DISPLAY | {"reference", "invalid_refs"}
 _OPAQUE = {"fact", "attributes", "identity", "scope", "configuration", "metadata"}
 _SHORT = re.compile(r"[Ee]([0-9]+)")
 _LONG = re.compile(r"(?:ev|obs|span|receipt):[A-Za-z0-9_./:@-]+")
-_HINTS = {"source_ref", "evidence_ref", "evidence_id", "span_ref", "observation_id"}
+_HINTS = {"source_ref", "evidence_ref", "evidence_id", "span_ref", "observation_id", "observation", "observations", "observation_ids"}
 
 
 def short_name(value: str) -> str | None:

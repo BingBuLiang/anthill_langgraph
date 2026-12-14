@@ -63,7 +63,7 @@ async def test_general_must_receive_its_own_archive_window_for_citation(
     )
     [proposal] = records(store, "propose_hypotheses")
     assert proposal["outcome"] == ("EXECUTED" if restore_again else "REJECTED")
-    receipts = records(store, "restore_evidence")
+    receipts = records(store, "read_observation")
     assert len(receipts) == 1 + restore_again
     assert len({receipt["actor"] for receipt in receipts}) == len(receipts)
     with store.transaction(write=False) as tx:

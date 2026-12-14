@@ -32,6 +32,8 @@ class RawOutputWindow:
     start_line: int | None = None
     observation_id: str | None = None
     ref: RawOutputRef | None = None
+    selection_end_byte: int | None = None
+    next_window_end_byte: int | None = None
 
     @property
     def end_byte(self) -> int:
@@ -360,7 +362,16 @@ class RawOutputStore:
         # Prefer the requested line when preceding context alone would fill the window.
         if center - start >= MAX_WINDOW_BYTES:
             start, first = center, line
-        return RawOutputWindow(start, data[start:min(end, start + MAX_WINDOW_BYTES)], size, first)
+        stop = min(end, start + MAX_WINDOW_BYTES)
+        following = None
+        if stop < end:
+            # The first window may end inside a UTF-8 character. Allow up to
+            # three bytes of overlap when computing the next bounded interval.
+            following = min(end, stop + MAX_WINDOW_BYTES - 3)
+            while following > stop and following < size and data[following] & 0xC0 == 0x80:
+                following -= 1
+        return RawOutputWindow(start, data[start:stop], size, first,
+                               selection_end_byte=end, next_window_end_byte=following)
 
     def search(
         self, digest: str, size: int, needle: bytes, start: int, end: int, *,

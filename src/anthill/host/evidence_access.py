@@ -7,6 +7,11 @@ from uuid import uuid4
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.capture import capture_within_projection
 from anthill.evidence.epochs import current_epochs
+from pydantic import ValidationError
+
+from anthill.evidence.proposals import (
+    OBSERVATION_SEARCH_ACTIONS, SearchObservations, compile_search_observations,
+)
 from anthill.evidence.requests import SearchEvidenceAction
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.host.resources import BudgetResource
@@ -53,7 +58,7 @@ def prepare_archive_search(tx, case_id, actor, selection, *, store, allow_text, 
         if not (index < len(captures) and selection.cursor == cursor(index, offset)
                 and any(event.get("result", {}).get("next_cursor") == selection.cursor
                         for _, events in tx.history(case_id, actor)
-                        for event in events if event.get("name") == "search_evidence"
+                        for event in events if event.get("name") in OBSERVATION_SEARCH_ACTIONS
                         and isinstance(event.get("result"), dict))):
             raise PermissionDenied("ARCHIVE_CURSOR_INVALID")
     ref, oid = captures[index], selection.observation_ids[index]
@@ -74,13 +79,18 @@ def prepare_archive_search(tx, case_id, actor, selection, *, store, allow_text, 
         for item in actions:
             result = item.get("result")
             ordinal = item["ordinal"]
-            if (item["name"] != "search_evidence" or not isinstance(result, dict)
+            if (item["name"] not in OBSERVATION_SEARCH_ACTIONS or not isinstance(result, dict)
                     or [item["turn"], ordinal] not in acknowledged
                     or "archive_revision" not in result):
                 continue
             submitted = reply["tool_calls"][ordinal]["function"]["arguments"]
-            if (SearchEvidenceAction.model_validate_json(submitted) == selection
-                    and search_locator_current(tx, case_id, result)):
+            try:
+                previous = (compile_search_observations(SearchObservations.model_validate_json(submitted))
+                            if item["name"] == "search_observations"
+                            else SearchEvidenceAction.model_validate_json(submitted))
+            except ValidationError:
+                continue
+            if previous == selection and search_locator_current(tx, case_id, result):
                 cached = result
                 break
     quotas = {BudgetResource.EVIDENCE_ACCESS: 1}
