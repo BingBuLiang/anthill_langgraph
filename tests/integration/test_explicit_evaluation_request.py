@@ -41,7 +41,7 @@ async def test_same_target_reviews_bind_and_close_only_the_named_request(
                 append_observation(store)
                 return [
                     (
-                        "propose_hypotheses",
+                        "record_hypotheses",
                         {
                             "hypotheses": [
                                 {
@@ -170,7 +170,7 @@ async def test_one_report_distinct_targets_and_long_reason(tmp_path, monkeypatch
                 append_observation(store)
                 return [
                     (
-                        "propose_hypotheses",
+                        "record_hypotheses",
                         {
                             "hypotheses": [
                                 {
@@ -299,7 +299,7 @@ async def test_request_background_and_assignment_are_distinct_on_wire(
                 append_observation(store)
                 return [
                     (
-                        "propose_hypotheses",
+                        "record_hypotheses",
                         {
                             "hypotheses": [
                                 {
@@ -317,13 +317,13 @@ async def test_request_background_and_assignment_are_distinct_on_wire(
                 hypotheses.extend(feedback[0]["result"]["hypotheses"])
                 return [
                     (
-                        "submit_claims",
+                        "record_claims",
                         {
                             "claims": [
                                 {
-                                    "ref": "local:state",
+                                    "name": "state",
                                     "statement": "The state is closed.",
-                                    "basis_refs": [FACT],
+                                    "sources": [FACT],
                                 }
                             ]
                         },
@@ -448,7 +448,7 @@ async def test_withheld_assignment_cannot_borrow_background_delivery(tmp_path, m
         feedback = feedback_from_wire(ctx, wires[-1])
         if actor == GDA:
             if n == 1:
-                return [("propose_hypotheses", {"hypotheses": [{
+                return [("record_hypotheses", {"hypotheses": [{
                     "mechanism": "An unavailable gate blocks entry.",
                     "rationale": "Check its state.", "fault_targets": ["EXAMPLE"],
                 }]})]

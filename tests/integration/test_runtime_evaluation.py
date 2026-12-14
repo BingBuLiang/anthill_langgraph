@@ -310,7 +310,7 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                             "fault_targets": ["EXAMPLE"],
                         }
                     )
-                return [("propose_hypotheses", {"hypotheses": hypotheses}), INSPECT]
+                return [("record_hypotheses", {"hypotheses": hypotheses}), INSPECT]
             if n == 2:
                 assert feedback[0]["outcome"] == feedback[1]["outcome"] == "EXECUTED", feedback
                 targets.extend(feedback[0]["result"]["hypotheses"])

@@ -35,7 +35,7 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_review_gue
         if role == GDA:
             if n == 1:
                 append_observation(store)
-                return [("propose_hypotheses", {"hypotheses": [{
+                return [("record_hypotheses", {"hypotheses": [{
                     "mechanism": "A closed state prevents the recorded operation.",
                     "rationale": "The observed state gate can prevent the write.",
                     "fault_targets": ["EXAMPLE"],

@@ -16,7 +16,7 @@ async def test_native_batch_keeps_candidate_when_sibling_ref_is_invalid(tmp_path
         if len(turns) == 1:
             return [
                 ("inspect_evidence", {"ref": PRIVATE}),
-                ("propose_hypotheses", {"hypotheses": [{
+                ("record_hypotheses", {"hypotheses": [{
                     "mechanism": "There may be a local impediment.",
                     "rationale": "This candidate has not been verified.",
                     "fault_targets": ["EXAMPLE"],

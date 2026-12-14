@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
 
-from anthill.agents.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
+from anthill.reasoning.proposals import RecordClaims, RecordHypotheses, ReviseHypothesis
 from anthill.agents.general_diagnosis.terminal import TerminalAction
 from anthill.agents.inspection import InspectEvidenceAction, RecallEvidenceAction
 from anthill.agents.reads import CliReadProposal, DiagnosisReadProposal, ListCommands, SkillLoadProposal
@@ -19,7 +19,7 @@ from anthill.evidence.capture import capture_within_projection
 from anthill.host.budget import reservation_key
 from anthill.host.history import (
     delivered_messages, delivered_requests, material_delivered, raw_span_visible, read,
-    source_only_refs,
+    source_only_refs, COGNITION_WRITE_EVENTS,
 )
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.excerpts import EvidenceSpan
@@ -421,7 +421,7 @@ def runtime_hooks(
                 refs.add(result["material_ref"])
             if event["name"] == "query_topology" and isinstance(result, dict):
                 refs.update(topology_pins[key] for key in topology_rows(result) if key in topology_pins)
-            if event["name"] in {"propose_hypotheses", "revise_hypothesis", "submit_claims"} and isinstance(result, dict):
+            if event["name"] in COGNITION_WRITE_EVENTS and isinstance(result, dict):
                 refs.update(pin for key in ("claims", "hypotheses") for pin in result.get(key, ()))
         # Source citations explain provenance. Seeing one in the graph or a report
         # does not grant a new receipt for its underlying text.
@@ -1170,17 +1170,19 @@ def runtime_hooks(
             "query_topology", Query, query_structure,
             "Find previously recorded network objects and relationships using filters. No match does not prove absence.",
         )),
-        ("propose_hypotheses", _tool(
-            "propose_hypotheses", ProposeHypotheses, write_cognition,
-            "Register distinct candidate mechanisms and any available grounds.",
+        ("record_hypotheses", _tool(
+            "record_hypotheses", RecordHypotheses, write_cognition,
+            "Record plausible fault mechanisms for further investigation. "
+            "A hypothesis is a working explanation, not a final diagnosis.",
         )),
         ("revise_hypothesis", _tool(
             "revise_hypothesis", ReviseHypothesis, write_cognition,
-            "Revise your current hypothesis by version. Supply only changes.",
+            "Revise an existing hypothesis when your understanding changes. Omit unchanged fields.",
         )),
-        ("submit_claims", _tool(
-            "submit_claims", SubmitClaims, write_cognition,
-            "Record claims or relations. Explain support and refutation. Topology provides neutral grounds only.",
+        ("record_claims", _tool(
+            "record_claims", RecordClaims, write_cognition,
+            "Record grounded findings and their relationships to existing claims or hypotheses. "
+            "Use supporting material references. Explicitly identify supporting or refuting relationships when relevant.",
         )),
         ("propose_result", _tool(
             "propose_result", TerminalAction, submit_result,

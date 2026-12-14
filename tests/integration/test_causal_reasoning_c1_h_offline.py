@@ -41,7 +41,7 @@ async def test_persistent_hva_cannot_handoff_or_erase_valid_refutation(
         if role == GDA:
             if n == 1:
                 append_observation(store)
-                return [("propose_hypotheses", {"hypotheses": [{
+                return [("record_hypotheses", {"hypotheses": [{
                     "mechanism": "A closed state prevents the operation.",
                     "rationale": "Compare the state record with the blocked operation.",
                     "fault_targets": ["EXAMPLE"],

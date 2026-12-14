@@ -32,9 +32,12 @@ def stage_cognition(
     bind_version,
     assigned_hypotheses=None,
     citation_receipts=None,
+    inline_claim_sources=None,
 ) -> CognitionCommit:
     """Only the final record_cognition publishes the validated batch to this transaction."""
-    digest = sha256(dumps(data, sort_keys=True).encode()).hexdigest()
+    inline_claim_sources = inline_claim_sources or {}
+    payload = [data, inline_claim_sources] if inline_claim_sources else data
+    digest = sha256(dumps(payload, sort_keys=True).encode()).hexdigest()
     if previous := state.committed(tool_call):
         if previous.producer != producer or previous.request_digest != digest:
             raise ContractViolation("COGNITION_CALL_CONFLICT")
@@ -48,7 +51,7 @@ def stage_cognition(
     if not any(data.get(k) for k in ("claims", "hypotheses", "relations")):
         raise ContractViolation("EMPTY_COGNITION")
     aliases, edits, grounds, relations = {}, {}, [], {}
-    new_aliases, explanations = {}, {}
+    new_aliases, explanations, proposed_claims = {}, {}, []
     current_hypotheses = {ref: state.hypothesis(ref) for ref in state.hypothesis_refs} if data.get("hypotheses") else {}
     for kind, group in (("claim", "claims"), ("hyp", "hypotheses")):
         for i, item in enumerate(data.get(group, ())):
@@ -63,7 +66,10 @@ def stage_cognition(
             exact_reuse = False
             if raw is None or raw.startswith("local:"):
                 if raw is not None and (raw in aliases or not fullmatch(r"local:[A-Za-z0-9_][A-Za-z0-9_.-]{0,57}", raw)):
-                    raise ReferenceIssue("COGNITION_REF", "WRONG_TYPE", path + ".ref", raw)
+                    raise ReferenceIssue(
+                        "COGNITION_REF", "WRONG_TYPE", path + ".ref", raw,
+                        guidance="Use a unique name for each Claim in the same batch." if raw in aliases else None,
+                    )
                 if kind == "hyp":
                     # Only current, same-producer hypotheses can match, using exact structured fields.
                     desired = item.get("mechanism"), tuple(sorted(set(item.get("fault_targets", ()))))
@@ -96,7 +102,10 @@ def stage_cognition(
                     raw, path + ".ref", old.version, "CLAIM" if kind == "claim" else "HYPOTHESIS"
                 )
                 if old.producer != producer:
-                    raise ContractViolation("COGNITION_EDIT_FORBIDDEN")
+                    raise ReferenceIssue(
+                        "COGNITION_EDIT", "FORBIDDEN", path + ".ref", raw,
+                        guidance="Revise only a current claim or hypothesis that you produced.",
+                    )
             if ref in edits and not exact_reuse:
                 raise ContractViolation("DUPLICATE_PROPOSITION")
             if kind == "claim":
@@ -135,6 +144,8 @@ def stage_cognition(
                 if item.get("rationale"):
                     explanations[ref] = item["rationale"]
             edits[ref] = obj
+            if kind == "claim":
+                proposed_claims.append(BoundRef(ref=ref, version=obj.version))
             for j, source in enumerate(item.get("basis_refs", ())):
                 grounds.append(
                     (source, BoundRef(ref=ref, version=obj.version), f"{path}.basis_refs[{j}]")
@@ -161,8 +172,8 @@ def stage_cognition(
             )
         return BoundRef(ref=ref, version=obj.version)
 
-    def link(raw, target, field, kind: RelationKind = "GROUNDS", reason=None):
-        src = pin(raw, field, source=True)
+    def link(raw, target, field, kind: RelationKind = "GROUNDS", reason=None, *, inline=None):
+        src = inline if inline is not None else pin(raw, field, source=True)
         if kind != "GROUNDS":
             if not reason or not reason.strip():
                 raise ContractViolation("RELATION_REASON_REQUIRED")
@@ -187,12 +198,21 @@ def stage_cognition(
         if item.keys() - {"source_ref", "target_ref", "relation", "reason"}:
             raise ContractViolation("RESERVED_RELATION_FIELD")
         path = f"relations[{i}]"
+        inline = None
+        if i in inline_claim_sources:
+            index = inline_claim_sources[i]
+            if (type(index) is not int or not 0 <= index < len(proposed_claims)
+                    or data["claims"][index].get("ref") != item["source_ref"]
+                    or item["relation"] not in {"SUPPORTS", "REFUTES"}):
+                raise ContractViolation("INVALID_INLINE_COGNITION_SOURCE")
+            inline = proposed_claims[index]  # Its original edit already passed ownership and version checks.
         link(
             item["source_ref"],
             pin(item["target_ref"], path + ".target_ref"),
             path + ".source_ref",
             item["relation"],
             item.get("reason"),
+            inline=inline,
         )
     commit = CognitionCommit(
         case_id=state.case_id,

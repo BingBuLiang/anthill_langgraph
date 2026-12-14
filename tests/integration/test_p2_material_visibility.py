@@ -154,8 +154,8 @@ async def test_case_without_workbench_preserves_native_history_and_scoped_delive
             repeated = feedback[0]["result"]
             assert repeated["status"] == "ALREADY_VISIBLE" and "text" not in repeated
             assert repeated["material_ref"] == pins[0] and json.dumps(calls[-1]).count(MARKER) == 1
-            return [("submit_claims", {"claims": [{
-                "ref": "local:c", "statement": "Report available.", "basis_refs": pins,
+            return [("record_claims", {"claims": [{
+                "name": "c", "statement": "Report available.", "sources": pins,
             }]})]
         if n == 4:
             pins.append(feedback[0]["result"]["claims"][0])

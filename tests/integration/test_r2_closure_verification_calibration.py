@@ -32,16 +32,16 @@ async def test_claim_review_is_valid_report_but_cannot_support_a_different_hypot
         if role == GDA:
             if n == 1:
                 append_observation(store)
-                return [("propose_hypotheses", {"hypotheses": [{
+                return [("record_hypotheses", {"hypotheses": [{
                     "mechanism": "A closed state prevents the operation.",
                     "rationale": "Check if a state change explains the missing entry.",
                     "fault_targets": ["EXAMPLE"],
                 }]}), INSPECT]
             if n == 2:
                 [refs["hypothesis"]] = feedback[0]["result"]["hypotheses"]
-                return [("submit_claims", {"claims": [{
-                    "ref": "local:state", "statement": "The state record reports a closed state.",
-                    "basis_refs": [FACT],
+                return [("record_claims", {"claims": [{
+                    "name": "state", "statement": "The state record reports a closed state.",
+                    "sources": [FACT],
                 }]})]
             if n == 3:
                 [refs["claim"]] = feedback[0]["result"]["claims"]

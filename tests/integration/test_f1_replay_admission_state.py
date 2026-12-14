@@ -36,11 +36,11 @@ async def test_rejected_span_does_not_commit_domain_delta(tmp_path, monkeypatch)
             }
             return [
                 (
-                    "propose_hypotheses",
+                    "record_hypotheses",
                     {
                         "hypotheses": [
                             ordinary,
-                            ordinary | {"basis_refs": ["span:synthetic-not-committed"]},
+                            ordinary | {"sources": ["span:synthetic-not-committed"]},
                         ]
                     },
                 )

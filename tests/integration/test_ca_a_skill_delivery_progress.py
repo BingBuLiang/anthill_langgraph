@@ -514,17 +514,17 @@ async def test_skill_is_independent_of_cognition_and_cannot_ground_it(tmp_path, 
         if n == 2:
             return [
                 (
-                    "propose_hypotheses",
+                    "record_hypotheses",
                     {
                         "hypotheses": [
-                            {"mechanism": "A route could be missing.", "basis_refs": [pin]}
+                            {"mechanism": "A route could be missing.", "sources": [pin]}
                         ]
                     },
                 )
                 for pin in identifiers
             ]
         if n == 3:
-            return [("propose_hypotheses", {"hypotheses": [{"mechanism": "Candidate cause."}]})]
+            return [("record_hypotheses", {"hypotheses": [{"mechanism": "Candidate cause."}]})]
         if n == 4:
             hyp = ctx["workbench"]["feedback"][0]["result"]["hypotheses"][0]
             return [("revise_hypothesis", {"ref": hyp, "mechanism": "Revised candidate."})]
@@ -542,7 +542,7 @@ async def test_skill_is_independent_of_cognition_and_cannot_ground_it(tmp_path, 
         events = tx.diagnosis_events(CASE)
         assert not tx.evidence(CASE) and not tx.observations(CASE)
         proposals = [
-            e for e in events if e.get("name") in {"propose_hypotheses", "revise_hypothesis"}
+            e for e in events if e.get("name") in {"record_hypotheses", "revise_hypothesis"}
         ]
         assert [e["outcome"] for e in proposals] == ["REJECTED"] * 3 + ["EXECUTED"] * 2
         assert all(

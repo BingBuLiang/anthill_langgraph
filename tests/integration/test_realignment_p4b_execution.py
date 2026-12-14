@@ -94,7 +94,7 @@ async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkey
 
     def respond(ctx):
         items = ctx["workbench"]["feedback"]
-        assert {"read_observation", "read_cli", "propose_hypotheses"} <= menus[-1]
+        assert {"read_observation", "read_cli", "record_hypotheses"} <= menus[-1]
         n = len(menus)
         if n == 1:
             return [READ]

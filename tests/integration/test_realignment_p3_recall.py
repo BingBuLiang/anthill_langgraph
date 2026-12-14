@@ -75,7 +75,7 @@ async def test_recall_keeps_exact_old_hypothesis_without_upgrading_its_text(tmp_
         stage = len(steps)
         feedback = ctx["workbench"]["feedback"]
         if stage == 1:
-            return [("propose_hypotheses", {"hypotheses": [{
+            return [("record_hypotheses", {"hypotheses": [{
                 "mechanism": original, "rationale": "The candidate remains unverified.",
                 "fault_targets": ["EXAMPLE"],
             }]})]
@@ -114,7 +114,7 @@ async def test_scoping_reads_only_delivered_versions_after_handoff(
         feedback = feedback_from_wire(ctx, wires[-1])
         if role == scoping:
             assert {"recall_context", "inform"} <= menus[-1]
-            assert not {"propose_hypotheses", "revise_hypothesis", "submit_claims",
+            assert not {"record_hypotheses", "revise_hypothesis", "record_claims",
                         "evaluate_independently", "propose_result"} & menus[-1]
             if n == 1:
                 append_observation(store)
@@ -153,8 +153,8 @@ async def test_scoping_reads_only_delivered_versions_after_handoff(
                 assert tx.instances(CASE)[scoping]["status"] == "SUSPENDED"
             assert turns[scoping] == 2
         if n == 1:
-            return [PROPOSE, ("submit_claims", {"claims": [
-                {"ref": "local:state", "statement": statement},
+            return [PROPOSE, ("record_claims", {"claims": [
+                {"name": "state", "statement": statement},
             ]})]
         if n == 2:
             [refs["old"]] = feedback[0]["result"]["hypotheses"]

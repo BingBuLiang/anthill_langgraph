@@ -33,13 +33,13 @@ async def test_interrupted_hva_preserves_claim_before_honest_failure(tmp_path, m
             if n == 2:
                 return [
                     (
-                        "submit_claims",
+                        "record_claims",
                         {
                             "claims": [
                                 {
-                                    "ref": "local:proof",
+                                    "name": "proof",
                                     "statement": "The recorded state was closed.",
-                                    "basis_refs": [FACT],
+                                    "sources": [FACT],
                                 }
                             ]
                         },
@@ -54,7 +54,7 @@ async def test_interrupted_hva_preserves_claim_before_honest_failure(tmp_path, m
             append_observation(store)
             return [
                 (
-                    "propose_hypotheses",
+                    "record_hypotheses",
                     {
                         "hypotheses": [
                             {

@@ -63,7 +63,7 @@ async def test_committed_review_is_not_visible_until_actual_confirmed_delivery(
             append_observation(store)
             return [
                 (
-                    "propose_hypotheses",
+                    "record_hypotheses",
                     {
                         "hypotheses": [
                             {

@@ -658,10 +658,10 @@ def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
 
 
 def test_t48_host_commit_delivery_and_replay(authority):
-    from anthill.agents.cognition import SubmitClaims
     from anthill.host.cognition import commit_cognition
     from anthill.host.decision_sources import evidence_source
     from anthill.reasoning.graph import EpistemicState
+    from anthill.reasoning.proposals import RecordClaims
     from anthill.workbench.cognition import cognition_view
 
     store, evidence = authority
@@ -671,8 +671,8 @@ def test_t48_host_commit_delivery_and_replay(authority):
         return f"{row.evidence_id}@{evidence_pin(row)}"
 
     def write(tx, source):
-        action = SubmitClaims.model_validate(
-            dict(claims=[dict(ref="local:c", statement="Closed.", basis_refs=[source])])
+        action = RecordClaims.model_validate(
+            dict(claims=[dict(name="c", statement="Closed.", sources=[source])])
         )
         return commit_cognition(tx, CASE, ROOT, action, material=material, topology_basis=dict)
 

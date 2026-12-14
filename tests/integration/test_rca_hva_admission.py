@@ -60,7 +60,7 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
                 append_observation(store, SECOND)
                 return [
                     (
-                        "propose_hypotheses",
+                        "record_hypotheses",
                         {
                             "hypotheses": [
                                 {

@@ -63,7 +63,7 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
             return [
                 read(device="FOREIGN"),
                 (
-                    "propose_hypotheses",
+                    "record_hypotheses",
                     {
                         "hypotheses": [
                             {

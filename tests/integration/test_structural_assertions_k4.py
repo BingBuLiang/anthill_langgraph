@@ -188,14 +188,14 @@ async def test_handoff_transfers_task_not_sender_capture_receipts(tmp_path, monk
             assert context["events"][0]["message"]["references"] == [pin]
             assert pin not in context["workbench"]["material_refs"]
             assert not context["workbench"]["feedback"]
-            return [("submit_claims", {"claims": [{
-                "ref": "local:guess", "statement": "The fixture claims a link.",
-                "basis_refs": [pin],
+            return [("record_claims", {"claims": [{
+                "name": "guess", "statement": "The fixture claims a link.",
+                "sources": [pin],
             }]})]
         return [WAIT]
 
     await structural_case(store, monkeypatch, respond)
-    [denied] = records(store, "submit_claims")
+    [denied] = records(store, "record_claims")
     assert denied["outcome"] == "REJECTED"
     assert not graph(store).edges
 

@@ -46,15 +46,29 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
     for n in range(1, 39):
         reply = json.loads((archive / f"sdk/{n:04d}-response.json").read_bytes())["body"]
         batches.append(reply["choices"][0]["message"]["tool_calls"])
-    # Translate the frozen wire format only in this in-memory replay.
-    for batch in batches:
-        for item in batch:
-            func = item["function"]
-            if func["name"] == "propose_hypotheses":
-                data = json.loads(func["arguments"])
-                for hyp in data.get("hypotheses", []):
-                    hyp.pop("ref", None)
-                func["arguments"] = json.dumps(data)
+    # Only calls 30, 31 and 38 carry archived cognition inputs. Preserve the
+    # original targets, including the unresolved cross-call local reference.
+    hypothesis, first_claims = batches[29]
+    func = hypothesis["function"]
+    assert func["name"] == "propose_hypotheses"
+    data = json.loads(func["arguments"])
+    [hyp] = data["hypotheses"]
+    local_target = hyp.pop("ref")
+    hyp["sources"] = hyp.pop("basis_refs")
+    func.update(name="record_hypotheses", arguments=json.dumps(data))
+    for item in (first_claims, batches[30][0], batches[37][0]):
+        func = item["function"]
+        assert func["name"] == "submit_claims"
+        data = json.loads(func["arguments"])
+        if item is first_claims:
+            assert {edge["target_ref"] for edge in data["relations"]} == {local_target}
+        for claim in data["claims"]:
+            claim["name"] = claim.pop("ref").removeprefix("local:")
+            claim["sources"] = claim.pop("basis_refs")
+        for edge in data["relations"]:
+            edge["source"] = edge.pop("source_ref")
+            edge["target"] = edge.pop("target_ref")
+        func.update(name="record_claims", arguments=json.dumps(data))
     request = batches[30][1]["function"]
     assert request["name"] == "request"
     args = json.loads(request["arguments"])

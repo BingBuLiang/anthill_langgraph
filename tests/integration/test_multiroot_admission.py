@@ -121,7 +121,7 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
             append_observation(store, SECOND)
             return [
                 (
-                    "propose_hypotheses",
+                    "record_hypotheses",
                     {
                         "hypotheses": [
                             {

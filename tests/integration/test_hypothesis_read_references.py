@@ -46,7 +46,7 @@ async def test_read_binding_is_authorized_against_the_actual_actor_and_wire(
         if n == 1:
             return [
                 (
-                    "propose_hypotheses",
+                    "record_hypotheses",
                     {
                         "hypotheses": [
                             {

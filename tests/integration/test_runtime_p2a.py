@@ -7,7 +7,7 @@ from anthill.case.records import CaseStatus
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 PROPOSE = (
-    "propose_hypotheses",
+    "record_hypotheses",
     {
         "hypotheses": [
             {

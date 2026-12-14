@@ -46,19 +46,19 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
             if n == 2:
                 return [
                     (
-                        "submit_claims",
+                        "record_claims",
                         {
                             "claims": [
                                 {
-                                    "ref": "local:premise",
+                                    "name": "premise",
                                     "statement": "The state is closed.",
-                                    "basis_refs": [FACT],
+                                    "sources": [FACT],
                                 }
                             ],
                             "relations": [
                                 {
-                                    "source_ref": "local:premise",
-                                    "target_ref": refs["target"],
+                                    "source": "local:premise",
+                                    "target": refs["target"],
                                     "relation": "SUPPORTS",
                                     "reason": "This evidence is local only.",
                                 }
@@ -88,7 +88,7 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
             append_observation(store)
             return [
                 (
-                    "propose_hypotheses",
+                    "record_hypotheses",
                     {
                         "hypotheses": [
                             {
@@ -219,10 +219,10 @@ async def test_invalid_candidate_target_or_source_does_not_commit(tmp_path, monk
                 item["fault_targets"] = ["FOREIGN"]
             elif invalid == "archive-locator":
                 append_observation(store)
-                item["basis_refs"] = ["sample"]
+                item["sources"] = ["sample"]
             elif invalid == "foreign-span":
-                item["basis_refs"] = ["span:foreign"]
-            return [("propose_hypotheses", {"hypotheses": [item]})]
+                item["sources"] = ["span:foreign"]
+            return [("record_hypotheses", {"hypotheses": [item]})]
         if n == 2:
             assert feedback[0]["outcome"] == "REJECTED", feedback
             assert not any(n["kind"]=="hypothesis" for n in ctx["workbench"]["cognition"]["nodes"])

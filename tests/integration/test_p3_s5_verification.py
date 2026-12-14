@@ -54,7 +54,7 @@ async def test_gda_window_requires_its_own_hva_wire_delivery(tmp_path, monkeypat
             captured_config(store, CONFIG)
             return [
                 (
-                    "propose_hypotheses",
+                    "record_hypotheses",
                     {
                         "hypotheses": [
                             {

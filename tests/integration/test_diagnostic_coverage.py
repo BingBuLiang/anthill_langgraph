@@ -96,7 +96,7 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
         if turn == 1:
             append_observation(store)
             return [
-                ("propose_hypotheses", {"hypotheses": [
+                ("record_hypotheses", {"hypotheses": [
                     {"mechanism": f"Distinct mechanism {i}.", "rationale": "Candidate.",
                      "fault_targets": ["EXAMPLE"]} for i in range(candidate_count)
                 ]}),

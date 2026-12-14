@@ -58,7 +58,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 return [
                     INSPECT,
                     (
-                        "propose_hypotheses",
+                        "record_hypotheses",
                         {
                             "hypotheses": [
                                 {

@@ -104,9 +104,9 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
             return [("request", {"receiver": SCOPING, "content": "Identify interface."}), WAIT]
         if n == 2:
             assert ctx["events"][0]["message"]["references"] == [pins["node"]]
-            return [("propose_hypotheses", {"hypotheses": [{
+            return [("record_hypotheses", {"hypotheses": [{
                 "mechanism": "A closed state on eth0 prevents the operation.",
-                "rationale": "Check state.", "fault_targets": ["EXAMPLE"], "basis_refs": [pins["node"]],
+                "rationale": "Check state.", "fault_targets": ["EXAMPLE"], "sources": [pins["node"]],
             }]}), INSPECT]
         if n == 3:
             [pins["hyp"]] = feedback[0]["result"]["hypotheses"]

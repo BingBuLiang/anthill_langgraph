@@ -1,0 +1,223 @@
+"""Native cognition inputs. Only stage_cognition binds IDs, versions and delivered material."""
+
+from itertools import count
+from re import fullmatch
+from typing import Annotated, Self
+
+from pydantic import Field, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
+from pydantic_core import PydanticCustomError
+
+from anthill.contracts.base import StrictModel
+from anthill.reasoning.records import Ref, RelationKind, Text
+
+_BASIS = "Delivered evidence, spans or grounded claims. Topology is neutral only."
+_DEVICES = "Allowed fault devices only. Describe interfaces in the mechanism."
+_MAX_RELATIONS = 16
+FaultTargets = Annotated[tuple[Ref, ...], Field(max_length=10)]
+
+
+class Direction(StrictModel):
+    target: Ref
+    reason: Text
+
+
+class ClaimProposal(StrictModel):
+    statement: Text
+    sources: tuple[Ref, ...] = Field(default=(), max_length=12, description=_BASIS)
+    supports: tuple[Direction, ...] = Field(default=(), max_length=_MAX_RELATIONS)
+    refutes: tuple[Direction, ...] = Field(default=(), max_length=_MAX_RELATIONS)
+    revise: Ref | None = Field(default=None, pattern=r"^claim:", description="Claim to edit.")
+    name: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,57}$",
+        description="Optional name for local:name references within this batch. Omit on edits.",
+    )
+
+    @model_validator(mode="after")
+    def one_identity(self) -> Self:
+        if self.name is not None and self.revise is not None:
+            raise PydanticCustomError(
+                "diagnosis_name_revision_conflict",
+                "Use name for a new claim or revise for an existing claim, not both.",
+                {"field": "name"},
+            )
+        return self
+
+
+class RelationProposal(StrictModel):
+    source: Ref = Field(description=_BASIS)
+    target: Ref = Field(description="A claim, local:name or in-scope hypothesis.")
+    relation: RelationKind
+    reason: Text | None = Field(default=None, description="Required for SUPPORTS and REFUTES.")
+
+    @model_validator(mode="after")
+    def require_reason(self) -> Self:
+        if self.relation != "GROUNDS" and not self.reason:
+            raise PydanticCustomError(
+                "diagnosis_relation_reason_required",
+                "Explain why this source supports or refutes the target.",
+                {"field": "reason"},
+            )
+        return self
+
+
+class RecordClaims(StrictModel):
+    claims: tuple[ClaimProposal, ...] = Field(default=(), max_length=8)
+    relations: tuple[RelationProposal, ...] = Field(default=(), max_length=_MAX_RELATIONS)
+
+    @model_validator(mode="after")
+    def check_batch(self) -> Self:
+        if not (self.claims or self.relations):
+            raise PydanticCustomError(
+                "diagnosis_empty_cognition", "Supply a claim or a relation.", {"field": "claims"}
+            )
+        total = len(self.relations) + sum(len(c.supports) + len(c.refutes) for c in self.claims)
+        if total > _MAX_RELATIONS:
+            raise PydanticCustomError(
+                "diagnosis_too_many_relations",
+                "Supply at most 16 relations including inline supports and refutes.",
+                {"field": "relations"},
+            )
+        return self
+
+
+class HypothesisProposal(StrictModel):
+    mechanism: Text
+    rationale: Text | None = None
+    fault_targets: FaultTargets = Field(default=(), description=_DEVICES)
+    sources: tuple[Ref, ...] = Field(default=(), max_length=8, description=_BASIS)
+
+
+class RecordHypotheses(StrictModel):
+    hypotheses: tuple[HypothesisProposal, ...] = Field(min_length=1, max_length=8)
+
+
+class ReviseHypothesis(StrictModel):
+    ref: Ref = Field(pattern=r"^hyp:", description="Current hypothesis to edit.")
+    mechanism: Text | SkipJsonSchema[None] = None
+    rationale: Text | SkipJsonSchema[None] = None
+    fault_targets: FaultTargets | SkipJsonSchema[None] = Field(
+        default=None, description=_DEVICES + " Omit to preserve, [] to clear."
+    )
+    sources: tuple[Ref, ...] = Field(default=(), max_length=8, description=_BASIS)
+
+    @field_validator("mechanism", "rationale", "fault_targets")
+    @classmethod
+    def not_null(cls, value):
+        if value is None:
+            raise PydanticCustomError(
+                "diagnosis_null_revision", "Omit unchanged fields instead of supplying null."
+            )
+        return value
+
+    @model_validator(mode="after")
+    def require_edit(self) -> Self:
+        if self.model_fields_set == {"ref"}:
+            raise PydanticCustomError(
+                "diagnosis_empty_revision", "Supply at least one hypothesis edit."
+            )
+        return self
+
+
+Proposal = RecordClaims | RecordHypotheses | ReviseHypothesis
+
+
+def _inline(proposal: RecordClaims):
+    """Explicit relations stay first. Their indices and all nested indices are stable."""
+    for i, claim in enumerate(proposal.claims):
+        for direction in ("supports", "refutes"):
+            for j, link in enumerate(getattr(claim, direction)):
+                yield i, direction, j, link
+
+
+def inline_sources(proposal: Proposal) -> dict[int, int]:
+    """Associate each generated relation with its source edit, never a user-selected index."""
+    if not isinstance(proposal, RecordClaims):
+        return {}
+    return {k: row[0] for k, row in enumerate(_inline(proposal), start=len(proposal.relations))}
+
+
+def _aliases(proposal: RecordClaims):
+    # A typo or guessed local: reference must never resolve to a synthesized alias.
+    taken = {f"local:{c.name}" for c in proposal.claims if c.name}
+    taken.update(ref for c in proposal.claims for ref in c.sources)
+    taken.update(ref for r in proposal.relations for ref in (r.source, r.target))
+    taken.update(link.target for _, _, _, link in _inline(proposal))
+    for number in count():
+        alias = f"local:_claim{number}"
+        if alias not in taken:
+            yield alias
+
+
+def _edit(item: ClaimProposal | HypothesisProposal | ReviseHypothesis) -> dict:
+    row = item.model_dump(
+        mode="json", exclude_unset=True, exclude_none=True,
+        exclude={"name", "revise", "supports", "refutes"},
+    )
+    if "sources" in row:
+        row["basis_refs"] = row.pop("sources")
+    return row
+
+
+def compile_cognition(proposal: Proposal) -> dict:
+    """Translate a validated call without touching the graph or inferring any relations."""
+    if not isinstance(proposal, RecordClaims):
+        rows = proposal.hypotheses if isinstance(proposal, RecordHypotheses) else (proposal,)
+        return {"hypotheses": [_edit(row) for row in rows]}
+
+    claims, relations = [], []
+    aliases = _aliases(proposal)
+    for item in proposal.claims:
+        row = _edit(item)
+        if item.revise:
+            row["ref"] = item.revise
+        elif item.name:
+            row["ref"] = f"local:{item.name}"
+        elif item.supports or item.refutes:
+            row["ref"] = next(aliases)
+        claims.append(row)
+
+    for relation in proposal.relations:
+        edge = relation.model_dump(exclude_none=True)
+        edge["source_ref"] = edge.pop("source")
+        edge["target_ref"] = edge.pop("target")
+        relations.append(edge)
+    for i, direction, _, link in _inline(proposal):
+        relations.append({
+            "source_ref": claims[i]["ref"], "target_ref": link.target,
+            "relation": direction.upper(), "reason": link.reason,
+        })
+    data = {}
+    if "claims" in proposal.model_fields_set:
+        data["claims"] = claims
+    if relations or "relations" in proposal.model_fields_set:
+        data["relations"] = relations
+    return data
+
+
+def proposal_field(proposal: Proposal, field: str, ref: str | None = None) -> str:
+    """Translate a stage_cognition issue back to the selector the agent actually supplied."""
+    field = field.replace(".basis_refs", ".sources")
+    if isinstance(proposal, RecordClaims):
+        if match := fullmatch(r"claims\[(\d+)\]\.ref", field):
+            claim = proposal.claims[int(match[1])]
+            return field.removesuffix("ref") + ("revise" if claim.revise else "name")
+        if match := fullmatch(r"relations\[(\d+)\]\.(\w+)", field):
+            offset = int(match[1]) - len(proposal.relations)
+            if offset < 0:
+                return field.removesuffix("_ref")
+            i, direction, j, _ = list(_inline(proposal))[offset]
+            if match[2] == "source_ref":
+                return f"claims[{i}].revise" if proposal.claims[i].revise else f"claims[{i}]"
+            return f"claims[{i}].{direction}[{j}].{match[2].removesuffix('_ref')}"
+        return field
+
+    if match := fullmatch(r"hypotheses\[(\d+)\]\.fault_targets\[\d+\]", field):
+        row = (proposal if isinstance(proposal, ReviseHypothesis)
+               else proposal.hypotheses[int(match[1])])
+        # The stage checks sorted, distinct device IDs. Report the original list position.
+        if ref and row.fault_targets and ref in row.fault_targets:
+            field = f"hypotheses[{match[1]}].fault_targets[{row.fault_targets.index(ref)}]"
+    if isinstance(proposal, ReviseHypothesis):
+        return field.removeprefix("hypotheses[0].")
+    return field.replace("].ref", "].mechanism")

@@ -43,11 +43,11 @@ async def test_report_rejects_inline_judgments_and_preserves_committed_work(
             return [finish(items)]
         if counts[HVA] == 1:
             prior = (
-                "submit_claims",
+                "record_claims",
                 {
                     "claims": [
                         {
-                            "ref": "local:state",
+                            "name": "state",
                             "statement": "One sample was available.",
                         }
                     ]
@@ -115,12 +115,12 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(
             return [INSPECT]
         if n == 2:
             relation = (
-                "submit_claims",
+                "record_claims",
                 {
                     "relations": [
                         {
-                            "source_ref": FACT,
-                            "target_ref": target,
+                            "source": FACT,
+                            "target": target,
                             "relation": "SUPPORTS",
                             "reason": "This record shows the state.",
                         }

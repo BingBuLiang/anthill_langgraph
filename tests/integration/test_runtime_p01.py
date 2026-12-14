@@ -192,7 +192,7 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
                         {
                             "ref": target,
                             "rationale": f"Independent local status: {item['verdict']}.",
-                            "basis_refs": [FACT],
+                            "sources": [FACT],
                         },
                     )
                 ]
@@ -240,7 +240,7 @@ async def test_dispatched_mechanism_revision_must_still_be_current(tmp_path, mon
         items = ctx["workbench"]["feedback"]
         if not items:
             return [PROPOSE]
-        if items[0]["name"] == "propose_hypotheses":
+        if items[0]["name"] == "record_hypotheses":
             [target] = items[0]["result"]["hypotheses"]
             return [
                 ("revise_hypothesis", {"ref": target, "mechanism": "A different condition."}),

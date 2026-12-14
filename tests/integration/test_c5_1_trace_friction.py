@@ -39,17 +39,23 @@ async def test_q1_fault_target_exclusions_and_unassessed_candidate(tmp_path, mon
         feedback = feedback_from_wire(ctx, body)
         stage = turns[capability]
         exposed = {row["function"]["name"]: row["function"] for row in body["tools"]}
-        assert "propose_hypotheses" in exposed and "verify" not in exposed
+        assert "record_hypotheses" in exposed and "verify" not in exposed
         candidate = {"mechanism": "A local condition may explain the symptom.",
                      "rationale": "A candidate to test, not a conclusion."}
         if stage in (1, 2, 3):
             if stage > 1:
                 [denied] = feedback
                 assert denied["outcome"] == "REJECTED"
-                assert "result" not in denied
+                rejection = denied["result"]
+                assert rejection["status"] == "REJECTED" and rejection["committed"] is False
+                assert "hypotheses" not in rejection
+                [issue] = rejection["errors"]
+                assert issue["field"] == "hypotheses[0].fault_targets[0]"
+                assert issue["allowed_fault_targets"] == ["CORE_SW_01"]
+                assert issue["code"] and issue["guidance"]
                 scopes.append(denied["reason_code"])
             target = ("CORE_SW_01 eth1", "CORE_SW_02", "CORE_SW_01")[stage - 1]
-            return response(("propose_hypotheses", {
+            return response(("record_hypotheses", {
                 "hypotheses": [{**candidate, "fault_targets": [target]}],
             }))
         if stage == 4:

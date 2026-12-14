@@ -111,10 +111,10 @@ async def test_initial_handoff_through_independent_review_and_finish(
                     "reason": "The only interface on this path reports DOWN.",
                     "references": [pin],
                 }]}), WAIT]
-            return [("propose_hypotheses", {"hypotheses": [{
+            return [("record_hypotheses", {"hypotheses": [{
                 "mechanism": "Local interface down prevents egress.",
                 "rationale": "The recorded link state is DOWN.",
-                "fault_targets": ["EXAMPLE"], "basis_refs": [pin],
+                "fault_targets": ["EXAMPLE"], "sources": [pin],
             }]})]
         assert role == GDA
         if n == 3:

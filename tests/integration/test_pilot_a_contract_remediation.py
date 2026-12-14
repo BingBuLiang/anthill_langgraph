@@ -27,13 +27,13 @@ async def test_vertical_ordinary_revision_uses_direct_observation(tmp_path, monk
             [source] = [ref for ref in ctx["workbench"]["material_refs"] if ref.startswith("ev:")]
             return [
                 (
-                    "propose_hypotheses",
+                    "record_hypotheses",
                     {
                         "hypotheses": [
                             {
                                 "mechanism": "A local condition explains the observed state.",
                                 "rationale": "The local record supplies a distinct candidate.",
-                                "basis_refs": [source],
+                                "sources": [source],
                                 "fault_targets": ["EXAMPLE"],
                             }
                         ]

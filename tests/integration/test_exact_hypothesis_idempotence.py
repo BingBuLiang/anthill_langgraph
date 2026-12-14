@@ -16,7 +16,7 @@ async def test_identical_hypothesis_is_idempotent_across_independent_turns(tmp_p
     revised = "The static route selects the wrong next hop."
 
     def propose(text):
-        return "propose_hypotheses", {"hypotheses": [{
+        return "record_hypotheses", {"hypotheses": [{
             "mechanism": text, "fault_targets": ["EXAMPLE"],
         }]}
 
@@ -29,7 +29,7 @@ async def test_identical_hypothesis_is_idempotent_across_independent_turns(tmp_p
             assert action["outcome"] == "EXECUTED", action
             [version] = action["result"]["hypotheses"]
             versions.append(version)
-            assert (action["result"].get("status") == "UNCHANGED") == (n in (3, 6))
+            assert action["result"]["status"] == ("UNCHANGED" if n in (3, 6) else "RECORDED")
         if n == 2:
             return [propose(mechanism)]
         if n == 3:
@@ -48,7 +48,10 @@ async def test_identical_hypothesis_is_idempotent_across_independent_turns(tmp_p
     await diagnose(store, monkeypatch, respond, submitted=wires, workbench_enabled=workbench)
     assert len(versions) == 5
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-        state = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE))
+        events = tx.diagnosis_events(CASE)
+        changes = [e["changed"] for e in events if e["kind"] == "cognition_committed"]
+        assert changes == [True, False, True, True, False]
+        state = EpistemicState.from_events(CASE, events)
         first, other = (version.split("@")[0] for version in (versions[0], versions[2]))
         assert set(state.hypothesis_refs) == {first, other}
         assert state.hypothesis_at(first, 1).mechanism == mechanism

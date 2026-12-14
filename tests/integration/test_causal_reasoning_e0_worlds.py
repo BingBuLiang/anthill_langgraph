@@ -148,7 +148,7 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
             return [
                 read(RIB),
                 (
-                    "propose_hypotheses",
+                    "record_hypotheses",
                     {
                         "hypotheses": [
                             {

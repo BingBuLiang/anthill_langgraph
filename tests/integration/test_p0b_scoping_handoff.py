@@ -46,10 +46,10 @@ async def test_general_must_receive_its_own_archive_window_for_citation(
             if restore_again:
                 return [restore(saved["source"])]
         if turn == 1 + restore_again:
-            return [("propose_hypotheses", {"hypotheses": [{
+            return [("record_hypotheses", {"hypotheses": [{
                 "mechanism": "Missing local entry limits processing.",
                 "rationale": "The independently restored capture reports the missing entry.",
-                "fault_targets": ["EXAMPLE"], "basis_refs": [saved["pin"]],
+                "fault_targets": ["EXAMPLE"], "sources": [saved["pin"]],
             }]})]
         return [WAIT]
 
@@ -61,7 +61,7 @@ async def test_general_must_receive_its_own_archive_window_for_citation(
         store, monkeypatch, respond, root=SCOPING,
         environment=StructuralEnvironment(), allow_model_raw_output=True, host_policy=policy,
     )
-    [proposal] = records(store, "propose_hypotheses")
+    [proposal] = records(store, "record_hypotheses")
     assert proposal["outcome"] == ("EXECUTED" if restore_again else "REJECTED")
     receipts = records(store, "read_observation")
     assert len(receipts) == 1 + restore_again

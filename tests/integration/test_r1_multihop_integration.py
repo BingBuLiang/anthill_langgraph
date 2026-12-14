@@ -45,7 +45,7 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
             if n == 1:
                 for fact in FACTS:
                     append_observation(store, fact)
-                return [("propose_hypotheses", {"hypotheses": [
+                return [("record_hypotheses", {"hypotheses": [
                     {"mechanism": "The first local control blocks the operation.",
                      "rationale": "Check first status separately.", "fault_targets": ["EXAMPLE"]},
                     {"mechanism": "The second control independently blocks the operation.",

@@ -135,10 +135,10 @@ async def runtime_anchor(
                 return [request_window()]
             if claim_coverage and n == 2:
                 refs["claim_spans"] = [row["result"]["material_ref"] for row in feedback]
-                return [("submit_claims", {"claims": [{
-                    "ref": "local:omission",
+                return [("record_claims", {"claims": [{
+                    "name": "omission",
                     "statement": "The observed configuration supports the stated missing property.",
-                    "basis_refs": refs["claim_spans"],
+                    "sources": refs["claim_spans"],
                 }]})]
             if n == (3 if claim_coverage else 2):
                 assert feedback[0]["outcome"] == "EXECUTED", feedback
@@ -172,7 +172,7 @@ async def runtime_anchor(
             captured_config(store, data, command=command, complete=complete, metadata=metadata)
             return [
                 (
-                    "propose_hypotheses",
+                    "record_hypotheses",
                     {
                         "hypotheses": [
                             {

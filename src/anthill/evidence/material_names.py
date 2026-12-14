@@ -41,7 +41,7 @@ def map_material_refs(value, transform, *, fields=_FIELDS, key=""):
                 result[k] = v
             elif k == "value" and key == "detail" and fields is _FEEDBACK and isinstance(v, str):
                 result[k] = transform(k, v)
-            elif k == "source" and "quote" in value and isinstance(v, str):
+            elif k == "source" and ("quote" in value or key == "relations") and isinstance(v, str):
                 result[k] = transform(k, v)
             elif key == "locations" and k == "references":
                 # Result location citations are typed material slots. Communication

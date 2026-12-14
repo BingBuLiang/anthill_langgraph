@@ -1,12 +1,12 @@
 """Bind native proposals to confirmed deliveries and the active SQLite tool call."""
 
-from anthill.agents.cognition import ReviseHypothesis
 from anthill.contracts.errors import ContractViolation
 from anthill.host.decision_sources import material_delivered
 from anthill.host.report_authority import assigned_targets
-from anthill.evidence.references import bind_delivered_version
+from anthill.evidence.references import ReferenceIssue, bind_delivered_version
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.graph import EpistemicState
+from anthill.reasoning.proposals import compile_cognition, inline_sources, proposal_field
 from anthill.reasoning.records import BoundRef, Producer
 from anthill.topology.pool import Edge, content
 from anthill.topology.versions import entity_ref, topology_ref, topology_version
@@ -31,14 +31,15 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
             versions.setdefault(ref, set()).add(int(version))
 
     def bind_version(ref, field, expected, kind):
-        return bind_delivered_version(
-            ref,
-            field,
-            current=expected,
-            delivered=versions,
-            request={},
-            kind=kind,
-        )
+        try:
+            return bind_delivered_version(
+                ref, field, current=expected, delivered=versions, request={}, kind=kind,
+            )
+        except ReferenceIssue as error:
+            candidate = f"{ref.partition('@')[0]}@{expected}"
+            if error.code.endswith("_STALE") and candidate in delivered:
+                error.details["current_ref"] = candidate
+            raise
 
     def bound(ref, field):
         actual = tx.material_index(case_id).get(ref, ref)
@@ -47,13 +48,19 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
             basis = topology_basis().get(key)
             pin = f"{key}@{topology_version(basis)}" if basis else None
             if "@" in actual and pin != actual:
-                raise ContractViolation("STRUCTURE_STALE")
+                raise ReferenceIssue("STRUCTURE", "STALE", field, ref)
         else:
             pin = material(tx, case_id, actual)
         if "@" not in actual and len([v for v in delivered if v.startswith(key + "@")]) > 1:
-            raise ContractViolation("COGNITION_MATERIAL_AMBIGUOUS")
+            raise ReferenceIssue(
+                "COGNITION_MATERIAL", "AMBIGUOUS", field, ref,
+                guidance="Use an exact version of the material already delivered to you.",
+            )
         if pin is None or pin not in delivered:
-            raise ContractViolation("COGNITION_MATERIAL_NOT_DELIVERED")
+            raise ReferenceIssue(
+                "COGNITION_MATERIAL", "NOT_DELIVERED", field, ref,
+                guidance="Use a delivered evidence, observation span or grounded claim reference.",
+            )
         return BoundRef(ref=key, version=pin.rsplit("@", 1)[-1])
 
     def receipts(ref, field):
@@ -69,9 +76,7 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
         raise ContractViolation("INACTIVE_COGNITION_CALL")
     index = len(tx.actions(case_id, turn))
     call_identity = reply["tool_calls"][index]["id"]
-    data = proposal.model_dump(exclude_unset=True, exclude_none=True)
-    if isinstance(proposal, ReviseHypothesis):
-        data = {"hypotheses": [data]}
+    data = compile_cognition(proposal)
     task = tx.get(case_id).task
     call = (turn, call_identity)
     previous = state.committed(call)
@@ -80,29 +85,33 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
     edges = state.relations
     reasons = {ref: state.explanation(ref, obj.version) for ref, obj in prior.items()
                if ref.startswith("hyp:")}
-    commit = stage_cognition(
-        state,
-        data,
-        producer=producer,
-        tool_call=call,
-        allowed_targets=task.allowed_fault_targets,
-        resolve_material=bound,
-        bind_version=bind_version,
-        citation_receipts=receipts,
-        assigned_hypotheses=targets if capability == "diagnosis.verifier" else None,
-    )
+    try:
+        commit = stage_cognition(
+            state, data, producer=producer, tool_call=call,
+            allowed_targets=task.allowed_fault_targets, resolve_material=bound,
+            bind_version=bind_version, citation_receipts=receipts,
+            assigned_hypotheses=targets if capability == "diagnosis.verifier" else None,
+            inline_claim_sources=inline_sources(proposal),
+        )
+    except ReferenceIssue as error:
+        error.field = proposal_field(proposal, error.field, error.ref)
+        raise
     if previous is None:
         changed = (
             any(prior.get(row.ref) != row for row in (*commit.hypotheses, *commit.claims))
             or edges != state.relations
             or any(reasons.get(ref) != reason for ref, reason in commit.explanations.items())
         )
-        tx.record(case_id, kind="cognition_committed", changed=changed, payload=commit.model_dump(mode="json"))
+        relations_added = len(set(state.relations) - set(edges))
+        tx.record(case_id, kind="cognition_committed", changed=changed,
+                  relations_added=relations_added, payload=commit.model_dump(mode="json"))
     else:
-        changed = next(e["changed"] for e in events if e["kind"] == "cognition_committed"
-                       and (e["payload"]["invocation"], e["payload"]["tool_call_id"]) == call)
+        event = next(e for e in events if e["kind"] == "cognition_committed"
+                     and (e["payload"]["invocation"], e["payload"]["tool_call_id"]) == call)
+        changed, relations_added = event["changed"], event.get("relations_added", 0)
     return {
-        **({} if changed else {"status": "UNCHANGED"}),
+        "status": "RECORDED" if changed else "UNCHANGED",
+        **({"relations_added": relations_added} if commit.claims or commit.relations else {}),
         "hypotheses": [f"{h.ref}@{h.version}" for h in commit.hypotheses],
         "claims": [f"{claim.ref}@{claim.version}" for claim in commit.claims],
     }

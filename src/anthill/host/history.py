@@ -82,7 +82,11 @@ def delivered_requests(tx, case_id, actor):
     }
 
 
-# Old journal events remain readable; this set is never used for tool registration.
+# Old journal events remain readable; these sets are never used for tool registration.
+COGNITION_WRITE_TOOLS = frozenset({"record_claims", "record_hypotheses", "revise_hypothesis"})
+COGNITION_WRITE_EVENTS = COGNITION_WRITE_TOOLS | {"submit_claims", "propose_hypotheses"}
+
+
 TOPOLOGY_WRITE_EVENTS = frozenset({"record_topology", "correct_topology", "assert_structure"})
 
 
@@ -245,7 +249,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                 if pin not in delivered:
                     changed[pin.partition("@")[0]] = pos
                     delivered.add(pin)
-        elif kind == "cognition_committed":
+        elif kind == "cognition_committed" and row.get("changed", True):
             payload = row["payload"]
             for item in (*payload["hypotheses"], *payload["claims"]):
                 changed[item["ref"]] = pos
@@ -260,6 +264,10 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             changed[row["request_id"]] = pos
 
     def current_name(name):
+        if name == "submit_claims":
+            return "record_claims"
+        if name == "propose_hypotheses":
+            return "record_hypotheses"
         if name in OBSERVATION_READ_ACTIONS:
             return "read_observation"
         if name in OBSERVATION_SEARCH_ACTIONS:
@@ -350,6 +358,8 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                     }}
             elif name in TOPOLOGY_WRITE_EVENTS:
                 fresh = structure_changed(result)
+            elif name in COGNITION_WRITE_EVENTS:
+                fresh = result.get("status") not in {"REJECTED", "UNCHANGED", "FAILED"}
             elif name in OBSERVATION_SEARCH_ACTIONS | {"query_topology"}:
                 ignored = {"reused_result", "_selection_version"}
                 result = {k: v for k, v in result.items() if k not in ignored}

@@ -108,14 +108,14 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
             assert saved["skill"] not in ctx["workbench"]["material_refs"]
             return [
                 (
-                    "propose_hypotheses",
+                    "record_hypotheses",
                     {
                         "hypotheses": [
                             {
                                 "mechanism": "An adjacency failure may explain the symptoms.",
                                 "fault_targets": ["CE"],
                                 "rationale": "Test the skill-vs-fact boundary.",
-                                "basis_refs": [saved["skill"]],
+                                "sources": [saved["skill"]],
                             }
                         ]
                     },

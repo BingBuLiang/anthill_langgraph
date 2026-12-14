@@ -20,10 +20,10 @@ async def test_claim_and_exact_event_replay_by_stored_case_identity(tmp_path, mo
         if turns[GDA] == 1:
             return [
                 (
-                    "submit_claims",
+                    "record_claims",
                     {
                         "claims": [
-                            {"ref": "local:record", "statement": "A neutral document exists."}
+                            {"name": "record", "statement": "A neutral document exists."}
                         ]
                     },
                 )

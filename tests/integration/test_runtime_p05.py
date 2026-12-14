@@ -20,12 +20,12 @@ async def test_gda_preserves_tools_after_repeated_invalid_batches(tmp_path, monk
 
     def respond(ctx):
         items = ctx["workbench"]["feedback"]
-        assert {"read_network", "propose_hypotheses", "propose_result", "request"} <= menus[-1]
+        assert {"read_network", "record_hypotheses", "propose_result", "request"} <= menus[-1]
         if 1 < len(menus) <= 7:
             assert [item["ordinal"] for item in items] == [0, 1]
             assert all(item["outcome"] == "REJECTED" for item in items)
         if len(menus) < 7:
-            return [("propose_hypotheses", {}), ("request", {})]
+            return [("record_hypotheses", {}), ("request", {})]
         if len(menus) == 7:
             return [ABSTAIN]
         return [finish(items)]
@@ -44,7 +44,7 @@ async def test_repeated_hypothesis_revisions_leave_investigation_open(tmp_path, 
     def respond(ctx):
         n = len(menus)
         items = ctx["workbench"]["feedback"]
-        assert {"read_network", "propose_hypotheses", "revise_hypothesis"} <= menus[-1]
+        assert {"read_network", "record_hypotheses", "revise_hypothesis"} <= menus[-1]
         if n == 1:
             return [PROPOSE]
         if n <= 5:

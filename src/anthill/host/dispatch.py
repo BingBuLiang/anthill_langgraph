@@ -15,7 +15,7 @@ from anthill.host.diagnosis_context import result_feedback
 from anthill.evidence.references import ReferenceIssue
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import native_action
-from anthill.host.history import SCOPING
+from anthill.host.history import COGNITION_WRITE_TOOLS, SCOPING
 from anthill.host.report_authority import GENERAL, request_targets
 from anthill.host.resources import BudgetResource
 from anthill.host.validation import validation_detail
@@ -345,7 +345,14 @@ def dispatch(
             else "CONTRACT_DENIED"
         )}
         report_targets = name == "report" and code == "REPORT_REVIEWS_REQUIRED"
-        if isinstance(error, ReferenceIssue) and not (name in {"propose_result", "finish"} or report_targets):
+        if name in COGNITION_WRITE_TOOLS and isinstance(error, ReferenceIssue):
+            feedback["detail"] = [{
+                "stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
+                "message": error.guidance[:480], **{key: error.details[key] for key in (
+                    "allowed_fault_targets", "current_ref",
+                ) if key in error.details},
+            }]
+        elif isinstance(error, ReferenceIssue) and not (name in {"propose_result", "finish"} or report_targets):
             feedback["detail"] = [{
                 "stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
                 "message": error.guidance[:480] or "Select an authorized, delivered reference.",
@@ -375,6 +382,24 @@ def dispatch(
         }:
             code = "INVALID_ACTION"
         feedback = {"outcome": "REJECTED", "reason_code": code}
+    if name in COGNITION_WRITE_TOOLS and feedback["outcome"] == "REJECTED":
+        errors = []
+        for issue in feedback.get("detail") or ({"field_path": "$"},):
+            field = issue.get("field_path") or "$"
+            code = issue.get("code") or feedback["reason_code"]
+            guidance = issue.get("next_step") or issue.get("message") or feedback.get("guidance") or (
+                "Review the submitted fields and retry. Nothing from this batch was recorded."
+            )
+            if field.endswith(".reason") or issue.get("error_type") == "diagnosis_relation_reason_required":
+                code, guidance = "RELATION_REASON_REQUIRED", "Explain why the finding supports or refutes the target."
+            elif code.endswith("_STALE") and field in {"ref", "revise"}:
+                code = "STALE_VERSION"
+            elif code == "COGNITION_MATERIAL_NOT_DELIVERED":
+                code = "SOURCE_UNAVAILABLE"
+            errors.append({"field": field, "code": code, "guidance": guidance, **{
+                key: issue[key] for key in ("allowed_fault_targets", "current_ref") if key in issue
+            }})
+        feedback["result"] = {"status": "REJECTED", "committed": False, "errors": errors}
     event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal, name=name, **feedback)
     tx.record(case_id, **event)
     return event

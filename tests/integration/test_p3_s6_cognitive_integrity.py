@@ -59,7 +59,7 @@ async def test_adverse_causal_comparison_cannot_be_hidden_by_a_supportive_review
             append_observation(store)
             return [
                 (
-                    "propose_hypotheses",
+                    "record_hypotheses",
                     {
                         "hypotheses": [
                             {
@@ -141,11 +141,11 @@ async def test_independent_instance_cannot_overwrite_shared_claim_statement(tmp_
                 assert shared["claim"] in ctx["workbench"]["material_refs"]
                 return [
                     (
-                        "submit_claims",
-                        {"claims": [{"ref": shared["claim"], "statement": "Attempted overwrite."}]},
+                        "record_claims",
+                        {"claims": [{"revise": shared["claim"], "statement": "Attempted overwrite."}]},
                     ),
                     (
-                        "propose_hypotheses",
+                        "record_hypotheses",
                         {
                             "hypotheses": [
                                 {
@@ -157,8 +157,8 @@ async def test_independent_instance_cannot_overwrite_shared_claim_statement(tmp_
                         },
                     ),
                     (
-                        "submit_claims",
-                        {"claims": [{"ref": "local:separate", "statement": "A separate finding."}]},
+                        "record_claims",
+                        {"claims": [{"name": "separate", "statement": "A separate finding."}]},
                     ),
                 ]
             assert [row["outcome"] for row in feedback] == ["REJECTED", "REJECTED", "EXECUTED"]
@@ -166,11 +166,11 @@ async def test_independent_instance_cannot_overwrite_shared_claim_statement(tmp_
         if n == 1:
             return [
                 (
-                    "submit_claims",
+                    "record_claims",
                     {
                         "claims": [
                             {
-                                "ref": "local:original",
+                                "name": "original",
                                 "statement": "The original producer's statement.",
                             }
                         ]

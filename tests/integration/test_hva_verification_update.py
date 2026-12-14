@@ -55,7 +55,7 @@ async def test_independent_judgment_can_use_a_delivered_exact_claim_basis(tmp_pa
                 append_observation(store)
                 return [
                     (
-                        "propose_hypotheses",
+                        "record_hypotheses",
                         {
                             "hypotheses": [
                                 {
@@ -105,13 +105,13 @@ async def test_independent_judgment_can_use_a_delivered_exact_claim_basis(tmp_pa
         if n == 2:
             return [
                 (
-                    "submit_claims",
+                    "record_claims",
                     {
                         "claims": [
                             {
-                                "ref": "local:basis",
+                                "name": "basis",
                                 "statement": "The observed state was not open.",
-                                "basis_refs": [FACT],
+                                "sources": [FACT],
                             }
                         ]
                     },
