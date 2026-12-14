@@ -12,8 +12,8 @@ from pydantic import BaseModel, ValidationError
 from anthill.agents.models import AgentBlueprint
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.host.native_tools import compact_schema
 from anthill.host.exceptions import AgentBackendUnavailable, ModelCallFailed
+from anthill.host.native_tools import compact_schema, native_actions
 from anthill.infrastructure.agent_backends.model_debug import (
     LocalModelDebugArchive,
     _invalid_constant,
@@ -29,6 +29,47 @@ CONNECT_TIMEOUT_SECONDS = 20.0
 def _unsent(code: str) -> ModelCallFailed:
     """The SDK transport has not received this rejected request."""
     return ModelCallFailed(code, code=code, stage="BEFORE_DISPATCH")
+
+
+def _wire_history(history) -> tuple[list[dict], list[int]]:
+    """Project native turns for Chat Completions and track omitted no-action markers."""
+    if not isinstance(history, (list, tuple)):
+        raise _unsent("INVALID_NATIVE_HISTORY")
+    messages, omitted = [], []
+    pending: set[str] = set()
+    for index, original in enumerate(history):
+        if not isinstance(original, dict):
+            raise _unsent("INVALID_NATIVE_HISTORY")
+        message = original.copy()
+        messages.append(message)
+        role = message.get("role")
+        if role == "assistant" and not pending:
+            # Reuse the Host's envelope checks without interpreting function arguments.
+            finish = "stop" if message.get("tool_calls", []) == [] else "tool_calls"
+            try:
+                calls = native_actions(message, finish)
+            except ModelCallFailed:
+                raise _unsent("INVALID_NATIVE_HISTORY") from None
+            if calls:
+                pending = {call["id"] for call in calls}
+            elif not isinstance(message.get("content"), str):
+                raise _unsent("INVALID_NATIVE_HISTORY")
+            elif "tool_calls" in message:
+                omitted.append(index)
+                del message["tool_calls"]
+            continue
+        if "tool_calls" in message or not isinstance(message.get("content"), str):
+            raise _unsent("INVALID_NATIVE_HISTORY")
+        if role == "tool":
+            call_id = message.get("tool_call_id")
+            if not isinstance(call_id, str) or call_id not in pending:
+                raise _unsent("INVALID_NATIVE_HISTORY")
+            pending.remove(call_id)
+        elif role != "user" or pending:
+            raise _unsent("INVALID_NATIVE_HISTORY")
+    if pending:
+        raise _unsent("INVALID_NATIVE_HISTORY")
+    return messages, omitted
 
 
 def is_deepseek_endpoint(base_url: str | None) -> bool:
@@ -103,7 +144,8 @@ class OpenAIStructuredModel:
         name = "interpret_task"
         definition = self._roles.get(role)
         tool = {"type": "function", "function": {
-            "name": name, "description": "Clarify reported symptoms, constraints and starting hints.",
+            "name": name,
+            "description": "Clarify reported symptoms, constraints and starting hints.",
             "parameters": compact_schema(schema.model_json_schema(), description_limit=120),
         }}
         choice, tokens, _ = await self._call(
@@ -138,7 +180,7 @@ class OpenAIStructuredModel:
             self.token_bound is not None and bound < self.token_bound
         ):
             raise _unsent("COST_BOUND_UNAVAILABLE")
-        history = context.get("workbench", {}).get("native_history", ())
+        history, omitted = _wire_history(context.get("workbench", {}).get("native_history", ()))
         if history:
             current = dict(context["workbench"])
             current.pop("native_history")
@@ -183,8 +225,12 @@ class OpenAIStructuredModel:
             if self.validate_input is not None and wire_context.get("instance_handle"):
                 try:
                     if history:
-                        # The SDK carries native turns separately from the current user envelope.
-                        wire_context["workbench"]["native_history"] = actual["messages"][1:-1]
+                        # Restore only omitted markers after exact wire verification. The Host
+                        # compares this history with a fresh projection for authorization.
+                        replay = actual["messages"][1:-1]
+                        for index in omitted:
+                            replay[index] = {**replay[index], "tool_calls": []}
+                        wire_context["workbench"]["native_history"] = replay
                     self.validate_input(wire_context)
                 except (ContractViolation, PermissionDenied):
                     raise _unsent("MODEL_WIRE_AUTHORITY_CHANGED") from None
