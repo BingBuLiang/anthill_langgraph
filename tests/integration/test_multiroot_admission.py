@@ -43,7 +43,7 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
         return "request", {
             "receiver": HVA,
             "content": "Check the exact finding.",
-            "references": [subjects[index]],
+            "targets": [subjects[index]],
         }
 
     def respond(ctx):
@@ -64,7 +64,7 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
                 requests.append(message["message_id"])
                 index = len(requests) - 1
                 assert message["sender"] == GDA
-                assert message["references"] == [subjects[index]]
+                assert message["targets"] == [subjects[index]]
                 assert ctx["inbound"] == requests[-1:]
                 return [("inspect_evidence", {"ref": (FACT, SECOND)[index]})]
             index = len(requests) - 1

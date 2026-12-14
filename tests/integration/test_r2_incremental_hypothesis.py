@@ -109,7 +109,7 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
                     {
                         "receiver": HVA,
                         "content": "Check the local condition.",
-                        "references": [refs["target"]],
+                        "targets": [refs["target"]],
                     },
                 ),
                 WAIT,

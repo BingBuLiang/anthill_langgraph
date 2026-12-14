@@ -174,7 +174,7 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
                         {
                             "receiver": HVA,
                             "content": "Check the operating premise.",
-                            "references": [target],
+                            "targets": [target],
                         },
                     ),
                     WAIT,

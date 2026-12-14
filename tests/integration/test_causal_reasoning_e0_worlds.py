@@ -110,7 +110,7 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
             observations = tx.observations(case_id)
         if role == HVA:
             if n == 1:
-                assert ctx["events"][0]["message"]["references"] == [target]
+                assert ctx["events"][0]["message"]["targets"] == [target]
                 return [read(MATERIAL), restore(observations[0])]
             if n == 2:
                 refs.append(items[1]["result"]["material_ref"])
@@ -168,7 +168,7 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
                     {
                         "receiver": HVA,
                         "content": "Check the mechanism against the record.",
-                        "references": [target],
+                        "targets": [target],
                     },
                 ),
                 WAIT,

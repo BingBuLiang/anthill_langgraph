@@ -102,7 +102,7 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(
                 return [
                     (
                         "request",
-                        {"receiver": HVA, "content": "Check the state.", "references": [target]},
+                        {"receiver": HVA, "content": "Check the state.", "targets": [target]},
                     ),
                     WAIT,
                 ]

@@ -48,7 +48,7 @@ async def test_claim_review_is_valid_report_but_cannot_support_a_different_hypot
                 assert refs["claim"].startswith("claim:") and refs["claim"].endswith("@1")
                 return [("request", {
                     "receiver": HVA, "content": "Independently examine this local Claim.",
-                    "references": [refs["claim"]],
+                    "targets": [refs["claim"]],
                 }), WAIT]
             if n == 4:
                 [event] = context["events"]
@@ -61,7 +61,7 @@ async def test_claim_review_is_valid_report_but_cannot_support_a_different_hypot
         assert role == HVA and context["inbound"]
         if n == 1:
             [event] = context["events"]
-            assert event["message"]["references"] == [refs["claim"]]
+            assert event["message"]["targets"] == [refs["claim"]]
             refs["request"] = context["inbound"][0]
             return [("report", {"request_id": context["inbound"][0], "content": "An independent review was omitted."}), INSPECT]
         if n == 2:

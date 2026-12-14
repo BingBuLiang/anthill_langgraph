@@ -83,7 +83,7 @@ async def test_committed_review_is_not_visible_until_actual_confirmed_delivery(
                     {
                         "receiver": HVA,
                         "content": "Investigate the exact subject.",
-                        "references": [refs["hypothesis"]],
+                        "targets": [refs["hypothesis"]],
                     },
                 ),
                 WAIT,
@@ -94,6 +94,7 @@ async def test_committed_review_is_not_visible_until_actual_confirmed_delivery(
             [assessment] = item["message"]["reviews"]
             assert assessment["target_ref"] == refs["hypothesis"]
             if scenario == "invalidated_source":
+                assert assessment["body_withheld"] and "reason" not in assessment
                 assert assessment["references"] == [] and assessment["references_withheld"]
             else:
                 assert assessment["references"][0].startswith(FACT + "@")
@@ -101,7 +102,11 @@ async def test_committed_review_is_not_visible_until_actual_confirmed_delivery(
             with store.transaction(write=False) as tx:
                 assert refs["report"] not in dict(delivered_messages(tx, CASE, ctx["instance_handle"]))
         if n == 4:
-            assert ctx["workbench"]["diagnostic_hypotheses"][0]["reports"][0]["message_id"] == refs["report"]
+            reports = ctx["workbench"]["diagnostic_hypotheses"][0]["reports"]
+            if scenario == "invalidated_source":
+                assert not reports
+            else:
+                assert reports[0]["message_id"] == refs["report"]
         return [WAIT]
 
     if scenario == "restart":

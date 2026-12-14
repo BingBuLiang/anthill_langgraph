@@ -89,7 +89,9 @@ def test_diagnosis_prompt_allows_scoped_config_fallback_with_real_anchor() -> No
 
     assert "current configuration" in instructions
     assert "exact observed line and source" in instructions
-    assert "precise\nHypothesis or Claim version" in instructions
+    assert "In `targets` list each exact delivered version once" in instructions
+    assert "Claim for a local proposition or a Hypothesis for a mechanism" in instructions
+    assert "`references` for background only" in instructions
     assert "does not establish a complete mechanism" in instructions
     assert "READ_DEVICE_CONFIG" not in instructions
 

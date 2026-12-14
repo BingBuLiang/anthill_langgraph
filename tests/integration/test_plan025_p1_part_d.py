@@ -85,7 +85,7 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
                     {
                         "receiver": HVA,
                         "content": "Independently review this cause.",
-                        "references": [refs["target"]],
+                        "targets": [refs["target"]],
                     },
                 ),
                 WAIT,

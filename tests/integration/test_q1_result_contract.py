@@ -50,6 +50,13 @@ def _branch_reports(db):
                 assert int(key) in event["confirmed"] and receiver == event["actor"]
                 assert all(e["ref"] in loads(stored) and e["actor"] == sender and e["request_id"] == rid
                            for e in selected)
+                [original] = db.execute("SELECT pins FROM messages WHERE message_id=?", (rid,)).fetchone()
+                pins_in = loads(original)
+                targets = [pin for pin in pins_in if pin.startswith(("hyp:", "claim:"))]
+                assert set(targets) == {e["evaluation"]["target_ref"] for e in selected}
+                db.execute("UPDATE messages SET pins=? WHERE message_id=?", (
+                    dumps({"targets": targets, "references": [p for p in pins_in if p not in targets]}), rid,
+                ))
                 reviews, basis = [], {}
                 for e in selected:
                     item = dict(e["evaluation"])

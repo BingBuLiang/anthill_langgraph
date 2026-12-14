@@ -5,10 +5,27 @@ from json import dumps
 
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.epochs import current_epochs
+from anthill.host.decision_sources import source_is_current
 from anthill.host.history import (
     delivered_requests, material_delivered, repetition_feedback, source_only_refs,
     topology_discovery_feedback, visible_message,
 )
+
+
+def project_message(tx, case_id, message, pin, resolve):
+    """Apply the same disclosure check on first send, transport validation and recall."""
+    basis = {}
+    if "reviews" in message:
+        basis = tx.message(case_id, message["message_id"], include_basis=True)["claim_basis"]
+
+    def citation(ref):
+        if ref.startswith("claim:"):
+            proof = basis.get(ref)
+            if not proof or any(not source_is_current(tx, case_id, source) for source in proof["evidence"]):
+                return None
+        return resolve(tx, case_id, message["sender"], ref)
+
+    return visible_message(message, pin, citation=citation)
 
 
 def load_context(tx, case_id, actor, roles, authorize, resolve, project):
@@ -26,9 +43,8 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
             message = tx.message(case_id, event["message_id"])
             if not authorize(tx, case_id, actor, "receive", message["sender"]):
                 raise ContractViolation("POLICY_DENIED")
-            message = visible_message(
-                message, lambda ref: resolve(tx, case_id, actor, ref),
-                citation=lambda ref, sender=message["sender"]: resolve(tx, case_id, sender, ref),
+            message = project_message(
+                tx, case_id, message, lambda ref: resolve(tx, case_id, actor, ref), resolve,
             )
             events.append({"sequence": sequence, "message": message})
         else:

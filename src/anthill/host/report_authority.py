@@ -33,13 +33,29 @@ def resolve_target(tx, case_id, ref):
     return None
 
 
+def request_targets(tx, case_id, actor, receiver, targets):
+    """Only previously delivered, current versions may be assigned for verification."""
+    if not targets:
+        return []
+    if actor != GENERAL or receiver != VERIFIER:
+        raise ContractViolation("REQUEST_TARGET_ROLE_DENIED")
+    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    delivered = material_delivered(tx, case_id, actor)
+    for ref in targets:
+        key = canonical_ref(ref)
+        subject = state.hypothesis(key) or state.claims.get(key)
+        if not subject or ref != f"{key}@{subject.version}" or ref not in delivered:
+            raise ContractViolation("REQUEST_TARGET_UNAVAILABLE")
+    return list(dict.fromkeys(targets))
+
+
 def formal_request(tx, case_id, inbound):
     """Use original immutable parties and versioned targets, not free text."""
     if inbound is None:
         return None
     message = tx.message(case_id, inbound)
     parties = tx.instances(case_id)
-    targets = tuple(ref for ref in message["references"] if resolve_target(tx, case_id, ref))
+    targets = tuple(message.get("targets", ()))
     if (
         message["primitive"] != "REQUEST"
         or not targets
@@ -57,6 +73,19 @@ def formal_request(tx, case_id, inbound):
     ):
         raise ContractViolation("REPORT_REQUEST_PROVENANCE")
     return message, targets
+
+
+def assigned_targets(tx, case_id, actor):
+    """Only the targets confirmed on each open request can authorize its associations."""
+    if actor != VERIFIER:
+        return set()
+    open_requests = tx.relations(case_id)
+    return {
+        pin for rid, shown in delivered_messages(tx, case_id, actor)
+        if rid in open_requests and open_requests[rid][1] == actor
+        and (request := formal_request(tx, case_id, rid))
+        for pin in request[1] if pin in shown
+    }
 
 
 def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_basis=dict):

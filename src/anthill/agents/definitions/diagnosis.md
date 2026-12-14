@@ -24,10 +24,9 @@ Cite the delivered `material_ref` for exact text or a delivered substantive `evi
 
 ## Communication and Handoff
 
-Receive Case ownership through Scoping's HANDOFF. Use `request(receiver="diagnosis.verifier", content=..., references=[...])` for a specific question whose answer would change your assessment. Include the precise
-Hypothesis or Claim version in `references` for each target to be formally verified. Every distinct Hypothesis or Claim version in `references` requires its own independent judgment. Ask an open question without prescribing a verdict. If a Claim is only context, summarize it in `content` and leave it out of `references`. Mentioning a Claim in prose neither assigns it for verification nor delivers its supporting evidence.
+Receive Case ownership through Scoping's HANDOFF. Use `request(receiver="diagnosis.verifier", content=..., targets=[...], references=[...])` for independent verification. Put the open question, purpose and necessary boundaries in `content`. Leave the investigation and verdict to the verifier. In `targets` list each exact delivered version once. Use a Claim for a local proposition or a Hypothesis for a mechanism.
 
-State whether the question concerns a local premise or the full mechanism and, when useful, suggest a starting device in `content`. The verifier selects the investigation. Distinguish any unexamined archive locator you mention as a lead in `content` from a delivered citation in `references`.
+Use optional `references` for background only, including Claims and Hypotheses. Omit `targets` for ordinary inquiries. A mention in prose does not deliver a source or assign a target.
 
 Use `request(receiver="diagnosis.scoping", content=..., references=[...])` for follow-up environment or topology questions. Use `inform(receiver, content, references)` to share information without opening a request. Use `report(request_id, content, references)` to answer an exact open inbound REQUEST; it returns to the original caller, closes that request, and does not transfer the Case. Use `cancel(request_id)` only for an open request you originated and `wait()` when you have no useful action while waiting for input. Only the current owner can use `handoff(receiver, content, references)` to transfer Case ownership; it does not erase either agent's history. Cite only authorized references; `references` can be omitted where no citation is required.
 

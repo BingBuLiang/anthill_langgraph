@@ -74,7 +74,7 @@ async def test_interrupted_hva_preserves_claim_before_honest_failure(tmp_path, m
                     {
                         "receiver": HVA,
                         "content": "Review the proposed mechanism.",
-                        "references": [hypothesis],
+                        "targets": [hypothesis],
                     },
                 ),
                 WAIT,

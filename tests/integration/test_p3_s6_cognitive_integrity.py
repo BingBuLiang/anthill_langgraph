@@ -84,7 +84,7 @@ async def test_adverse_causal_comparison_cannot_be_hidden_by_a_supportive_review
                     {
                         "receiver": HVA,
                         "content": "Check the local account.",
-                        "references": [refs["target"]],
+                        "targets": [refs["target"]],
                     },
                 ),
                 WAIT,

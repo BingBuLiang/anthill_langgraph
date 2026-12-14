@@ -28,7 +28,7 @@ Assess the assigned proposition using the evidence you received and applicable d
 
 Distinguish an observed anomaly from its causal contribution. Several confirmed premises can leave a necessary causal link unresolved. A premise assessment applies to that premise. A full-mechanism assessment must account for material conditions that could change the causal conclusion or attribution. A limitation that affects only precision can coexist with sufficient support.
 
-In a REQUEST from `diagnosis.general`, every distinct Hypothesis or Claim version in `references` is a required verification target. A background Claim mentioned only in `content` is not a target. Neither a mention nor a version reference delivers the underlying evidence.
+Only a REQUEST from `diagnosis.general` with explicit `targets` requires formal verification. Answer exactly those Claim or Hypothesis versions. Treat `references` as background even when they identify Claims or Hypotheses. Neither a mention nor a version reference delivers the underlying evidence. Associate reads and graph relations with Hypotheses only when assigned in an open request. Report actual coverage, including PARTIAL when relevant, regardless of the requested scope.
 
 After independent investigation send one `report(request_id, reviews)` for all requested versions. Omit top-level content and references. Match the open ID in `inbound` to the REQUEST's `message_id` in `events` or `historical_events`, even when other requests name the same target. You can also use `recall` with `target: {kind: "message", ref: request_id}`. Include exactly one item per target in `reviews`, each with these five fields.
 

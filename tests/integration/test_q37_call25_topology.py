@@ -45,6 +45,13 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
     for n in range(1, 39):
         reply = json.loads((archive / f"sdk/{n:04d}-response.json").read_bytes())["body"]
         batches.append(reply["choices"][0]["message"]["tool_calls"])
+    # Translate only the formal assignment in the archived Call 31 input.
+    request = batches[30][1]["function"]
+    assert request["name"] == "request"
+    args = json.loads(request["arguments"])
+    [target] = args.pop("references")
+    assert target.startswith("hyp:")
+    request["arguments"] = json.dumps({**args, "targets": [target]})
     first = json.loads((archive / "sdk/0001-request.json").read_bytes())["body"]
     initial = json.loads(first["messages"][-1]["content"])
     [call] = batches[24]

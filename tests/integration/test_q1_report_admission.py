@@ -54,6 +54,10 @@ def test_q1_report_requires_both_requested_reviews(tmp_path):
             assert actor == completed["actor"] == "diagnosis.verifier"
             assert evaluation["request_id"] == request_id
             [hypothesis, claim] = [r for r in request["references"] if r.startswith(("hyp:", "claim:"))]
+            request["targets"] = [hypothesis, claim]
+            request["references"] = [r for r in request["references"] if r not in request["targets"]]
+            db.execute("UPDATE messages SET pins=? WHERE message_id=?",
+                       (dumps({k: request[k] for k in ("targets", "references")}), request_id))
             assert evaluation["evaluation"]["target_ref"] == hypothesis and claim.startswith("claim:")
 
             # Rewind only the disposable branch to the recorded, delivered model response

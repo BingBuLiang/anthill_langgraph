@@ -17,7 +17,7 @@ def test_independent_hva_menu_reuses_four_primitive_shapes_without_identity_fiel
         epochs=ContextEpochs(),
     )
     tools = {
-        row["function"]["name"]: row["function"]["parameters"] for row in communication_tools()
+        row["function"]["name"]: row["function"]["parameters"] for row in communication_tools(capability="diagnosis.verifier")
     }
     assert {"request", "report", "inform", "handoff"} <= tools.keys()
     assert set(tools["request"]["properties"]) == {"receiver", "content", "references"}

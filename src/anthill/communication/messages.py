@@ -36,7 +36,7 @@ FORMAL_REPORT = TypeAdapter(
 
 
 PARAMETERS = {
-    "request": ("receiver", "content", "references"),
+    "request": ("receiver", "content", "references", "targets"),
     "report": ("request_id", "content", "references", "reviews"),
     "inform": ("receiver", "content", "references"),
     "handoff": ("receiver", "content", "references"),
@@ -62,7 +62,7 @@ def validate_action(name: str, arguments: dict) -> dict:
             fields = ("request_id", "content", "references")
     for key in fields:
         value = arguments.get(key)
-        if key == "references":
+        if key in {"references", "targets"}:
             refs = arguments.get(key, [])
             if not isinstance(refs, list) or not all(
                 isinstance(r, str) and r.strip() for r in refs

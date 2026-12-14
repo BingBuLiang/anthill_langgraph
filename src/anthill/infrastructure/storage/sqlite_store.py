@@ -600,8 +600,10 @@ class DomainTransaction:
         _check_cas(result.rowcount, "ROOT_OWNER", actor)
 
     def add_message(
-        self, case_id, message_id, primitive, sender, receiver, content, pins, request_id=None,
+        self, case_id, message_id, primitive, sender, receiver, content, pins, request_id=None, *, targets=(),
     ) -> None:
+        if primitive == "REQUEST" and targets:
+            pins = {"targets": targets, "references": pins}
         if primitive == "REPORT" and isinstance(content, dict):
             # The existing body and pins columns hold the reviews and their frozen sources.
             pins = {"claim_basis": content["claim_basis"]}
@@ -616,7 +618,10 @@ class DomainTransaction:
             "SELECT * FROM messages WHERE case_id=? AND message_id=?", case_id, message_id,
         ))
         pins = loads(row.pop("pins"))
-        if isinstance(pins, dict):
+        if row["primitive"] == "REQUEST" and isinstance(pins, dict):
+            row["targets"] = pins["targets"]
+            pins = pins["references"]
+        elif isinstance(pins, dict):
             row["reviews"] = loads(row.pop("content"))
             if include_basis:
                 row["claim_basis"] = pins["claim_basis"]

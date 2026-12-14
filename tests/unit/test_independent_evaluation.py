@@ -103,7 +103,7 @@ def authority(tmp_path, request):
         submit_hypothesis(tx, "hyp:one", 1, "An observed state explains the missing entry.")
         tx.append_observation(source)
         tx.append_evidence(evidence)
-        tx.add_message(CASE, REQUEST, "REQUEST", ROOT, HVA, "Review the mechanism.", [TARGET])
+        tx.add_message(CASE, REQUEST, "REQUEST", ROOT, HVA, "Review the mechanism.", [], targets=[TARGET])
         tx.open_request(CASE, REQUEST, ROOT, HVA)
         tx.record(
             CASE,
@@ -430,7 +430,7 @@ def test_t40_multiple_mechanisms_require_independent_support_per_exact_version(a
             CASE, kind="material_delivered", actor=ROOT, turn="root-turn", refs=[second_target]
         )
         tx.add_message(
-            CASE, second_request, "REQUEST", ROOT, HVA, "Review another mechanism.", [second_target]
+            CASE, second_request, "REQUEST", ROOT, HVA, "Review another mechanism.", [], targets=[second_target]
         )
         tx.open_request(CASE, second_request, ROOT, HVA)
         tx.record(
@@ -998,7 +998,7 @@ def test_invalid_request_association_has_no_domain_writes(authority, issue):
             tx.add_instance(case, ROOT)
             tx.add_instance(case, HVA)
             request = "r:foreign"
-            tx.add_message(case, request, "REQUEST", ROOT, HVA, "Review the other case.", [TARGET])
+            tx.add_message(case, request, "REQUEST", ROOT, HVA, "Review the other case.", [], targets=[TARGET])
             tx.open_request(case, request, ROOT, HVA)
         elif issue == "wrong_role":
             actor = ROOT
@@ -1032,7 +1032,9 @@ def test_ordinary_report_cannot_adopt_another_request_report(authority):
 
 def open_parallel_request(tx, *, target, delivered, visible=True, delivered_by=HVA):
     request_id = "r:parallel"
-    tx.add_message(CASE, request_id, "REQUEST", ROOT, HVA, "Review one task.", [target])
+    formal = target.startswith(("hyp:", "claim:"))
+    tx.add_message(CASE, request_id, "REQUEST", ROOT, HVA, "Review one task.",
+                   [] if formal else [target], targets=[target] if formal else [])
     tx.open_request(CASE, request_id, ROOT, HVA)
     tx.record(
         CASE,

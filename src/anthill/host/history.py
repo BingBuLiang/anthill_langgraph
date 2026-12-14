@@ -28,16 +28,25 @@ def source_only_refs(pins, received):
 
 def visible_message(message, resolve, *, citation=None):
     """Narrow the supplied pins without changing the message or expanding a receipt."""
-    pins = []
-    for ref in message["references"]:
-        try:
-            if resolve(ref) == ref:
-                pins.append(ref)
-        except PermissionDenied:
+    visible = dict(message)
+    for field in ("references", "targets"):
+        if field not in message:
             continue
-    visible = {**message, "references": pins}
-    if len(pins) < len(message["references"]):
-        visible["references_withheld"] = True
+        pins = []
+        for ref in message[field]:
+            try:
+                if resolve(ref) == ref:
+                    pins.append(ref)
+            except PermissionDenied:
+                continue
+        visible[field] = pins
+        if len(pins) < len(message[field]):
+            visible[field + "_withheld"] = True
+    if visible.get("references_withheld") or visible.get("targets_withheld"):
+        # Free text cannot be partitioned safely by citation. Withhold the affected body.
+        visible.pop("content", None)
+        visible.pop("reason", None)
+        visible["body_withheld"] = True
     if "reviews" in message:
         visible["reviews"] = [visible_message(item, citation or resolve) for item in message["reviews"]]
     return visible
@@ -198,8 +207,10 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             content = args.get("content")
             if name == "finish" and isinstance(content, str) and content.strip():
                 args.pop("content")  # FINISH selects immutable Results.
-            if name in PARAMETERS and isinstance(args.get("references"), list):
-                args["references"] = sorted(args["references"], key=str)
+            if name in PARAMETERS:
+                for field in ("references", "targets"):
+                    if isinstance(args.get(field), list):
+                        args[field] = sorted(args[field], key=str)
         return (name, dumps(args, sort_keys=True)), args
 
     def outcome(event):
@@ -401,8 +412,10 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
     if selected:
         references = {
             str(e["sequence"]): (
-                [r["target_ref"] for r in e["message"]["reviews"]]
-                if "reviews" in e["message"] else e["message"]["references"]
+                [r["target_ref"] for r in e["message"]["reviews"] if not r.get("body_withheld")]
+                if "reviews" in e["message"] else [
+                    *e["message"]["references"], *e["message"].get("targets", ()),
+                ]
             ) for e in context["events"]
             if e["sequence"] in receipts and "message" in e
         }
@@ -443,10 +456,13 @@ def read(tx, case_id, actor, *, kinds=None):
                     if msg["receiver"] != actor:
                         continue
                     pins = event["references"].get(str(seq), ())
-                    shown = [ref for ref in pins if ref in msg["references"]]
-                    if len(shown) < len(msg["references"]):
-                        msg["references_withheld"] = True
-                    msg["references"] = shown
+                    if "reviews" in msg:
+                        for review in msg["reviews"]:
+                            if review["target_ref"] not in pins:
+                                review.update(references=[], references_withheld=True, body_withheld=True)
+                                review.pop("reason", None)
+                    else:
+                        msg = visible_message(msg, lambda ref, pins=pins: ref if ref in pins else None)
                     received.append(msg)
                 else:
                     received.append(notice)

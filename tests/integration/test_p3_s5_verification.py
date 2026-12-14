@@ -76,7 +76,7 @@ async def test_gda_window_requires_its_own_hva_wire_delivery(tmp_path, monkeypat
                     {
                         "receiver": HVA,
                         "content": "Review exact configuration.",
-                        "references": [refs["target"]],
+                        "targets": [refs["target"]],
                     },
                 ),
                 WAIT,

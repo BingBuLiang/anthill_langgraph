@@ -50,11 +50,11 @@ async def test_persistent_hva_cannot_handoff_or_erase_valid_refutation(
                 [refs["target"]] = feedback[0]["result"]["hypotheses"]
                 return [("request", {
                     "receiver": HVA, "content": "Independently evaluate the whole mechanism.",
-                    "references": [refs["target"]],
+                    "targets": [refs["target"]],
                 }), WAIT]
             if n == 3:
                 refs["former"] = context["events"][0]["message"]["message_id"]
-                return [("request", {"receiver": HVA,"content":"Check again.","references":[refs["target"]]}),WAIT]
+                return [("request", {"receiver": HVA,"content":"Check again.","targets":[refs["target"]]}),WAIT]
             if n == 4:
                 [event] = context["events"]
                 refs["current"] = event["message"]["message_id"]

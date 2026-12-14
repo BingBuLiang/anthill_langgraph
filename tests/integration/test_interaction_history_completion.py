@@ -190,30 +190,40 @@ async def test_q37_sdk_history(tmp_path, monkeypatch, turn, sources):
     messages = historical_messages(wire)
     assert len(messages) == len(expected)
     for actual, source in zip(messages, expected, strict=True):
-        for key in ("message_id", "primitive", "sender", "receiver", "request_id", "content"):
+        for key in ("message_id", "primitive", "sender", "receiver", "request_id"):
             assert actual[key] == source[key]
+        if source["primitive"] == "REPORT":
+            # These archived reports rely solely on retired, unresolvable pins.
+            assert actual["body_withheld"] and "content" not in actual
+            assert source["content"] not in str(messages)
+        else:
+            assert actual["content"] == source["content"]
         assert set(actual["references"]) <= set(source["references"])
 
 
 async def test_receipt_limits_history_and_recall_after_authority_changes(tmp_path, monkeypatch):
     from test_runtime_evaluation import FACT, append_observation
 
-    from anthill.host import loop
+    from anthill.case import lifecycle
     from anthill.host.history import material_delivered
 
     store = SQLiteDomainStore(tmp_path / "partial.db")
     turns, pins, wires = Counter(), [], []
     other = "ev:another:state"
 
-    def narrow(tx, case, actor, roles, authorize, resolve, project):
+    def narrow(**kwargs):
+        hooks = runtime_hooks(**kwargs)
+        resolve = hooks["resolve"]
+
         def policy(tx, case, actor, ref):
             if actor == HVA and ref == pins[1]:
                 return None
             return resolve(tx, case, actor, ref)
 
-        return load_context(tx, case, actor, roles, authorize, policy, project)
+        hooks["resolve"] = policy
+        return hooks
 
-    monkeypatch.setattr(loop, "load_context", narrow)
+    monkeypatch.setattr(lifecycle, "runtime_hooks", narrow)
 
     def respond(ctx):
         actor = ctx["capability"]
@@ -240,6 +250,7 @@ async def test_receipt_limits_history_and_recall_after_authority_changes(tmp_pat
                 assert tx.message(CASE, request)["references"] == pins
             return [recall(request)]
         [message] = history
+        assert message["body_withheld"] and "content" not in message
         assert message["references_withheld"]
         assert feedback[0]["result"]["messages"] == history
         if n == 2:

@@ -124,7 +124,7 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
         if 2 <= turn <= verified + 1:
             return [("request", {
                 "receiver": HVA, "content": "Independently check the mechanism.",
-                "references": [subjects[turn - 2]],
+                "targets": [subjects[turn - 2]],
             }), WAIT]
         if turn == verified + 2:
             # The currently arriving REPORT has not been confirmed on this input.
@@ -157,7 +157,7 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
                 return [finish(drafts[0]), submit()]
             if scenario == "late_refutation":
                 return [("request", {"receiver": HVA, "content": "Check contrary evidence.",
-                                     "references": subjects}), WAIT]
+                                     "targets": subjects}), WAIT]
             if scenario == "bad_id":
                 return [finish("result:unknown")]
             if scenario == "partial":

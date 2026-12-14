@@ -19,7 +19,7 @@ from anthill.evidence.capture import capture_within_projection
 from anthill.host.budget import reservation_key
 from anthill.host.history import (
     delivered_messages, delivered_requests, material_delivered, raw_span_visible, read,
-    source_only_refs, visible_message,
+    source_only_refs,
 )
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.excerpts import EvidenceSpan
@@ -46,11 +46,13 @@ from anthill.host.scope import initialize_scope
 from anthill.host.read_coordinator import commit_observation
 from anthill.host.report_authority import (
     GENERAL,
-    validate_report,
-    formal_request,
+    VERIFIER,
+    assigned_targets,
     resolve_target,
+    validate_report,
 )
 from anthill.host.resources import BudgetResource
+from anthill.host.session import project_message
 from anthill.host.evidence_access import prepare_archive_search, search_locator_current, verified_restore
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
 from anthill.network.errors import CliCommandDenied
@@ -142,7 +144,9 @@ def runtime_hooks(
                 if "message_id" not in event:
                     continue
                 message = tx.message(case_id, event["message_id"])
-                if message["receiver"] != actor or target not in message["references"]:
+                if message["receiver"] != actor or target not in (
+                    *message["references"], *message.get("targets", ()),
+                ):
                     continue
                 if message["primitive"] == "INFORM" or event["message_id"] in tx.relations(case_id):
                     return target
@@ -224,9 +228,7 @@ def runtime_hooks(
                 return material(tx, case_id, ref)
             return resolve(tx, case_id, actor, ref)
 
-        visible = visible_message(
-            message, pin, citation=lambda ref: resolve(tx, case_id, message["sender"], ref),
-        )
+        visible = project_message(tx, case_id, message, pin, resolve)
         if "reviews" in visible:
             received = material_delivered(tx, case_id, actor)
             for item in visible["reviews"]:
@@ -612,14 +614,13 @@ def runtime_hooks(
             raise PermissionDenied("EVIDENCE_UNAVAILABLE")
         state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
         delivered = material_delivered(tx, case_id, actor)
-        assigned = {pin for ref in requests if (formal := formal_request(tx, case_id, ref))
-                    for pin in formal[1]}
+        assigned = assigned_targets(tx, case_id, actor)
         hypotheses = {
             ref: f"{ref}@{hyp.version}" for ref in state.hypothesis_refs
             if (hyp := state.hypothesis(ref)) is not None
         }
         current_refs = {key: pin for key, pin in hypotheses.items()
-                        if pin in delivered and (not assigned or pin in assigned)}
+                        if pin in delivered and (actor != VERIFIER or pin in assigned)}
 
         def bind(ref, _field):
             if ref not in current_refs.values():
@@ -1133,16 +1134,14 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
                 raise PermissionDenied("MODEL_INPUT_CHANGED")
             if message := item.get("message"):
                 stored = tx.message(case_id, pending[item["sequence"]]["message_id"])
-                if "reviews" in stored or "reviews" in message:
-                    expected = visible_message(
-                        stored, lambda ref, sender=stored["sender"]: resolve(tx, case_id, sender, ref)
-                    )
-                    if expected != message:
-                        raise PermissionDenied("MODEL_INPUT_REPORT_CHANGED")
+                expected = project_message(
+                    tx, case_id, stored, lambda ref: resolve(tx, case_id, actor, ref), resolve,
+                )
+                if expected != message:
+                    raise PermissionDenied("MODEL_INPUT_REPORT_CHANGED" if "reviews" in stored
+                                           else "MODEL_INPUT_REFERENCE_CHANGED")
                 if not authorize(tx, case_id, actor, "receive", message["sender"]):
                     raise PermissionDenied("MODEL_INPUT_POLICY_CHANGED")
-                if any(resolve(tx, case_id, actor, ref) != ref for ref in message["references"]):
-                    raise PermissionDenied("MODEL_INPUT_REFERENCE_CHANGED")
         if context["owner"] != owner or any(
             not authorize(tx, case_id, actor, "discover", role) for role in context["capabilities"]
         ):

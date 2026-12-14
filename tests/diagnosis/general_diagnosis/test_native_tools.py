@@ -37,6 +37,8 @@ def test_native_primitive_exposes_content_refs_and_only_the_required_address(act
                   if item["function"]["name"] == action)
     assert set(schema["required"]) == set(required)
     expected = {"request_id", "reviews", "content", "references"} if action == "report" else {*required, "references"}
+    if action == "request":
+        expected.add("targets")
     assert set(schema["properties"]) == expected
     assert not schema["additionalProperties"]
 

@@ -3,6 +3,7 @@
 from anthill.agents.cognition import ReviseHypothesis
 from anthill.contracts.errors import ContractViolation
 from anthill.host.decision_sources import material_delivered
+from anthill.host.report_authority import assigned_targets
 from anthill.evidence.references import bind_delivered_version
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.graph import EpistemicState
@@ -13,29 +14,12 @@ from anthill.topology.versions import entity_ref, topology_ref, topology_version
 
 def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
     capability = tx.instances(case_id)[actor]["capability"]
-    inbound = next(
-        (ref for ref, (_, callee) in tx.relations(case_id).items() if callee == actor), None
-    )
     producer = Producer(role=capability, instance_handle=actor)
     state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
     delivered = material_delivered(tx, case_id, actor)
-    inbound_sequences = {
-        str(sequence)
-        for sequence, event in tx.confirmed(case_id, actor)
-        if inbound and event.get("message_id") == inbound
-    }
-    pins = {
-        pin
-        for event in tx.diagnosis_events(case_id)
-        if event["kind"] == "delivery" and event["actor"] == actor
-        for sequence, pins in event.get("references", {}).items()
-        if sequence in inbound_sequences
-        for pin in pins
-    }
-    delivered.update(pin for pin in pins if pin.startswith(("hyp:", "claim:")))
     targets = {
         root: int(version)
-        for pin in pins
+        for pin in assigned_targets(tx, case_id, actor)
         for root, _, version in (pin.rpartition("@"),)
         if root.startswith("hyp:") and version.isdecimal()
     }

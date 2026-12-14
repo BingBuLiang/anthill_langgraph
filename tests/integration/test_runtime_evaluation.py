@@ -315,7 +315,7 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                         {
                             "receiver": HVA,
                             "content": "Independently check this target.",
-                            "references": [targets[0]],
+                            "targets": [targets[0]],
                         },
                     ),
                     WAIT,
@@ -331,7 +331,7 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                 if scenario == "unauthorized":
                     return [WAIT]
                 if scenario in {"partial_sum","conflict"} and len(refs)==1:
-                    return [("request", {"receiver":HVA, "content":"Check another source.", "references":targets}),WAIT]
+                    return [("request", {"receiver":HVA, "content":"Check another source.", "targets":targets}),WAIT]
                 assert refs or scenario in {"undelivered","cancelled"}
                 if scenario == "cancelled":
                     [request_id] = ctx["outbound"]
@@ -412,7 +412,7 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
             ]
         assert cap == HVA and ctx["inbound"]
         if n == 1:
-            assert ctx["events"][0]["message"]["references"] == [targets[0]]
+            assert ctx["events"][0]["message"]["targets"] == [targets[0]]
             if scenario == "missing":
                 return [
                     ("report", {"request_id": ctx["inbound"][0], "content": "Assessment omitted."}),

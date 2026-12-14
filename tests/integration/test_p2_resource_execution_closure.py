@@ -129,7 +129,7 @@ async def test_finite_raw_authority_preserves_review_without_forging_support(
                         {
                             "receiver": HVA,
                             "content": "Independently check this state.",
-                            "references": [target],
+                            "targets": [target],
                         },
                     ),
                     WAIT,

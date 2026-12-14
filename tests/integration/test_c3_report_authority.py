@@ -78,7 +78,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                         {
                             "receiver": HVA,
                             "content": "Review the supplied version.",
-                            "references": [target],
+                            "targets": [target],
                         },
                     ),
                     WAIT,

@@ -331,11 +331,14 @@ def tool_result(call_id: str, result: dict) -> dict:
 
 def communication_tools(*, capability=None) -> list[dict]:
     """Communication schemas. FINISH requires explicit Result references."""
-    from anthill.host.report_authority import VERIFIER
+    from anthill.host.report_authority import GENERAL, VERIFIER
 
     formal = capability in (None, VERIFIER)
+    assign = capability in (None, GENERAL)
 
     def parameter(name, key):
+        if key == "targets":
+            return {"type": "array", "items": {"type": "string", "pattern": "^(hyp|claim):.+@[1-9][0-9]*$"}}
         if key == "reviews":
             schema = FORMAL_REPORT.json_schema()
             return {"type": "array", "minItems": 1,
@@ -356,17 +359,23 @@ def communication_tools(*, capability=None) -> list[dict]:
         ),
         "request": (
             "Ask another role to investigate. An identical open REQUEST returns its existing ID "
-            "and delivery status without resending. In a GDA-to-HVA verification REQUEST, "
-            "each exact Hypothesis or Claim version in references is a separate formal "
-            "review target. Do not prescribe a verdict. "
-            "Mention background-only Claims in content, not references."
+            "and delivery status without resending. Give the question, purpose and boundaries in "
+            "content. References are background only."
         ),
+        "handoff": "Transfer ownership. Separate observations, inferences and important unknowns. "
+                   "Cite existing structure and sources without retelling the investigation or choosing an RCA.",
+        "inform": "One-way notice only. It neither delegates work nor answers or closes a request.",
         "report": (
             "Answer one delivered open request. Ordinary: content and optional references. "
             "Formal verification: reviews only, one per requested exact version. Give a concise "
             "reason and cite delivered evidence or grounded Claims for each directional verdict."
         ),
     }
+    if assign:
+        descriptions["request"] += (
+            " For formal HVA verification list exact Hypothesis or Claim versions once in targets. "
+            "Each requires its own review. Leave the verdict open."
+        )
     if not formal:
         descriptions["report"] = "Answer one delivered open request with content and optional references."
     return [
@@ -377,9 +386,12 @@ def communication_tools(*, capability=None) -> list[dict]:
                 **({"description": descriptions[name]} if name in descriptions else {}),
                 "parameters": {
                     "type": "object",
-                    "properties": {key: parameter(name, key) for key in fields if formal or key != "reviews"},
+                    "properties": {
+                        key: parameter(name, key) for key in fields
+                        if (formal or key != "reviews") and (assign or key != "targets")
+                    },
                     "required": ["request_id"] if name == "report" and formal else [
-                        key for key in fields if key not in {"references", "reviews"} or name == "finish"
+                        key for key in fields if key not in {"references", "reviews", "targets"} or name == "finish"
                     ],
                     "additionalProperties": False,
                 },

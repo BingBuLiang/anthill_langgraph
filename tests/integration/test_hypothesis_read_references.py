@@ -15,7 +15,7 @@ from anthill.network.adapters.fake import FakeReadGateway
 from anthill.network.frr import READ_DEVICE_CONFIG, READ_LLDP_NEIGHBORS
 
 
-@pytest.mark.parametrize("role", ["gda", "hva"])
+@pytest.mark.parametrize("role", ["gda", "hva", "background"])
 @pytest.mark.parametrize("kind", ["structured", "cli"])
 @pytest.mark.parametrize("mode", ["exact", "unknown", "stale", "wrong_target"])
 async def test_read_binding_is_authorized_against_the_actual_actor_and_wire(
@@ -65,14 +65,15 @@ async def test_read_binding_is_authorized_against_the_actual_actor_and_wire(
             ]
         if n == 2:
             refs.extend(ctx["workbench"]["feedback"][0]["result"]["hypotheses"])
-            if role == "hva":
+            if role != "gda":
                 return [
                     (
                         "request",
                         {
                             "receiver": HVA,
                             "content": "Review this task only.",
-                            "references": refs[:1],
+                            "targets": refs[:1] if role == "hva" else [],
+                            "references": refs[1:] if role == "hva" else refs,
                         },
                     ),
                     WAIT,
@@ -90,7 +91,7 @@ async def test_read_binding_is_authorized_against_the_actual_actor_and_wire(
             allowed_operations=frozenset({READ_LLDP_NEIGHBORS, "READ_CLI"}),
         ),
     )
-    allowed = mode == "exact" or mode == "wrong_target" and role == "gda"
+    allowed = (mode == "exact" and role != "background") or (mode == "wrong_target" and role == "gda")
     assert len(env.adapter.calls) == int(allowed)
     with store.transaction(write=False) as tx:
         reports = [

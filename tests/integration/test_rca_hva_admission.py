@@ -36,7 +36,7 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
         return "request", {
             "receiver": HVA,
             "content": content,
-            "references": [target],
+            "targets": [target],
         }
     if mode == "recipient_denied":
         from anthill.infrastructure.storage.sqlite_store import DomainTransaction
@@ -125,7 +125,7 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
                 if item.get("message", {}).get("primitive") == "REQUEST"
             ]
             requests.append(request_message["message_id"])
-            assert request_message["references"] == [subjects[0 if conflict else len(requests) - 1]]
+            assert request_message["targets"] == [subjects[0 if conflict else len(requests) - 1]]
             assert requests[-1] in ctx["inbound"]
         index = len(requests) - 1
         fact = SECOND if index == 0 else FACT

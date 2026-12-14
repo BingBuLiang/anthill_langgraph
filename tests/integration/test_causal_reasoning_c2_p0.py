@@ -44,7 +44,7 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_review_gue
                 [refs["target"]] = feedback[0]["result"]["hypotheses"]
                 return [("request", {
                     "receiver": HVA, "content": "Independently assess this causal mechanism.",
-                    "references": [refs["target"]],
+                    "targets": [refs["target"]],
                 }), WAIT]
             if n == 3:
                 [event] = context["events"]

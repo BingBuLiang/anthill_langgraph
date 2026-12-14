@@ -83,7 +83,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
             return [("report", {"request_id": pins["scoping"], "content": "Withdrawn."}), WAIT]
         if role == HVA:
             if n == 1:
-                assert ctx["events"][0]["message"]["references"] == [pins["hyp"]]
+                assert ctx["events"][0]["message"]["targets"] == [pins["hyp"]]
                 pins["hva"] = ctx["inbound"][0]
                 return [INSPECT]
             if n == 2:
@@ -106,7 +106,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
         if n == 3:
             [pins["hyp"]] = feedback[0]["result"]["hypotheses"]
             return [("request", {"receiver": HVA, "content": "Check mechanism.",
-                                 "references": [pins["hyp"]]}), WAIT]
+                                 "targets": [pins["hyp"]]}), WAIT]
         if n == 4:
             pins["review"] = ctx["events"][0]["message"]["message_id"]
             return [proposal(pins["hyp"], [pins["review"]])]

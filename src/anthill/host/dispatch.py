@@ -15,6 +15,7 @@ from anthill.host.diagnosis_context import result_feedback
 from anthill.evidence.references import ReferenceIssue
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import native_action
+from anthill.host.report_authority import request_targets
 from anthill.host.validation import validation_detail
 from anthill.network.cli_policy import cli_admission_issue
 from anthill.network.errors import CliCommandDenied
@@ -160,7 +161,10 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_re
                outcome="CANCELLED", reason_code="CALLER_CANCELLED")
         return {"request_id": request}
     pins = _pins(tx, case_id, actor, args, resolve)
-    if not all(authorize(tx, case_id, actor, "disclose", (target, pin)) for pin in pins):
+    targets = request_targets(tx, case_id, actor, target, args.get("targets", ()))
+    if any(resolve(tx, case_id, actor, pin) != pin for pin in targets):
+        raise ValueError("REFERENCE_DENIED")
+    if not all(authorize(tx, case_id, actor, "disclose", (target, pin)) for pin in (*pins, *targets)):
         raise ValueError("REFERENCE_DENIED")
     body = args.get("content")
     if name == "report":
@@ -183,13 +187,14 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_re
         raise ValueError("POLICY_DENIED")
     if name == "request":
         # Compare only authorized, resolved pins. Preserve the first message's reference order.
-        pins = list(dict.fromkeys(pins))
+        pins = [pin for pin in dict.fromkeys(pins) if pin not in targets]
         bindings = set(pins)
         for ref, parties in relations.items():
             if parties != (actor, target):
                 continue
             prior = tx.message(case_id, ref)
-            if prior["content"] == args["content"] and set(prior["references"]) == bindings:
+            if (prior["content"] == args["content"] and set(prior["references"]) == bindings
+                    and set(prior.get("targets", ())) == set(targets)):
                 delivered = any(
                     e.get("message_id") == ref for _, e in tx.confirmed(case_id, target)
                 )
@@ -204,7 +209,7 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_re
             raise ValueError("POLICY_DENIED")
         tx.transfer_owner(case_id, actor, target)
     identity = ("r:" if name == "request" else "m:") + token_urlsafe(9)
-    tx.add_message(case_id, identity, name.upper(), actor, target, body, pins, request)
+    tx.add_message(case_id, identity, name.upper(), actor, target, body, pins, request, targets=targets)
     if name == "report":
         _close(tx, case_id, actor, request, target, outcome="REPORTED", message_id=identity)
         return {"message_id": identity, "request_id": request}

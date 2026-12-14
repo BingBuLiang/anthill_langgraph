@@ -51,7 +51,10 @@ async def test_directed_request_discloses_only_current_permitted_pins(
             return [WAIT]
         assert cap == DISCOVERY and ctx["inbound"]
         [incoming] = [e["message"] for e in ctx["events"]]
-        assert incoming["content"] == QUESTION
+        if scenario == "withheld":
+            assert incoming["body_withheld"] and "content" not in incoming
+        else:
+            assert incoming["content"] == QUESTION
         assert incoming["receiver"] == ctx["instance_handle"]
         assert ctx["inbound"] == [incoming["message_id"]]
         assert incoming["references"] == ([] if scenario == "withheld" else pins)

@@ -57,7 +57,7 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
             if n == 2:
                 targets.extend(feedback[0]["result"]["hypotheses"])
                 return [*(("request", {"receiver": HVA, "content": "Evaluate independently.",
-                                       "references": [target]}) for target in targets), WAIT]
+                                       "targets": [target]}) for target in targets), WAIT]
             for event in context["events"]:
                 message = event.get("message", {})
                 if message.get("primitive") == "REPORT":
@@ -89,7 +89,7 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
         if n == 1:
             for item in context["events"]:
                 message = item["message"]
-                [target] = message["references"]
+                [target] = message["targets"]
                 requests[target] = message["message_id"]
             assert set(context["inbound"]) == set(requests.values()) and len(requests) == 2
         index, step = divmod(n - 1, 2)

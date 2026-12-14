@@ -174,7 +174,7 @@ async def runtime_anchor(
                     {
                         "receiver": runtime.HVA,
                         "content": "Review the configuration.",
-                        "references": [refs["hypothesis"]],
+                        "targets": [refs["hypothesis"]],
                     },
                 ),
                 runtime.WAIT,
