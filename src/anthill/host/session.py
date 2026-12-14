@@ -6,7 +6,8 @@ from json import dumps
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.epochs import current_epochs
 from anthill.host.history import (
-    delivered_requests, material_delivered, repetition_feedback, source_only_refs, visible_message,
+    delivered_requests, material_delivered, repetition_feedback, source_only_refs,
+    topology_discovery_feedback, visible_message,
 )
 
 
@@ -66,11 +67,16 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
                 indirect = list(dict.fromkeys(indirect))
                 if indirect:
                     item["source_only_refs"] = indirect
-    if source := context["workbench"].get("source_revision"):
+    source = context["workbench"].get("source_revision")
+    is_scoping = row["capability"] == "diagnosis.scoping"
+    journal = tx.diagnosis_events(case_id) if is_scoping or source else ()
+    if is_scoping and (notice := topology_discovery_feedback(journal, actor)):
+        context["investigation_feedback"] = notice
+    if source:
         snapshot = (owner, task.revision, current_epochs(tx, case_id).model_dump())
         source["execution"] = sha256(dumps(snapshot).encode()).hexdigest()
         feedback = repetition_feedback(
-            history, journal=tx.diagnosis_events(case_id), actor=actor,
+            history, journal=journal, actor=actor,
             execution=source["execution"],
         )
         if feedback:

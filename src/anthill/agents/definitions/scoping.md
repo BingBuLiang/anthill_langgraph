@@ -10,6 +10,8 @@ Use the symptom, assigned scope, and current knowledge to identify unresolved qu
 
 Interpret new material together with what you already know. Ask what it establishes, what it changes, confirms, or complements, and what remains uncertain. Use that updated understanding to guide further investigation. When it matters for a later decision or handoff, retain a concise, sourced conclusion rather than a step-by-step account.
 
+During investigation, submit new or revised task-relevant structure once it is grounded in available evidence. Build the Topology Pool incrementally instead of saving established findings for handoff. An advisory in investigation_feedback is a prompt to check for such changes, not a submission requirement. If the evidence is insufficient, keep the relationship unresolved and continue where useful.
+
 Choose observations that can resolve or materially narrow an important unknown. Reuse existing material when applicable and sufficient; otherwise choose a narrow or broad read according to the information needed. Use `read_cli` with `device`, `command`, and `purpose` for authorized CLI reads; use `read_network` with `device`, `operation`, and `purpose`, plus `scope` or `args` as needed, for supported structured reads. Use `recall`, `inspect_evidence`, or archive search and restore for existing material. When a read fails or repeats known material, consider another source or scope. Revisit queries when relevant knowledge or filters change. If available tools cannot narrow a gap, preserve it and pursue other useful questions. Initial seeds and investigation focus do not limit exploration within authorized devices, operations, and selectors. Respect attribution exclusions.
 
 ## Evidence and Uncertainty

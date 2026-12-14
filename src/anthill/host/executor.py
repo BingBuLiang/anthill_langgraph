@@ -1024,7 +1024,9 @@ def runtime_hooks(
         ("query_topology", _tool(
             "query_topology", Query, query_structure,
             "Query current accessible topology knowledge, not the network itself. Empty results do not prove "
-            "absence. Use exact filters and a limit from 1 to 200 (default 50). Structural facts do not prove forwarding.",
+            "absence. Use exact filters and a limit from 1 to 200 (default 50). Structural facts do not prove forwarding. "
+            "Copy exact topology:node: or topology:edge: references from workbench.material_refs for citations. "
+            "A row ID alone is not a citation.",
         )),
         ("propose_hypotheses", _tool(
             "propose_hypotheses", ProposeHypotheses, write_cognition,

@@ -5,6 +5,7 @@ from collections import Counter
 import pytest
 
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.topology.versions import entity_ref, topology_version
 from test_p2_material_visibility import READ_POLICY
 from test_runtime_evaluation import GDA, HVA, WAIT, feedback_from_wire
 from test_structural_assertions_k4 import (
@@ -82,6 +83,11 @@ async def test_shared_graph_across_roles(tmp_path, monkeypatch, workbench):
             return [query]
         if n in (2, 4):
             result = feedback[0]["result"]
+            pins = ctx["workbench"]["material_refs"]
+            for kind in ("node", "edge"):
+                for row in result[kind + "s"]:
+                    if row.get("supports"):
+                        assert f"{entity_ref(kind, row['id'])}@{topology_version(row)}" in pins
             assert result["edges"][0]["relation"] == "new_relation"
             [record] = result["nodes"][0]["properties"]["state"]
             assert record["value"] == ("initial" if n == 2 else "updated")

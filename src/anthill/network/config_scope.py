@@ -268,17 +268,18 @@ def require_absent_entry(
     spec = anchor.expected_spec
     assert spec is not None
     tokens = spec.tokens
+    route_prefix = (
+        spec.match == "ENTRY_PREFIX" and len(tokens) == 2
+        and tokens[0] in {"ip", "ipv6"} and tokens[1] in {"route", "route-static"}
+    )
+    if route_prefix and scope.path != "global":
+        raise issue("SCOPE_INVALID", "object",
+                    "For a global route command prefix use exactly 'global' as object with a complete "
+                    "configuration. For a scoped entry use its exact parent and identifying tokens.")
     if (
-        any(token.lower() in {"unknown", "placeholder", "todo", "tbd"}
-               for token in tokens)
+        any(token.lower() in {"unknown", "placeholder", "todo", "tbd"} for token in tokens)
         or (len(tokens) == 1 and spec.match == "ENTRY_PREFIX")
-        or (
-            len(tokens) == 2 and tuple(t.casefold() for t in tokens) in _QUALIFIED_PREFIXES
-            and not (
-                spec.match == "ENTRY_PREFIX" and scope.path == "global"
-                and tokens[0] in {"ip", "ipv6"} and tokens[1] in {"route", "route-static"}
-            )
-        )
+        or (not route_prefix and tuple(t.casefold() for t in tokens) in _QUALIFIED_PREFIXES)
     ):
         raise issue("DESCRIPTOR_UNSUPPORTED", "expected_spec",
                     "Name the explicit entry or an identifying command prefix with literal tokens.")

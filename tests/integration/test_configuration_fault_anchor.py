@@ -474,3 +474,22 @@ def test_original_q37_anchor_calls_remain_immutable():
         with pytest.raises(ValidationError, match="configuration_anchor_fields"):
             ResponseAnchor.model_validate(old)
         assert sha256(path.read_bytes()).digest() == digest
+
+
+@pytest.mark.parametrize(("scope", "tokens", "field"), [
+    ("current-configuration (global)", ["ip", "route-static"], "object"),
+    ("global", ["route-static"], "expected_spec"),
+    ("global", ["ip", "route-static"], None),
+])
+async def test_route_prefix_scope_feedback(tmp_path, monkeypatch, scope, tokens, field):
+    store = SQLiteDomainStore(tmp_path / "prefix.db")
+    result, [outcome], _ = await runtime_anchor(
+        store, monkeypatch, command="display current-configuration",
+        data=b"sysname R\n#\nreturn\n",
+        alter={"object": scope, "expected_spec": {"match": "ENTRY_PREFIX", "tokens": tokens}},
+    )
+    if field:
+        assert outcome["detail"][0]["field_path"] == f"selected[0].anchors[0].{field}"
+        assert result.status == CaseStatus.STOPPED
+    else:
+        assert result.status == CaseStatus.COMPLETED

@@ -62,6 +62,41 @@ def delivered_requests(tx, case_id, actor):
     }
 
 
+def topology_discovery_feedback(journal, actor):
+    """Advisory projection from recorded actions, never a condition on execution."""
+    threshold = 3
+    observed = at_last_invocation = 0
+    for event in journal:
+        kind = event["kind"]
+        if kind == "invoked" and event["actor"] == actor:
+            at_last_invocation = observed
+        if kind != "action" or event["outcome"] != "EXECUTED":
+            continue
+        result = event.get("result")
+        if not isinstance(result, dict):
+            continue
+        if event["name"] == "assert_structure":
+            if any(item.get("ok") and item.get("changed") for item in result.get("operations", ())):
+                observed = at_last_invocation = 0
+        elif (event["actor"] == actor and event["name"] in {"read_cli", "read_network"}
+              and result.get("observation_id") and result.get("status") == "SUCCEEDED"
+              and result.get("evidence_status") in {"ACQUIRED", "INCOMPLETE"}
+              and result.get("cli_status") in {None, "OUTPUT_PRESENT"}
+              and not result.get("error_code") and not result.get("reused")
+              and (result.get("adapter_calls") if result.get("physical_reads") is None
+                   else result["physical_reads"])):
+            observed += 1
+    if observed // threshold <= at_last_invocation // threshold:
+        return None
+    return {
+        "kind": "TOPOLOGY_UPDATE_SUGGESTED",
+        "new_observations_since_topology_update": observed,
+        "guidance": "Check whether the new observations establish or revise any task-relevant "
+                    "structure. Use assert_structure for grounded changes when useful; otherwise "
+                    "continue investigating or hand off when ready. Do not invent relationships.",
+    }
+
+
 def repetition_feedback(history, *, journal=(), actor=None, execution=None):
     """Count equivalent executions of the latest actions without inferring cognitive progress."""
     if not history:
