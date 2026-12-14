@@ -50,12 +50,26 @@ class FormalReport(StrictModel):
 
     class Review(StrictModel):
         target_ref: _ReportRef = Field(description="Exact version assigned in targets.")
-        coverage: Literal["FULL_MECHANISM", "PARTIAL"] = Field(description="Actual coverage.")
+        coverage: Literal["FULL_MECHANISM", "PARTIAL"] = Field(
+            description=(
+                "Scope of assessment, not confidence. FULL_MECHANISM: assessed the entire assigned mechanism. "
+                "PARTIAL: assessed only some premises or causal links."
+            )
+        )
         verdict: Literal["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"] = Field(
-            description="Independent judgment."
+            description=(
+                "Judgment of the assessed scope. SUPPORTED: sufficiently supported. "
+                "REFUTED: contradicted by evidence. PROVISIONAL: directional support with material gaps. "
+                "UNDETERMINED: no reliable directional judgment."
+            )
         )
         references: list[_ReportRef] = Field(description="Delivered evidence or grounded Claims.")
-        reason: ProposalText = Field(description="Decisive reasons, counterevidence and limits.")
+        reason: ProposalText = Field(
+            description=(
+                "Decisive reasoning, counterevidence and limitations. "
+                "Identify unresolved material causal conditions."
+            )
+        )
 
     request_id: _ReportRef = Field(description="Original request ID.")
     reviews: list[Review] = Field(min_length=1, description="All and only requested targets.")
