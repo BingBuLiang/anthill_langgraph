@@ -26,6 +26,8 @@ from anthill.network.cli_policy import cli_admission_issue
 from anthill.network.errors import CliCommandDenied
 
 
+CLOSING_TOOLS = frozenset({"save_diagnosis", "finish"})
+
 _PUBLIC_PERMISSION_GUIDANCE = {
     "ARCHIVE_CURSOR_INVALID": "Restart the search or use the cursor returned for the same query.",
     "ARCHIVE_SOURCE_STALE": "Obtain current authorized evidence before restoring this text.",
@@ -282,12 +284,15 @@ def dispatch(
     tools = tools or {}
     feedback: dict[str, object]
     try:
-        handoff_only = actor == SCOPING and tx.invocation(case_id, turn).get("handoff")
+        invocation = tx.invocation(case_id, turn)
+        handoff_only = actor == SCOPING and invocation.get("handoff")
         if handoff_only and name != "handoff":
             raise ContractViolation("HANDOFF_REQUIRED")
         if (actor == VERIFIER and name != "report"
-                and tx.invocation(case_id, turn).get("report_opportunity")):
+                and invocation.get("report_opportunity") is True):
             raise ContractViolation("REPORT_REQUIRED")
+        if invocation.get("closing") and name not in CLOSING_TOOLS:
+            raise ContractViolation("CLOSING_ACTION_REQUIRED")
         if not authorize(tx, case_id, actor, "dispatch", name):
             raise ValueError("POLICY_DENIED")
         bindings = None

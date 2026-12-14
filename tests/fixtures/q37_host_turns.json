@@ -1,0 +1,110 @@
+{
+  "run": "20261215-031835-Q37",
+  "commands_denied": [
+    35,
+    45,
+    46,
+    47,
+    48,
+    49,
+    52,
+    54,
+    55,
+    56,
+    58,
+    59,
+    60,
+    61,
+    62,
+    63,
+    65
+  ],
+  "denial_catalog": [
+    "show bfd neighbors",
+    "show bgp l2vpn evpn",
+    "show bgp vpnv4 unicast all",
+    "show etherchannel summary"
+  ],
+  "calls": {
+    "45": [
+      [
+        "read_cli",
+        {
+          "device": "BJHQ_CSR1000V_GW_01",
+          "command": "show ip nat translations"
+        }
+      ],
+      [
+        "read_cli",
+        {
+          "device": "BJHQ_CSR1000V_GW_01",
+          "command": "show ip nat statistics"
+        }
+      ]
+    ],
+    "46": [
+      [
+        "read_cli",
+        {
+          "device": "BJHQ_CSR1000V_GW_01",
+          "command": "show ip nat translations"
+        }
+      ],
+      [
+        "read_cli",
+        {
+          "device": "BJHQ_CSR1000V_GW_01",
+          "command": "show ip nat statistics"
+        }
+      ]
+    ],
+    "47": [
+      [
+        "read_cli",
+        {
+          "device": "BJHQ_CSR1000V_GW_01",
+          "command": "show ip nat translations"
+        }
+      ],
+      [
+        "read_cli",
+        {
+          "device": "BJHQ_CSR1000V_GW_01",
+          "command": "show ip nat statistics"
+        }
+      ]
+    ],
+    "48": [
+      [
+        "read_cli",
+        {
+          "device": "BJHQ_CSR1000V_GW_01",
+          "command": "show ip nat translations"
+        }
+      ],
+      [
+        "read_cli",
+        {
+          "device": "BJHQ_CSR1000V_GW_01",
+          "command": "show ip nat statistics"
+        }
+      ]
+    ]
+  },
+  "idle": {
+    "call": 69,
+    "inbound": [],
+    "outbound": []
+  },
+  "terminal_tools": {
+    "78": [
+      "save_diagnosis"
+    ],
+    "79": [
+      "request"
+    ],
+    "80": [
+      "report"
+    ]
+  }
+}

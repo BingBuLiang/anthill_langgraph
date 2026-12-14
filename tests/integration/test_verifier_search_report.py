@@ -73,6 +73,14 @@ async def test_assignment_repeated_whole_search_turns(
             citations.append(feedback[0]["result"]["material_ref"])
             searches.extend(("search_observations", {"observations": source, "query": needle})
                             for needle in ("gate", "missing"))
+        if ctx.get("report_opportunity", {}).get("reason_code") == "CASE_CLOSING_RESERVE":
+            assert mode in {"last", "exhausted"} and menus[-1] == {"report"}
+            if mode == "exhausted":
+                return searches  # Even the last review cannot execute a search.
+            return [("report", {"reviews": [{
+                "coverage": "PARTIAL", "verdict": verdict, "references": [],
+                "reason": "Only the first gate was checked.",
+            }]})]
         if n <= 5:
             assert "report_opportunity" not in ctx and "search_observations" in menus[-1]
             if n in (4, 5):
@@ -124,7 +132,7 @@ async def test_assignment_repeated_whole_search_turns(
         quotas={**DEFAULT_QUOTAS, Budget.LLM_CALL: limit, Budget.LLM_REGULAR_CALL: limit},
     )
     assert result.status == CaseStatus.STOPPED and result.diagnosis_result is None
-    assert menus.count({"report"}) == int(mode not in ("advance", "exhausted"))
+    assert menus.count({"report"}) == int(mode != "advance")
     with store.transaction(write=False) as tx:
         used = tx.budget(CASE)[1].used
         assert used[Budget.LLM_CALL] == used[Budget.LLM_REGULAR_CALL] == len(wires) <= limit

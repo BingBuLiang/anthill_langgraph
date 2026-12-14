@@ -9,6 +9,7 @@ from anthill.host.exceptions import BudgetExceeded
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.budget import reserve, settle
 from anthill.host.dispatch import (
+    CLOSING_TOOLS,
     complete_external,
     dispatch,
     drain_cleanup,
@@ -20,7 +21,7 @@ from anthill.host.native_tools import communication_tools, native_actions, tool_
 from anthill.host.history import (
     CANCEL_EVENTS, STRUCTURED_READ_EVENTS, TOPOLOGY_WRITE_EVENTS,
     HANDOFF_ATTEMPTS, SCOPING, confirm_delivery, delivered_messages, record_reply,
-    repeated_search_stall, scoping_handoff, structure_changed,
+    repeated_verifier_stall, scoping_handoff, structure_changed,
 )
 from anthill.host.report_authority import GENERAL, VERIFIER
 from anthill.evidence.proposals import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
@@ -127,7 +128,32 @@ def _quiescence(tx, case_id, owner, limits):
     tx.enqueue(case_id, owner, sequence)
 
 
-async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, project, tools, retry):
+def _closing_lane(tx, case_id, owner):
+    """Protect the last two calls for GDA; the preceding call can settle an open review."""
+    if owner != GENERAL:
+        return None
+    _, ledger = tx.budget(case_id)
+    calls = ledger.available(BudgetResource.LLM_CALL)
+    if BudgetResource.LLM_REGULAR_CALL in ledger.limits:
+        calls = min(calls, ledger.available(BudgetResource.LLM_REGULAR_CALL))
+    if not 0 < calls <= 3:
+        return None
+    open_review = any(
+        parties == (GENERAL, VERIFIER) and tx.message(case_id, rid).get("targets")
+        for rid, parties in tx.relations(case_id).items()
+    )
+    if not open_review and not any(
+        event["outcome"] == "REPORTED"
+        and tx.message(case_id, event["request_id"]).get("targets")
+        and tx.message(case_id, event["message_id"])["receiver"] == GENERAL
+        for _, event in tx.actor_events(case_id, VERIFIER, kinds=("closed",))
+    ):
+        return None
+    return (VERIFIER if calls == 3 and open_review else GENERAL), calls
+
+
+async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, project, tools, retry,
+                  *, closing_calls=None):
     turn = uuid4().hex
     with store.transaction() as tx:
         owner, limits = tx.execution(case_id)
@@ -145,7 +171,8 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             terminate(tx, case_id, actor, "HANDOFF_ATTEMPTS_EXHAUSTED")
             return
         try:
-            context = load_context(tx, case_id, actor, roles, authorize, resolve, project)
+            context = load_context(tx, case_id, actor, roles, authorize, resolve, project,
+                                   closing=closing_calls is not None)
         except (ContractViolation, PermissionDenied):
             terminate(tx, case_id, actor, "POLICY_DENIED")
             return
@@ -167,27 +194,46 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             if len(context[direction]) == 1:
                 bindings[name] = context[direction][0]
         assigned = {rid: tx.message(case_id, rid).get("targets", ()) for rid in context["inbound"]}
-        report_opportunity = False
+        report_opportunity = actor == VERIFIER and closing_calls is not None
+        report_only = report_opportunity
+        if report_opportunity:
+            context["report_opportunity"] = {
+                "reason_code": "CASE_CLOSING_RESERVE",
+                "guidance": "Use report for the open verification. Preserve partial support, "
+                            "counterevidence and unknowns. This is the last review turn.",
+            }
+        closing = actor == GENERAL and closing_calls is not None
+        if closing:
+            context["closing_budget"] = {
+                "calls_remaining": closing_calls,
+                "guidance": "Review the delivered reports and current evidence. Save a supported "
+                            "Result and use finish to select an accepted Result. Neither action is automatic.",
+            }
         if "report" in bindings:
             rid = bindings["report"]
             targets = assigned[rid]
             if len(targets) == 1 and resolve(tx, case_id, actor, targets[0]) == targets[0]:
                 bindings["target"] = targets[0]
             # One ordinary, metered turn. Never choose among requests or displace new input.
-            if (actor == VERIFIER and targets and not context["events"] and not context["outbound"]
-                    and repeated_search_stall(tx.diagnosis_events(case_id), actor, rid)
-                    and set(targets).issubset(dict(delivered_messages(tx, case_id, actor)).get(
-                        rid, (),
-                    ))
-                    and all(resolve(tx, case_id, actor, pin) == pin for pin in targets)):
+            if (not report_opportunity and actor == VERIFIER and targets
+                    and not context["events"] and not context["outbound"]
+                    and set(targets).issubset(dict(delivered_messages(tx, case_id, actor)).get(rid, ()))
+                    and all(resolve(tx, case_id, actor, pin) == pin for pin in targets)
+                    and (reason := repeated_verifier_stall(
+                        tx.diagnosis_events(case_id), actor, rid, lambda: tx.history(case_id, actor),
+                        execution=context["workbench"].get("source_revision", {}).get("execution"),
+                    ))):
                 report_opportunity = True
+                report_only = reason == "REPEATED_SEARCH"
+                prior = ("Repeated searches returned the same pages. " if reason == "REPEATED_SEARCH"
+                         else "Repeated commands were denied by the read policy. "
+                              "Command unavailability is not network evidence. ")
                 context["report_opportunity"] = {
-                    "reason_code": "REPEATED_SEARCH",
-                    "guidance": (
-                        "Repeated searches returned the same pages. Use report to review each "
-                        "target independently. PARTIAL coverage, counterevidence, REFUTED, "
-                        "PROVISIONAL and UNDETERMINED are valid. Do not infer absence or "
-                        "assume SUPPORTED."
+                    "reason_code": reason,
+                    "guidance": prior + (
+                        "Use report to review each target independently. PARTIAL coverage, "
+                        "counterevidence, REFUTED, PROVISIONAL and UNDETERMINED are valid. "
+                        "Do not infer absence or assume SUPPORTED."
                     ),
                 }
         hidden = set()
@@ -210,7 +256,9 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
             **({"handoff": handoff} if handoff else {}),
-            **({"report_opportunity": True} if report_opportunity else {}),
+            **({"report_opportunity": True if report_only else "advisory"}
+               if report_opportunity else {}),
+            **({"closing": True} if closing else {}),
             basis=context.get("workbench", {}).get("source_revision"),
             **({"bindings": bindings} if bindings else {}),
         )
@@ -224,12 +272,14 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             capability=context["capability"], bindings=bindings,
             report_assignments={rid: bool(targets) for rid, targets in assigned.items()},
         )
-        if handoff or report_opportunity:
+        if handoff or report_only:
             only = "handoff" if handoff else "report"
             menu = [item for item in menu if item["function"]["name"] == only]
         else:
             menu = [item for item in menu if item["function"]["name"] not in hidden]
             menu.extend(t[0] for name, t in tools.items() if name not in hidden)
+            if closing:
+                menu = [item for item in menu if item["function"]["name"] in CLOSING_TOOLS]
         async with asyncio.timeout(limits["deadline"] - time()):
             message, finish, tokens, confirmed, materials = await invoke(
                 definition, context, menu, limits["token_bound"],
@@ -315,7 +365,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
 
 async def _turn(
     store, case_id, actor, row, roles, invoke, authorize, resolve, project, tools, retry,
-    validate_report, admit_finish, select_tools=None,
+    validate_report, admit_finish, select_tools=None, *, closing_calls=None,
 ):
     """Resume from the committed action prefix, never by issuing a second model request."""
     definition = roles.get(row["capability"])
@@ -328,6 +378,7 @@ async def _turn(
                 available = select_tools(tx, case_id, actor, available)
     turn = row["turn"] or await _invoke(
         store, case_id, actor, roles, invoke, authorize, resolve, project, available, retry,
+        closing_calls=closing_calls,
     )
     if not turn:
         return
@@ -335,9 +386,10 @@ async def _turn(
         _, message, _ = tx.turn(case_id, turn)
         _, limits = tx.execution(case_id)
         wait = not message["tool_calls"]
-        if wait and actor == VERIFIER and tx.invocation(case_id, turn).get("report_opportunity"):
+        if (wait and actor == VERIFIER
+                and tx.invocation(case_id, turn).get("report_opportunity") is True):
             wait = False  # Silence on a restricted offer is not a voluntary wait.
-    handed_off = False
+    handed_off = reported = False
     finish_rejected = False
     for ordinal in range(len(message["tool_calls"])):
         with store.transaction() as tx:
@@ -371,9 +423,12 @@ async def _turn(
                 break
         wait |= event["name"] == "wait" and event["outcome"] == "ACCEPTED"
         handed_off |= event["name"] == "handoff" and event["outcome"] == "ACCEPTED"
+        reported |= event["name"] == "report" and event["outcome"] == "ACCEPTED"
         finish_rejected |= event["name"] == "finish" and event["outcome"] == "REJECTED"
     with store.transaction() as tx:
-        if handed_off and not any(actor in pair for pair in tx.relations(case_id).values()):
+        if (handed_off or (actor == VERIFIER and reported)) and not any(
+            actor in pair for pair in tx.relations(case_id).values()
+        ):
             wait = True
         if wait and not finish_rejected and not tx.pending(case_id, actor):
             owner, _ = tx.execution(case_id)
@@ -455,13 +510,26 @@ async def run_case(
                     if rows[owner]["status"] == "DONE":
                         return next(e for e in tx.diagnosis_events(case_id)
                                     if e["kind"] in {"stopped", "finished"})
-                    actor = next((key for key, row in rows.items() if row["status"] == "RUNNING"), None)
+                    active = next((key for key, row in rows.items()
+                                   if row["status"] == "RUNNING" and row["turn"]), None)
+                    closing = None if active else _closing_lane(tx, case_id, owner)
+                    if closing:
+                        actor, closing_calls = closing
+                        if rows[actor]["status"] == "SUSPENDED":
+                            tx.change_status(case_id, actor, "SUSPENDED", "RUNNING")
+                            rows = tx.instances(case_id)
+                    else:
+                        closing_calls = None
+                        actor = active or next(
+                            (key for key, row in rows.items() if row["status"] == "RUNNING"), None,
+                        )
                     if actor is None:
                         _quiescence(tx, case_id, owner, bounds)
                         continue
                 await _turn(
                     store, case_id, actor, rows[actor], roles, invoke, authorize, resolve, project,
                     tools or {}, retry, validate_report, admit_finish, select_tools,
+                    closing_calls=closing_calls,
                 )
         except asyncio.CancelledError:
             with store.transaction() as tx:

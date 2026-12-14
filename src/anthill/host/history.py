@@ -186,39 +186,69 @@ def scoping_handoff(journal, *, observations=()):
     return None
 
 
-def repeated_search_stall(journal, actor, request_id):
-    """Count whole repeated turns, never individual calls in a parallel batch.
+def _denied_cli_key(event, calls):
+    """Compare deterministic admission failures, not failed output or network facts."""
+    if (event["name"], event["outcome"], event.get("reason_code")) != (
+        "read_cli", "REJECTED", "COMMAND_FAMILY_DENIED",
+    ):
+        return None
+    try:
+        args = loads(calls[event["turn"], event["ordinal"]]["function"]["arguments"])
+        detail = event["detail"][0]
+        command = " ".join(args["command"].split())
+        return (detail["device"], command, tuple(detail["allowed_commands"]))
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
 
-    REUSED_QUERY already requires the same normalized search, acknowledged previous
-    page and current archive. A new page, other action or new assignment breaks the run.
-    """
-    rounds, pages, previous = 0, set(), None
+
+def repeated_verifier_stall(journal, actor, request_id, history, *, execution):
+    """Only matching, whole turns under the same assignment and execution conditions."""
+    rounds, actions, previous = 0, set(), None
+    calls = None
     for event in reversed(journal):
         if event.get("actor") != actor:
             continue
         if event["kind"] == "action":
             result = event.get("result")
-            if (event["name"] not in OBSERVATION_SEARCH_ACTIONS or event["outcome"] != "EXECUTED"
-                    or not isinstance(result, dict) or result.get("status") != "REUSED_QUERY"):
-                return False
-            pages.add((result["observation_id"], result["archive_revision"],
-                       tuple(result["scanned_range"]), result.get("next_cursor")))
+            if (event["name"] in OBSERVATION_SEARCH_ACTIONS and event["outcome"] == "EXECUTED"
+                    and isinstance(result, dict) and result.get("status") == "REUSED_QUERY"):
+                actions.add(("REPEATED_SEARCH", result["observation_id"], result["archive_revision"],
+                             tuple(result["scanned_range"]), result.get("next_cursor")))
+            elif event.get("reason_code") == "COMMAND_FAMILY_DENIED":
+                if calls is None:
+                    calls = {
+                        (action["turn"], action["ordinal"]): call
+                        for reply, events in history()
+                        for call, action in zip(reply.get("tool_calls", ()), events)
+                    }
+                if not (key := _denied_cli_key(event, calls)):
+                    return None
+                actions.add(("REPEATED_COMMAND_DENIAL", *key))
+            else:
+                return None
         elif event["kind"] == "invoked":
-            if (not pages or event.get("selected") or event.get("report_opportunity")
+            basis = (event.get("basis") or {}).get("execution")
+            if (not actions or event.get("selected") or event.get("report_opportunity")
                     or event.get("bindings", {}).get("report") != request_id
-                    or previous is not None and previous != pages):
-                return False
+                    or previous is not None and previous != (actions, basis)
+                    or (any(key[0] == "REPEATED_COMMAND_DENIAL" for key in actions)
+                        and (basis is None or basis != execution))):
+                return None
             rounds += 1
             if rounds == STALL_ROUNDS:
                 # Corrections and later searches stay ordinary for this request,
                 # including after restart. A new request has its own identity.
-                return not any(
+                if any(
                     row["kind"] == "invoked" and row.get("report_opportunity")
-                    and row["actor"] == actor and row["bindings"]["report"] == request_id
+                    and row["actor"] == actor and row.get("bindings", {}).get("report") == request_id
                     for row in journal
-                )
-            previous, pages = pages, set()
-    return False
+                ):
+                    return None
+                return ("REPEATED_COMMAND_DENIAL" if any(
+                    key[0] == "REPEATED_COMMAND_DENIAL" for key in actions
+                ) else "REPEATED_SEARCH")
+            previous, actions = (actions, basis), set()
+    return None
 
 
 def topology_discovery_feedback(journal, actor):

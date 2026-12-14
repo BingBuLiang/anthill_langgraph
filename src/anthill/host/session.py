@@ -10,6 +10,7 @@ from anthill.host.history import (
     SCOPING, delivered_requests, material_delivered, repetition_feedback, source_only_refs,
     topology_discovery_feedback, visible_message,
 )
+from anthill.host.report_authority import VERIFIER
 
 
 def project_message(tx, case_id, message, pin, resolve):
@@ -28,7 +29,7 @@ def project_message(tx, case_id, message, pin, resolve):
     return visible_message(message, pin, citation=citation)
 
 
-def load_context(tx, case_id, actor, roles, authorize, resolve, project):
+def load_context(tx, case_id, actor, roles, authorize, resolve, project, *, closing=False):
     """Build one private model input using current authority, not the sender's receipts."""
     row = tx.instances(case_id)[actor]
     if not authorize(tx, case_id, actor, "invoke", row["capability"]):
@@ -37,6 +38,19 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
     events = []
     pending = tx.pending(case_id, actor)
     owner, limits = tx.execution(case_id)
+    if closing:
+        def priority(item):
+            event = item[1]
+            if "message_id" not in event:
+                return 1
+            message = tx.message(case_id, event["message_id"])
+            return not (
+                message["primitive"] == "REQUEST" and message.get("targets")
+                if actor == VERIFIER else
+                message["primitive"] == "REPORT" and message["sender"] == VERIFIER
+            )
+
+        pending.sort(key=priority)
     batch = pending[:limits.get("inbox_capacity")]
     for sequence, event in batch:
         if "message_id" in event:
