@@ -3,7 +3,7 @@
 from hashlib import sha256
 from json import dumps, loads
 
-from anthill.communication.messages import PARAMETERS
+from anthill.communication.messages import ACTIONS
 from anthill.contracts.errors import PermissionDenied
 from anthill.topology.versions import entity_ref, topology_version
 
@@ -207,7 +207,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             content = args.get("content")
             if name == "finish" and isinstance(content, str) and content.strip():
                 args.pop("content")  # FINISH selects immutable Results.
-            if name in PARAMETERS:
+            if name in ACTIONS:
                 for field in ("references", "targets"):
                     if isinstance(args.get(field), list):
                         args[field] = sorted(args[field], key=str)
@@ -267,7 +267,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             signature, fresh = outcome(event)
             if key not in latest:
                 if fresh or (
-                    key[0] in PARAMETERS and key[0] != "request" and event["outcome"] == "ACCEPTED"
+                    key[0] in ACTIONS and key[0] != "request" and event["outcome"] == "ACCEPTED"
                 ):
                     stopped.add(key)
                     continue

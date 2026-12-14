@@ -6,7 +6,7 @@ from time import time
 
 from pydantic import ValidationError
 
-from anthill.communication.messages import PARAMETERS, resolve_receiver
+from anthill.communication.messages import ACTIONS, resolve_receiver
 from anthill.case.records import CaseStatus
 from anthill.host.exceptions import BudgetExceeded
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
@@ -129,7 +129,7 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
             guidance="Submit FINISH in a separate model turn after receiving coverage feedback for saved Results.",
         )
     basis = tx.changes
-    result = admit_finish(tx, case_id, actor, args["content"], args.get("references", ()), identity)
+    result = admit_finish(tx, case_id, actor, args["content"], args["references"], identity)
     if tx.changes != basis or tx.execution(case_id)[0] != actor:
         raise ContractViolation("ADMISSION_CHANGED")
     if result is None:
@@ -248,12 +248,13 @@ def dispatch(
     call = reply["tool_calls"][ordinal]
     name = call["function"]["name"]
     tools = tools or {}
+    feedback: dict[str, object]
     try:
         if not authorize(tx, case_id, actor, "dispatch", name):
             raise ValueError("POLICY_DENIED")
-        name, args = native_action(call, tools)
+        name, args = native_action(call, tools, capability=instances[actor]["capability"])
         with tx.savepoint():
-            if name in PARAMETERS:
+            if name in ACTIONS:
                 if name == "wait":
                     result = {}
                 elif name == "finish":
@@ -281,8 +282,26 @@ def dispatch(
             "outcome": "REJECTED", "reason_code": "INVALID_ACTION",
             "detail": validation_detail(error, schema, redact_unknown=True),
         }
-    except ModelCallFailed:
+    except ModelCallFailed as error:
         feedback = {"outcome": "REJECTED", "reason_code": "INVALID_ACTION"}
+        if error.code == "INVALID_ACTION" and error.detail:
+            feedback["detail"] = error.detail
+            # Keep existing repair guidance when a malformed pin fails before domain admission.
+            first = error.detail[0]
+            if name == "finish" and all(
+                str(item["field_path"]).split("[")[0] == "references"
+                and item["error_type"] in {"missing", "too_short", "string_pattern_mismatch"}
+                for item in error.detail
+            ):
+                feedback["reason_code"] = "FINISH_PROPOSAL_REQUIRED"
+                guidance = "Select at least one Result saved by propose_result in finish.references."
+                feedback["detail"] = [{
+                    "code": feedback["reason_code"], "field_path": first["field_path"],
+                    "message": guidance, "next_step": guidance, "repair": "FINISH",
+                }]
+            elif (name == "request" and first["error_type"] == "string_pattern_mismatch"
+                  and str(first["field_path"]).startswith("targets[")):
+                feedback["reason_code"] = "REQUEST_TARGET_UNAVAILABLE"
     except CliCommandDenied as error:
         issue = cli_admission_issue(error)
         assert issue is not None
@@ -316,7 +335,7 @@ def dispatch(
                 ) if key in error.details} if report_targets else {}),
             }]
     except (DomainError, RuntimeError):
-        if name in PARAMETERS:
+        if name in ACTIONS:
             raise
         feedback = {"outcome": "FAILED", "reason_code": "TOOL_ERROR"}
     except ValueError as error:

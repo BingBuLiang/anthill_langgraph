@@ -9,7 +9,7 @@ import pytest
 from test_p2_material_visibility import READ, READ_POLICY, Replay
 from test_runtime_evaluation import CASE, WAIT, diagnose, feedback_from_wire
 
-from anthill.communication.messages import PARAMETERS
+from anthill.communication.messages import ACTIONS
 from anthill.host.history import repetition_feedback
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.capabilities import CapabilityRegistry
@@ -121,9 +121,9 @@ async def test_real_model_input_warns_after_two_without_blocking(tmp_path, monke
         assert len(actions) == 4 and all(row["outcome"] == "EXECUTED" for row in actions)
 
 
-@pytest.mark.parametrize("tool", PARAMETERS)
+@pytest.mark.parametrize("tool", ACTIONS)
 def test_communication_failures_and_accepted_request_facts(tool):
-    args = {field: [] if field == "references" else "example" for field in PARAMETERS[tool]}
+    args = {field: [] if field == "references" else "example" for field in ACTIONS[tool].model_fields}
 
     def detect(outcome, *, changed_error=False):
         trials = []

@@ -50,6 +50,7 @@ def test_request_cannot_forge_the_runtime_authority(forged):
     with pytest.raises(ValueError, match="^INVALID_ACTION$") as rejected:
         native_action(call("request", json.dumps(args)), {})
     assert secret not in str(rejected.value)
+    assert secret not in json.dumps(rejected.value.detail)
 
 
 @pytest.mark.parametrize("arguments", [
@@ -85,3 +86,70 @@ def test_native_batch_accepts_distinct_ids_but_never_a_duplicate_or_truncated_ba
 def test_report_needs_a_single_request_identity_and_never_selects_a_receiver(args):
     with pytest.raises(ValueError, match="INVALID_ACTION"):
         native_action(call("report", json.dumps(args)), {})
+
+
+@pytest.mark.parametrize("role", ["diagnosis.general", "diagnosis.verifier", "diagnosis.scoping"])
+def test_role_specific_communication_models_and_parser(role):
+    from anthill.communication.messages import ACTIONS, validate_action
+
+    menu = {t["function"]["name"]: t["function"]["parameters"]
+            for t in communication_tools(capability=role)}
+    assert menu.keys() == ACTIONS.keys()
+    assert ("targets" in menu["request"]["properties"]) == (role == "diagnosis.general")
+    assert ("reviews" in menu["report"]["properties"]) == (role == "diagnosis.verifier")
+    ordinary = {"request_id": "r:x", "content": "  Observed.  "}
+    request = {"receiver": "diagnosis.verifier", "content": "Check the observed state."}
+    for name, args in {
+        "request": request, "report": ordinary, "inform": request, "handoff": request,
+        "cancel": {"request_id": "r:x"}, "wait": {},
+        "finish": {"content": "Adopt the finding.", "references": ["result:one"]},
+    }.items():
+        schema = menu[name]
+        assert schema["additionalProperties"] is False
+        assert set(schema.get("required", [])) <= args.keys()
+        assert all("description" in field for field in schema["properties"].values())
+        assert native_action(call(name, json.dumps(args)), {}, capability=role) == (name, args)
+        for bad in [args | {"producer": "fake"}, *(
+            args | {field: value} for field in args for value in [False, 1, None, {}, " "]
+        )]:
+            with pytest.raises(ValueError):
+                validate_action(name, bad)
+    assigned = request | {"targets": ["hyp:H@1", "claim:C@2"]}
+    formal = {"request_id": "r:x", "reviews": [{
+        "target_ref": "hyp:H@1", "coverage": "FULL_MECHANISM", "verdict": "SUPPORTED",
+        "references": ["claim:C@2"], "reason": "Observed. " * 200,
+    }]}
+    for name, args, allowed in [("request", assigned, "diagnosis.general"),
+                                ("report", formal, "diagnosis.verifier")]:
+        action = call(name, json.dumps(args))
+        if role == allowed:
+            assert native_action(action, {}, capability=role) == (name, args)
+        else:
+            with pytest.raises(ValueError, match="INVALID_ACTION"):
+                native_action(action, {}, capability=role)
+
+
+def test_two_closed_report_shapes_and_reference_constraints():
+    from anthill.communication.messages import validate_action
+
+    review = {"target_ref": "hyp:H@1", "coverage": "PARTIAL", "verdict": "UNDETERMINED",
+              "references": [], "reason": "Unknown."}
+    formal = {"request_id": "r:x", "reviews": [review]}
+    assert validate_action("report", formal) == formal
+    for bad in (
+        {"request_id": "r:x"}, formal | {"content": "Duplicate."}, formal | {"references": []},
+        formal | {"reviews": []}, formal | {"request_id": "a" * 401},
+        *(formal | {"reviews": [review | patch]} for patch in [
+            {"producer": "fake"}, {"reason": " \n "}, {"target_ref": " "},
+            {"coverage": "FULL"}, {"verdict": "TRUE"}, {"references": [" "]},
+            {"references": ["a" * 401]}, {"references": [1]}, {"reason": False},
+        ]),
+    ):
+        with pytest.raises(ValueError):
+            validate_action("report", bad)
+    for refs in ([], ["m:report"], ["result:"], [1], None):
+        with pytest.raises(ValueError):
+            validate_action("finish", {"content": "Done.", "references": refs})
+    for targets in (["hyp:H"], ["claim:C@0"], ["ev:E@1"], "claim:C@1", [None]):
+        with pytest.raises(ValueError):
+            validate_action("request", {"receiver": "worker", "content": "Check.", "targets": targets})

@@ -135,7 +135,8 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     tools = runtime_hooks(
         roles=roles, read_gateway=None, capabilities=CapabilityRegistry(()), epochs=ContextEpochs(),
     )["tools"]
-    declaration = next(t for t in communication_tools() if t["function"]["name"] == "report")
+    declaration = next(t for t in communication_tools(capability="diagnosis.verifier")
+                       if t["function"]["name"] == "report")
     definition = roles.get("diagnosis.verifier")
     trace = Trace()
     requests = []
@@ -168,7 +169,7 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
         definition, {"instance_handle": "i:verifier"}, [declaration], 1000,
     )
     [call] = native_actions(response, finish)
-    _, parsed = native_action(call, tools)
+    _, parsed = native_action(call, tools, capability="diagnosis.verifier")
     assert parsed["request_id"] == proposal["request_id"]
     assert parsed["reviews"][0]["verdict"] == status
     [wire] = requests
@@ -176,6 +177,11 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     assert set(schema["properties"]) == {"request_id", "reviews", "content", "references"}
     assert schema["required"] == ["request_id"]
     assert schema["additionalProperties"] is False
+    assert schema["if"] == {"required": ["reviews"]}
+    assert set(schema["then"]["required"]) == {"request_id", "reviews"}
+    assert schema["then"]["properties"]["content"] is False
+    assert schema["then"]["properties"]["references"] is False
+    assert set(schema["else"]["required"]) == {"request_id", "content"}
     nested = schema["properties"]["reviews"]["items"]
     assert set(nested["properties"]) == set(nested["required"]) == {
         "target_ref", "coverage", "verdict", "references", "reason",

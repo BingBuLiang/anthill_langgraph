@@ -5,15 +5,21 @@ from hashlib import sha256
 from json import JSONDecodeError, loads
 from math import isfinite
 from re import fullmatch
+from typing import Any
 
+from pydantic import ValidationError
 from pydantic_core import to_json
 
-from anthill.communication.messages import PARAMETERS, FORMAL_REPORT, validate_action
-from anthill.evidence.material_names import CaseReferences, map_material_refs, short_name
+from anthill.communication.messages import ACTIONS, action_schema, validate_action
+from anthill.evidence.material_names import (
+    CaseReferences,
+    map_material_refs,
+    material_ranges,
+    short_name,
+)
 from anthill.host.exceptions import ModelCallFailed
-from anthill.host.validation import schema_issue
-from typing import Any
-from anthill.evidence.material_names import material_ranges
+from anthill.host.report_authority import GENERAL, VERIFIER
+from anthill.host.validation import schema_issue, validation_detail
 
 
 def compact_schema(
@@ -329,82 +335,35 @@ def tool_result(call_id: str, result: dict) -> dict:
     return {"role": "tool", "tool_call_id": call_id, "content": to_json(result).decode()}
 
 
-def communication_tools(*, capability=None) -> list[dict]:
-    """Communication schemas. FINISH requires explicit Result references."""
-    from anthill.host.report_authority import GENERAL, VERIFIER
-
-    formal = capability in (None, VERIFIER)
-    assign = capability in (None, GENERAL)
-
-    def parameter(name, key):
-        if key == "targets":
-            return {"type": "array", "items": {"type": "string", "pattern": "^(hyp|claim):.+@[1-9][0-9]*$"}}
-        if key == "reviews":
-            schema = FORMAL_REPORT.json_schema()
-            return {"type": "array", "minItems": 1,
-                    "items": {**schema["$defs"]["ReviewFields"], "additionalProperties": False}}
-        if key != "references":
-            return {"type": "string"}
-        if name == "finish":
-            return {
-                "type": "array", "minItems": 1,
-                "items": {"type": "string", "pattern": "^result:.+"},
-            }
-        return {"type": "array", "items": {"type": "string"}}
-
-    descriptions = {
-        "finish": (
-            "After coverage feedback select saved Result IDs only. Host rechecks reports. "
-            "To revise report choices, basis or anchors, use propose_result and select the new ID."
-        ),
-        "request": (
-            "Ask another role to investigate. An identical open REQUEST returns its existing ID "
-            "and delivery status without resending. Give the question, purpose and boundaries in "
-            "content. References are background only."
-        ),
-        "handoff": "Transfer ownership. Separate observations, inferences and important unknowns. "
-                   "Cite existing structure and sources without retelling the investigation or choosing an RCA.",
-        "inform": "One-way notice only. It neither delegates work nor answers or closes a request.",
-        "report": (
-            "Answer one delivered open request. Ordinary: content and optional references. "
-            "Formal verification: reviews only, one per requested exact version. Give a concise "
-            "reason and cite delivered evidence or grounded Claims for each directional verdict."
-        ),
+def _communication_options(capability):
+    return {
+        "allow_targets": capability in (None, GENERAL),
+        "allow_reviews": capability in (None, VERIFIER),
     }
-    if assign:
-        descriptions["request"] += (
-            " For formal HVA verification list exact Hypothesis or Claim versions once in targets. "
-            "Each requires its own review. Leave the verdict open."
-        )
-    if not formal:
-        descriptions["report"] = "Answer one delivered open request with content and optional references."
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": name,
-                **({"description": descriptions[name]} if name in descriptions else {}),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        key: parameter(name, key) for key in fields
-                        if (formal or key != "reviews") and (assign or key != "targets")
-                    },
-                    "required": ["request_id"] if name == "report" and formal else [
-                        key for key in fields if key not in {"references", "reviews", "targets"} or name == "finish"
-                    ],
-                    "additionalProperties": False,
+
+
+def communication_tools(*, capability=None) -> list[dict]:
+    tools = []
+    for name in ACTIONS:
+        schema = action_schema(name, **_communication_options(capability))
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": schema.pop("description"),
+                    "parameters": compact_schema(schema),
                 },
-            },
-        }
-        for name, fields in PARAMETERS.items()
-    ]
+            }
+        )
+    return tools
 
 
 def native_actions(message: dict, finish_reason: str) -> list[dict]:
     """Fail closed on an incomplete or unbindable batch before any action is applied."""
     if (
-        not isinstance(message, dict) or message.get("role") != "assistant"
+        not isinstance(message, dict)
+        or message.get("role") != "assistant"
         or any(key in message for key in ("function_call", "refusal", "audio"))
         or (message.get("content") is not None and not isinstance(message["content"], str))
     ):
@@ -416,10 +375,19 @@ def native_actions(message: dict, finish_reason: str) -> list[dict]:
     return tool_calls(message)
 
 
-def native_action(call: dict, tools) -> tuple[str, dict]:
+def native_action(call: dict, tools, *, capability=None) -> tuple[str, dict]:
     name, arguments = tool_arguments(
         call,
-        set(PARAMETERS).union(tools),
+        ACTIONS.keys() | set(tools),
         allow_trailing_comma=False,
     )
-    return name, validate_action(name, arguments) if name in PARAMETERS else arguments
+    if name not in ACTIONS:
+        return name, arguments
+    try:
+        return name, validate_action(name, arguments, **_communication_options(capability))
+    except ValidationError as error:
+        schema = action_schema(name, **_communication_options(capability))
+        raise ModelCallFailed(
+            "INVALID_ACTION", code="INVALID_ACTION", stage="TOOL_ARGUMENT_VALIDATION",
+            detail=validation_detail(error, schema, redact_unknown=True),
+        ) from None
