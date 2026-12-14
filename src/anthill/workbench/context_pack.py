@@ -23,7 +23,6 @@ from anthill.workbench.views import (
     PackTaskConstraints,
 )
 from anthill.evidence.epochs import ContextEpochs, EpochMatch
-from anthill.knowledge.skill_material import KnowledgeSlice, SkillCatalogEntry, SkillLoadFeedback
 from anthill.evidence.feedback import ReadFeedback
 from anthill.evidence.status import EvidenceOrigin
 from anthill.contracts.errors import ContractViolation
@@ -70,11 +69,6 @@ def build_context_pack(
     focus_handoff: bool = False,
     prioritize_connection_ports: bool = False,
     acquired_topology: Collection[str] = (),
-    skill_catalog: tuple[SkillCatalogEntry, ...] = (),
-    omitted_skills: int = 0,
-    knowledge_slices: tuple[KnowledgeSlice, ...] = (),
-    omitted_knowledge_slices: int = 0,
-    skill_feedback: SkillLoadFeedback | None = None,
     retained_spans: Sequence[EvidenceSpan] = (),
     scoped_operations: frozenset[str] | None = None,
     permitted_context_material: Callable[[str], bool] | None = None,
@@ -335,11 +329,6 @@ def build_context_pack(
         read_feedback=read_feedback,
         observation_summary=summaries,
         omitted_observations=len(visible_observations) - len(summaries),
-        skill_catalog=skill_catalog,
-        omitted_skills=omitted_skills,
-        knowledge_slices=knowledge_slices,
-        omitted_knowledge_slices=omitted_knowledge_slices,
-        skill_feedback=skill_feedback,
         retained_spans=visible_retained_spans,
         omitted_retained_spans=omitted_retained_spans,
     )

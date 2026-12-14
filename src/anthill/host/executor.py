@@ -43,7 +43,7 @@ from anthill.host.diagnosis_read import (
 )
 from anthill.host.native_tools import compact_schema
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.host.scope import initialize_scope, task_protocol_domains
+from anthill.host.scope import initialize_scope
 from anthill.host.read_coordinator import commit_observation
 from anthill.host.report_authority import (
     GENERAL,
@@ -57,8 +57,7 @@ from anthill.host.report_authority import (
 )
 from anthill.host.resources import BudgetResource
 from anthill.host.evidence_access import prepare_archive_search, search_locator_current, verified_restore
-from anthill.knowledge.skill_material import KnowledgeSlice
-from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillSessionState
+from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
 from anthill.network.errors import CliCommandDenied
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 from anthill.network.reads import READ_CLI, ReadRequest
@@ -125,6 +124,7 @@ def runtime_hooks(
 ):
     """Bind one Case's frozen policy and real read gateway; SQLite owns all mutable state."""
     registered = frozenset(roles.ids())
+    skills = skill_registry or DEFAULT_SKILL_REGISTRY
 
     def material(tx, case_id, ref):
         if ref.startswith("span:") and not allow_model_raw_output:
@@ -273,6 +273,8 @@ def runtime_hooks(
         from anthill.host.native_tools import tool_result
 
         messages, replayed, material_refs = [], {}, set()
+        # Only complete bodies emitted into this very request justify a shorter result.
+        visible_bodies = {}
         actions = {(e["turn"], e["ordinal"]): e for _, batch in history for e in batch}
         for entry in read(tx, case_id, actor, kinds=("delivery", "response")):
             if entry["kind"] == "delivery":
@@ -317,6 +319,10 @@ def runtime_hooks(
                             except DomainError:
                                 safe = False
                     value = _project_feedback(event) if safe else {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
+                    if safe and event["name"] == "load_skill" and "result" in value:
+                        value = {**value, "result": _project_skill_result(
+                            value["result"], call, visible_bodies, event["turn"], ordinal,
+                        )}
                     if safe and (ref := message_target(event)):
                         msg = recalled_message(tx, case_id, actor, ref)
                         if msg is None:
@@ -353,6 +359,8 @@ def runtime_hooks(
                 capabilities=capabilities, epochs=epochs,
                 store=store, material=material, allow_raw=allow_model_raw_output,
             )
+        if "load_skill" in roles.get(tx.instances(case_id)[actor]["capability"]).tool_tags:
+            output["skill_catalog"] = skills.catalog()
         resident = {
             window["evidence_ref"]: window["text"]
             for window in output.get("evidence_working_set", ())
@@ -421,7 +429,8 @@ def runtime_hooks(
             if call_id is None:
                 output["feedback"].append(event)
                 continue
-            if not workbench_enabled or cli_denial(event) or message_target(event):
+            if (not workbench_enabled or event["name"] == "load_skill"
+                    or cli_denial(event) or message_target(event)):
                 entry = {key: value for key, value in event.items() if key not in {"result", "detail"}}
             else:
                 entry = dict(event)
@@ -739,61 +748,41 @@ def runtime_hooks(
         return run, commit
 
     def load_skill(tx, case_id, actor, request):
+        if request.skill_id is not None:
+            result = skills.load(request.skill_id, request.section)
+            if result.applicability_status != "PLATFORM_UNKNOWN" or read_gateway is None:
+                return result.model_dump(mode="json", exclude_unset=True)
+
+        # Only platform-specific text and discovery need deployment metadata.
         case = tx.get(case_id)
-        gateway = read_gateway(
-            case, InMemoryObservationStore(), actor,
-        )
-        state = SkillSessionState(
-            registry=skill_registry or DEFAULT_SKILL_REGISTRY,
-            platforms=frozenset(gateway.device_platforms.values()),
-            protocol_domains=task_protocol_domains(case.task),
-            capabilities=capabilities,
-            allowed_operations=case.task.allowed_operations - case.task.denied_operations,
-        )
-        history = [actions for _, actions in tx.history(case_id, actor)]
-        history.append(tx.actions(case_id, tx.instances(case_id)[actor]["turn"]))
-        for actions in reversed(history):
-            snapshots = [event["result"]["knowledge_slices"] for event in actions
-                         if event["name"] == "load_skill" and isinstance(event.get("result"), dict)
-                         and "knowledge_slices" in event["result"]]
-            if not snapshots:
-                continue
-            for raw_slice in snapshots[-1]:
-                item = KnowledgeSlice.model_validate(raw_slice)
-                if state.disclosure_is_current(
-                    item.skill_id, item.section_id, item.skill_version, item.content_digest,
-                ):
-                    state._activate(item)
-            break
-        if request.skill_id is None:
-            active, _ = state.slices()
-            key = sha256(dumps([
-                " ".join(request.query.casefold().split()),
-                [row.model_dump(mode="json") for row in state.registry.all_metadata()],
-                sorted(state.platforms), state.platform_versions, sorted(state.protocol_domains),
-                sorted(state.allowed_operations), sorted(capabilities.operations),
-                state.max_catalog_entries,
-                [state.canonical_ref(row) for row in active],
-            ], sort_keys=True).encode()).hexdigest()
-            prior = next((
-                row["result"] for actions in reversed(history) for row in reversed(actions)
-                if row["name"] == "load_skill" and row["outcome"] == "EXECUTED"
-                and "_skill_search" in row["result"]
-            ), None)
-            if prior is not None and prior["_skill_search"] == key:
-                return {**prior, "reused_result": True}
-            return {**state.search(request.query).model_dump(mode="json"), "_skill_search": key}
-        loaded = sum(e["kind"] == "skill_loaded" for e in tx.diagnosis_events(case_id))
-        feedback = state.load(
-            request.skill_id, request.section, remaining_case_loads=state.max_load_calls - loaded,
-        )
-        if feedback.status == "LOADED":
-            tx.record(case_id, kind="skill_loaded", actor=actor, skill_id=request.skill_id)
-        result = feedback.model_dump(mode="json")
-        if feedback.status == "LOADED":
-            slices, _ = state.slices()
-            result["knowledge_slices"] = [item.model_dump(mode="json") for item in slices]
-        return result
+        gateway = read_gateway(case, InMemoryObservationStore(), actor) if read_gateway else None
+        platforms = [platform for device, platform in getattr(gateway, "device_platforms", {}).items()
+                     if case.task.can_read(device) and platform]
+        versions = getattr(gateway, "platform_versions", None)
+        if request.skill_id is not None:
+            return skills.load(
+                request.skill_id, request.section, platforms=platforms, platform_versions=versions,
+            ).model_dump(mode="json", exclude_unset=True)
+
+        query = " ".join(request.query.casefold().split())
+        key = sha256(dumps([
+            query, [m.model_dump(mode="json") for m in skills.all_metadata()],
+            sorted(platforms), versions,
+        ], sort_keys=True).encode()).hexdigest()
+        turn = tx.instances(case_id)[actor]["turn"]
+        batches = [actions for _, actions in tx.history(case_id, actor)]
+        batches.append(tx.actions(case_id, turn))
+        prior = next((
+            row["result"] for actions in reversed(batches) for row in reversed(actions)
+            if row["name"] == "load_skill" and row["outcome"] == "EXECUTED"
+            and "_skill_search" in row["result"]
+        ), None)
+        if prior is not None and prior["_skill_search"] == key:
+            return {**prior, "reused_result": True}
+        result = skills.search(
+            query, platforms=platforms, platform_versions=versions,
+        ).model_dump(mode="json", exclude_unset=True)
+        return {**result, "reused_result": False, "_skill_search": key}
 
     def restore(tx, case_id, actor, selection):
         if not allow_model_raw_output or store is None:
@@ -1104,7 +1093,7 @@ def runtime_hooks(
         )),
         ("load_skill", _tool(
             "load_skill", SkillLoadProposal, load_skill,
-            "Discover a relevant skill or load a skill by ID and optional section.",
+            "Search metadata with query alone, or read skill_id and optional declared section. General knowledge grants no evidence or command authority.",
         )),
         ("read_network", _tool(
             "read_network", DiagnosisReadProposal, prepare_read,
@@ -1265,6 +1254,52 @@ def _require_current_basis(tx, case_id, actor, *, topology=True):
         raise ContractViolation("MODEL_CASE_CONTEXT_CHANGED")
     if topology and basis.get("topology") != current["topology"]:
         raise ContractViolation("TOPOLOGY_CONTEXT_CHANGED")
+
+
+def _project_skill_result(result, call, visible, turn, ordinal):
+    """Project the recorded action only. Never substitute a newer library resource."""
+    if not isinstance(result, dict) or result.get("status") not in {"LOADED", "REUSED"}:
+        return result
+    unavailable = {
+        "status": "HISTORICAL_SOURCE_UNAVAILABLE",
+        "skill_id": result.get("skill_id"), "section_id": result.get("section_id"),
+        "message": "Original skill text is incomplete or unverifiable. A new load reads the current version.",
+    }
+    try:
+        request = SkillLoadProposal.model_validate_json(call["function"]["arguments"])
+    except ValidationError:
+        return unavailable
+    if (request.skill_id != result.get("skill_id")
+            or (request.section or "SKILL") != result.get("section_id")):
+        return unavailable
+    # Older tool actions can contain multiple resources. Only their requested text
+    # is eligible for historical display. A prose-only reuse cannot prove identity.
+    if "knowledge_slices" in result:
+        rows = result["knowledge_slices"]
+        if not isinstance(rows, list):
+            return unavailable
+        matches = [
+            row for row in rows if isinstance(row, dict)
+            and row.get("skill_id") == request.skill_id
+            and row.get("section_id") == result["section_id"]
+        ]
+        if len(matches) != 1:
+            return unavailable
+        result = {"status": "LOADED", **matches[0]}
+    body = result.get("content")
+    digest = result.get("content_digest")
+    if (result.get("truncated") or not isinstance(body, str) or not body
+            or sha256(body.encode()).hexdigest() != digest
+            or not result.get("skill_version") or not result.get("source_ref")):
+        return unavailable
+    projected = {key: result[key] for key in (
+        "status", "skill_id", "skill_version", "section_id", "reference_version", "references",
+        "applicability_status", "version_verified", "source_ref", "content_digest",
+    ) if key in result}
+    if digest in visible:
+        return {**projected, "status": "ALREADY_VISIBLE", "content_in": visible[digest]}
+    visible[digest] = {"turn": turn, "ordinal": ordinal}
+    return {**projected, "content": body}
 
 
 def _project_feedback(event):

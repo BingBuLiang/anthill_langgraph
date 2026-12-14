@@ -4,7 +4,7 @@ from anthill.contracts.base import StrictModel
 
 
 class SkillCatalogEntry(StrictModel):
-    """Stage K1 bounded Skill catalog entry (metadata only, no body)."""
+    """Search result containing metadata only."""
 
     skill_id: str
     version: str
@@ -13,42 +13,24 @@ class SkillCatalogEntry(StrictModel):
     topics: tuple[str, ...] = ()
     references: tuple[str, ...] = ()
     applicability_status: str
-    related_capabilities: tuple[str, ...] = ()
-    loaded_sections: tuple[str, ...] = ()
-
-
-class KnowledgeSlice(StrictModel):
-    """Bounded skill material, never a network observation or evidence."""
-
-    skill_id: str
-    skill_version: str
-    section_id: str
-    source_ref: str
-    content_digest: str
-    applicability_status: str
-    version_verified: bool = False
-    content: str
-    truncated: bool = False
-    referenced_by_hypotheses: tuple[str, ...] = ()
 
 
 class SkillLoadFeedback(StrictModel):
-    """Feedback from the latest Host-reviewed Skill discovery/loading action."""
+    """One search, precise error, or complete resource. Never an evidence source."""
 
     status: Literal[
-        "LOADED",
-        "REUSED",
-        "NOT_FOUND",
-        "SECTION_NOT_FOUND",
-        "PLATFORM_INAPPLICABLE",
-        "BUDGET_EXHAUSTED",
-        "CATALOG_SEARCHED",
-        "IDENTITY_CONFLICT",
+        "LOADED", "NOT_FOUND", "SECTION_NOT_FOUND", "PLATFORM_INAPPLICABLE", "CATALOG_SEARCHED"
     ]
     skill_id: str | None = None
+    skill_version: str | None = None
     section_id: str | None = None
+    reference_version: str | None = None
+    references: tuple[str, ...] = ()
     applicability_status: str | None = None
-    message: str
+    version_verified: bool = False
+    source_ref: str | None = None
+    content_digest: str | None = None
+    content: str | None = None
+    message: str | None = None
     matching_skills: tuple[SkillCatalogEntry, ...] = ()
     suggested_skills: tuple[SkillCatalogEntry, ...] = ()
-    reused_result: bool = False

@@ -255,7 +255,7 @@ _FUNCTION_WORDS = frozenset(
 )
 
 # 大写缩写里属于协议/格式词而不是节点名的记号。
-# 词汇表由 `anthill.knowledge` 的协议知识模型持有（可版本化、可校验），
+# 词汇表由 `anthill.knowledge` 的协议词汇查询提供，
 # 这里只取并集用于过滤；不再在解释层维护第二份协议词汇。
 _PROTOCOL_ACRONYMS: frozenset[str] = protocol_acronyms()
 

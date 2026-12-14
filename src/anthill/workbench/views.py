@@ -13,7 +13,6 @@ from anthill.evidence.records import Coverage, VersionAnchor
 from anthill.evidence.status import EvidenceOrigin, ObservationStatus
 from anthill.host.resources import BudgetResource
 from anthill.host.scopes import ScopeReadiness
-from anthill.knowledge.skill_material import KnowledgeSlice, SkillCatalogEntry, SkillLoadFeedback
 from anthill.reasoning.records import Hypothesis
 
 FocusRef = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -166,9 +165,4 @@ class ContextPack(StrictModel):
     retained_spans: tuple[EvidenceSpan, ...] = ()
     omitted_retained_spans: int = 0
     evidence_access_options: dict[str, JsonValue] = {}
-    skill_catalog: tuple[SkillCatalogEntry, ...] = ()
-    omitted_skills: int = 0
-    knowledge_slices: tuple[KnowledgeSlice, ...] = ()
-    omitted_knowledge_slices: int = 0
-    skill_feedback: SkillLoadFeedback | None = None
     omitted_evidence: int = 0

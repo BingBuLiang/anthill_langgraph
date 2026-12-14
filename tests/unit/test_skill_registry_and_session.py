@@ -1,4 +1,4 @@
-"""Unit tests for SkillRegistry, loading security, and lifecycle (SDO-P2)."""
+"""Unit tests for SkillRegistry, loading security, and resource identity."""
 
 from __future__ import annotations
 
@@ -11,11 +11,8 @@ from anthill.knowledge.skills import (
     MAX_SKILL_FILE_BYTES,
     SkillLoadError,
     SkillRegistry,
-    SkillSessionState,
     evaluate_applicability,
-    resolve_related_capabilities,
 )
-from anthill.network.capabilities import READ_BGP_ROUTE, containerlab_capabilities
 from anthill.network.cli_policy import DEFAULT_CLI_SAFETY_POLICY, FRR_PLATFORM
 
 
@@ -87,43 +84,46 @@ def test_duplicate_skill_id_and_invalid_frontmatter_rejected(tmp_path: Path) -> 
         SkillRegistry.from_directory(bad)
 
 
-def test_applicability_and_related_capabilities_boundaries() -> None:
+def test_platform_applicability_boundaries() -> None:
     frr_meta = DEFAULT_SKILL_REGISTRY.get("vendor.frr").metadata  # type: ignore[union-attr]
     # Platform mismatch
     status, verified = evaluate_applicability(
-        frr_meta, platforms={"cisco_ios"}, platform_versions={}, protocol_domains={"ospf"}
+        frr_meta, platforms={"cisco_ios"}, platform_versions={}
     )
     assert status == "PLATFORM_MISMATCH"
     assert verified is False
 
     # Platform match, version unknown (None)
     status_unk, verified_unk = evaluate_applicability(
-        frr_meta, platforms={"frr"}, platform_versions={"frr": None}, protocol_domains={"ospf"}
+        frr_meta, platforms={"frr"}, platform_versions={"frr": None}
     )
     assert status_unk == "PLATFORM_MATCH_VERSION_UNKNOWN"
     assert verified_unk is False
 
     # Platform match, version mismatch
     status_mis, verified_mis = evaluate_applicability(
-        frr_meta, platforms={"frr"}, platform_versions={"frr": "7.0"}, protocol_domains={"ospf"}
+        frr_meta, platforms={"frr"}, platform_versions={"frr": "7.0"}
     )
     assert status_mis == "PLATFORM_MATCH_VERSION_MISMATCH"
     assert verified_mis is False
 
     # Platform match, version match
     status_ok, verified_ok = evaluate_applicability(
-        frr_meta, platforms={"frr"}, platform_versions={"frr": "8.4"}, protocol_domains={"ospf"}
+        frr_meta, platforms={"frr"}, platform_versions={"frr": "8.4"}
     )
     assert status_ok == "PLATFORM_MATCH_VERSION_MATCH"
     assert verified_ok is True
 
-    # Non-existent related_capabilities never auto-registered
-    resolved = resolve_related_capabilities(
-        frr_meta,
-        capabilities=containerlab_capabilities(),
-        allowed_operations={READ_BGP_ROUTE},
+    assert (
+        DEFAULT_SKILL_REGISTRY.load(
+            "vendor.frr", platforms={"frr", "ios"}, platform_versions={"frr": "7.0"}
+        ).status
+        == "PLATFORM_INAPPLICABLE"
     )
-    assert resolved == (READ_BGP_ROUTE,)
+    assert DEFAULT_SKILL_REGISTRY.load("vendor.frr", platforms={"frr", "ios"}).status == "LOADED"
+    assert not DEFAULT_SKILL_REGISTRY.load("vendor.frr").version_verified
+    assert DEFAULT_SKILL_REGISTRY.load("vendor.frr").applicability_status == "PLATFORM_UNKNOWN"
+    assert "related_capabilities" not in DEFAULT_SKILL_REGISTRY.search("frr").model_dump_json()
 
 
 def test_loading_security_traversal_symlink_oversize_and_undeclared_ref(tmp_path: Path) -> None:
@@ -150,15 +150,11 @@ def test_loading_security_traversal_symlink_oversize_and_undeclared_ref(tmp_path
     with pytest.raises(SkillLoadError, match="SKILL_FILE_TOO_LARGE"):
         SkillRegistry.from_directory(big_root)
 
-    # Runtime session rejects traversal / undeclared section / platform mismatch
-    state = SkillSessionState(registry=DEFAULT_SKILL_REGISTRY, platforms=frozenset({"frr"}))
-    assert state.load("../../../etc/passwd").status == "NOT_FOUND"
-    assert state.load("vendor.frr", "undeclared_sec").status == "SECTION_NOT_FOUND"
-
-    ios_state = SkillSessionState(
-        registry=DEFAULT_SKILL_REGISTRY, platforms=frozenset({"cisco_ios"})
-    )
-    assert ios_state.load("vendor.frr").status == "PLATFORM_INAPPLICABLE"
+    registry = DEFAULT_SKILL_REGISTRY
+    assert registry.load("../../../etc/passwd").status == "NOT_FOUND"
+    assert registry.load("vendor.frr", "undeclared_sec").status == "SECTION_NOT_FOUND"
+    assert registry.load("vendor.frr", "../ospf").status == "SECTION_NOT_FOUND"
+    assert registry.load("vendor.frr", platforms={"cisco_ios"}).status == "PLATFORM_INAPPLICABLE"
 
 
 def test_skill_instructions_cannot_expand_cli_policy() -> None:
@@ -167,210 +163,74 @@ def test_skill_instructions_cannot_expand_cli_policy() -> None:
     assert dec.admitted is False
 
 
-def test_progressive_disclosure_dedup_search_and_eviction(tmp_path: Path) -> None:
-    state = SkillSessionState(
-        registry=DEFAULT_SKILL_REGISTRY,
-        platforms=frozenset({"frr"}),
-        protocol_domains=frozenset({"ospf"}),
-        max_total_chars=3000,
+def test_all_resources_discoverable_and_exact():
+    from hashlib import sha256
+
+    registry = DEFAULT_SKILL_REGISTRY
+    assert len(registry.catalog()) == 21
+    assert sum(len(meta.references) for meta in registry.all_metadata()) == 20
+    for meta in registry.all_metadata():
+        assert registry.search(meta.skill_id).matching_skills[0].skill_id == meta.skill_id
+        doc = registry.get(meta.skill_id)
+        for section in ("SKILL", *meta.references):
+            result = registry.load(meta.skill_id, section)
+            assert result.status == "LOADED"
+            assert result.skill_version == meta.version
+            assert result.references == meta.references
+            assert result.section_id == section
+            assert result.content_digest == sha256(result.content.encode()).hexdigest()
+            assert result.content == (
+                doc.body if section == "SKILL" else doc.reference_bodies[section].body
+            )
+            assert result == registry.load(meta.skill_id, section)
+    frr = registry.load("vendor.frr", "ospf")
+    assert (frr.skill_version, frr.reference_version) == ("1.2.0", "1.1.0")
+    assert frr.source_ref == "vendors/frr/references/ospf.md"
+
+
+def test_no_implicit_reference_version_or_character_caps(tmp_path):
+    main = _write_skill(tmp_path, "test", "vendor.test", refs=("guide",), body="中" * 7000)
+    folder = main.parent / "references"
+    folder.mkdir()
+    section = folder / "guide.md"
+    section.write_text("---\nsummary: test\n---\n" + "A" * 5000)
+    registry = SkillRegistry.from_directory(tmp_path)
+    assert registry.load("vendor.test").content == "中" * 7000
+    result = registry.load("vendor.test", "guide")
+    assert result.reference_version is None and result.skill_version == "1.0.0"
+    assert result.content == "A" * 5000
+    section.write_text("---\nversion: 2\napplicability:\n  os_versions:\n    - 9.0\n---\nbody")
+    registry = SkillRegistry.from_directory(tmp_path)
+    assert (
+        registry.load(
+            "vendor.test", "guide", platforms={"frr"}, platform_versions={"frr": "8.4"}
+        ).status
+        == "PLATFORM_INAPPLICABLE"
     )
-    # Stage K1: catalog has metadata only (no body)
-    catalog, omitted = state.catalog()
-    assert len(catalog) >= 2
-    assert omitted == 0
-    assert state.slices()[0] == ()
-
-    # Stage K2 & K3: load without hypothesis, then reuse
-    fb1 = state.load("diagnostic.ospf")
-    assert fb1.status == "LOADED"
-    fb_reuse = state.load("diagnostic.ospf")
-    assert fb_reuse.status == "REUSED"
-    assert state.metrics["skill_load_calls"] == 1
-    assert state.metrics["skill_reused_calls"] == 1
-
-    # Search discovers skills
-    search_fb = state.search("adjacency")
-    assert search_fb.status == "CATALOG_SEARCHED"
-    assert any(entry.skill_id == "diagnostic.ospf" for entry in search_fb.matching_skills)
-
-    # Multi-hypothesis sharing & LRU eviction
-    state2 = SkillSessionState(
-        registry=DEFAULT_SKILL_REGISTRY,
-        platforms=frozenset({"frr"}),
-        protocol_domains=frozenset({"ospf"}),
-        max_total_chars=2600,
-    )
-    state2.load("diagnostic.ospf", active_hypothesis_refs=("h1", "h2"))
-    # Closing h1 keeps h2 reference
-    state2.update_active_hypotheses({"h2"})
-    slices, _ = state2.slices()
-    assert slices[0].referenced_by_hypotheses == ("h2",)
-
-    # Loading another large slice evicts unreferenced slices or increments omitted
-    state2.load("vendor.frr", "ospf")
-    state2.load("diagnostic.ospf", "adjacency")
-    slices_after, omitted_slices = state2.slices()
-    assert omitted_slices >= 1
-    assert sum(len(s.content) for s in slices_after) <= 2600
 
 
-def test_catalog_discovers_all_skills_and_explicit_limit_is_searchable(tmp_path: Path) -> None:
-    for i in range(8):
+def test_catalog_and_metadata_search_without_task_filter(tmp_path):
+    for i in range(30):
         _write_skill(tmp_path, str(i), f"diagnostic.test{i}", kind="diagnostic")
+    file = tmp_path / "0" / "SKILL.md"
+    file.write_text(
+        file.read_text().replace("topics:", "aliases:\n  - wolf\nkeywords:\n  - hawk\ntopics:")
+    )
     registry = SkillRegistry.from_directory(tmp_path)
-    state = SkillSessionState(registry=registry, protocol_domains=frozenset({"bgp"}))
-    catalog, omitted = state.catalog()
-    expected_ids = {f"diagnostic.test{i}" for i in range(8)}
-    assert {meta.skill_id for meta in registry.all_metadata()} == expected_ids
-    assert {entry.skill_id for entry in catalog} == expected_ids
-    assert omitted == 0
-    matches = state.search("diagnostic.test").matching_skills
-    assert {entry.skill_id for entry in matches} == expected_ids
-    for skill_id in expected_ids:
-        assert state.search(skill_id).matching_skills[0].skill_id == skill_id
-        assert registry.get(skill_id) is not None
-
-    limited = SkillSessionState(registry=registry, max_catalog_entries=2)
-    assert limited.catalog()[1] == 6
-    feedback = limited.search("diagnostic.test")
-    assert len(feedback.matching_skills) == 2
-    assert "more specific query" in feedback.message
-    assert limited.search("diagnostic.test7").matching_skills[0].skill_id == "diagnostic.test7"
+    assert len(registry.catalog()) == len(registry.search("ospf").matching_skills) == 30
+    for word in ("WOLF", "hawk", "diagnostic.test0"):
+        assert registry.search(word).matching_skills[0].skill_id == "diagnostic.test0"
+    assert not registry.search("unmentioned").matching_skills
+    assert DEFAULT_SKILL_REGISTRY.load("diagnostic.vrrp").status == "LOADED"
 
 
-def test_scoping_protocol_does_not_exclude_diagnostic_skills() -> None:
-    state = SkillSessionState(
-        registry=DEFAULT_SKILL_REGISTRY,
-        platforms=frozenset({"frr"}),
-        protocol_domains=frozenset({"bgp"}),
-    )
-    catalog, _ = state.catalog()
-    ospf = next(entry for entry in catalog if entry.skill_id == "diagnostic.ospf")
-    assert ospf.applicability_status == "PROTOCOL_UNSCOPED"
-    found = state.search("diagnostic.ospf")
-    assert found.matching_skills[0].applicability_status == "PROTOCOL_UNSCOPED"
-    assert state.load("diagnostic.ospf").status == "LOADED"
-    assert state.load("diagnostic.ospf", "adjacency").status == "LOADED"
-    assert {s.section_id for s in state.slices()[0]} == {"SKILL", "adjacency"}
-
-    other_platform = SkillSessionState(
-        registry=DEFAULT_SKILL_REGISTRY, platforms=frozenset({"cisco_ios"})
-    )
-    frr = next(e for e in other_platform.catalog()[0] if e.skill_id == "vendor.frr")
-    assert frr.applicability_status == "PLATFORM_MISMATCH"
-    assert other_platform.search("vendor.frr").matching_skills[0].skill_id == "vendor.frr"
-    assert other_platform.load("vendor.frr").status == "PLATFORM_INAPPLICABLE"
-    assert other_platform.slices()[0] == ()
-
-
-def test_shared_registry_keeps_role_sessions_and_rerequests_isolated(tmp_path: Path) -> None:
-    _write_skill(tmp_path, "a", "diagnostic.a", kind="diagnostic", body="A" * 60)
-    _write_skill(tmp_path, "b", "diagnostic.b", kind="diagnostic", body="B" * 60)
-    registry = SkillRegistry.from_directory(tmp_path)
-    diagnosis = SkillSessionState(registry=registry, max_total_chars=60, max_load_calls=2)
-    scoping = SkillSessionState(registry=registry, max_total_chars=60, max_load_calls=2)
-    verifier = SkillSessionState(registry=registry, max_total_chars=60, max_load_calls=2)
-
-    loaded = diagnosis.load("diagnostic.a", active_hypothesis_refs=("diagnosis-h1",))
-    assert loaded.status == "LOADED"
-    original = diagnosis.slices()[0][0]
-    ref = diagnosis.canonical_ref(original)
-    for role in (scoping, verifier):
-        assert role.registry is diagnosis.registry
-        assert role.slices()[0] == ()
-        assert role.knowledge_refs() == frozenset()
-        assert role.take_feedback() is None
-        assert role.metrics["skill_load_calls"] == 0
-        entry = next(e for e in role.catalog()[0] if e.skill_id == "diagnostic.a")
-        assert entry.loaded_sections == ()
-        assert role.load("diagnostic.a", remaining_case_loads=0).status == "BUDGET_EXHAUSTED"
-        assert role.slices()[0] == ()
-        assert role.load("diagnostic.a").status == "LOADED"
-        assert role.slices()[0][0].content == original.content
-        assert role.slices()[0][0].referenced_by_hypotheses == ()
-        assert role.metrics["skill_load_calls"] == 1
-
-    assert diagnosis.load("diagnostic.b").status == "LOADED"
-    assert [s.skill_id for s in diagnosis.slices()[0]] == ["diagnostic.b"]
-    assert ref in diagnosis.knowledge_refs()
-    diagnosis_entry = next(e for e in diagnosis.catalog()[0] if e.skill_id == "diagnostic.a")
-    scoping_entry = next(e for e in scoping.catalog()[0] if e.skill_id == "diagnostic.a")
-    assert diagnosis_entry.loaded_sections == ()
-    assert scoping_entry.loaded_sections == ("SKILL",)
-    restored = diagnosis.load("diagnostic.a", remaining_case_loads=0)
-    assert restored.status == "REUSED"
-    assert original.content in restored.message
-    assert diagnosis.slices()[0][0].content == original.content
-    assert diagnosis.metrics["skill_load_calls"] == 2
-    assert scoping.metrics["skill_reused_calls"] == 0
-    assert verifier.take_feedback().status == "LOADED"
-
-
-def test_load_feedback_enables_recovery_and_cached_content_is_visible() -> None:
-    state = SkillSessionState(registry=DEFAULT_SKILL_REGISTRY, max_load_calls=1)
-    assert "Search" in state.load("unknown").message
-    error = state.load("diagnostic.ospf", "missing")
-    assert error.status == "SECTION_NOT_FOUND"
-    assert "adjacency" in error.message and "omit section" in error.message
-    assert state.load("diagnostic.ospf").status == "LOADED"
-    content = state.slices()[0][0].content
-    reused = state.load("diagnostic.ospf", remaining_case_loads=0)
-    assert reused.status == "REUSED" and content in reused.message
-    assert state.take_feedback() == reused
-    assert state.take_feedback() == reused
-    assert state.slices()[0][0].content == content
-    assert state.metrics["skill_load_calls"] == 1
-    replacement = state.load("diagnostic.routing")
-    assert replacement.status == "BUDGET_EXHAUSTED"
-    assert state.take_feedback() == replacement
-    assert state.search("ospf").status == "CATALOG_SEARCHED"
-    assert state.take_feedback().status == "CATALOG_SEARCHED"
-
-
-def test_evicted_cached_slice_restores_with_exhausted_budget(tmp_path: Path) -> None:
-    _write_skill(tmp_path, "a", "diagnostic.a", kind="diagnostic", body="a" * 60)
-    _write_skill(tmp_path, "b", "diagnostic.b", kind="diagnostic", body="b" * 60)
-    state = SkillSessionState(
-        registry=SkillRegistry.from_directory(tmp_path), max_total_chars=60, max_load_calls=2,
-    )
-    assert state.load("diagnostic.a").status == "LOADED"
-    original = state.slices()[0][0]
-    assert state.load("diagnostic.b").status == "LOADED"
-    restored = state.load("diagnostic.a", remaining_case_loads=0, active_hypothesis_refs=("h1",))
-    assert restored.status == "REUSED"
-    assert state.slices()[0][0].content == original.content
-    assert state.slices()[0][0].referenced_by_hypotheses == ("h1",)
-    assert state.metrics["skill_load_calls"] == 2
-    assert original.content in restored.message
-    assert state.take_feedback() == restored
-    assert state.take_feedback() == restored
-
-
-def test_evicted_cached_projection_keeps_identity_when_skill_budget_changes(tmp_path: Path) -> None:
-    _write_skill(tmp_path, "a", "diagnostic.a", kind="diagnostic", refs=("part",), body="a" * 60)
-    ref = tmp_path / "a" / "references"
-    ref.mkdir()
-    (ref / "part.md").write_text("---\n---\n" + "p" * 50, encoding="utf-8")
-    _write_skill(tmp_path, "b", "diagnostic.b", kind="diagnostic", body="b" * 60)
-    state = SkillSessionState(
-        registry=SkillRegistry.from_directory(tmp_path), max_skill_chars=80, max_total_chars=80,
-    )
-    assert state.load("diagnostic.a").status == "LOADED"
-    original = state.slices()[0][0]
-    assert state.load("diagnostic.b").status == "LOADED"
-    assert state.load("diagnostic.a", "part").status == "LOADED"
-    assert state.load("diagnostic.a").status == "REUSED"
-    slices, _ = state.slices()
-    assert [(s.section_id, s.content) for s in slices] == [("SKILL", original.content)]
-    assert state.historical_slices()[0].content == original.content
-
-
-def test_total_budget_applies_even_to_a_single_slice() -> None:
-    state = SkillSessionState(registry=DEFAULT_SKILL_REGISTRY, max_total_chars=40)
-    assert state.load("diagnostic.ospf").status == "LOADED"
-    slices, _ = state.slices()
-    assert len(slices[0].content) == 40
-    assert slices[0].truncated
+def test_invalid_id_and_missing_reference(tmp_path):
+    file = _write_skill(tmp_path, "d", "../invalid", refs=("missing",))
+    with pytest.raises(SkillLoadError, match="SKILL_INVALID_FRONTMATTER"):
+        SkillRegistry.from_directory(tmp_path)
+    file.write_text(file.read_text().replace("../invalid", "vendor.ok"))
+    with pytest.raises(SkillLoadError, match="SKILL_NOT_FOUND"):
+        SkillRegistry.from_directory(tmp_path)
 
 
 def test_builtin_skills_are_mechanism_knowledge_not_case_recipes() -> None:
@@ -389,7 +249,7 @@ def test_builtin_skills_are_mechanism_knowledge_not_case_recipes() -> None:
     for meta in DEFAULT_SKILL_REGISTRY.all_metadata():
         document = DEFAULT_SKILL_REGISTRY.get(meta.skill_id)
         assert document is not None
-        bodies = [document.body, *(body for _, _, body in document.reference_bodies.values())]
+        bodies = [document.body, *(ref.body for ref in document.reference_bodies.values())]
         for body in bodies:
             for phrase in forbidden:
                 assert phrase not in body

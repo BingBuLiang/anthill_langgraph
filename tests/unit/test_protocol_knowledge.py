@@ -1,25 +1,9 @@
-r"""P1：结构化协议知识模型及其四个消费点。
-
-这些测试钉住：
-
-1. **可版本化、可校验**：整表 schema 版本一致；拼错协议名会被
-   `validate_protocol_vocabulary` 拒绝；重复注册同一协议域会失败；
-2. **文本推断等价迁移**：`protocol_knowledge_for_text` 保持旧 `_DOMAIN_KEYWORDS`
-   的边界匹配语义（`nat` 不命中 `destination`，`vlanif120` 命中 `vlanif`）；
-3. **acronym 词汇表完整**：协议大写的并集仍是旧 `_PROTOCOL_ACRONYMS`，
-   对象线索过滤行为不漂移；
-4. **消费点边界**：
-   - `interpretation.infer_protocol_domains` 由知识模型供给；
-   - `context_pack` 不根据协议域自动投影诊断知识；
-   - `capabilities.CapabilityRegistry` 校验能力声明的协议域词汇表。
-"""
+"""Protocol vocabulary, interpretation, and capability declaration boundaries."""
 
 from __future__ import annotations
 
 import pytest
 
-from anthill.entrypoints.interpretation import infer_protocol_domains
-from anthill.contracts.base import StrictModel
 from anthill.case.records import (
     CaseRecord,
     DiagnosisGoal,
@@ -27,32 +11,53 @@ from anthill.case.records import (
     SymptomType,
     TaskContract,
 )
-from anthill.network.read_types import ObjectType
+from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation
+from anthill.entrypoints.interpretation import infer_protocol_domains
 from anthill.host.scopes import (
     InvestigationScope,
 )
 from anthill.knowledge import (
-    ProtocolDomainKnowledge,
-    get_protocol,
-    knowledge_for_domains,
-    known_domains,
-    object_types_for,
-    operations_for,
     protocol_acronyms,
     protocol_knowledge_for_text,
-    register_protocol,
-    schema_version,
     validate_protocol_vocabulary,
 )
 from anthill.network.capabilities import CapabilityRegistry
 
 #: 旧 `interpretation._PROTOCOL_ACRONYMS` 的完整取值；知识模型必须覆盖它。
 _LEGACY_ACRONYMS = {
-    "VRRP", "BGP", "OSPF", "ISIS", "MPLS", "VLAN", "VXLAN", "NAT", "ACL",
-    "DHCP", "DNS", "TCP", "UDP", "HTTP", "HTTPS", "SSH", "SNMP", "LACP",
-    "STP", "RSTP", "BFD", "ARP", "LLDP", "QOS", "WAN", "LAN", "IP", "IPV4",
-    "IPV6", "AS", "OS", "VM",
+    "VRRP",
+    "BGP",
+    "OSPF",
+    "ISIS",
+    "MPLS",
+    "VLAN",
+    "VXLAN",
+    "NAT",
+    "ACL",
+    "DHCP",
+    "DNS",
+    "TCP",
+    "UDP",
+    "HTTP",
+    "HTTPS",
+    "SSH",
+    "SNMP",
+    "LACP",
+    "STP",
+    "RSTP",
+    "BFD",
+    "ARP",
+    "LLDP",
+    "QOS",
+    "WAN",
+    "LAN",
+    "IP",
+    "IPV4",
+    "IPV6",
+    "AS",
+    "OS",
+    "VM",
 }
 
 
@@ -77,44 +82,40 @@ def _task(description: str, *, hints: tuple[str, ...] = ("CE",)) -> TaskContract
 # ---------------------------------------------------------------- 版本 / 校验
 
 
-def test_schema_version_is_single_and_stable() -> None:
-    assert schema_version() == "protocol-knowledge-v1"
-    for domain in known_domains():
-        assert get_protocol(domain) is not None
-        assert get_protocol(domain).schema_version == schema_version()
-
-
-def test_every_builtin_domain_carries_a_version_and_description() -> None:
-    for domain in known_domains():
-        entry = get_protocol(domain)
-        assert entry.version.strip()
-        assert entry.description.strip()
-
-
-def test_registering_a_duplicate_domain_fails() -> None:
-    with pytest.raises(ValueError, match="already registered"):
-        register_protocol(
-            ProtocolDomainKnowledge(
-                domain="bgp",
-                name="BGP",
-                version="v2",
-                description="duplicate attempt",
+def test_all_declared_domains_and_normalization():
+    assert (
+        validate_protocol_vocabulary(
+            (
+                " BGP ",
+                "ospf",
+                "vrrp",
+                "vlan",
+                "l2",
+                "mpls",
+                "nat",
+                "acl",
+                "routing-policy",
+                "forwarding",
+                "tcp-ip",
             )
         )
+        == ()
+    )
+    assert validate_protocol_vocabulary((" bPg ", "BPG")) == ("bpg",)
+    assert protocol_knowledge_for_text("双主 链路聚合 地址转换 访问控制 路由策略 转发表") == {
+        "vrrp",
+        "l2",
+        "nat",
+        "acl",
+        "routing-policy",
+        "forwarding",
+    }
 
 
 def test_validate_vocabulary_rejects_unknown_domains() -> None:
     assert validate_protocol_vocabulary(("bgp", "vrrp")) == ()
     assert validate_protocol_vocabulary(("bgp", "ospf", "bpg")) == ("bpg",)
     assert validate_protocol_vocabulary(()) == ()
-
-
-def test_unknown_domains_are_skipped_not_invented_in_projection() -> None:
-    projected = knowledge_for_domains(("bgp", "not-a-real-protocol"))
-    assert [entry.domain for entry in projected] == ["bgp"]
-
-
-# --------------------------------------------------------------- 文本推断等价
 
 
 def test_matching_preserves_word_boundary_semantics() -> None:
@@ -133,13 +134,6 @@ def test_keywords_are_consumed_by_interpretation() -> None:
     assert infer_protocol_domains(goal=goal, reported_context=()) == frozenset()
 
 
-def test_bgp_domain_exposes_its_semantic_surface() -> None:
-    assert ObjectType.BGP_PEER in object_types_for("bgp")
-    assert ObjectType.BGP_ROUTE in object_types_for("bgp")
-    assert "READ_BGP_PEER_STATUS" in operations_for("bgp")
-    assert "READ_BGP_PEER" in operations_for("bgp")
-
-
 def test_acronym_vocabulary_is_complete() -> None:
     assert protocol_acronyms() == _LEGACY_ACRONYMS
 
@@ -151,12 +145,12 @@ def test_acronym_vocabulary_is_complete() -> None:
 
 
 def test_context_pack_does_not_inject_knowledge_for_established_domains() -> None:
-    from anthill.host.budget import BudgetLedger
-    from anthill.workbench.context_pack import build_context_pack
     from anthill.evidence.epochs import ContextEpochs
-    from anthill.host.resources import BudgetResource
     from anthill.evidence.ledger import InMemoryEvidenceLedger
+    from anthill.host.budget import BudgetLedger
+    from anthill.host.resources import BudgetResource
     from anthill.topology.pool import TopologyPool
+    from anthill.workbench.context_pack import build_context_pack
 
     case = CaseRecord(
         case_id="case:knowledge",
@@ -182,7 +176,7 @@ def test_context_pack_does_not_inject_knowledge_for_established_domains() -> Non
         budget_stage="INITIALIZATION",
     )
     assert pack.investigation_scope.protocol_domains == ("bgp",)
-    assert pack.knowledge_slices == ()
+    assert not {"knowledge_slices", "skill_feedback", "skill_catalog"} & pack.model_dump().keys()
 
 
 # ------------------------------------------------------------ capabilities 消费

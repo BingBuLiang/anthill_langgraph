@@ -50,6 +50,8 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
         "backlog": len(pending) - len(batch),
         "workbench": project(tx, case_id, actor, history) if project else {},
     }
+    if "skill_catalog" in context["workbench"]:
+        context["skill_catalog"] = context["workbench"].pop("skill_catalog")
     # Mark visible provenance on this wire without changing the authoritative message.
     if events:
         received = material_delivered(tx, case_id, actor) | set(context["workbench"].get("material_refs", ()))

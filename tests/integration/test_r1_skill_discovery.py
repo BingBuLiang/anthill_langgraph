@@ -3,28 +3,28 @@
 from collections import Counter
 
 from test_p30_nested_resource_budget import SCOPE, ReadEnvironment, delegate
-from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose
+from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose, feedback_from_wire
 
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillSessionState
+from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
 
 
-def test_q37_catalog_search_ranks_relevant_skill_and_reuses_zero_match():
-    state = SkillSessionState(DEFAULT_SKILL_REGISTRY)
+def test_q37_catalog_search_ranks_relevant_skill_and_has_stable_zero_match():
+    state = DEFAULT_SKILL_REGISTRY
     skill_id = "diagnostic.l3_reachability"
-    for query in ("l3 reachability route lookup path coverage",
-                  "L3 reachability covering route hop lookup path coverage"):
+    for query in (
+        "l3 reachability route lookup path coverage",
+        "L3 reachability covering route hop lookup path coverage",
+    ):
         feedback = state.search(query)
         assert feedback.matching_skills[0].skill_id == skill_id
-        assert state.search("  " + query.upper() + "  ").reused_result
+        assert state.search("  " + query.upper() + "  ") == feedback
     assert state.load(skill_id).status == "LOADED"
-    assert state.load(skill_id).status == "REUSED"
+    assert state.load(skill_id).content
     missing = state.search("purple jaguar cello")
     assert missing.status == "CATALOG_SEARCHED"
     assert not missing.matching_skills and not missing.suggested_skills
-    assert state.search("PURPLE JAGUAR CELLO").reused_result
-    state.protocol_domains = frozenset({"ospf"})
-    assert not state.search("purple jaguar cello").reused_result
+    assert state.search("PURPLE JAGUAR CELLO") == missing
     near = state.search("reachability cello jaguar")
     assert not near.matching_skills
     assert near.suggested_skills[0].skill_id == skill_id
@@ -35,6 +35,7 @@ async def test_per_actor_search_reuse_and_skill_loads_do_not_become_evidence(tmp
     store = SQLiteDomainStore(tmp_path / "catalog.db")
     environment = ReadEnvironment()
     seen = Counter()
+    submitted = []
     scoped = {}
     canonical = "diagnostic.ospf"
     other = "diagnostic.vrrp"
@@ -46,22 +47,21 @@ async def test_per_actor_search_reuse_and_skill_loads_do_not_become_evidence(tmp
         return "load_skill", {"query": query}
 
     def check_loaded(result):
-        [slice] = result["knowledge_slices"]
         assert result["status"] == "LOADED"
-        assert slice["skill_id"] == canonical
-        assert slice["applicability_status"] == "PLATFORM_AGNOSTIC"
-        identity = (slice["skill_version"], slice["content_digest"], slice["source_ref"])
+        assert result["skill_id"] == canonical
+        assert result["applicability_status"] == "PLATFORM_AGNOSTIC"
+        identity = (result["skill_version"], result["content_digest"], result["source_ref"])
         if scoped:
-            assert identity == scoped["slice"]
+            assert identity == scoped["identity"]
         else:
-            scoped["slice"] = identity
+            scoped["identity"] = identity
 
     def respond(ctx):
         capability = ctx["capability"]
         seen[capability] += 1
         turn = seen[capability]
         pack = ctx["workbench"]
-        feedback = pack["feedback"]
+        feedback = feedback_from_wire(ctx, submitted[-1])
         if capability == SCOPE:
             if turn == 1:
                 return [load(canonical)]
@@ -69,11 +69,14 @@ async def test_per_actor_search_reuse_and_skill_loads_do_not_become_evidence(tmp
                 check_loaded(feedback[0]["result"])
                 return [load(other)]
             if turn == 3:
-                assert feedback[0]["result"]["applicability_status"] == "PROTOCOL_UNSCOPED"
+                assert feedback[0]["result"]["applicability_status"] == "PLATFORM_AGNOSTIC"
                 assert not pack["evidence_summary"] and not pack["material_refs"]
                 return [search("purple jaguar cello")]
             assert feedback[0]["result"]["reused_result"] is False
-            return [("handoff", {"receiver": GDA, "content": "Local state still needs checking."}), WAIT]
+            return [
+                ("handoff", {"receiver": GDA, "content": "Local state still needs checking."}),
+                WAIT,
+            ]
         if capability == GDA:
             if turn == 1:
                 assert not feedback and not pack["material_refs"]
@@ -95,16 +98,40 @@ async def test_per_actor_search_reuse_and_skill_loads_do_not_become_evidence(tmp
         assert not feedback[0]["result"]["matching_skills"]
         assert feedback[0]["result"]["reused_result"] is True
         assert "_skill_search" not in feedback[0]["result"]
-        return [("report", {"request_id": ctx["inbound"][0], "content": "Guidance review found no matching catalog entry."}), WAIT]
+        return [
+            (
+                "report",
+                {
+                    "request_id": ctx["inbound"][0],
+                    "content": "Guidance review found no matching catalog entry.",
+                },
+            ),
+            WAIT,
+        ]
 
     await diagnose(
-        store, monkeypatch, respond, root=SCOPE, environment=environment,
+        store,
+        monkeypatch,
+        respond,
+        root=SCOPE,
+        environment=environment,
+        submitted=submitted,
         question="OSPF service is unreachable from EXAMPLE.",
     )
     assert not environment.backend.calls
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         logs = tx.diagnosis_events(CASE)
-        assert len({e["actor"] for e in logs if e["kind"] == "skill_loaded"
-                    and e["skill_id"] == canonical}) == 3
+        assert (
+            len(
+                {
+                    e["actor"]
+                    for e in logs
+                    if e.get("name") == "load_skill"
+                    and e.get("result", {}).get("status") == "LOADED"
+                    and e["result"]["skill_id"] == canonical
+                }
+            )
+            == 3
+        )
         assert not tx.observations(CASE) and not tx.evidence(CASE)
         assert not any(e["kind"] in {"cognition_committed", "independent_evaluation"} for e in logs)

@@ -51,7 +51,7 @@ from anthill.network.frr import (
 )
 
 #: 能力声明里属于“功能域”而不是网络协议域的取值。
-#: 协议域词汇表由 `anthill.knowledge` 的协议知识模型持有（可校验、可版本化）；
+#: 协议域词汇表由 `anthill.knowledge` 的协议词汇查询提供；
 #: `config` / `qos` 这类设备功能面不是 L1 协议知识收录的对象，单独放行，避免把
 #: “协议知识没收录”误判成“能力拼错了协议名”。
 _NON_PROTOCOL_CAPABILITY_DOMAINS = frozenset({"config", "qos"})

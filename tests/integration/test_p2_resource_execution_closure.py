@@ -194,12 +194,13 @@ async def test_learn_and_two_independent_observes_in_one_batch(tmp_path, monkeyp
     store = SQLiteDomainStore(tmp_path / "mixed.db")
     replay = Replay()
     second = ("read_cli", READ[1] | {"device": "UNAUTHORIZED"}) if illegal else REFRESH
+    submitted = []
     calls = 0
 
     def respond(ctx):
         nonlocal calls
         calls += 1
-        items = ctx["workbench"]["feedback"]
+        items = feedback_from_wire(ctx, submitted[-1])
         if calls == 1:
             return [("load_skill", {"skill_id": "diagnostic.ospf"}), READ, second]
         if calls == 2:
@@ -210,7 +211,7 @@ async def test_learn_and_two_independent_observes_in_one_batch(tmp_path, monkeyp
             return [ABSTAIN]
         return [finish(items)]
 
-    result, _ = await recorded(store, monkeypatch, replay, respond)
+    result, _ = await recorded(store, monkeypatch, replay, respond, submitted=submitted)
     assert result.status == CaseStatus.ABSTAINED
     with store.transaction(write=False) as tx:
         assert replay.reads == len(tx.observations(CASE)) == (1 if illegal else 2)
