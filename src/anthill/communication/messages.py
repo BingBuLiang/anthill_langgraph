@@ -20,14 +20,14 @@ class DirectedMessage(StrictModel):
 
 
 class Request(DirectedMessage):
-    """Ask another role to investigate. Equivalent open requests reuse the original ID."""
+    """Ask another role to investigate an open question."""
 
     content: ProposalText = Field(description="Open question, purpose and necessary boundaries.")
     references: list[ProposalText] = Field(default_factory=list, description="Background only.")
 
 
 class RequestWithTargets(Request):
-    """Ask for investigation or independent verification. Equivalent open requests reuse the ID."""
+    """Request investigation or independent verification."""
 
     targets: list[_Target] = Field(
         default_factory=list,
@@ -46,7 +46,7 @@ class Report(StrictModel):
 
 
 class FormalReport(StrictModel):
-    """For verification, send reviews alone, one per assigned target."""
+    """For verification, review every assigned target."""
 
     class Review(StrictModel):
         target_ref: _ReportRef = Field(description="Exact version assigned in targets.")
@@ -62,13 +62,11 @@ class FormalReport(StrictModel):
 
 
 class Inform(DirectedMessage):
-    """One-way notice. Does not delegate work, answer or close a request."""
+    """Share information without opening or closing a request."""
 
 
 class Handoff(DirectedMessage):
-    """Transfer ownership. Cite structure and sources. Separate observations, inferences
-    and important unknowns. Avoid retelling the investigation or choosing an RCA.
-    """
+    """Transfer Case ownership with sourced findings and gaps."""
 
 
 class Cancel(StrictModel):
@@ -82,7 +80,7 @@ class Wait(StrictModel):
 
 
 class Finish(StrictModel):
-    """After coverage feedback select saved Result IDs only. Host rechecks reports."""
+    """Select saved results after reviewing coverage feedback."""
 
     content: ProposalText = Field(description="Closing statement.")
     references: list[_Result] = Field(

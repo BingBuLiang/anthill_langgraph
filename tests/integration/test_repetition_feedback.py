@@ -24,13 +24,13 @@ def exchange(turn, name, arguments, *, result=None, error=None):
 
 
 def test_restore_starts_new_series_without_repeating_text():
-    old = exchange("a", "restore_evidence", {"observation_ids": ["obs:x"], "before": 0},
+    old = exchange("a", "restore_evidence", {"observation_id": "obs:x", "before": 0},
                    result={"text": "resident text", "material_ref": "span:x", "start_byte": 0, "end_byte": 13})
-    visible = exchange("b", "restore_evidence", {"observation_ids": ["obs:x"], "stream": "stdout"},
+    visible = exchange("b", "restore_evidence", {"observation_id": "obs:x"},
                        result={"status": "ALREADY_VISIBLE", "material_ref": "span:x",
                                "start_byte": 0, "end_byte": 13})
     assert repetition_feedback([old, visible])["count"] == 2
-    history = [old, visible, exchange("d", "restore_evidence", {"observation_ids": ["obs:y"]},
+    history = [old, visible, exchange("d", "restore_evidence", {"observation_id": "obs:y"},
                                       error="POLICY_DENIED"), visible]
     feedback = repetition_feedback(history)
     assert feedback["count"] == 3 and feedback["status"] == "ALREADY_VISIBLE"
@@ -101,7 +101,7 @@ async def test_real_model_input_warns_after_two_without_blocking(tmp_path, monke
             return [READ]
         if n == 2:
             [read] = feedback_from_wire(ctx, wires[-1])
-            calls = ("restore_evidence", {"observation_ids": [read["result"]["observation_id"]]})
+            calls = ("restore_evidence", {"observation_id": read["result"]["observation_id"]})
         if n < 5:
             assert feedback is None if n < 4 else feedback["count"] == 2
             return [calls]

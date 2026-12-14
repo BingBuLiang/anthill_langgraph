@@ -256,6 +256,11 @@ def current_reports(
     return active
 
 
+def full_support(review):
+    return (review["source_pins"] and review["coverage"] == "FULL_MECHANISM"
+            and review["verdict"] == "SUPPORTED")
+
+
 def require_selected_reports(target, refs, field, *, current, delivered):
     candidates = []
     for i, ref in enumerate(refs):
@@ -272,10 +277,5 @@ def require_selected_reports(target, refs, field, *, current, delivered):
         item["target_ref"] == target and item["verdict"] == "REFUTED" for item in current.values()
     ):
         raise ContractViolation("RCA_CONTESTED_MECHANISM")
-    if not candidates or any(
-        not item["source_pins"]
-        or item["coverage"] != "FULL_MECHANISM"
-        or item["verdict"] != "SUPPORTED"
-        for item in candidates
-    ):
+    if not candidates or not all(full_support(item) for item in candidates):
         raise ContractViolation("RCA_INDEPENDENT_HVA_REPORT_REQUIRED")

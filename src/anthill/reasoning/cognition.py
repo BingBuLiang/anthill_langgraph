@@ -58,11 +58,11 @@ def stage_cognition(
             )
             if item.keys() - fields - {"ref", "basis_refs"}:
                 raise ContractViolation("RESERVED_COGNITION_FIELD")
-            raw = item.get("ref") or f"local:h{i + 1}"
+            raw = item.get("ref")
             old = None
             exact_reuse = False
-            if raw.startswith("local:"):
-                if raw in aliases or not fullmatch(r"local:[A-Za-z0-9_][A-Za-z0-9_.-]{0,57}", raw):
+            if raw is None or raw.startswith("local:"):
+                if raw is not None and (raw in aliases or not fullmatch(r"local:[A-Za-z0-9_][A-Za-z0-9_.-]{0,57}", raw)):
                     raise ReferenceIssue("COGNITION_REF", "WRONG_TYPE", path + ".ref", raw)
                 if kind == "hyp":
                     # Only current, same-producer hypotheses can match, using exact structured fields.
@@ -78,11 +78,15 @@ def stage_cognition(
                         )
                     if matches:
                         old = matches[0]
-                        ref = aliases[raw] = old.ref
+                        ref = old.ref
                         exact_reuse = True
                 if not exact_reuse:
-                    uid = uuid5(NAMESPACE_URL, repr((state.case_id, *tool_call, kind, raw)))
-                    ref = aliases[raw] = new_aliases[raw] = f"{kind}:{uid.hex}"
+                    uid = uuid5(NAMESPACE_URL, repr((state.case_id, *tool_call, kind, raw or i)))
+                    ref = f"{kind}:{uid.hex}"
+                    if raw is not None:
+                        new_aliases[raw] = ref
+                if raw is not None:
+                    aliases[raw] = ref
             else:
                 ref = canonical_ref(raw)
                 old = state.claims.get(ref) if kind == "claim" else state.hypothesis(ref)

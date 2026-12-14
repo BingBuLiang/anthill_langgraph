@@ -55,21 +55,19 @@ def test_native_location_schema_only_exposes_generic_fields(change, accepted):
     use = {
         "kind": "CONCLUDE",
         "summary": "Controlled example.",
-        "selected": [{
-            "hypothesis": "hyp:edge@1", "reports": ["m:fixture"], "locations": [location],
-            "output_selections": [{"location_index": 0, "fault_reason": "policy error", "fault_port": "P1"}],
-        }],
+        "hypothesis": "hyp:edge@1", "reports": ["m:fixture"], "locations": [location],
+        "output_selections": [{"location_index": 0, "fault_reason": "policy error", "fault_port": "P1"}],
         "explained_symptoms": [
-            {"symptom": "symptom-1", "explanation": "The control failed.", "hypotheses": ["hyp:edge@1"]}
+            {"symptom": "symptom-1", "explanation": "The control failed."}
         ],
     }
     assert set(schema["$defs"]["FaultLocation"]["properties"]) == {
         "device", "object", "fault_kind", "references",
     }
-    assert "anchors" not in schema["$defs"]["SelectedMechanism"]["properties"]
+    assert "anchors" not in schema["$defs"]["ConcludeAction"]["properties"]
     assert jsonschema.Draft202012Validator(schema).is_valid(use) is accepted
     if accepted:
-        assert TERMINAL_PROPOSAL.validate_python(use).selected[0].locations[0] == (
+        assert TERMINAL_PROPOSAL.validate_python(use).locations[0] == (
             FaultLocation.model_validate(location)
         )
     else:
@@ -146,3 +144,17 @@ def test_complete_range_verifies_a_single_observation_and_never_reads_an_ineligi
         read_capture.assert_called_once_with(digest, len(data))
     else:
         read_capture.assert_not_called()
+
+
+def test_score_index_is_inferred_only_for_a_single_location():
+    data = {
+        "kind": "CONCLUDE", "summary": "Policy absent.", "hypothesis": "hyp:edge@1",
+        "locations": [MISSING], "output_selections": [{"fault_reason": "policy error"}],
+        "explained_symptoms": [{"symptom": "s", "explanation": "Traffic bypassed policy."}],
+    }
+    assert TERMINAL_PROPOSAL.validate_python(data).output_selections[0].location_index == 0
+    data["locations"].append(MISSING | {"object": "another policy"})
+    with pytest.raises(ValidationError, match="location_index"):
+        TERMINAL_PROPOSAL.validate_python(data)
+    data["output_selections"][0]["location_index"] = 1
+    assert TERMINAL_PROPOSAL.validate_python(data).output_selections[0].location_index == 1

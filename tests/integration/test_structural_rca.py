@@ -77,7 +77,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
                 pins["scoping"] = ctx["inbound"][0]
                 return [capture(store, "new", "hostname EXAMPLE\n!\nend\n")]
             if n == 6:
-                return [assert_items({"op": "retract", "node_id": "EXAMPLE interface eth0",
+                return [assert_items({"retract_node": "EXAMPLE interface eth0",
                                      "reason": "No longer in the configuration."})]
             assert n == 7 and feedback[0]["result"]["operations"][0]["ok"], feedback
             return [("report", {"request_id": pins["scoping"], "content": "Withdrawn."}), WAIT]

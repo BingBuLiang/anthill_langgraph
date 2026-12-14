@@ -13,8 +13,8 @@ from anthill.topology.pool import Query
 def test_af1_registered_archive_schemas_and_precise_errors():
     schema = ReadEvidenceAction.model_json_schema()
     assert "operation" not in schema["properties"]
-    request = {"observation_ids": ["obs:1"],
-               "stream": "stdout", "byte_range": [0, 800]}
+    request = {"observation_id": "obs:1",
+               "byte_range": [0, 800]}
     with pytest.raises(ValidationError) as exc:
         ReadEvidenceAction.model_validate({**request, "line": 1})
     [detail] = validation_detail(exc.value, schema, redact_unknown=True)
@@ -32,7 +32,7 @@ def test_af1_registered_archive_schemas_and_precise_errors():
     assert "receipt_id" not in json.dumps(detail)
 
     for model, payload in (
-        (SearchEvidenceAction, {"observation_ids": ["obs:1"], "stream": "stdout", "query": "fixture"}),
+        (SearchEvidenceAction, {"observation_ids": ["obs:1"], "query": "fixture"}),
         (ReadEvidenceAction, request),
     ):
         model.model_validate(payload)

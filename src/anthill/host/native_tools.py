@@ -32,7 +32,7 @@ def compact_schema(
         return value
     return {
         key: (
-            item if not named_members and key in {"default", "const", "enum"}
+            item if not named_members and key in {"const", "enum"}
             else compact_schema(
                 item, description_limit=description_limit,
                 named_members=not named_members and key in {
@@ -42,7 +42,7 @@ def compact_schema(
         )
         for key, item in value.items()
         if named_members or (
-            key not in {"title", "examples"}
+            key not in {"title", "examples", "default"}
             and not (key == "description" and description_limit is not None
                      and isinstance(item, str) and len(item) > description_limit)
         )
@@ -101,7 +101,7 @@ def project_material_arguments(
 
             # Suggestions come only from this authorized request, never a Case search.
             preferred = (
-                "ref" if key in {"observation_ids", "reference_cues", "source"} else "evidence_ref"
+                "ref" if key in {"observation_id", "observation_ids", "reference_cues", "source"} else "evidence_ref"
             )
             options = sorted(
                 candidates,
@@ -194,37 +194,7 @@ def _finite_number(value: str) -> float:
     return number
 
 
-def _remove_json_trailing_commas(raw: str) -> str:
-    """Remove commas before closing delimiters outside strings, without completing JSON."""
-    result: list[str] = []
-    in_string = False
-    escaped = False
-    for index, char in enumerate(raw):
-        if in_string:
-            result.append(char)
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-        elif char == '"':
-            in_string = True
-            result.append(char)
-        elif (
-            char == ","
-            and next((c for c in reversed(result) if not c.isspace()), "")
-            not in {"", "{", "[", ",", ":"}
-            and raw[index + 1 :].lstrip().startswith(("}", "]"))
-        ):
-            continue
-        else:
-            result.append(char)
-    return "".join(result)
-
-
 _MAX_ARGUMENT_BYTES = 65_536
-
 
 def _parse_arguments(raw: str) -> object:
     return loads(
@@ -250,15 +220,12 @@ def tool_arguments(
     *,
     audit: Callable[[dict], None] | None = None,
     resolve_material: Callable[[dict], dict] | None = None,
-    allow_trailing_comma: bool = True,
 ) -> tuple[str, dict]:
     function = call["function"]
     name = function["name"]
     require_exposed((name,), exposed)
     raw = function["arguments"]
     original = raw.encode(errors="surrogatepass")
-    repair_attempted = False
-    repaired: bytes | None = None
     outcome = "PARSED"
     try:
         if len(original) > _MAX_ARGUMENT_BYTES:
@@ -271,25 +238,14 @@ def tool_arguments(
         try:
             arguments = _parse_arguments(raw)
         except JSONDecodeError as exc:
-            arguments = None
-            repair_attempted = allow_trailing_comma
-            candidate = _remove_json_trailing_commas(raw) if repair_attempted else raw
-            if candidate != raw:
-                try:
-                    arguments = _parse_arguments(candidate)
-                except JSONDecodeError:
-                    pass
-                else:
-                    repaired = candidate.encode(errors="surrogatepass")
-            if repaired is None:
-                raise tool_failure(
-                    "json_invalid",
-                    "$",
-                    f"Invalid JSON at line {exc.lineno}, column {exc.colno}. "
-                    "The action was not executed. Resend a complete JSON object matching the "
-                    "exposed tool or choose another available action.",
-                    stage="TOOL_ARGUMENT_VALIDATION",
-                ) from None
+            failure = tool_failure(
+                "json_invalid", "$",
+                f"Invalid JSON at line {exc.lineno}, column {exc.colno}. "
+                "Not executed. Resend one complete JSON object.",
+                stage="TOOL_ARGUMENT_VALIDATION",
+            )
+            failure.detail[0].update(line=exc.lineno, column=exc.colno)
+            raise failure from None
         if not isinstance(arguments, dict):
             raise tool_failure(
                 "ARGUMENT_OBJECT_REQUIRED",
@@ -320,12 +276,6 @@ def tool_arguments(
                     "parse_outcome": outcome,
                     "argument_bytes": len(original),
                     "argument_sha256": sha256(original).hexdigest(),
-                    "repair_attempted": repair_attempted,
-                    "repair_kind": "TRAILING_COMMA" if repaired is not None else None,
-                    "repaired_argument_bytes": len(repaired) if repaired is not None else None,
-                    "repaired_argument_sha256": sha256(repaired).hexdigest()
-                    if repaired is not None
-                    else None,
                 }
             )
     return name, arguments
@@ -342,10 +292,23 @@ def _communication_options(capability):
     }
 
 
-def communication_tools(*, capability=None) -> list[dict]:
+def communication_tools(*, capability=None, bindings=None) -> list[dict]:
     tools = []
     for name in ACTIONS:
         schema = action_schema(name, **_communication_options(capability))
+        if name == "request" and capability == GENERAL:
+            schema["required"].remove("receiver")
+            schema["anyOf"] = [{"required": ["receiver"]}, {
+                "required": ["targets"], "properties": {"targets": {"minItems": 1}},
+            }]
+            schema["properties"]["receiver"]["description"] = "Defaults to HVA for verification targets."
+        if bindings and name in bindings:
+            for branch in (schema, schema.get("then", {}), schema.get("else", {})):
+                if "request_id" in branch.get("required", ()):
+                    branch["required"].remove("request_id")
+            if name == "report" and "target" in bindings and "reviews" in schema["properties"]:
+                schema["properties"]["reviews"]["items"]["required"].remove("target_ref")
+            schema["properties"]["request_id"]["description"] = "Defaults to the sole open request."
         tools.append(
             {
                 "type": "function",
@@ -375,14 +338,23 @@ def native_actions(message: dict, finish_reason: str) -> list[dict]:
     return tool_calls(message)
 
 
-def native_action(call: dict, tools, *, capability=None) -> tuple[str, dict]:
+def native_action(call: dict, tools, *, capability=None, bindings=None) -> tuple[str, dict]:
     name, arguments = tool_arguments(
         call,
         ACTIONS.keys() | set(tools),
-        allow_trailing_comma=False,
     )
     if name not in ACTIONS:
         return name, arguments
+    if name == "request" and capability == GENERAL and arguments.get("targets"):
+        arguments.setdefault("receiver", VERIFIER)
+    if bindings and name in bindings:
+        arguments.setdefault("request_id", bindings[name])
+        if (name == "report" and "target" in bindings
+                and arguments["request_id"] == bindings[name]
+                and isinstance(arguments.get("reviews"), list)):
+            for review in arguments["reviews"]:
+                if isinstance(review, dict):
+                    review.setdefault("target_ref", bindings["target"])
     try:
         return name, validate_action(name, arguments, **_communication_options(capability))
     except ValidationError as error:

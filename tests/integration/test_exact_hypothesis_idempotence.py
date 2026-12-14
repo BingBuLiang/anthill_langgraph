@@ -15,31 +15,32 @@ async def test_identical_hypothesis_is_idempotent_across_independent_turns(tmp_p
     distinct = "An installed route selects the wrong next hop after a policy transition."
     revised = "The static route selects the wrong next hop."
 
-    def propose(text, ref):
+    def propose(text):
         return "propose_hypotheses", {"hypotheses": [{
-            "ref": ref, "mechanism": text, "fault_targets": ["EXAMPLE"],
+            "mechanism": text, "fault_targets": ["EXAMPLE"],
         }]}
 
     def respond(ctx):
         n = len(wires)
         if n == 1:
-            return [propose(mechanism, "local:first")]
+            return [propose(mechanism)]
         if 2 <= n <= 6:
             [action] = feedback_from_wire(ctx, wires[-1])
             assert action["outcome"] == "EXECUTED", action
             [version] = action["result"]["hypotheses"]
             versions.append(version)
+            assert (action["result"].get("status") == "UNCHANGED") == (n in (3, 6))
         if n == 2:
-            return [propose(mechanism, "local:again")]
+            return [propose(mechanism)]
         if n == 3:
             assert versions[0] == versions[1]
-            return [propose(distinct, "local:other")]
+            return [propose(distinct)]
         if n == 4:
             assert versions[2] != versions[0]
             return [("revise_hypothesis", {"ref": versions[0], "mechanism": revised})]
         if n == 5:
             assert versions[3] == versions[0].split("@")[0] + "@2"
-            return [propose(revised, "local:current")]
+            return [propose(revised)]
         if n == 6:
             assert versions[4] == versions[3]
         return [WAIT]

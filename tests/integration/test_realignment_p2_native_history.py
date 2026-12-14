@@ -30,6 +30,7 @@ async def test_actual_sdk_reuse_of_provider_ids_keeps_private_history_and_unique
     children = {}
 
     async def provider(body, ctx):
+        from test_runtime_evaluation import feedback_from_wire
         actor = ctx["instance_handle"]
         counts[actor] += 1
         if ctx["inbound"]:
@@ -39,10 +40,10 @@ async def test_actual_sdk_reuse_of_provider_ids_keeps_private_history_and_unique
                     message = event["message"]
                     children[message["message_id"]] = message
                 assert set(ctx["inbound"]) == set(children)
-                assert ctx["workbench"]["feedback"]
+                assert feedback_from_wire(ctx, body)
                 return response(("query_topology", {}))
-            [local] = ctx["workbench"]["feedback"]
-            assert local["actor"] == actor and local["outcome"] == "EXECUTED"
+            [local] = feedback_from_wire(ctx, body)
+            assert "actor" not in local and local["name"] == "query_topology" and local["outcome"] == "EXECUTED"
             return response(*(
                 ("report", {"request_id": ref, "content": children[ref]["content"] + " answered."})
                 for ref in ctx["inbound"]

@@ -99,9 +99,9 @@ def proposal(target, refs, *, second=None):
     return "propose_result", {
         "kind": "CONCLUDE",
         "summary": "The closed state explains the missing entry.",
-        "selected": selected,
+        **(selected[0] if second is None else {"selected": selected}),
         "basis": [FACT],
-        "explained_symptoms": [dict(symptom="symptom-1",explanation="The observed state blocked the recorded operation.",hypotheses=[row["hypothesis"] for row in selected])],
+        "explained_symptoms": [dict(symptom="symptom-1",explanation="The observed state blocked the recorded operation.")],
     }
 
 
@@ -112,7 +112,7 @@ def feedback_from_wire(context, wire):
         for row in wire["messages"] if row["role"] == "tool"
     }
     return [
-        native[row["native_tool_call_id"]] if "native_tool_call_id" in row else row
+        {**row, **native[row["native_tool_call_id"]]} if "native_tool_call_id" in row else row
         for row in context["workbench"]["feedback"]
     ]
 
@@ -158,7 +158,13 @@ async def diagnose(
             if menus is not None:
                 menus.append({tool["function"]["name"] for tool in body["tools"]})
             try:
-                actions = respond(context)
+                # Let scripted agents read the indexed SDK tool messages. Preserve
+                # both the original body and the captured context for wire assertions.
+                view = context
+                if options.get("workbench_enabled", True):
+                    rows = feedback_from_wire(context, body)
+                    view = {**context, "workbench": {**context["workbench"], "feedback": rows}}
+                actions = respond(view)
             except Exception as error:
                 errors.append(error)
                 raise
@@ -312,7 +318,7 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                     (
                         "request",
                         {
-                            "receiver": HVA,
+                            **({} if scenario == "full" else {"receiver": HVA}),
                             "content": "Independently check this target.",
                             "targets": [targets[0]],
                         },
@@ -350,6 +356,10 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                 target = targets[-1] if scenario == "wrong_target" else targets[0]
                 if scenario == "fabricated":
                     return [proposal(target, ["m:made-up"])]
+                if scenario == "full":
+                    action = proposal(target, refs)
+                    del action[1]["reports"]
+                    return [action]
                 cited = refs[:1] if scenario == "conflict" else (refs or ["m:unconfirmed"])
                 return [
                     proposal(
@@ -425,6 +435,8 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
             first = evaluate(
                 request_id, verdict, "The state was closed, preventing this operation.",
             )
+            if scenario == "full":
+                del first[1]["request_id"], first[1]["reviews"][0]["target_ref"]
             if scenario == "unauthorized":
                 first[1]["reviews"][0]["references"] = ["ev:foreign:secret"]
             if scenario in {"undelivered", "cancelled"}:

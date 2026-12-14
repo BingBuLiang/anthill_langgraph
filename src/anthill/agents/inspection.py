@@ -13,8 +13,10 @@ class RecallTarget(StrictModel):
     )
 
 
-class RecallEvidenceAction(StrictModel):
-    """Revisit existing authorized knowledge or a real prior interaction, without rereading a device."""
+class InspectEvidenceAction(StrictModel):
+    ref: Annotated[str, StringConstraints(min_length=1)]
 
-    target: RecallTarget
+
+class RecallEvidenceAction(StrictModel):
+    ref: Annotated[str, StringConstraints(min_length=1, max_length=400)]
     cursor: Annotated[str, StringConstraints(min_length=32, max_length=32)] | None = None

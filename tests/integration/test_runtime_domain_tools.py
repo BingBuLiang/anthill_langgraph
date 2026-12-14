@@ -196,7 +196,7 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
     async def mock(request):
         wires.append(json.loads(request.content))
         name, args = ("restore_evidence", {
-            "observation_ids": [observation.observation_id], "byte_range": [0, len(data)],
+            "observation_id": observation.observation_id, "byte_range": [0, len(data)],
         }) if len(wires) == 1 else ("wait", {})
         return httpx.Response(200, json={
             "id": "completion", "created": 0, "model": "offline", "object": "chat.completion",

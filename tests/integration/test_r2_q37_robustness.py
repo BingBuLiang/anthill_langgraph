@@ -21,7 +21,7 @@ async def test_recipient_cannot_inherit_sender_raw_coverage_or_bypass_budget(
     store = SQLiteDomainStore(tmp_path / "scope.db")
     turns = Counter()
     refs = {}
-    restore = ("restore_evidence", {"observation_ids": [OBS]})
+    restore = ("restore_evidence", {"observation_id": OBS})
 
     def report(context, include):
         return "report", {"request_id": context["inbound"][0], "content": "An account of the authorized investigation.",

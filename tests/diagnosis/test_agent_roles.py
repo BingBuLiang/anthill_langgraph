@@ -81,6 +81,10 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
     instructions = AgentRoleRegistry.from_package().blueprint(role_id).instructions
     for leaked_detail in HOST_LEAKS:
         assert leaked_detail not in instructions
+    assert not any(name in instructions for name in (*AgentRoleRegistry.from_package().get(role_id).tool_tags,
+                                                    "native_tool_call_id", "request_id", "target_ref"))
+    if role_id == "diagnosis.verifier":
+        assert "After completing a REPORT, WAIT" in instructions
     scoring = "For a task with explicit scoring categories,"
     for paragraph in instructions.split("\n\n"):
         if role_id != "diagnosis.general" or not paragraph.startswith(scoring):
@@ -90,41 +94,24 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
 def test_diagnosis_prompt_separates_grounded_locations_from_task_output() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.general").instructions
 
-    location_guidance = next(p for p in instructions.split("\n\n") if p.startswith("As Case owner"))
     assert set(FaultLocation.model_fields) == {"device", "object", "fault_kind", "references"}
-    for field in ("device", "object", "references"):
-        assert f"`{field}`" in location_guidance
-    for fault_kind in ("MISSING", "INCORRECT", "EXTRANEOUS", "OPERATIONAL"):
-        assert f"`{fault_kind}`" in location_guidance
-    assert "delivered Evidence, exact raw Spans, or exact-version grounded Claims" in location_guidance
-    assert "Reuse lawful Claim citations" in location_guidance
-    assert "without trying to read evidence outside your permissions" in location_guidance
-    assert "one proven complete configuration capture" in location_guidance
-    assert "fault_port" not in location_guidance and "fault_reason" not in location_guidance
-
-    output_guidance = next(
-        p for p in instructions.split("\n\n") if p.startswith("For a task with explicit scoring categories")
-    )
-    for field in ("output_selections", "location_index", "fault_reason", "destination", "fault_port"):
-        assert f"`{field}`" in output_guidance
-    assert "In `targets` list each exact delivered version once" in instructions
-    assert "Claim for a local proposition or a Hypothesis for a mechanism" in instructions
-    assert "`references` for background only" in instructions
-    assert "does not establish a complete mechanism" in instructions
+    assert "Ground every fault location" in instructions
+    assert "complete relevant coverage of one capture" in instructions
+    assert "task scoring categories" in instructions
+    assert "independent HVA assessment" in instructions
+    assert "Premise support alone" in instructions
+    assert "coexisting and interacting faults" in instructions
     assert "READ_DEVICE_CONFIG" not in instructions
 
 
 def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
 
-    assert "`assert_structure`" in instructions and "delivered facts or spans" in instructions
-    assert "physical adjacency, and actual forwarding each require supporting material" in instructions
-    assert "Leave incident-level causation to diagnosis." in instructions
-    assert "within authorized devices, operations, and selectors" in instructions
-    assert "Do not wait to resolve every unknown." in instructions
-    assert "You can accept later REQUESTs for supplementary investigation." in instructions
-    assert "`report(request_id, content, references)`" in instructions
-    assert "`native_tool_call_id`" in instructions
+    assert "Topology Pool only for network structure, configuration facts and operational state" in instructions
+    assert "Ground each assertion in delivered evidence" in instructions
+    assert "actual forwarding" in instructions
+    assert "anomalies and candidate causal explanations through HANDOFF or REPORT" in instructions
+    assert "Remain available for later requests" in instructions
     assert not any(f"`{name}`" in instructions for name in ("observe", "look", "explore", "structure_update"))
     assert "record_lead" not in instructions and "record_unknown" not in instructions
     for leaked_detail in (
@@ -159,7 +146,7 @@ async def test_scoping_scope_interpretation_and_investigation_have_distinct_inst
     )
     packaged = roles.blueprint("diagnosis.scoping").instructions
     assert isinstance(proposal, TaskInterpretationProposal) and tokens == 20
-    assert "unresolved_constraint_quotes" in captured[0]
+    assert "flag ambiguous restrictions" in captured[0]
     assert "assert_structure" not in captured[0]
     assert captured[0] != packaged
 

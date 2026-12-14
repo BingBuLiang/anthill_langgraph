@@ -18,7 +18,7 @@ def test_schema_compaction_preserves_named_members_and_constraints():
         "properties": {
             "title": {"type": "string", "minLength": 1},
             "examples": {"type": "string", "enum": ["example"], "description": "Required meaning"},
-            "config": {"default": {"title": "actual value"}, "type": "object"},
+            "config": {"type": "object"},
         },
         "required": ["title"], "additionalProperties": False,
     }

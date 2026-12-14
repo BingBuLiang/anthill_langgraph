@@ -29,7 +29,7 @@ async def test_scp_keeps_authorized_capture_without_recharging_and_drops_revocat
             with store.transaction(write=False) as tx:
                 [row] = tx.observations(CASE)
                 saved.append(row)
-            return [("restore_evidence", {"observation_ids": [saved[0].observation_id]})]
+            return [("restore_evidence", {"observation_id": saved[0].observation_id})]
         if stage == 3:
             assert MARKER in str(ctx)
             return [("query_topology", {})]

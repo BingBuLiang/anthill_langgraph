@@ -80,7 +80,7 @@ def test_benchmark_location_requires_a_usable_explicit_or_resolved_device(device
                              references=("ev:1",))
     row = TaskOutputSelection(location_index=0, destination="203.0.113.7", fault_reason="export-policy")
     with pytest.raises(ReferenceIssue, match="CTBENCH_ANSWER_FIELDS") as rejected:
-        scoring_line(location, row, spec(), "selected[0].output_selections[0]")
+        scoring_line(location, row, spec(), "output_selections[0]")
     assert rejected.value.field.endswith(".location_index")
 
 

@@ -40,6 +40,8 @@ async def test_archived_anchor_wire_is_not_accepted_as_a_location(tmp_path, monk
     assert (anchor["kind"], anchor["fault_kind"]) == ("CONFIGURATION", "MISSING")
     assert anchor["entry"] == "rule name to_internet" and anchor["expected_spec"]
 
+    from test_q1_result_contract import _flatten_archived_result
+    _flatten_archived_result(original)
     store = SQLiteDomainStore(tmp_path / "state.sqlite3")
     wires = []
 
@@ -51,7 +53,7 @@ async def test_archived_anchor_wire_is_not_accepted_as_a_location(tmp_path, monk
             assert feedback["outcome"] == "REJECTED" and "result" not in feedback
             assert feedback["reason_code"] == "INVALID_ACTION"
             paths = {item["field_path"] for item in feedback["detail"]}
-            assert "selected[0].locations" in paths
+            assert "locations" in paths
             assert "selected[0].anchors[0].entry" not in paths
         return [WAIT]
 
@@ -72,11 +74,9 @@ def test_location_feedback_names_the_invalid_field_without_configuration_rules()
     deposit = {
         "kind": "CONCLUDE", "summary": "Check the selected location.",
         "basis": ["span:example"], "explained_symptoms": [
-            {"symptom": "symptom-1", "explanation": "State change.", "hypotheses": ["hyp:target@1"]},
+            {"symptom": "symptom-1", "explanation": "State change."},
         ],
-        "selected": [{
-            "hypothesis": "hyp:target@1", "reports": ["m:independent"], "locations": [location],
-        }],
+        "hypothesis": "hyp:target@1", "reports": ["m:independent"], "locations": [location],
     }
     schema = TERMINAL_PROPOSAL.json_schema()
 
@@ -87,10 +87,10 @@ def test_location_feedback_names_the_invalid_field_without_configuration_rules()
 
     assert TERMINAL_PROPOSAL.validate_python(deposit).kind == "CONCLUDE"
     location["references"] = []
-    assert set(feedback()) == {"selected[0].locations[0].references"}
+    assert set(feedback()) == {"locations[0].references"}
     location["references"] = ["span:example"]
     location["fault_kind"] = "unsupported"
-    assert set(feedback()) == {"selected[0].locations[0].fault_kind"}
+    assert set(feedback()) == {"locations[0].fault_kind"}
     location["fault_kind"] = "MISSING"
     deposit["kind"] = "unsupported"
     assert set(feedback()) == {"kind"}

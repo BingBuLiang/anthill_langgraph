@@ -60,16 +60,17 @@ async def test_vrrp_capture_remains_accessible_to_explicit_property_write(tmp_pa
     turns = []
 
     async def provider(body, ctx):
+        from test_runtime_evaluation import feedback_from_wire
         turns.append(ctx)
         if len(turns) == 1:
             return response(read(CLI))
         if len(turns) == 2:
-            [read_event] = ctx["workbench"]["feedback"]
-            return response(("restore_evidence", {"observation_ids": [read_event["result"]["observation_id"]]}))
+            [read_event] = feedback_from_wire(ctx, body)
+            return response(("restore_evidence", {"observation_id": read_event["result"]["observation_id"]}))
         if len(turns) == 3:
-            [restored] = ctx["workbench"]["feedback"]
+            [restored] = feedback_from_wire(ctx, body)
             return response(("assert_structure", {"operations": [{
-                "op": "upsert_node", "id": f"{CORE}/{INTERFACE}", "type": "interface",
+                "id": f"{CORE}/{INTERFACE}", "type": "interface",
                 "sources": [restored["result"]["material_ref"]], "basis": "observed",
                 "properties": {"virtual_ip": VIP},
             }]}))

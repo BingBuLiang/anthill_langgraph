@@ -76,8 +76,8 @@ def _peer_graph(ref):
     graph = TopologyPool(case_id=_CASE)
     basis = dict(basis="observed", sources=[ref])
     for key in ("CE", "CE/192.0.2.2"):
-        graph.apply(UpsertNode(op="upsert_node", id=key, type="endpoint", **basis))
-    graph.apply(AddEdge(op="add_edge", source="CE", relation="peer", target="CE/192.0.2.2", **basis))
+        graph.apply(UpsertNode(id=key, type="endpoint", **basis))
+    graph.apply(AddEdge(source="CE", relation="peer", target="CE/192.0.2.2", **basis))
     return graph
 
 

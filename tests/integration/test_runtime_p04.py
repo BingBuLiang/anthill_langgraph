@@ -16,7 +16,7 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
     ("value", "code"),
     [
         ('{"k":1,"k":2}', "duplicate_json_key"),
-        ('{"k":{"x":1,"x":2,}}', "duplicate_json_key"),
+        ('{"k":{"x":1,"x":2,}}', "json_invalid"),
         ('{"k":NaN}', "json_invalid"),
         ('{"k":1e999}', "json_invalid"),
         ('{"k": [1,,]}', "json_invalid"),
@@ -95,7 +95,7 @@ async def test_unsupported_bgp_view_is_reported_by_real_execution(tmp_path, monk
             return [("read_network", read)]
         if turns == 2:
             [row] = work["feedback"]
-            assert row["result"]["request"]["args"]["peer"] == "192.0.2.6"
+            assert "request" not in row["result"]
             assert row["result"]["evidence_status"] == "INCOMPLETE"
             return [("read_network", read | {"refresh_reason": "Repeat the unsupported view."})]
         if turns == 3:

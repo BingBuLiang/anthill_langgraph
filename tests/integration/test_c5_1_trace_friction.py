@@ -35,7 +35,8 @@ async def test_q1_fault_target_exclusions_and_unassessed_candidate(tmp_path, mon
             return response(("handoff", {
                 "receiver": "diagnosis.general", "content": "Review leads.",
             }), ("wait", {}))
-        feedback = ctx["workbench"]["feedback"]
+        from test_runtime_evaluation import feedback_from_wire
+        feedback = feedback_from_wire(ctx, body)
         stage = turns[capability]
         exposed = {row["function"]["name"]: row["function"] for row in body["tools"]}
         assert "propose_hypotheses" in exposed and "verify" not in exposed

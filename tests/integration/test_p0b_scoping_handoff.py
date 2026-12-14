@@ -47,7 +47,7 @@ async def test_general_must_receive_its_own_archive_window_for_citation(
                 return [restore(saved["source"])]
         if turn == 1 + restore_again:
             return [("propose_hypotheses", {"hypotheses": [{
-                "ref": "local:mechanism", "mechanism": "Missing local entry limits processing.",
+                "mechanism": "Missing local entry limits processing.",
                 "rationale": "The independently restored capture reports the missing entry.",
                 "fault_targets": ["EXAMPLE"], "basis_refs": [saved["pin"]],
             }]})]

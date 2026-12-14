@@ -57,6 +57,13 @@ def _reexpress_archived_locations(proposal):
         ]
 
 
+def _flatten_archived_result(proposal):
+    [choice] = proposal.pop("selected")
+    for symptom in proposal["explained_symptoms"]:
+        assert symptom.pop("hypotheses") == [choice["hypothesis"]]
+    proposal.update(choice)
+
+
 def _branch_reports(db, *, reexpress_q1=False):
     """Use only the archived judgments actually carried by confirmed REPORTs in this test copy."""
     rows = [(seq, loads(payload)) for seq, payload in db.execute(
@@ -100,6 +107,7 @@ def _branch_reports(db, *, reexpress_q1=False):
                 _reexpress_archived_locations(event["proposal"])
             for choice in event["proposal"]["selected"]:
                 choice["reports"] = [adopted[ref] for ref in choice.pop("evaluations")]
+            _flatten_archived_result(event["proposal"])
         else:
             continue
         db.execute("UPDATE diagnosis_events SET payload=? WHERE sequence=?", (dumps(event), seq))
@@ -166,7 +174,7 @@ def test_scoring_rejects_invalid_explicit_output_fields(change, field):
     location = FaultLocation(device="DEVICE", object="interface Vlanif120", fault_kind="INCORRECT",
                              references=("span:example",))
     values = dict(location_index=0, fault_port="Vlanif120", fault_reason="interface IP error")
-    path = "selected[0].output_selections[0]"
+    path = "output_selections[0]"
     with pytest.raises(ReferenceIssue) as rejected:
         scoring_line(location, TaskOutputSelection(**(values | change)), output, path)
     assert rejected.value.field == f"{path}.{field}"
@@ -230,6 +238,7 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
             mapping = _branch_reports(branch, reexpress_q1=True)
             for choice in proposal["selected"]:
                 choice["reports"] = [mapping[ref] for ref in choice.pop("evaluations")]
+            _flatten_archived_result(proposal)
             branch.executemany("DELETE FROM model_turns WHERE turn=?", [(t[0],) for t in turns[31:]])
             branch.execute("UPDATE instances SET status='RUNNING',ready=1 WHERE capability=?", (actor,))
             branch.execute(
@@ -255,7 +264,7 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
     bad = await act("replay-q1-turn29", "propose_result", proposal)
     assert bad["outcome"] == "REJECTED" and "result" not in bad
     assert bad["reason_code"] == "CTBENCH_ANSWER_FIELDS"
-    assert bad["detail"][0]["field_path"] == "selected[0].output_selections[0].fault_reason"
+    assert bad["detail"][0]["field_path"] == "output_selections[0].fault_reason"
     assert "category" in bad["detail"][0]["message"]
     with store.transaction(write=False) as tx:
         assert sum(e["kind"] == "result_proposed" for e in tx.diagnosis_events(case)) == initial_results
@@ -265,15 +274,15 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
     )
     assert legacy["reason_code"] == "CTBENCH_ANSWER_FIELDS", legacy
     [detail] = legacy["detail"]
-    assert detail["field_path"] == "selected[0].output_selections[0].fault_reason"
+    assert detail["field_path"] == "output_selections[0].fault_reason"
     assert "category" in detail["message"]
     assert "propose_result" in detail["next_step"] and "finish.content" in detail["next_step"]
 
     corrected = deepcopy(proposal)
-    selection = corrected["selected"][0]["output_selections"][0]
+    selection = corrected["output_selections"][0]
     selection.update(fault_reason="interface IP error")
     missing_port = await act("replay-q1-without-port", "propose_result", corrected)
-    assert missing_port["detail"][0]["field_path"] == "selected[0].output_selections[0].fault_port"
+    assert missing_port["detail"][0]["field_path"] == "output_selections[0].fault_port"
     selection["fault_port"] = "Vlanif120"
     admitted = await act("replay-q1-corrected-proposal", "propose_result", corrected)
     assert admitted["outcome"] == "EXECUTED", admitted
@@ -284,7 +293,7 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
     with store.transaction(write=False) as tx:
         result = tx.get(case)
         assert result.status is CaseStatus.COMPLETED
-        adopted = corrected["selected"][0]["reports"]
+        adopted = corrected["reports"]
         assert result.diagnosis_result.proposal.report_refs == tuple(adopted)
         committed = result.diagnosis_result
         [location] = committed.proposal.locations
@@ -340,7 +349,7 @@ async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
         epochs = current_epochs(tx, case)
         [proposal] = [e for e in tx.diagnosis_events(case) if e["kind"] == "result_proposed"]
         assert proposal["ref"] == result_ref
-        assert proposal["proposal"]["selected"][0]["reports"] == [report]
+        assert proposal["proposal"]["reports"] == [report]
         # Reconstitute the new source pin from real admission in the rewound branch.
         action = TERMINAL_PROPOSAL.validate_python(proposal["proposal"])
         _, _, bindings = _validate(tx, case, actor, action, None)
@@ -417,6 +426,7 @@ async def test_q37_undelivered_basis_rejected_before_result_save(tmp_path, monke
             assert anchor["expected_spec"] == {"match": "ENTRY_PREFIX", "tokens": ["ip", "route-static"]}
             _reexpress_archived_locations(args)
             choice["reports"] = [mapping[ref] for ref in choice.pop("evaluations")]
+            _flatten_archived_result(args)
             call["function"]["arguments"] = dumps(args)
             db.execute("DELETE FROM model_turns WHERE rowid IN (SELECT rowid FROM model_turns ORDER BY rowid LIMIT -1 OFFSET 68)")
             db.execute("UPDATE instances SET status='RUNNING',ready=1 WHERE capability=?", (actor,))

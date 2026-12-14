@@ -1,13 +1,13 @@
 from typing import Annotated, Literal
 
-from pydantic import Field, ValidationError, WrapValidator
+from pydantic import Field, ValidationError, WrapValidator, model_validator
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.case.result_contract import (
     FaultLocation,
     HypothesisRef,
-    SymptomExplanation,
+    SymptomContribution,
     TaskOutputSelection,
 )
 from anthill.reasoning.records import Text
@@ -16,36 +16,31 @@ DirectBasisRef = Annotated[Text, Field(pattern="^(E[1-9][0-9]*$|ev:|span:|claim:
 ReportRef = Annotated[Text, Field(pattern="^m:")]
 
 
-class SelectedMechanism(StrictModel):
+class ConcludeAction(StrictModel):
+    model_config = {"json_schema_extra": {
+        "if": {"properties": {"locations": {"minItems": 2}}},
+        "then": {"properties": {"output_selections": {"items": {"required": ["location_index"]}}}},
+    }}
+
+    kind: Literal["CONCLUDE"] = "CONCLUDE"
+    summary: Text
     hypothesis: HypothesisRef = Field(description="Current, delivered Hypothesis version_ref.")
     reports: tuple[ReportRef, ...] = Field(
-        min_length=1,
-        max_length=16,
-        description="Delivered formal REPORT message IDs (m:) for this exact hypothesis version.",
+        default=(), min_length=1, max_length=16,
+        description="Select delivered full support for this version. Omit if unique.",
     )
     locations: tuple[FaultLocation, ...] = Field(min_length=1, max_length=32)
     output_selections: tuple[TaskOutputSelection, ...] = Field(
         default=(), max_length=64,
         description="When the task requires scoring rows, explicitly select their category and locator.",
     )
-
-
-class ConcludeAction(StrictModel):
-    """Submit one independently supported mechanism and explain its relevant symptoms."""
-
-    kind: Literal["CONCLUDE"] = "CONCLUDE"
-    summary: Text = Field(
-        description="Explain the fault mechanism and supporting reasoning in natural language."
-    )
-    selected: tuple[SelectedMechanism, ...] = Field(min_length=1, max_length=1)
     basis: tuple[DirectBasisRef, ...] = Field(
-        default=(), max_length=32,
-        description="Additional causal grounds; no need to repeat location citations here.",
+        default=(), max_length=32, description="Additional causal grounds.",
     )
-    explained_symptoms: tuple[SymptomExplanation, ...] = Field(
+    explained_symptoms: tuple[SymptomContribution, ...] = Field(
         min_length=1,
         max_length=32,
-        description="Give each Task symptom ID explained by this RCA, its explanation and the exact mechanisms involved.",
+        description="Explain this mechanism’s contribution to each covered symptom.",
     )
     relation_refs: tuple[Text, ...] = Field(
         default=(),
@@ -64,6 +59,18 @@ class ConcludeAction(StrictModel):
         max_length=16,
         description="Remaining conditions that do not prevent explaining the Task symptoms.",
     )
+
+    @model_validator(mode="after")
+    def require_location_mapping(self):
+        if len(self.locations) > 1 and any(
+            "location_index" not in row.model_fields_set for row in self.output_selections
+        ):
+            raise PydanticCustomError(
+                "diagnosis_location_index_required",
+                "Select a location_index for each output when there are multiple locations.",
+                {"field": "output_selections"},
+            )
+        return self
 
 
 class PartialAction(StrictModel):

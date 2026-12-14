@@ -46,8 +46,8 @@ def test_replay_guidance_describes_constraints_without_q1_solution_path() -> Non
     guidance = runner._replay_guidance()
 
     assert "static CTBench captures" in guidance
-    assert "authorized READ_CLI" in guidance
-    assert "captured configuration and runtime output directly support" in guidance
+    assert "authorized replay catalog" in guidance
+    assert "what the observations support" in guidance
     for leaked_detail in (
         "Q1",
         "CORE_SW_01",
@@ -133,14 +133,11 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
         if "instance_handle" in context:
             assert ("cognition" in context["workbench"]) == (workbench == "true")
             assert "static CTBench captures" in wire["messages"][0]["content"]
-            assert "CANCEL" in wire["messages"][0]["content"]
+            assert "CANCEL" not in wire["messages"][0]["content"]
             tools = {entry["function"]["name"]: entry["function"]["parameters"]
                      for entry in wire["tools"]}
-            assert tools["cancel"]["required"] == ["request_id"]
-            assert set(tools["cancel"]["properties"]) == {"request_id"}
-            assert not tools["cancel"]["additionalProperties"]
-            assert set(tools["report"]["required"]) == {"request_id", "content"}
-            assert "reviews" not in tools["report"]["properties"]
+            assert not {"cancel", "report"} & tools.keys()
+            assert "handoff" in tools
             name = "wait"
         else:
             name = "interpret_task"

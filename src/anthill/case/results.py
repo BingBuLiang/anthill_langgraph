@@ -22,7 +22,7 @@ from anthill.evidence.epochs import current_epochs
 from anthill.host.decision_sources import response_sources, source_is_current, validation_sources
 from anthill.host.history import delivered_messages, material_delivered
 from anthill.host.report_authority import (
-    current_reports,
+    current_reports, full_support,
     require_selected_reports,
 )
 from anthill.reasoning.graph import EpistemicState
@@ -73,9 +73,11 @@ def propose_result(tx, case_id, actor, action, *, topology_basis=None):
     if tx.execution(case_id)[0] != actor:
         raise ContractViolation("FINISH_ROOT_REQUIRED")
     action = TERMINAL_PROPOSAL.validate_python(action)
-    _, _, bindings = _validate(tx, case_id, actor, action, topology_basis)
+    validated, _, bindings = _validate(tx, case_id, actor, action, topology_basis)
     pinned = source_identity(bindings)
     proposal = action.model_dump(mode="json")
+    if validated.decision == DiagnosisDecision.CONCLUDE:
+        proposal["reports"] = list(validated.report_refs)
     for row in tx.diagnosis_events(case_id):
         if (
             row["kind"] == "result_proposed" and row["actor"] == actor
@@ -103,6 +105,19 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None, *, va
         source_current=lambda pin: source_is_current(tx, case_id, pin, lookup=lookup),
     )
     delivered = dict(delivered_messages(tx, case_id, actor))
+    if action.kind == "CONCLUDE" and not action.reports:
+        # Only a new proposal may resolve an omitted selection. FINISH never reselects.
+        matches = [
+            mid for (mid, target), review in current.items()
+            if target == action.hypothesis and target in delivered.get(mid, ())
+            and full_support(review)
+        ]
+        if result_ref is not None or len(matches) != 1:
+            raise ReferenceIssue(
+                "RCA", "INDEPENDENT_HVA_REPORT_REQUIRED", "reports", "",
+                guidance="Select delivered full support for this exact mechanism.",
+            )
+        action = action.model_copy(update={"reports": tuple(matches)})
     stamped_evidence = evidence_version(epochs, tx.evidence(case_id))
 
     bind_version = _version_binder(received)

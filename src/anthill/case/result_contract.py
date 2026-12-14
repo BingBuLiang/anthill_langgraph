@@ -42,7 +42,9 @@ class FaultLocation(StrictModel):
 class TaskOutputSelection(StrictModel):
     """Agent-chosen task scoring fields for one Result location."""
 
-    location_index: int = Field(ge=0, strict=True, description="Zero-based index in this Result's locations.")
+    location_index: int = Field(
+        default=0, ge=0, strict=True, description="Zero-based. Required for multiple locations."
+    )
     destination: Text | None = None
     fault_port: Text | None = None
     fault_reason: Text | None = None
@@ -82,9 +84,12 @@ class ResultBasisBinding(StrictModel):
     source_refs: tuple[str, ...]
 
 
-class SymptomExplanation(StrictModel):
+class SymptomContribution(StrictModel):
     symptom: Text = Field(description="Exact symptom_id from the Task.")
     explanation: Text
+
+
+class SymptomExplanation(SymptomContribution):
     hypotheses: tuple[HypothesisRef, ...] = Field(
         min_length=1,
         max_length=16,

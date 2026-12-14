@@ -184,7 +184,7 @@ async def test_read_cli_executes_without_capability_and_produces_raw_evidence(
     _, call, context, actor, _ = archive_case(
         store, case.case_id, existing=case, epochs=ContextEpochs(config_epoch="cfg:1", state_epoch="st:1"),
     )
-    restored = await call(observation_ids=[obs.observation_id], line=1)
+    restored = await call(observation_id=obs.observation_id, line=1)
     assert restored["outcome"] == "EXECUTED", restored
     window = restored["result"]
     assert window["text"].strip() == ospf_out

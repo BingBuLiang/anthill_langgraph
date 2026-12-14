@@ -162,7 +162,7 @@ async def test_reads_preserve_full_archives_without_populating_graph(tmp_path, m
 
 async def test_type_conflict_identifies_operation_and_repair(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "types.db")
-    node = dict(op="upsert_node", id=DEVICE, type="host", properties={"role": "host"},
+    node = dict(id=DEVICE, type="host", properties={"role": "host"},
                 sources=["task:question"], basis="unresolved", note="Role unconfirmed.")
     turns = 0
 
@@ -204,9 +204,9 @@ async def test_inventory_neither_supports_nodes_nor_supplies_edge_endpoints(tmp_
                 [inventory] = tx.inventories(CASE)
             assert set(ctx["readable_devices"]) == inventory.devices == {DEVICE, "OTHER"}
             return [("assert_structure", {"operations": [
-                dict(op="upsert_node", id=DEVICE, type="device", basis="observed",
+                dict(id=DEVICE, type="device", basis="observed",
                      sources=[inventory.source_ref]),
-                dict(op="add_edge", source=DEVICE, target="OTHER", relation="possible_link",
+                dict(source=DEVICE, target="OTHER", relation="possible_link",
                      basis="unresolved", sources=["task:question"], note="Endpoints unknown."),
             ]})]
         if calls == 2:

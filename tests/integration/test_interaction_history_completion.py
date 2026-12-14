@@ -44,7 +44,7 @@ def historical_messages(wire):
 
 
 def recall(ref, kind="message"):
-    return "recall", {"target": {"kind": kind, "ref": ref}}
+    return "recall", {"ref": ref}
 
 
 @pytest.mark.parametrize("workbench", [False, True])

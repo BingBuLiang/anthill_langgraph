@@ -22,7 +22,7 @@ from anthill.agents.scoping.merge import (
     TaskInterpretationProposal,
     merge_interpretation,
 )
-from anthill.case.records import DiagnosisGoal, SymptomType, TaskContract
+from anthill.case.records import SymptomDescription, SymptomType, TaskContract
 from anthill.host.resources import BudgetResource
 from anthill.case.errors import TaskInterpretationError
 from anthill.host.scopes import ScopeReadiness
@@ -149,9 +149,9 @@ def test_a_constraint_without_an_object_is_reported() -> None:
 def test_agent_can_supply_the_missing_goal() -> None:
     draft = draft_interpretation("Output format: fault-node;fault-reason.")
     proposal = TaskInterpretationProposal(
-        goal=DiagnosisGoal.single_symptom(
-            "the operator says traffic to 10.10.10.0/24 never arrives"
-        ),
+        symptoms=(SymptomDescription(
+            description="the operator says traffic to 10.10.10.0/24 never arrives"
+        ),),
         seed_hints=("CE", "ISP"),
         confidence_notes=("wording was colloquial",),
     )
@@ -159,6 +159,7 @@ def test_agent_can_supply_the_missing_goal() -> None:
     merged = merge_interpretation(draft, proposal, gaps=(InterpretationGap.NO_SYMPTOM,))
 
     assert merged.goal.symptoms[0].symptom_id == "symptom-1"
+    assert merged.goal.symptoms[0].source == "USER_REPORTED"
     assert "never arrives" in merged.goal.symptoms[0].description
     assert merged.output_spec is not None
     assert any("resolved gaps: NO_SYMPTOM" in note for note in merged.notes)
@@ -169,7 +170,7 @@ def test_duplicate_symptoms_are_merged_not_repeated() -> None:
     text = "Destination is unreachable."
     draft = draft_interpretation(text)
     proposal = TaskInterpretationProposal(
-        goal=DiagnosisGoal.single_symptom("Destination is unreachable.")
+        symptoms=(SymptomDescription(description=text),)
     )
 
     merged = merge_interpretation(draft, proposal)

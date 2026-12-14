@@ -36,8 +36,9 @@ async def test_sdk_and_host_exclude_both_legacy_writes(tmp_path, monkeypatch, de
         store, monkeypatch, respond, menus=menus, root=GDA if delegated else SCOPE,
         environment=env,
     )
-    assert menus and all({"request", "report", "inform", "handoff", "wait"} <= menu
-                         for menu in menus)
+    assert menus and all({"request", "inform", "wait"} <= menu for menu in menus)
+    assert "handoff" in menus[0] and "report" not in menus[0]
+    assert any("report" in menu and "handoff" not in menu for menu in menus) == delegated
     assert all(not {name for name, _ in RETIRED_TOOLS} & menu for menu in menus)
     assert not env.backend.calls and turns[SCOPE] == 2
     with store.transaction(write=False) as tx:

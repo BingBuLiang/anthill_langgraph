@@ -26,15 +26,12 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
     def candidate(symptom, index, target):
         return "propose_result", {
             "kind": "CONCLUDE", "summary": "Each proposed cause has separate observations.",
-            "selected": [{
-                "hypothesis": target, "reports": [reports[target]],
-                "locations": [{"device": "EXAMPLE", "object": "state record",
-                               "fault_kind": "OPERATIONAL", "references": [FACTS[index]]}],
-            }],
+            "hypothesis": target, "reports": [reports[target]],
+            "locations": [{"device": "EXAMPLE", "object": "state record",
+                           "fault_kind": "OPERATIONAL", "references": [FACTS[index]]}],
             "basis": list(FACTS),
             "explained_symptoms": [{
                 "symptom": symptom, "explanation": "The two distinct state checks failed.",
-                "hypotheses": [target],
             }],
         }
 

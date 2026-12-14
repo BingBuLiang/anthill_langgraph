@@ -66,7 +66,10 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None, enabl
 
     async def call(name="restore_evidence", *, pause=None, presented=None, **args):
         turn = uuid4().hex
-        args.setdefault("observation_ids", ["obs:1"])
+        if name == "restore_evidence":
+            args.setdefault("observation_id", "obs:1")
+        else:
+            args.setdefault("observation_ids", ["obs:1"])
         with store.transaction() as tx:
             tx.claim_turn(case_id, actor, turn)
             if presented is not None:

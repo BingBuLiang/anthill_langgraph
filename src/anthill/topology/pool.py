@@ -5,7 +5,7 @@ from ipaddress import ip_address
 from math import isfinite
 from typing import Annotated, Any, Literal, Self
 
-from pydantic import Field, StrictInt, TypeAdapter, field_validator, model_validator
+from pydantic import Field, SkipValidation, StrictInt, TypeAdapter, field_validator, model_validator
 
 from pydantic.json_schema import SkipJsonSchema
 
@@ -78,14 +78,12 @@ class Edge(StrictModel):
 
 
 class UpsertNode(Support):
-    op: Literal["upsert_node"]
     id: Text
     type: Text
     properties: dict[str, Any] = Field(default_factory=dict)
 
 
 class AddEdge(Support):
-    op: Literal["add_edge"]
     source: Text
     relation: Text
     target: Text
@@ -93,20 +91,17 @@ class AddEdge(Support):
 
 
 class ReviseProperty(ValueRecord):
-    op: Literal["revise"]
     node_id: Text
     property: str
 
 
 class ReviseEdge(Support):
-    op: Literal["revise"]
     edge_id: Text
     properties: dict[str, Any]
 
 
 class RetractNode(StrictModel):
-    op: Literal["retract"]
-    node_id: Text
+    node_id: Text = Field(alias="retract_node")
     property: str | SkipJsonSchema[None] = None
     reason: Text
 
@@ -119,8 +114,7 @@ class RetractNode(StrictModel):
 
 
 class RetractEdge(StrictModel):
-    op: Literal["retract"]
-    edge_id: Text
+    edge_id: Text = Field(alias="retract_edge")
     reason: Text
 
 
@@ -129,11 +123,7 @@ operation = TypeAdapter(Operation)
 
 
 class Changes(StrictModel):
-    operations: list[Any] = Field(min_length=1)
-
-
-class ChangeMenu(StrictModel):
-    operations: list[Operation] = Field(min_length=1)
+    operations: list[SkipValidation[Operation]] = Field(min_length=1)
 
 
 class Query(StrictModel):

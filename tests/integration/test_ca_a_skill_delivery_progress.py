@@ -181,7 +181,7 @@ async def test_ctbench_skill_discovery_and_load_with_cli_only(tmp_path, monkeypa
             return [WAIT]
         assert any(t["function"]["name"] == "load_skill" for t in wire["tools"])
         assert ctx["skill_catalog"] == DEFAULT_SKILL_REGISTRY.catalog()
-        assert len(ctx["skill_catalog"]) == 21
+        assert len(ctx["skill_catalog"]) == 26
         assert "skill_catalog" not in ctx["workbench"]
         assert "knowledge_slices" not in ctx["workbench"]
         if n == 1:

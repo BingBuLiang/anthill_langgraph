@@ -10,7 +10,7 @@ from anthill.agents.general_diagnosis.terminal import (
     PartialAction,
     TerminalAction,
 )
-from anthill.case.result_contract import DiagnosisDecision, DiagnosisDecisionProposal
+from anthill.case.result_contract import DiagnosisDecision, DiagnosisDecisionProposal, SymptomExplanation
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.references import ReferenceIssue
 from anthill.network.raw_outputs import RawOutputError
@@ -92,12 +92,10 @@ def evaluate_response[T](
     if complete:
         assert bind_location is not None
         adopted = set()
-        [item] = action.selected
         output = case.task.output_spec
-        path = "selected[0]"
-        subject = hypothesis(item.hypothesis, f"{path}.hypothesis")
-        for j, location in enumerate(item.locations):
-            field = f"{path}.locations[{j}]"
+        subject = hypothesis(action.hypothesis, "hypothesis")
+        for j, location in enumerate(action.locations):
+            field = f"locations[{j}]"
             bound = check(field, bind_location, location, field)
             if bound is None:
                 locations.append(None)
@@ -111,23 +109,23 @@ def evaluate_response[T](
                 )
             check(field, case.task.require_fault_targets, (located.device,))
             locations.append(located)
-        locations_by_target[canonical_ref(item.hypothesis)] = tuple(range(len(locations)))
-        output_selections = item.output_selections
+        locations_by_target[canonical_ref(action.hypothesis)] = tuple(range(len(locations)))
+        output_selections = action.output_selections
         scoring = output is not None and bool(output.fault_reasons_by_locator)
         if scoring and not output_selections:
-            error(f"{path}.output_selections", "CTBENCH_ANSWER_FIELDS",
+            error("output_selections", "CTBENCH_ANSWER_FIELDS",
                   "Provide the task's required output selections for this Result.")
         for j, selection in enumerate(output_selections):
-            field = f"{path}.output_selections[{j}]"
+            field = f"output_selections[{j}]"
             if selection.location_index >= len(locations):
                 error(f"{field}.location_index", "RESULT_OUTPUT_LOCATION_INVALID",
                       "Select an existing location index in this Result.")
             elif scoring and (located := locations[selection.location_index]) is not None:
                 check(field, check_output, located, selection, output, field)
-        for report_index, ref in enumerate(item.reports):
+        for report_index, ref in enumerate(action.reports):
             if ref in adopted:
                 error(
-                    f"{path}.reports[{report_index}]",
+                    f"reports[{report_index}]",
                     "RCA_DUPLICATE_REPORT_REFERENCE",
                     "Adopt an independent report only once.",
                     reference=ref,
@@ -136,15 +134,15 @@ def evaluate_response[T](
         if subject is not None:
             chosen[subject.ref] = subject
             check(
-                f"{path}.reports",
+                "reports",
                 require_reports,
                 f"{subject.ref}@{subject.version}",
-                item.reports,
-                f"{path}.reports",
+                action.reports,
+                "reports",
             )
-            reports_by_target[item.hypothesis] = item.reports
-        report_refs = item.reports
-        adopted_reports = [(ref, item.hypothesis) for ref in report_refs]
+            reports_by_target[action.hypothesis] = action.reports
+        report_refs = action.reports
+        adopted_reports = [(ref, action.hypothesis) for ref in report_refs]
 
         expected = {row.symptom_id for row in case.task.goal.symptoms}
         seen_symptoms = set()
@@ -158,19 +156,10 @@ def evaluate_response[T](
                     reference=item.symptom,
                 )
             seen_symptoms.add(item.symptom)
-            links = []
-            for link_index, ref in enumerate(item.hypotheses):
-                linked = hypothesis(ref, f"{path}.hypotheses[{link_index}]")
-                if linked is not None:
-                    if linked.ref not in chosen or linked.ref in links:
-                        error(
-                            f"{path}.hypotheses[{link_index}]",
-                            "RCA_INVALID_SYMPTOM_HYPOTHESIS",
-                            "Use distinct selected mechanisms.",
-                            reference=ref,
-                        )
-                    links.append(linked.ref)
-            symptoms.append(item.model_copy(update={"hypotheses": tuple(links)}))
+            if subject is not None:
+                symptoms.append(SymptomExplanation(
+                    symptom=item.symptom, explanation=item.explanation, hypotheses=(subject.ref,),
+                ))
 
         for i, raw in enumerate(action.alternative_hypotheses):
             field = f"alternative_hypotheses[{i}]"

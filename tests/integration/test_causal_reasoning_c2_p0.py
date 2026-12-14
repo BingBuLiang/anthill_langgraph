@@ -55,7 +55,7 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_review_gue
             if n == 4:
                 [draft] = feedback
                 assert draft["reason_code"] == "RCA_REPORT_NOT_CITED_OR_DELIVERED"
-                assert draft["detail"][0]["field_path"] == "selected[0].reports[0]"
+                assert draft["detail"][0]["field_path"] == "reports[0]"
                 assert "result" not in draft
                 # Neither the pending review nor an invented draft can bypass FINISH.
                 return [finish("result:absent"), WAIT]

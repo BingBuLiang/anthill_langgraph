@@ -65,7 +65,7 @@ def archive_raw(
 
 
 def restore(ref):
-    return "restore_evidence", {"observation_ids": [ref]}
+    return "restore_evidence", {"observation_id": ref}
 
 
 def assert_items(*items):
@@ -73,7 +73,7 @@ def assert_items(*items):
 
 
 def item(pin, subject="EXAMPLE interface eth0", **extra):
-    return {"op": "upsert_node", "id": subject, "type": "interface", "sources": [pin], "basis": "observed", **extra}
+    return {"id": subject, "type": "interface", "sources": [pin], "basis": "observed", **extra}
 
 
 def records(store, name):

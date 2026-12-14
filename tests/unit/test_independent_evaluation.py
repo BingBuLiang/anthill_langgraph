@@ -204,19 +204,14 @@ def single_proposal(target, refs, location=None):
     return {
         "kind": "CONCLUDE",
         "summary": "Observed state explains the missing entry.",
-        "selected": [
-            {
-                "hypothesis": target,
-                "reports": list(refs),
-                "locations": location if isinstance(location, list) else [location],
-            }
-        ],
+            "hypothesis": target,
+            "reports": list(refs),
+            "locations": location if isinstance(location, list) else [location],
         "basis": [FACT],
         "explained_symptoms": [
             dict(
                 symptom="symptom-1",
                 explanation="The observed state denied the recorded operation.",
-                hypotheses=[target],
             )
         ],
     }
@@ -392,6 +387,10 @@ def test_finish_does_not_substitute_another_delivered_full_support(authority):
         tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[pin])
         other = assess(tx, evidence)
         chosen = assess(tx, pin, request=open_parallel_request(tx, target=TARGET, delivered=True))
+        ambiguous = single_proposal(TARGET, [chosen])
+        del ambiguous["reports"]
+        with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_REPORT_REQUIRED"):
+            propose_result(tx, CASE, ROOT, ambiguous)
         saved = propose_result(tx, CASE, ROOT, single_proposal(TARGET, [chosen]))
     with store.transaction() as tx:
         result = admit_finish(tx, CASE, ROOT, "Close.", [saved], ("root-turn", "finish"))
@@ -799,7 +798,7 @@ def test_one_mechanism_two_explicit_symptoms_and_export(authority, tmp_path):
         with pytest.raises(ContractViolation, match="RCA_UNEXPLAINED_SYMPTOMS"):
             finish(tx, [ref])
         explanations = [
-            dict(symptom=f"symptom-{i}", explanation=text, hypotheses=[TARGET])
+            dict(symptom=f"symptom-{i}", explanation=text)
             for i, text in enumerate(("Entry not installed.", "Closed state blocks operation."), 1)
         ]
         result = finish(tx, [ref], extra={"explained_symptoms": explanations})

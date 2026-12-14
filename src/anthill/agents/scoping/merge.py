@@ -25,7 +25,8 @@ from anthill.agents.scoping.symptoms import accept_symptom_type
 from anthill.host.task_constraints import UserTaskConstraints
 from anthill.contracts.base import StrictModel
 from anthill.case.records import (
-    DiagnosisGoal, OutputSpec, ReportedContextItem, ReportedSymptom, SymptomType,
+    ContextStatement, DiagnosisGoal, OutputSpec, ReportedContextItem, ReportedSymptom,
+    SymptomDescription, SymptomType,
 )
 from anthill.case.errors import TaskInterpretationError
 from anthill.agents.scoping.gaps import InterpretationGap
@@ -61,7 +62,7 @@ class SymptomTypeAssignment(StrictModel):
 class TaskInterpretationProposal(StrictModel):
     """Candidate interpretation of the operator input."""
 
-    goal: DiagnosisGoal | None = None
+    symptoms: tuple[SymptomDescription, ...] = ()
     symptom_types: tuple[SymptomTypeAssignment, ...] = ()
     requested_constraints: UserTaskConstraints | None = None
     constraint_source_quotes: tuple[str, ...] = ()
@@ -72,7 +73,7 @@ class TaskInterpretationProposal(StrictModel):
         ),
     )
     output_spec: OutputSpec | None = None
-    reported_context: tuple[ReportedContextItem, ...] = ()
+    reported_context: tuple[ContextStatement, ...] = ()
     seed_hints: tuple[str, ...] = Field(default=(), max_length=32)
     confidence_notes: tuple[str, ...] = ()
 
@@ -86,14 +87,9 @@ class TaskInterpretationProposal(StrictModel):
 
 _INTERPRET_TASK = """# Task Interpretation
 
-Resolve the reported task interpretation gaps and suggest authorized starting devices in seed_hints.
-Use requested_devices for explicit restrictions on where investigation may read,
-denied_read_devices for explicit read prohibitions, and excluded_fault_targets for
-explicit attribution exclusions. An authorized device excluded from attribution can
-still supply comparison evidence. A device mentioned only as topology is context.
-Quote exact clauses for restrictions and put ambiguous clauses in
-unresolved_constraint_quotes. The Host determines access. Treat reported information
-as leads pending observation. Leave environment investigation to the discovery stage."""
+Clarify gaps in the reported task. Separate explicit read restrictions from fault
+attribution exclusions. A device mentioned in the topology is context. Preserve exact
+restriction clauses and flag ambiguous restrictions. Treat reports as leads pending observation."""
 
 
 async def propose_task_interpretation(
@@ -141,23 +137,22 @@ def merge_interpretation(
     notes = list(draft.notes)
     symptoms = list(draft.goal.symptoms) if draft.goal is not None else []
     seen = {symptom.description for symptom in symptoms}
-    if proposal.goal is not None:
-        for symptom in proposal.goal.symptoms:
-            if symptom.description in seen:
-                continue
-            seen.add(symptom.description)
-            symptoms.append(
-                ReportedSymptom(
-                    symptom_id=f"symptom-{len(symptoms) + 1}",
-                    description=symptom.description,
-                    object_hints=symptom.object_hints,
-                    # Agent 新加的症状同样受“规则优先”约束：描述里能判定的类型
-                    # 以规则结果为准，Agent 的标签只用来补 UNCLASSIFIED。
-                    symptom_type=accept_symptom_type(
-                        symptom.description, symptom.symptom_type
-                    ),
-                )
+    for symptom in proposal.symptoms:
+        if symptom.description in seen:
+            continue
+        seen.add(symptom.description)
+        symptoms.append(
+            ReportedSymptom(
+                symptom_id=f"symptom-{len(symptoms) + 1}",
+                description=symptom.description,
+                object_hints=symptom.object_hints,
+                # Agent 新加的症状同样受“规则优先”约束：描述里能判定的类型
+                # 以规则结果为准，Agent 的标签只用来补 UNCLASSIFIED。
+                symptom_type=accept_symptom_type(
+                    symptom.description, symptom.symptom_type
+                ),
             )
+        )
     symptoms = _apply_symptom_types(symptoms, proposal, notes)
 
     constraints = _merge_constraints(
@@ -280,7 +275,7 @@ def _merge_constraints(
 
 def _merge_context(
     draft: tuple[ReportedContextItem, ...],
-    proposal: tuple[ReportedContextItem, ...],
+    proposal: tuple[ContextStatement, ...],
 ) -> tuple[ReportedContextItem, ...]:
     merged = list(draft)
     seen = {(item.kind, item.statement) for item in merged}
@@ -289,5 +284,5 @@ def _merge_context(
         if key in seen:
             continue
         seen.add(key)
-        merged.append(item)
+        merged.append(ReportedContextItem(**item.model_dump()))
     return tuple(merged)

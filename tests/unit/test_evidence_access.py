@@ -125,7 +125,7 @@ async def test_same_blob_different_observations_and_cases_are_independent(tmp_pa
         record, call, _, actor, hooks = archive_case(store, case_id)
         for oid in ("obs:one", "obs:two"):
             record(oid=oid)
-            event = await call(observation_ids=[oid])
+            event = await call(observation_id=oid)
             pin = event["result"]["material_ref"]
             assert pin not in pins
             pins.add(pin)
@@ -226,3 +226,16 @@ def test_scp_capacity_preserves_utf8_recency_and_disjoint_ranges():
     assert all("evidence_ref" not in w for w in selected)
     assert select_working_set([old], fits=lambda _: False) == []
     assert select_working_set([old], fits=lambda _: True)[0]["text"] == "abc"
+
+
+async def test_implicit_read_advances_only_after_confirmed_delivery(tmp_path):
+    store = SQLiteDomainStore(tmp_path / "continuation.db")
+    record, call, context, _, _ = archive_case(store)
+    record(data=b"A" * 8192 + b"remaining")
+    first = (await call())["result"]
+    assert (first["start_byte"], first["end_byte"]) == (0, 8192)
+    assert (await call())["result"]["material_ref"] == first["material_ref"]
+    second = (await call(presented=context()))["result"]
+    assert second["start_byte"] == first["end_byte"]
+    assert second["text"] == "remaining"
+    assert second["material_ref"] != first["material_ref"]

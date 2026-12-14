@@ -12,6 +12,7 @@ from pydantic import BaseModel, ValidationError
 from anthill.agents.models import AgentBlueprint
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.native_tools import compact_schema
 from anthill.host.exceptions import AgentBackendUnavailable, ModelCallFailed
 from anthill.infrastructure.agent_backends.model_debug import (
     LocalModelDebugArchive,
@@ -102,7 +103,8 @@ class OpenAIStructuredModel:
         name = "interpret_task"
         definition = self._roles.get(role)
         tool = {"type": "function", "function": {
-            "name": name, "parameters": schema.model_json_schema(),
+            "name": name, "description": "Clarify reported symptoms, constraints and starting hints.",
+            "parameters": compact_schema(schema.model_json_schema(), description_limit=120),
         }}
         choice, tokens, _ = await self._call(
             definition, instructions, context, [tool], max_tokens, intake=True,

@@ -71,6 +71,10 @@ def delivered_requests(tx, case_id, actor):
     }
 
 
+def structure_changed(result):
+    return any(row.get("ok") and row.get("changed") for row in result.get("operations", ()))
+
+
 def topology_discovery_feedback(journal, actor):
     """Advisory projection from recorded actions, never a condition on execution."""
     threshold = 3
@@ -85,7 +89,7 @@ def topology_discovery_feedback(journal, actor):
         if not isinstance(result, dict):
             continue
         if event["name"] == "assert_structure":
-            if any(item.get("ok") and item.get("changed") for item in result.get("operations", ())):
+            if structure_changed(result):
                 observed = at_last_invocation = 0
         elif (event["actor"] == actor and event["name"] in {"read_cli", "read_network"}
               and result.get("observation_id") and result.get("status") == "SUCCEEDED"
@@ -196,10 +200,6 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                         args.pop(key)
             if name in {"restore_evidence", "search_evidence", "query_topology", "recall"}:
                 args = {k: v for k, v in args.items() if v is not None}
-                if name in {"restore_evidence", "search_evidence"} and (
-                    args.get("stream") == "stdout"
-                ):
-                    args.pop("stream")
                 if name == "restore_evidence":
                     for key in ("before", "after"):
                         if args.get(key) == 0:
@@ -232,7 +232,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                         "_archive_digest", "_archive_stamp",
                     }}
             elif name == "assert_structure":
-                fresh = any(r.get("changed") for r in result.get("operations", ()))
+                fresh = structure_changed(result)
             elif name in {"search_evidence", "query_topology"}:
                 ignored = {"reused_result", "_selection_version"}
                 result = {k: v for k, v in result.items() if k not in ignored}

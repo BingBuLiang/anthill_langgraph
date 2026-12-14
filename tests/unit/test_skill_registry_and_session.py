@@ -167,8 +167,8 @@ def test_all_resources_discoverable_and_exact():
     from hashlib import sha256
 
     registry = DEFAULT_SKILL_REGISTRY
-    assert len(registry.catalog()) == 21
-    assert sum(len(meta.references) for meta in registry.all_metadata()) == 20
+    assert len(registry.catalog()) == 26
+    assert sum(len(meta.references) for meta in registry.all_metadata()) == 23
     for meta in registry.all_metadata():
         assert registry.search(meta.skill_id).matching_skills[0].skill_id == meta.skill_id
         doc = registry.get(meta.skill_id)

@@ -43,7 +43,7 @@ async def test_two_delegations_in_one_case_revision_use_one_history(tmp_path, mo
                 children.update({ref: tx.get(CASE).revision for ref in ctx["inbound"]})
             return [("query_topology", {})]
         [feedback] = ctx["workbench"]["feedback"]
-        assert feedback["actor"] == actor and feedback["outcome"] == "EXECUTED"
+        assert "actor" not in feedback and feedback["name"] == "query_topology" and feedback["outcome"] == "EXECUTED"
         return [*(("report", {"request_id": ref, "content": "No new structural finding."})
                   for ref in ctx["inbound"]), WAIT]
 

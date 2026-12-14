@@ -14,18 +14,35 @@ from anthill.reasoning.graph import EpistemicState
 
 def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, message=None):
     """Project current actor-readable records; never replay native history or receipts."""
-    target = selection.target
-    ref = target.ref
+    ref = selection.ref
+    case = tx.get(case_id)
+    history = tx.history(case_id, actor)
+    observations = {
+        result["observation_id"] for _, actions in history for item in actions
+        if isinstance(result := item.get("result"), dict) and "observation_id" in result
+    }
+    kinds = []
+    if ref.startswith(("r:", "m:")) and message and message(ref):
+        kinds.append("message")
+    if ref.startswith(("claim:", "hyp:")) and ref in material_delivered(tx, case_id, actor):
+        kinds.append("cognition")
+    if structure and ref.startswith("topology:") and structure(ref):
+        kinds.append("structure")
+    if any(row.symptom_id == ref for row in case.task.goal.symptoms):
+        kinds.append("symptom")
+    if any(row.get("turn") == ref for row in read(tx, case_id, actor, kinds=("delivery", "response"))):
+        kinds.append("interaction")
+    if ref in observations:
+        kinds.append("observation")
+    if len(kinds) != 1:
+        raise PermissionDenied("RECALL_UNAVAILABLE")
+    target = RecallTarget(kind=kinds[0], ref=ref)
     if target.kind == "message":
-        if message is None or message(ref) is None:
-            raise PermissionDenied("RECALL_UNAVAILABLE")
         if selection.cursor is not None:
             raise PermissionDenied("RECALL_CURSOR_INVALID")
         # Persist only the locator. Project the authorized message again at wire time.
         return {"target": target.model_dump(mode="json"), "new_knowledge": False}
 
-    case = tx.get(case_id)
-    history = tx.history(case_id, actor)
     rows = []
 
     def put(section, value):
@@ -38,10 +55,7 @@ def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, messa
         ReadPermissionPolicy.for_task(case.task).check(case.task, row.request)
         if tx.invalidations(case_id, f"ev:{oid}:raw-cli"):
             return
-        prior = any(isinstance(result := item.get("result"), dict)
-                    and result.get("observation_id") == oid
-                    for _, actions in history for item in actions)
-        if prior:
+        if oid in observations:
             put("observations", observation_card(row, epochs, has_capture=False))
 
     if target.kind == "interaction":

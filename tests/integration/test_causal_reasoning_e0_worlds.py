@@ -97,7 +97,7 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
         return "read_cli", {"device": EDGE, "command": command, "purpose": "Read the local sample."}
 
     def restore(observation):
-        return "restore_evidence", {"observation_ids": [observation.observation_id]}
+        return "restore_evidence", {"observation_id": observation.observation_id}
 
     def respond(ctx):
         nonlocal target, review, rib_source
@@ -185,20 +185,17 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
                         "kind": "CONCLUDE",
                         "summary": mechanism,
                         "basis": [rib_source],
-                        "selected": [
-                            {
-                                "hypothesis": target,
-                                "reports": [review],
-                                "locations": [{
-                                    "device": EDGE,
-                                    "fault_kind": "OPERATIONAL",
-                                    "object": "IP routing table",
-                                    "references": [rib_source],
-                                }],
+                            "hypothesis": target,
+                            "reports": [review],
+                            "locations": [{
+                                "device": EDGE,
+                                "fault_kind": "OPERATIONAL",
+                                "object": "IP routing table",
+                                "references": [rib_source],
                             }
                         ],
                         "explained_symptoms": [
-                            dict(symptom="symptom-1",hypotheses=[target],explanation="Missing return routing prevents completion of the flow.")
+                            dict(symptom="symptom-1",explanation="Missing return routing prevents completion of the flow.")
                         ],
                     },
                 )

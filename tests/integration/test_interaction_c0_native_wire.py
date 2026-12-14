@@ -58,9 +58,9 @@ def assert_native_history(body, actor, history, deliveries=()):
             tool = native.pop(0)
             assert tool["role"] == "tool" and tool["tool_call_id"] == call["id"]
             event = json.loads(tool["content"])
-            assert event["actor"] == actor and event["name"] == call["function"]["name"]
-            for field in ("turn", "ordinal", "outcome"):
-                assert event[field] == action[field]
+            assert action["actor"] == actor and event["name"] == call["function"]["name"]
+            assert not {"turn", "ordinal", "actor", "kind"} & event.keys()
+            assert event["outcome"] == action["outcome"]
     assert not native
 
 

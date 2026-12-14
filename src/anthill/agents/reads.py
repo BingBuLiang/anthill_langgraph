@@ -6,15 +6,10 @@ from anthill.network.reads import ReadScope
 from anthill.reasoning.records import Text
 
 
-_READ_PURPOSE = (
-    "State what you intend to learn or clarify through this action and why it matters "
-    "to the current investigation. Do not merely describe the operation being performed."
-)
+_READ_PURPOSE = "What this read should clarify and why it matters."
 
 
 class DiagnosisReadProposal(StrictModel):
-    """Model-facing query and purpose. The Host supplies ReadRequest identity."""
-
     device: Text
     operation: Text
     scope: ReadScope = ReadScope()
@@ -26,14 +21,10 @@ class DiagnosisReadProposal(StrictModel):
 
 
 class ListCommands(StrictModel):
-    """Inspect the authorized static replay commands for one device without issuing a read."""
-
     device: Text
 
 
 class CliReadProposal(StrictModel):
-    """Model-facing general CLI read proposal. The Host supplies ReadRequest identity."""
-
     device: Text
     command: Text
     purpose: Text = Field(description=_READ_PURPOSE)
@@ -42,8 +33,6 @@ class CliReadProposal(StrictModel):
 
 
 class SkillLoadProposal(StrictModel):
-    """Model-facing Skill discovery or loading proposal."""
-
     skill_id: Text | None = None
     section: Text | None = None
     query: Text | None = None

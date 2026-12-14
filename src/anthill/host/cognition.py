@@ -15,7 +15,8 @@ from anthill.topology.versions import entity_ref, topology_ref, topology_version
 def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
     capability = tx.instances(case_id)[actor]["capability"]
     producer = Producer(role=capability, instance_handle=actor)
-    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    events = tx.diagnosis_events(case_id)
+    state = EpistemicState.from_events(case_id, events)
     delivered = material_delivered(tx, case_id, actor)
     targets = {
         root: int(version)
@@ -68,12 +69,17 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
         raise ContractViolation("INACTIVE_COGNITION_CALL")
     index = len(tx.actions(case_id, turn))
     call_identity = reply["tool_calls"][index]["id"]
-    data = proposal.model_dump(exclude_unset=True, exclude_none=True, exclude={"kind"})
+    data = proposal.model_dump(exclude_unset=True, exclude_none=True)
     if isinstance(proposal, ReviseHypothesis):
         data = {"hypotheses": [data]}
     task = tx.get(case_id).task
     call = (turn, call_identity)
     previous = state.committed(call)
+    prior = {ref: state.hypothesis(ref) for ref in state.hypothesis_refs}
+    prior.update(state.claims)
+    edges = state.relations
+    reasons = {ref: state.explanation(ref, obj.version) for ref, obj in prior.items()
+               if ref.startswith("hyp:")}
     commit = stage_cognition(
         state,
         data,
@@ -86,8 +92,17 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
         assigned_hypotheses=targets if capability == "diagnosis.verifier" else None,
     )
     if previous is None:
-        tx.record(case_id, kind="cognition_committed", payload=commit.model_dump(mode="json"))
+        changed = (
+            any(prior.get(row.ref) != row for row in (*commit.hypotheses, *commit.claims))
+            or edges != state.relations
+            or any(reasons.get(ref) != reason for ref, reason in commit.explanations.items())
+        )
+        tx.record(case_id, kind="cognition_committed", changed=changed, payload=commit.model_dump(mode="json"))
+    else:
+        changed = next(e["changed"] for e in events if e["kind"] == "cognition_committed"
+                       and (e["payload"]["invocation"], e["payload"]["tool_call_id"]) == call)
     return {
+        **({} if changed else {"status": "UNCHANGED"}),
         "hypotheses": [f"{h.ref}@{h.version}" for h in commit.hypotheses],
         "claims": [f"{claim.ref}@{claim.version}" for claim in commit.claims],
     }

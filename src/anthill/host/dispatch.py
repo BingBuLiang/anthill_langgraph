@@ -33,7 +33,7 @@ _PUBLIC_PERMISSION_GUIDANCE = {
         "use restore_evidence with the authorized observation_id and its byte_range or line selector."
     ),
     "RECALL_CURSOR_INVALID": "Restart recall or use the cursor returned for the same target.",
-    "RECALL_UNAVAILABLE": "Use message for your message ID or interaction for your turn ID.",
+    "RECALL_UNAVAILABLE": "Use a visible message, own turn or exact material reference.",
     "USE_READ_CLI": "For CLI reads, use read_cli with device, command, and purpose.",
 }
 
@@ -252,7 +252,12 @@ def dispatch(
     try:
         if not authorize(tx, case_id, actor, "dispatch", name):
             raise ValueError("POLICY_DENIED")
-        name, args = native_action(call, tools, capability=instances[actor]["capability"])
+        bindings = None
+        if name in {"report", "cancel"}:
+            bindings = tx.invocation(case_id, turn).get("bindings")
+        name, args = native_action(
+            call, tools, capability=instances[actor]["capability"], bindings=bindings,
+        )
         with tx.savepoint():
             if name in ACTIONS:
                 if name == "wait":
@@ -270,12 +275,15 @@ def dispatch(
                 feedback = {"outcome": "ACCEPTED", **result}
             else:
                 tool = tools[name]
+                before = tx.changes if name == "propose_result" else None
                 value = tool[1](tx, case_id, actor, args)
                 if tool[2:] == ("external",):
                     tx.record(case_id, kind="external_started", actor=actor, turn=turn,
                               ordinal=ordinal, name=name)
                     return value
                 feedback = {"outcome": "EXECUTED", "result": value}
+                if before is not None and tx.changes == before:
+                    feedback["status"] = "UNCHANGED"
     except ValidationError as error:
         schema = tools[name][0]["function"]["parameters"] if name in tools else None
         feedback = {
@@ -284,7 +292,9 @@ def dispatch(
         }
     except ModelCallFailed as error:
         feedback = {"outcome": "REJECTED", "reason_code": "INVALID_ACTION"}
-        if error.code == "INVALID_ACTION" and error.detail:
+        if error.code in {"json_invalid", "duplicate_json_key"}:
+            feedback.update(reason_code=error.code, detail=error.detail)
+        elif error.detail:
             feedback["detail"] = error.detail
             # Keep existing repair guidance when a malformed pin fails before domain admission.
             first = error.detail[0]
@@ -321,10 +331,15 @@ def dispatch(
             else "CONTRACT_DENIED"
         )}
         report_targets = name == "report" and code == "REPORT_REVIEWS_REQUIRED"
-        if isinstance(error, ReferenceIssue) and (name in {"propose_result", "finish"} or report_targets):
+        if isinstance(error, ReferenceIssue) and not (name in {"propose_result", "finish"} or report_targets):
+            feedback["detail"] = [{
+                "stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
+                "message": error.guidance[:480] or "Select an authorized, delivered reference.",
+            }]
+        elif isinstance(error, ReferenceIssue):
             # Only REPORT coverage lists may carry references already delivered to this HVA.
             feedback["detail"] = [{
-                "code": feedback["reason_code"], "field_path": error.field[:160],
+                "stage": "REFERENCE_VALIDATION", "code": feedback["reason_code"], "field_path": error.field[:160],
                 "message": str(error.details.get("message", error.guidance))[:1200],
                 "next_step": error.guidance[:1200],
                 **({"repair": error.details.get("repair", "FINISH" if name == "finish" else "Result")}

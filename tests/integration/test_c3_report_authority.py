@@ -256,7 +256,8 @@ async def test_retired_tools_are_unavailable_even_when_named_in_a_native_reply(
     assert turns[HVA] == 2 and result.diagnosis_result is None
     for exposed in menus:
         assert not {retired_gda, retired_hva, "apply_config", "verify", "respond"} & exposed
-        assert {"request", "inform", "report", "handoff"} <= exposed
+        assert {"request", "inform"} <= exposed
+        assert ("report" in exposed) != ("handoff" in exposed)
         assert not {name for name in exposed if "batfish" in name or "external_analysis" in name}
     with store.transaction(write=False) as tx:
         assert not tx.observations(CASE)

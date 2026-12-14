@@ -253,19 +253,14 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
     payload = {
         "kind": "CONCLUDE",
         "summary": "The entry rejects the peer's prefix.",
-        "selected": [
-            {
-                "hypothesis": "hyp:test@1",
-                "locations": [location.model_dump()],
-                "output_selections": [selection],
-                "reports": ["m:independent"],
-            }
-        ],
+        "hypothesis": "hyp:test@1",
+        "locations": [location.model_dump()],
+        "output_selections": [selection],
+        "reports": ["m:independent"],
         "explained_symptoms": [
             dict(
                 symptom=case.task.goal.symptoms[0].symptom_id,
                 explanation="Filtering accounts for the missing route.",
-                hypotheses=["hyp:test@1"],
             )
         ],
         "basis": [entry.evidence_id] + (["ev:peer"] if history == "processed" else []),
@@ -319,13 +314,13 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
     assert render_diagnosis_result(result, case.task.output_spec) == f"{DEVICE};{DESTINATION};import-policy"
     assert result.proposal.locations[0].references == (first.span_id,)
     with pytest.raises(ValidationError) as duplicate:
-        admit(payload | {"selected": payload["selected"] * 2})
+        admit(payload | {"selected": [payload, payload]})
     assert duplicate.value.errors()[0]["loc"] == ("selected",)
 
     second = spans[binding.evidence_id]
     different_source = location.model_copy(update={"references": (second.span_id,)})
-    selected = payload["selected"][0] | {"locations": [different_source.model_dump()]}
-    rebound, issue = admit(payload | {"selected": [selected]})
+    selected = payload | {"locations": [different_source.model_dump()]}
+    rebound, issue = admit(selected)
     assert issue is None
     assert rebound.proposal.locations[0].references == (second.span_id,)
     assert set(rebound.evidence_ids) == expected_basis | {captured[binding.evidence_id]}
@@ -334,23 +329,17 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
     assert rebound.source_bindings[second.span_id].stdout_digest != result.source_bindings[first.span_id].stdout_digest
 
     # Delivered historic typed evidence remains lawful; it does not require a CLI declaration.
-    typed, issue = admit(payload | {"selected": [
-        selected | {"locations": [different_source.model_dump() | {"references": [binding.evidence_id]}]},
-    ]})
+    typed, issue = admit(selected | {"locations": [different_source.model_dump() | {"references": [binding.evidence_id]}]})
     assert issue is None
     assert any(source.evidence_id == binding.evidence_id for source in typed.source_bindings.values())
 
-    _, missing = admit(payload | {"selected": [
-        selected | {"locations": [different_source.model_dump() | {"references": ["ev:foreign"]}]},
-    ]})
+    _, missing = admit(selected | {"locations": [different_source.model_dump() | {"references": ["ev:foreign"]}]})
     assert missing["code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED"
     with store.transaction() as tx:
         tx.mark_evidence_invalid(case.case_id, captured[binding.evidence_id], "Withdrawn.")
-    _, invalid = admit(payload | {"selected": [selected]})
+    _, invalid = admit(selected)
     assert invalid["code"] == "EVIDENCE_NOT_FOUND"
-    _, issue = admit(payload | {"selected": [
-        selected | {"locations": [location.model_dump() | {"device": "unrelated"}]},
-    ]})
+    _, issue = admit(selected | {"locations": [location.model_dump() | {"device": "unrelated"}]})
     assert any(row["code"] == "FAULT_LOCATION_DEVICE_MISMATCH" for row in issue["errors"])
 
 

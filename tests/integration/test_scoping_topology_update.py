@@ -30,7 +30,7 @@ async def test_structural_commit_never_applies_actions_bound_to_changed_context(
                 before = tx.topology(CASE)
                 if changed == "topology":
                     revised = before.model_copy(deep=True)
-                    revised.apply(UpsertNode(op="upsert_node", id="other", type="device",
+                    revised.apply(UpsertNode(id="other", type="device",
                                              basis="observed", sources=["span:other"]))
                     tx.replace_topology(before, revised)
                     before = revised

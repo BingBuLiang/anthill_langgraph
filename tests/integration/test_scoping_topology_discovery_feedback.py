@@ -38,7 +38,7 @@ async def test_topology_advice_on_actual_sdk_once_per_new_batch(
             assert "otherwise continue" in notice["guidance"]
             menu = {item["function"]["name"] for item in wires[-1]["tools"]}
             assert {"read_cli", "assert_structure", "handoff", "wait"} <= menu
-            assert "Build the Topology Pool incrementally" in wires[-1]["messages"][0]["content"]
+            assert "Use the Topology Pool only for network structure" in wires[-1]["messages"][0]["content"]
         else:
             assert notice is None
         if turn == 1:
@@ -63,7 +63,7 @@ async def test_only_real_topology_delta_resets_new_observation_count(tmp_path, m
     store = SQLiteDomainStore(tmp_path / "topology-reset.sqlite3")
     wires = []
     uncertain = {
-        "op": "upsert_node", "id": DEVICES[0], "type": "device", "sources": ["task:question"],
+        "id": DEVICES[0], "type": "device", "sources": ["task:question"],
         "basis": "unresolved", "note": "Candidate device; connectivity is not yet confirmed.",
     }
     unsupported = {**uncertain, "op": "not_an_operation"}

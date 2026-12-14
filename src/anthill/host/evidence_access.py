@@ -15,7 +15,7 @@ from anthill.network.raw_outputs import MAX_CAPTURE_BYTES, RawOutputError
 
 def prepare_archive_search(tx, case_id, actor, selection, *, store, allow_text, epochs, reserve):
     """Prepare a verified literal locator page; it is not delivery of raw evidence."""
-    if store is None or not allow_text or selection.stream not in (None, "stdout"):
+    if store is None or not allow_text:
         raise PermissionDenied("ARCHIVE_TEXT_DISABLED")
 
     def source(current, oid):
@@ -138,7 +138,7 @@ def prepare_archive_search(tx, case_id, actor, selection, *, store, allow_text, 
             "truncated": ref.truncated, "next_cursor": next_cursor,
             "match_locations": [{
                 "match_range": [match, match + len(needle)],
-                "restore": {"observation_ids": [oid], "stream": "stdout",
+                "restore": {"observation_id": oid,
                             "line": line, "before": 1, "after": 1},
             } for (match, _), line in zip(page.windows, page.match_lines, strict=True)],
             "meaning": "Literal locations in the verified capture only, not a citation or absence.",

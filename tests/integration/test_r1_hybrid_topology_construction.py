@@ -33,19 +33,20 @@ async def test_shared_graph_across_roles(tmp_path, monkeypatch, workbench):
         schema = tools["assert_structure"]
         assert set(schema["properties"]) == {"operations"}
         definitions = schema["$defs"]
-        support = {"op", "sources", "basis", "note"}
+        support = {"sources", "basis", "note"}
         expected = {
             "upsert_node": [support | {"id", "type", "properties"}],
             "add_edge": [support | {"source", "relation", "target", "properties"}],
             "revise": [support | {"node_id", "property", "value"}, support | {"edge_id", "properties"}],
-            "retract": [{"op", "node_id", "property", "reason"}, {"op", "edge_id", "reason"}],
+            "retract": [{"retract_node", "property", "reason"}, {"retract_edge", "reason"}],
         }
-        for branch in definitions["Operation"]["anyOf"]:
+        shapes = [shape for group in expected.values() for shape in group]
+        for branch in schema["properties"]["operations"]["items"]["anyOf"]:
             shape = definitions[branch["$ref"].split("/")[-1]]
             assert shape["additionalProperties"] is False
             fields = shape["properties"]
-            expected[fields["op"]["const"]].remove(set(fields))
-        assert not any(expected.values())
+            shapes.remove(set(fields))
+        assert not shapes
         assert set(tools["query_topology"]["properties"]) == {"node", "address", "relation", "limit"}
         feedback = feedback_from_wire(ctx, wire)
         if cap == SCOPING:
@@ -56,7 +57,7 @@ async def test_shared_graph_across_roles(tmp_path, monkeypatch, workbench):
                 return [assert_items(
                     item(pin, "A", type="device", properties={"state": "initial"}),
                     item(pin, "A/p"),
-                    {"op": "add_edge", "source": "A", "relation": "new_relation", "target": "A/p",
+                    {"source": "A", "relation": "new_relation", "target": "A/p",
                      "basis": "observed", "sources": [pin]},
                 )]
             assert [r["id"] for r in feedback[0]["result"]["operations"]] == ["A", "A/p", "e1"]
@@ -69,7 +70,7 @@ async def test_shared_graph_across_roles(tmp_path, monkeypatch, workbench):
                                                   command="display interface brief", platform="ctbench-display"))]
             if n == 2:
                 assert feedback[0]["result"]["edges"][0]["id"] == "e1"
-                revision = {"op": "revise", "node_id": "A", "property": "state",
+                revision = {"node_id": "A", "property": "state",
                             "value": "updated", "basis": "inferred"}
                 return [assert_items(
                     {**revision, "sources": [state["span"]]},
@@ -77,7 +78,7 @@ async def test_shared_graph_across_roles(tmp_path, monkeypatch, workbench):
                 )]
             denied, accepted = feedback[0]["result"]["operations"]
             assert not denied["ok"] and "sources[0]" in denied["detail"]
-            assert accepted["old"][0]["value"] == "initial"
+            assert accepted["changed"] and "old" not in accepted
             return [("report", {"request_id": ctx["inbound"][0], "content": "Updated A."}), WAIT]
         if n in (1, 3):
             return [query]

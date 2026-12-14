@@ -5,7 +5,6 @@ from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.evidence.excerpts import ObservationId, Offset
-from anthill.evidence.observation_records import OutputStream
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 
 
@@ -19,10 +18,8 @@ def _validate_byte_range(byte_range: tuple[int, int] | None) -> None:
 
 
 class SearchEvidenceAction(StrictModel):
-    """Find matching bounded windows in the Evidence Pool without reading a device."""
 
     observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=4)
-    stream: OutputStream | None = None
     query: str = Field(min_length=1, max_length=256, description="Search archived text for a literal term relevant to the current question.")
     byte_range: tuple[Offset, Offset] | None = None
     cursor: str | None = Field(default=None, max_length=80)
@@ -46,18 +43,16 @@ class SearchEvidenceAction(StrictModel):
 
 
 class ReadEvidenceAction(StrictModel):
-    """Restore a capture. Omit byte and line selectors to let the Host deliver it in windows."""
 
     model_config = {"json_schema_extra": {
         "not": {"required": ["line", "byte_range"],
                 "properties": {"line": {"type": "integer"}, "byte_range": {"type": "array"}}},
     }}
 
-    observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=1)
-    stream: OutputStream | None = None
+    observation_id: ObservationId
     byte_range: tuple[Offset, Offset] | None = Field(
         default=None,
-        description=f"Half-open byte interval [start,end), at most {MAX_WINDOW_BYTES} bytes. Omit for the first window; use next_byte for the remainder.",
+        description=f"Half-open byte interval [start,end), at most {MAX_WINDOW_BYTES} bytes.",
     )
     line: int | None = Field(default=None, ge=1, description="One-based location. Omit when using byte_range.")
     before: int = Field(default=0, ge=0, le=100)

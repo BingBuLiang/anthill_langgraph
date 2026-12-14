@@ -18,7 +18,7 @@ REFRESH = ("read_cli", READ[1] | {"refresh_reason": "Compare a fresh sample."})
 def restore(store, bounds=None):
     with store.transaction(write=False) as tx:
         observation = tx.observations(CASE)[0]
-    args = {"observation_ids": [observation.observation_id]}
+    args = {"observation_id": observation.observation_id}
     if bounds is not None:
         args["byte_range"] = list(bounds)
     return "restore_evidence", args

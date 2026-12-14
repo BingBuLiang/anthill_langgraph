@@ -74,7 +74,9 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
         assert not tx.spans(CASE) and not ledger.reservations
     # The receipt for a still-visible locator is not permission to recover a stale source.
     with store.transaction() as tx:
-        page = turns[2]["workbench"]["feedback"][0]["result"]
+        pointer = turns[2]["workbench"]["feedback"][0]
+        assert "blob_digest" not in pointer["result"]
+        page = tx.actions(CASE, pointer["turn"])[pointer["ordinal"]]["result"]
         assert search_locator_current(tx, CASE, page)
         tx.record(CASE, kind="runtime_epochs", config_epoch="other-deployment", state_epoch=None)
         assert not search_locator_current(tx, CASE, page)

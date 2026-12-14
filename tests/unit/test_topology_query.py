@@ -8,8 +8,12 @@ BASE = {"sources": ["span:a"], "basis": "observed"}
 
 
 def write(graph, op, **fields):
+    if op == "retract":
+        for key in ("node", "edge"):
+            if key + "_id" in fields:
+                fields["retract_" + key] = fields.pop(key + "_id")
     return graph.apply(operation.validate_python({
-        **(BASE if op != "retract" else {}), "op": op, **fields,
+        **(BASE if op != "retract" else {}), **fields,
     }))
 
 
@@ -134,14 +138,14 @@ def test_unambiguous_explicit_targets_and_no_resurrection(graph):
     node(graph, "x", state=1)
     edge(graph)
     for fields in (
-        dict(op="retract", node_id="x", property=None, reason="ambiguous"),
-        dict(op="retract", node_id="x", edge_id="e1", reason="ambiguous"),
-        dict(op="revise", node_id="x", edge_id="e1", property="state", value=0),
-        dict(op="revise", edge_id="e1", properties={}, relation="other"),
-        dict(op="retract", edge_id="e1", reason=" "),
+        dict(retract_node="x", property=None, reason="ambiguous"),
+        dict(retract_node="x", edge_id="e1", reason="ambiguous"),
+        dict(node_id="x", edge_id="e1", property="state", value=0),
+        dict(edge_id="e1", properties={}, relation="other"),
+        dict(retract_edge="e1", reason=" "),
     ):
         with pytest.raises(ValueError):
-            write(graph, **fields)
+            operation.validate_python({**({} if "reason" in fields else BASE), **fields})
     assert inspect_topology(graph, Query())["edges"]
     write(graph, "retract", edge_id="e1", reason="wrong")
     write(graph, "retract", node_id="x", reason="wrong")
@@ -160,6 +164,6 @@ def test_query_limit_error_reports_both_bounds():
 
 def test_conflicting_type_does_not_disclose_hidden_node(graph):
     hidden = select_topology(graph, lambda *_: False)
-    change = operation.validate_python({**BASE, "op": "upsert_node", "id": "x", "type": "other"})
+    change = operation.validate_python({**BASE, "id": "x", "type": "other"})
     with pytest.raises(ValueError, match="^Node unavailable$"):
         graph.apply(change, visible=hidden)

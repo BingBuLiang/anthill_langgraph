@@ -17,7 +17,7 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
 
     definition = AgentRoleRegistry.from_package().get(ROLE)
     prompt = definition.instructions
-    assert "actual forwarding" in prompt and "independently observed fact" in prompt
+    assert "actual forwarding" in prompt and "Ground each assertion in delivered evidence" in prompt
     assert not any(token in prompt.casefold() for token in ("q37", "core_sw", "vlanif110"))
     replay = Replay()
     turns = []
@@ -40,7 +40,7 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
         assert {"read_cli", "query_topology", "assert_structure", "handoff"} <= schemas.keys()
         named = {"read_cli", "read_network", "query_topology", "inspect_evidence", "restore_evidence", "assert_structure"}
         assert all(schemas[name]["description"] for name in named if name in schemas)
-        assert "Empty results do not prove absence" in schemas["query_topology"]["description"]
+        assert "No match does not prove absence" in schemas["query_topology"]["description"]
         query = schemas["query_topology"]["parameters"]
         assert set(query["properties"]) == {"node", "address", "relation", "limit"}
         assert set(schemas["assert_structure"]["parameters"]["properties"]) == {"operations"}
@@ -54,7 +54,7 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
             batch = ctx["workbench"]["feedback"]
             assert [row["name"] for row in batch] == ["read_cli", "query_topology"]
             assert [row["ordinal"] for row in batch] == [0, 1]
-            assert all(row["outcome"] == "EXECUTED" for row in batch)
+            assert all(json.loads(row["content"])["outcome"] == "EXECUTED" for row in results)
         return response(WAIT)
 
     result, store, wires = await diagnose(

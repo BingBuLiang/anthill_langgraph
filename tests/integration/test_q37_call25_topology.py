@@ -46,7 +46,17 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
     for n in range(1, 39):
         reply = json.loads((archive / f"sdk/{n:04d}-response.json").read_bytes())["body"]
         batches.append(reply["choices"][0]["message"]["tool_calls"])
-    # Translate only the formal assignment in the archived Call 31 input.
+    # Translate the frozen wire format only in this in-memory replay.
+    for batch in batches:
+        for item in batch:
+            func = item["function"]
+            if func["name"] in {"assert_structure", "propose_hypotheses"}:
+                data = json.loads(func["arguments"])
+                for op in data.get("operations", []):
+                    op.pop("op", None)
+                for hyp in data.get("hypotheses", []):
+                    hyp.pop("ref", None)
+                func["arguments"] = json.dumps(data)
     request = batches[30][1]["function"]
     assert request["name"] == "request"
     args = json.loads(request["arguments"])
@@ -165,12 +175,21 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
                 "EMPLOYEE_WIFI_CLIENT02",
                 "GOOGLEWEBSERVER01",
             }
+        if n == 31:
+            # Anonymous proposals receive a Host ID. Use its actual delivered version.
+            [current] = feedback_from_wire(ctx, wires[-1])[0]["result"]["hypotheses"]
+            previous = target.split("@")[0]
+            for batch in batches[30:]:
+                for item in batch:
+                    func = item["function"]
+                    func["arguments"] = func["arguments"].replace(previous, current.split("@")[0])
+            review["target_ref"] = current
         if n == 39:
             assert ctx["capability"] == "diagnosis.verifier"
             schema = next(t["function"]["parameters"] for t in wires[-1]["tools"]
                           if t["function"]["name"] == "report")
             fields = schema["properties"]["reviews"]["items"]
-            assert set(fields["required"]) == set(review)
+            assert set(fields["required"]) == set(review) - {"target_ref"}
             assert "maxLength" not in fields["properties"]["reason"]
             [created] = feedback_from_wire(ctx, wires[-1])
             assert created["result"]["claims"] == claims
@@ -189,7 +208,10 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
             # Re-express only the archived proposal shape; the original file is immutable.
             [anchor] = choice["anchors"]
             assert anchor["fault_kind"] == "MISSING" and anchor["expected_spec"]
+            from test_q1_result_contract import _flatten_archived_result
             _reexpress_archived_locations(proposal)
+            _flatten_archived_result(proposal)
+            proposal["hypothesis"] = review["target_ref"]
             return [("propose_result", proposal)]
         return [WAIT]
 

@@ -29,7 +29,7 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
 
     def submit(index=0):
         name, args = proposal(subjects[index], reviews[index:index+1])
-        choice = args["selected"][0]
+        choice = args
         choice["locations"][0]["object"] = f"record {index}"
         if scenario == "scored":
             # Both scored locations resolve their device from the single cited source.
@@ -45,7 +45,7 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
                 ]
             else:
                 choice["output_selections"] = [{
-                    "location_index": 0, "fault_port": "Eth4", "fault_reason": "interface IP error",
+                    "fault_port": "Eth4", "fault_reason": "interface IP error",
                 }]
         if scenario == "competing":
             args["alternative_hypotheses"] = [subjects[1]]
@@ -152,9 +152,9 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
             [notice] = view["diagnostic_coverage"]
             assert notice["result_ref"] == drafts[0] and notice["kind"] == "CONCLUDE"
             draft_count = 1
-            assert [row["hypothesis"] for row in notice["selected"]] == subjects[:draft_count]
+            assert notice["hypothesis"] == subjects[0] and "selected" not in notice
             # The notice shows the submitted fields, not a distinct materialized Result.
-            assert notice["selected"][0]["locations"][0]["device"] == (
+            assert notice["locations"][0]["device"] == (
                 None if scenario == "scored" else "EXAMPLE"
             )
             assert set(notice["not_selected"]) == set(subjects[draft_count:])
@@ -169,7 +169,7 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
                 }] if i < verified else [])
             if scenario == "same_batch":
                 name, args = submit()
-                args["selected"][0]["locations"][0]["object"] = "a revised FaultLocation"
+                args["locations"][0]["object"] = "a revised FaultLocation"
                 return [(name, args), finish(drafts[0])]
             if scenario == "duplicate":
                 return [submit(), finish(drafts[0])]

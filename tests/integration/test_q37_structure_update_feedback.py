@@ -13,28 +13,29 @@ async def test_real_capture_mixed_assertions_preserve_only_independent_facts(tmp
     turns = []
 
     async def provider(body, ctx):
+        from test_runtime_evaluation import feedback_from_wire
         turns.append(ctx)
         n = len(turns)
         if n == 1:
             return response(read(RIB), read(BRIEF))
         if n == 2:
             return response(*[
-                ("restore_evidence", {"observation_ids": [step["result"]["observation_id"]]})
-                for step in ctx["workbench"]["feedback"]
+                ("restore_evidence", {"observation_id": step["result"]["observation_id"]})
+                for step in feedback_from_wire(ctx, body)
             ])
         if n == 3:
-            rib, address = [step["result"]["material_ref"] for step in ctx["workbench"]["feedback"]]
+            rib, address = [step["result"]["material_ref"] for step in feedback_from_wire(ctx, body)]
             return response(("assert_structure", {"operations": [
-                {"op": "upsert_node", "id": CORE, "type": "device", "sources": [address], "basis": "observed"},
-                {"op": "add_edge", "source": CORE, "relation": "route_via", "target": "OTHER",
+                {"id": CORE, "type": "device", "sources": [address], "basis": "observed"},
+                {"source": CORE, "relation": "route_via", "target": "OTHER",
                  "sources": [rib], "basis": "inferred"},
-                {"op": "upsert_node", "id": "OTHER", "type": "device",
+                {"id": "OTHER", "type": "device",
                  "sources": [address, "span:forged"], "basis": "observed"},
-                {"op": "upsert_node", "id": CORE, "type": "device", "properties": {"route_seen": True},
+                {"id": CORE, "type": "device", "properties": {"route_seen": True},
                  "sources": [rib], "basis": "observed"},
             ]}))
         if n == 4:
-            [feedback] = ctx["workbench"]["feedback"]
+            [feedback] = feedback_from_wire(ctx, body)
             independent, remote, forged, extra = feedback["result"]["operations"]
             assert independent["ok"] and extra["ok"]
             assert remote["missing"] == ["OTHER"] and not forged["ok"]

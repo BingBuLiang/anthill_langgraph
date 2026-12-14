@@ -39,12 +39,14 @@ async def test_access_rejection_precedes_capture_read(tmp_path, name, why):
     if why == "invalidated":
         with store.transaction() as tx:
             tx.mark_evidence_invalid(CASE, "ev:obs:1:raw-cli", "withdrawn")
-    event = await call(name, stream="stderr" if why == "stderr" else "stdout",
+    event = await call(name, **({"stream": "stderr"} if why == "stderr" else {}),
                        **({"query": "beta"} if name == "search_evidence" else {}))
     assert event["outcome"] == "REJECTED", event
     if why in quotas:
         expected = "BUDGET_EXHAUSTED"
-    elif why == "forbidden" or (why == "stderr" and name == "search_evidence"):
+    elif why == "stderr":
+        expected = "INVALID_ACTION"
+    elif why == "forbidden":
         expected = "ARCHIVE_TEXT_DISABLED"
     elif why in {"epoch", "invalidated"}:
         expected = "ARCHIVE_SOURCE_STALE"
@@ -119,10 +121,10 @@ async def test_wire_rechecks_revoked_observation_authority(tmp_path, enabled, na
                                    "material_ref", "slice_digest", "retained_by", "capture_complete"])
 @pytest.mark.parametrize("model", [ReadEvidenceAction, SearchEvidenceAction])
 def test_evidence_action_schema_has_no_agent_authority_fields(field, model):
-    request = {"observation_ids": ["obs:1"], "stream": "stdout", "byte_range": [0, 1]}
+    request = {"observation_id": "obs:1", "byte_range": [0, 1]}
     if model is SearchEvidenceAction:
-        request["query"] = "hit"
-    assert model.model_validate(request).stream == "stdout"
+        request = {"observation_ids": ["obs:1"], "query": "hit"}
+    model.model_validate(request)
     with pytest.raises(ValidationError, match="extra_forbidden"):
         model.model_validate({**request, field: "fake"})
 

@@ -46,20 +46,23 @@ class SymptomType(StrEnum):
     INTERFACE_DOWN = "INTERFACE_DOWN"
 
 
-class ReportedSymptom(StrictModel):
-    """用户报告的异常及定位提示，尚未验证。"""
+class SymptomDescription(StrictModel):
+    """Reported symptom and optional localization hints."""
 
-    symptom_id: Ref
     description: Annotated[str, StringConstraints(min_length=1, max_length=2000)]
     object_hints: tuple[Ref, ...] = ()
     symptom_type: SymptomType = SymptomType.UNCLASSIFIED
-    source: Literal["USER_REPORTED"] = "USER_REPORTED"
 
     @model_validator(mode="after")
     def unique_hints(self) -> Self:
         if len(set(self.object_hints)) != len(self.object_hints):
             raise ValueError("object_hints must be unique")
         return self
+
+
+class ReportedSymptom(SymptomDescription):
+    symptom_id: Ref
+    source: Literal["USER_REPORTED"] = "USER_REPORTED"
 
 
 class DiagnosisGoal(StrictModel):
@@ -152,13 +155,16 @@ class ReportedContextKind(StrEnum):
     """用户对运行环境的描述，例如主机类型、平台限制。"""
 
 
-class ReportedContextItem(StrictModel):
-    """用户提供的背景线索，须与已验证的网络事实区分。"""
+class ContextStatement(StrictModel):
+    """Reported context with the original wording."""
 
     kind: ReportedContextKind
     statement: Annotated[str, StringConstraints(min_length=1, max_length=2000)]
-    source: Literal["USER_REPORT"] = "USER_REPORT"
     source_text: Annotated[str, StringConstraints(min_length=1, max_length=2000)]
+
+
+class ReportedContextItem(ContextStatement):
+    source: Literal["USER_REPORT"] = "USER_REPORT"
 
 
 class TaskContract(StrictModel):

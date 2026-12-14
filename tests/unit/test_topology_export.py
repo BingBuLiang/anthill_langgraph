@@ -12,8 +12,8 @@ def test_svg_keeps_original_report_and_isolated_objects():
     pool = TopologyPool(case_id="case:topology")
     common = dict(sources=["obs:fixture"], basis="observed")
     for key in ("A", "B", "C"):
-        pool.apply(UpsertNode(op="upsert_node", id=key, type="service", **common))
-    pool.apply(AddEdge(op="add_edge", source="A", relation="depends", target="B", **common))
+        pool.apply(UpsertNode(id=key, type="service", **common))
+    pool.apply(AddEdge(source="A", relation="depends", target="B", **common))
     before = pool.model_dump(mode="json")
     svg = render_topology_svg(topology_svg_view(pool))
     assert svg == render_topology_svg(topology_svg_view(pool))

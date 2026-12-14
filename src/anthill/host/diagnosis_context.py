@@ -64,8 +64,7 @@ def diagnosis_context(tx, case, actor, structure, *, graph_pins):
     submitted = [{
         "result_ref": row["ref"], "kind": row["proposal"]["kind"],
         "hypotheses": list(_selected(row["proposal"], candidates)),
-        "reports": [ref for item in row["proposal"].get("selected", ()) for ref in item["reports"]]
-                       or row["proposal"].get("reports", []),
+        "reports": row["proposal"].get("reports", []),
         "limitations": row["proposal"].get("limitations", []),
         "unresolved": row["proposal"].get("unresolved", []),
     } for row in saved.values()]
@@ -77,11 +76,9 @@ def diagnosis_context(tx, case, actor, structure, *, graph_pins):
         notices.append({
             "result_ref": row["ref"],
             "kind": action["kind"],
-            "selected": [
-                {"hypothesis": pin, "locations": proposal["locations"],
-                 "output_selections": proposal["output_selections"]}
-                for pin, proposal in selected.items()
-            ],
+            **({"hypothesis": action["hypothesis"], "locations": action["locations"],
+                "output_selections": action["output_selections"]}
+               if action["kind"] == "CONCLUDE" and selected else {"hypotheses": selected}),
             "not_selected": [pin for pin in candidates if pin not in selected_pins],
             "open_requests": [ref for ref, (sender, _) in tx.relations(case_id).items() if sender == actor],
             "guidance": "Select saved Results in FINISH, continue investigation or submit a revision.",
@@ -101,9 +98,5 @@ def diagnosis_context(tx, case, actor, structure, *, graph_pins):
 
 def _selected(proposal, candidates):
     # A saved Result can become stale. Show only its current candidate links.
-    items = proposal.get("selected", ())
-    if proposal.get("kind") == "PARTIAL":
-        items = [{"hypothesis": pin} for pin in proposal["hypotheses"]]
-    return {item["hypothesis"]: {
-        "locations": item.get("locations", []), "output_selections": item.get("output_selections", []),
-    } for item in items if item["hypothesis"] in candidates}
+    pins = [proposal["hypothesis"]] if proposal.get("kind") == "CONCLUDE" else proposal.get("hypotheses", ())
+    return [pin for pin in pins if pin in candidates]

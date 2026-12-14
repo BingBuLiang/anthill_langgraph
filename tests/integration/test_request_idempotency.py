@@ -126,6 +126,7 @@ def test_exact_bindings_close_reopen_and_concurrent_writers(tmp_path):
             barrier.wait(timeout=10)
         with store.transaction() as tx:
             tx.claim_turn(case, actor, turn)
+            tx.record(case, kind="invoked", actor=actor, turn=turn, selected=[], basis=None)
             record_reply(tx, case, actor, turn, {"role": "assistant", "tool_calls": [{
                 "id": turn, "type": "function", "function": {"name": name, "arguments": dumps(args)}
             }]})

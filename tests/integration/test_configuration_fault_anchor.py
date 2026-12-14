@@ -113,7 +113,7 @@ async def runtime_anchor(
     spans = []
 
     def request_window(bounds=None):
-        arguments = {"observation_ids": [OBS]}
+        arguments = {"observation_id": OBS}
         if bounds is not None:
             arguments["byte_range"] = bounds
         return "restore_evidence", arguments
@@ -216,22 +216,18 @@ async def runtime_anchor(
                     {
                         "kind": "CONCLUDE",
                         "summary": "Configuration caused the recorded problem.",
-                        "selected": [
-                            {
-                                "hypothesis": refs["hypothesis"],
-                                "reports": [refs["report"]],
-                                "locations": [anchor, dict(anchor, object="Second relevant location")]
-                                if two_locations else [anchor],
-                            }
-                        ],
+                            "hypothesis": refs["hypothesis"],
+                            "reports": [refs["report"]],
+                            "locations": [anchor, dict(anchor, object="Second relevant location")]
+                            if two_locations else [anchor],
                         "basis": [refs["claim"]] if claim_coverage else [spans[0]],
-                        "explained_symptoms": [dict(symptom="symptom-1",explanation="The recorded operation was blocked.",hypotheses=[refs["hypothesis"]])],
+                        "explained_symptoms": [dict(symptom="symptom-1",explanation="The recorded operation was blocked.")],
                     },
                 )
             ]
         if n == 4 and precheck_error:
             assert feedback[0]["reason_code"] == precheck_error
-            assert feedback[0]["detail"][0]["field_path"] == "selected[0].locations[0].references[0]"
+            assert feedback[0]["detail"][0]["field_path"] == "locations[0].references[0]"
             return [runtime.WAIT]
         if n == 4 or n == 5 and correct is not None:
             if feedback[0]["outcome"] == "REJECTED":

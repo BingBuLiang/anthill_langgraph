@@ -59,7 +59,7 @@ async def test_scoping_restore_remains_private_after_followup_and_handoff(tmp_pa
             if n == 1:
                 store_capture(store)
                 refs["producer"] = context["instance_handle"]
-                return [("restore_evidence", {"observation_ids": [OBS]})]
+                return [("restore_evidence", {"observation_id": OBS})]
             if n == 2:
                 [action] = workbench["feedback"]
                 refs["span"] = action["result"]["material_ref"]

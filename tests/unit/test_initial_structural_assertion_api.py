@@ -9,7 +9,7 @@ import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.evidence.epochs import ContextEpochs
-from anthill.topology.pool import Changes, operation
+from anthill.topology.pool import Changes, UpsertNode, operation
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.executor import runtime_hooks
 from anthill.host.native_tools import native_action, native_actions, tool_arguments, tool_result
@@ -17,7 +17,7 @@ from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArc
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.network.capabilities import CapabilityRegistry
 
-OBSERVED = {"op": "upsert_node", "id": "example/port", "type": "interface",
+OBSERVED = {"id": "example/port", "type": "interface",
             "sources": ["span:sample"], "basis": "observed"}
 
 
@@ -96,9 +96,9 @@ def test_actual_max_batch_respects_wire_bound_and_provider_identity():
         "type": "function",
         "function": {"name": "assert_structure", "arguments": raw.decode().ljust(65_536)},
     }
-    _, args = tool_arguments(proposal, {"assert_structure"}, allow_trailing_comma=False)
+    _, args = tool_arguments(proposal, {"assert_structure"})
     parsed = Changes.model_validate(args)
-    assert all(operation.validate_python(item).op == "upsert_node" for item in parsed.operations)
+    assert all(isinstance(operation.validate_python(item), UpsertNode) for item in parsed.operations)
     assert tool_result(call_id, {"status": "ok"})["tool_call_id"] == call_id
     proposal["function"]["arguments"] += " "
     with pytest.raises(ModelCallFailed) as rejected:

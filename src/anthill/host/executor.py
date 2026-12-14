@@ -10,7 +10,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from anthill.agents.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
 from anthill.agents.general_diagnosis.terminal import TerminalAction
-from anthill.agents.inspection import RecallEvidenceAction
+from anthill.agents.inspection import InspectEvidenceAction, RecallEvidenceAction
 from anthill.agents.reads import CliReadProposal, DiagnosisReadProposal, ListCommands, SkillLoadProposal
 from anthill.case.decision import candidate_for
 from anthill.case.results import propose_result
@@ -19,7 +19,7 @@ from anthill.evidence.capture import capture_within_projection
 from anthill.host.budget import reservation_key
 from anthill.host.history import (
     delivered_messages, delivered_requests, material_delivered, raw_span_visible, read,
-    source_only_refs,
+    source_only_refs, structure_changed,
 )
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.excerpts import EvidenceSpan
@@ -60,19 +60,18 @@ from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.reasoning.graph import EpistemicState
 from anthill.topology.query import inspect_topology, recalled_structure
-from anthill.topology.pool import Query, Changes, ChangeMenu, operation, Support
+from anthill.topology.pool import Query, Changes, operation, Support
 from anthill.topology.versions import topology_rows, topology_version
 
 
-def _tool(name, model, callback, description, *, external=False, menu_model=None):
+def _tool(name, model, callback, description, *, external=False):
     parser = TypeAdapter(model)
     def bind(tx, case_id, actor, args):
         return callback(tx, case_id, actor, parser.validate_python(args))
+    schema = parser.json_schema()
+    schema.pop("description", None)
     wire = {"type": "function", "function": {
-        "name": name, "description": description, "parameters": compact_schema(
-            TypeAdapter(menu_model).json_schema() if menu_model else parser.json_schema(),
-            description_limit=200,
-        ),
+        "name": name, "description": description, "parameters": compact_schema(schema, description_limit=160),
     }}
     return (wire, bind, "external") if external else (wire, bind)
 
@@ -334,7 +333,10 @@ def runtime_hooks(
                                     **{key: val for key, val in result.items() if key != "text"},
                                     "text_in_workbench": True,
                                 }}
-                messages.append(tool_result(call["id"], value))
+                messages.append(tool_result(call["id"], {
+                    key: val for key, val in value.items()
+                    if key not in {"actor", "kind", "ordinal", "turn"}
+                }))
         return messages, replayed, material_refs
 
     def project(tx, case_id, actor, history):
@@ -395,15 +397,12 @@ def runtime_hooks(
             if call_id is None:
                 output["feedback"].append(event)
                 continue
-            if (not workbench_enabled or event["name"] == "load_skill"
-                    or cli_denial(event) or message_target(event)):
-                entry = {key: value for key, value in event.items() if key not in {"result", "detail"}}
-            else:
-                entry = dict(event)
-                if (event["name"] in {"read_cli", "restore_evidence"}
-                        and isinstance(result := entry.get("result"), dict) and "text" in result):
-                    entry["result"] = {key: value for key, value in result.items() if key != "text"}
-            output["feedback"].append({**entry, "native_tool_call_id": call_id})
+            # The actual tool message is the sole carrier of the result. Keep the
+            # receipt keys used by the SDK and interaction lookup on the index.
+            output["feedback"].append({
+                "turn": event["turn"], "ordinal": event["ordinal"], "name": event["name"],
+                "native_tool_call_id": call_id,
+            })
         for event in feedback:
             result = event.get("result")
             if isinstance(result, dict) and "material_ref" in result:
@@ -440,7 +439,7 @@ def runtime_hooks(
         )
 
     def inspect(tx, case_id, actor, args):
-        ref = args["ref"]
+        ref = args.ref
         if ref.startswith("span:"):
             # This is a type error, regardless of whether the supplied Span exists.
             raise PermissionDenied("EXCERPT_REQUIRES_AUTHORIZED_ARCHIVE")
@@ -750,8 +749,8 @@ def runtime_hooks(
         if not allow_model_raw_output or store is None:
             raise PermissionDenied("ARCHIVE_TEXT_DISABLED")
         case = tx.get(case_id)
-        observation_id = selection.observation_ids[0]
-        stream = selection.stream or "stdout"
+        observation_id = selection.observation_id
+        stream = "stdout"
         row = tx.observation(case_id, observation_id)
         if not row or not _authorize_observation(case.task, row) or not capture_within_projection(row):
             raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
@@ -764,7 +763,17 @@ def runtime_hooks(
             for name, value in epochs.model_dump().items()
         ):
             raise PermissionDenied("ARCHIVE_SOURCE_STALE")
-        bounds = selection.byte_range or (0, min(ref.captured_bytes, MAX_WINDOW_BYTES))
+        bounds = selection.byte_range
+        if bounds is None and selection.line is None:
+            # Only confirmed intervals of this actor, stream and digest advance the read.
+            gaps = range_gaps(
+                (0, ref.captured_bytes),
+                _delivered_archive_ranges(tx, case_id, actor, observation_id, stream, ref.digest),
+            )
+            start, end = gaps[0] if gaps else (0, ref.captured_bytes)
+            bounds = start, min(end, start + MAX_WINDOW_BYTES)
+        if bounds is None:  # line selector, resolved by the archive reader
+            bounds = (0, min(ref.captured_bytes, MAX_WINDOW_BYTES))
         if bounds[1] > ref.captured_bytes or bounds[1] - bounds[0] > MAX_WINDOW_BYTES:
             def invalid_range(fresh, value, error):
                 return {"status": "ARCHIVE_RANGE_INVALID", "max_window_bytes": MAX_WINDOW_BYTES,
@@ -989,9 +998,12 @@ def runtime_hooks(
             except ValueError as exc:
                 result = {"ok": False, "code": "INVALID_OPERATION", "detail": str(exc)}
             results.append({"index": index, **result})
-        if any(row.get("changed") for row in results):
+        result = {"operations": results}
+        if structure_changed(result):
             tx.replace_topology(original, graph)
-        return {"operations": results}
+        else:
+            result["status"] = "UNCHANGED" if any(row["ok"] for row in results) else "FAILED"
+        return result
 
     def search_archive(tx, case_id, actor, selection):
         return prepare_archive_search(
@@ -1002,7 +1014,7 @@ def runtime_hooks(
     def recall(tx, case_id, actor, selection):
         from anthill.host.recall import actor_recall
         _charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
-        graph = snapshot(tx, case_id)[3] if selection.target.kind == "structure" else None
+        graph = snapshot(tx, case_id)[3] if selection.ref.startswith("topology:") else None
         result = actor_recall(
             tx, case_id, actor, selection, epochs=epochs,
             message=lambda ref: recalled_message(tx, case_id, actor, ref),
@@ -1013,79 +1025,64 @@ def runtime_hooks(
         return result
 
     tools = dict([
-        _named("inspect_evidence", {
-            "type": "object", "properties": {"ref": {
-                "type": "string", "description": "Known normalized evidence ID, not a span or observation ID.",
-            }}, "required": ["ref"], "additionalProperties": False,
-        }, inspect, "Inspect a normalized fact. For missing span text use restore_evidence with its observation ID."),
+        ("inspect_evidence", _tool(
+            "inspect_evidence", InspectEvidenceAction, inspect,
+            "Inspect a normalized evidence fact by reference.",
+        )),
         ("list_commands", _tool(
             "list_commands", ListCommands, list_commands,
-            "List exact static replay commands for one authorized device without reading it.",
+            "List allowed replay commands for one device.",
         )),
         ("query_topology", _tool(
             "query_topology", Query, query_structure,
-            "Query current accessible topology knowledge, not the network itself. Empty results do not prove "
-            "absence. Use exact filters and a limit from 1 to 200 (default 50). Structural facts do not prove forwarding. "
-            "Copy exact topology:node: or topology:edge: references from workbench.material_refs for citations. "
-            "A row ID alone is not a citation.",
+            "Find visible structure by exact filters. No match does not prove absence.",
         )),
         ("propose_hypotheses", _tool(
             "propose_hypotheses", ProposeHypotheses, write_cognition,
-            "Record candidate causal mechanisms and their available supporting references.",
+            "Register distinct candidate mechanisms and any available grounds.",
         )),
         ("revise_hypothesis", _tool(
             "revise_hypothesis", ReviseHypothesis, write_cognition,
-            "Revise a committed hypothesis by its Host-issued hyp: ID.",
+            "Revise your current hypothesis by version. Supply only changes.",
         )),
         ("submit_claims", _tool(
             "submit_claims", SubmitClaims, write_cognition,
-            "Record claims or relations and the delivered sources that support them.",
+            "Record claims or relations. Explain support and refutation. Topology provides neutral grounds only.",
         )),
         ("propose_result", _tool(
             "propose_result", TerminalAction, submit_result,
-            "Submit one supported RCA per CONCLUDE or an explicit PARTIAL or ABSTAIN. Cite delivered sources. Saving returns a Result ID and does not close the Case. "
-            "Review coverage feedback on the next model input before calling FINISH on a new decision.",
+            "Save one independently supported RCA, a partial diagnosis or abstention. Review coverage before finish.",
         )),
         ("assert_structure", _tool(
             "assert_structure", Changes, assert_structure,
-            "Apply operations in order. Use readable node IDs, delivered facts or spans in sources, "
-            "and observed, inferred or unresolved basis. Revise a whole property or edge. Retract explicitly.",
-            menu_model=ChangeMenu,
+            "Apply ordered facts with sources and basis. Define nodes before edges. Revise whole properties or explicitly retract with reasons.",
         )),
         ("load_skill", _tool(
             "load_skill", SkillLoadProposal, load_skill,
-            "Search metadata with query alone, or read skill_id and optional declared section. General knowledge grants no evidence or command authority.",
+            "Find guidance by query or read a skill and optional section.",
         )),
         ("read_network", _tool(
             "read_network", DiagnosisReadProposal, prepare_read,
-            "Read an authorized structured network operation. For a CLI command use read_cli.", external=True,
+            "Read an authorized structured operation. Use read_cli for commands.", external=True,
         )),
         ("recall", _tool(
             "recall", RecallEvidenceAction, recall,
-            "Use message with a sent or received message_id (including request_id), "
-            "or interaction with your own turn ID.",
+            "Look up a message, own turn, observation, symptom, topology or versioned judgment by reference.",
         )),
         ("search_evidence", _tool(
             "search_evidence", SearchEvidenceAction, search_archive,
-            "Find literal text in known archives. Matches locate text but do not deliver it.", external=True,
+            "Locate literal matches in known captures. Matches alone are not evidence.", external=True,
         )),
         ("restore_evidence", _tool(
             "restore_evidence", ReadEvidenceAction, restore,
-            "Restore only missing text from one known archived observation. Supply its observation ID, not "
-            "a span ID. ALREADY_VISIBLE refers to existing text and adds no evidence.", external=True,
+            "Continue at the first missing window or read specific lines or bytes.", external=True,
         )),
         ("read_cli", _tool(
             "read_cli", CliReadProposal, prepare_read,
-            "Read authorized CLI output. status describes collection. cli_status COMMAND_ERROR or EMPTY_OUTPUT leaves the requested state unknown. OUTPUT_PRESENT only means text is available.", external=True,
+            "Read authorized CLI output. Command errors and empty responses leave state unknown.", external=True,
         )),
     ])
     return {"validate_report": report, "tools": tools, "authorize": authorize, "resolve": resolve, "project": project}
-
-
-def _named(name, schema, callback, description):
-    return name, ({"type": "function", "function": {
-        "name": name, "description": description, "parameters": schema,
-    }}, callback)
 
 
 def _feedback_current(event, material, tx, case_id, structure):
@@ -1261,8 +1258,27 @@ def _project_skill_result(result, call, visible, turn, ordinal):
 
 
 def _project_feedback(event):
+    if event.get("reused") and event["name"] == "request":
+        return {**event, "status": "UNCHANGED"}
+    if event["outcome"] == "REJECTED" and not event.get("detail"):
+        stage = "REFERENCE_VALIDATION" if event["reason_code"] == "REFERENCE_DENIED" else "HOST_ADMISSION"
+        return {**event, "stage": stage}
     result = event.get("result")
-    if isinstance(result, dict) and {"_archive_digest", "_archive_stamp", "_skill_search", "_selection_version"} & result.keys():
-        return {**event, "result": {key: value for key, value in result.items()
-                                     if not key.startswith(("_archive_", "_skill_", "_selection_version"))}}
-    return event
+    if not isinstance(result, dict):
+        return event
+    hidden = {"blob_digest", "archive_revision", "adapter_calls", "usage_uncertain"}
+    if event["name"] in {"read_cli", "read_network"}:
+        hidden.add("request")
+    value = {
+        key: item for key, item in result.items()
+        if not key.startswith("_") and key not in hidden and item is not None
+    }
+    for key in ("hypotheses", "claims"):
+        if value.get(key) == []:
+            del value[key]
+    if event["name"] == "assert_structure":
+        value["operations"] = [
+            {key: item for key, item in row.items() if key != "old"}
+            for row in result["operations"]
+        ]
+    return {**event, "result": value}

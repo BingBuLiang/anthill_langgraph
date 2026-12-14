@@ -17,8 +17,29 @@ from anthill.host.dispatch import (
 )
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import communication_tools, native_actions
-from anthill.host.history import confirm_delivery, record_reply
+from anthill.host.history import confirm_delivery, record_reply, structure_changed
 from anthill.host.session import load_context
+
+
+def _recovery_progress(event):
+    if event["outcome"] == "ACCEPTED":
+        return not event.get("reused") and event["name"] in {
+            "request", "report", "inform", "handoff", "cancel",
+        }
+    if event["outcome"] != "EXECUTED" or event.get("status") == "UNCHANGED":
+        return False
+    result = event.get("result")
+    if event["name"] == "assert_structure":
+        return isinstance(result, dict) and structure_changed(result)
+    if not isinstance(result, dict):
+        return True
+    return not (
+        result.get("status") in {"REJECTED", "FAILED", "READ_FAILED", "UNCHANGED",
+                                 "ALREADY_VISIBLE", "REUSED_QUERY"}
+        or str(result.get("status", "")).startswith(("ARCHIVE_", "TOOL_ERROR"))
+        or result.get("raw_delivery") == "ALREADY_VISIBLE"
+        or result.get("reused_result")
+    )
 
 
 def _quiescence(tx, case_id, owner, limits):
@@ -42,12 +63,7 @@ def _quiescence(tx, case_id, owner, limits):
         if event["kind"] == "quiescence":
             terminate(tx, case_id, owner, "GLOBAL_QUIESCENCE")
             return
-        if event["kind"] == "action" and (
-            event["outcome"] == "EXECUTED"
-            and not (isinstance(event.get("result"), dict)
-                     and event["result"].get("status") in {"REJECTED", "FAILED", "READ_FAILED"})
-            or event["outcome"] == "ACCEPTED" and event["name"] in {"request", "report", "inform", "handoff", "cancel"}
-        ):
+        if event["kind"] == "action" and _recovery_progress(event):
             break
     sequence = tx.record(
         case_id, kind="quiescence", outcome="BLOCKED", reason_code="GLOBAL_QUIESCENCE",
@@ -80,9 +96,29 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             return
         tx.claim_turn(case_id, actor, turn)
         selected = {item["sequence"] for item in context["events"]}
+        # Freeze unambiguous IDs on the model turn, before earlier calls can alter
+        # the open set. Dispatch still checks recipients, delivery and versions.
+        bindings = {}
+        for name, direction in (("report", "inbound"), ("cancel", "outbound")):
+            if len(context[direction]) == 1:
+                bindings[name] = context[direction][0]
+        if "report" in bindings:
+            targets = tx.message(case_id, bindings["report"]).get("targets", ())
+            if len(targets) == 1 and resolve(tx, case_id, actor, targets[0]) == targets[0]:
+                bindings["target"] = targets[0]
+        hidden = set()
+        if not context["inbound"]:
+            hidden.add("report")
+        if not context["outbound"]:
+            hidden.add("cancel")
+        if actor != owner:
+            hidden.update(("handoff", "propose_result", "finish"))
+        elif "propose_result" not in tools:
+            hidden.add("finish")
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
             basis=context.get("workbench", {}).get("source_revision"),
+            **({"bindings": bindings} if bindings else {}),
         )
 
     message = tokens = finish = None
@@ -93,9 +129,9 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         async with asyncio.timeout(limits["deadline"] - time()):
             message, finish, tokens, confirmed, materials = await invoke(
                 definition, context,
-                [item for item in communication_tools(capability=context["capability"])
-                 if item["function"]["name"] != "finish" or (actor == owner and "propose_result" in tools)]
-                + [t[0] for t in tools.values()],
+                [item for item in communication_tools(capability=context["capability"], bindings=bindings)
+                 if item["function"]["name"] not in hidden]
+                + [t[0] for name, t in tools.items() if name not in hidden],
                 limits["token_bound"],
             )
         calls = native_actions(message, finish)

@@ -41,7 +41,7 @@ async def test_cognition_rejects_external_revision_then_uses_fresh_snapshot(
                 else:
                     before = tx.topology(CASE)
                     graph = before.model_copy(deep=True)
-                    graph.apply(UpsertNode(op="upsert_node", id="other", type="device",
+                    graph.apply(UpsertNode(id="other", type="device",
                                              basis="observed", sources=["span:other"]))
                     tx.replace_topology(before, graph)
             return [PROPOSE]

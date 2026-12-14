@@ -164,7 +164,7 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
                     "unresolved": ["The other root still needs confirmation."],
                 }
             second = proposal(subjects[1], reviews[:1] if scenario == "borrowed" else reviews[1:])
-            second[1]["selected"][0]["locations"][0]["references"] = [SECOND]
+            second[1]["locations"][0]["references"] = [SECOND]
             second[1]["basis"] = [SECOND]
             return [("request", {"receiver": SCP, "content": "Continue another lawful check."}), first, second]
         if turn == 5:
@@ -181,7 +181,7 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
                     if draft["proposal"]["kind"] == "PARTIAL":
                         assert draft["proposal"]["hypotheses"] == [subject]
                     else:
-                        assert draft["proposal"]["selected"][0]["hypothesis"] == subject
+                        assert draft["proposal"]["hypothesis"] == subject
                 assert all((ref in dict(delivered_messages(tx, CASE, GDA))) for ref in reports)
                 assert tx.get(CASE).status == CaseStatus.RUNNING
                 assert tx.get(CASE).diagnosis_result is None

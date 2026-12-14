@@ -208,7 +208,7 @@ async def test_one_report_distinct_targets_and_long_reason(tmp_path, monkeypatch
                         ContractViolation, match="RCA_REPORT_NOT_CITED_OR_DELIVERED"
                     ):
                         propose_result(tx, CASE, GDA, proposal(targets[0], [mid])[1])
-                return [("recall", {"target": {"kind": "message", "ref": mid}})]
+                return [("recall", {"ref": mid})]
             if n == 4:
                 [recall] = feedback
                 assert recall["outcome"] == "EXECUTED"
@@ -293,7 +293,7 @@ async def test_request_background_and_assignment_are_distinct_on_wire(
             if t["function"]["name"] == "request"
         )
         assert ("targets" in schema["properties"]) == (actor == GDA)
-        assert set(schema["required"]) == {"receiver", "content"}
+        assert set(schema["required"]) == ({"content"} if actor == GDA else {"receiver", "content"})
         if actor == GDA:
             if n == 1:
                 append_observation(store)

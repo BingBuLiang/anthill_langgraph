@@ -1,29 +1,13 @@
-from typing import Literal
-
 from pydantic import Field, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.reasoning.records import Ref, RelationKind, Text
 
-LOCAL_ALIAS = (
-    "local:<name> (1–58 ASCII characters. Start with a letter, digit or underscore, then use "
-    "letters, digits, underscores, dots or hyphens.)"
-)
-MATERIAL_BASIS = (
-    "Use delivered applicable evidence_ref, source_ref or substantive evidence_id values, "
-    "or committed Claim IDs. Bare raw-cli and Observation IDs locate archives only."
-)
-NEUTRAL_BASIS = MATERIAL_BASIS + " Delivered topology node and edge IDs are neutral GROUNDS only."
-DEVICE_TARGETS = "Exact Case-authorized, non-excluded device IDs only. Put interfaces or config entries in the mechanism."
+NEUTRAL_BASIS = "Delivered evidence, spans or grounded Claims. Topology is neutral only."
+DEVICE_TARGETS = "Allowed fault devices only. Describe interfaces in the mechanism."
 
 
 class ProposeHypothesis(StrictModel):
-    ref: Ref | None = Field(
-        default=None,
-        pattern=r"^local:",
-        description=f"Omit ref to get a formal hyp: ID from the Host. Never invent a hyp: ID. "
-        f"Optional unique alias in this response: {LOCAL_ALIAS}",
-    )
     mechanism: Text
     rationale: Text | None = None
     fault_targets: tuple[Ref, ...] = Field(
@@ -37,17 +21,15 @@ class ProposeHypothesis(StrictModel):
 
 
 class ProposeHypotheses(StrictModel):
-    """Create candidates from a mechanism, rationale and legal fault targets. The Host returns committed hypothesis references for subsequent actions."""
-
     hypotheses: tuple[ProposeHypothesis, ...] = Field(min_length=1, max_length=8)
 
 
 class ReviseHypothesis(StrictModel):
-    """Edit a committed hypothesis by its Host-issued hyp: ID."""
+    """Omit unchanged fields."""
 
     ref: Ref = Field(
         pattern=r"^hyp:",
-        description="Formal hyp: ID from a prior accepted submission. Local aliases cannot be used here.",
+        description="Exact current hypothesis version.",
     )
     mechanism: Text | None = None
     rationale: Text | None = None
@@ -71,8 +53,8 @@ class ReviseHypothesis(StrictModel):
 
 
 class ClaimUpdate(StrictModel):
-    ref: Ref = Field(
-        description=f"Use a delivered formal claim: ID to edit, or a unique same-submission {LOCAL_ALIAS} to create.",
+    ref: Ref | None = Field(
+        default=None, description="Current version for edits or local:name for batch links."
     )
     statement: Text
     basis_refs: tuple[Ref, ...] = Field(
@@ -94,9 +76,6 @@ class RelationUpdate(StrictModel):
 
 
 class SubmitClaims(StrictModel):
-    """Save Claim or Relation changes together. Use hypothesis IDs returned by earlier propose_hypotheses calls."""
-
-    kind: Literal["SUBMIT_CLAIMS"] = "SUBMIT_CLAIMS"
     claims: tuple[ClaimUpdate, ...] = Field(default=(), max_length=8)
     relations: tuple[RelationUpdate, ...] = Field(default=(), max_length=16)
 

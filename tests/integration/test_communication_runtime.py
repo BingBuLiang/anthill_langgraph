@@ -990,7 +990,7 @@ async def test_t35_only_caller_can_cancel_and_first_terminal_wins(store, report_
                 assert ctx["owner"] == "relay"
                 assert ctx["outbound"] == ids[int(report_first):]
                 return [
-                    cancel("r:unknown"), ("cancel", {}),
+                    cancel("r:unknown"), ("cancel", {"request_id": None} if report_first else {}),
                     ("cancel", {"request_id": ids[0], "receiver": "worker"}),
                     cancel(ids[0]), cancel(ids[0]), inform("worker"), WAIT,
                 ]

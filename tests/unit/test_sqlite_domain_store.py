@@ -229,8 +229,8 @@ def test_topology_reopens_and_merges_sources_on_one_edge(store: SQLiteDomainStor
             current = before.model_copy(deep=True)
             support = dict(basis="observed", sources=[f"span:{i}"])
             for key in ("CE", "ISP"):
-                current.apply(UpsertNode(op="upsert_node", id=key, type="device", **support))
-            edge = AddEdge(op="add_edge", source="CE", relation="connects", target="ISP", **support)
+                current.apply(UpsertNode(id=key, type="device", **support))
+            edge = AddEdge(source="CE", relation="connects", target="ISP", **support)
             assert current.apply(edge)["id"] == "e1"
             assert not current.apply(edge)["changed"]
             tx.replace_topology(before, current)
@@ -366,18 +366,18 @@ def test_short_ids_persist_through_revisions_and_retirement(store):
         with SQLiteDomainStore(store.path).transaction() as tx:
             before = tx.topology(CASE_ID)
             graph = before.model_copy(deep=True)
-            basis = {} if fields["op"] == "retract" else {"basis": "observed", "sources": ["span:x"]}
+            basis = {} if "retract_edge" in fields else {"basis": "observed", "sources": ["span:x"]}
             result = graph.apply(operation.validate_python({**basis, **fields}))
             tx.replace_topology(before, graph)
             return result
     for key in ("a", "b"):
-        commit(op="upsert_node", id=key, type="unknown", properties={"n": 1})
-    link = dict(op="add_edge", source="a", relation="link", target="b")
+        commit(id=key, type="unknown", properties={"n": 1})
+    link = dict(source="a", relation="link", target="b")
     assert commit(**link)["id"] == "e1"
     assert commit(**link, properties={"vrf": "blue"})["id"] == "e2"
-    assert commit(op="revise", edge_id="e1", properties={"vrf": "blue"})["existing_id"] == "e2"
-    commit(op="revise", node_id="a", property="n", value=True)
-    commit(op="retract", edge_id="e2", reason="retired")
+    assert commit(edge_id="e1", properties={"vrf": "blue"})["existing_id"] == "e2"
+    commit(node_id="a", property="n", value=True)
+    commit(retract_edge="e2", reason="retired")
     assert commit(**link, properties={"vrf": "blue"})["id"] == "e3"
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         graph = tx.topology(CASE_ID)
