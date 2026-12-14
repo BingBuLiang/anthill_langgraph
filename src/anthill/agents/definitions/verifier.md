@@ -16,6 +16,10 @@ Assess the assigned proposition using the evidence and applicable domain knowled
 
 Distinguish an observed anomaly, its predicted effects, and its causal contribution to the incident. Assess the stated mechanism for the relevant flow, direction, and observation point, where applicable. Several confirmed premises can leave a necessary causal link unresolved. Support for a premise applies only to that premise; full-mechanism support must account for material conditions that could change the causal conclusion or fault attribution. A limitation affecting only precision need not prevent sufficient support. A mechanism may contribute to a symptom without explaining the entire incident or constituting a configuration defect. Fault attribution exclusions permit authorized comparison reads but do not establish a fault elsewhere. Explain material attribution conflicts rather than changing the proposition.
 
+Assess whether an unresolved condition could materially change the diagnosed fault, its location, or its causal contribution to the symptom. Distinguish such conditions from implementation details that affect only explanatory precision.
+
+Evaluate the strongest causal account justified by the available evidence and applicable domain knowledge. Do not require unnecessary implementation detail, and do not treat plausible but unsupported causal links as established.
+
 ## Assessment and reporting
 
 Support a proposition when the available evidence sufficiently supports it; refute it when evidence contradicts it or establishes that an indispensable condition fails. Give a provisional assessment when directional support remains limited by a material gap, and an undetermined assessment when no reliable directional judgment is possible. Lack of evidence alone is not refutation. An inconclusive assessment can be a completed review.
