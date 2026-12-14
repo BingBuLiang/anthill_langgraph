@@ -33,7 +33,7 @@ from anthill.infrastructure.storage.diagnosis import persist_initial
 from anthill.network.capabilities import containerlab_capabilities
 from anthill.network.inventory import attested_inventory
 from anthill.network.raw_outputs import RawOutputStore
-from anthill.topology.pool import Node, Support, TopologyPool
+from anthill.topology.pool import TopologyPool
 
 
 def _deployment(network):
@@ -122,16 +122,7 @@ class VerificationCaseApplication:
             command=command, interpretation=interpretation, policy=policy, seed_hints=seed_hints,
         )
         case = CaseRecord(case_id=case_id, task=task)
-        topology = TopologyPool(case_id=case_id)
         epochs, inventory = _deployment(network)
-        if network.inventory_source_ref and inventory.config_epoch:
-            for device in sorted(inventory.devices):
-                if task.can_read(device):
-                    topology.nodes[device] = Node(
-                        id=device, type="device", supports=[Support(
-                            sources=[inventory.source_ref], basis="observed", note="Inventory membership only",
-                        )],
-                    )
         trace.events.append({
             "kind": "initialized", "scenario_id": command.scenario_id,
             "runtime": runtime_source_identity(), **epochs.model_dump(mode="json"),
@@ -141,7 +132,7 @@ class VerificationCaseApplication:
                 store, case_id, network=network, capabilities=self._capabilities,
                 epochs=epochs, roles=self._roles, model=model, root=self._root,
                 limits=limits, quotas=self._quotas, budget=budget,
-                initial=(case, topology, inventory, trace.events),
+                initial=(case, inventory, trace.events),
                 trace=trace, allow_model_raw_output=self._allow_raw, workbench_enabled=self._workbench_enabled,
                 read_seconds=self._read_seconds,
             )
@@ -149,9 +140,10 @@ class VerificationCaseApplication:
         budget = resources.BudgetLedger({BudgetResource.NETWORK_READ: 0})
         if store is not None:
             await to_thread(
-                persist_initial, store, case, topology, inventory, trace.events,
+                persist_initial, store, case, inventory, trace.events,
                 initialization_budget=budget,
             )
+        topology = TopologyPool(case_id=case_id)
         scope = initialize_scope(task=task, case_id=case_id, known_topology=network.topology.devices)
         if self._workbench_enabled:
             from anthill.workbench.context_pack import build_context_pack, initial_context

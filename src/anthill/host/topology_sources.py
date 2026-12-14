@@ -50,16 +50,10 @@ def source_lookup(tx, case, epochs, allow_text, reserve=None):
             return None
         return None
 
-    inventories = {row.source_ref: row.devices for row in tx.inventories(case_id)
-                   if row.config_epoch and row.config_epoch == epochs.config_epoch}
-
-    def inventory(ref, device):
-        return case.task.can_read(device) and device in inventories.get(ref, ())
-
     def allowed(ref, basis):
         return basis == "unresolved" if ref == "task:question" else bool(lookup(ref))
 
     def visible(graph):
-        return select_topology(graph, allowed, inventory=inventory)
+        return select_topology(graph, allowed)
 
     return lookup, visible

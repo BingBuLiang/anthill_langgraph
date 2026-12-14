@@ -89,8 +89,8 @@ async def test_q37_reads_do_not_create_address_candidates_or_block_handoff(
         assert not lookup["result"].get("nodes")
     with store.transaction(write=False) as tx:
         topology = tx.topology(CASE)
-        assert topology.nodes.keys() == catalog.keys() and not topology.edges
-        assert all(not n.properties for n in topology.nodes.values())
+        assert not topology.nodes and not topology.edges
+        assert tx.inventories(CASE)[0].devices == catalog.keys()
         observations = tx.observations(CASE)
         assert len(observations) == len(planned)
         for row, key in zip(observations, planned, strict=True):

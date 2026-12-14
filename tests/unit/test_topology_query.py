@@ -100,8 +100,9 @@ def test_retract_recreate_and_missing_endpoint(graph):
     assert not write(graph, "retract", node_id="x", reason="again")["changed"]
     assert graph.nodes["x"].reason == "wrong"
     assert edge(graph)["missing"] == ["x"]
-    with pytest.raises(ValueError):
-        write(graph, "upsert_node", id="x", type="different")
+    conflict = write(graph, "upsert_node", id="x", type="different")
+    assert not conflict["ok"] and conflict["existing_type"] == "virtual circuit"
+    assert graph.nodes["x"].retracted
     node(graph, "x")
     assert not graph.nodes["x"].properties and graph.edges["e1"].retracted
     assert edge(graph)["id"] == "e2"
@@ -155,3 +156,10 @@ def test_query_limit_error_reports_both_bounds():
         Query(limit=201)
     [issue] = validation_detail(exc.value, Query.model_json_schema(), redact_unknown=True)
     assert issue["field_path"] == "limit" and "1 to 200" in issue["message"]
+
+
+def test_conflicting_type_does_not_disclose_hidden_node(graph):
+    hidden = select_topology(graph, lambda *_: False)
+    change = operation.validate_python({**BASE, "op": "upsert_node", "id": "x", "type": "other"})
+    with pytest.raises(ValueError, match="^Node unavailable$"):
+        graph.apply(change, visible=hidden)

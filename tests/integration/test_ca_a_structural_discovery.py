@@ -113,10 +113,11 @@ async def test_authorized_capture_alone_does_not_change_address_query(
         [observation] = tx.observations(CASE)
         assert observation.device == DEVICE
         topology = tx.topology(CASE)
-        assert list(topology.nodes) == [DEVICE] and not topology.edges
-        [support] = topology.nodes[DEVICE].supports
-        assert tx.inventory(CASE, support.sources[0]).devices == {DEVICE, "PRIVATE"}
-        assert support.note == "Inventory membership only" and not topology.nodes[DEVICE].properties
+        assert not topology.nodes and not topology.edges
+        [inventory] = tx.inventories(CASE)
+        assert inventory.devices == {DEVICE, "PRIVATE"}
+        assert tx.inventory(CASE, inventory.source_ref) == inventory
+        assert tx.get(CASE).task.readable_devices == {DEVICE}
         case = tx.get(CASE)
     assert store.read_raw_output(
         case, observation.observation_id, "stdout", byte_range=(0, len(ADDRESS)),
@@ -138,7 +139,7 @@ async def test_reads_preserve_full_archives_without_populating_graph(tmp_path, m
     def respond(context):
         if workbench:
             topology = context["workbench"]["topology"]
-            assert [n["id"] for n in topology["nodes"]] == [DEVICE] and not topology["edges"]
+            assert not topology["nodes"] and not topology["edges"]
         command = next(commands, None)
         return [read(command)] if command else [WAIT]
 
@@ -148,7 +149,7 @@ async def test_reads_preserve_full_archives_without_populating_graph(tmp_path, m
     assert reads == [(DEVICE, command) for command in captures]
     with store.transaction(write=False) as tx:
         graph = tx.topology(CASE)
-        assert list(graph.nodes) == [DEVICE] and not graph.nodes[DEVICE].properties and not graph.edges
+        assert not graph.nodes and not graph.edges
         observations = tx.observations(CASE)
         assert len(observations) == len(captures)
         for observation in observations:
@@ -157,3 +158,67 @@ async def test_reads_preserve_full_archives_without_populating_graph(tmp_path, m
             assert store.raw_outputs(CASE).read_capture(
                 raw.digest, raw.captured_bytes, account=lambda _: None,
             ) == captures[observation.request.args["command"]].encode()
+
+
+async def test_type_conflict_identifies_operation_and_repair(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "types.db")
+    node = dict(op="upsert_node", id=DEVICE, type="host", properties={"role": "host"},
+                sources=["task:question"], basis="unresolved", note="Role unconfirmed.")
+    turns = 0
+
+    def respond(ctx):
+        nonlocal turns
+        turns += 1
+        if turns == 1:
+            assert not ctx["workbench"]["topology"]["nodes"]
+            return [("assert_structure", {"operations": [dict(node, type="device", properties={})]})]
+        if turns in (2, 3, 4):
+            [row] = ctx["workbench"]["feedback"][0]["result"]["operations"]
+            if turns == 2:
+                assert row["ok"] and row["changed"]
+                return [("assert_structure", {"operations": [node]})]
+            if turns == 3:
+                assert not row["ok"] and row["code"] == "NODE_TYPE_CONFLICT"
+                assert row["existing_type"] == "device" and row["id"] == DEVICE
+                assert row["field_path"] == "operations[0].type" and "properties" in row["detail"]
+                return [("assert_structure", {"operations": [dict(node, type=row["existing_type"])]})]
+            assert row["ok"]
+        return [WAIT]
+
+    await run_captures(store, monkeypatch, respond, {DEVICE: {"ip addr": ADDRESS}}, root=GDA)
+    assert turns >= 4
+
+    with store.transaction(write=False) as tx:
+        assert tx.topology(CASE).nodes[DEVICE].type == "device"
+
+
+async def test_inventory_neither_supports_nodes_nor_supplies_edge_endpoints(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "independent.db")
+    calls = 0
+
+    def respond(ctx):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            with store.transaction(write=False) as tx:
+                [inventory] = tx.inventories(CASE)
+            assert set(ctx["readable_devices"]) == inventory.devices == {DEVICE, "OTHER"}
+            return [("assert_structure", {"operations": [
+                dict(op="upsert_node", id=DEVICE, type="device", basis="observed",
+                     sources=[inventory.source_ref]),
+                dict(op="add_edge", source=DEVICE, target="OTHER", relation="possible_link",
+                     basis="unresolved", sources=["task:question"], note="Endpoints unknown."),
+            ]})]
+        if calls == 2:
+            rejected, edge = ctx["workbench"]["feedback"][0]["result"]["operations"]
+            assert not rejected["ok"] and "unavailable" in rejected["detail"]
+            assert not edge["ok"] and edge["code"] == "MISSING_ENDPOINT"
+            assert set(edge["missing"]) == {DEVICE, "OTHER"}
+        return [WAIT]
+
+    _, _, reads = await run_captures(
+        store, monkeypatch, respond, {name: {"ip addr": ADDRESS} for name in (DEVICE, "OTHER")},
+    )
+    assert calls >= 2 and not reads
+    with store.transaction(write=False) as tx:
+        assert not tx.topology(CASE).nodes and not tx.topology(CASE).edges

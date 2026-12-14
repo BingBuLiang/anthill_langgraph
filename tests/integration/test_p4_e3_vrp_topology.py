@@ -137,7 +137,10 @@ async def test_vrp_real_capture_preserves_facts_without_writing_topology(tmp_pat
     assert physical == [command]
     with store.transaction(write=False) as tx:
         graph = tx.topology(CASE)
-        assert list(graph.nodes) == [device] and not graph.nodes[device].properties and not graph.edges
+        assert not graph.nodes and not graph.edges
+        [inventory] = tx.inventories(CASE)
+        assert inventory.devices == set(env.command_catalog)
+        assert tx.get(CASE).task.readable_devices == {device}
         [observation] = tx.observations(CASE)
         assert sum(f.binding == "vrrp_interface" for f in vrp_facts(observation).values()) == expected
         assert sum(row.fact["kind"] == "raw_cli" for row in tx.evidence(CASE)) == 1

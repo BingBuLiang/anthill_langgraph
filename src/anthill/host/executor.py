@@ -16,7 +16,6 @@ from anthill.case.decision import candidate_for
 from anthill.case.results import propose_result
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.capture import capture_within_projection
-from anthill.evidence.epochs import current_epochs
 from anthill.host.budget import reservation_key
 from anthill.host.history import (
     delivered_messages, delivered_requests, material_delivered, raw_span_visible, read,
@@ -1013,6 +1012,8 @@ def runtime_hooks(
                 if isinstance(item, Support):
                     item = bind(item)
                 result = graph.apply(item, visible=visible_graph(graph))
+                if result.get("code") == "NODE_TYPE_CONFLICT":
+                    result["field_path"] = f"operations[{index}].type"
             except ValidationError as exc:
                 branches = {}
                 for error in exc.errors(include_input=False, include_url=False):
@@ -1143,10 +1144,6 @@ def _feedback_current(event, material, tx, case_id, structure):
                 for ref in group["sources"]:
                     if ref == "task:question":
                         continue
-                    if isinstance(old, dict) and "type" in old and (inventory := tx.inventory(case_id, ref)):
-                        if (inventory.config_epoch == current_epochs(tx, case_id).config_epoch
-                                and tx.get(case_id).task.can_read(old["id"]) and old["id"] in inventory.devices):
-                            continue
                     if not material(tx, case_id, ref):
                         return False
     if event["name"] == "search_evidence":

@@ -198,10 +198,17 @@ class TopologyPool(StrictModel):
         if isinstance(item, UpsertNode):
             canonical(item.properties)
             node = self.nodes.get(item.id)
-            if node and node.type != item.type:
-                raise ValueError("Node type cannot change")
-            if node and not node.retracted and visible and item.id not in visible.nodes:
+            if node and visible and item.id not in visible.nodes and (
+                not node.retracted or node.type != item.type
+            ):
                 raise ValueError("Node unavailable")
+            if node and node.type != item.type:
+                return {
+                    "ok": False, "code": "NODE_TYPE_CONFLICT", "id": node.id,
+                    "existing_type": node.type,
+                    "detail": "Reuse the existing type for this ID. Describe a role in properties, "
+                              "or use a distinct ID for a different entity.",
+                }
             if node is None or node.retracted:
                 node = Node(id=item.id, type=item.type, supports=[support])
             props = node.properties.copy()

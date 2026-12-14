@@ -3,20 +3,17 @@
 from anthill.case.records import CaseRecord
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.inventory import AttestedInventory
-from anthill.topology.pool import TopologyPool
 
 
 def persist_initial(
     store: SQLiteDomainStore,
     case: CaseRecord,
-    view: TopologyPool,
     inventory: AttestedInventory,
     events: list[dict],
     *, initialize=None, initialization_budget=None,
 ) -> None:
     with store.transaction() as tx:
         tx.create(case)
-        tx.replace_topology(TopologyPool(case_id=case.case_id), view)
         tx.append_inventory(case.case_id, inventory)
         for event in events:
             tx.record(case.case_id, **event)

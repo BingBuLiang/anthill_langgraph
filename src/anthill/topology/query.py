@@ -7,7 +7,7 @@ from anthill.topology.pool import Query, TopologyPool, content
 from anthill.topology.versions import entity_ref, topology_version
 
 
-def select_topology(topology, allowed, *, inventory=None):
+def select_topology(topology, allowed):
     """Each support is conjunctive. Independent supports survive separately."""
     def visible(row):
         return all(allowed(ref, row.basis) for ref in row.sources)
@@ -16,11 +16,7 @@ def select_topology(topology, allowed, *, inventory=None):
     for key, node in topology.nodes.items():
         if node.retracted:
             continue
-        supports = [row for row in node.supports if all(
-            allowed(ref, row.basis) or (inventory and node.type == "device"
-                                        and row.basis == "observed" and inventory(ref, key))
-            for ref in row.sources
-        )]
+        supports = list(filter(visible, node.supports))
         if not supports:
             continue
         properties = {k: records for k, values in node.properties.items()

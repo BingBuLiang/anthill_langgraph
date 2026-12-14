@@ -183,6 +183,7 @@ def test_cli_initializes_without_provider_and_replays_locally(monkeypatch, tmp_p
         assert case.task.readable_devices == {"EXAMPLE"}
         assert case.task.question == "Destination 192.0.2.10 is unreachable from EXAMPLE."
         assert tx.inventories(CASE)[0].source_ref == "inventory:offline"
+        assert not tx.topology(CASE).nodes and not tx.topology(CASE).edges
     assert cli.main(["resume", "--diagnosis", "--case-id", CASE, "--state-db", str(path)]) == 0
     restored = json.loads(capsys.readouterr().out)
     assert restored["checkpoint_status"] == "INCOMPLETE"

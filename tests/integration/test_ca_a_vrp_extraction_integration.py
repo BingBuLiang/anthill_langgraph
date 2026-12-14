@@ -35,7 +35,7 @@ async def test_vrp_parses_only_legitimate_captured_source_and_keeps_unobserved_f
         if turn == 4:
             [lookup] = context["workbench"]["feedback"]
             assert not lookup["result"].get("nodes")
-            assert [n["id"] for n in context["workbench"]["topology"]["nodes"]] == [DEVICE]
+            assert not context["workbench"]["topology"]["nodes"]
         return [WAIT]
 
     result, _, reads = await run_captures(
@@ -46,7 +46,7 @@ async def test_vrp_parses_only_legitimate_captured_source_and_keeps_unobserved_f
     assert reads == [(DEVICE, IP_TABLE), (DEVICE, VRRP)]
     with store.transaction(write=False) as tx:
         topology = tx.topology(CASE)
-        assert list(topology.nodes) == [DEVICE] and not topology.nodes[DEVICE].properties and not topology.edges
+        assert not topology.nodes and not topology.edges
         _, report = tx.observations(CASE)
         facts = tuple(vrp_facts(report).values())
         assert bool(facts) is attested
