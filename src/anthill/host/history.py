@@ -17,6 +17,7 @@ from anthill.topology.versions import entity_ref, topology_version
 
 SCOPING = "diagnosis.scoping"
 HANDOFF_ATTEMPTS = 3
+STALL_ROUNDS = 3
 
 
 def material_delivered(tx, case_id, actor):
@@ -180,9 +181,44 @@ def scoping_handoff(journal, *, observations=()):
                     seen.add(ref)
     if pending:
         return pending
-    if idle >= 3:
+    if idle >= STALL_ROUNDS:
         return "SCOPING_STALLED", 1
     return None
+
+
+def repeated_search_stall(journal, actor, request_id):
+    """Count whole repeated turns, never individual calls in a parallel batch.
+
+    REUSED_QUERY already requires the same normalized search, acknowledged previous
+    page and current archive. A new page, other action or new assignment breaks the run.
+    """
+    rounds, pages, previous = 0, set(), None
+    for event in reversed(journal):
+        if event.get("actor") != actor:
+            continue
+        if event["kind"] == "action":
+            result = event.get("result")
+            if (event["name"] not in OBSERVATION_SEARCH_ACTIONS or event["outcome"] != "EXECUTED"
+                    or not isinstance(result, dict) or result.get("status") != "REUSED_QUERY"):
+                return False
+            pages.add((result["observation_id"], result["archive_revision"],
+                       tuple(result["scanned_range"]), result.get("next_cursor")))
+        elif event["kind"] == "invoked":
+            if (not pages or event.get("selected") or event.get("report_opportunity")
+                    or event.get("bindings", {}).get("report") != request_id
+                    or previous is not None and previous != pages):
+                return False
+            rounds += 1
+            if rounds == STALL_ROUNDS:
+                # Corrections and later searches stay ordinary for this request,
+                # including after restart. A new request has its own identity.
+                return not any(
+                    row["kind"] == "invoked" and row.get("report_opportunity")
+                    and row["actor"] == actor and row["bindings"]["report"] == request_id
+                    for row in journal
+                )
+            previous, pages = pages, set()
+    return False
 
 
 def topology_discovery_feedback(journal, actor):

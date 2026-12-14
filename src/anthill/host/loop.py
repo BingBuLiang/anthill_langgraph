@@ -19,9 +19,10 @@ from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import communication_tools, native_actions, tool_arguments
 from anthill.host.history import (
     CANCEL_EVENTS, STRUCTURED_READ_EVENTS, TOPOLOGY_WRITE_EVENTS,
-    HANDOFF_ATTEMPTS, SCOPING, confirm_delivery, record_reply, scoping_handoff, structure_changed,
+    HANDOFF_ATTEMPTS, SCOPING, confirm_delivery, delivered_messages, record_reply,
+    repeated_search_stall, scoping_handoff, structure_changed,
 )
-from anthill.host.report_authority import GENERAL
+from anthill.host.report_authority import GENERAL, VERIFIER
 from anthill.evidence.proposals import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.host.session import load_context
 
@@ -166,10 +167,29 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             if len(context[direction]) == 1:
                 bindings[name] = context[direction][0]
         assigned = {rid: tx.message(case_id, rid).get("targets", ()) for rid in context["inbound"]}
+        report_opportunity = False
         if "report" in bindings:
-            targets = assigned[bindings["report"]]
+            rid = bindings["report"]
+            targets = assigned[rid]
             if len(targets) == 1 and resolve(tx, case_id, actor, targets[0]) == targets[0]:
                 bindings["target"] = targets[0]
+            # One ordinary, metered turn. Never choose among requests or displace new input.
+            if (actor == VERIFIER and targets and not context["events"] and not context["outbound"]
+                    and repeated_search_stall(tx.diagnosis_events(case_id), actor, rid)
+                    and set(targets).issubset(dict(delivered_messages(tx, case_id, actor)).get(
+                        rid, (),
+                    ))
+                    and all(resolve(tx, case_id, actor, pin) == pin for pin in targets)):
+                report_opportunity = True
+                context["report_opportunity"] = {
+                    "reason_code": "REPEATED_SEARCH",
+                    "guidance": (
+                        "Repeated searches returned the same pages. Use report to review each "
+                        "target independently. PARTIAL coverage, counterevidence, REFUTED, "
+                        "PROVISIONAL and UNDETERMINED are valid. Do not infer absence or "
+                        "assume SUPPORTED."
+                    ),
+                }
         hidden = set()
         if not context["inbound"]:
             hidden.add("report")
@@ -190,6 +210,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
             **({"handoff": handoff} if handoff else {}),
+            **({"report_opportunity": True} if report_opportunity else {}),
             basis=context.get("workbench", {}).get("source_revision"),
             **({"bindings": bindings} if bindings else {}),
         )
@@ -203,8 +224,9 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             capability=context["capability"], bindings=bindings,
             report_assignments={rid: bool(targets) for rid, targets in assigned.items()},
         )
-        if handoff:
-            menu = [item for item in menu if item["function"]["name"] == "handoff"]
+        if handoff or report_opportunity:
+            only = "handoff" if handoff else "report"
+            menu = [item for item in menu if item["function"]["name"] == only]
         else:
             menu = [item for item in menu if item["function"]["name"] not in hidden]
             menu.extend(t[0] for name, t in tools.items() if name not in hidden)
@@ -312,7 +334,9 @@ async def _turn(
     with store.transaction(write=False) as tx:
         _, message, _ = tx.turn(case_id, turn)
         _, limits = tx.execution(case_id)
-    wait = not message["tool_calls"]
+        wait = not message["tool_calls"]
+        if wait and actor == VERIFIER and tx.invocation(case_id, turn).get("report_opportunity"):
+            wait = False  # Silence on a restricted offer is not a voluntary wait.
     handed_off = False
     finish_rejected = False
     for ordinal in range(len(message["tool_calls"])):

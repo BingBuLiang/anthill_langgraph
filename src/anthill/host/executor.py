@@ -1513,6 +1513,13 @@ def _project_feedback(event):
             } for row in result["match_locations"]],
             "next_cursor": result["next_cursor"], "meaning": result["meaning"],
         }
+        if result["status"] == "REUSED_QUERY":
+            value["new_material"] = False
+            value["guidance"] = (
+                "Same page. Pass next_cursor as cursor with the same observations and query."
+                if result["next_cursor"] else
+                "Same page. No next page in this search. Use existing matches or change the query."
+            )
     if event["name"] == "assert_structure":
         value["operations"] = [
             {key: item for key, item in row.items() if key != "old"}
