@@ -46,6 +46,7 @@ from anthill.host.diagnosis_read import (
     diagnosis_read_request,
 )
 from anthill.host.native_tools import compact_schema, tool_failure
+from anthill.host.observation_citations import observation_citation
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.host.scope import initialize_scope
 from anthill.host.read_coordinator import commit_observation
@@ -1110,14 +1111,9 @@ def runtime_hooks(
                     }]}
             else:
                 if ref.startswith("obs:"):
-                    matches = [pin for pin in authority if pin.startswith("span:")
-                               and (span := tx.span(case_id, pin)) and span.observation_id == ref]
-                    matches.extend(fact.evidence_id for fact in tx.evidence(case_id)
-                                   if fact.observation_id == ref
-                                   and f"{fact.evidence_id}@{evidence_pin(fact)}" in authority)
-                    if len(matches) == 1:
-                        ref = matches[0]
-                pin = lookup(ref) if ref.partition("@")[0] in delivered_ids else None
+                    pin = observation_citation(tx, case_id, ref, authority, lookup)
+                else:
+                    pin = lookup(ref) if ref.partition("@")[0] in delivered_ids else None
                 if not pin or pin not in authority:
                     return {"status": "FAILED", "errors": [{
                         "path": f"sources[{i}]", "code": "SOURCE_UNAVAILABLE",

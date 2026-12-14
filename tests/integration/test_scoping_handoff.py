@@ -46,9 +46,11 @@ def test_actual_scoping_journal_first_stalls_after_last_new_reads():
     assert offers[14] == ("SCOPING_STALLED", 1)
 
 
-@pytest.mark.parametrize("trigger", ["SCOPING_STALLED", "NO_ACTION"])
+@pytest.mark.parametrize(("trigger", "cite_observation"), [
+    ("SCOPING_STALLED", False), ("NO_ACTION", False), ("SCOPING_STALLED", True),
+])
 async def test_initial_handoff_through_independent_review_and_finish(
-    tmp_path, monkeypatch, trigger,
+    tmp_path, monkeypatch, trigger, cite_observation,
 ):
     store = SQLiteDomainStore(tmp_path / "case.db")
     counts, submitted, menus = Counter(), [], []
@@ -87,8 +89,9 @@ async def test_initial_handoff_through_independent_review_and_finish(
             else:
                 assert n == 5 and items[0]["result"]["raw_delivery"] == "ALREADY_VISIBLE"
                 assert items[1]["result"]["status"] == "ALREADY_VISIBLE"
+            citation = source["observation_id"] if cite_observation else source["material_ref"]
             return [("handoff", {"receiver": GDA, "content": note,
-                                 "references": [source["material_ref"]]})]
+                                 "references": [citation]})]
         if n == 1:
             [event] = ctx["events"]
             msg = event["message"]

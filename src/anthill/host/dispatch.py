@@ -17,7 +17,8 @@ from anthill.reasoning.result_proposals import result_field
 from anthill.evidence.references import ReferenceIssue
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import native_action
-from anthill.host.history import COGNITION_WRITE_TOOLS, SCOPING
+from anthill.host.history import COGNITION_WRITE_TOOLS, SCOPING, material_delivered
+from anthill.host.observation_citations import observation_citation
 from anthill.host.report_authority import GENERAL, request_targets
 from anthill.host.resources import BudgetResource
 from anthill.host.validation import validation_detail
@@ -117,10 +118,19 @@ def drain_cleanup(tx, case_id):
                   outcome="CANCELLED", reason_code="CASE_TERMINAL")
 
 
-def _pins(tx, case_id, actor, args, resolve):
+def _pins(tx, case_id, actor, args, resolve, *, handoff_to=None, authorize=None):
     pins = []
     for ref in args.get("references", ()):
-        pin = resolve(tx, case_id, actor, ref)
+        if handoff_to is not None and ref.startswith("obs:"):
+            def current(pin):
+                if authorize(tx, case_id, actor, "disclose", (handoff_to, pin)):
+                    return resolve(tx, case_id, actor, pin)
+
+            pin = observation_citation(
+                tx, case_id, ref, material_delivered(tx, case_id, actor), current,
+            )
+        else:
+            pin = resolve(tx, case_id, actor, ref)
         if not isinstance(pin, str) or not pin:
             raise ValueError("REFERENCE_DENIED")
         pins.append(pin)
@@ -181,7 +191,8 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_re
                outcome="CANCELLED", reason_code="CALLER_CANCELLED",
                **({"reason": args["reason"]} if args.get("reason") else {}))
         return {"request_id": request}
-    pins = _pins(tx, case_id, actor, args, resolve)
+    pins = _pins(tx, case_id, actor, args, resolve,
+                 handoff_to=target if name == "handoff" else None, authorize=authorize)
     targets = request_targets(tx, case_id, actor, target, args.get("targets", ()))
     if any(resolve(tx, case_id, actor, pin) != pin for pin in targets):
         raise ValueError("REFERENCE_DENIED")
