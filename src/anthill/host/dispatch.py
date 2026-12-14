@@ -162,11 +162,19 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_re
     pins = _pins(tx, case_id, actor, args, resolve)
     if not all(authorize(tx, case_id, actor, "disclose", (target, pin)) for pin in pins):
         raise ValueError("REFERENCE_DENIED")
+    body = args.get("content")
     if name == "report":
         if not any(event.get("message_id") == request for _, event in tx.confirmed(case_id, actor)):
             raise ValueError("REQUEST_NOT_DELIVERED")
         if validate_report is not None:
-            validate_report(tx, case_id, actor, request, pins)
+            body = validate_report(tx, case_id, actor, request, args, resolve=resolve)
+            if isinstance(body, dict) and not all(
+                authorize(tx, case_id, actor, "disclose", (target, pin))
+                for review in body["reviews"] for pin in review["references"]
+            ):
+                raise ValueError("REFERENCE_DENIED")
+        elif "reviews" in args:
+            raise ValueError("POLICY_DENIED")
 
     if row is None:
         definition = roles.get(target)
@@ -196,7 +204,7 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_re
             raise ValueError("POLICY_DENIED")
         tx.transfer_owner(case_id, actor, target)
     identity = ("r:" if name == "request" else "m:") + token_urlsafe(9)
-    tx.add_message(case_id, identity, name.upper(), actor, target, args["content"], pins, request)
+    tx.add_message(case_id, identity, name.upper(), actor, target, body, pins, request)
     if name == "report":
         _close(tx, case_id, actor, request, target, outcome="REPORTED", message_id=identity)
         return {"message_id": identity, "request_id": request}
@@ -288,7 +296,7 @@ def dispatch(
             code if isinstance(code, str) and fullmatch("[A-Z][A-Z0-9_]{1,95}", code)
             else "CONTRACT_DENIED"
         )}
-        report_targets = name == "report" and code == "REPORT_EVALUATION_REQUIRED"
+        report_targets = name == "report" and code == "REPORT_REVIEWS_REQUIRED"
         if isinstance(error, ReferenceIssue) and (name in {"propose_result", "finish"} or report_targets):
             # Only REPORT coverage lists may carry references already delivered to this HVA.
             feedback["detail"] = [{
@@ -299,7 +307,7 @@ def dispatch(
                    if not report_targets else {}),
                 **({"result_ref": error.details["result_ref"]} if "result_ref" in error.details else {}),
                 **({key: error.details[key] for key in (
-                    "required_targets", "evaluated_targets", "missing_targets", "targets_withheld",
+                    "required_targets", "reviewed_targets", "missing_targets", "targets_withheld",
                 ) if key in error.details} if report_targets else {}),
             }]
     except (DomainError, RuntimeError):

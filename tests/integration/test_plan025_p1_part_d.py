@@ -30,6 +30,9 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
     refs = {}
 
     def respond(ctx):
+        for event in ctx["events"]:
+            if "reviews" in event.get("message", {}):
+                refs["report"] = event["message"]["message_id"]
         cap = ctx["capability"]
         counts[cap] += 1
         n = counts[cap]
@@ -40,23 +43,20 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
             if n == 2:
                 return [
                     (
-                        "evaluate_independently",
+                        "report",
                         {
                             "request_id": ctx["inbound"][0],
-                            "evaluation": {
+                            "reviews": [{
                                 "target_ref": refs["target"],
                                 "coverage": "FULL_MECHANISM",
                                 "verdict": "SUPPORTED",
                                 "references": [FACT],
-                                "content": "The observed fact supports this mechanism.",
-                            },
+                                "reason": "The observed fact supports this mechanism.",
+                            }],
                         },
-                    )
+                    ),
+                    WAIT,
                 ]
-            refs["evaluation"] = feedback[0]["result"]["evaluation_ref"]
-            return [
-                ("report", {"request_id": ctx["inbound"][0], "content": "Independent finding.", "references": [refs["evaluation"]]}), WAIT
-            ]
 
         if n == 1:
             append_observation(store)
@@ -91,7 +91,7 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
                 WAIT,
             ]
         if n in (3, 4) or (n == 5 and not correct):
-            action, args = proposal(refs["target"], [refs["evaluation"]])
+            action, args = proposal(refs["target"], [refs["report"]])
             if n == 3 or not correct:
                 args["basis"] = ["ev:missing"]
             if n > 3:

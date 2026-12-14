@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from test_configuration_fault_anchor import CONFIG, EPOCH, OBS, captured_config
 from test_runtime_evaluation import CASE, HVA, WAIT, OfflineEnvironment, diagnose, feedback_from_wire
 
+from anthill.host.report_authority import formal_reports
 from anthill.case.records import CaseStatus
 from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
 from anthill.host.policy import HostPolicy
@@ -23,15 +24,15 @@ async def test_gda_window_requires_its_own_hva_wire_delivery(tmp_path, monkeypat
     restore = ("restore_evidence", {"observation_ids": [OBS]})
 
     def evaluate(request_id, content):
-        return "evaluate_independently", {
+        return "report", {
             "request_id": request_id,
-            "evaluation": {
+            "reviews": [{
                 "target_ref": refs["target"],
                 "coverage": "FULL_MECHANISM",
                 "verdict": "SUPPORTED",
                 "references": [refs["span"]],
-                "content": content,
-            },
+                "reason": content,
+            }],
         }
 
     def respond(ctx):
@@ -45,23 +46,10 @@ async def test_gda_window_requires_its_own_hva_wire_delivery(tmp_path, monkeypat
                 return [evaluate(ctx["inbound"][0], "A guessed correct ID cannot prove receipt."), restore]
             if n == 2:
                 denied, source = feedback
-                assert denied["reason_code"] == "EVALUATION_EVIDENCE_DENIED", denied
+                assert denied["reason_code"] == "REPORT_EVIDENCE_DENIED", denied
                 assert source["result"]["material_ref"] == refs["span"]
                 assert refs["span"] in ctx["workbench"]["material_refs"]
-                return [evaluate(ctx["inbound"][0], "The actual input contains the exact archive bytes.")]
-            assert n == 3 and feedback[0]["outcome"] == "EXECUTED"
-            refs["evaluation"] = feedback[0]["result"]["evaluation_ref"]
-            return [
-                (
-                    "report",
-                    {
-                        "request_id": ctx["inbound"][0],
-                        "content": "Independent exact source review complete.",
-                        "references": [refs["evaluation"]],
-                    },
-                ),
-                WAIT,
-            ]
+                return [evaluate(ctx["inbound"][0], "The actual input contains the exact archive bytes."), WAIT]
         if n == 1:
             captured_config(store, CONFIG)
             return [
@@ -115,14 +103,14 @@ async def test_gda_window_requires_its_own_hva_wire_delivery(tmp_path, monkeypat
     assert result.status == CaseStatus.ABSTAINED
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
-        [judgment] = [e for e in log if e["kind"] == "independent_evaluation"]
+        [judgment] = formal_reports(tx, CASE)
         recipients = {
             e["actor"]
             for e in log
             if e["kind"] == "material_delivered" and refs["span"] in e["refs"]
         }
-        assert len(recipients) == 2 and judgment["actor"] in recipients
-        assert judgment["evaluation"]["references"] == [refs["span"]]
+        assert len(recipients) == 2 and judgment["sender"] in recipients
+        assert judgment["reviews"][0]["references"] == [refs["span"]]
 
 
 async def test_raw_archive_does_not_broaden_an_exact_typed_query(tmp_path, monkeypatch):

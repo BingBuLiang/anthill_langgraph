@@ -11,7 +11,7 @@ from anthill.infrastructure import export_files
 from anthill.infrastructure.diagnosis_graph_svg import render_svg
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.reasoning.graph import EpistemicState
-from anthill.host.report_authority import evaluations
+from anthill.host.report_authority import formal_reports
 from anthill.workbench.cognition import cognition_view
 from anthill.workbench.diagnosis_visualization import cognition_svg_view
 
@@ -48,14 +48,14 @@ def load_snapshot(db_path: Path, case_id: str) -> dict:
             row.span_id: row.model_dump(mode="json")
             for row in tx.spans(case_id, limit=-1) if row.span_id in requested
         })
-        independent_evaluations = evaluations(tx, case_id)
+        verification_reports = list(formal_reports(tx, case_id))
     result = case.diagnosis_result
     return {
         "case_id": case_id, "terminal_sequence": terminal, "status": case.status.value,
         "cognition_graph": graph, "material_locators": locators,
         "diagnosis_result": result.model_dump(mode="json") if result else None,
         "diagnostic_decision": result.diagnostic_decision if result else None,
-        "independent_evaluations": list(independent_evaluations),
+        "verification_reports": list(verification_reports),
         "task_scope": {
             "readable_devices": sorted(case.task.readable_devices - case.task.denied_read_devices),
             "excluded_fault_targets": sorted(case.task.excluded_fault_targets),

@@ -15,6 +15,7 @@ from test_runtime_evaluation import (
 )
 from test_runtime_p2a import ABSTAIN, PROPOSE, finish
 
+from anthill.host.report_authority import formal_reports
 from anthill.case.records import CaseStatus
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.reasoning.graph import EpistemicState
@@ -72,7 +73,7 @@ async def test_report_rejects_inline_judgments_and_preserves_committed_work(
     assert result.status == CaseStatus.ABSTAINED and counts[HVA] == 2
     with store.transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
-        assert not [e for e in events if e["kind"] == "independent_evaluation"]
+        assert not [e for e in events if e.get("outcome") == "REPORTED" and "reviews" in tx.message(CASE, e["message_id"])]
         assert len(EpistemicState.from_events(CASE, events).claims) == int(with_prior)
 
 
@@ -106,7 +107,7 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(
                     WAIT,
                 ]
             if n == 3:
-                assert ctx["events"][0]["message"]["references"]
+                assert ctx["events"][0]["message"]["reviews"][0]["references"]
                 return [ABSTAIN]
             return [finish(items)]
         if n == 1:
@@ -127,16 +128,16 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(
                 },
             )
             invalid = (
-                "evaluate_independently",
+                "report",
                 {
                     "request_id": ctx["inbound"][0],
-                    "evaluation": {
+                    "reviews": [{
                         "target_ref": target,
                         "coverage": "FULL_MECHANISM",
                         "verdict": "GUESS",
                         "references": [FACT],
-                        "content": "An invalid verdict.",
-                    },
+                        "reason": "An invalid verdict.",
+                    }],
                 },
             )
             return ([relation] if explicit_link else []) + [invalid]
@@ -145,42 +146,32 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(
             assert rejected["outcome"] == "REJECTED" and rejected["ordinal"] == int(explicit_link)
             [issue] = rejected["detail"]
             assert issue["error_type"] == "literal_error"
-            assert issue["field_path"] == "evaluation.verdict"
+            assert issue["field_path"] == "reviews[0].verdict"
             assert "UNDETERMINED" in issue["message"]
             if explicit_link:
                 assert items[0]["outcome"] == "EXECUTED", items
             return [
                 (
-                    "evaluate_independently",
+                    "report",
                     {
                         "request_id": ctx["inbound"][0],
-                        "evaluation": {
+                        "reviews": [{
                             "target_ref": target,
                             "coverage": "PARTIAL",
                             "verdict": "SUPPORTED",
                             "references": [FACT],
-                            "content": "Only the closed state is established.",
-                        },
+                            "reason": "Only the closed state is established.",
+                        }],
                     },
-                )
+                ),
+                WAIT,
             ]
-        return [
-            (
-                "report",
-                {
-                    "request_id": ctx["inbound"][0],
-                    "content": "The state was checked.",
-                    "references": [items[0]["result"]["evaluation_ref"]],
-                },
-            ),
-            WAIT,
-        ]
 
     result, _ = await diagnose(store, monkeypatch, respond)
-    assert result.status is CaseStatus.ABSTAINED and counts[HVA] == 4
+    assert result.status is CaseStatus.ABSTAINED and counts[HVA] == 3
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
-        assert len([e for e in events if e["kind"] == "independent_evaluation"]) == 1
+        assert len(list(formal_reports(tx, CASE))) == 1
         graph = EpistemicState.from_events(CASE, events)
         if explicit_link:
             [edge] = graph.relations

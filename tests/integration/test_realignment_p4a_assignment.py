@@ -13,7 +13,7 @@ from test_runtime_evaluation import (
     diagnose,
 )
 
-from anthill.host.report_authority import evaluation_delivered
+from anthill.host.history import delivered_messages
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
@@ -96,7 +96,7 @@ async def test_interrupted_hva_preserves_claim_before_honest_failure(tmp_path, m
             if e["kind"] == "cognition_committed" and e["payload"]["claims"]
         )
         assert claim["statement"] == "The recorded state was closed."
-        assert not any(e["kind"] == "independent_evaluation" for e in log)
+        assert not any(e.get("outcome") == "REPORTED" and "reviews" in tx.message(CASE, e["message_id"]) for e in log)
         assert not any(e.get("name") == "report" for e in log)
         owner = tx.execution(CASE)[0]
-        assert not evaluation_delivered(tx, CASE, owner, "v:invented")
+        assert "m:invented" not in dict(delivered_messages(tx, CASE, owner))

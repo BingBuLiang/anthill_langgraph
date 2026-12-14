@@ -46,12 +46,8 @@ from anthill.host.scope import initialize_scope
 from anthill.host.read_coordinator import commit_observation
 from anthill.host.report_authority import (
     GENERAL,
-    EvaluateIndependently,
-    evaluation_delivered,
-    evaluation_for,
-    evaluations,
+    validate_report,
     formal_request,
-    record_evaluation,
     resolve_target,
 )
 from anthill.host.resources import BudgetResource
@@ -137,20 +133,6 @@ def runtime_hooks(
     def resolve(tx, case_id, actor, ref):
         if candidate := candidate_for(tx, case_id, ref):
             return ref if candidate["actor"] == actor else None
-        if evaluation := evaluation_for(tx, case_id, ref):
-            if evaluation["actor"] == actor or evaluation_delivered(tx, case_id, actor, ref):
-                return ref
-            # While composing the first wire, admit only an evaluation already
-            # attached to an actual REPORT addressed to this instance.
-            for _, event in tx.pending(case_id, actor):
-                if "message_id" not in event:
-                    continue
-                message = tx.message(case_id, event["message_id"])
-                if (message["primitive"] == "REPORT" and ref in message["references"]
-                        and message["sender"] == evaluation["actor"]
-                        and message["request_id"] == evaluation["request_id"]):
-                    return ref
-            return None
         if target := resolve_target(tx, case_id, ref):
             if target in material_delivered(tx, case_id, actor):
                 return target
@@ -205,9 +187,6 @@ def runtime_hooks(
             return target in registered
         if op == "disclose":
             ref = target[1]
-            if evaluation := evaluation_for(tx, case_id, ref):
-                return (evaluation["actor"] == actor
-                        or evaluation_delivered(tx, case_id, actor, ref))
             if ref.startswith(("ev:", "span:")):
                 return ref in material_delivered(tx, case_id, actor) and material(tx, case_id, ref) == ref
             if ref.startswith("topology:"):
@@ -245,7 +224,14 @@ def runtime_hooks(
                 return material(tx, case_id, ref)
             return resolve(tx, case_id, actor, ref)
 
-        visible = visible_message(message, pin)
+        visible = visible_message(
+            message, pin, citation=lambda ref: resolve(tx, case_id, message["sender"], ref),
+        )
+        if "reviews" in visible:
+            received = material_delivered(tx, case_id, actor)
+            for item in visible["reviews"]:
+                if indirect := source_only_refs(item["references"], received):
+                    item["source_only_refs"] = indirect
         if any(ref.startswith(("ev:", "span:")) for ref in visible["references"]):
             received = material_delivered(tx, case_id, actor)
             if indirect := source_only_refs(visible["references"], received):
@@ -274,6 +260,7 @@ def runtime_hooks(
         messages, replayed, material_refs = [], {}, set()
         # Only complete bodies emitted into this very request justify a shorter result.
         visible_bodies = {}
+        visible_reports = {}
         actions = {(e["turn"], e["ordinal"]): e for _, batch in history for e in batch}
         for entry in read(tx, case_id, actor, kinds=("delivery", "response")):
             if entry["kind"] == "delivery":
@@ -283,6 +270,8 @@ def runtime_hooks(
                         received.append({"system": item})
                     elif visible := historical_message(tx, case_id, actor, item):
                         received.append({"message": visible})
+                        if "reviews" in visible:
+                            visible_reports[visible["message_id"]] = visible
                 if received:
                     content = dumps({"historical_events": received}, ensure_ascii=False)
                     messages.append({"role": "user", "content": content})
@@ -326,6 +315,8 @@ def runtime_hooks(
                         msg = recalled_message(tx, case_id, actor, ref)
                         if msg is None:
                             value = {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
+                        elif visible_reports.get(ref) == msg:
+                            value = {**value, "result": {**value["result"], "in_historical_events": True}}
                         else:
                             value = {**value, "result": {**value["result"], "messages": [msg]}}
                     if safe:
@@ -370,32 +361,6 @@ def runtime_hooks(
         )
         refs.update(history_refs)
         output["source_revision"] = _source_revision(tx, case_id)
-        _, limits = tx.execution(case_id)
-        pending = tx.pending(case_id, actor)[:limits.get("inbox_capacity")]
-        current_reports = {
-            (ref, message["sender"], message["request_id"])
-            for _, event in pending if "message_id" in event
-            for message in (tx.message(case_id, event["message_id"]),)
-            if message["primitive"] == "REPORT"
-            and authorize(tx, case_id, actor, "receive", message["sender"])
-            for ref in message["references"] if ref.startswith("v:")
-        }
-        visible_claims = {row["version_ref"] for row in output.get("cognition", {}).get("nodes", ())
-                          if row.get("kind") == "claim"}
-        output["evaluations"] = []
-        for row in evaluations(tx, case_id):
-            ref = row["ref"]
-            linked = (ref, row["actor"], row["request_id"]) in current_reports
-            if (row["actor"] != actor and not linked
-                    and not evaluation_delivered(tx, case_id, actor, ref)):
-                continue
-            evaluation = row["evaluation"]
-            references = [pin for pin in evaluation["references"]
-                          if pin in visible_claims or material(tx, case_id, pin) == pin]
-            output["evaluations"].append({
-                "ref": ref, **evaluation, "references": references,
-                **({"references_withheld": True} if references != evaluation["references"] else {}),
-            })
         if tx.instances(case_id)[actor]["capability"] == GENERAL:
             graph_pins = {node["version_ref"] for node in output.get("cognition", {}).get("nodes", ())
                           if node.get("kind") == "hypothesis"}
@@ -445,13 +410,9 @@ def runtime_hooks(
                 refs.update(topology_pins[key] for key in topology_rows(result) if key in topology_pins)
             if event["name"] in {"propose_hypotheses", "revise_hypothesis", "submit_claims"} and isinstance(result, dict):
                 refs.update(pin for key in ("claims", "hypotheses") for pin in result.get(key, ()))
-        # Source citations explain provenance. Seeing one in the graph or an evaluation
+        # Source citations explain provenance. Seeing one in the graph or a report
         # does not grant a new receipt for its underlying text.
         received = material_delivered(tx, case_id, actor) | refs
-        for evaluation in output["evaluations"]:
-            indirect = source_only_refs(evaluation["references"], received)
-            if indirect:
-                evaluation["source_only_refs"] = indirect
         for node in output.get("cognition", {}).get("nodes", ()):
             if node.get("kind") == "evidence" and node.get("ref") not in received:
                 node["source_only"] = True
@@ -468,12 +429,13 @@ def runtime_hooks(
         return commit_cognition(tx,case_id,actor,proposal,material=material,
                                 topology_basis=lambda: snapshot(tx,case_id)[3].citation_basis())
 
-    def evaluate_independently(tx, case_id, actor, call):
-        _require_current_basis(tx, case_id, actor, topology=False)
-        return {"evaluation_ref": record_evaluation(
-            tx, case_id, actor, call.request_id, call.evaluation, resolve=resolve,
+    def report(tx, case_id, actor, request, args, *, resolve):
+        if "reviews" in args:
+            _require_current_basis(tx, case_id, actor, topology=False)
+        return validate_report(
+            tx, case_id, actor, request, args, resolve=resolve,
             topology_basis=lambda: snapshot(tx, case_id)[3].citation_basis(),
-        )}
+        )
 
     def inspect(tx, case_id, actor, args):
         ref = args["ref"]
@@ -1076,11 +1038,6 @@ def runtime_hooks(
             "submit_claims", SubmitClaims, write_cognition,
             "Record claims or relations and the delivered sources that support them.",
         )),
-        ("evaluate_independently", _tool(
-            "evaluate_independently", EvaluateIndependently, evaluate_independently,
-            "Evaluate one exact Hypothesis or Claim version from a delivered verification REQUEST. "
-            "Bind it to request_id and cite the returned evaluation_ref in the REPORT for that request.",
-        )),
         ("propose_result", _tool(
             "propose_result", TerminalAction, submit_result,
             "Submit one supported RCA per CONCLUDE or an explicit PARTIAL or ABSTAIN. Cite delivered sources. Saving returns a Result ID and does not close the Case. "
@@ -1119,7 +1076,7 @@ def runtime_hooks(
             "Read authorized CLI output. status describes collection. cli_status COMMAND_ERROR or EMPTY_OUTPUT leaves the requested state unknown. OUTPUT_PRESENT only means text is available.", external=True,
         )),
     ])
-    return {"tools": tools, "authorize": authorize, "resolve": resolve, "project": project}
+    return {"validate_report": report, "tools": tools, "authorize": authorize, "resolve": resolve, "project": project}
 
 
 def _named(name, schema, callback, description):
@@ -1168,11 +1125,18 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
                 or time() >= limits["deadline"]
                 or not authorize(tx, case_id, actor, "invoke", rows[actor]["capability"])):
             raise PermissionDenied("MODEL_INPUT_INACTIVE")
-        pending = {sequence for sequence, _ in tx.pending(case_id, actor)}
+        pending = dict(tx.pending(case_id, actor))
         for item in context["events"]:
             if item["sequence"] not in pending:
                 raise PermissionDenied("MODEL_INPUT_CHANGED")
             if message := item.get("message"):
+                stored = tx.message(case_id, pending[item["sequence"]]["message_id"])
+                if "reviews" in stored or "reviews" in message:
+                    expected = visible_message(
+                        stored, lambda ref, sender=stored["sender"]: resolve(tx, case_id, sender, ref)
+                    )
+                    if expected != message:
+                        raise PermissionDenied("MODEL_INPUT_REPORT_CHANGED")
                 if not authorize(tx, case_id, actor, "receive", message["sender"]):
                     raise PermissionDenied("MODEL_INPUT_POLICY_CHANGED")
                 if any(resolve(tx, case_id, actor, ref) != ref for ref in message["references"]):
@@ -1187,7 +1151,6 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
                     raise PermissionDenied("MODEL_INPUT_SEARCH_SOURCE_CHANGED")
         pins = context["workbench"].get("material_refs", ())
         topology_pins = {pin for pin in pins if pin.startswith("topology:")}
-        sent_evaluations = context["workbench"].get("evaluations", ())
         catalogs = [row for row in context["workbench"].get("feedback", ())
                     if row["name"] == "list_commands" and "result" in row]
         history = context["workbench"].get("native_history")
@@ -1198,7 +1161,7 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
                     if row["name"] in {"restore_evidence", "read_cli"} and "text" in row.get("result", {})]
         diagnostic_keys = {"diagnostic_hypotheses", "current_result_ref", "diagnostic_coverage", "submitted_results"}
         diagnostic = {key: context["workbench"][key] for key in diagnostic_keys if key in context["workbench"]}
-        if topology_pins or sent_evaluations or catalogs or history or queries or restored or windows or diagnostic:
+        if topology_pins or catalogs or history or queries or restored or windows or diagnostic:
             current = project(tx, case_id, actor, tx.history(case_id, actor)) if project else {}
             if (windows and current.get("evidence_working_set") != windows
                     or any(row not in current.get("feedback", ()) for row in restored)):
@@ -1213,9 +1176,6 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
                 raise PermissionDenied("REPLAY_CATALOG_AUTHORITY_CHANGED")
             if not topology_pins <= set(current.get("material_refs", ())):
                 raise PermissionDenied("MODEL_INPUT_TOPOLOGY_CHANGED")
-            indexed = {row["ref"]: row for row in current.get("evaluations", ())}
-            if any(indexed.get(row["ref"]) != row for row in sent_evaluations):
-                raise PermissionDenied("MODEL_INPUT_EVALUATION_AUTHORITY_CHANGED")
         for pin in pins:
             if pin.startswith(("ev:", "span:")):
                 try:

@@ -15,6 +15,7 @@ from test_runtime_evaluation import (
     proposal,
 )
 
+from anthill.host.report_authority import formal_reports
 from anthill.case.records import CaseStatus
 from anthill.host.resources import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
@@ -25,7 +26,7 @@ from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLit
     [
         "commit_failed",
         "forged_citation",
-        "status_without_evaluation",
+        "status_without_review",
         "wrong_target",
         "claim_without_evidence",
         "unsupported_basis",
@@ -83,9 +84,9 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                     WAIT,
                 ]
             if n == 3:
-                assert ctx["events"][0]["message"]["references"] == [reference]
-                [item] = ctx["workbench"]["evaluations"]
-                assert item["ref"] == reference and item["target_ref"] == target
+                reference = ctx["events"][0]["message"]["message_id"]
+                [item] = ctx["events"][0]["message"]["reviews"]
+                assert item["target_ref"] == target
                 return [proposal(target, [reference])]
             if n == 4:
                 return [
@@ -106,51 +107,36 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 "coverage": "FULL_MECHANISM",
                 "verdict": "SUPPORTED",
                 "references": [FACT],
-                "content": "The closed state explains this symptom.",
+                "reason": "The closed state explains this symptom.",
             }
             def assess(**overrides):
-                return {"request_id": ctx["inbound"][0], "evaluation": evaluate | overrides}
+                return {"request_id": ctx["inbound"][0], "reviews": [evaluate | overrides]}
 
             reject = {
                 "forged_citation": (
                     "report",
-                    {"request_id": ctx["inbound"][0], "content": "Forged.", "references": ["v:no"]},
+                    {"request_id": ctx["inbound"][0], "content": "Forged.", "references": ["m:no"]},
                 ),
-                "status_without_evaluation": (
+                "status_without_review": (
                     "report",
                     {"request_id": ctx["inbound"][0], "content": "SUPPORTED"},
                 ),
-                "wrong_target": ("evaluate_independently", assess(target_ref="hyp:no@1")),
+                "wrong_target": ("report", assess(target_ref="hyp:no@1")),
                 "claim_without_evidence": (
-                    "evaluate_independently",
+                    "report",
                     assess(references=["claim:unknown@1"]),
                 ),
-                "unsupported_basis": ("evaluate_independently", assess(references=[])),
+                "unsupported_basis": ("report", assess(references=[])),
                 "metadata_spoof": (
-                    "evaluate_independently",
+                    "report",
                     assess(request_id=ctx["inbound"][0]),
                 ),
                 "unversioned_target": (
-                    "evaluate_independently",
+                    "report",
                     assess(target_ref=target.split("@")[0]),
                 ),
             }.get(scenario)
-            return ([reject] if reject else []) + [("evaluate_independently", assess())]
-        if n == 3:
-            if scenario != "commit_failed":
-                assert feedback[0]["outcome"] == "REJECTED", feedback
-            reference = feedback[-1]["result"]["evaluation_ref"]
-            return [
-                (
-                    "report",
-                    {
-                        "request_id": ctx["inbound"][0],
-                        "content": "Reviewed.",
-                        "references": [reference],
-                    },
-                ),
-                WAIT,
-            ]
+            return ([reject] if reject else []) + [("report", assess()), WAIT]
         raise AssertionError(feedback)
 
     if scenario == "commit_failed":
@@ -161,10 +147,12 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             assert tx.get(CASE).status == CaseStatus.RUNNING
             assert len(tx.relations(CASE)) == 1
             assert not [e for e in tx.diagnosis_events(CASE) if e["kind"] == "closed"]
-            assert (
-                len([e for e in tx.diagnosis_events(CASE) if e["kind"] == "independent_evaluation"])
-                == 1
-            )
+            assert not list(formal_reports(tx, CASE))
+            assert not tx.pending(CASE, GDA)
+        import sqlite3
+
+        with sqlite3.connect(store.path.as_uri() + "?mode=ro", uri=True) as db:
+            assert not db.execute("SELECT 1 FROM messages WHERE primitive='REPORT'").fetchone()
         return
     result, wires = await diagnose(store, monkeypatch, respond)
     assert result.status == CaseStatus.COMPLETED
@@ -172,7 +160,8 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
         assert len([e for e in log if e["kind"] == "closed"]) == 1
-        assert [r["ref"] for r in log if r["kind"] == "independent_evaluation"] == [reference]
+        assert [r["message_id"] for r in formal_reports(tx, CASE)] == [reference]
+        assert any(e.get("name") == "report" and e["outcome"] == "REJECTED" for e in log)
         assert tx.budget(CASE)[1].used[BudgetResource.LLM_CALL] == len(wires)
 
 
@@ -219,7 +208,7 @@ async def test_accepted_open_goal_with_no_read_budget_is_blocked_without_handoff
     assert result.diagnosis_result is None
     with store.transaction(write=False) as tx:
         assert not tx.handoff_count(CASE)
-        assert not any(e["kind"] == "independent_evaluation" for e in tx.diagnosis_events(CASE))
+        assert not any(e.get("outcome") == "REPORTED" and "reviews" in tx.message(CASE, e["message_id"]) for e in tx.diagnosis_events(CASE))
         assert tx.budget(CASE)[1].used.get(BudgetResource.EVIDENCE_ACCESS, 0) == 0
 
 

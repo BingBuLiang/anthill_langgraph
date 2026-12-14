@@ -10,7 +10,7 @@ from test_runtime_p2a import ABSTAIN, PROPOSE, finish
 
 from anthill.host.resources import BudgetResource as Budget
 from anthill.case.records import CaseStatus
-from anthill.host.report_authority import evaluation_delivered
+from anthill.host.history import delivered_messages
 from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
@@ -136,7 +136,7 @@ async def test_finite_raw_authority_preserves_review_without_forging_support(
                 ]
             if n == 4:
                 if raw_quota == 2 * SIZE:
-                    assert ctx["events"][0]["message"]["references"] == [reference]
+                    reference = ctx["events"][0]["message"]["message_id"]
                 else:
                     assert "message" not in ctx["events"][0]
                 return [ABSTAIN]
@@ -149,24 +149,20 @@ async def test_finite_raw_authority_preserves_review_without_forging_support(
         if n == 2:
             return [
                 (
-                    "evaluate_independently",
+                    "report",
                     {
                         "request_id": ctx["inbound"][0],
-                        "evaluation": {
+                        "reviews": [{
                             "target_ref": target,
                             "verdict": "SUPPORTED",
                             "coverage": "PARTIAL",
                             "references": [items[0]["result"]["material_ref"]],
-                            "content": "The sample confirms the local record count only.",
-                        },
+                            "reason": "The sample confirms the local record count only.",
+                        }],
                     },
-                )
+                ),
+                WAIT,
             ]
-        reference = items[0]["result"]["evaluation_ref"]
-        return [("report", {
-            "request_id": ctx["inbound"][0],
-            "content": "Review complete.", "references": [reference],
-        }), WAIT]
 
     result, _ = await recorded(
         store,
@@ -182,7 +178,7 @@ async def test_finite_raw_authority_preserves_review_without_forging_support(
     with store.transaction(write=False) as tx:
         owner = tx.execution(CASE)[0]
         if raw_quota == 2 * SIZE:
-            assert evaluation_delivered(tx, CASE, owner, reference)
+            assert (reference in dict(delivered_messages(tx, CASE, owner)))
         else:
             assert not any(e.get("name") == "report" for e in tx.diagnosis_events(CASE))
         ledger = tx.budget(CASE)[1]

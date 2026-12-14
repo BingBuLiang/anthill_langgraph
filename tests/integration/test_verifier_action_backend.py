@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.host.report_authority import IndependentEvaluation
+from anthill.host.native_tools import communication_tools
 from anthill.evidence.epochs import ContextEpochs
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.executor import runtime_hooks
@@ -135,16 +135,16 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     tools = runtime_hooks(
         roles=roles, read_gateway=None, capabilities=CapabilityRegistry(()), epochs=ContextEpochs(),
     )["tools"]
-    declaration = tools["evaluate_independently"][0]
+    declaration = next(t for t in communication_tools() if t["function"]["name"] == "report")
     definition = roles.get("diagnosis.verifier")
     trace = Trace()
     requests = []
     proposal = {
         "request_id": "m:request",
-        "evaluation": {
+        "reviews": [{
             "target_ref": "h1@1", "coverage": "PARTIAL", "verdict": status,
-            "references": ["E12"], "content": "The local proposition is independently examined.",
-        },
+            "references": ["E12"], "reason": "The local proposition is independently examined.",
+        }],
     }
 
     async def mock(request):
@@ -154,7 +154,7 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
             "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
                 "role": "assistant", "tool_calls": [{
                     "id": "one-review", "type": "function",
-                    "function": {"name": "evaluate_independently", "arguments": json.dumps(proposal)},
+                    "function": {"name": "report", "arguments": json.dumps(proposal)},
                 }],
             }}],
         })
@@ -170,16 +170,15 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     [call] = native_actions(response, finish)
     _, parsed = native_action(call, tools)
     assert parsed["request_id"] == proposal["request_id"]
-    assert IndependentEvaluation.model_validate(parsed["evaluation"]).verdict == status
+    assert parsed["reviews"][0]["verdict"] == status
     [wire] = requests
     [schema] = [item["function"]["parameters"] for item in wire["tools"]]
-    assert set(schema["properties"]) == set(schema["required"]) == {"request_id", "evaluation"}
+    assert set(schema["properties"]) == {"request_id", "reviews", "content", "references"}
+    assert schema["required"] == ["request_id"]
     assert schema["additionalProperties"] is False
-    nested = schema["properties"]["evaluation"]
-    if "$ref" in nested:
-        nested = schema["$defs"][nested["$ref"].removeprefix("#/$defs/")]
+    nested = schema["properties"]["reviews"]["items"]
     assert set(nested["properties"]) == set(nested["required"]) == {
-        "target_ref", "coverage", "verdict", "references", "content",
+        "target_ref", "coverage", "verdict", "references", "reason",
     }
     assert nested["additionalProperties"] is False
     assert set(nested["properties"]["verdict"]["enum"]) == {

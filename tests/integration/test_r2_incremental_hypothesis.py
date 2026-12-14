@@ -33,6 +33,9 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
     refs = {}
 
     def respond(ctx):
+        for event in ctx["events"]:
+            if "reviews" in event.get("message", {}):
+                refs["report"] = event["message"]["message_id"]
         cap = ctx["capability"]
         counts[cap] += 1
         n = counts[cap]
@@ -67,23 +70,20 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
                 claim = feedback[0]["result"]["claims"][0]
                 return [
                     (
-                        "evaluate_independently",
+                        "report",
                         {
                             "request_id": ctx["inbound"][0],
-                            "evaluation": {
+                            "reviews": [{
                                 "target_ref": refs["target"],
                                 "coverage": "PARTIAL",
                                 "verdict": "PROVISIONAL",
                                 "references": [claim],
-                                "content": "The local state was closed; cause unproven.",
-                            },
+                                "reason": "The local state was closed; cause unproven.",
+                            }],
                         },
-                    )
+                    ),
+                    WAIT,
                 ]
-            refs["evaluation"] = feedback[0]["result"]["evaluation_ref"]
-            return [
-                ("report", {"request_id": ctx["inbound"][0], "content": "Preliminary check.", "references": [refs["evaluation"]]}), WAIT
-            ]
         if n == 1:
             append_observation(store)
             return [
@@ -122,7 +122,7 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
                         "kind": "PARTIAL",
                         "summary": "Independent investigation corroborates a local premise.",
                         "hypotheses": [refs["target"]],
-                        "evaluations": [refs["evaluation"]],
+                        "reports": {refs["target"]: [refs["report"]]},
                         "unresolved": ["Independent evidence of the full mechanism."],
                     },
                 )

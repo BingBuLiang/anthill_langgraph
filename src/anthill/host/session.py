@@ -25,7 +25,10 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
             message = tx.message(case_id, event["message_id"])
             if not authorize(tx, case_id, actor, "receive", message["sender"]):
                 raise ContractViolation("POLICY_DENIED")
-            message = visible_message(message, lambda ref: resolve(tx, case_id, actor, ref))
+            message = visible_message(
+                message, lambda ref: resolve(tx, case_id, actor, ref),
+                citation=lambda ref, sender=message["sender"]: resolve(tx, case_id, sender, ref),
+            )
             events.append({"sequence": sequence, "message": message})
         else:
             events.append({"sequence": sequence, "system": event})
@@ -58,6 +61,9 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
         for item in events:
             if message := item.get("message"):
                 indirect = source_only_refs(message["references"], received)
+                for review in message.get("reviews", ()):
+                    indirect.extend(source_only_refs(review["references"], received))
+                indirect = list(dict.fromkeys(indirect))
                 if indirect:
                     item["source_only_refs"] = indirect
     if source := context["workbench"].get("source_revision"):

@@ -204,7 +204,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
             {
                 "hypothesis": "hyp:test@1",
                 "anchors": [anchor.model_dump()],
-                "evaluations": ["v:independent"],
+                "reports": ["m:independent"],
             }
         ],
         "explained_symptoms": [
@@ -221,7 +221,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
     }
 
     def admit(action):
-        # Actual independent evaluation and receipt are tested separately through SDK.
+        # Actual independent report and receipt are tested separately through SDK.
         with store.transaction(write=False) as tx:
 
             def assemble(proposal, chosen, anchors, bindings, basis):
@@ -252,8 +252,8 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
                 sources=lambda: response_sources(
                     tx, case.case_id, actor, EPOCHS, state, lambda *_: None
                 ),
-                require_evaluations=lambda *_: None,
-                bind_evaluation=lambda *_: None,
+                require_reports=lambda *_: None,
+                bind_report=lambda *_: None,
                 check_output=scoring_line,
                 assemble=assemble,
             )
@@ -276,7 +276,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
     different_source = anchor.model_copy(update={"evidence": binding.evidence_id})
     selected = {
         "hypothesis": "hyp:test@1",
-        "evaluations": ["v:independent"],
+        "reports": ["m:independent"],
         "anchors": [different_source.model_dump()],
     }
     anchored, issue = admit(payload | {"selected": [selected]})

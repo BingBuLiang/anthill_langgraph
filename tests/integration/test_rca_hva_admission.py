@@ -15,8 +15,9 @@ from test_runtime_evaluation import (
     proposal,
 )
 
+from anthill.host.report_authority import formal_reports
 from anthill.case.records import CaseStatus
-from anthill.host.report_authority import evaluation_delivered
+from anthill.host.history import delivered_messages
 from anthill.host.resources import BudgetResource
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -37,6 +38,16 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
             "content": content,
             "references": [target],
         }
+    if mode == "recipient_denied":
+        from anthill.infrastructure.storage.sqlite_store import DomainTransaction
+        pending = DomainTransaction.pending
+
+        def hold_first(self, case_id, actor):
+            rows = pending(self, case_id, actor)
+            return [(seq,e) for seq,e in rows if not (actor==GDA and requests and
+                    e.get("outcome")=="REPORTED" and e.get("request_id")==requests[0])]
+        monkeypatch.setattr(DomainTransaction, "pending", hold_first)
+
 
     def respond(ctx):
         actor = ctx["capability"]
@@ -69,12 +80,15 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
                 subjects.extend(feedback[0]["result"]["hypotheses"])
                 return [request(subjects[0]), WAIT]
             if n == 3:
+                with store.transaction(write=False) as tx:
+                    reports.append(next(formal_reports(tx, CASE))["message_id"])
                 assert len(reports) == 1
                 if mode == "recipient_denied":
-                    # The first REQUEST remains open after INFORM.
+                    assert ctx["events"][0]["message"]["primitive"] == "INFORM"
                     return [request(subjects[-1], "Check the other source."), WAIT]
                 return [request(subjects[-1]), WAIT]
             if n == 4:
+                reports.append(ctx["events"][0]["message"]["message_id"])
                 assert len(reports) == 2
                 if mode == "source_invalidated":
                     with store.transaction() as tx:
@@ -104,7 +118,7 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
                 ]
             return [WAIT]
         assert ctx["capability"] == HVA
-        if n in {1, 4}:
+        if n in {1, 3}:
             [request_message] = [
                 item["message"]
                 for item in ctx["events"]
@@ -116,7 +130,7 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
         index = len(requests) - 1
         fact = SECOND if index == 0 else FACT
         target = subjects[0 if conflict else index]
-        stage = (n - 1) % 3 + 1
+        stage = (n - 1) % 2 + 1
         current = requests[-1]
         if stage == 1:
             return [("inspect_evidence", {"ref": fact})]
@@ -132,53 +146,34 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
                     else "SUPPORTED"
                 ),
                 "references": [fact],
-                "content": PRIVATE_COUNTER if conflict and not index else "This record is closed.",
+                "reason": PRIVATE_COUNTER if conflict and not index else "This record is closed.",
             }
             calls = []
             if index and mode == "attempt_override":
                 calls.append(
-                    ("evaluate_independently", {
+                    ("report", {
                         "request_id": current,
-                        "evaluation": {**review, "reviewed_report_refs": [reports[0]]},
+                        "reviews": [{**review, "reviewed_report_refs": [reports[0]]}],
                     })
                 )
             if index and mode == "forged_producer":
-                calls.append(("evaluate_independently", {
-                    "request_id": current, "evaluation": {**review, "actor": GDA},
+                calls.append(("report", {
+                    "request_id": current, "reviews": [{**review, "actor": GDA}],
                 }))
             if index and mode == "ungrounded_then_corrected":
-                calls.append(("evaluate_independently", {
-                    "request_id": current, "evaluation": {**review, "references": []},
+                calls.append(("report", {
+                    "request_id": current, "reviews": [{**review, "references": []}],
                 }))
             if index and mode == "unknown_then_corrected":
                 calls.append(
                     (
                         "report",
-                        {"request_id": current, "content": "Review", "references": ["v:unknown"]},
+                        {"request_id": current, "content": "Review", "references": ["m:unknown"]},
                     )
                 )
-            return [
-                *calls, ("evaluate_independently", {"request_id": current, "evaluation": review}),
-            ]
-        if stage == 3:
-            if len(feedback) == 2:
-                assert feedback[0]["outcome"] == "REJECTED", feedback
-            assert feedback[-1]["outcome"] == "EXECUTED", feedback
-            ref = feedback[-1]["result"]["evaluation_ref"]
-            reports.append(ref)
-            if mode == "recipient_denied" and not index:
-                return [("inform", {"receiver": GDA, "content": "In progress."}), WAIT]
-            return [
-                (
-                    "report",
-                    {
-                        "request_id": current,
-                        "references": [ref],
-                        "content": "See the cited evaluation.",
-                    },
-                ),
-                WAIT,
-            ]
+            if mode=="recipient_denied" and not index:
+                calls.append(("inform", {"receiver":GDA, "content":"Investigation update."}))
+            return [*calls, ("report", {"request_id":current,"reviews":[review]}),WAIT]
         raise AssertionError(feedback)
 
     result, wires = await diagnose(store, monkeypatch, respond)
@@ -190,16 +185,18 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
         ledger = tx.budget(CASE)[1]
         assert ledger.used[BudgetResource.LLM_CALL] == len(wires)
         assert not ledger.reservations
-        reviews = [e for e in log if e["kind"] == "independent_evaluation"]
+        if mode in {"attempt_override", "forged_producer", "unknown_then_corrected", "ungrounded_then_corrected"}:
+            assert any(e.get("name") == "report" and e["actor"] == HVA and e["outcome"] == "REJECTED" for e in log)
+        reviews = list(formal_reports(tx, CASE))
         assert [row["request_id"] for row in reviews] == requests and len(set(requests)) == 2
-        assert {row["actor"] for row in reviews} == {HVA}
-        assert [row["ref"] for row in reviews] == reports
+        assert {row["sender"] for row in reviews} == {HVA}
+        assert [row["message_id"] for row in reviews] == reports
         assert all(
-            row["evaluation"]["references"][0].split("@")[0] == fact
+            row["reviews"][0]["references"][0].split("@")[0] == fact
             for row, fact in zip(reviews, (SECOND, FACT), strict=True)
         )
-        assert evaluation_delivered(tx, CASE, owner, reports[0]) == (mode != "recipient_denied")
-        assert evaluation_delivered(tx, CASE, owner, reports[1])
+        assert (reports[0] in dict(delivered_messages(tx, CASE, owner))) == (mode != "recipient_denied")
+        assert (reports[1] in dict(delivered_messages(tx, CASE, owner)))
         assert not tx.relations(CASE)
         [finish, *_] = [e for e in log if e["kind"] == "action" and (
             e["name"] == "finish" or e["name"] == "propose_result" and e["outcome"] == "REJECTED"
@@ -223,7 +220,7 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
         "ungrounded_then_corrected",
     ],
 )
-async def test_rca_checks_each_selected_mechanism_with_confirmed_evaluations(
+async def test_rca_checks_each_selected_mechanism_with_confirmed_reports(
     tmp_path,
     monkeypatch,
     second_outcome,
@@ -231,8 +228,8 @@ async def test_rca_checks_each_selected_mechanism_with_confirmed_evaluations(
     result, finish, _, reviews = await run_pair(tmp_path, monkeypatch, mode=second_outcome)
     if second_outcome in {"SUPPORTED", "ungrounded_then_corrected"}:
         assert result.status == CaseStatus.COMPLETED
-        assert tuple(r["ref"] for r in reviews) == result.diagnosis_result.proposal.evaluation_refs
-        assert len(result.diagnosis_result.proposal.evaluations_by_hypothesis) == 2
+        assert tuple(r["message_id"] for r in reviews) == result.diagnosis_result.proposal.report_refs
+        assert len(result.diagnosis_result.proposal.reports_by_target) == 2
         assert finish["outcome"] == "ACCEPTED"
     else:
         assert result.status == CaseStatus.STOPPED and not result.diagnosis_result

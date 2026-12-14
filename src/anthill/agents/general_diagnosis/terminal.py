@@ -12,15 +12,15 @@ from anthill.case.result_contract import (
 from anthill.reasoning.records import Text
 
 DirectBasisRef = Annotated[Text, Field(pattern="^(E[1-9][0-9]*$|ev:|span:|claim:)")]
-EvaluationRef = Annotated[Text, Field(pattern="^v:")]
+ReportRef = Annotated[Text, Field(pattern="^m:")]
 
 
 class SelectedMechanism(StrictModel):
     hypothesis: HypothesisRef = Field(description="Current, delivered Hypothesis version_ref.")
-    evaluations: tuple[EvaluationRef, ...] = Field(
+    reports: tuple[ReportRef, ...] = Field(
         min_length=1,
         max_length=16,
-        description="Independent evaluation references already confirmed delivered through REPORT.",
+        description="Delivered formal REPORT message IDs (m:) for this exact hypothesis version.",
     )
     anchors: tuple[ResponseAnchor, ...] = Field(min_length=1)
 
@@ -36,7 +36,7 @@ class ConcludeAction(StrictModel):
     basis: tuple[DirectBasisRef, ...] = Field(
         min_length=1,
         max_length=32,
-        description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID. Cite independent evaluations in selected[].evaluations.",
+        description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID. Cite independent reports in selected[].reports.",
     )
     explained_symptoms: tuple[SymptomExplanation, ...] = Field(
         min_length=1,
@@ -73,10 +73,9 @@ class PartialAction(StrictModel):
         description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID.",
     )
     hypotheses: tuple[HypothesisRef, ...] = Field(default=(), max_length=16)
-    evaluations: tuple[EvaluationRef, ...] = Field(
-        default=(),
-        max_length=16,
-        description="Delivered independent evaluations explicitly adopted.",
+    reports: dict[str, tuple[ReportRef, ...]] = Field(
+        default_factory=dict,
+        description="Map each exact Hypothesis or Claim version to the delivered REPORT message IDs adopted.",
     )
     unresolved: tuple[Text, ...] = Field(min_length=1, max_length=16)
     limitations: tuple[Text, ...] = Field(default=(), max_length=16)

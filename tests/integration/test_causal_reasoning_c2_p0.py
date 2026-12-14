@@ -5,7 +5,7 @@ from collections import Counter
 import pytest
 
 from anthill.case.records import CaseStatus
-from anthill.host.report_authority import evaluation_delivered
+from anthill.host.history import delivered_messages
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 from test_runtime_evaluation import (
@@ -14,7 +14,7 @@ from test_runtime_evaluation import (
 
 
 @pytest.mark.parametrize("verdict", ["SUPPORTED", "REFUTED", "PROVISIONAL"])
-async def test_inform_then_actual_report_preserves_request_and_blocks_evaluation_guess(
+async def test_inform_then_actual_report_preserves_request_and_blocks_review_guess(
     verdict, tmp_path, monkeypatch,
 ):
     store = SQLiteDomainStore(tmp_path / "state.db")
@@ -23,7 +23,7 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_evaluation
 
     def finish(candidate):
         return "finish", {
-            "content": "The result depends on the actual independent evaluation.",
+            "content": "The result depends on the actual independent review.",
             "references": [candidate],
         }
 
@@ -51,13 +51,13 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_evaluation
                 assert event["message"]["primitive"] == "INFORM"
                 assert not event["message"]["references"]
                 assert context["outbound"]
-                return [proposal(refs["target"], [refs["evaluation"]])]
+                return [proposal(refs["target"], ["m:unconfirmed"])]
             if n == 4:
                 [draft] = feedback
-                assert draft["reason_code"] == "RCA_EVALUATION_NOT_CITED_OR_DELIVERED"
-                assert draft["detail"][0]["field_path"] == "selected[0].evaluations[0]"
+                assert draft["reason_code"] == "RCA_REPORT_NOT_CITED_OR_DELIVERED"
+                assert draft["detail"][0]["field_path"] == "selected[0].reports[0]"
                 assert "result" not in draft
-                # Neither the pending evaluation nor an invented draft can bypass FINISH.
+                # Neither the pending review nor an invented draft can bypass FINISH.
                 return [finish("result:absent"), WAIT]
             if n == 5:
                 assert feedback[0]["outcome"] == "REJECTED"
@@ -69,14 +69,14 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_evaluation
             if n == 6:
                 [event] = context["events"]
                 assert event["message"]["primitive"] == "REPORT"
-                assert event["message"]["references"] == [refs["evaluation"]]
+                refs["report"] = event["message"]["message_id"]
                 assert not context["outbound"]
-                return [proposal(refs["target"], [refs["evaluation"]])]
+                return [proposal(refs["target"], [refs["report"]])]
             if n == 7:
                 [draft] = feedback
                 if verdict != "SUPPORTED":
                     assert draft["reason_code"] == ("RCA_CONTESTED_MECHANISM" if verdict == "REFUTED"
-                                                    else "RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED")
+                                                    else "RCA_INDEPENDENT_HVA_REPORT_REQUIRED")
                     return [WAIT]
                 return [finish(draft["result"]), WAIT]
             return [WAIT]
@@ -87,21 +87,18 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_evaluation
             return [INSPECT]
         if n == 2:
             assert feedback[0]["outcome"] == "EXECUTED"
-            return [("evaluate_independently", {
+            return [("inform", {"receiver": GDA, "content":"Still investigating."}),WAIT]
+        if n == 3:
+            assert refs["request"] in context["inbound"]
+            return [("report", {
                 "request_id": refs["request"],
-                "evaluation": {
+                "reviews": [{
                     "target_ref": refs["target"], "coverage": "FULL_MECHANISM",
                     "verdict": verdict, "references": [FACT],
-                    "content": "Examined the power of a state record to explain the missing operation.",
-                },
-            })]
-        if n == 3:
-            refs["evaluation"] = feedback[0]["result"]["evaluation_ref"]
-            return [("inform", {
-                "receiver": GDA, "content": "The assessment is being considered.",
+                    "reason": "Examined the power of a state record to explain the missing operation.",
+                }],
             }), WAIT]
-        assert refs["request"] in context["inbound"]
-        return [("report", {"request_id": context["inbound"][0], "content": "Assessment complete.", "references": [refs["evaluation"]]}), WAIT]
+        return [WAIT]
 
     result, _ = await diagnose(store, monkeypatch, respond)
     assert result.status is (CaseStatus.COMPLETED if verdict == "SUPPORTED" else CaseStatus.STOPPED)
@@ -112,7 +109,7 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_evaluation
         assert [row["outcome"] for row in finish] == (
             ["REJECTED", "ACCEPTED"] if verdict == "SUPPORTED" else ["REJECTED"]
         )
-        assert evaluation_delivered(tx, CASE, owner, refs["evaluation"])
+        assert (refs["report"] in dict(delivered_messages(tx, CASE, owner)))
         assert not tx.relations(CASE)
         assert all(event.get("outcome") != "CANCELLED" for event in events)
         if verdict != "SUPPORTED":

@@ -139,7 +139,8 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
             assert tools["cancel"]["required"] == ["request_id"]
             assert set(tools["cancel"]["properties"]) == {"request_id"}
             assert not tools["cancel"]["additionalProperties"]
-            assert tools["report"]["required"] == ["request_id", "content"]
+            assert set(tools["report"]["required"]) == {"request_id", "content"}
+            assert "reviews" not in tools["report"]["properties"]
             name = "wait"
         else:
             name = "interpret_task"

@@ -28,7 +28,7 @@ def test_retired_role_tools_cannot_be_called(name):
 
 @pytest.mark.parametrize(("action", "required"), [
     ("request", ("receiver", "content")),
-    ("report", ("request_id", "content")),
+    ("report", ("request_id",)),
     ("inform", ("receiver", "content")),
     ("handoff", ("receiver", "content")),
 ])
@@ -36,7 +36,8 @@ def test_native_primitive_exposes_content_refs_and_only_the_required_address(act
     schema = next(item["function"]["parameters"] for item in communication_tools()
                   if item["function"]["name"] == action)
     assert set(schema["required"]) == set(required)
-    assert set(schema["properties"]) == {*required, "references"}
+    expected = {"request_id", "reviews", "content", "references"} if action == "report" else {*required, "references"}
+    assert set(schema["properties"]) == expected
     assert not schema["additionalProperties"]
 
 

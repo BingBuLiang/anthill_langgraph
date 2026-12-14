@@ -9,12 +9,13 @@ from pathlib import Path
 
 from test_runtime_evaluation import GDA, HVA, WAIT, diagnose, feedback_from_wire, visible_text_from_wire
 
+from anthill.host.report_authority import formal_reports
 from anthill.host.resources import BudgetResource
 from anthill.network.reads import READ_CLI
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.host.policy import HostPolicy
-from anthill.host.report_authority import evaluation_delivered
+from anthill.host.history import delivered_messages
 from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.capabilities import CapabilityRegistry
@@ -67,7 +68,7 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
     wires = []
     calls = []
     refs = []
-    target = evaluation = rib_source = None
+    target = review = rib_source = None
 
     class StaticRecords:
         async def request(self, path, payload=None):
@@ -99,7 +100,7 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
         return "restore_evidence", {"observation_ids": [observation.observation_id]}
 
     def respond(ctx):
-        nonlocal target, evaluation, rib_source
+        nonlocal target, review, rib_source
         role = ctx["capability"]
         counts[role] += 1
         n = counts[role]
@@ -116,7 +117,8 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
                 assert visible_text_from_wire(ctx, wire, refs[-1]) == table
                 return [restore(observations[1])]
             if n == 3:
-                assert not ctx["workbench"]["evaluations"]
+                assert "reports" not in ctx["workbench"]
+                assert "evaluations" not in ctx["workbench"]
                 # The previous CLI read already delivered this exact window.
                 assert items[0]["result"]["status"] == "ALREADY_VISIBLE"
                 refs.append(items[0]["result"]["material_ref"])
@@ -125,29 +127,20 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
                 verdict, reason = assess(table, packet)
                 return [
                     (
-                        "evaluate_independently",
+                        "report",
                         {
                             "request_id": ctx["inbound"][0],
-                            "evaluation": {
+                            "reviews": [{
                                 "target_ref": target,
                                 "coverage": "FULL_MECHANISM",
                                 "verdict": verdict,
-                                "content": reason,
+                                "reason": reason,
                                 "references": refs,
-                            },
+                            }],
                         },
-                    )
+                    ),
+                    WAIT,
                 ]
-            assert items[0]["outcome"] == "EXECUTED", items
-            evaluation = items[0]["result"]["evaluation_ref"]
-            return [
-                (
-                    "report",
-                    {"request_id": ctx["inbound"][0],
-                     "content": "Review of the recorded session.", "references": [evaluation]},
-                ),
-                WAIT,
-            ]
         if n == 1:
             return [
                 read(RIB),
@@ -182,9 +175,9 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
             ]
         if n == 4:
             [report] = ctx["events"]
-            assert report["message"]["references"] == [evaluation]
-            [review] = ctx["workbench"]["evaluations"]
-            assert review["target_ref"] == target and review["ref"] == evaluation
+            review = report["message"]["message_id"]
+            [item] = report["message"]["reviews"]
+            assert item["target_ref"] == target
             return [
                 (
                     "propose_result",
@@ -195,7 +188,7 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
                         "selected": [
                             {
                                 "hypothesis": target,
-                                "evaluations": [evaluation],
+                                "reports": [review],
                                 "anchors": [{
                                     "device": EDGE,
                                     "kind": "NON_CONFIGURATION",
@@ -247,19 +240,19 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
         allow_model_raw_output=True,
         submitted=wires,
     )
-    assert calls == [RIB, MATERIAL] and counts[HVA] == 4
+    assert calls == [RIB, MATERIAL] and counts[HVA] == 3
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         log = tx.diagnosis_events(case_id)
-        [record] = [e for e in log if e["kind"] == "independent_evaluation"]
+        [record] = formal_reports(tx, case_id)
         [request] = [e for e in log if e.get("name") == "request"]
         assert record["request_id"] == request["request_id"]
-        assert record["evaluation"]["target_ref"] == target
-        assert set(refs) <= material_delivered(tx, case_id, record["actor"])
-        assert evaluation_delivered(tx, case_id, tx.execution(case_id)[0], evaluation)
+        assert record["reviews"][0]["target_ref"] == target
+        assert set(refs) <= material_delivered(tx, case_id, record["sender"])
+        assert (review in dict(delivered_messages(tx, case_id, tx.execution(case_id)[0])))
         assert tx.budget(case_id)[1].used[BudgetResource.NETWORK_READ] == 2
         assert tx.get(case_id).diagnosis_result == result.diagnosis_result
         finishes = [e for e in log if e.get("name") == "finish" or (e.get("name") == "propose_result" and e["outcome"] == "REJECTED")]
-        expected = record["evaluation"]["verdict"] == "SUPPORTED"
+        expected = record["reviews"][0]["verdict"] == "SUPPORTED"
         assert [e["outcome"] for e in finishes] == (
             ["ACCEPTED"] if expected else ["REJECTED", "ACCEPTED"]
         ), finishes
@@ -305,20 +298,20 @@ async def test_e0_three_clean_worlds_and_independent_report_references(tmp_path,
                 lambda _table, _sample, value=status, reasons=verdicts: (value, reasons[value]),
                 MECHANISM,
             )
-        assert record["evaluation"]["verdict"] == status
+        assert record["reviews"][0]["verdict"] == status
         assert not any(
             ip_address(CLIENT) in ip_network(x.split()[1])
             for x in TABLE.splitlines()
             if x.startswith("C ")
         )
         contexts = [json.loads(w["messages"][-1]["content"]) for w in wires]
-        assert [ctx["capability"] for ctx in contexts] == [GDA] * 3 + [HVA] * 4 + [GDA] * (
+        assert [ctx["capability"] for ctx in contexts] == [GDA] * 3 + [HVA] * 3 + [GDA] * (
             2 if status == "SUPPORTED" else 3
         )
-        hva_wire, gda_wire = wires[5], wires[7]
+        hva_wire, gda_wire = wires[5], wires[6]
         assert verdicts[status] not in encoded(hva_wire).decode()
-        assert record["ref"] not in encoded(hva_wire).decode()
-        assert record["ref"] in encoded(gda_wire).decode()
+        assert record["message_id"] not in encoded(hva_wire).decode()
+        assert record["message_id"] in encoded(gda_wire).decode()
         [packet_result] = feedback_from_wire(contexts[5], hva_wire)
         visible = json.loads(visible_text_from_wire(
             contexts[5], hva_wire, packet_result["result"]["material_ref"],
@@ -337,7 +330,7 @@ async def test_e0_three_clean_worlds_and_independent_report_references(tmp_path,
                 "world": ("W-A", "W-B", "W-C")[i],
                 "expected": status,
                 "case_id": case_id,
-                "report_ref": record["ref"],
+                "report_ref": record["message_id"],
                 "c1_sha256": sha256(encoded(hva_wire)).hexdigest(),
                 "c2_sha256": sha256(encoded(gda_wire)).hexdigest(),
             },

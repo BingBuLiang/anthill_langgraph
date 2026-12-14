@@ -247,7 +247,7 @@ class DiagnosisDecisionProposal(StrictModel):
     case_revision: int = Field(ge=0)
     evidence_version: Text
     selected_hypotheses: tuple[Text, ...] = ()
-    evaluation_refs: tuple[Text, ...] = ()
+    report_refs: tuple[Text, ...] = ()
     anchors: tuple[FaultAnchor, ...] = ()
     explained_symptoms: tuple[Text, ...] = ()
     relation_refs: tuple[Text, ...] = ()
@@ -259,4 +259,4 @@ class DiagnosisDecisionProposal(StrictModel):
     limitations: tuple[Text, ...] = ()
     symptom_explanations: tuple[SymptomExplanation, ...] = ()
     hypothesis_bindings: tuple[BoundRef, ...] = ()
-    evaluations_by_hypothesis: dict[str, tuple[str, ...]] = {}
+    reports_by_target: dict[str, tuple[str, ...]] = {}

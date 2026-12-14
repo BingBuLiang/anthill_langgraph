@@ -11,7 +11,7 @@ from anthill.case.records import CaseStatus
 from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
 from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
 from anthill.host.policy import HostPolicy
-from anthill.host.report_authority import evaluation_delivered
+from anthill.host.history import delivered_messages
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.reads import ReadRequest
 from anthill.reasoning.graph import EpistemicState
@@ -87,15 +87,12 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
                 pins["hva"] = ctx["inbound"][0]
                 return [INSPECT]
             if n == 2:
-                return [("evaluate_independently", {
-                    "request_id": pins["hva"], "evaluation": {
+                return [("report", {
+                    "request_id": pins["hva"], "reviews": [{
                         "target_ref": pins["hyp"], "coverage": "FULL_MECHANISM", "verdict": "SUPPORTED",
-                        "content": "Closed state prevents the recorded operation.", "references": [FACT],
-                    },
-                })]
-            assert n == 3, feedback
-            pins["review"] = feedback[0]["result"]["evaluation_ref"]
-            return [("report", {"request_id": pins["hva"], "content": "Review complete.", "references": [pins["review"]]}), WAIT]
+                        "reason": "Closed state prevents the recorded operation.", "references": [FACT],
+                    }],
+                }), WAIT]
         assert role == GDA
         if n == 1:
             append_observation(store, epochs={"config_epoch": CFG, "state_epoch": STATE})
@@ -111,7 +108,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
             return [("request", {"receiver": HVA, "content": "Check mechanism.",
                                  "references": [pins["hyp"]]}), WAIT]
         if n == 4:
-            assert ctx["events"][0]["message"]["references"] == [pins["review"]]
+            pins["review"] = ctx["events"][0]["message"]["message_id"]
             return [proposal(pins["hyp"], [pins["review"]])]
         if n == 5:
             assert feedback[0]["outcome"] == "EXECUTED", feedback
@@ -136,7 +133,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
         assert tx.topology_at(CASE, pins["node"]).id == "EXAMPLE interface eth0"
         assert tx.topology(CASE).nodes["EXAMPLE interface eth0"].retracted == withdraw
         assert tx.span(CASE, pins["source"])
-        assert evaluation_delivered(tx, CASE, tx.execution(CASE)[0], pins["review"])
+        assert (pins["review"] in dict(delivered_messages(tx, CASE, tx.execution(CASE)[0])))
         [finish] = [e for e in events if e["kind"] == "action" and e["name"] == "finish"]
         assert tx.get(CASE).diagnosis_result == result.diagnosis_result
         if withdraw:
@@ -145,4 +142,4 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
         else:
             assert finish["outcome"] == "ACCEPTED" and result.status == CaseStatus.COMPLETED
             assert result.diagnosis_result.evidence_ids == (FACT,)
-            assert result.diagnosis_result.proposal.evaluation_refs == (pins["review"],)
+            assert result.diagnosis_result.proposal.report_refs == (pins["review"],)

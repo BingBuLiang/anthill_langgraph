@@ -8,7 +8,7 @@ from re import fullmatch
 
 from pydantic_core import to_json
 
-from anthill.communication.messages import PARAMETERS, validate_action
+from anthill.communication.messages import PARAMETERS, FORMAL_REPORT, validate_action
 from anthill.evidence.material_names import CaseReferences, map_material_refs, short_name
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.validation import schema_issue
@@ -329,9 +329,17 @@ def tool_result(call_id: str, result: dict) -> dict:
     return {"role": "tool", "tool_call_id": call_id, "content": to_json(result).decode()}
 
 
-def communication_tools() -> list[dict]:
+def communication_tools(*, capability=None) -> list[dict]:
     """Communication schemas. FINISH requires explicit Result references."""
+    from anthill.host.report_authority import VERIFIER
+
+    formal = capability in (None, VERIFIER)
+
     def parameter(name, key):
+        if key == "reviews":
+            schema = FORMAL_REPORT.json_schema()
+            return {"type": "array", "minItems": 1,
+                    "items": {**schema["$defs"]["ReviewFields"], "additionalProperties": False}}
         if key != "references":
             return {"type": "string"}
         if name == "finish":
@@ -343,21 +351,24 @@ def communication_tools() -> list[dict]:
 
     descriptions = {
         "finish": (
-            "After coverage feedback select saved Result IDs only. Host rechecks evaluations. "
-            "To revise evaluations, basis or anchors, use propose_result and select the new ID."
+            "After coverage feedback select saved Result IDs only. Host rechecks reports. "
+            "To revise report choices, basis or anchors, use propose_result and select the new ID."
         ),
         "request": (
             "Ask another role to investigate. An identical open REQUEST returns its existing ID "
             "and delivery status without resending. In a GDA-to-HVA verification REQUEST, "
             "each exact Hypothesis or Claim version in references is a separate formal "
-            "evaluation target. "
+            "review target. Do not prescribe a verdict. "
             "Mention background-only Claims in content, not references."
         ),
         "report": (
-            "Answer one delivered open request. For formal verification, cite an evaluation_ref for "
-            "each requested Hypothesis or Claim version, all bound to this request_id."
+            "Answer one delivered open request. Ordinary: content and optional references. "
+            "Formal verification: reviews only, one per requested exact version. Give a concise "
+            "reason and cite delivered evidence or grounded Claims for each directional verdict."
         ),
     }
+    if not formal:
+        descriptions["report"] = "Answer one delivered open request with content and optional references."
     return [
         {
             "type": "function",
@@ -366,8 +377,10 @@ def communication_tools() -> list[dict]:
                 **({"description": descriptions[name]} if name in descriptions else {}),
                 "parameters": {
                     "type": "object",
-                    "properties": {key: parameter(name, key) for key in fields},
-                    "required": [key for key in fields if key != "references" or name == "finish"],
+                    "properties": {key: parameter(name, key) for key in fields if formal or key != "reviews"},
+                    "required": ["request_id"] if name == "report" and formal else [
+                        key for key in fields if key not in {"references", "reviews"} or name == "finish"
+                    ],
                     "additionalProperties": False,
                 },
             },

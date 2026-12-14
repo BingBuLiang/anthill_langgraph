@@ -5,8 +5,9 @@ from collections import Counter
 import pytest
 from test_runtime_evaluation import CASE, FACT, GDA, HVA, WAIT, append_observation, diagnose
 
+from anthill.host.report_authority import formal_reports
 from anthill.case.records import CaseStatus
-from anthill.host.report_authority import evaluation_delivered
+from anthill.host.history import delivered_messages
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 FACTS = (FACT, "ev:second:state")
@@ -26,7 +27,7 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
         return "propose_result", {
             "kind": "CONCLUDE", "summary": "Each proposed cause has separate observations.",
             "selected": [{
-                "hypothesis": target, "evaluations": [reports[target]],
+                "hypothesis": target, "reports": [reports[target]],
                 "anchors": [{"device": "EXAMPLE", "object": "state record", "entry": "closed",
                            "kind": "NON_CONFIGURATION", "evidence": FACTS[index]}],
             }],
@@ -60,7 +61,7 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
             for event in context["events"]:
                 message = event.get("message", {})
                 if message.get("primitive") == "REPORT":
-                    [pin] = message["references"]
+                    pin = message["message_id"]
                     assert message["sender"] == HVA
                     target = next(ref for ref, req in requests.items()
                                   if req == message["request_id"])
@@ -75,7 +76,7 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
             if feedback and feedback[0]["name"] == "propose_result":
                 assert feedback[0]["outcome"] == "EXECUTED", feedback
                 if not supported:
-                    assert feedback[1]["reason_code"] == "RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED"
+                    assert feedback[1]["reason_code"] == "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"
                     return [WAIT]
                 return [("finish", {
                     "content": "Adopt both mechanisms only if the formal requirements hold.",
@@ -91,29 +92,23 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
                 [target] = message["references"]
                 requests[target] = message["message_id"]
             assert set(context["inbound"]) == set(requests.values()) and len(requests) == 2
-        index, step = divmod(n - 1, 3)
+        index, step = divmod(n - 1, 2)
         target = targets[index]
         if step == 0:
             assert requests[target] in context["inbound"]
             return [("inspect_evidence", {"ref": FACTS[index]})]
         if step == 1:
-            return [("evaluate_independently", {
+            proper = ("report", {
                 "request_id": requests[target],
-                "evaluation": {
+                "reviews": [{
                     "target_ref": target, "coverage": "FULL_MECHANISM",
                     "verdict": "SUPPORTED" if index == 0 or supported else "PROVISIONAL",
                     "references": [FACTS[index]],
-                    "content": "The recorded fact informs just this versioned mechanism.",
-                },
-            })]
-        ref = feedback[0]["result"]["evaluation_ref"]
-        proper = ("report", {
-            "request_id": requests[target], "content": "Independent check complete.",
-            "references": [ref],
-        })
+                    "reason": "The recorded fact informs just this versioned mechanism.",
+                }],
+            })
         if index == 0:
-            wrong = ("report", {"request_id": requests[targets[1]], "content": "Wrong request.",
-                                "references": [ref]})
+            wrong = ("report", {**proper[1],"request_id":requests[targets[1]]})
             return [wrong, proper]
         return [proper, WAIT]
 
@@ -123,17 +118,16 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
         owner, _ = tx.execution(CASE)
         assert len(set(requests.values())) == 2
         assert [role for role in tx.instances(CASE) if role == HVA] == [HVA]
-        assert all(evaluation_delivered(tx, CASE, owner, ref) for ref in reports.values())
+        assert all((ref in dict(delivered_messages(tx, CASE, owner))) for ref in reports.values())
         journal = tx.diagnosis_events(CASE)
         [rejected] = [e for e in journal if e["kind"] == "action"
                       and e["name"] == "report" and e["outcome"] == "REJECTED"]
-        assert rejected["reason_code"] == "REPORT_EVALUATION_PROVENANCE"
-        for event in journal:
-            if event["kind"] == "independent_evaluation":
-                target = event["evaluation"]["target_ref"]
-                assert event["actor"] == HVA and event["request_id"] == requests[target]
+        assert rejected["reason_code"] == "REPORT_TARGET_MISMATCH"
+        for event in formal_reports(tx, CASE):
+            target = event["reviews"][0]["target_ref"]
+            assert event["sender"] == HVA and event["request_id"] == requests[target]
         if supported:
-            assert set(result.diagnosis_result.proposal.evaluation_refs) == set(reports.values())
+            assert set(result.diagnosis_result.proposal.report_refs) == set(reports.values())
             assert set(result.diagnosis_result.evidence_ids) == set(FACTS)
         else:
             assert result.diagnosis_result is None

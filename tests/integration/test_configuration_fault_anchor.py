@@ -16,7 +16,7 @@ from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
 from anthill.network.reads import ReadRequest
 from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
 from anthill.host.policy import HostPolicy
-from anthill.host.report_authority import evaluation_delivered
+from anthill.host.history import delivered_messages
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 EPOCH = "fixture:config"
@@ -115,6 +115,9 @@ async def runtime_anchor(
         return "restore_evidence", arguments
 
     def respond(ctx):
+        for event in ctx["events"]:
+            if "reviews" in event.get("message", {}):
+                refs["report"] = event["message"]["message_id"]
         capability = ctx["capability"]
         counts[capability] += 1
         n = counts[capability]
@@ -127,27 +130,17 @@ async def runtime_anchor(
                 source = feedback[0]["result"]["material_ref"]
                 return [
                     (
-                        "evaluate_independently",
+                        "report",
                         {
                             "request_id": ctx["inbound"][0],
-                            "evaluation": {
+                            "reviews": [{
                                 "target_ref": refs["hypothesis"],
                                 "coverage": "FULL_MECHANISM",
                                 "verdict": "SUPPORTED",
                                 "references": [source],
-                                "content": "The archived configuration supports the stated mechanism.",
-                            },
+                                "reason": "The archived configuration supports the stated mechanism.",
+                            }],
                         },
-                    )
-                ]
-            if n == 3:
-                assert feedback[0]["outcome"] == "EXECUTED", feedback
-                ref = refs["evaluation"] = feedback[0]["result"]["evaluation_ref"]
-                return [
-                    (
-                        "report",
-                        {"request_id": ctx["inbound"][0],
-                         "content": "Independent archival review complete.", "references": [ref]},
                     ),
                     runtime.WAIT,
                 ]
@@ -187,7 +180,7 @@ async def runtime_anchor(
                 runtime.WAIT,
             ]
         if n == 3 or n == 4 and correct is not None:
-            assert spans and refs["evaluation"]
+            assert spans and refs["report"]
             anchor = {
                 "device": "EXAMPLE",
                 "kind": "CONFIGURATION",
@@ -209,7 +202,7 @@ async def runtime_anchor(
                         "selected": [
                             {
                                 "hypothesis": refs["hypothesis"],
-                                "evaluations": [refs["evaluation"]],
+                                "reports": [refs["report"]],
                                 "anchors": [anchor],
                             }
                         ],
@@ -234,7 +227,7 @@ async def runtime_anchor(
                 (
                     "finish",
                     {
-                        "content": "End using the configuration source and evaluation.",
+                        "content": "End using the configuration source and review.",
                         "references": [feedback[0]["result"]],
                     },
                 ),
@@ -247,7 +240,7 @@ async def runtime_anchor(
         log = tx.diagnosis_events(runtime.CASE)
         root = tx.execution(runtime.CASE)[0]
         assert any(
-            evaluation_delivered(tx, runtime.CASE, root, ref) for ref in [refs["evaluation"]]
+            (ref in dict(delivered_messages(tx, runtime.CASE, root))) for ref in [refs["report"]]
         )
         assert tx.get(runtime.CASE).diagnosis_result == result.diagnosis_result
         outcomes = [e for e in log if e["kind"] == "action" and e["name"] == "finish"]
@@ -255,7 +248,7 @@ async def runtime_anchor(
     if rejected and correct is None:
         assert not outcomes and not any(e["kind"] == "result_proposed" for e in log)
     outcomes = rejected + outcomes
-    assert len(wires) >= 7
+    assert len(wires) >= 6
     return result, outcomes, spans
 
 

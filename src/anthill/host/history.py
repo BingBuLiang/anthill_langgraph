@@ -26,7 +26,7 @@ def source_only_refs(pins, received):
     return [pin for pin in pins if pin.startswith(("ev:", "span:")) and pin not in received]
 
 
-def visible_message(message, resolve):
+def visible_message(message, resolve, *, citation=None):
     """Narrow the supplied pins without changing the message or expanding a receipt."""
     pins = []
     for ref in message["references"]:
@@ -38,6 +38,8 @@ def visible_message(message, resolve):
     visible = {**message, "references": pins}
     if len(pins) < len(message["references"]):
         visible["references_withheld"] = True
+    if "reviews" in message:
+        visible["reviews"] = [visible_message(item, citation or resolve) for item in message["reviews"]]
     return visible
 
 
@@ -90,7 +92,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             # A message's source citations do not confer delivery of the raw evidence.
             pins = row["refs"] if kind == "material_delivered" else (
                 pin for refs in row["references"].values() for pin in refs
-                if pin.startswith(("hyp:", "claim:", "v:", "topology:"))
+                if pin.startswith(("hyp:", "claim:", "topology:"))
             )
             for pin in pins:
                 if pin not in delivered:
@@ -107,9 +109,6 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
         elif kind == "result_proposed" and row["actor"] == actor:
             dependencies[row["ref"]] = [row["proposal"]]
             changed["finish"] = pos
-        elif kind == "independent_evaluation":
-            dependencies[row["ref"]] = [row["evaluation"]]
-            changed[row["evaluation"]["target_ref"].partition("@")[0]] = pos
         elif kind == "closed":
             changed[row["request_id"]] = pos
 
@@ -366,7 +365,10 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
     tx.confirm(case_id, actor, turn, receipts)
     if selected:
         references = {
-            str(e["sequence"]): e["message"]["references"] for e in context["events"]
+            str(e["sequence"]): (
+                [r["target_ref"] for r in e["message"]["reviews"]]
+                if "reviews" in e["message"] else e["message"]["references"]
+            ) for e in context["events"]
             if e["sequence"] in receipts and "message" in e
         }
         tx.record(case_id, kind="delivery", turn=turn, actor=actor,

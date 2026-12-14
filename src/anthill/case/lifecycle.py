@@ -6,7 +6,6 @@ from functools import partial
 from anthill.host.executor import runtime_hooks, validate_runtime_input, topology_snapshot
 from anthill.host.loop import run_case
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.host.report_authority import validate_report
 from anthill.infrastructure.storage.diagnosis import persist_initial
 
 
@@ -37,7 +36,7 @@ async def run_diagnosis(
         trace.events.clear()
     return await run_case(
         store, case_id, root=root, roles=roles, invoke=model.invoke, limits=limits, quotas=quotas,
-        budget=budget, recover=recover, validate_report=validate_report,
+        budget=budget, recover=recover,
         admit_finish=partial(admit_finish, topology_basis=lambda tx: topology_snapshot(
             tx, case_id, epochs, allow_model_raw_output,
         )[3].citation_basis()),

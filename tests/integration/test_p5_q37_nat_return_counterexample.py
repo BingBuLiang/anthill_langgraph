@@ -77,7 +77,7 @@ async def test_q37_return_route_requires_actual_lookup_destination(
         assess_observed_return,
         HYPOTHESIS,
     )
-    evaluation = record["evaluation"]
+    evaluation = record["reviews"][0]
     assert evaluation["verdict"] == expected and evaluation["coverage"] == "FULL_MECHANISM"
     assert len(evaluation["references"]) == 2
-    assert (evaluation["content"] == GAP) == (expected == "UNDETERMINED")
+    assert (evaluation["reason"] == GAP) == (expected == "UNDETERMINED")

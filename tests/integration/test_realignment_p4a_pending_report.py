@@ -17,8 +17,9 @@ from test_runtime_evaluation import (
     diagnose,
 )
 
+from anthill.host.report_authority import formal_reports
 from anthill.host import loop
-from anthill.host.report_authority import evaluation_delivered
+from anthill.host.history import delivered_messages
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
@@ -37,37 +38,26 @@ async def test_committed_review_is_not_visible_until_actual_confirmed_delivery(
         feedback = ctx["workbench"]["feedback"]
         if cap == HVA:
             if n == 1:
-                assert not ctx["workbench"]["evaluations"]
+                assert not ctx["workbench"].get("reports")
+                assert "evaluations" not in ctx["workbench"]
                 return [INSPECT]
             if n == 2:
                 return [
                     (
-                        "evaluate_independently",
+                        "report",
                         {
                             "request_id": ctx["inbound"][0],
-                            "evaluation": {
+                            "reviews": [{
                                 "target_ref": refs["hypothesis"],
                                 "coverage": "FULL_MECHANISM",
                                 "verdict": "SUPPORTED",
-                                "content": "The fixture directly supports the premise.",
+                                "reason": "The fixture directly supports the premise.",
                                 "references": [FACT],
-                            },
+                            }],
                         },
-                    )
+                    ),
+                    WAIT,
                 ]
-            assert n == 3
-            refs["evaluation"] = feedback[0]["result"]["evaluation_ref"]
-            return [
-                (
-                    "report",
-                    {
-                        "request_id": ctx["inbound"][0],
-                        "content": "Completed the requested review.",
-                        "references": [refs["evaluation"]],
-                    },
-                ),
-                WAIT,
-            ]
 
         if n == 1:
             append_observation(store)
@@ -100,21 +90,18 @@ async def test_committed_review_is_not_visible_until_actual_confirmed_delivery(
             ]
         if n == 3:
             [item] = ctx["events"]
-            assert item["message"]["references"] == [refs["evaluation"]]
-            [assessment] = ctx["workbench"]["evaluations"]
-            assert assessment["ref"] == refs["evaluation"]
+            refs["report"] = item["message"]["message_id"]
+            [assessment] = item["message"]["reviews"]
+            assert assessment["target_ref"] == refs["hypothesis"]
             if scenario == "invalidated_source":
                 assert assessment["references"] == [] and assessment["references_withheld"]
             else:
                 assert assessment["references"][0].startswith(FACT + "@")
-                assert assessment["source_only_refs"] == assessment["references"]
+                assert item["source_only_refs"] == assessment["references"]
             with store.transaction(write=False) as tx:
-                assert not evaluation_delivered(
-                    tx, CASE, ctx["instance_handle"], refs["evaluation"]
-                )
+                assert refs["report"] not in dict(delivered_messages(tx, CASE, ctx["instance_handle"]))
         if n == 4:
-            [assessment] = ctx["workbench"]["evaluations"]
-            assert assessment["ref"] == refs["evaluation"]
+            assert ctx["workbench"]["diagnostic_hypotheses"][0]["reports"][0]["message_id"] == refs["report"]
         return [WAIT]
 
     if scenario == "restart":
@@ -136,8 +123,8 @@ async def test_committed_review_is_not_visible_until_actual_confirmed_delivery(
                 await diagnose(store, monkeypatch, respond)
         with store.transaction(write=False) as tx:
             root = tx.execution(CASE)[0]
-            assert refs["evaluation"]
-            assert not evaluation_delivered(tx, CASE, root, refs["evaluation"])
+            refs["report"] = next(formal_reports(tx, CASE))["message_id"]
+            assert refs["report"] not in dict(delivered_messages(tx, CASE, root))
             assert tx.get(CASE).status == "RUNNING"
         restarted = VerificationCaseApplication(
             environment=OfflineEnvironment(),
@@ -181,8 +168,8 @@ async def test_committed_review_is_not_visible_until_actual_confirmed_delivery(
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         root = tx.execution(CASE)[0]
         log = tx.diagnosis_events(CASE)
-        assert evaluation_delivered(tx, CASE, root, refs["evaluation"])
-        assert counts[HVA] == 3
-        assert len([e for e in log if e["kind"] == "independent_evaluation"]) == 1
+        assert (refs["report"] in dict(delivered_messages(tx, CASE, root)))
+        assert counts[HVA] == 2
+        assert len(list(formal_reports(tx, CASE))) == 1
         assert len([e for e in log if e.get("outcome") == "REPORTED"]) == 1
         assert tx.get(CASE).diagnosis_result is None

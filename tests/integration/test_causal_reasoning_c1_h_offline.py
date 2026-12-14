@@ -4,8 +4,9 @@ from collections import Counter
 
 import pytest
 
+from anthill.host.report_authority import formal_reports
 from anthill.case.records import CaseStatus
-from anthill.host.report_authority import evaluation_delivered
+from anthill.host.history import delivered_messages
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 from test_runtime_evaluation import (
@@ -22,13 +23,13 @@ async def test_persistent_hva_cannot_handoff_or_erase_valid_refutation(
     refs = {}
 
     def assess(verdict):
-        return "evaluate_independently", {
+        return "report", {
             "request_id": refs["request"],
-            "evaluation": {
+            "reviews": [{
                 "target_ref": refs["target"], "coverage": "FULL_MECHANISM",
                 "verdict": verdict, "references": [FACT],
-                "content": "Independently interpret the status of the recorded operation.",
-            },
+                "reason": "Independently interpret the status of the recorded operation.",
+            }],
         }
 
     def respond(context):
@@ -52,11 +53,14 @@ async def test_persistent_hva_cannot_handoff_or_erase_valid_refutation(
                     "references": [refs["target"]],
                 }), WAIT]
             if n == 3:
+                refs["former"] = context["events"][0]["message"]["message_id"]
+                return [("request", {"receiver": HVA,"content":"Check again.","references":[refs["target"]]}),WAIT]
+            if n == 4:
                 [event] = context["events"]
-                assert event["message"]["references"] == [refs["current"]]
+                refs["current"] = event["message"]["message_id"]
                 assert event["message"]["sender"] == refs["original"]
                 return [proposal(refs["target"], [refs["current"]])]
-            if n == 4:
+            if n == 5:
                 [draft] = feedback
                 if earlier_verdict == "REFUTED":
                     assert draft["outcome"] == "REJECTED"
@@ -72,21 +76,14 @@ async def test_persistent_hva_cannot_handoff_or_erase_valid_refutation(
             refs["original"] = actor
             [refs["request"]] = context["inbound"]
             return [INSPECT]
-        assert context["inbound"] == [refs["request"]]
         assert actor == refs["original"]
         if n == 2:
-            return [assess(earlier_verdict), ("handoff", {
-                "receiver": GDA, "content": "I do not own the root task.",
-            })]
-        if n == 3:
-            refs["former"] = feedback[0]["result"]["evaluation_ref"]
-            assert feedback[1]["outcome"] == "REJECTED"
-            return [assess("SUPPORTED")]
-        refs["current"] = feedback[0]["result"]["evaluation_ref"]
-        return [("report", {
-            "request_id": refs["request"], "content": "Fresh assessment from the same role.",
-            "references": [refs["current"]],
-        }), WAIT]
+            return [("handoff", {"receiver":GDA, "content":"I do not own the root task."}),
+                    assess(earlier_verdict),WAIT]
+        assert n == 3 and feedback[0]["outcome"] == "REJECTED"
+        [refs["second"]] = context["inbound"]
+        refs["request"] = refs["second"]
+        return [assess("SUPPORTED"),WAIT]
 
     result, _ = await diagnose(store, monkeypatch, respond)
     accepted = earlier_verdict == "PROVISIONAL"
@@ -95,12 +92,12 @@ async def test_persistent_hva_cannot_handoff_or_erase_valid_refutation(
         owner, _ = tx.execution(CASE)
         events = tx.diagnosis_events(CASE)
         assert not tx.relations(CASE)
-        reviews = [e for e in events if e["kind"] == "independent_evaluation"]
-        assert [row["actor"] for row in reviews] == [refs["original"], refs["original"]]
-        assert [row["request_id"] for row in reviews] == [refs["request"], refs["request"]]
+        reviews = list(formal_reports(tx, CASE))
+        assert [row["sender"] for row in reviews] == [refs["original"]]*2
+        assert len({row["request_id"] for row in reviews}) == 2
         assert tx.message(CASE, refs["request"])["receiver"] == refs["original"]
-        assert evaluation_delivered(tx, CASE, owner, refs["current"])
-        assert not evaluation_delivered(tx, CASE, owner, refs["former"])
+        assert (refs["current"] in dict(delivered_messages(tx, CASE, owner)))
+        assert (refs["former"] in dict(delivered_messages(tx, CASE, owner)))
         [finish] = [e for e in events if e["kind"] == "action" and e["name"] == ("finish" if accepted else "propose_result")]
         assert finish["outcome"] == ("ACCEPTED" if accepted else "REJECTED")
         if not accepted:

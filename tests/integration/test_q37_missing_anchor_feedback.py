@@ -26,10 +26,16 @@ async def test_missing_anchor_reports_only_the_invalid_entry(tmp_path, monkeypat
             SELECT actor, reply FROM model_turns WHERE reply IS NOT NULL
             ORDER BY rowid LIMIT 1 OFFSET 35
         """).fetchone()
+        reports = {
+            ref: mid for mid, pins in db.execute("SELECT message_id, pins FROM messages WHERE primitive='REPORT'")
+            for ref in loads(pins) if ref.startswith("v:")
+        }
     [call] = loads(reply)["tool_calls"]
     function = call["function"]
     original = loads(function["arguments"])
     assert actor == GDA and function["name"] == "propose_result" and original["kind"] == "CONCLUDE"
+    for selected in original["selected"]:
+        selected["reports"] = list(dict.fromkeys(reports[ref] for ref in selected.pop("evaluations")))
     anchor = original["selected"][0]["anchors"][0]
     assert (anchor["kind"], anchor["fault_kind"]) == ("CONFIGURATION", "MISSING")
     assert anchor["entry"] == "rule name to_internet" and anchor["expected_spec"]
@@ -56,7 +62,7 @@ async def test_missing_anchor_reports_only_the_invalid_entry(tmp_path, monkeypat
     assert len(wires) >= 2
     with SQLiteDomainStore(tmp_path / "state.sqlite3", read_only=True).transaction(write=False) as tx:
         reply, [action] = tx.history(CASE, GDA)[0]
-        assert loads(reply["tool_calls"][0]["function"]["arguments"]) == loads(function["arguments"])
+        assert loads(reply["tool_calls"][0]["function"]["arguments"]) == original
         assert action["outcome"] == "REJECTED" and "result" not in action
         assert not any(e["kind"] == "result_proposed" for e in tx.diagnosis_events(CASE))
         assert tx.get(CASE).diagnosis_result is None
@@ -68,7 +74,7 @@ def test_only_requirements_for_selected_anchor_type_are_reported():
             {"symptom": "symptom-1", "explanation": "State change.", "hypotheses": ["hyp:target@1"]},
         ],
         "selected": [{
-            "hypothesis": "hyp:target@1", "evaluations": ["v:independent"], "anchors": [{
+            "hypothesis": "hyp:target@1", "reports": ["m:independent"], "anchors": [{
                 "kind": "CONFIGURATION", "device": "EXAMPLE", "object": "global",
                 "entry": "existing command", "evidence": "span:example", "fault_kind": "MISSING",
             }],

@@ -4,8 +4,9 @@ from collections import Counter
 
 import pytest
 
+from anthill.host.report_authority import formal_reports
 from anthill.case.records import CaseStatus
-from anthill.host.report_authority import evaluation_delivered
+from anthill.host.history import delivered_messages
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 from test_runtime_evaluation import (
@@ -15,7 +16,7 @@ from test_runtime_evaluation import (
 
 @pytest.mark.parametrize("verdict", ["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"])
 @pytest.mark.parametrize("workbench", [True, False])
-async def test_claim_evaluation_is_valid_report_but_cannot_support_a_different_hypothesis(
+async def test_claim_review_is_valid_report_but_cannot_support_a_different_hypothesis(
     verdict, workbench, tmp_path, monkeypatch,
 ):
     store = SQLiteDomainStore(tmp_path / "state.db")
@@ -51,10 +52,10 @@ async def test_claim_evaluation_is_valid_report_but_cannot_support_a_different_h
                 }), WAIT]
             if n == 4:
                 [event] = context["events"]
-                assert event["message"]["references"] == [refs["evaluation"]]
-                return [proposal(refs["hypothesis"], [refs["evaluation"]])]
+                refs["report"] = event["message"]["message_id"]
+                return [proposal(refs["hypothesis"], [refs["report"]])]
             if n == 5:
-                assert feedback[0]["reason_code"] == "RCA_EVALUATION_TARGET_MISMATCH"
+                assert feedback[0]["reason_code"] == "RCA_REPORT_TARGET_MISMATCH"
             return [WAIT]
 
         assert role == HVA and context["inbound"]
@@ -62,24 +63,21 @@ async def test_claim_evaluation_is_valid_report_but_cannot_support_a_different_h
             [event] = context["events"]
             assert event["message"]["references"] == [refs["claim"]]
             refs["request"] = context["inbound"][0]
-            return [("report", {"request_id": context["inbound"][0], "content": "An independent evaluation was omitted."}), INSPECT]
+            return [("report", {"request_id": context["inbound"][0], "content": "An independent review was omitted."}), INSPECT]
         if n == 2:
-            assert feedback[0]["reason_code"] == "REPORT_EVALUATION_REQUIRED"
+            assert feedback[0]["reason_code"] == "REPORT_REVIEWS_REQUIRED"
             [detail] = feedback[0]["detail"]
             assert detail["required_targets"] == detail["missing_targets"] == [refs["claim"]]
-            assert detail["evaluated_targets"] == []
-            assert "evaluate_independently" in detail["next_step"]
-            return [("evaluate_independently", {
+            assert detail["reviewed_targets"] == []
+            assert "reviews" in detail["next_step"]
+            return [("report", {
                 "request_id": refs["request"],
-                "evaluation": {
+                "reviews": [{
                     "target_ref": refs["claim"], "coverage": "PARTIAL", "verdict": verdict,
                     "references": [] if verdict == "UNDETERMINED" else [FACT],
-                    "content": "The local proposition concerns the status indicated by the record.",
-                },
-            })]
-        [result] = feedback
-        refs["evaluation"] = result["result"]["evaluation_ref"]
-        return [("report", {"request_id": context["inbound"][0], "content": "Claim evaluation complete.", "references": [refs["evaluation"]]}), WAIT]
+                    "reason": "The local proposition concerns the status indicated by the record.",
+                }],
+            }), WAIT]
 
     result, _ = await diagnose(
         store, monkeypatch, respond, workbench_enabled=workbench, submitted=wires,
@@ -87,12 +85,12 @@ async def test_claim_evaluation_is_valid_report_but_cannot_support_a_different_h
     assert result.status is CaseStatus.STOPPED
     with store.transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
-        [evaluation] = [e for e in events if e["kind"] == "independent_evaluation"]
-        assert evaluation["request_id"] == refs["request"]
-        assert evaluation["evaluation"]["target_ref"] == refs["claim"]
-        assert evaluation["evaluation"]["verdict"] == verdict
+        [review] = formal_reports(tx, CASE)
+        assert review["request_id"] == refs["request"]
+        assert review["reviews"][0]["target_ref"] == refs["claim"]
+        assert review["reviews"][0]["verdict"] == verdict
         owner, _ = tx.execution(CASE)
-        assert evaluation_delivered(tx, CASE, owner, evaluation["ref"])
+        assert (review["message_id"] in dict(delivered_messages(tx, CASE, owner)))
         [finish] = [e for e in events if e["kind"] == "action" and e["name"] == "propose_result"]
         assert finish["outcome"] == "REJECTED"
         assert tx.get(CASE).diagnosis_result is None

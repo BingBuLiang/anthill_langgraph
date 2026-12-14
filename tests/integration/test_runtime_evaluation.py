@@ -8,13 +8,14 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from anthill.host.report_authority import formal_reports
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.commands import StartDiagnosisCommand
 from anthill.case.records import CaseStatus
 from anthill.evidence.observation_records import ObservationRecord
 from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
 from anthill.evidence.status import EvidenceOrigin
-from anthill.host.report_authority import evaluation_delivered
+from anthill.host.history import delivered_messages
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.reads import ReadRequest
@@ -94,7 +95,7 @@ def proposal(target, refs, *, second=None):
         "evidence": FACT,
     }
     selected = [
-        {"hypothesis": t, "evaluations": refs, "anchors": [anchor]} for t in (target, second) if t
+        {"hypothesis": t, "reports": refs, "anchors": [anchor]} for t in (target, second) if t
     ]
     return "propose_result", {
         "kind": "CONCLUDE",
@@ -140,6 +141,7 @@ async def diagnose(
     provider_options=None,
     case_id=CASE,
     submitted=None,
+    output_spec=None,
     question="Destination 192.0.2.10 is unreachable from EXAMPLE.",
     **options,
 ):
@@ -221,6 +223,7 @@ async def diagnose(
                 case_id=case_id,
                 scenario_id="offline",
                 question=question,
+                output_spec=output_spec,
             )
         )
     finally:
@@ -251,7 +254,7 @@ async def diagnose(
         "stale",
     ],
 )
-async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
+async def test_real_production_review(scenario, tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "causal.db")
     preflight = scenario in {
         "partial", "partial_sum", "refuted", "conflict", "undetermined", "provisional",
@@ -265,15 +268,15 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
     )
 
     def evaluate(request_id, value, text):
-        return "evaluate_independently", {
+        return "report", {
             "request_id": request_id,
-            "evaluation": {
+            "reviews": [{
                 "target_ref": targets[0],
                 "coverage": "PARTIAL" if partial else "FULL_MECHANISM",
                 "verdict": value,
-                "content": text,
+                "reason": text,
                 "references": [] if value == "UNDETERMINED" else [FACT],
-            },
+            }],
         }
 
     def respond(ctx):
@@ -282,6 +285,9 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
         n = counts[cap]
         feedback = ctx["workbench"]["feedback"]
         if cap == GDA:
+            refs.extend(e["message"]["message_id"] for e in ctx["events"] if "reviews" in e.get("message",{}))
+            if scenario in {"partial_sum", "conflict"} and n >= 4:
+                n -= 1
             if n == 1:
                 append_observation(store)
                 hypotheses = [
@@ -324,11 +330,13 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
                     ]
                 if scenario == "unauthorized":
                     return [WAIT]
-                assert refs and len(ctx["events"]) == 1, ctx["events"]
+                if scenario in {"partial_sum","conflict"} and len(refs)==1:
+                    return [("request", {"receiver":HVA, "content":"Check another source.", "references":targets}),WAIT]
+                assert refs or scenario in {"undelivered","cancelled"}
                 if scenario == "cancelled":
                     [request_id] = ctx["outbound"]
-                    assert not ctx["workbench"]["evaluations"]
-                    return [proposal(targets[0], refs), ("cancel", {"request_id": request_id})]
+                    assert not refs
+                    return [proposal(targets[0], ["m:unconfirmed"]), ("cancel", {"request_id": request_id})]
                 if scenario == "stale":
                     return [
                         (
@@ -342,8 +350,8 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
                     ]
                 target = targets[-1] if scenario == "wrong_target" else targets[0]
                 if scenario == "fabricated":
-                    return [proposal(target, ["v:made-up"])]
-                cited = refs[:1] if scenario == "conflict" else refs
+                    return [proposal(target, ["m:made-up"])]
+                cited = refs[:1] if scenario == "conflict" else (refs or ["m:unconfirmed"])
                 return [
                     proposal(
                         target,
@@ -360,14 +368,14 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
                     for e in json.loads(m["content"])["historical_events"]
                     if e.get("message", {}).get("primitive") == "REPORT"
                 ]
-                assert [m["references"] for m in reports] == [refs]
-                assert ctx["workbench"]["evaluations"][0]["target_ref"] == targets[0]
+                assert [m["message_id"] for m in reports] == refs
+                assert reports[0]["reviews"][0]["target_ref"] == targets[0]
                 return [proposal(new_ref, refs)]
             if scenario == "stale":
                 n -= 1
             if n == 4 and scenario not in {"not_independent", "unauthorized"}:
                 if scenario in {"undelivered", "cancelled"}:
-                    assert feedback[0]["reason_code"] == "RCA_EVALUATION_NOT_CITED_OR_DELIVERED"
+                    assert feedback[0]["reason_code"] == "RCA_REPORT_NOT_CITED_OR_DELIVERED"
                     if scenario == "undelivered":
                         assert ctx["outbound"], "Rejected proposal must preserve open requests"
                     return [WAIT]
@@ -392,7 +400,7 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
                 assert feedback[0]["outcome"] == "REJECTED", feedback
             return [WAIT]
 
-        if scenario == "cancelled" and n == 4:
+        if scenario == "cancelled" and n == 3:
             assert cap == HVA and not ctx["inbound"]
             [notice] = ctx["events"]
             assert notice["system"]["outcome"] == "CANCELLED"
@@ -413,43 +421,23 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
             return [INSPECT]
         if n == 2:
             if scenario == "missing":
-                assert feedback[0]["reason_code"] == "REPORT_EVALUATION_REQUIRED"
+                assert feedback[0]["reason_code"] == "REPORT_REVIEWS_REQUIRED"
             [request_id] = ctx["inbound"]
             first = evaluate(
                 request_id, verdict, "The state was closed, preventing this operation.",
             )
             if scenario == "unauthorized":
-                first[1]["evaluation"]["references"] = ["ev:foreign:secret"]
-            if scenario == "partial_sum":
-                return [
-                    first, evaluate(request_id, "SUPPORTED", "The second local condition was present."),
-                ]
-            if scenario == "conflict":
-                return [
-                    first,
-                    evaluate(request_id, "REFUTED", "A contrary state conflicts with that account."),
-                ]
-            return [first]
-        if n == 3:
-            if scenario == "unauthorized":
-                assert feedback[0]["reason_code"] == "EVALUATION_EVIDENCE_DENIED", feedback
-                return [WAIT]
-            assert all(e["outcome"] == "EXECUTED" for e in feedback), feedback
-            refs.extend(e["result"]["evaluation_ref"] for e in feedback)
+                first[1]["reviews"][0]["references"] = ["ev:foreign:secret"]
             if scenario in {"undelivered", "cancelled"}:
                 return [("inform", {"receiver": GDA, "content": "Progress only."}), WAIT]
-            return [
-                (
-                    "report",
-                    {
-                        "request_id": ctx["inbound"][0],
-                        "content": "Review complete.",
-                        "references": refs,
-                    },
-                ),
-                WAIT,
-            ]
-        raise AssertionError(feedback)
+            return [first, WAIT]
+        if scenario == "unauthorized":
+            assert feedback[0]["reason_code"] == "REPORT_EVIDENCE_DENIED", feedback
+            return [WAIT]
+        if n == 3 and scenario in {"partial_sum","conflict"}:
+            return [evaluate(ctx["inbound"][0], "REFUTED" if scenario == "conflict" else "SUPPORTED",
+                             "Another observation on the premise."), WAIT]
+        return [WAIT]
 
     result, wires = await diagnose(store, monkeypatch, respond, submitted=submitted)
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
@@ -458,22 +446,22 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
         root = tx.execution(CASE)[0]
         assert not tx.relations(CASE)
         assert case.diagnosis_result == result.diagnosis_result
-        reviews = [e for e in log if e["kind"] == "independent_evaluation"]
+        reviews = list(formal_reports(tx, CASE))
         actions = [e for e in log if e["kind"] == "action"]
-        assert [e["ref"] for e in reviews] == refs
+        assert [e["message_id"] for e in reviews] == refs
         assert len(wires) == len([e for e in log if e["kind"] == "invoked"])
         if scenario == "not_independent":
             assert any(
-                e["name"] == "evaluate_independently"
+                e["name"] == "report"
                 and e["actor"] == root
                 and e["outcome"] == "REJECTED"
                 for e in actions
             )
         elif scenario == "unauthorized":
-            assert not reviews and not any(e["name"] == "report" for e in actions)
+            assert not reviews and any(e["name"] == "report" and e["outcome"]=="REJECTED" for e in actions)
         else:
             assert all(
-                evaluation_delivered(tx, CASE, root, ref) == (scenario not in {"undelivered", "cancelled"})
+                (ref in dict(delivered_messages(tx, CASE, root))) == (scenario not in {"undelivered", "cancelled"})
                 for ref in refs
             )
             if preflight:
@@ -484,16 +472,13 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
                 "ACCEPTED" if scenario in {"full", "missing"} else "REJECTED"
             ), finish
         if scenario == "cancelled":
-            [review] = reviews
+            assert not reviews
             [closed] = [e for e in log if e["kind"] == "closed"]
-            assert closed["request_id"] == review["request_id"] and closed["outcome"] == "CANCELLED"
-            assert [e.get("reason_code") for e in actions if e["name"] == "report"] == ["REQUEST_CLOSED"]
-            assert [e.get("reason_code") for e in actions if e["name"] == "evaluate_independently"] == [
-                None, "EVALUATION_REQUIRES_FORMAL_REQUEST",
-            ]
+            assert closed["outcome"] == "CANCELLED"
+            assert [e.get("reason_code") for e in actions if e["name"] == "report"] == ["REQUEST_CLOSED"] * 2
         if scenario in {"full", "missing"}:
             assert case.status == CaseStatus.COMPLETED
-            assert case.diagnosis_result.proposal.evaluation_refs == tuple(refs)
+            assert case.diagnosis_result.proposal.report_refs == tuple(refs)
             assert case.diagnosis_result.evidence_ids == (FACT,)
         else:
             assert case.status == CaseStatus.STOPPED and case.diagnosis_result is None

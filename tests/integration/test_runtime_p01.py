@@ -180,9 +180,9 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
                     WAIT,
                 ]
             if n == 3:
-                [item] = ctx["workbench"]["evaluations"]
+                [item] = ctx["events"][0]["message"]["reviews"]
                 assert item["verdict"] == verdict and item["coverage"] == "PARTIAL"
-                assert item["ref"] in ctx["events"][0]["message"]["references"]
+                assert item["target_ref"] == target
                 return [
                     (
                         "revise_hypothesis",
@@ -202,36 +202,25 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
         if n == 2:
             return [
                 (
-                    "evaluate_independently",
+                    "report",
                     {
                         "request_id": ctx["inbound"][0],
-                        "evaluation": {
+                        "reviews": [{
                             "target_ref": target,
                             "coverage": "PARTIAL",
                             "verdict": verdict,
-                            "content": (
-                                "The evaluation concerns only the observed operating premise."
+                            "reason": (
+                                "The review concerns only the observed operating premise."
                             ),
                             "references": [FACT],
-                        },
+                        }],
                     },
-                )
+                ),
+                WAIT,
             ]
-        assert items[0]["outcome"] == "EXECUTED", items
-        return [
-            (
-                "report",
-                {
-                    "content": "Only the premise was checked.",
-                    "request_id": ctx["inbound"][0],
-                    "references": [items[0]["result"]["evaluation_ref"]],
-                },
-            ),
-            WAIT,
-        ]
 
     result, _ = await diagnose(store, monkeypatch, respond)
-    assert result.status == CaseStatus.ABSTAINED and counts == {GDA: 5, HVA: 3}
+    assert result.status == CaseStatus.ABSTAINED and counts == {GDA: 5, HVA: 2}
     with store.transaction(write=False) as tx:
         state = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE))
         subject = state.hypothesis(target.partition("@")[0])
@@ -267,4 +256,4 @@ async def test_dispatched_mechanism_revision_must_still_be_current(tmp_path, mon
         state = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE))
         revised = state.hypothesis(target.partition("@")[0])
         assert revised.version == 2 and revised.mechanism == "A different condition."
-        assert not any(e["kind"] == "independent_evaluation" for e in tx.diagnosis_events(CASE))
+        assert not any(e.get("outcome") == "REPORTED" and "reviews" in tx.message(CASE, e["message_id"]) for e in tx.diagnosis_events(CASE))

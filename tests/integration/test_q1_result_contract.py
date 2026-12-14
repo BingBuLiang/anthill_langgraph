@@ -29,6 +29,46 @@ from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
+def _branch_reports(db):
+    """Use only the archived judgments actually carried by confirmed REPORTs in this test copy."""
+    rows = [(seq, loads(payload)) for seq, payload in db.execute(
+        "SELECT sequence,payload FROM diagnosis_events ORDER BY sequence"
+    )]
+    judgments = {e["ref"]: e for _, e in rows if e["kind"] == "independent_evaluation"}
+    by_sequence = {seq: e["message_id"] for seq, e in rows if e.get("outcome") == "REPORTED"}
+    adopted = {}
+    for seq, event in rows:
+        if event["kind"] == "delivery":
+            for key, pins in event["references"].items():
+                mid = by_sequence.get(int(key))
+                selected = [judgments[pin] for pin in pins if pin in judgments]
+                if not mid or not selected:
+                    continue
+                rid, sender, receiver, stored = db.execute(
+                    "SELECT request_id,sender,receiver,pins FROM messages WHERE message_id=?", (mid,)
+                ).fetchone()
+                assert int(key) in event["confirmed"] and receiver == event["actor"]
+                assert all(e["ref"] in loads(stored) and e["actor"] == sender and e["request_id"] == rid
+                           for e in selected)
+                reviews, basis = [], {}
+                for e in selected:
+                    item = dict(e["evaluation"])
+                    item["reason"] = item.pop("content")
+                    reviews.append(item)
+                    basis.update(e["claim_basis"])
+                    adopted[e["ref"]] = mid
+                db.execute("UPDATE messages SET content=?, pins=? WHERE message_id=?",
+                           (dumps(reviews), dumps({"claim_basis": basis}), mid))
+                event["references"][key] = [r["target_ref"] for r in reviews]
+        elif event["kind"] == "result_proposed":
+            for choice in event["proposal"]["selected"]:
+                choice["reports"] = [adopted[ref] for ref in choice.pop("evaluations")]
+        else:
+            continue
+        db.execute("UPDATE diagnosis_events SET payload=? WHERE sequence=?", (dumps(event), seq))
+    return adopted
+
+
 async def _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, turn, reply):
     """Feed the recorded action through the real model boundary on the rewound SQLite branch."""
     def upstream(request):
@@ -143,6 +183,9 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
             # Branch only the execution cursor and lifecycle at turn 32. All source,
             # claim, HVA, message, delivery and Result records are from the archive.
             branch.execute("DELETE FROM diagnosis_events WHERE sequence>=?", (cutoff,))
+            mapping = _branch_reports(branch)
+            for choice in proposal["selected"]:
+                choice["reports"] = [mapping[ref] for ref in choice.pop("evaluations")]
             branch.executemany("DELETE FROM model_turns WHERE turn=?", [(t[0],) for t in turns[31:]])
             branch.execute("UPDATE instances SET status='RUNNING',ready=1 WHERE capability=?", (actor,))
             branch.execute(
@@ -197,8 +240,8 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
     with store.transaction(write=False) as tx:
         result = tx.get(case)
         assert result.status is CaseStatus.COMPLETED
-        adopted = corrected["selected"][0]["evaluations"]
-        assert result.diagnosis_result.proposal.evaluation_refs == tuple(adopted)
+        adopted = corrected["selected"][0]["reports"]
+        assert result.diagnosis_result.proposal.report_refs == tuple(adopted)
         [bound] = result.diagnosis_result.proposal.anchors
         assert (bound.fault_port, bound.fault_reason) == ("Vlanif120", "interface IP error")
 
@@ -229,6 +272,7 @@ async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
                 WHERE json_extract(payload,'$.kind')='invoked' AND json_extract(payload,'$.turn')=?
             """, (first[0],)).fetchone()
             db.execute("DELETE FROM diagnosis_events WHERE sequence>=?", (cutoff,))
+            report = _branch_reports(db)[evaluation]
             db.execute("DELETE FROM model_turns WHERE turn IN (?,?)", (first[0], retry[0]))
             db.execute("UPDATE instances SET status='SUSPENDED'")
             db.execute("UPDATE instances SET status='RUNNING',ready=1 WHERE capability=?", (actor,))
@@ -243,7 +287,7 @@ async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
         epochs = current_epochs(tx, case)
         [proposal] = [e for e in tx.diagnosis_events(case) if e["kind"] == "result_proposed"]
         assert proposal["ref"] == result_ref
-        assert proposal["proposal"]["selected"][0]["evaluations"] == [evaluation]
+        assert proposal["proposal"]["selected"][0]["reports"] == [report]
     hooks = runtime_hooks(roles=roles, read_gateway=None, capabilities=None, epochs=epochs,
                           allow_model_raw_output=True, store=store, workbench_enabled=False)
 
@@ -267,7 +311,7 @@ async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
         assert record.status is CaseStatus.COMPLETED
         digest = sha256(repr((content, (result_ref,))).encode()).hexdigest()
         assert record.diagnosis_result.action_digest == digest
-        assert record.diagnosis_result.proposal.evaluation_refs == (evaluation,)
+        assert record.diagnosis_result.proposal.report_refs == (report,)
         events = tx.diagnosis_events(case)
         assert [e for e in events if e["kind"] == "result_proposed"] == [proposal]
         assert sum(e["kind"] == "finished" for e in events) == 1
@@ -297,6 +341,11 @@ async def test_q37_undelivered_basis_rejected_before_result_save(tmp_path, monke
                 WHERE json_extract(payload,'$.kind')='invoked' ORDER BY sequence LIMIT 1 OFFSET 68
             """).fetchone()
             db.execute("DELETE FROM diagnosis_events WHERE sequence>=?", (cutoff,))
+            mapping = _branch_reports(db)
+            args = loads(call["function"]["arguments"])
+            for choice in args["selected"]:
+                choice["reports"] = [mapping[ref] for ref in choice.pop("evaluations")]
+            call["function"]["arguments"] = dumps(args)
             db.execute("DELETE FROM model_turns WHERE rowid IN (SELECT rowid FROM model_turns ORDER BY rowid LIMIT -1 OFFSET 68)")
             db.execute("UPDATE instances SET status='RUNNING',ready=1 WHERE capability=?", (actor,))
             db.execute("""

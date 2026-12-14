@@ -13,7 +13,7 @@ from anthill.evidence.observation_records import ObservationRecord
 from anthill.evidence.records import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
 from anthill.evidence.references import evidence_pin
 from anthill.evidence.status import EvidenceOrigin
-from anthill.host.report_authority import IndependentEvaluation, record_evaluation, validate_report
+from anthill.host.report_authority import formal_reports, validate_report
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -27,7 +27,7 @@ from anthill.reasoning.records import (
     Relation,
 )
 
-CASE = "case:evaluation"
+CASE = "case:report"
 ROOT = "diagnosis.general"
 HVA = "diagnosis.verifier"
 REQUEST = "r:one"
@@ -149,41 +149,23 @@ def assess(
     coverage="FULL_MECHANISM",
     verdict="SUPPORTED",
     request=REQUEST,
-    topology_basis=dict,
+    topology_basis=dict, confirm=True, disclose=True, accepted=True,
 ):
-    evaluation = IndependentEvaluation(
-        target_ref=target,
-        coverage=coverage,
-        verdict=verdict,
+    args = {"reviews": [dict(
+        target_ref=target, coverage=coverage, verdict=verdict,
         references=[] if verdict == "UNDETERMINED" else [evidence],
-        content="The selected state supports the specifically named proposition.",
-    )
-    ref = record_evaluation(
-        tx, CASE, actor, request, evaluation, topology_basis=topology_basis,
-        resolve=lambda _, case, who, ref: ref,
-    )
-    ordinal = len(tx.actions(CASE, "hva-turn"))
-    tx.record(
-        CASE,
-        kind="action",
-        name="evaluate_independently",
-        outcome="EXECUTED",
-        actor=actor,
-        turn="hva-turn",
-        ordinal=ordinal,
-        result={"evaluation_ref": ref},
-    )
-    return ref
-
-
-def report(tx, evaluation, *additional, actor=HVA, request=REQUEST, confirm=True, disclose=True):
-    refs = [evaluation, *additional]
+        reason="The selected state supports the specifically named proposition.",
+    )]}
+    body = validate_report(tx, CASE, actor, request, args,
+                           resolve=lambda _, case, who, ref: ref, topology_basis=topology_basis)
     caller, _ = tx.relations(CASE)[request]
-    validate_report(tx, CASE, actor, request, refs)
     identity = f"m:{request.removeprefix('r:')}"
     tx.add_message(
-        CASE, identity, "REPORT", actor, caller, "Independent judgment.", refs, request
+        CASE, identity, "REPORT", actor, caller, body, [], request
     )
+    if accepted:
+        tx.record(CASE, kind="action", actor=actor, name="report", outcome="ACCEPTED",
+                  request_id=request, message_id=identity, turn="hva-turn", ordinal=len(tx.actions(CASE, "hva-turn")))
     tx.close_request(CASE, request, actor)
     seq = tx.record(
         CASE,
@@ -202,8 +184,9 @@ def report(tx, evaluation, *additional, actor=HVA, request=REQUEST, confirm=True
             turn="root-turn",
             actor=caller,
             confirmed=[seq],
-            references={str(seq): refs if disclose else []},
+            references={str(seq): [target] if disclose else []},
         )
+    return identity
 
 
 def single_proposal(target, refs, anchor=None):
@@ -220,7 +203,7 @@ def single_proposal(target, refs, anchor=None):
         "selected": [
             {
                 "hypothesis": target,
-                "evaluations": list(refs),
+                "reports": list(refs),
                 "anchors": anchor if isinstance(anchor, list) else [anchor],
             }
         ],
@@ -253,32 +236,26 @@ def finish(
     )
 
 
-def test_exact_evaluation_schema_and_directional_evidence():
-    assert tuple(IndependentEvaluation.model_fields) == (
-        "target_ref",
-        "coverage",
-        "verdict",
-        "references",
-        "content",
-    )
-    with pytest.raises(ValueError, match="requires lawful evidence"):
-        IndependentEvaluation(
-            target_ref=TARGET,
-            coverage="FULL_MECHANISM",
-            verdict="SUPPORTED",
-            references=[],
-            content="Unsubstantiated.",
-        )
+def test_exact_review_schema_and_directional_evidence(authority):
+    from anthill.communication.messages import validate_action
+    store, _ = authority
+    review = dict(target_ref=TARGET, coverage="FULL_MECHANISM", verdict="SUPPORTED",
+                  references=[], reason="Unsubstantiated.")
+    args = dict(request_id=REQUEST, reviews=[review])
+    assert validate_action("report", args) == args
+    with pytest.raises(ValueError):
+        validate_action("report", dict(args, reviews=[dict(review, producer=ROOT)]))
+    with store.transaction() as tx, pytest.raises(ContractViolation, match="REPORT_EVIDENCE_DENIED"):
+        validate_report(tx, CASE, HVA, REQUEST, args, resolve=lambda *a: a[-1])
 
 
-def test_current_independent_report_binds_confirmed_evaluation_and_evidence(authority):
+def test_current_independent_report_binds_confirmed_report_and_evidence(authority):
     store, evidence = authority
     with store.transaction() as tx:
         ref = assess(tx, evidence)
-        report(tx, ref)
         result = finish(tx, [ref])
         assert result.evidence_ids == (FACT,)
-        assert result.proposal.evaluation_refs == (ref,)
+        assert result.proposal.report_refs == (ref,)
         assert result.basis_bindings[-1].reference == ref
         assert tx.get(CASE).diagnosis_result is None, "Admission alone never writes a result"
         tx.complete(CASE, ROOT, result, ("root-turn", "finish"))
@@ -289,9 +266,9 @@ def test_current_independent_report_binds_confirmed_evaluation_and_evidence(auth
 @pytest.mark.parametrize(
     "coverage,verdict,error",
     [
-        ("PARTIAL", "SUPPORTED", "RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED"),
-        ("FULL_MECHANISM", "PROVISIONAL", "RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED"),
-        ("FULL_MECHANISM", "UNDETERMINED", "RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED"),
+        ("PARTIAL", "SUPPORTED", "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"),
+        ("FULL_MECHANISM", "PROVISIONAL", "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"),
+        ("FULL_MECHANISM", "UNDETERMINED", "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"),
         ("FULL_MECHANISM", "REFUTED", "RCA_CONTESTED_MECHANISM"),
     ],
 )
@@ -299,33 +276,31 @@ def test_non_support_can_report_but_cannot_complete(authority, coverage, verdict
     store, evidence = authority
     with store.transaction() as tx:
         ref = assess(tx, evidence, coverage=coverage, verdict=verdict)
-        report(tx, ref)
         with pytest.raises(ContractViolation, match=error):
             finish(tx, [ref])
         assert tx.get(CASE).status == CaseStatus.RUNNING
 
 
-def test_missing_or_fabricated_report_evaluation_preserves_delegation(authority):
+def test_missing_or_fabricated_report_preserves_delegation(authority):
     store, evidence = authority
     with store.transaction() as tx:
-        for pins in ([], ["v:made-up"]):
-            with pytest.raises(ContractViolation, match="REPORT_EVALUATION_"):
-                validate_report(tx, CASE, HVA, REQUEST, pins)
-        with pytest.raises(ContractViolation, match="EVALUATION_REQUIRES_FORMAL_REQUEST"):
+        for pins in ([], ["m:made-up"]):
+            with pytest.raises(ContractViolation, match="REPORT_REVIEWS_REQUIRED"):
+                validate_report(tx, CASE, HVA, REQUEST, {"references":pins}, resolve=None)
+        with pytest.raises(ContractViolation, match="REPORT_REQUIRES_FORMAL_REQUEST"):
             assess(tx, evidence, actor=ROOT)
         submit_hypothesis(tx, "hyp:wrong", 1, "A different mechanism.")
-        with pytest.raises(ContractViolation, match="EVALUATION_TARGET_MISMATCH"):
+        with pytest.raises(ContractViolation, match="REPORT_TARGET_MISMATCH"):
             assess(tx, evidence, target="hyp:wrong@1")
         assert tx.relations(CASE) == {REQUEST: (ROOT, HVA)}
 
 
 @pytest.mark.parametrize("confirm,disclose", [(False, True), (True, False)])
-def test_undelivered_or_withheld_evaluation_cannot_complete(authority, confirm, disclose):
+def test_undelivered_or_withheld_report_cannot_complete(authority, confirm, disclose):
     store, evidence = authority
     with store.transaction() as tx:
-        ref = assess(tx, evidence)
-        report(tx, ref, confirm=confirm, disclose=disclose)
-        with pytest.raises(ContractViolation, match="RCA_EVALUATION_NOT_CITED_OR_DELIVERED"):
+        ref = assess(tx, evidence, confirm=confirm, disclose=disclose)
+        with pytest.raises(ContractViolation, match="RCA_REPORT_NOT_CITED_OR_DELIVERED"):
             finish(tx, [ref])
 
 
@@ -333,7 +308,6 @@ def test_t15_old_report_never_upgrades_after_mechanism_change(authority):
     store, evidence = authority
     with store.transaction() as tx:
         ref = assess(tx, evidence)
-        report(tx, ref)
         payload = next(e["payload"] for e in tx.diagnosis_events(CASE)
                        if e["kind"] == "cognition_committed")
         tx.record(CASE, kind="cognition_committed", payload={
@@ -348,7 +322,7 @@ def test_t15_old_report_never_upgrades_after_mechanism_change(authority):
             "Another cause explains the missing entry.",
         )
         tx.record(CASE, kind="material_delivered", actor=ROOT, turn="root-turn", refs=["hyp:one@2"])
-        with pytest.raises(ContractViolation, match="RCA_EVALUATION_TARGET_MISMATCH"):
+        with pytest.raises(ContractViolation, match="RCA_REPORT_TARGET_MISMATCH"):
             finish(tx, [ref], target="hyp:one@2")
 
 
@@ -357,7 +331,6 @@ def test_inapplicable_evidence_cannot_be_bypassed_by_delivery(authority, invalid
     store, evidence = authority
     with store.transaction() as tx:
         ref = assess(tx, evidence)
-        report(tx, ref)
         if invalidate:
             tx.mark_evidence_invalid(CASE, FACT, "Replaced source.")
         else:
@@ -366,12 +339,13 @@ def test_inapplicable_evidence_cannot_be_bypassed_by_delivery(authority, invalid
             finish(tx, [ref])
 
 
-def test_lawful_refutation_blocks_support_even_when_refutation_not_delivered(authority):
+@pytest.mark.parametrize("coverage", ["FULL_MECHANISM", "PARTIAL"])
+def test_lawful_refutation_blocks_support_even_when_refutation_not_delivered(authority, coverage):
     store, evidence = authority
     with store.transaction() as tx:
         ref = assess(tx, evidence)
-        assess(tx, evidence, verdict="REFUTED")
-        report(tx, ref)
+        second = open_parallel_request(tx, target=TARGET, delivered=True)
+        assess(tx, evidence, verdict="REFUTED", coverage=coverage, request=second, confirm=False)
         with pytest.raises(ContractViolation, match="RCA_CONTESTED_MECHANISM"):
             finish(tx, [ref])
 
@@ -380,31 +354,29 @@ def test_failed_admission_keeps_other_open_requests_and_owner(authority):
     store, evidence = authority
     with store.transaction() as tx:
         ref = assess(tx, evidence, coverage="PARTIAL")
-        report(tx, ref)
         tx.add_instance(CASE, "diagnosis.scoping")
         tx.add_message(
             CASE, "r:other", "REQUEST", ROOT, "diagnosis.scoping", "Independent task.", []
         )
         tx.open_request(CASE, "r:other", ROOT, "diagnosis.scoping")
         before = tx.get(CASE), tx.relations(CASE), tx.instances(CASE), tx.execution(CASE)
-        with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED"):
+        with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_REPORT_REQUIRED"):
             finish(tx, [ref])
         assert before == (tx.get(CASE), tx.relations(CASE), tx.instances(CASE), tx.execution(CASE))
 
 
-def test_partial_finish_preserves_adopted_evaluation_without_upgrading_it(authority):
+def test_partial_finish_preserves_adopted_report_without_upgrading_it(authority):
     store, evidence = authority
     with store.transaction() as tx:
         ref = assess(tx, evidence, coverage="PARTIAL")
-        report(tx, ref)
         saved = propose_result(tx, CASE, ROOT, {
-            "kind": "PARTIAL", "summary": "A premise is supported.", "evaluations": [ref],
+            "kind": "PARTIAL", "summary": "A premise is supported.", "reports": {TARGET: [ref]},
             "unresolved": ["The full mechanism remains unconfirmed."],
         })
         result = admit_finish(tx, CASE, ROOT, "Close.", [saved], ("root-turn", "finish"))
         assert result.proposal.decision.value == "PARTIAL"
-        assert result.proposal.evaluation_refs == (ref,)
-        assert not result.proposal.evaluations_by_hypothesis
+        assert result.proposal.report_refs == (ref,)
+        assert result.proposal.reports_by_target == {TARGET: (ref,)}
 
 
 def test_finish_does_not_substitute_another_delivered_full_support(authority):
@@ -415,28 +387,27 @@ def test_finish_does_not_substitute_another_delivered_full_support(authority):
         pin = f"{fact.evidence_id}@{evidence_pin(fact)}"
         tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[pin])
         other = assess(tx, evidence)
-        chosen = assess(tx, pin)
-        report(tx, other, chosen)
+        chosen = assess(tx, pin, request=open_parallel_request(tx, target=TARGET, delivered=True))
         saved = propose_result(tx, CASE, ROOT, single_proposal(TARGET, [chosen]))
     with store.transaction() as tx:
         result = admit_finish(tx, CASE, ROOT, "Close.", [saved], ("root-turn", "finish"))
-        assert result.proposal.evaluation_refs == (chosen,)
+        assert result.proposal.report_refs == (chosen,)
     with store.transaction() as tx:
         tx.mark_evidence_invalid(CASE, fact.evidence_id, "Review source withdrawn.")
     with store.transaction() as tx:
-        error = "RCA_EVALUATION_NOT_CITED_OR_DELIVERED"
+        error = "RCA_REPORT_NOT_CITED_OR_DELIVERED"
         with pytest.raises(ContractViolation, match=error) as rejected:
             admit_finish(tx, CASE, ROOT, "Close.", [saved], ("root-turn", "finish"))
         assert rejected.value.details["result_ref"] == saved
-        assert finish(tx, [other]).proposal.evaluation_refs == (other,)
+        assert finish(tx, [other]).proposal.report_refs == (other,)
 
 
 def test_no_aggregation_of_partial_reports(authority):
     store, evidence = authority
     with store.transaction() as tx:
-        refs = [assess(tx, evidence, coverage="PARTIAL") for _ in range(2)]
-        report(tx, *refs)
-        with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED"):
+        second = open_parallel_request(tx, target=TARGET, delivered=True)
+        refs = [assess(tx, evidence, coverage="PARTIAL", request=r) for r in (REQUEST, second)]
+        with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_REPORT_REQUIRED"):
             finish(tx, refs)
 
 
@@ -452,7 +423,6 @@ def test_t40_multiple_mechanisms_require_independent_support_per_exact_version(a
     store, evidence = authority
     with store.transaction() as tx:
         first = assess(tx, evidence)
-        report(tx, first)
         submit_hypothesis(tx, "hyp:two", 1, "A second mechanism.")
         second_target = "hyp:two@1"
         second_request = "r:second"
@@ -487,9 +457,8 @@ def test_t40_multiple_mechanisms_require_independent_support_per_exact_version(a
         second = assess(
             tx, evidence, target=second_target, coverage=coverage, request=second_request
         )
-        report(tx, second, request=second_request)
         if coverage == "PARTIAL":
-            with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED"):
+            with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_REPORT_REQUIRED"):
                 finish(tx, [first], other_refs=[second])
         elif len(tx.get(CASE).task.goal.symptoms) == 2:
             a = propose_result(tx, CASE, ROOT, single_proposal(TARGET, [first]))
@@ -507,25 +476,13 @@ def test_t40_multiple_mechanisms_require_independent_support_per_exact_version(a
             assert len(result.anchor_bindings) == 2
 
 
-def test_faked_evaluation_row_without_native_execution_is_not_reportable(authority):
+def test_faked_report_without_native_execution_cannot_be_adopted(authority):
     store, evidence = authority
     with store.transaction() as tx:
-        tx.record(
-            CASE,
-            kind="independent_evaluation",
-            ref="v:forged",
-            actor=HVA,
-            request_id=REQUEST,
-            evaluation={
-                "target_ref": TARGET,
-                "coverage": "FULL_MECHANISM",
-                "verdict": "SUPPORTED",
-                "references": [evidence],
-                "content": "Fake.",
-            },
-        )
-        with pytest.raises(ContractViolation, match="REPORT_EVALUATION_PROVENANCE"):
-            validate_report(tx, CASE, HVA, REQUEST, ["v:forged"])
+        ref = assess(tx, evidence, accepted=False)
+        assert not list(formal_reports(tx, CASE))
+        with pytest.raises(ContractViolation, match="REPORT_NOT_CITED_OR_DELIVERED"):
+            finish(tx, [ref])
 
 
 def test_unreceived_material_cannot_be_used_even_with_a_resolver(authority):
@@ -533,7 +490,7 @@ def test_unreceived_material_cannot_be_used_even_with_a_resolver(authority):
     with store.transaction() as tx:
         # An exact resolvable source is still not evidence read by this producer.
         incomplete = f"{evidence}altered"
-        with pytest.raises(ContractViolation, match="EVALUATION_EVIDENCE_DENIED"):
+        with pytest.raises(ContractViolation, match="REPORT_EVIDENCE_DENIED"):
             assess(tx, incomplete)
 
 
@@ -595,7 +552,6 @@ def test_t39_config_anchor_must_match_the_current_normalized_source(authority, e
             refs=[f"{identifier}@{evidence_pin(record)}"],
         )
         ref = assess(tx, evidence)
-        report(tx, ref)
         anchor = {
             "device": "EXAMPLE",
             "object": "interface EXAMPLE",
@@ -678,7 +634,6 @@ def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
         exact = f"{subject.ref}@{subject.version}"
         tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[exact])
         ref = assess(tx, exact)
-        report(tx, ref)
         if revise_after_assessment:
             updated = commit.model_copy(
                 update={
@@ -692,13 +647,13 @@ def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
                 }
             )
             tx.record(CASE, kind="cognition_committed", payload=updated.model_dump(mode="json"))
-            with pytest.raises(ContractViolation, match="RCA_EVALUATION_NOT_CITED_OR_DELIVERED"):
+            with pytest.raises(ContractViolation, match="RCA_REPORT_NOT_CITED_OR_DELIVERED"):
                 finish(tx, [ref])
         else:
             result = finish(tx, [ref])
             assert result.evidence_ids == (FACT,)
-            event = next(e for e in tx.diagnosis_events(CASE) if e.get("ref") == ref)
-            assert event["evaluation"]["references"] == [exact]
+            event = tx.message(CASE, ref, include_basis=True)
+            assert event["reviews"][0]["references"] == [exact]
             assert event["claim_basis"][exact] == {"claims": [exact], "evidence": [evidence]}
 
 
@@ -770,7 +725,7 @@ def test_t46_delivered_claim_with_only_refuting_material_cannot_supply_support(a
         tx.record(
             CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=["claim:counter@1"]
         )
-        with pytest.raises(ContractViolation, match="EVALUATION_EVIDENCE_DENIED"):
+        with pytest.raises(ContractViolation, match="REPORT_EVIDENCE_DENIED"):
             assess(tx, "claim:counter@1")
 
 
@@ -811,10 +766,9 @@ def test_shared_claim_checks_original_delivery_without_granting_source_access(
         )
         if producer_received:
             ref = assess(tx, "claim:shared@1")
-            report(tx, ref)
             assert fact.evidence_id in finish(tx, [ref]).evidence_ids
         else:
-            with pytest.raises(ContractViolation, match="EVALUATION_EVIDENCE_DENIED"):
+            with pytest.raises(ContractViolation, match="REPORT_EVIDENCE_DENIED"):
                 assess(tx, "claim:shared@1")
         assert pin not in material_delivered(tx, CASE, HVA)
 
@@ -841,7 +795,6 @@ def test_one_mechanism_two_explicit_symptoms_and_export(authority, tmp_path):
     store, evidence = authority
     with store.transaction() as tx:
         ref = assess(tx, evidence)
-        report(tx, ref)
         with pytest.raises(ContractViolation, match="RCA_UNEXPLAINED_SYMPTOMS"):
             finish(tx, [ref])
         explanations = [
@@ -861,9 +814,9 @@ def test_one_mechanism_two_explicit_symptoms_and_export(authority, tmp_path):
 def test_relation_adoption_and_counterevidence(authority, relation):
     store, evidence = authority
     with store.transaction() as tx:
-        ref = assess(tx, evidence)
-        report(tx, ref)
-        saved = propose_result(tx, CASE, ROOT, single_proposal(TARGET, [ref]))
+        if relation == "REFUTES":
+            ref = assess(tx, evidence)
+            saved = propose_result(tx, CASE, ROOT, single_proposal(TARGET, [ref]))
         producer = Producer(role="diagnosis.general", instance_handle=ROOT)
         edge = Relation(
             source=BoundRef(ref=FACT, version=evidence_pin(tx.evidence(CASE)[0])),
@@ -889,6 +842,10 @@ def test_relation_adoption_and_counterevidence(authority, relation):
             assert rejected.value.details["repair"] == "reasoning"
             assert rejected.value.details["result_ref"] == saved
         else:
+            # E11. Even a current SUPPORTS edge cannot confer independent support.
+            with pytest.raises(ContractViolation, match="RCA_REPORT_NOT_CITED_OR_DELIVERED"):
+                finish(tx, ["m:unsubmitted"])
+            ref = assess(tx, evidence)
             with pytest.raises(ContractViolation, match="RCA_RELATION_NOT_CURRENT_OR_DELIVERED"):
                 finish(tx, [ref], extra={"relation_refs": [edge.ref]})
             tx.record(
@@ -901,7 +858,7 @@ def test_relation_adoption_and_counterevidence(authority, relation):
 
 def test_mixed_claim_report_loses_withdrawn_topology_basis(authority):
     from anthill.topology.versions import topology_version
-    from anthill.host.report_authority import current_evaluations
+    from anthill.host.report_authority import current_reports
     from anthill.reasoning.graph import EpistemicState
 
     store, evidence = authority
@@ -921,14 +878,13 @@ def test_mixed_claim_report_loses_withdrawn_topology_basis(authority):
         tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn",
                   refs=["claim:mixed@1", f"{structure.ref}@{structure.version}"])
         ref = assess(tx, "claim:mixed@1", topology_basis=lambda: basis)
-        report(tx, ref)
         state = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE))
-        assert ref in current_evaluations(tx, CASE, ROOT, state, topology_version=lambda key: topology_version(basis[key]))
+        assert (ref, TARGET) in current_reports(tx, CASE, ROOT, state, topology_version=lambda key: topology_version(basis[key]))
         assert finish(tx, [ref], topology_basis=lambda _: basis).evidence_ids == (FACT,)
         basis.clear()
-        assert not current_evaluations(tx, CASE, ROOT, state)
+        assert not current_reports(tx, CASE, ROOT, state)
         assert len(state.relations) == 2
-        with pytest.raises(ContractViolation, match="RCA_EVALUATION_NOT_CITED_OR_DELIVERED"):
+        with pytest.raises(ContractViolation, match="RCA_REPORT_NOT_CITED_OR_DELIVERED"):
             finish(tx, [ref], topology_basis=lambda _: basis)
 
 
@@ -936,7 +892,6 @@ def test_claim_refutation_requires_applicable_source_at_finish(authority):
     store, evidence = authority
     with store.transaction() as tx:
         support = assess(tx, evidence)
-        report(tx, support)
         other = tx.evidence(CASE)[0].model_copy(update={
             "evidence_id": "ev:counter", "subject_key": "opposing finding", "fact": {"open": True},
         })
@@ -998,16 +953,12 @@ def test_explicit_request_binds_only_its_delivered_target(authority):
         second = open_parallel_request(tx, target="hyp:two@1", delivered=True)
         first_ref = assess(tx, evidence)
         second_ref = assess(tx, evidence, target="hyp:two@1", request=second)
-        assessments = {
-            row["ref"]: row["request_id"]
-            for row in tx.diagnosis_events(CASE)
-            if row["kind"] == "independent_evaluation"
-        }
+        assessments = {m["message_id"]: m["request_id"] for m in formal_reports(tx, CASE)}
         assert assessments == {first_ref: REQUEST, second_ref: second}
 
 
 @pytest.mark.parametrize("other", ["delivered", "pending", "withheld", "wrong_actor"])
-def test_identical_requests_never_guess_the_evaluation_target(authority, other):
+def test_identical_requests_never_guess_the_report_target(authority, other):
     store, evidence = authority
     with store.transaction() as tx:
         second = open_parallel_request(
@@ -1019,18 +970,18 @@ def test_identical_requests_never_guess_the_evaluation_target(authority, other):
         )
         first = assess(tx, evidence)
         before = tx.diagnosis_events(CASE)
-        with pytest.raises(ContractViolation, match="REPORT_EVALUATION_PROVENANCE"):
-            validate_report(tx, CASE, HVA, second, [first])
+        with pytest.raises(ContractViolation, match="REPORT_REVIEWS_REQUIRED"):
+            validate_report(tx, CASE, HVA, second, {"references":[first]}, resolve=None)
         assert before == tx.diagnosis_events(CASE)
         if other == "delivered":
             other_ref = assess(tx, evidence, request=second)
-            assert [(row["ref"], row["request_id"]) for row in tx.diagnosis_events(CASE)
-                    if row["kind"] == "independent_evaluation"] == [(first, REQUEST), (other_ref, second)]
+            assert [(m["message_id"], m["request_id"]) for m in formal_reports(tx, CASE)] == [
+                (first, REQUEST), (other_ref, second)]
         else:
-            with pytest.raises(ContractViolation, match="EVALUATION_REQUEST_NOT_DELIVERED"):
+            with pytest.raises(ContractViolation, match="REPORT_REQUEST_NOT_DELIVERED"):
                 assess(tx, evidence, request=second)
             assert before == tx.diagnosis_events(CASE)
-        assert set(tx.relations(CASE)) == {REQUEST, second}
+        assert set(tx.relations(CASE)) == (set() if other == "delivered" else {second})
 
 
 @pytest.mark.parametrize("issue", ["closed", "different_case", "wrong_role", "inactive", "version", "superseded"])
@@ -1038,10 +989,9 @@ def test_invalid_request_association_has_no_domain_writes(authority, issue):
     store, evidence = authority
     with store.transaction() as tx:
         actor, request, target = HVA, REQUEST, TARGET
-        error = "EVALUATION_REQUIRES_FORMAL_REQUEST"
+        error = "REPORT_REQUIRES_FORMAL_REQUEST"
         if issue == "closed":
             ref = assess(tx, evidence)
-            report(tx, ref)
         elif issue == "different_case":
             case = "case:unrelated"
             tx.create(CaseRecord(case_id=case, task=tx.get(CASE).task))
@@ -1056,28 +1006,28 @@ def test_invalid_request_association_has_no_domain_writes(authority, issue):
             assert tx.change_status(CASE, HVA, "RUNNING", "DONE")
         elif issue == "superseded":
             submit_hypothesis(tx, "hyp:one", 2, "A new explanation replaces the original.")
-            error = "EVALUATION_TARGET_MISMATCH"
+            error = "REPORT_TARGET_MISMATCH"
         else:
             target = "hyp:one@2"
-            error = "EVALUATION_TARGET_MISMATCH"
+            error = "REPORT_TARGET_MISMATCH"
         before = tx.changes
         with pytest.raises(ContractViolation, match=error):
             assess(tx, evidence, actor=actor, request=request, target=target)
         assert tx.changes == before
         if issue == "closed":
-            assert finish(tx, [ref]).proposal.evaluation_refs == (ref,)
+            assert finish(tx, [ref]).proposal.report_refs == (ref,)
 
 
-def test_ordinary_report_cannot_adopt_another_request_evaluation(authority):
+def test_ordinary_report_cannot_adopt_another_request_report(authority):
     store, evidence = authority
     with store.transaction() as tx:
         ref = assess(tx, evidence)
         ordinary = open_parallel_request(tx, target=evidence, delivered=True)
-        validate_report(tx, CASE, HVA, ordinary, [])
+        validate_report(tx, CASE, HVA, ordinary, {"content": "Ordinary"}, resolve=None)
         before = tx.changes
-        with pytest.raises(ContractViolation, match="REPORT_EVALUATION_PROVENANCE"):
-            validate_report(tx, CASE, HVA, ordinary, [ref])
-        assert tx.changes == before and set(tx.relations(CASE)) == {REQUEST, ordinary}
+        with pytest.raises(ContractViolation, match="REPORT_REQUIRES_FORMAL_REQUEST"):
+            validate_report(tx, CASE, HVA, ordinary, {"reviews": tx.message(CASE, ref)["reviews"]}, resolve=None)
+        assert tx.changes == before and set(tx.relations(CASE)) == {ordinary}
 
 
 def open_parallel_request(tx, *, target, delivered, visible=True, delivered_by=HVA):
@@ -1119,7 +1069,7 @@ def test_only_matching_request_without_visible_target_is_not_evaluable(authority
         tx.close_request(CASE, REQUEST, HVA)
         other = open_parallel_request(tx, target=TARGET, delivered=True, visible=False)
         before = tx.diagnosis_events(CASE)
-        with pytest.raises(ContractViolation, match="EVALUATION_REQUEST_NOT_DELIVERED"):
+        with pytest.raises(ContractViolation, match="REPORT_REQUEST_NOT_DELIVERED"):
             assess(tx, evidence, request=other)
         assert before == tx.diagnosis_events(CASE)
         assert tx.relations(CASE) == {other: (ROOT, HVA)}
@@ -1147,7 +1097,6 @@ def test_shared_claim_in_result_uses_producer_delivery(authority, delivered_to_p
     store, evidence = authority
     with store.transaction() as tx:
         ref = assess(tx, evidence)
-        report(tx, ref)
         fact = tx.evidence(CASE)[0].model_copy(update={"evidence_id": "ev:observation:private"})
         tx.append_evidence(fact)
         pin = f"{fact.evidence_id}@{evidence_pin(fact)}"

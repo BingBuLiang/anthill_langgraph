@@ -59,7 +59,7 @@ async def test_terminal_and_recovery_distinguish_partial_from_abstention(
     assert committed.diagnostic_decision == ("partial" if partial else "abstain")
     assert committed.proposal.unresolved == ("The mechanism is not established.",)
     assert committed.evidence_ids == ((FACT,) if partial else ())
-    assert not committed.anchor_bindings and not committed.proposal.evaluation_refs
+    assert not committed.anchor_bindings and not committed.proposal.report_refs
     recovered = recover_diagnosis_trace(SQLiteDomainStore(store.path, read_only=True), CASE)
     assert recovered["diagnosis_result"] == committed.model_dump(mode="json")
     assert recovered["rendered_answer"] == result.rendered_answer

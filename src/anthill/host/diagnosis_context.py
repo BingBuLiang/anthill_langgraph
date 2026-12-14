@@ -1,7 +1,7 @@
 """Derive GDA coverage feedback from submitted Results and current Case records."""
 
-from anthill.host.history import material_delivered
-from anthill.host.report_authority import current_evaluations, evaluation_delivered, evaluations
+from anthill.host.history import delivered_messages, material_delivered
+from anthill.host.report_authority import current_reports, formal_reports
 from anthill.reasoning.graph import EpistemicState
 from anthill.topology.versions import topology_version
 
@@ -39,34 +39,33 @@ def diagnosis_context(tx, case, actor, structure, *, graph_pins):
                 or not all(case.task.allows_fault_target(device) for device in row.fault_targets)):
             continue
         candidates[pin] = {
-            "version_ref": pin, "fault_targets": list(row.fault_targets), "evaluations": [],
+            "version_ref": pin, "fault_targets": list(row.fault_targets), "reports": [],
             **({"mechanism": row.mechanism} if pin not in graph_pins else {}),
         }
 
     if candidates:
-        delivered_reviews = [
-            row for row in evaluations(tx, case_id) if row["evaluation"]["target_ref"] in candidates
-            and evaluation_delivered(tx, case_id, actor, row["ref"])
-        ]
-        if delivered_reviews:
-            active = current_evaluations(
-                tx, case_id, actor, state,
-                topology_version=lambda ref: topology_version(structure[ref]) if ref in structure else None,
-            )
-            for row in delivered_reviews:
-                item = row["evaluation"]
-                candidates[item["target_ref"]]["evaluations"].append({
-                    "ref": row["ref"], "coverage": item["coverage"], "verdict": item["verdict"],
-                    "applicable": row["ref"] in active,
-                })
+        confirmed = dict(delivered_messages(tx, case_id, actor))
+        active = current_reports(
+            tx, case_id, actor, state,
+            topology_version=lambda ref: topology_version(structure[ref]) if ref in structure else None,
+        )
+        for message in formal_reports(tx, case_id):
+            mid = message["message_id"]
+            for item in message["reviews"]:
+                target = item["target_ref"]
+                if target in candidates and target in confirmed.get(mid, ()):
+                    candidates[target]["reports"].append({
+                        "message_id": mid, "coverage": item["coverage"], "verdict": item["verdict"],
+                        "applicable": (mid, target) in active,
+                    })
 
     saved, pending = result_feedback(log, actor)
     current = next(reversed(saved.values()), {})
     submitted = [{
         "result_ref": row["ref"], "kind": row["proposal"]["kind"],
         "hypotheses": list(_selected(row["proposal"], candidates)),
-        "evaluations": [ref for item in row["proposal"].get("selected", ()) for ref in item["evaluations"]]
-                       or row["proposal"].get("evaluations", []),
+        "reports": [ref for item in row["proposal"].get("selected", ()) for ref in item["reports"]]
+                       or row["proposal"].get("reports", []),
         "limitations": row["proposal"].get("limitations", []),
         "unresolved": row["proposal"].get("unresolved", []),
     } for row in saved.values()]

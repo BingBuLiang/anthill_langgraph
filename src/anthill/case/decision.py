@@ -1,4 +1,4 @@
-"""Validate a diagnosis against bound evidence, hypotheses and independent evaluations."""
+"""Validate a diagnosis against bound evidence, hypotheses and independent reports."""
 
 from collections.abc import Callable
 
@@ -26,8 +26,8 @@ def evaluate_response[T](
     evidence_version: str,
     bind_version: Callable,
     sources: Callable,
-    require_evaluations: Callable,
-    bind_evaluation: Callable,
+    require_reports: Callable,
+    bind_report: Callable,
     check_output: Callable,
     assemble: Callable[..., T],
 ) -> tuple[T | None, dict | None]:
@@ -73,8 +73,9 @@ def evaluate_response[T](
     bindings = []
     alternatives = []
     symptoms = []
-    evaluations_by_hypothesis = {}
-    evaluation_refs = ()
+    reports_by_target = {}
+    report_refs = ()
+    adopted_reports = []
     basis_bindings = []
     limitations = action.limitations
     unresolved = action.unresolved
@@ -113,26 +114,27 @@ def evaluate_response[T](
                 check(field, case.task.require_fault_targets, (anchor[0].device,))
                 anchors.append(anchor[0])
                 bindings.append(anchor[1])
-        for evaluation_index, ref in enumerate(item.evaluations):
+        for report_index, ref in enumerate(item.reports):
             if ref in adopted:
                 error(
-                    f"{path}.evaluations[{evaluation_index}]",
-                    "RCA_DUPLICATE_EVALUATION_REFERENCE",
-                    "Adopt an independent evaluation only once.",
+                    f"{path}.reports[{report_index}]",
+                    "RCA_DUPLICATE_REPORT_REFERENCE",
+                    "Adopt an independent report only once.",
                     reference=ref,
                 )
             adopted.add(ref)
         if subject is not None:
             chosen[subject.ref] = subject
             check(
-                f"{path}.evaluations",
-                require_evaluations,
+                f"{path}.reports",
+                require_reports,
                 f"{subject.ref}@{subject.version}",
-                item.evaluations,
-                f"{path}.evaluations",
+                item.reports,
+                f"{path}.reports",
             )
-            evaluations_by_hypothesis[subject.ref] = item.evaluations
-        evaluation_refs = item.evaluations
+            reports_by_target[item.hypothesis] = item.reports
+        report_refs = item.reports
+        adopted_reports = [(ref, item.hypothesis) for ref in report_refs]
 
         expected = {row.symptom_id for row in case.task.goal.symptoms}
         seen_symptoms = set()
@@ -180,12 +182,16 @@ def evaluate_response[T](
         for index, ref in enumerate(action.hypotheses):
             if subject := hypothesis(ref, f"hypotheses[{index}]"):
                 chosen[subject.ref] = subject
-        evaluation_refs = action.evaluations
+        reports_by_target = action.reports
+        adopted_reports = [(ref, target) for target, refs in action.reports.items() for ref in refs]
+        report_refs = tuple(dict.fromkeys(ref for ref, _ in adopted_reports))
+        if len(adopted_reports) > 16 or len(set(adopted_reports)) != len(adopted_reports):
+            error("reports", "RCA_INVALID_REPORT_SELECTION", "Choose at most 16 distinct report judgments.")
 
     if not errors:
-        for index, ref in enumerate(evaluation_refs):
-            field = f"evaluations[{index}]"
-            if bound := check(field, bind_evaluation, ref, field):
+        for index, (ref, target) in enumerate(adopted_reports):
+            field = f"reports[{index}]"
+            if bound := check(field, bind_report, ref, target, field):
                 basis_bindings.append(bound)
         if partial and not basis_bindings:
             error(
@@ -202,11 +208,11 @@ def evaluate_response[T](
         evidence_version=evidence_version,
         summary=summary,
         selected_hypotheses=tuple(chosen),
-        evaluation_refs=evaluation_refs,
+        report_refs=report_refs,
         hypothesis_bindings=tuple(
             BoundRef(ref=row.ref, version=row.version) for row in chosen.values()
         ),
-        evaluations_by_hypothesis=evaluations_by_hypothesis,
+        reports_by_target=reports_by_target,
         anchors=tuple(anchors),
         basis=action.basis if complete or partial else (),
         explained_symptoms=tuple(row.symptom for row in symptoms),

@@ -88,7 +88,7 @@ def test_anchor_native_schema_and_binder_agree(change, accepted):
         "kind": "CONCLUDE",
         "summary": "Controlled example.",
         "selected": [
-            {"hypothesis": "hyp:edge@1", "evaluations": ["v:fixture"], "anchors": [MISSING | change]}
+            {"hypothesis": "hyp:edge@1", "reports": ["m:fixture"], "anchors": [MISSING | change]}
         ],
         "basis": ["E1"],
         "explained_symptoms": [dict(symptom="symptom-1",explanation="The control failed.",hypotheses=["hyp:edge@1"])],

@@ -64,20 +64,17 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
             if any(event.get("message", {}).get("primitive") == "REQUEST" for event in ctx["events"]):
                 return [("inspect_evidence", {"ref": FACT})]
             if feedback[0]["name"] == "inspect_evidence":
-                return [("evaluate_independently", {
+                return [("report", {
                     "request_id": requests[0],
-                    "evaluation": {
+                    "reviews": [{
                         "target_ref": subjects[0 if scenario == "late_refutation" else index], "references": [FACT], "coverage": "FULL_MECHANISM",
                         "verdict": "REFUTED" if scenario in {"competing", "late_refutation"} and index else "SUPPORTED",
-                        "content": "An independently grounded assessment.",
-                    },
-                })]
-            reviews.append(feedback[0]["result"]["evaluation_ref"])
-            return [("report", {
-                "request_id": requests[0], "content": "Independent assessment.", "references": reviews[-1:],
-            }), WAIT]
+                        "reason": "An independently grounded assessment.",
+                    }],
+                }), WAIT]
 
         assert actor == GDA
+        reviews.extend(m["message_id"] for e in ctx["events"] if "reviews" in (m := e.get("message", {})))
         turn = turns[actor]
         if turn == 1:
             append_observation(store)
@@ -114,7 +111,7 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
             entries = {row["version_ref"]: row for row in view["diagnostic_hypotheses"]}
             assert set(entries) == set(subjects)
             assert entries[subjects[0]]["in_current_result"]
-            assert not entries[subject]["in_current_result"] and not entries[subject]["evaluations"]
+            assert not entries[subject]["in_current_result"] and not entries[subject]["reports"]
             return [finish(drafts[0])]
         if scenario == "truncated" and turn == verified + 4:
             assert not view.get("diagnostic_coverage")
@@ -123,7 +120,7 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
         visible = {row["version_ref"]: row for row in view["diagnostic_hypotheses"]}
         assert set(visible) == set(subjects)
         if turn == 2:
-            assert all(not row["evaluations"] and not row["in_current_result"] for row in visible.values())
+            assert all(not row["reports"] and not row["in_current_result"] for row in visible.values())
         if 2 <= turn <= verified + 1:
             return [("request", {
                 "receiver": HVA, "content": "Independently check the mechanism.",
@@ -131,7 +128,7 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
             }), WAIT]
         if turn == verified + 2:
             # The currently arriving REPORT has not been confirmed on this input.
-            assert not visible[subjects[verified - 1]]["evaluations"]
+            assert not visible[subjects[verified - 1]]["reports"]
             return [submit()]
         if turn == verified + 3:
             drafts.append(feedback[0]["result"])
@@ -145,8 +142,8 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
             for i, subject in enumerate(subjects):
                 row = visible[subject]
                 assert row["in_current_result"] == (i < draft_count)
-                assert row["evaluations"] == ([{
-                    "ref": reviews[i], "coverage": "FULL_MECHANISM",
+                assert row["reports"] == ([{
+                    "message_id": reviews[i], "coverage": "FULL_MECHANISM",
                     "verdict": "REFUTED" if scenario == "competing" and i else "SUPPORTED",
                     "applicable": True,
                 }] if i < verified else [])
@@ -164,7 +161,7 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
             if scenario == "bad_id":
                 return [finish("result:unknown")]
             if scenario == "partial":
-                return [proposal(subjects[1], ["v:unknown"])]
+                return [proposal(subjects[1], ["m:unknown"])]
             if scenario in {"both", "three"}:
                 return [submit(1)]
             if scenario == "revised":
@@ -189,7 +186,7 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
             assert feedback[0]["detail"][0]["repair"] == "FINISH"
             return [finish(drafts[0])]
         if scenario == "partial" and turn == verified + 4:
-            assert feedback[0]["reason_code"] == "RCA_EVALUATION_NOT_CITED_OR_DELIVERED"
+            assert feedback[0]["reason_code"] == "RCA_REPORT_NOT_CITED_OR_DELIVERED"
             assert len(view["submitted_results"]) == 1
             return [("propose_result", {"kind": "PARTIAL", "basis": [FACT],
                      "summary": "One finding remains.", "unresolved": ["Second investigation failed."]})]

@@ -71,4 +71,4 @@ async def test_vertical_ordinary_revision_uses_direct_observation(tmp_path, monk
         assert state.explanation(ref,hypothesis.version) == "The upstream cause needs investigation."
         assert hypothesis.version == 1
         assert tx.evidence(CASE)
-        assert not any(e["kind"] == "independent_evaluation" for e in log)
+        assert not any(e.get("outcome") == "REPORTED" and "reviews" in tx.message(CASE, e["message_id"]) for e in log)

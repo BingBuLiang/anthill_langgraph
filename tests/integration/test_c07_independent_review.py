@@ -23,13 +23,7 @@ async def test_current_refutation_requires_review_on_real_sdk_wire(tmp_path, mon
     )
     assert finish["outcome"] == "REJECTED" and result.diagnosis_result is None
     assert finish["reason_code"] == "RCA_CONTESTED_MECHANISM"
-    assert reviews[0]["evaluation"]["target_ref"] == reviews[1]["evaluation"]["target_ref"]
+    assert reviews[0]["reviews"][0]["target_ref"] == reviews[1]["reviews"][0]["target_ref"]
     root = [ctx for ctx in wires if ctx["capability"] == GDA]
-    assert {r["ref"] for r in root[3]["workbench"]["evaluations"]} == {r["ref"] for r in reviews}
-    if review != "omitted":
-        assert any(
-            f["outcome"] == "REJECTED"
-            for ctx in wires
-            if ctx["capability"] != GDA
-            for f in ctx["workbench"]["feedback"]
-        )
+    assert {e["message"]["message_id"] for c in root for e in c["events"]
+            if "reviews" in e.get("message",{})} == {r["message_id"] for r in reviews}

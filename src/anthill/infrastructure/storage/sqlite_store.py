@@ -602,16 +602,26 @@ class DomainTransaction:
     def add_message(
         self, case_id, message_id, primitive, sender, receiver, content, pins, request_id=None,
     ) -> None:
+        if primitive == "REPORT" and isinstance(content, dict):
+            # The existing body and pins columns hold the reviews and their frozen sources.
+            pins = {"claim_basis": content["claim_basis"]}
+            content = dumps(content["reviews"], ensure_ascii=False)
         self._db.execute(
             "INSERT INTO messages VALUES (?,?,?,?,?,?,?,?)",
             (case_id, message_id, primitive, sender, receiver, content, dumps(pins), request_id),
         )
 
-    def message(self, case_id: str, message_id: str) -> dict:
+    def message(self, case_id: str, message_id: str, *, include_basis=False) -> dict:
         row = dict(self._one(
             "SELECT * FROM messages WHERE case_id=? AND message_id=?", case_id, message_id,
         ))
-        row["references"] = loads(row.pop("pins"))
+        pins = loads(row.pop("pins"))
+        if isinstance(pins, dict):
+            row["reviews"] = loads(row.pop("content"))
+            if include_basis:
+                row["claim_basis"] = pins["claim_basis"]
+            pins = []
+        row["references"] = pins
         return row
 
     def record(self, case_id: str, **event) -> int:

@@ -15,12 +15,13 @@ from anthill.evidence.epochs import current_epochs
 from anthill.host.dispatch import dispatch
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import confirm_delivery, record_reply
-from anthill.host.report_authority import evaluation_delivered, formal_request, validate_report
+from anthill.host.report_authority import formal_request
+from anthill.host.history import delivered_messages
 from anthill.host.session import load_context
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
-def test_q1_report_requires_both_requested_evaluations(tmp_path):
+def test_q1_report_requires_both_requested_reviews(tmp_path):
     trace = os.environ.get("ANTHILL_Q1_REPORT_TRACE")
     if not trace:
         pytest.skip("Set ANTHILL_Q1_REPORT_TRACE to replay the archived two-target Q1 case.")
@@ -84,16 +85,15 @@ def test_q1_report_requires_both_requested_evaluations(tmp_path):
         assert {key: message[key] for key in request} == request
     hooks = runtime_hooks(roles=roles, read_gateway=None, capabilities=None, epochs=epochs,
                           allow_model_raw_output=True, store=store, workbench_enabled=False)
-    options = dict(roles=roles, validate_report=validate_report,
+    options = dict(roles=roles, validate_report=hooks["validate_report"],
                    tools={tag: hooks["tools"][tag] for tag in roles.get(actor).tool_tags},
                    authorize=hooks["authorize"], resolve=hooks["resolve"])
     with store.transaction() as tx:
         assert dispatch(tx, case, sent["turn"], sent["ordinal"], **options) == sent
         basis = tx.turn_basis(case, turn)
-        result = dispatch(tx, case, turn, completed["ordinal"], **options)
-        assert result["outcome"] == "EXECUTED", result
         original_ref = completed["result"]["evaluation_ref"]
-        hypothesis_ref = result["result"]["evaluation_ref"]
+        judgment = dict(evaluation["evaluation"])
+        judgment["reason"] = judgment.pop("content")
         tx.end_turn(case, turn)
 
     def act(identity, name, arguments):
@@ -109,45 +109,39 @@ def test_q1_report_requires_both_requested_evaluations(tmp_path):
 
     for index, (_, recorded) in enumerate(reports):
         assert recorded["request_id"] == request_id and original_ref in recorded["references"]
-        refs = [hypothesis_ref if r == original_ref else r for r in recorded["references"]]
-        rejected = act(f"report-{index}", "report", recorded | {"references": refs})
-        assert rejected["outcome"] == "REJECTED" and rejected["reason_code"] == "REPORT_EVALUATION_REQUIRED"
+        rejected = act(f"report-{index}", "report", {"request_id": request_id, "reviews": [judgment]})
+        assert rejected["outcome"] == "REJECTED" and rejected["reason_code"] == "REPORT_REVIEWS_REQUIRED"
         [detail] = rejected["detail"]
         assert detail["required_targets"] == [hypothesis, claim]
-        assert detail["evaluated_targets"] == [hypothesis]
+        assert detail["reviewed_targets"] == [hypothesis]
         assert detail["missing_targets"] == [claim]
-        assert "evaluate_independently" in detail["next_step"] and "REPORT" in detail["next_step"]
+        assert "reviews" in detail["next_step"] and "REPORT" in detail["next_step"]
 
     with store.transaction(write=False) as tx:
         assert tx.relations(case) == {request_id: (caller, actor)} and not tx.pending(case, caller)
-        assert not evaluation_delivered(tx, case, caller, hypothesis_ref)
+        assert not any(e.get("outcome") == "REPORTED" for e in tx.diagnosis_events(case))
         last = hooks["project"](tx, case, actor, tx.history(case, actor)[-1:])["native_history"][-1]
         assert last["role"] == "tool" and loads(last["content"])["detail"] == [detail]
 
-    supplemental = act("claim-review", "evaluate_independently", {
-        "request_id": request_id,
-        "evaluation": {
-            "target_ref": claim, "coverage": "PARTIAL", "verdict": "UNDETERMINED", "references": [],
-            "content": "The location of the configuration error remains unresolved. "
-                       "Excluding a device from attribution does not prove a fault on another device.",
-        },
-    })
-    assert supplemental["outcome"] == "EXECUTED", supplemental
-    both = [hypothesis_ref, supplemental["result"]["evaluation_ref"]]
-    accepted = act("complete-report", "report", recorded | {"references": both})
+    both = [judgment, {
+        "target_ref": claim, "coverage": "PARTIAL", "verdict": "UNDETERMINED", "references": [],
+        "reason": "The location of the configuration error remains unresolved.",
+    }]
+    accepted = act("complete-report", "report", {"request_id":request_id, "reviews":both})
     assert accepted["outcome"] == "ACCEPTED"
     with SQLiteDomainStore(replay).transaction() as tx:
         assert not tx.relations(case) and tx.instances(case)[caller]["status"] == "RUNNING"
-        assert not any(evaluation_delivered(tx, case, caller, ref) for ref in both)
+        assert accepted["message_id"] not in dict(delivered_messages(tx, case, caller))
         ctx = load_context(tx, case, caller, roles, hooks["authorize"], hooks["resolve"], project=None)
         [incoming] = ctx["events"]
         message = incoming["message"]
         assert message["primitive"] == "REPORT" and message["request_id"] == request_id
-        assert message["references"] == both and message["content"] == recorded["content"]
+        assert [r["target_ref"] for r in message["reviews"]] == [hypothesis, claim]
+        assert [r["reason"] for r in message["reviews"]] == [r["reason"] for r in both]
         tx.claim_turn(case, caller, "receive-report")
         assert confirm_delivery(tx, case, caller, "receive-report", ctx, [incoming["sequence"]], [])
         tx.end_turn(case, "receive-report")
     with SQLiteDomainStore(replay, read_only=True).transaction(write=False) as tx:
-        assert all(evaluation_delivered(tx, case, caller, ref) for ref in both)
+        assert dict(delivered_messages(tx, case, caller))[accepted["message_id"]] == [hypothesis, claim]
         [closure] = [e for e in tx.diagnosis_events(case) if e["kind"] == "closed"]
         assert closure["request_id"] == request_id and closure["outcome"] == "REPORTED"

@@ -20,7 +20,7 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
 @pytest.mark.parametrize("adverse", [True, False])
-async def test_adverse_causal_comparison_cannot_be_hidden_by_a_supportive_evaluation(
+async def test_adverse_causal_comparison_cannot_be_hidden_by_a_supportive_review(
     tmp_path, monkeypatch, adverse
 ):
     store = SQLiteDomainStore(tmp_path / "counter.db")
@@ -28,6 +28,9 @@ async def test_adverse_causal_comparison_cannot_be_hidden_by_a_supportive_evalua
     refs = {}
 
     def respond(ctx):
+        for event in ctx["events"]:
+            if "reviews" in event.get("message", {}):
+                refs["report"] = event["message"]["message_id"]
         cap = ctx["capability"]
         calls[cap] += 1
         n = calls[cap]
@@ -38,21 +41,20 @@ async def test_adverse_causal_comparison_cannot_be_hidden_by_a_supportive_evalua
             if n == 2:
                 return [
                     (
-                        "evaluate_independently",
+                        "report",
                         {
                             "request_id": ctx["inbound"][0],
-                            "evaluation": {
+                            "reviews": [{
                                 "target_ref": refs["target"],
                                 "coverage": "FULL_MECHANISM",
                                 "references": [FACT],
                                 "verdict": "SUPPORTED",
-                                "content": "Independently support the target from the state record.",
-                            },
+                                "reason": "Independently support the target from the state record.",
+                            }],
                         },
-                    )
+                    ),
+                    WAIT,
                 ]
-            refs["evaluation"] = feedback[0]["result"]["evaluation_ref"]
-            return [("report", {"request_id": ctx["inbound"][0], "content": "Review finished.", "references": [refs["evaluation"]]}), WAIT]
         if n == 1:
             append_observation(store)
             return [
@@ -88,7 +90,7 @@ async def test_adverse_causal_comparison_cannot_be_hidden_by_a_supportive_evalua
                 WAIT,
             ]
         if n == 3:
-            name, args = proposal(refs["target"], [refs["evaluation"]])
+            name, args = proposal(refs["target"], [refs["report"]])
             args["alternative_hypotheses"] = [refs["alternative"]]
             args["decisive_counterevidence"] = adverse
             args["summary"] += " The direct record covers the alternative."

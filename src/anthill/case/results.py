@@ -19,11 +19,10 @@ from anthill.evidence.decision_basis import bind_source, evidence_version
 from anthill.evidence.references import ReferenceIssue, evidence_pin
 from anthill.evidence.epochs import current_epochs
 from anthill.host.decision_sources import evidence_source, response_sources
-from anthill.host.history import material_delivered
+from anthill.host.history import delivered_messages, material_delivered
 from anthill.host.report_authority import (
-    current_evaluations,
-    evaluation_delivered,
-    require_selected_evaluations,
+    current_reports,
+    require_selected_reports,
 )
 from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.provenance import structural_dependencies, trace
@@ -75,28 +74,27 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None):
     received = material_delivered(tx, case_id, actor)
 
     structure_version = _structure_version(tx, state, topology_basis)
-    current = current_evaluations(tx, case_id, actor, state, topology_version=structure_version)
-    delivered = {ref for ref in current if evaluation_delivered(tx, case_id, actor, ref)}
+    current = current_reports(tx, case_id, actor, state, topology_version=structure_version)
+    delivered = dict(delivered_messages(tx, case_id, actor))
     stamped_evidence = evidence_version(epochs, tx.evidence(case_id))
 
     bind_version = _version_binder(received)
 
-    def adopt_evaluation(ref, field):
-        if ref not in delivered:
-            raise ContractViolation("RCA_EVALUATION_NOT_CITED_OR_DELIVERED")
-        evaluation = current[ref]
-        target = evaluation["target_ref"]
+    def adopt_report(ref, target, field):
+        if target not in delivered.get(ref, ()) or (ref, target) not in current:
+            raise ContractViolation("RCA_REPORT_NOT_CITED_OR_DELIVERED")
+        report = current[ref, target]
         key = target.rsplit("@", 1)[0]
         subject = state.hypothesis(key) or state.claims.get(key)
         version = getattr(subject, "version", None)
         if target != f"{key}@{version}":
-            raise ContractViolation("RCA_EVALUATION_TARGET_MISMATCH")
-        if evaluation["source_pins"]:
+            raise ContractViolation("RCA_REPORT_TARGET_MISMATCH")
+        if report["source_pins"]:
             return DiagnosisBasisBinding(
                 reference=ref,
                 sources=tuple(
                     bind_source(*evidence_source(tx, case_id, source, epochs=epochs))
-                    for source in evaluation["source_pins"]
+                    for source in report["source_pins"]
                 ),
             )
         return None
@@ -112,12 +110,12 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None):
             return None
         return span.span_id if span else evidence_pin(record)
 
-    def require_evaluations(target, refs, field):
+    def require_reports(target, refs, field):
         ref, version = target.rsplit("@", 1)
         for dependency in structural_dependencies(state, BoundRef(ref=ref, version=int(version))):
             if structure_version(dependency.ref) != dependency.version:
                 raise ContractViolation("RCA_STRUCTURE_STALE")
-        require_selected_evaluations(
+        require_selected_reports(
             target, refs, field, current=current, delivered=delivered
         )
         for edge in state.relations:
@@ -154,8 +152,8 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None):
         bind_version=bind_version,
         sources=partial(response_sources, tx, case_id, actor, epochs, state, bind_version,
                         topology_version=structure_version),
-        require_evaluations=require_evaluations,
-        bind_evaluation=adopt_evaluation,
+        require_reports=require_reports,
+        bind_report=adopt_report,
         check_output=scoring_line,
         assemble=assemble,
     )
@@ -184,7 +182,7 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None):
         )
     elif code == "CTBENCH_ANSWER_FIELDS":
         guidance = "Correct the Result anchor with propose_result. Changing finish.content cannot change anchors."
-    elif code.startswith(("HYPOTHESIS_", "CLAIM_", "RCA_EVALUATION_", "RCA_INDEPENDENT_",
+    elif code.startswith(("HYPOTHESIS_", "CLAIM_", "RCA_REPORT_", "RCA_INDEPENDENT_",
                           "RCA_STRUCTURE_", "RCA_CONTESTED_", "RCA_DECISIVE_")):
         repair = "reasoning"
         guidance = (
@@ -211,12 +209,15 @@ def _combine(proposals, task):
             conflict("Select ABSTAIN alone, or select the supported Results without ABSTAIN.")
         return proposals[0]
     mechanisms = {}
+    selections = set()
     for p in proposals:
-        for target, evaluations in p.evaluations_by_hypothesis.items():
-            if target in mechanisms:
+        if p.decision == DiagnosisDecision.CONCLUDE:
+            if selections.intersection(p.selected_hypotheses):
                 conflict("Select only one revision of each RCA in finish.references.")
-            mechanisms[target] = evaluations
-    if any(row.ref in mechanisms for row in distinct("alternative_hypotheses")):
+            selections.update(p.selected_hypotheses)
+        for target, reports in p.reports_by_target.items():
+            mechanisms[target] = tuple(dict.fromkeys((*mechanisms.get(target, ()), *reports)))
+    if any(row.ref in selections for row in distinct("alternative_hypotheses")):
         conflict("A selected RCA is also an alternative. Choose consistent Results or revise with propose_result.")
     partial = DiagnosisDecision.PARTIAL in decisions
     missing = {s.symptom_id for s in task.goal.symptoms} - set(distinct("explained_symptoms"))
@@ -236,7 +237,7 @@ def _combine(proposals, task):
         case_revision=proposals[0].case_revision, evidence_version=proposals[0].evidence_version,
         summary="\n".join(dict.fromkeys(p.summary for p in proposals)),
         follow_up="\n".join(dict.fromkeys(p.follow_up for p in proposals if p.follow_up)) or None,
-        evaluations_by_hypothesis=mechanisms,
+        reports_by_target=mechanisms,
         anchors=tuple(anchor for p in proposals for anchor in p.anchors),
         symptom_explanations=tuple(SymptomExplanation(
             symptom=symptom,
@@ -244,7 +245,7 @@ def _combine(proposals, task):
             hypotheses=tuple(ref for item in items for ref in item.hypotheses),
         ) for symptom, items in explanations.items()),
         **{key: distinct(key) for key in (
-            "selected_hypotheses", "hypothesis_bindings", "basis", "evaluation_refs", "relation_refs",
+            "selected_hypotheses", "hypothesis_bindings", "basis", "report_refs", "relation_refs",
             "alternative_hypotheses", "explained_symptoms", "limitations", "unresolved",
         )},
     )

@@ -93,7 +93,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         async with asyncio.timeout(limits["deadline"] - time()):
             message, finish, tokens, confirmed, materials = await invoke(
                 definition, context,
-                [item for item in communication_tools()
+                [item for item in communication_tools(capability=context["capability"])
                  if item["function"]["name"] != "finish" or (actor == owner and "propose_result" in tools)]
                 + [t[0] for t in tools.values()],
                 limits["token_bound"],
