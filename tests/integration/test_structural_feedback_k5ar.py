@@ -132,6 +132,10 @@ async def test_q1_vrrp_replay_schema_and_cited_typed_relation(tmp_path, monkeypa
         if turns == 3:
             return [assert_items(first_schema | {"basis_refs": [pin]})]
         if turns == 4:
+            notice = ctx["repetition_feedback"]
+            assert notice["tool"] == "assert_structure" and notice["count"] == 2
+            assert notice["field_path"] == "assertions[0].relation"
+            assert "lowercase" in notice["guidance"]
             assert not graph(store).edges
             # The original lowercase call still has its endpoints in the wrong direction.
             return [assert_items(first | {"basis_refs": [pin]})]
@@ -154,7 +158,7 @@ async def test_q1_vrrp_replay_schema_and_cited_typed_relation(tmp_path, monkeypa
     invalid, repeated, wrong, corrected = (row["result"] for row in records(store, "assert_structure"))
     assert invalid["assertions"][0]["field_path"] == "assertions[0].relation"
     assert "lowercase" in invalid["assertions"][0]["detail"] and "retry_guidance" not in invalid
-    assert "Do not resubmit it as-is" in repeated["retry_guidance"] and "HANDOFF or REPORT" in repeated["retry_guidance"]
+    assert repeated == invalid
     assert wrong["assertions"][0]["code"] == "STRUCTURAL_RELATION_ENDPOINTS"
     assert [row["code"] for row in corrected["assertions"][:2]] == [
         "STRUCTURAL_VRRP_SOURCE_REQUIRED", "STRUCTURAL_VRRP_INTERFACE_MISMATCH",

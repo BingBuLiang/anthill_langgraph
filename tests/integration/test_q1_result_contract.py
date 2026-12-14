@@ -109,13 +109,12 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
             finish = loads(finish_call["function"]["arguments"])
             case, actor, limits = branch.execute("SELECT case_id,owner,limits FROM cases").fetchone()
             assert actor == turns[28][1] == turns[31][1] == "diagnosis.general"
-            history, bases = [], {}
+            history = []
             for turn, _, reply_json in turns[31:]:
                 events = [loads(j) for j, in branch.execute(
                     """SELECT payload FROM diagnosis_events WHERE json_extract(payload,'$.turn')=?
                        ORDER BY sequence""", (turn,),
                 )]
-                bases[turn] = next(row["basis"] for row in events if row["kind"] == "invoked")
                 history.append((loads(reply_json), [row for row in events if row["kind"] == "action"]))
             assert len(history) == 39
             assert all(loads(reply["tool_calls"][0]["function"]["arguments"]) == finish
@@ -123,11 +122,10 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
                        for reply, events in history)
 
             def repeat_at(n):
-                return repetition_feedback(history[:n], bases[turns[30+n][0]], bases.get,
-                                           role=actor, is_owner=True, has_request=False)
+                return repetition_feedback(history[:n])
 
-            assert repeat_at(2) is None
-            for n in (3, 39):
+            assert repeat_at(1) is None
+            for n in (2, 3, 39):
                 reminder = repeat_at(n)
                 assert reminder["tool"] == "finish" and "propose_result" in reminder["guidance"]
             cutoff, basis_json = branch.execute(

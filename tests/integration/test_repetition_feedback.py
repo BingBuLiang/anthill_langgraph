@@ -23,40 +23,20 @@ def exchange(turn, name, arguments, *, result=None, error=None):
     )
 
 
-@pytest.mark.parametrize("role,owner,inbound,hint", [
-    ("diagnosis.scoping", True, False, "HANDOFF"),
-    ("diagnosis.scoping", False, True, "REPORT"),
-    ("diagnosis.general", True, False, None),
-])
-def test_role_advice_and_invocation_boundary(role, owner, inbound, hint):
-    basis = {"case": 1, "topology": "v1", "repetition": "task-evidence-v1"}
+def test_restore_starts_new_series_without_repeating_text():
     old = exchange("a", "restore_evidence", {"observation_ids": ["obs:x"], "before": 0},
                    result={"text": "resident text", "material_ref": "span:x", "start_byte": 0, "end_byte": 13})
-    visible = [exchange(turn, "restore_evidence", {"observation_ids": ["obs:x"],
-                                                 "stream": "stdout"},
-                        result={"status": "ALREADY_VISIBLE", "material_ref": "span:x",
-                                "start_byte": 0, "end_byte": 13})
-               for turn in ("b", "c")]
-    history = [old, *visible]
-    def detect(items, current=basis):
-        return repetition_feedback(items, current, lambda _: basis, role=role,
-                                   is_owner=owner, has_request=inbound)
-
-    assert detect(history[:2]) is None
-    feedback = detect(history)
-    assert feedback["consecutive_count"] == 3 and feedback["last_tool_call_id"] == "c"
+    visible = exchange("b", "restore_evidence", {"observation_ids": ["obs:x"], "stream": "stdout"},
+                       result={"status": "ALREADY_VISIBLE", "material_ref": "span:x",
+                               "start_byte": 0, "end_byte": 13})
+    assert repetition_feedback([old, visible])["count"] == 2
+    history = [old, visible, exchange("d", "restore_evidence", {"observation_ids": ["obs:y"]},
+                                      error="POLICY_DENIED"), visible]
+    feedback = repetition_feedback(history)
+    assert feedback["count"] == 3 and feedback["status"] == "ALREADY_VISIBLE"
     assert "resident text" not in json.dumps(feedback)
-    if hint is not None:
-        assert hint in feedback["guidance"]
-    else:
-        assert all(word not in feedback["guidance"] for word in ("HANDOFF", "REPORT"))
-    for key in basis:
-        assert detect(history, basis | {key: "changed"}) is None
-    different = exchange("d", "restore_evidence", {"observation_ids": ["obs:other"]}, error="POLICY_DENIED")
-    assert detect([old, different, *visible]) is None
-    changed_result = exchange("d", "restore_evidence", {"observation_ids": ["obs:x"]},
-                              result={"material_ref": "span:new", "start_byte": 0, "end_byte": 13})
-    assert detect([*history[:2], changed_result]) is None
+    assert repetition_feedback([*history, old]) is None
+    assert repetition_feedback([*history, old, visible])["count"] == 2
 
 
 @pytest.mark.parametrize("tool", ["restore_evidence", "inspect_evidence", "query_topology"])
@@ -85,6 +65,13 @@ def test_recorded_q1_action_replays_three_times(tool):
         assert pairs, tool
         if tool == "restore_evidence":
             samples = pairs[-3:]
+            # The older archive reattached text on every restore. It has no
+            # ALREADY_VISIBLE outcome and cannot establish a missing delivery.
+            assert len(samples) == 3
+            assert len({rows[0]["result"]["material_ref"] for _, rows in samples}) == 1
+            assert all(rows[0]["result"]["text"] for _, rows in samples)
+            assert repetition_feedback(samples) is None
+            return
         else:
             # Use one recorded rejection or one topology result, not invented result text.
             sample = next(pair for pair in pairs if pair[1][0]["outcome"] ==
@@ -92,15 +79,14 @@ def test_recorded_q1_action_replays_three_times(tool):
             samples = [sample] * 3
     else:
         samples = [exchange(str(i), tool, {"ref": "example"}, error="POLICY_DENIED") for i in range(3)]
-    basis = {"repetition": "same-trace-snapshot"}
-    args = dict(role="diagnosis.scoping", is_owner=True, has_request=False)
-    assert repetition_feedback(samples[:2], basis, lambda _: basis, **args) is None
-    message = repetition_feedback(samples, basis, lambda _: basis, **args)
-    assert message["tool"] == tool and message["guidance"] and "HANDOFF" in message["guidance"]
+    assert repetition_feedback(samples[:1]) is None
+    message = repetition_feedback(samples)
+    assert message["tool"] == tool and message["count"] == 3
+    assert "HANDOFF" not in json.dumps(message)
 
 
 @pytest.mark.parametrize("workbench", [True, False])
-async def test_real_model_input_warns_after_three_without_blocking(tmp_path, monkeypatch, workbench):
+async def test_real_model_input_warns_after_two_without_blocking(tmp_path, monkeypatch, workbench):
     store = SQLiteDomainStore(tmp_path / "repetition.sqlite3")
     replay = Replay()
     wires = []
@@ -117,10 +103,10 @@ async def test_real_model_input_warns_after_three_without_blocking(tmp_path, mon
             [read] = feedback_from_wire(ctx, wires[-1])
             calls = ("restore_evidence", {"observation_ids": [read["result"]["observation_id"]]})
         if n < 5:
-            assert feedback is None
+            assert feedback is None if n < 4 else feedback["count"] == 2
             return [calls]
         if n == 5:
-            assert feedback["tool"] == "restore_evidence" and feedback["consecutive_count"] == 3
+            assert feedback["tool"] == "restore_evidence" and feedback["count"] == 3
             seen.append(feedback)
             return [calls]  # Advisory: the fourth call still executes normally.
         return [WAIT]
@@ -136,11 +122,10 @@ async def test_real_model_input_warns_after_three_without_blocking(tmp_path, mon
 
 
 @pytest.mark.parametrize("tool", PARAMETERS)
-def test_only_equivalent_communication_failures_repeat(tool):
-    basis = {"case": 1, "repetition": "unchanged"}
+def test_communication_failures_and_accepted_request_facts(tool):
     args = {field: [] if field == "references" else "example" for field in PARAMETERS[tool]}
 
-    def detect(outcome, *, current=basis, changed_error=False):
+    def detect(outcome, *, changed_error=False):
         trials = []
         for turn in "abc":
             reply, [action] = exchange(turn, tool, args)
@@ -148,14 +133,16 @@ def test_only_equivalent_communication_failures_repeat(tool):
             if outcome != "ACCEPTED":
                 action["reason_code"] = "INVALID_ACTION" if changed_error and turn == "c" else "POLICY_DENIED"
             trials.append((reply, [action]))
-        return repetition_feedback(trials, current, lambda _: basis, role="diagnosis.general",
-                                   is_owner=True, has_request=False)
+        return repetition_feedback(trials)
 
     assert detect("REJECTED")["tool"] == tool
     assert detect("FAILED")["tool"] == tool
-    assert detect("ACCEPTED") is None
+    if tool == "request":
+        assert detect("ACCEPTED")["count"] == 3
+        assert "separate request" in detect("ACCEPTED")["reason"]
+    else:
+        assert detect("ACCEPTED") is None
     assert detect("REJECTED", changed_error=True) is None
-    assert detect("REJECTED", current={"case": 2}) is None
 
 
 @pytest.mark.parametrize("workbench", [True, False])
@@ -168,10 +155,10 @@ async def test_repeated_finish_rejections_warn_without_blocking_correction(tmp_p
     def respond(ctx):
         n = len(wires)
         feedback = ctx.get("repetition_feedback")
-        if n <= 4 or n == 7:
+        if n <= 2 or n == 7:
             assert feedback is None
         else:
-            assert feedback["tool"] == "finish" and feedback["consecutive_count"] == 3
+            assert feedback["tool"] == "finish" and feedback["count"] == n - 1
         if 2 <= n <= 6:
             [rejected] = feedback_from_wire(ctx, wires[-1])
             [detail] = rejected["detail"]
@@ -191,41 +178,42 @@ async def test_repeated_finish_rejections_warn_without_blocking_correction(tmp_p
     assert all(e["reason_code"] == "FINISH_PROPOSAL_REQUIRED" for e in attempts[:-1])
 
 
-def test_failed_batch_progress_and_delegation():
-    basis = {"case": 1, "topology": "v1", "repetition": "v1"}
+def batch(turn, pattern):
+    calls, events = [], []
+    for index, command in enumerate(pattern):
+        args = {"device": "EXAMPLE", "command": command, "purpose": f"Check {turn}."}
+        reply, [event] = exchange(str(turn), "read_cli", args, error="COMMAND_FAMILY_DENIED")
+        call = reply["tool_calls"][0]
+        call["id"] = f"{turn}-{index}"
+        calls.append(call)
+        events.append(event)
+    return {"tool_calls": calls}, events
 
-    def batch(i):
-        calls, events = [], []
-        for command in ("display version", "display clock"):
-            args = {"device": "EXAMPLE", "command": command, "purpose": f"Check {i}."}
-            reply, [event] = exchange(str(i), "read_cli", args, error="COMMAND_FAMILY_DENIED")
-            calls.extend(reply["tool_calls"])
-            events.append(event)
-        return {"tool_calls": calls}, events
 
-    def detect(items, previous=lambda _: basis):
-        return repetition_feedback(items, basis, previous, role="diagnosis.scoping",
-                                   is_owner=False, has_request=True)
-
-    history = [batch(i) for i in range(5)]
-    assert detect(history[:2]) is None
-    assert "Change" in detect(history[:3])["guidance"]
-    assert "REPORT" not in detect(history[:4])["guidance"]
-    hint = detect(history)
-    assert "REPORT" in hint["guidance"] and "HANDOFF" not in hint["guidance"]
+@pytest.mark.parametrize(("patterns", "counts"), [
+    (["A", "A", "A"], [3]), (["AAAB"] * 3, [9, 3]), (["AB"] * 3, [3, 3]),
+    (["AB", "CA", "BDA"], [2, 3]), (["AB", "BA", "AB"], [3, 3]),
+    (["A", "B", "A", "C", "A"], [3]),
+])
+def test_single_action_counts_across_batches(patterns, counts):
+    history = [batch(i, p) for i, p in enumerate(patterns)]
+    hint = repetition_feedback(history)
+    assert [row["count"] for row in hint.get("actions", [hint])] == counts
     assert "EXAMPLE" not in json.dumps(hint)
-    assert detect(history, lambda t: basis if t != "2" else basis | {"topology": "v2"}) is None
-    for change in ("progress", "error", "argument", "incomplete"):
-        reply, events = batch(2)
+    assert "HANDOFF" not in json.dumps(hint)
+
+
+def test_incomplete_or_changed_action_only_breaks_its_own_series():
+    for change in ("progress", "error", "incomplete"):
+        reply, events = batch(2, "AB")
         if change == "progress":
             events[1].update(outcome="EXECUTED", result={"status": "SUCCEEDED"})
         elif change == "error":
             events[1]["reason_code"] = "OTHER"
-        elif change == "argument":
-            reply["tool_calls"].reverse()
         else:
             events.pop()
-        assert detect([*history[:2], (reply, events), *history[3:]]) is None
+        history = [batch(1, "AB"), (reply, events), batch(3, "AB")]
+        assert repetition_feedback(history)["count"] == 3
 
 
 async def test_repeated_denied_batch_warns_without_forcing_handoff(tmp_path, monkeypatch):
@@ -236,14 +224,13 @@ async def test_repeated_denied_batch_warns_without_forcing_handoff(tmp_path, mon
     def respond(ctx):
         n = len(wires)
         hint = ctx.get("repetition_feedback")
-        if n <= 3 or n > 6:
+        if n <= 2 or n > 6:
             assert hint is None
         else:
-            assert hint["kind"] == "REPEATED_TOOL_BATCH" and hint["consecutive_count"] == n - 1
-            assert hint["last_tool_call_ids"] == ["call-0", "call-1"]
-            assert hint["last_tool_call_id"] == "call-1"
-            assert "Change" in hint["guidance"]
-            assert ("HANDOFF" in hint["guidance"]) == (n == 6)
+            assert hint["kind"] == "REPEATED_TOOL_BATCH"
+            assert [item["count"] for item in hint["actions"]] == [n - 1] * 2
+            assert [item["last_tool_call_id"] for item in hint["actions"]] == ["call-0", "call-1"]
+            assert "HANDOFF" not in json.dumps(hint)
         if n <= 5:
             return [("read_cli", {**READ[1], "command": command})
                     for command in ("display version", "display clock")]
@@ -279,14 +266,14 @@ def test_recorded_q37_already_visible_read_batches():
                 for row in events
             )
             history.append((reply, events))
-            hint = repetition_feedback(history, tx.turn_basis(case, turn), lambda t: tx.turn_basis(case, t),
-                                       role=role, is_owner=True, has_request=False)
+            hint = repetition_feedback(history)
             n = len(history)
-            if n < 3:
+            if n == 1:
                 assert hint is None
                 continue
-            assert hint["kind"] == "REPEATED_TOOL_BATCH" and hint["consecutive_count"] == min(n, 5)
-            assert "already-visible" in hint["reason"] and ("HANDOFF" in hint["guidance"]) == (n >= 5)
+            assert hint["kind"] == "REPEATED_TOOL_BATCH"
+            assert [item["count"] for item in hint["actions"]] == [n] * 4
+            assert all(item["status"] == "ALREADY_VISIBLE" for item in hint["actions"])
         assert len(history) == 18  # The archived loop contains 72 reused CLI calls.
 
 
@@ -308,10 +295,10 @@ async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypa
     def respond(ctx):
         n = len(wires)
         hint = ctx.get("repetition_feedback")
-        if 5 <= n <= 7:
-            assert hint["kind"] == "REPEATED_TOOL_BATCH" and hint["consecutive_count"] == n - 2
-            assert "already-visible" in hint["reason"] and "Change your action" in hint["guidance"]
-            assert ("HANDOFF" in hint["guidance"]) == (n == 7)
+        if 3 <= n <= 7:
+            assert hint["kind"] == "REPEATED_TOOL_BATCH"
+            assert [item["count"] for item in hint["actions"]] == [n - 1] * 4
+            assert all(item["status"] == "ALREADY_VISIBLE" for item in hint["actions"])
         else:
             assert hint is None
         if n == 2:
@@ -343,7 +330,6 @@ async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypa
 
 
 def test_cached_batch_streak_resets_on_new_material_or_delivery():
-    basis = {"case": 1, "topology": "v1", "repetition": "v1"}
 
     def history_entry(turn):
         calls, events = [], []
@@ -356,13 +342,8 @@ def test_cached_batch_streak_resets_on_new_material_or_delivery():
             events.append(row)
         return {"tool_calls": calls}, events
 
-    def detect(history, previous=lambda _: basis):
-        return repetition_feedback(history, basis, previous, role="diagnosis.scoping", is_owner=False,
-                                   has_request=True)
-
     history = [history_entry(str(i)) for i in range(5)]
-    assert "REPORT" in detect(history)["guidance"]
-    assert detect(history, lambda t: basis if t != "2" else basis | {"repetition": "new evidence"}) is None
+    assert [a["count"] for a in repetition_feedback(history)["actions"]] == [5, 5]
     for update in (
         {"raw_delivery": "ATTACHED"},
         {"physical_reads": 1, "reused": False},
@@ -371,4 +352,160 @@ def test_cached_batch_streak_resets_on_new_material_or_delivery():
     ):
         changed = history_entry("2")
         changed[1][0]["result"].update(update)
-        assert detect([*history[:2], changed, *history[3:]]) is None
+        hint = repetition_feedback([*history[:2], changed])
+        assert hint["tool"] == "read_cli" and hint["count"] == 3
+        next_hint = repetition_feedback([*history[:2], changed, *history[3:]])
+        assert next_hint["actions"][1]["count"] == 5
+        replaced = "material_ref" in update or "observation_id" in update
+        assert next_hint["actions"][0]["count"] == (2 if replaced else 3)
+
+
+def test_q37_exact_interleaved_history_and_terminal_error():
+    root = os.environ.get("ANTHILL_TRACE_ROOT")
+    if not root:
+        pytest.skip("Set ANTHILL_TRACE_ROOT for the Q37 interrupted cycles.")
+    path = Path(root).resolve() / "20261214-095450-Q37" / "state.sqlite3"
+    with sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True) as db:
+        case, = db.execute("SELECT case_id FROM cases").fetchone()
+    with SQLiteDomainStore(path, read_only=True).transaction(write=False) as tx:
+        log = tx.diagnosis_events(case)
+        for actor in ("diagnosis.scoping", "diagnosis.general"):
+            history = tx.history(case, actor)
+
+            def after(n, history=history, actor=actor):
+                last = history[n-1][1][-1]
+                cutoff = log.index(last) + 1
+                return repetition_feedback(history[:n], journal=log[:cutoff], actor=actor)
+
+            if actor == "diagnosis.scoping":
+                for turn, counts in [(16, [2, 3]), (18, [4, 5]), (20, [5, 6]), (34, [16, 17])]:
+                    notices = after(turn)["actions"]
+                    assert [n["count"] for n in notices] == counts
+                    assert all(n["status"] == "ALREADY_VISIBLE" for n in notices)
+                    assert not any(n["new_material"] for n in notices)
+                    assert [n["last_tool_call_id"] for n in notices] == [
+                        c["id"] for c in history[turn-1][0]["tool_calls"]
+                    ]
+                denial = after(19)
+                assert denial["count"] == 2 and denial["reason_code"] == "COMMAND_FAMILY_DENIED"
+                assert [n["count"] for n in after(31)["actions"]] == [5, 3]
+                assert after(42)["count"] == 3
+            else:
+                assert after(15) is None
+                for count in range(2, 12):
+                    item = after(14 + count)
+                    assert item["tool"] == "finish" and item["count"] == count
+                    assert item["reason_code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED"
+                    assert item["field_path"] == "basis[6]" and item["repair"] == "Result"
+                    assert "unchanged" in item["reason"] and "propose_result" in item["guidance"]
+
+
+@pytest.mark.parametrize("workbench", [True, False])
+async def test_interleaving_on_actual_sdk_wire(tmp_path, monkeypatch, workbench):
+    store = SQLiteDomainStore(tmp_path / "interleaved.db")
+    replay, wires = Replay(), []
+    pattern = "AAAB" * 3
+    seen = []
+
+    def respond(ctx):
+        turn = len(wires) - 1
+        notice = ctx.get("repetition_feedback")
+        if turn > len(pattern):
+            assert notice is None
+            return [WAIT]
+        if turn:
+            prev = pattern[turn-1]
+            n = pattern[:turn].count(prev)
+            if n > 1:
+                assert notice["count"] == n and notice["tool"] == "read_cli"
+                assert notice["reason_code"] == "COMMAND_FAMILY_DENIED"
+                assert notice["last_tool_call_id"] == "call-0"
+                seen.append((prev, n))
+            else:
+                assert notice is None
+        if turn == len(pattern):
+            return [WAIT]
+        command = "display version" if pattern[turn] == "A" else "display clock"
+        return [("read_cli", {**READ[1], "command": command,
+                               "purpose": f"Verification attempt {turn}"})]
+
+    await diagnose(store, monkeypatch, respond, root="diagnosis.scoping", submitted=wires,
+                   environment=replay.environment(), host_policy=READ_POLICY,
+                   capabilities=CapabilityRegistry(()), workbench_enabled=workbench)
+    assert seen[-2:] == [("A", 9), ("B", 3)]
+    with store.transaction(write=False) as tx:
+        assert tx.handoff_count(CASE) == 0
+        actions = [e for e in tx.diagnosis_events(CASE)
+                   if e["kind"] == "action" and e["name"] == "read_cli"]
+        assert len(actions) == len(pattern)
+
+
+def test_only_referenced_changes_break_series_including_indirect_result_sources():
+    actor = "diagnosis.general"
+    code = "DIAGNOSIS_BASIS_NOT_DELIVERED"
+    history = [exchange(turn, "finish", {"references": ["result:x"]}, error=code)
+               for turn in "abc"]
+    actions = [dict(row, kind="action", actor=actor, ordinal=0) for _, [row] in history]
+    saved = dict(kind="result_proposed", actor=actor, ref="result:x",
+                 proposal={"basis": ["span:p"], "selected": [{"hypothesis": "hyp:a@1"}]})
+
+    def detect(*changes):
+        log = [saved, actions[0], actions[1], *changes, actions[2]]
+        return repetition_feedback(history, journal=log, actor=actor)
+
+    def revision(ref):
+        return dict(kind="cognition_committed", payload={"hypotheses": [{"ref": ref, "version": 2}],
+                                                       "claims": [], "relations": []})
+
+    delivery = dict(kind="material_delivered", actor=actor, refs=["span:p"])
+    assert detect(revision("hyp:b"), delivery | {"refs": ["span:q"]})["count"] == 3
+    assert detect(delivery | {"actor": "diagnosis.verifier"})["count"] == 3
+    assert detect(revision("hyp:a")) is None
+    assert detect(delivery) is None
+    assert detect(saved | {"ref": "result:new"}) is None
+    assert detect(dict(kind="invoked", actor=actor, basis={"execution": "changed-policy"})) is None
+    corrected = exchange("d", "finish", {"references": ["result:new"]}, error=code)
+    assert repetition_feedback([*history, corrected]) is None
+
+
+def test_epoch_change_drops_only_older_executions():
+    history = [batch(i, "A") for i in range(4)]
+    journal = []
+    for i, (_, [event]) in enumerate(history):
+        journal.extend([
+            dict(kind="invoked", actor="agent", basis={"execution": "old" if i < 2 else "current"}),
+            dict(event, kind="action", actor="agent", ordinal=0),
+        ])
+        hint = repetition_feedback(
+            history[:i+1], journal=journal, actor="agent", execution="current",
+        )
+        if i < 3:
+            assert hint is None
+    assert hint["count"] == 2
+
+
+def test_new_evidence_for_requested_target_and_unchanged_topology_output():
+    def query(turn):
+        return exchange(turn, "query_topology", {"mode": "LIST_DEVICES"},
+                        result={"devices": ["A"], "_selection_version": turn})
+    assert repetition_feedback([query("a"), query("b")])["count"] == 2
+    history = [exchange(t, "request", {"receiver": "verifier", "references": ["hyp:a@1"],
+                                       "content": "Check this target."}) for t in "ab"]
+    for _, [e] in history:
+        e.update(kind="action", actor="agent", ordinal=0, outcome="ACCEPTED", request_id=e["turn"])
+    for target, expected in (("hyp:a@1", None), ("hyp:b@1", 2)):
+        change = dict(kind="read_attribution", actor="agent",
+                      hypothesis_refs=[target], observation_id="obs:new")
+        log = [history[0][1][0], change, history[1][1][0]]
+        notice = repetition_feedback(history, journal=log, actor="agent")
+        assert (notice or {}).get("count") == expected
+
+
+def test_same_permission_error_requires_same_admission_conditions():
+    history = [batch(i, "A") for i in range(3)]
+    for _, [event] in history:
+        event["detail"] = [{"stage": "HOST_ADMISSION", "reason": "Choose a permitted command.",
+                            "allowed_commands": ["first"]}]
+    assert repetition_feedback(history)["count"] == 3
+    history[-1][1][0]["detail"][0]["allowed_commands"] = ["second"]
+    assert repetition_feedback(history) is None

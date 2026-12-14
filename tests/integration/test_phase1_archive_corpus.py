@@ -67,12 +67,11 @@ def test_original_q37_denied_batch_produces_feedback(trace_root):
             assert actor == role and finished and len(actions) == 3
             assert all(row["name"] == "read_cli" and row["outcome"] == "REJECTED" for row in actions)
             history.append((reply, actions))
-            hint = repetition_feedback(history, tx.turn_basis(case, turn), lambda t: tx.turn_basis(case, t),
-                                       role=role, is_owner=True, has_request=False)
-            if len(history) < 3:
+            hint = repetition_feedback(history)
+            if len(history) < 2:
                 assert hint is None
             else:
                 assert hint is not None, "the same failed CLI batch was not recognized"
                 assert hint["kind"] == "REPEATED_TOOL_BATCH"
-                assert ("HANDOFF" in hint["guidance"]) == (len(history) >= 5)
+                assert [item["count"] for item in hint["actions"]] == [len(history)] * 3
         assert len(history) == 20

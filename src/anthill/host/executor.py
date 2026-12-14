@@ -17,7 +17,9 @@ from anthill.case.results import propose_result
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.capture import capture_within_projection
 from anthill.host.budget import reservation_key
-from anthill.host.history import delivered_messages, delivered_requests, material_delivered, previous_structural_rejections, raw_span_visible, source_only_refs
+from anthill.host.history import (
+    delivered_messages, delivered_requests, material_delivered, raw_span_visible, source_only_refs,
+)
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.excerpts import EvidenceSpan
 from anthill.evidence.interpreter import ObservationInterpreter
@@ -1158,18 +1160,6 @@ def runtime_hooks(
         written = sum(row["outcome"] in {"WRITTEN", "ALREADY_EXISTS"} for row in results)
         status = "COMPLETED" if written == len(results) else "PARTIAL" if written else "REJECTED"
         result = {"status": status, "assertions": results}
-        if written < len(results):
-            prior = previous_structural_rejections(
-                [*tx.history(case_id, actor), (reply, current_actions)],
-            )
-            if any(dumps(proposal, sort_keys=True) in prior and
-                   row["outcome"] not in {"WRITTEN", "ALREADY_EXISTS"}
-                   for proposal, row in zip(action.assertions, results, strict=True)):
-                result["retry_guidance"] = (
-                    "This assertion was rejected again without changes. Do not resubmit it as-is. "
-                    "Correct the indicated field or source; if it cannot be represented, pass the "
-                    "finding and its authorized evidence via HANDOFF or REPORT when appropriate."
-                )
         if len(dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) > MAX_STRUCTURAL_RESULT_BYTES:
             raise ContractViolation("STRUCTURAL_RESULT_LIMIT")
         return result

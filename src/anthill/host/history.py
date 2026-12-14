@@ -43,177 +43,241 @@ def delivered_requests(tx, case_id, actor):
     }
 
 
-def previous_structural_rejections(history):
-    """Read rejected items from the latest prior assertion batch in this role's history."""
-    for reply, events in reversed(history):
-        for call, event in reversed(list(zip(reply.get("tool_calls", ()), events))):
-            if event["name"] != "assert_structure":
-                continue
-            result = event.get("result") or {}
-            rows = result.get("assertions", ())
-            if not isinstance(rows, list):
-                return set()
-            proposals = loads(call["function"]["arguments"]).get("assertions", ())
-            return {dumps(proposal, sort_keys=True) for proposal, row in zip(proposals, rows)
-                    if row["outcome"] not in {"WRITTEN", "ALREADY_EXISTS"}}
-    return set()
-
-
-def repetition_feedback(history, basis, previous_basis, *, role, is_owner, has_request):
-    """Compare consecutive actions or whole no-progress batches under an unchanged basis."""
-    recent = []
-    for reply, events in reversed(history):
-        calls = reply.get("tool_calls", ())
-        if len(calls) != len(events):
-            break  # The result of an interrupted call is unknown.
-        recent.extend(reversed(tuple(zip(calls, events, strict=True))))
-        if len(recent) >= 3:
-            break
-    if len(recent) < 3:
-        return None
-    recent = recent[:3]
-    checked = {row["turn"] for _, row in recent}
-    if any(previous_basis(turn) != basis for turn in checked):
+def repetition_feedback(history, *, journal=(), actor=None, execution=None):
+    """Count equivalent executions of the latest actions without inferring cognitive progress."""
+    if not history:
         return None
 
-    def fingerprint(call, action):
+    # Changes are local to referenced objects. Never put private records or arguments on the wire.
+    positions, changed, dependencies = {}, {}, {}
+    delivered, attachments = set(), {}
+    boundary, same_execution = 0, True
+    for pos, row in enumerate(journal, 1):
+        kind = row["kind"]
+        if kind == "invoked" and row["actor"] == actor:
+            same_execution = (row.get("basis") or {}).get("execution") == execution
+            if not same_execution:
+                boundary = pos
+        elif kind == "action" and row["actor"] == actor:
+            if not same_execution:
+                boundary = pos + 1
+            positions[row["turn"], row["ordinal"]] = pos
+            result = row.get("result")
+            if isinstance(result, dict) and "text" in result and result.get("material_ref"):
+                attachments[result["material_ref"]] = pos
+                changed[result["material_ref"]] = pos
+        elif kind == "read_attribution" and row["actor"] == actor:
+            for pin in row["hypothesis_refs"]:
+                changed[pin.partition("@")[0]] = pos
+        elif kind in {"material_delivered", "delivery"} and row["actor"] == actor:
+            # A message's source citations do not confer delivery of the raw evidence.
+            pins = row["refs"] if kind == "material_delivered" else (
+                pin for refs in row["references"].values() for pin in refs
+                if pin.startswith(("hyp:", "claim:", "v:", "topology:"))
+            )
+            for pin in pins:
+                if pin not in delivered:
+                    changed[pin.partition("@")[0]] = pos
+                    delivered.add(pin)
+        elif kind == "cognition_committed":
+            payload = row["payload"]
+            for item in (*payload["hypotheses"], *payload["claims"]):
+                changed[item["ref"]] = pos
+            for edge in payload["relations"]:
+                target = edge["target"]["ref"]
+                changed[target] = pos
+                dependencies.setdefault(target, []).append(edge["source"]["ref"])
+        elif kind == "result_proposed" and row["actor"] == actor:
+            dependencies[row["ref"]] = [row["proposal"]]
+            changed["finish"] = pos
+        elif kind == "independent_evaluation":
+            dependencies[row["ref"]] = [row["evaluation"]]
+            changed[row["evaluation"]["target_ref"].partition("@")[0]] = pos
+        elif kind == "closed":
+            changed[row["request_id"]] = pos
+        elif kind == "topology_retracted":
+            for pin in row["pins"]:
+                changed[pin.partition("@")[0]] = pos
+
+    def since(name, args, result):
+        start = max(boundary, changed.get(name, 0))
+        pending, seen = [args], set()
+        if isinstance(result, dict):
+            # For cached reads, the acquisition itself is the first execution.
+            if name in {"read_cli", "read_network", "restore_evidence"}:
+                start = max(start, attachments.get(result.get("material_ref"), 0))
+            elif result.get("material_ref"):
+                pending.append(result["material_ref"])
+        while pending:
+            value = pending.pop()
+            if isinstance(value, dict):
+                pending.extend(value.values())
+            elif isinstance(value, (list, tuple)):
+                pending.extend(value)
+            elif isinstance(value, str) and ":" in value:
+                ref = value.partition("@")[0]
+                if ref not in seen:
+                    seen.add(ref)
+                    start = max(start, changed.get(ref, 0))
+                    pending.extend(dependencies.get(ref, ()))
+        return start
+
+    def identify(call):
         fn = call["function"]
         name = fn["name"]
-        if name != action["name"]:
-            return None
-        # Accepted messages are distinct deliveries, even with identical content.
-        if name in PARAMETERS and action["outcome"] not in {"REJECTED", "FAILED"}:
-            return None
         try:
             args = loads(fn["arguments"])
-        except (TypeError, ValueError):
-            # Repeating the identical malformed request is still a repeat.
-            args = fn["arguments"]
+        except (TypeError, ValueError, RecursionError):
+            return (name, fn["arguments"]), {}
         if isinstance(args, dict):
             if name in {"read_cli", "read_network"}:
-                args = {key: value for key, value in args.items() if key not in {"purpose", "refresh_reason"}}
+                args.pop("purpose", None)
+                if args.pop("refresh_reason", None):
+                    args["refresh_reason"] = True
+                for key in ("hypothesis_refs", "evidence_refs"):
+                    if args.get(key) == []:
+                        args.pop(key)
             if name in {"restore_evidence", "search_evidence", "query_topology", "recall"}:
-                args = {key: value for key, value in args.items() if value is not None}
-                if name in {"restore_evidence", "search_evidence"} and args.get("stream") == "stdout":
+                args = {k: v for k, v in args.items() if v is not None}
+                if name in {"restore_evidence", "search_evidence"} and (
+                    args.get("stream") == "stdout"
+                ):
                     args.pop("stream")
                 if name == "restore_evidence":
                     for key in ("before", "after"):
                         if args.get(key) == 0:
                             args.pop(key)
-        result = action.get("result")
-        if name == "restore_evidence" and isinstance(result, dict) and result.get("material_ref"):
-            # A replay and ALREADY_VISIBLE are the same version/range, not new evidence.
-            result = tuple(result.get(key) for key in (
-                "material_ref", "observation_id", "stream", "start_byte", "end_byte",
-            ))
-        elif isinstance(result, dict):
-            incidental = {"reused", "reused_result", "_archive_stamp", "retry_guidance"}
-            if name in {"read_cli", "read_network"}:
-                incidental.update({"request", "adapter_calls", "physical_reads"})
-                if result.get("material_ref"):
-                    incidental.update({"raw_delivery", "text", "_archive_digest"})
-            result = {key: value for key, value in result.items() if key not in incidental}
-        return name, dumps(args, sort_keys=True), dumps(
-            (action["outcome"], action.get("reason_code"), action.get("detail"), result), sort_keys=True,
-        )
+            content = args.get("content")
+            if name == "finish" and isinstance(content, str) and content.strip():
+                args.pop("content")  # FINISH selects immutable Results.
+            if name in PARAMETERS and isinstance(args.get("references"), list):
+                args["references"] = sorted(args["references"], key=str)
+        return (name, dumps(args, sort_keys=True)), args
 
-    def failed(event):
-        result = event.get("result")
-        return event["outcome"] in {"REJECTED", "FAILED"} or (
-            event["outcome"] == "EXECUTED" and isinstance(result, dict)
-            and result.get("status") in {"REJECTED", "FAILED", "READ_FAILED"}
-        )
+    def outcome(event):
+        name, result = event["name"], event.get("result")
+        fresh = False
+        if isinstance(result, dict):
+            if name in {"restore_evidence", "read_cli", "read_network"}:
+                fresh = ("text" in result or result.get("raw_delivery") == "ATTACHED"
+                         or bool(result.get("physical_reads")))
+                if result.get("material_ref") and (name == "restore_evidence" or
+                        result.get("raw_delivery") in {"ATTACHED", "ALREADY_VISIBLE"}):
+                    result = {key: result.get(key) for key in (
+                        "material_ref", "observation_id", "stream", "start_byte", "end_byte",
+                        "cli_status", "error_code", "evidence_refs",
+                    )}
+                else:
+                    result = {k: v for k, v in result.items() if k not in {
+                        "request", "adapter_calls", "physical_reads", "reused", "text",
+                        "_archive_digest", "_archive_stamp",
+                    }}
+            elif name == "assert_structure":
+                fresh = any(r["outcome"] == "WRITTEN" for r in result.get("assertions", ()))
+                result = {k: v for k, v in result.items() if k != "retry_guidance"}
+            elif name in {"search_evidence", "query_topology"}:
+                ignored = {"reused_result", "_selection_version"}
+                result = {k: v for k, v in result.items() if k not in ignored}
+        signature = (event["outcome"], event.get("reason_code"), event.get("detail"),
+                     event.get("guidance"), result)
+        return signature, fresh
 
-    def already_visible(event):
-        result = event.get("result")
-        if event["outcome"] != "EXECUTED" or not isinstance(result, dict) or not result.get("material_ref"):
-            return False
-        if event["name"] == "restore_evidence":
-            return result.get("status") == "ALREADY_VISIBLE"
-        return (
-            event["name"] in {"read_cli", "read_network"} and result.get("status") == "SUCCEEDED"
-            and result.get("reused") is True and result.get("physical_reads") == 0
-            and result.get("raw_delivery") == "ALREADY_VISIBLE" and bool(result.get("observation_id"))
-        )
-
-    # A different ordering of independent cache hits is not progress. Keep
-    # order for batches containing failures, and preserve duplicate counts.
-    batch = ()
-    streak = 0
-    for reply, events in reversed(history[-5:]):
+    # Scan backwards once for the latest distinct actions. A changed result or actual
+    # acquisition starts a new series for that key only. Include its first execution.
+    counts, latest, stopped = {}, {}, set()
+    tools = {event["name"] for event in history[-1][1]}
+    for offset, (reply, events) in enumerate(reversed(history)):
         calls = reply.get("tool_calls", ())
-        if len(events) < 2 or len(calls) != len(events):
+        if not offset and len(calls) != len(events):
+            return None
+        if offset and not latest.keys() - stopped:
             break
-        cached = all(map(already_visible, events))
-        rejected = all(map(failed, events))
-        if not cached and not all(already_visible(e) or failed(e) for e in events):
-            break
-        turn = events[0]["turn"]
-        if turn not in checked and previous_basis(turn) != basis:
-            break
-        keys = tuple(fingerprint(c, e) for c, e in zip(calls, events, strict=True))
-        if None in keys:
-            break
-        if cached:
-            keys = tuple(sorted(keys))
-        if batch and keys != batch:
-            break
-        if not streak:
-            latest_cached, latest_rejected = cached, rejected
-        batch = keys
-        streak += 1
-    if streak >= 3:
-        if latest_cached:
-            reason = f"The same batch reused already-visible evidence in each of the last {streak} turns."
-            advice = ("Change your action. Use the observations already visible; choose a different authorized "
-                      "source or query for an unresolved question instead of reading the same evidence again.")
-        elif latest_rejected:
-            reason = f"The same tool batch failed in each of the last {streak} turns."
-            advice = "Change your action. Correct the failed calls or choose a different authorized source."
-        else:
-            reason = f"The same batch failed or reused already-visible evidence for {streak} turns."
-            advice = "Change your action. Correct the failed calls and reuse visible evidence without rereading it."
-        if streak == 5 and role == "diagnosis.scoping" and (is_owner or has_request):
-            action = "HANDOFF to General Diagnosis" if is_owner else "REPORT to the requester"
-            advice += (f" If you cannot resolve the remaining gaps, consider {action}. "
-                       "Preserve your findings, supporting evidence references and unresolved questions.")
-        return {
-            "kind": "REPEATED_TOOL_BATCH", "tools": [event["name"] for event in history[-1][1]],
-            "consecutive_count": streak, "last_tool_call_id": recent[0][0]["id"],
-            "last_tool_call_ids": [call["id"] for call in history[-1][0]["tool_calls"]],
-            "reason": reason,
-            "guidance": advice,
-        }
+        for i in reversed(range(len(calls))):
+            call = calls[i]
+            if offset and call["function"]["name"] not in tools:
+                continue
+            key, args = identify(call)
+            if key in stopped or offset and key not in latest:
+                continue
+            if i >= len(events) or events[i]["name"] != key[0]:
+                stopped.add(key)
+                continue
+            event = events[i]
+            signature, fresh = outcome(event)
+            if key not in latest:
+                if fresh or (
+                    key[0] in PARAMETERS and key[0] != "request" and event["outcome"] == "ACCEPTED"
+                ):
+                    stopped.add(key)
+                    continue
+                latest[key] = call, event, signature, since(key[0], args, event.get("result"))
+                counts[key] = 0
+            _, _, expected, start = latest[key]
+            pos = positions.get((event["turn"], event.get("ordinal", i)), 0)
+            if signature != expected or pos < start:
+                stopped.add(key)
+                continue
+            counts[key] += 1
+            if fresh:
+                stopped.add(key)
 
-    key = fingerprint(*recent[0])
-    if key is None or any(fingerprint(call, event) != key for call, event in recent[1:]):
+    notices = []
+    for key in reversed(latest):
+        if counts[key] < 2:
+            continue
+        call, event, _, _ = latest[key]
+        name, status = key[0], event["outcome"]
+        result = event.get("result")
+        result = result if isinstance(result, dict) else {}
+        detail = next(iter(event.get("detail") or ()), {})
+        if name == "assert_structure":
+            detail = next((row for row in result.get("assertions", ()) if row.get("code")), detail)
+        code = event.get("reason_code") or detail.get("code") or result.get("error_code")
+        notice = {"tool": name, "last_tool_call_id": call["id"], "count": counts[key],
+                  "outcome": status, "status": result.get("status", status)}
+        if "ALREADY_VISIBLE" in (result.get("raw_delivery"), result.get("status")):
+            notice.update(
+                status="ALREADY_VISIBLE", new_material=False,
+                reason="The same material is already visible. No new text or observation.",
+            )
+        elif name == "request" and status == "ACCEPTED":
+            notice.update(reason="Equivalent REQUEST accepted again as a separate request.")
+        elif code or status in {"REJECTED", "FAILED"} or result.get("status") in {
+            "REJECTED", "FAILED", "READ_FAILED"
+        }:
+            notice.update(reason="The same error remains unresolved. No new successful result.",
+                          reason_code=code or result.get("status", status))
+            if status == "REJECTED":
+                notice["new_material"] = False
+            for field in ("field_path", "repair"):
+                if field in detail:
+                    notice[field] = detail[field]
+            notice.setdefault("repair", name)
+            advice = (detail.get("next_step") or detail.get("detail") or event.get("guidance")
+                      or detail.get("message"))
+            if name == "finish" and (detail.get("repair") in {"Result", "reasoning"} or code in {
+                "DIAGNOSIS_BASIS_NOT_DELIVERED", "CTBENCH_ANSWER_FIELDS",
+            }):
+                notice.update(
+                    repair=detail.get("repair", "Result"),
+                    reason="The Result is unchanged. Repeating FINISH cannot repair this error.",
+                )
+                if not detail.get("repair"):
+                    advice = "Correct the field with propose_result and select the new Result."
+            if advice:
+                notice["guidance"] = advice
+            elif detail.get("reason"):
+                notice["guidance"] = "See the admission reason and commands in the tool response."
+        else:
+            notice.update(reason="Same execution result. No distinct result recorded.")
+        if result.get("cli_status"):
+            notice["cli_status"] = result["cli_status"]
+        notices.append(notice)
+    if not notices:
         return None
-    call, event = recent[0]
-    advice = {
-        "restore_evidence": "Use the text already delivered, select a different missing range, or locate another source.",
-        "inspect_evidence": "Use the existing fact; if a different fact is needed, select its exact evidence reference.",
-        "query_topology": "Change the query or gather a different authorized observation. An empty result is not proof of absence.",
-    }.get(key[0], "Use the existing result, change the input or source, or pursue a different action.")
-    if key[0] in {"finish", "propose_result"} and event.get("detail") and event["detail"][0].get("next_step"):
-        advice = event["detail"][0]["next_step"]
-    elif key[0] == "finish" and event.get("reason_code") == "CTBENCH_ANSWER_FIELDS":
-        advice = ("Correct the indicated anchor field with propose_result and cite the new Result. "
-                  "Repeating FINISH or editing only its content does not change the anchor.")
-    elif key[0] in PARAMETERS:
-        advice = "Check the recorded failure and correct the call before retrying, or choose a different action."
-    elif event["outcome"] in {"REJECTED", "FAILED"}:
-        advice = "Address the recorded rejection or error before retrying. " + advice
-    if role == "diagnosis.scoping":
-        if is_owner:
-            advice += " If the network context is sufficient for GDA to begin diagnosis, consider HANDOFF."
-        elif has_request:
-            advice += " If the delegated question can be answered or its limits explained, consider REPORT."
-    return {
-        "kind": "REPEATED_TOOL_ACTION", "tool": key[0], "consecutive_count": 3,
-        "last_tool_call_id": call["id"],
-        "reason": "Three consecutive calls had the same substantive arguments and outcome; no new result.",
-        "guidance": advice,
-    }
+    if len(notices) == 1:
+        return {"kind": "REPEATED_TOOL_ACTION", **notices[0]}
+    return {"kind": "REPEATED_TOOL_BATCH", "actions": notices}
 
 
 def _confirmed_raw_spans(tx, case_id, workbench, materials):

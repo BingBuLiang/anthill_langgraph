@@ -72,13 +72,12 @@ async def test_q37_catalog_and_batch_feedback_on_actual_native_wire(
     def respond(context):
         n = len(wires)
         repeat = context.get("repetition_feedback")
-        if 4 <= n <= 6:
-            assert repeat["kind"] == "REPEATED_TOOL_BATCH" and repeat["consecutive_count"] == n - 1
-            assert repeat["tools"] == ["read_cli"] * 3
-            assert "Change your action" in repeat["guidance"]
-            assert ("HANDOFF" in repeat["guidance"]) == (n == 6)
-            if n == 6:
-                assert "supporting evidence references and unresolved questions" in repeat["guidance"]
+        if 3 <= n <= 6:
+            assert repeat["kind"] == "REPEATED_TOOL_BATCH"
+            assert [a["count"] for a in repeat["actions"]] == [n - 1] * 3
+            assert all(a["tool"] == "read_cli" and a["reason_code"] == "COMMAND_FAMILY_DENIED"
+                       for a in repeat["actions"])
+            assert "HANDOFF" not in dumps(repeat)
         else:
             assert repeat is None
         if 2 <= n <= 6:
