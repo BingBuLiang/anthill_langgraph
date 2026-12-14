@@ -17,7 +17,7 @@ from anthill.case.result_contract import (
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.ctbench.output import scoring_line
 from anthill.evidence.decision_basis import bind_source, evidence_version
-from anthill.evidence.references import ReferenceIssue, evidence_pin
+from anthill.evidence.references import ReferenceIssue, canonical_ref, evidence_pin
 from anthill.evidence.epochs import current_epochs
 from anthill.host.decision_sources import response_sources, source_is_current, validation_sources
 from anthill.host.history import delivered_messages, material_delivered
@@ -90,6 +90,34 @@ def propose_result(tx, case_id, actor, action, *, topology_basis=None):
     return ref
 
 
+def _report_guidance(target, current, delivered):
+    """Explain a failed save using only applicable sources and disclosed HVA judgments."""
+    key = canonical_ref(target)
+    visible = [
+        review for (mid, pin), review in current.items()
+        if pin in delivered.get(mid, ()) and canonical_ref(pin) == key
+    ]
+    exact = [review for review in visible if review["target_ref"] == target]
+    if not exact:
+        if visible:
+            return (
+                "The delivered REPORT concerns a different version of this hypothesis. "
+                "Request fresh HVA review of the current version; old reviews cannot transfer."
+            )
+        return (
+            "No applicable independent HVA REPORT has been delivered for this hypothesis. "
+            "Request verification of its exact version and wait for the REPORT. "
+            "A HANDOFF is not a REPORT."
+        )
+    if all(review["coverage"] == "PARTIAL" and review["verdict"] != "REFUTED" for review in exact):
+        return (
+            "The delivered REPORT coverage for this version is only PARTIAL. "
+            "Investigate gaps and request reassessment, or save a grounded PARTIAL diagnosis "
+            "with unresolved issues. CONCLUDE requires FULL_MECHANISM support."
+        )
+    return "Select a delivered FULL_MECHANISM, SUPPORTED REPORT for this version or reassess."
+
+
 def _validate(tx, case_id, actor, action, topology_basis, result_ref=None, *, validation=None):
     """Bind one RCA on the caller's snapshot, without requiring whole-task coverage."""
     case = tx.get(case_id)
@@ -115,7 +143,11 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None, *, va
         if result_ref is not None or len(matches) != 1:
             raise ReferenceIssue(
                 "RCA", "INDEPENDENT_HVA_REPORT_REQUIRED", "reports", "",
-                guidance="Select delivered full support for this exact mechanism.",
+                guidance=(
+                    _report_guidance(action.hypothesis, current, delivered)
+                    if result_ref is None and action.hypothesis in received
+                    else "Select delivered full support for this exact mechanism."
+                ),
             )
         action = action.model_copy(update={"reports": tuple(matches)})
     stamped_evidence = evidence_version(epochs, tx.evidence(case_id))
@@ -222,6 +254,12 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None, *, va
         )
     elif code == "CTBENCH_ANSWER_FIELDS":
         guidance = "Correct the output selection with save_diagnosis. Changing finish.note cannot change it."
+    elif result_ref is None and action.kind == "CONCLUDE" and code in {
+        "RCA_REPORT_TARGET_MISMATCH", "RCA_REPORT_NOT_CITED_OR_DELIVERED",
+        "RCA_INDEPENDENT_HVA_REPORT_REQUIRED",
+    }:
+        repair = "reasoning"
+        guidance = _report_guidance(action.hypothesis, current, delivered)
     elif code.startswith(("HYPOTHESIS_", "CLAIM_", "RCA_REPORT_", "RCA_INDEPENDENT_",
                           "RCA_STRUCTURE_", "RCA_CONTESTED_", "RCA_DECISIVE_")):
         repair = "reasoning"
