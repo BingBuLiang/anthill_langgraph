@@ -23,8 +23,8 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_review_gue
 
     def finish(candidate):
         return "finish", {
-            "content": "The result depends on the actual independent review.",
-            "references": [candidate],
+            "note": "The result depends on the actual independent review.",
+            "results": [candidate],
         }
 
     def respond(context):
@@ -56,13 +56,14 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_review_gue
                 [draft] = feedback
                 assert draft["reason_code"] == "RCA_REPORT_NOT_CITED_OR_DELIVERED"
                 assert draft["detail"][0]["field_path"] == "reports[0]"
-                assert "result" not in draft
+                assert draft["result"]["status"] == "REJECTED"
+                assert "result" not in draft["result"]
                 # Neither the pending review nor an invented draft can bypass FINISH.
                 return [finish("result:absent"), WAIT]
             if n == 5:
                 assert feedback[0]["outcome"] == "REJECTED"
                 assert feedback[0]["reason_code"] == "FINISH_PROPOSAL_REQUIRED"
-                assert feedback[0]["detail"][0]["field_path"] == "references[0]"
+                assert feedback[0]["detail"][0]["field_path"] == "results[0]"
                 [request] = context["outbound"]
                 assert request == refs["request"]
                 return [("inform", {"receiver": HVA, "content": "Send your finished assessment."}), WAIT]

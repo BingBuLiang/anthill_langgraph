@@ -9,7 +9,9 @@ from uuid import UUID, uuid4
 
 import pytest
 from test_runtime_evaluation import GDA, WAIT, diagnose, feedback_from_wire
-from test_q1_result_contract import _reexpress_archived_locations
+from test_q1_result_contract import (
+    _archived_save_args, _flatten_archived_result, _reexpress_archived_locations,
+)
 
 from anthill.ctbench import session
 from anthill.ctbench.client import HTTPReply
@@ -252,11 +254,10 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
             # Re-express only the archived proposal shape; the original file is immutable.
             [anchor] = choice["anchors"]
             assert anchor["fault_kind"] == "MISSING" and anchor["expected_spec"]
-            from test_q1_result_contract import _flatten_archived_result
             _reexpress_archived_locations(proposal)
             _flatten_archived_result(proposal)
             proposal["hypothesis"] = review["target_ref"]
-            return [("propose_result", proposal)]
+            return [("save_diagnosis", _archived_save_args(proposal))]
         return [WAIT]
 
     def replay(ctx, payload):
@@ -312,5 +313,5 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
         assert dict(delivered_messages(tx, case_id, message["receiver"]))[message["message_id"]] == [review["target_ref"]]
         log = tx.diagnosis_events(case_id)
         assert not any(e["kind"] == "independent_evaluation" for e in log)
-        [action] = [e for e in log if e.get("name") == "propose_result"]
+        [action] = [e for e in log if e.get("name") == "save_diagnosis"]
         assert action["reason_code"] == "CTBENCH_ANSWER_FIELDS", action

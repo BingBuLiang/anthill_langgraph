@@ -80,8 +80,8 @@ async def test_same_target_reviews_bind_and_close_only_the_named_request(
                 (
                     "finish",
                     {
-                        "content": "Conclude using the verified finding.",
-                        "references": [feedback[0]["result"]],
+                        "note": "Conclude using the verified finding.",
+                        "results": [feedback[0]["result"]],
                     },
                 )
             ]
@@ -152,6 +152,7 @@ async def test_one_report_distinct_targets_and_long_reason(tmp_path, monkeypatch
     import json
 
     from anthill.case.results import propose_result
+    from anthill.reasoning.result_proposals import SaveDiagnosis
     from anthill.contracts.errors import ContractViolation
     from test_runtime_evaluation import feedback_from_wire
 
@@ -207,7 +208,8 @@ async def test_one_report_distinct_targets_and_long_reason(tmp_path, monkeypatch
                     with pytest.raises(
                         ContractViolation, match="RCA_REPORT_NOT_CITED_OR_DELIVERED"
                     ):
-                        propose_result(tx, CASE, GDA, proposal(targets[0], [mid])[1])
+                        action = SaveDiagnosis.model_validate(proposal(targets[0], [mid])[1])
+                        propose_result(tx, CASE, GDA, action.terminal())
                 return [("recall_context", {"ref": mid})]
             if n == 4:
                 [recall] = feedback
@@ -221,7 +223,7 @@ async def test_one_report_distinct_targets_and_long_reason(tmp_path, monkeypatch
             return [
                 (
                     "finish",
-                    {"content": "Use the supported mechanism.", "references": [saved["result"]]},
+                    {"note": "Use the supported mechanism.", "results": [saved["result"]]},
                 )
             ]
         assert actor == HVA

@@ -98,7 +98,7 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
                 checks = reports[::-1] if mode == "swap" else reports
                 calls = [proposal(target, [review]) for target, review in zip(subjects, checks, strict=True)]
                 if mode == "unexplained":
-                    calls[1][1]["explained_symptoms"][0]["hypotheses"] = subjects[:1]
+                    calls[1][1]["explains"][0]["hypotheses"] = subjects[:1]
                 return calls
             if n == 5:
                 if any(item["outcome"] == "REJECTED" for item in feedback):
@@ -111,8 +111,8 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
                     (
                         "finish",
                         {
-                            "content": "Complete explanation.",
-                            "references": [item["result"] for item in feedback],
+                            "note": "Complete explanation.",
+                            "results": [item["result"] for item in feedback],
                         },
                     )
                 ]
@@ -199,7 +199,7 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
         assert (reports[1] in dict(delivered_messages(tx, CASE, owner)))
         assert not tx.relations(CASE)
         [finish, *_] = [e for e in log if e["kind"] == "action" and (
-            e["name"] == "finish" or e["name"] == "propose_result" and e["outcome"] == "REJECTED"
+            e["name"] == "finish" or e["name"] == "save_diagnosis" and e["outcome"] == "REJECTED"
         )]
         assert tx.get(CASE).status == result.status
     restored = recover_diagnosis_trace(store, CASE)

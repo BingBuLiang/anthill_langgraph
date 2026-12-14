@@ -124,17 +124,17 @@ async def test_initial_handoff_through_independent_review_and_finish(
             review = ctx["events"][0]["message"]
             assert review["primitive"] == "REPORT" and review["sender"] == HVA
             refs = [source["material_ref"]]
-            return [("propose_result", {
+            return [("save_diagnosis", {
                 "kind": "CONCLUDE", "summary": "The local interface is down.",
-                "hypothesis": target, "reports": [review["message_id"]], "basis": refs,
+                "hypothesis": target, "reports": [review["message_id"]], "sources": refs,
                 "locations": [{"device": "EXAMPLE", "object": "eth0",
-                               "fault_kind": "OPERATIONAL", "references": refs}],
-                "explained_symptoms": [{"symptom": "symptom-1",
-                                        "explanation": "The down interface prevents egress."}],
+                               "fault_kind": "OPERATIONAL", "sources": refs}],
+                "explains": [{"symptom": "symptom-1",
+                                        "reason": "The down interface prevents egress."}],
             })]
         assert n == 5 and items[0]["outcome"] == "EXECUTED", items
-        return [("finish", {"content": "The interface is down.",
-                            "references": [items[0]["result"]]})]
+        return [("finish", {"note": "The interface is down.",
+                            "results": [items[0]["result"]]})]
 
     result, wires, reads = await run_captures(
         store, monkeypatch, respond, {"EXAMPLE": {"ip addr": capture}}, root=SCOPE,

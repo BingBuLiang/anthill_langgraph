@@ -129,6 +129,12 @@ def diagnosis_snapshot(tx: DomainTransaction, case_id: str) -> dict:
         "investigation_snapshot": {
             "observation_refs": [record.observation_id for record in observations],
             "evidence_refs": sorted(active),
+            **({"saved_results": [{
+                "result_ref": row["ref"], "kind": row["proposal"]["kind"],
+                "status": "SAVED_NOT_ADMITTED",
+                "summary": row["proposal"].get("summary") or row["proposal"].get("reason"),
+            } for row in events if row["kind"] == "result_proposed"]}
+              if any(row["kind"] == "result_proposed" for row in events) else {}),
         } if terminal and not result else None,
         "result_applicability": (
             "INVALIDATED" if invalid else "HISTORICAL_NETWORK_STATE_UNCHECKED"

@@ -33,6 +33,7 @@ from anthill.infrastructure.agent_backends.structured_openai import OpenAIStruct
 from anthill.infrastructure.diagnosis_graph_export import load_snapshot
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.reasoning.result_proposals import SaveDiagnosis
 
 
 def _reexpress_archived_locations(proposal):
@@ -62,6 +63,26 @@ def _flatten_archived_result(proposal):
     for symptom in proposal["explained_symptoms"]:
         assert symptom.pop("hypotheses") == [choice["hypothesis"]]
     proposal.update(choice)
+
+
+def _archived_save_args(action):
+    """Map just a replayed CONCLUDE to the current wire without repairing its contents."""
+    args = deepcopy(action)
+    kind = args.pop("kind")
+    assert kind == "CONCLUDE"
+    args["sources"] = args.pop("basis")
+    args["explains"] = args.pop("explained_symptoms")
+    for symptom in args["explains"]:
+        symptom["reason"] = symptom.pop("explanation")
+    for location in args.get("locations", ()):
+        location["sources"] = location.pop("references")
+    for output in args.pop("output_selections", ()):
+        index = output.pop("location_index")
+        assert 0 <= index < len(args["locations"])
+        args["locations"][index].setdefault("outputs", []).append(output)
+    if "locations" in args:
+        assert SaveDiagnosis.model_validate(args).terminal() == TERMINAL_PROPOSAL.validate_python(action)
+    return args
 
 
 def _branch_reports(db, *, reexpress_q1=False):
@@ -119,7 +140,7 @@ async def _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, turn, re
     def upstream(request):
         wire = loads(request.content)
         [finish] = [t["function"] for t in wire["tools"] if t["function"]["name"] == "finish"]
-        refs = finish["parameters"]["properties"]["references"]
+        refs = finish["parameters"]["properties"]["results"]
         assert refs["minItems"] == 1 and refs["items"]["pattern"] == "^result:.+"
         context = loads(wire["messages"][-1]["content"])
         assert all(notice["result_ref"] in context["workbench"]["material_refs"]
@@ -225,7 +246,7 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
             assert repeat_at(1) is None
             for n in (2, 3, 39):
                 reminder = repeat_at(n)
-                assert reminder["tool"] == "finish" and "propose_result" in reminder["guidance"]
+                assert reminder["tool"] == "finish" and "save_diagnosis" in reminder["guidance"]
             cutoff, basis_json = branch.execute(
                 """SELECT sequence,payload FROM diagnosis_events
                    WHERE json_extract(payload,'$.kind')='invoked' AND json_extract(payload,'$.turn')=?""",
@@ -239,6 +260,7 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
             for choice in proposal["selected"]:
                 choice["reports"] = [mapping[ref] for ref in choice.pop("evaluations")]
             _flatten_archived_result(proposal)
+            proposal = _archived_save_args(proposal)
             branch.executemany("DELETE FROM model_turns WHERE turn=?", [(t[0],) for t in turns[31:]])
             branch.execute("UPDATE instances SET status='RUNNING',ready=1 WHERE capability=?", (actor,))
             branch.execute(
@@ -261,33 +283,35 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
         ]}
         return await _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, turn, reply)
 
-    bad = await act("replay-q1-turn29", "propose_result", proposal)
-    assert bad["outcome"] == "REJECTED" and "result" not in bad
+    bad = await act("replay-q1-turn29", "save_diagnosis", proposal)
+    assert bad["outcome"] == "REJECTED" and bad["result"]["status"] == "REJECTED"
+    assert "result" not in bad["result"]
     assert bad["reason_code"] == "CTBENCH_ANSWER_FIELDS"
-    assert bad["detail"][0]["field_path"] == "output_selections[0].fault_reason"
+    assert bad["detail"][0]["field_path"] == "locations[0].outputs[0].fault_reason"
     assert "category" in bad["detail"][0]["message"]
     with store.transaction(write=False) as tx:
         assert sum(e["kind"] == "result_proposed" for e in tx.diagnosis_events(case)) == initial_results
 
     legacy = await act(
-        "replay-q1-turn32", "finish", {**finish, "references": finish["references"][:1]},
+        "replay-q1-turn32", "finish", {"note": finish["content"], "results": finish["references"][:1]},
     )
     assert legacy["reason_code"] == "CTBENCH_ANSWER_FIELDS", legacy
     [detail] = legacy["detail"]
-    assert detail["field_path"] == "output_selections[0].fault_reason"
+    assert detail["field_path"] == "locations[0].outputs[0].fault_reason"
     assert "category" in detail["message"]
-    assert "propose_result" in detail["next_step"] and "finish.content" in detail["next_step"]
+    assert "save_diagnosis" in detail["next_step"] and "finish.note" in detail["next_step"]
 
     corrected = deepcopy(proposal)
-    selection = corrected["output_selections"][0]
+    selection = corrected["locations"][0]["outputs"][0]
     selection.update(fault_reason="interface IP error")
-    missing_port = await act("replay-q1-without-port", "propose_result", corrected)
-    assert missing_port["detail"][0]["field_path"] == "output_selections[0].fault_port"
+    missing_port = await act("replay-q1-without-port", "save_diagnosis", corrected)
+    assert missing_port["outcome"] == "REJECTED"
+    assert missing_port["detail"][0]["field_path"] == "locations[0].outputs[0].fault_port"
     selection["fault_port"] = "Vlanif120"
-    admitted = await act("replay-q1-corrected-proposal", "propose_result", corrected)
-    assert admitted["outcome"] == "EXECUTED", admitted
+    admitted = await act("replay-q1-corrected-proposal", "save_diagnosis", corrected)
+    assert admitted["outcome"] == "EXECUTED" and admitted["status"] == "SAVED", admitted
     final = await act("replay-q1-corrected-finish", "finish", {
-        **finish, "references": [admitted["result"]],
+        "note": finish["content"], "results": [admitted["result"]],
     })
     assert final["outcome"] == "ACCEPTED", final
     with store.transaction(write=False) as tx:
@@ -366,19 +390,20 @@ async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
     hooks = runtime_hooks(roles=roles, read_gateway=None, capabilities=None, epochs=epochs,
                           allow_model_raw_output=True, store=store, workbench_enabled=False)
 
-    rejected = await _play_sdk_turn(
-        store, case, actor, roles, hooks, monkeypatch, first[0], loads(first[1]),
-    )
+    invalid = loads(first[1])
+    function = invalid["tool_calls"][0]["function"]
+    function["arguments"] = dumps({"note": loads(function["arguments"])["content"], "results": bad})
+    rejected = await _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, first[0], invalid)
     assert rejected["reason_code"] == "FINISH_PROPOSAL_REQUIRED"
     [issue] = rejected["detail"]
-    assert issue["field_path"] == "references[1]" and issue["repair"] == "FINISH"
+    assert issue["field_path"] == "results[1]" and issue["repair"] == "FINISH"
     with store.transaction(write=False) as tx:
         assert tx.get(case).status is CaseStatus.RUNNING and tx.get(case).diagnosis_result is None
         assert not any(e["kind"] == "finished" for e in tx.diagnosis_events(case))
     reply = loads(retry[1])
     function = reply["tool_calls"][0]["function"]
     content = loads(function["arguments"])["content"]
-    function["arguments"] = dumps({"content": content, "references": [result_ref]})
+    function["arguments"] = dumps({"note": content, "results": [result_ref]})
     accepted = await _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, retry[0], reply)
     assert accepted["outcome"] == "ACCEPTED", accepted
     with SQLiteDomainStore(replay, read_only=True).transaction(write=False) as tx:
@@ -427,7 +452,7 @@ async def test_q37_undelivered_basis_rejected_before_result_save(tmp_path, monke
             _reexpress_archived_locations(args)
             choice["reports"] = [mapping[ref] for ref in choice.pop("evaluations")]
             _flatten_archived_result(args)
-            call["function"]["arguments"] = dumps(args)
+            call["function"].update(name="save_diagnosis", arguments=dumps(_archived_save_args(args)))
             db.execute("DELETE FROM model_turns WHERE rowid IN (SELECT rowid FROM model_turns ORDER BY rowid LIMIT -1 OFFSET 68)")
             db.execute("UPDATE instances SET status='RUNNING',ready=1 WHERE capability=?", (actor,))
             db.execute("""
@@ -449,9 +474,9 @@ async def test_q37_undelivered_basis_rejected_before_result_save(tmp_path, monke
                                     "q37-proposal", {"tool_calls": [call]})
     assert rejected["reason_code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED", rejected
     [issue] = rejected["detail"]
-    assert issue["field_path"] == "basis[6]" and issue["repair"] == "Result"
+    assert issue["field_path"] == "sources[6]" and issue["repair"] == "Result"
     assert "not delivered" in issue["message"] and "current GDA" in issue["message"]
-    assert "propose_result" in issue["next_step"] and "finish.references" in issue["next_step"]
+    assert "save_diagnosis" in issue["next_step"] and "finish.results" in issue["next_step"]
     with store.transaction(write=False) as tx:
         assert tx.get(case).status is CaseStatus.RUNNING
         assert not any(e["kind"] == "result_proposed" for e in tx.diagnosis_events(case))

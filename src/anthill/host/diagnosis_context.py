@@ -6,6 +6,9 @@ from anthill.reasoning.graph import EpistemicState
 from anthill.topology.versions import topology_version
 
 
+RESULT_WRITE_EVENTS = frozenset({"propose_result", "save_diagnosis"})
+
+
 def result_feedback(log, actor):
     """Only a later SDK receipt can acknowledge a successful submission, including reuse."""
     saved, pending = {}, {}
@@ -14,7 +17,7 @@ def result_feedback(log, actor):
             continue
         if row["kind"] == "result_proposed":
             saved[row["ref"]] = pending[row["ref"]] = row
-        elif row["kind"] == "action" and row["name"] == "propose_result" and row["outcome"] == "EXECUTED":
+        elif row["kind"] == "action" and row["name"] in RESULT_WRITE_EVENTS and row["outcome"] == "EXECUTED":
             ref = row["result"]
             # Reusing an identical submission also makes it the latest one.
             saved[ref] = saved.pop(ref)
@@ -23,6 +26,47 @@ def result_feedback(log, actor):
             for ref in row["refs"]:
                 pending.pop(ref, None)
     return saved, list(pending.values())
+
+
+def saved_result_coverage(tx, case_id, actor, reference):
+    """Summarize only explicit symptom explanations, not diagnostic completeness."""
+    case = tx.get(case_id)
+    log = tx.diagnosis_events(case_id)
+    rows, _ = result_feedback(log, actor)
+    state = EpistemicState.from_events(case_id, log)
+
+    def symptoms(row):
+        action = row["proposal"]
+        if pin := action.get("hypothesis"):
+            key, _, version = pin.rpartition("@")
+            current = state.hypothesis(key)
+            if current is None or str(current.version) != version:
+                return set()
+        return {item["symptom"] for item in action.get("explained_symptoms", ())}
+
+    selected = symptoms(rows[reference])
+    covered = {item for row in rows.values() for item in symptoms(row)}
+    missing = sorted({symptom.symptom_id for symptom in case.task.goal.symptoms} - covered)
+    return {
+        "explained_symptoms": sorted(selected), "unexplained_symptoms": missing,
+        "guidance": (
+            "Continue investigating remaining symptoms, or save an explicit partial diagnosis."
+            if missing else "Review saved Results and finish when your investigation is complete."
+        ) + " FINISH revalidates the selected Results and their sources.",
+    }
+
+
+def public_locations(action):
+    rows = []
+    for index, item in enumerate(action.get("locations", ())):
+        row = dict(item)
+        row["sources"] = row.pop("references", [])
+        outputs = [{k: v for k, v in value.items() if k != "location_index" and v is not None}
+                   for value in action.get("output_selections", ()) if value["location_index"] == index]
+        if outputs:
+            row["outputs"] = outputs
+        rows.append(row)
+    return rows
 
 
 def diagnosis_context(tx, case, actor, structure, *, graph_pins):
@@ -76,8 +120,7 @@ def diagnosis_context(tx, case, actor, structure, *, graph_pins):
         notices.append({
             "result_ref": row["ref"],
             "kind": action["kind"],
-            **({"hypothesis": action["hypothesis"], "locations": action["locations"],
-                "output_selections": action["output_selections"]}
+            **({"hypothesis": action["hypothesis"], "locations": public_locations(action)}
                if action["kind"] == "CONCLUDE" and selected else {"hypotheses": selected}),
             "not_selected": [pin for pin in candidates if pin not in selected_pins],
             "open_requests": [ref for ref, (sender, _) in tx.relations(case_id).items() if sender == actor],

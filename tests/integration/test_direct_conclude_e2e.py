@@ -31,10 +31,10 @@ async def test_skill_is_loaded_only_after_agent_requests_it(tmp_path, monkeypatc
             return [
                 (
                     "finish",
-                    {"content": "No supported diagnosis.", "references": [feedback[0]["result"]]},
+                    {"note": "No supported diagnosis.", "results": [feedback[0]["result"]]},
                 )
             ]
-        return [("propose_result", {"kind": "ABSTAIN", "reason": "Skill text is not evidence."})]
+        return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "Skill text is not evidence."})]
 
     result, _ = await diagnose(store, monkeypatch, respond, environment=env)
     assert result.status == CaseStatus.ABSTAINED

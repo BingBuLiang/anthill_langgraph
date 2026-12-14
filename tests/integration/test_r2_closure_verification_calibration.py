@@ -91,6 +91,6 @@ async def test_claim_review_is_valid_report_but_cannot_support_a_different_hypot
         assert review["reviews"][0]["verdict"] == verdict
         owner, _ = tx.execution(CASE)
         assert (review["message_id"] in dict(delivered_messages(tx, CASE, owner)))
-        [finish] = [e for e in events if e["kind"] == "action" and e["name"] == "propose_result"]
+        [finish] = [e for e in events if e["kind"] == "action" and e["name"] == "save_diagnosis"]
         assert finish["outcome"] == "REJECTED"
         assert tx.get(CASE).diagnosis_result is None

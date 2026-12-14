@@ -79,7 +79,7 @@ async def test_public_question_and_same_batch_idempotency(tmp_path, monkeypatch,
             assert ctx["owner"] == GDA and private not in dumps(wire)
             assert len(ctx["events"]) == int(n == 1) and len(ctx["inbound"]) == 1
             if n == 1:
-                return [("finish", {"content": "Attempt", "references": ["result:x"]})]
+                return [("finish", {"note": "Attempt", "results": ["result:x"]})]
             return [WAIT]
         if n == 1:
             return [request] * 3

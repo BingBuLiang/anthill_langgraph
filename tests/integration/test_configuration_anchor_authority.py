@@ -11,9 +11,9 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 @pytest.mark.parametrize(
     ("alter", "reason"),
     [
-        ({"references": ["span:foreign-case"]}, "DIAGNOSIS_BASIS_NOT_DELIVERED"),
-        ({"references": ["span:receipt-foreign-case"]}, "DIAGNOSIS_BASIS_NOT_DELIVERED"),
-        ({"references": ["span:undelivered"]}, "DIAGNOSIS_BASIS_NOT_DELIVERED"),
+        ({"sources": ["span:foreign-case"]}, "DIAGNOSIS_BASIS_NOT_DELIVERED"),
+        ({"sources": ["span:receipt-foreign-case"]}, "DIAGNOSIS_BASIS_NOT_DELIVERED"),
+        ({"sources": ["span:undelivered"]}, "DIAGNOSIS_BASIS_NOT_DELIVERED"),
         ({"device": "OTHER"}, "FAULT_LOCATION_DEVICE_MISMATCH"),
         (
             {
@@ -29,7 +29,7 @@ async def test_claimed_anchor_identity_does_not_authorize_its_source(
     store = SQLiteDomainStore(tmp_path / "authority.db")
     result, [denial], _ = await runtime_anchor(
         store, monkeypatch, alter=alter,
-        precheck_error=reason if "references" in alter else None,
+        precheck_error=reason if "sources" in alter else None,
     )
     assert denial["reason_code"] == reason
     assert result.status == CaseStatus.STOPPED and result.diagnosis_result is None

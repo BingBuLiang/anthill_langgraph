@@ -115,7 +115,7 @@ async def test_scoping_reads_only_delivered_versions_after_handoff(
         if role == scoping:
             assert {"recall_context", "inform"} <= menus[-1]
             assert not {"record_hypotheses", "revise_hypothesis", "record_claims",
-                        "evaluate_independently", "propose_result"} & menus[-1]
+                        "evaluate_independently", "save_diagnosis"} & menus[-1]
             if n == 1:
                 append_observation(store)
                 return [INSPECT]

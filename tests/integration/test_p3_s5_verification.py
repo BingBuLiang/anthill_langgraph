@@ -82,11 +82,11 @@ async def test_gda_window_requires_its_own_hva_wire_delivery(tmp_path, monkeypat
                 WAIT,
             ]
         if n == 3:
-            return [("propose_result", {"kind": "ABSTAIN", "reason": "No full explanation given."})]
+            return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "No full explanation given."})]
         return [
             (
                 "finish",
-                {"content": "No formal cause adopted.", "references": [feedback[0]["result"]]},
+                {"note": "No formal cause adopted.", "results": [feedback[0]["result"]]},
             )
         ]
 

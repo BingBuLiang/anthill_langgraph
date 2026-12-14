@@ -167,10 +167,10 @@ async def test_repeated_finish_rejections_warn_without_blocking_correction(tmp_p
         if 2 <= n <= 6:
             [rejected] = feedback_from_wire(ctx, wires[-1])
             [detail] = rejected["detail"]
-            assert detail["field_path"] == "references"
-            assert "propose_result" in detail["message"]
+            assert detail["field_path"] == "results"
+            assert "save_diagnosis" in detail["message"]
         if n <= 5:
-            return [("finish", {"content": "First attempt." if n == 1 else "Missing proposal."})]
+            return [("finish", {"note": "First attempt." if n == 1 else "Missing proposal."})]
         if n == 6:
             return [ABSTAIN]
         return [finish(feedback_from_wire(ctx, wires[-1]))]
@@ -421,7 +421,7 @@ def test_q37_exact_interleaved_history_and_terminal_error(tmp_path):
                     assert item["tool"] == "finish" and item["count"] == count
                     assert item["reason_code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED"
                     assert item["field_path"] == "basis[6]" and item["repair"] == "Result"
-                    assert "unchanged" in item["reason"] and "propose_result" in item["guidance"]
+                    assert "unchanged" in item["reason"] and "save_diagnosis" in item["guidance"]
 
 
 @pytest.mark.parametrize("workbench", [True, False])
@@ -464,10 +464,11 @@ async def test_interleaving_on_actual_sdk_wire(tmp_path, monkeypatch, workbench)
         assert len(actions) == len(pattern)
 
 
-def test_only_referenced_changes_break_series_including_indirect_result_sources():
+@pytest.mark.parametrize("field", ["references", "results"])
+def test_only_referenced_changes_break_series_including_indirect_result_sources(field):
     actor = "diagnosis.general"
     code = "DIAGNOSIS_BASIS_NOT_DELIVERED"
-    history = [exchange(turn, "finish", {"references": ["result:x"]}, error=code)
+    history = [exchange(turn, "finish", {field: ["result:x"]}, error=code)
                for turn in "abc"]
     actions = [dict(row, kind="action", actor=actor, ordinal=0) for _, [row] in history]
     saved = dict(kind="result_proposed", actor=actor, ref="result:x",
@@ -488,7 +489,7 @@ def test_only_referenced_changes_break_series_including_indirect_result_sources(
     assert detect(delivery) is None
     assert detect(saved | {"ref": "result:new"}) is None
     assert detect(dict(kind="invoked", actor=actor, basis={"execution": "changed-policy"})) is None
-    corrected = exchange("d", "finish", {"references": ["result:new"]}, error=code)
+    corrected = exchange("d", "finish", {field: ["result:new"]}, error=code)
     assert repetition_feedback([*history, corrected]) is None
 
 

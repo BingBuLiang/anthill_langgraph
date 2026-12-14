@@ -62,12 +62,12 @@ async def test_q1_fault_target_exclusions_and_unassessed_candidate(tmp_path, mon
             [committed] = feedback
             assert committed["outcome"] == "EXECUTED"
             assert committed["result"]["hypotheses"][0].startswith("hyp:")
-            return response(("propose_result", {
+            return response(("save_diagnosis", {
                 "kind": "ABSTAIN", "reason": "No observed support for a complete mechanism.",
             }))
         [proposal] = feedback
         return response(("finish", {
-            "content": "The candidate remains unverified.", "references": [proposal["result"]],
+            "note": "The candidate remains unverified.", "results": [proposal["result"]],
         }))
 
     result, store, _ = await diagnose(tmp_path, monkeypatch, environment, source, provider)

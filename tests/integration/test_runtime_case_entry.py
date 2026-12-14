@@ -78,7 +78,7 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
                     [request_id] = context["outbound"]
                     name, args = "cancel", {"request_id": request_id}
                 elif conclude and counts[GENERAL] == 1 + (interruption == "terminal"):
-                    name, args = "propose_result", {
+                    name, args = "save_diagnosis", {
                         "kind": "ABSTAIN",
                         "reason": "No evidence was available to establish a cause.",
                     }
@@ -87,8 +87,8 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
 
                     [proposal] = feedback_from_wire(context, body)
                     name, args = "finish", {
-                        "content": "End without an asserted cause.",
-                        "references": [proposal["result"]],
+                        "note": "End without an asserted cause.",
+                        "results": [proposal["result"]],
                     }
                 else:
                     name, args = "wait", {}

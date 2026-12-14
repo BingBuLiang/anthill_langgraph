@@ -264,6 +264,8 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             changed[row["request_id"]] = pos
 
     def current_name(name):
+        if name == "propose_result":
+            return "save_diagnosis"
         if name == "submit_claims":
             return "record_claims"
         if name == "propose_hypotheses":
@@ -327,9 +329,11 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                     pass  # Preserve the rejected payload's identity without treating it as executable.
             elif name in CONTEXT_RECALL_ACTIONS | {"query_topology"}:
                 args = {k: v for k, v in args.items() if v is not None}
-            content = args.get("content")
-            if name == "finish" and isinstance(content, str) and content.strip():
-                args.pop("content")  # FINISH selects immutable Results.
+            if name == "finish":
+                args.pop("content", None)
+                args.pop("note", None)  # FINISH selects immutable Results.
+                if "results" in args and "references" not in args:
+                    args["references"] = args.pop("results")
             if name in ACTIONS:
                 for field in ("references", "targets"):
                     if isinstance(args.get(field), list):
@@ -460,7 +464,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                     reason="The Result is unchanged. Repeating FINISH cannot repair this error.",
                 )
                 if not detail.get("repair"):
-                    advice = "Correct the field with propose_result and select the new Result."
+                    advice = "Correct the field with save_diagnosis and select the new Result."
             if advice:
                 notice["guidance"] = advice
             elif detail.get("reason"):

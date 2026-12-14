@@ -9,7 +9,8 @@ from uuid import uuid4
 from pydantic import TypeAdapter, ValidationError
 
 from anthill.reasoning.proposals import RecordClaims, RecordHypotheses, ReviseHypothesis
-from anthill.agents.general_diagnosis.terminal import TerminalAction
+from anthill.reasoning.result_proposals import SaveDiagnosis, result_field
+from anthill.evidence.references import ReferenceIssue
 from anthill.agents.inspection import InspectEvidenceAction, RecallEvidenceAction
 from anthill.agents.reads import CliReadProposal, DiagnosisReadProposal, ListCommands, SkillLoadProposal
 from anthill.case.decision import candidate_for
@@ -433,9 +434,14 @@ def runtime_hooks(
         return output
 
     def submit_result(tx, case_id, actor, action):
-        return propose_result(
-            tx, case_id, actor, action, topology_basis=lambda _: snapshot(tx, case_id)[3].citation_basis(),
-        )
+        try:
+            return propose_result(
+                tx, case_id, actor, action.terminal(),
+                topology_basis=lambda _: snapshot(tx, case_id)[3].citation_basis(),
+            )
+        except ReferenceIssue as error:
+            error.field = result_field(error.field, action)
+            raise
 
     def write_cognition(tx, case_id, actor, proposal):
         _require_current_basis(tx, case_id, actor)
@@ -1184,9 +1190,11 @@ def runtime_hooks(
             "Record grounded findings and their relationships to existing claims or hypotheses. "
             "Use supporting material references. Explicitly identify supporting or refuting relationships when relevant.",
         )),
-        ("propose_result", _tool(
-            "propose_result", TerminalAction, submit_result,
-            "Save one independently supported RCA, a partial diagnosis or abstention. Review coverage before finish.",
+        ("save_diagnosis", _tool(
+            "save_diagnosis", SaveDiagnosis, submit_result,
+            "Save one confirmed root cause with its fault locations, supporting sources and symptom contributions. "
+            "You may save multiple diagnoses separately and continue investigating before finishing. "
+            "Use PARTIAL or ABSTAIN when a complete diagnosis cannot be established.",
         )),
         ("record_topology", _tool(
             "record_topology", RecordTopology,

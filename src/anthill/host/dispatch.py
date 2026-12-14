@@ -11,7 +11,9 @@ from anthill.case.records import CaseStatus
 from anthill.host.exceptions import BudgetExceeded
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.host.budget import BudgetLedger
-from anthill.host.diagnosis_context import result_feedback
+from anthill.host.diagnosis_context import RESULT_WRITE_EVENTS, result_feedback, saved_result_coverage
+from anthill.case.decision import candidate_for
+from anthill.reasoning.result_proposals import result_field
 from anthill.evidence.references import ReferenceIssue
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import native_action
@@ -125,6 +127,14 @@ def _pins(tx, case_id, actor, args, resolve):
     return pins
 
 
+def finish_result_field(tx, case_id, actor, args, error):
+    refs = args.get("references", ())
+    ref = error.details.get("result_ref") or (refs[0] if len(refs) == 1 else None)
+    saved = candidate_for(tx, case_id, ref) if ref else None
+    proposal = saved["proposal"] if saved and saved["actor"] == actor else None
+    return result_field(error.field, proposal)
+
+
 def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
     """A single BEGIN IMMEDIATE snapshot covers admission and finalization."""
     owner, limits = tx.execution(case_id)
@@ -132,7 +142,7 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
         raise ValueError("POLICY_DENIED")
     _, pending = result_feedback(tx.diagnosis_events(case_id), actor)
     _, reply, _ = tx.turn(case_id, identity[0])
-    if pending or any(call["function"]["name"] == "propose_result" for call in reply["tool_calls"]):
+    if pending or any(call["function"]["name"] in RESULT_WRITE_EVENTS for call in reply["tool_calls"]):
         raise ReferenceIssue(
             "RESULT", "FEEDBACK_PENDING", "references", "",
             guidance="Submit FINISH in a separate model turn after receiving coverage feedback for saved Results.",
@@ -289,21 +299,30 @@ def dispatch(
                 feedback = {"outcome": "ACCEPTED", **result}
             else:
                 tool = tools[name]
-                before = tx.changes if name == "propose_result" else None
+                before = tx.changes if name == "save_diagnosis" else None
                 value = tool[1](tx, case_id, actor, args)
                 if tool[2:] == ("external",):
                     tx.record(case_id, kind="external_started", actor=actor, turn=turn,
                               ordinal=ordinal, name=name)
                     return value
                 feedback = {"outcome": "EXECUTED", "result": value}
-                if before is not None and tx.changes == before:
-                    feedback["status"] = "UNCHANGED"
+                if before is not None:
+                    feedback.update(status="SAVED" if tx.changes != before else "UNCHANGED",
+                                    **saved_result_coverage(tx, case_id, actor, value))
     except ValidationError as error:
         schema = tools[name][0]["function"]["parameters"] if name in tools else None
         feedback = {
             "outcome": "REJECTED", "reason_code": "INVALID_ACTION",
             "detail": validation_detail(error, schema, redact_unknown=True),
         }
+        if (name == "save_diagnosis" and args.get("kind", "CONCLUDE") == "CONCLUDE"
+                and "locations" not in args and not any(d.get("field_path") == "locations"
+                                                         for d in feedback["detail"])):
+            feedback["detail"] = [{
+                "field_path": "locations", "error_type": "missing",
+                "message": "Provide a fault location with supporting sources.",
+                "next_step": "Add at least one fault location in locations. No Result was saved.",
+            }, *feedback["detail"]]
     except ModelCallFailed as error:
         feedback = {"outcome": "REJECTED", "reason_code": "INVALID_ACTION"}
         if error.code in {"json_invalid", "duplicate_json_key"}:
@@ -313,12 +332,12 @@ def dispatch(
             # Keep existing repair guidance when a malformed pin fails before domain admission.
             first = error.detail[0]
             if name == "finish" and all(
-                str(item["field_path"]).split("[")[0] == "references"
+                str(item["field_path"]).split("[")[0] == "results"
                 and item["error_type"] in {"missing", "too_short", "string_pattern_mismatch"}
                 for item in error.detail
             ):
                 feedback["reason_code"] = "FINISH_PROPOSAL_REQUIRED"
-                guidance = "Select at least one Result saved by propose_result in finish.references."
+                guidance = "Select at least one Result saved by save_diagnosis in finish.results."
                 feedback["detail"] = [{
                     "code": feedback["reason_code"], "field_path": first["field_path"],
                     "message": guidance, "next_step": guidance, "repair": "FINISH",
@@ -352,7 +371,7 @@ def dispatch(
                     "allowed_fault_targets", "current_ref",
                 ) if key in error.details},
             }]
-        elif isinstance(error, ReferenceIssue) and not (name in {"propose_result", "finish"} or report_targets):
+        elif isinstance(error, ReferenceIssue) and not (name in {"save_diagnosis", "finish"} or report_targets):
             feedback["detail"] = [{
                 "stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
                 "message": error.guidance[:480] or "Select an authorized, delivered reference.",
@@ -360,12 +379,13 @@ def dispatch(
         elif isinstance(error, ReferenceIssue):
             # Only REPORT coverage lists may carry references already delivered to this HVA.
             feedback["detail"] = [{
-                "stage": "REFERENCE_VALIDATION", "code": feedback["reason_code"], "field_path": error.field[:160],
+                "stage": "REFERENCE_VALIDATION", "code": feedback["reason_code"], "field_path": (finish_result_field(tx, case_id, actor, args, error) if name == "finish" else error.field)[:160],
                 "message": str(error.details.get("message", error.guidance))[:1200],
                 "next_step": error.guidance[:1200],
                 **({"repair": error.details.get("repair", "FINISH" if name == "finish" else "Result")}
                    if not report_targets else {}),
-                **({"result_ref": error.details["result_ref"]} if "result_ref" in error.details else {}),
+                **({key: error.details[key] for key in ("result_ref", "unexplained_symptoms")
+                    if key in error.details}),
                 **({key: error.details[key] for key in (
                     "required_targets", "reviewed_targets", "missing_targets", "targets_withheld",
                 ) if key in error.details} if report_targets else {}),
@@ -382,6 +402,21 @@ def dispatch(
         }:
             code = "INVALID_ACTION"
         feedback = {"outcome": "REJECTED", "reason_code": code}
+    if name in {"save_diagnosis", "finish"} and feedback["outcome"] == "REJECTED":
+        errors = []
+        for issue in feedback.get("detail") or ({"field_path": "$"},):
+            item = {
+                "field": issue["field_path"], "code": issue.get("code") or feedback["reason_code"],
+                "guidance": (issue.get("message") if feedback["reason_code"] == "CTBENCH_ANSWER_FIELDS" else None)
+                or issue.get("next_step") or issue.get("message") or feedback.get("guidance")
+                or "Review the available Results and correct the input before retrying.",
+            }
+            if issue.get("result_ref"):
+                item["result"] = issue["result_ref"]
+            if issue.get("unexplained_symptoms"):
+                item["unexplained_symptoms"] = issue["unexplained_symptoms"]
+            errors.append(item)
+        feedback["result"] = {"status": "REJECTED", "errors": errors}
     if name in COGNITION_WRITE_TOOLS and feedback["outcome"] == "REJECTED":
         errors = []
         for issue in feedback.get("detail") or ({"field_path": "$"},):

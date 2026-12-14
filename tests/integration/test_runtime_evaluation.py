@@ -91,17 +91,17 @@ def proposal(target, refs, *, second=None):
         "device": "EXAMPLE",
         "object": "closed state record",
         "fault_kind": "OPERATIONAL",
-        "references": [FACT],
+        "sources": [FACT],
     }
     selected = [
         {"hypothesis": t, "reports": refs, "locations": [location]} for t in (target, second) if t
     ]
-    return "propose_result", {
+    return "save_diagnosis", {
         "kind": "CONCLUDE",
         "summary": "The closed state explains the missing entry.",
         **(selected[0] if second is None else {"selected": selected}),
-        "basis": [FACT],
-        "explained_symptoms": [dict(symptom="symptom-1",explanation="The observed state blocked the recorded operation.")],
+        "sources": [FACT],
+        "explains": [dict(symptom="symptom-1", reason="The observed state blocked the recorded operation.")],
     }
 
 
@@ -399,8 +399,8 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                     (
                         "finish",
                         {
-                            "content": "Conclude from the observed state.",
-                            "references": [feedback[0]["result"]],
+                            "note": "Conclude from the observed state.",
+                            "results": [feedback[0]["result"]],
                         },
                     ),
                     WAIT,
@@ -478,7 +478,7 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
             if preflight:
                 assert not any(e["kind"] == "result_proposed" for e in log)
                 assert not any(e["name"] == "finish" for e in actions)
-            [finish] = [e for e in actions if e["name"] == ("propose_result" if preflight else "finish")]
+            [finish] = [e for e in actions if e["name"] == ("save_diagnosis" if preflight else "finish")]
             assert finish["outcome"] == (
                 "ACCEPTED" if scenario in {"full", "missing"} else "REJECTED"
             ), finish

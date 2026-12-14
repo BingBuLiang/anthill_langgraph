@@ -19,7 +19,7 @@ PROPOSE = (
     },
 )
 ABSTAIN = (
-    "propose_result",
+    "save_diagnosis",
     {
         "kind": "ABSTAIN",
         "reason": "Independent support is unavailable.",
@@ -28,7 +28,7 @@ ABSTAIN = (
 
 
 def finish(feedback):
-    return "finish", {"content": "No complete diagnosis.", "references": [feedback[0]["result"]]}
+    return "finish", {"note": "No complete diagnosis.", "results": [feedback[0]["result"]]}
 
 
 async def test_terminal_abstain_preserves_explicit_unresolved_condition(tmp_path, monkeypatch):
@@ -46,7 +46,7 @@ async def test_terminal_abstain_preserves_explicit_unresolved_condition(tmp_path
         if turns == 2:
             return [
                 (
-                    "propose_result",
+                    "save_diagnosis",
                     {
                         "kind": "ABSTAIN",
                         "reason": "A material condition is unknown.",

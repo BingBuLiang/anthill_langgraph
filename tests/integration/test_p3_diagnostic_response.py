@@ -29,7 +29,7 @@ async def test_terminal_and_recovery_distinguish_partial_from_abstention(
                 action = {
                     "kind": "PARTIAL",
                     "summary": "An observed state narrows the task.",
-                    "basis": [FACT],
+                    "sources": [FACT],
                     "unresolved": ["The mechanism is not established."],
                     "limitations": ["No independent mechanism confirmation."],
                     "follow_up": "Inspect the recorded state over time.",
@@ -40,15 +40,15 @@ async def test_terminal_and_recovery_distinguish_partial_from_abstention(
                     "reason": "Cannot establish even partial knowledge.",
                     "unresolved": ["The mechanism is not established."],
                 }
-            return [("propose_result", action)]
+            return [("save_diagnosis", action)]
         assert n == 3
         [candidate] = ctx["workbench"]["feedback"]
         return [
             (
                 "finish",
                 {
-                    "content": "Complete this task as documented.",
-                    "references": [candidate["result"]],
+                    "note": "Complete this task as documented.",
+                    "results": [candidate["result"]],
                 },
             )
         ]
@@ -78,7 +78,7 @@ async def test_unsubstantiated_partial_returns_real_feedback_and_can_be_correcte
         if attempts == 1:
             return [
                 (
-                    "propose_result",
+                    "save_diagnosis",
                     {
                         "kind": "PARTIAL",
                         "summary": "An unsupported partial account.",
@@ -89,14 +89,14 @@ async def test_unsubstantiated_partial_returns_real_feedback_and_can_be_correcte
         if attempts == 2:
             assert feedback[0]["reason_code"] == "PARTIAL_SUBSTANTIVE_BASIS_REQUIRED"
             return [
-                ("propose_result", {"kind": "ABSTAIN", "reason": "No lawful evidentiary basis."})
+                ("save_diagnosis", {"kind": "ABSTAIN", "reason": "No lawful evidentiary basis."})
             ]
         return [
             (
                 "finish",
                 {
-                    "content": "End without a supported finding.",
-                    "references": [feedback[0]["result"]],
+                    "note": "End without a supported finding.",
+                    "results": [feedback[0]["result"]],
                 },
             )
         ]

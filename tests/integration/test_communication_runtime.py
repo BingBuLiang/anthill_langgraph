@@ -1171,15 +1171,15 @@ def terminal_setup(store):
         return {**project(tx, case, actor, turn_history), **view,
                 "material_refs": [item["result_ref"] for item in view.get("diagnostic_coverage", ())]}
 
-    schema = {"type": "function", "function": {"name": "propose_result", "parameters": {}}}
+    schema = {"type": "function", "function": {"name": "save_diagnosis", "parameters": {}}}
     return {
-        "roles": AgentRoleRegistry([role("origin", ("propose_result",)), role("worker")]),
-        "tools": {"propose_result": (schema, propose_result)},
+        "roles": AgentRoleRegistry([role("origin", ("save_diagnosis",)), role("worker")]),
+        "tools": {"save_diagnosis": (schema, propose_result)},
         "resolve": resolve, "admit_finish": admit_finish, "projection": terminal_projection,
     }
 
 
-PROPOSE = ("propose_result", {"kind": "ABSTAIN", "reason": "Missing independent confirmation."})
+PROPOSE = ("save_diagnosis", {"kind": "ABSTAIN", "reason": "Missing independent confirmation."})
 
 
 async def test_t21_finish_commit_survives_crash_before_cleanup(store, monkeypatch):
@@ -1198,7 +1198,7 @@ async def test_t21_finish_commit_survives_crash_before_cleanup(store, monkeypatc
             return [ask(), PROPOSE]
         proposal = ctx["workbench"]["feedback"][-1]["result"]
         assert [row["result_ref"] for row in ctx["workbench"]["diagnostic_coverage"]] == [proposal]
-        return [("finish", {"content": "Close with the stated uncertainty.", "references": [proposal]}), ask()]
+        return [("finish", {"note": "Close with the stated uncertainty.", "results": [proposal]}), ask()]
 
     monkeypatch.setattr(loop, "drain_cleanup", crash)
     with pytest.raises(RuntimeError, match="cleanup interrupted"):

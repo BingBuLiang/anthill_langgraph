@@ -25,14 +25,14 @@ async def test_recorded_response_is_replayed_only_for_its_committed_finish_actio
     def respond(context):
         feedback = context["workbench"]["feedback"]
         if not feedback:
-            return [("propose_result", {
+            return [("save_diagnosis", {
                 "kind": "ABSTAIN", "reason": "The observed records do not establish a cause.",
                 "unresolved": ["The cause of the missing entry."],
             })]
         [draft] = feedback
         return [("finish", {
-            "content": "Close without inferring a cause.",
-            "references": [draft["result"]],
+            "note": "Close without inferring a cause.",
+            "results": [draft["result"]],
         })]
 
     result, wires = await diagnose(store, monkeypatch, respond)

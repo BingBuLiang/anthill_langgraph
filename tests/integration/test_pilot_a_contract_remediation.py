@@ -52,11 +52,11 @@ async def test_vertical_ordinary_revision_uses_direct_observation(tmp_path, monk
             ]
         if n == 4:
             assert feedback[0]["outcome"] == "EXECUTED"
-            return [("propose_result", {"kind": "ABSTAIN", "reason": "More evidence is needed."})]
+            return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "More evidence is needed."})]
         return [
             (
                 "finish",
-                {"content": "No established mechanism.", "references": [feedback[0]["result"]]},
+                {"note": "No established mechanism.", "results": [feedback[0]["result"]]},
             )
         ]
 

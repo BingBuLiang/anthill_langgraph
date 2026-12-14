@@ -158,18 +158,18 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
             reviews = reports[::-1] if scenario == "swapped" else reports
             first = proposal(subjects[0], reviews[:1])
             if retained_partial:
-                first = "propose_result", {
+                first = "save_diagnosis", {
                     "kind": "PARTIAL", "summary": "The first local condition is known.",
-                    "basis": [FACT], "hypotheses": [subjects[0]],
+                    "sources": [FACT], "hypotheses": [subjects[0]],
                     "unresolved": ["The other root still needs confirmation."],
                 }
             second = proposal(subjects[1], reviews[:1] if scenario == "borrowed" else reviews[1:])
-            second[1]["locations"][0]["references"] = [SECOND]
-            second[1]["basis"] = [SECOND]
+            second[1]["locations"][0]["sources"] = [SECOND]
+            second[1]["sources"] = [SECOND]
             return [("request", {"receiver": SCP, "content": "Continue another lawful check."}), first, second]
         if turn == 5:
             assert ctx["outbound"] == continuations
-            saved = [row["result"] for row in feedback if row["name"] == "propose_result" and "result" in row]
+            saved = [row["result"] for row in feedback if row["name"] == "save_diagnosis" and row["outcome"] == "EXECUTED"]
             expected_saved = 2 if invalid_at_finish or revised_at_finish else {"swapped": 0, "full": 2}.get(scenario, 1)
             assert len(saved) == expected_saved
             for notice in ctx["workbench"].get("diagnostic_coverage", []):
@@ -202,10 +202,10 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
                 (
                     "finish",
                     {
-                        "content": "Finish only with a separately supported second mechanism.",
+                        "note": "Finish only with a separately supported second mechanism.",
                         # Ask for both Results even if one proposal failed. Selecting
                         # the first valid Result alone would legitimately succeed.
-                        "references": saved if len(saved) == 2 else [*saved, "result:missing"],
+                        "results": saved if len(saved) == 2 else [*saved, "result:missing"],
                     },
                 ),
                 WAIT,
@@ -217,8 +217,8 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
                 [revised] = revision["result"]["hypotheses"]
                 assert revised == subjects[1].rsplit("@", 1)[0] + "@2"
                 return [("finish", {
-                    "content": "Try both prior Results after revising the second mechanism.",
-                    "references": preserved["saved"],
+                    "note": "Try both prior Results after revising the second mechanism.",
+                    "results": preserved["saved"],
                 }), WAIT]
             if turn == 7:
                 assert feedback[0]["reason_code"] == "HYPOTHESIS_VERSION_NOT_CURRENT_OR_DELIVERED"
@@ -240,7 +240,7 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
             else:
                 assert feedback[0]["reason_code"] == "FINISH_PROPOSAL_REQUIRED"
                 index = 0 if scenario == "swapped" else 1
-                assert feedback[0]["detail"][0]["field_path"] == f"references[{index}]"
+                assert feedback[0]["detail"][0]["field_path"] == f"results[{index}]"
             assert ctx["owner"] == GDA and ctx["outbound"] == continuations
             with store.transaction(write=False) as tx:
                 assert tx.get(CASE) == preserved["case"]
@@ -252,8 +252,8 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
                 assert all(candidate_for(tx, CASE, ref) for ref in preserved["saved"])
             if invalid_at_finish:
                 return [("finish", {
-                    "content": "Select just the remaining applicable Result.",
-                    "references": preserved["saved"][:1],
+                    "note": "Select just the remaining applicable Result.",
+                    "results": preserved["saved"][:1],
                 })]
             return [
                 ("inform", {"receiver": SCP, "content": "Please continue the existing check."}),
@@ -264,15 +264,15 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
             assert response["request_id"] == continuations[0]
             assert response["primitive"] == "REPORT"
             return [
-                ("propose_result", {"kind": "ABSTAIN", "reason": "The second root is unsupported."})
+                ("save_diagnosis", {"kind": "ABSTAIN", "reason": "The second root is unsupported."})
             ]
         assert turn == 8
         return [
             (
                 "finish",
                 {
-                    "content": "End without a complete diagnosis.",
-                    "references": [feedback[0]["result"]],
+                    "note": "End without a complete diagnosis.",
+                    "results": [feedback[0]["result"]],
                 },
             )
         ]
@@ -341,7 +341,7 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
             assert not admitted.report_refs and not admitted.reports_by_target
             assert [row["outcome"] for row in finish] == ["REJECTED", "ACCEPTED"]
             assert (
-                next(row["reason_code"] for row in log if row.get("name") == "propose_result" and row.get("outcome") == "REJECTED")
+                next(row["reason_code"] for row in log if row.get("name") == "save_diagnosis" and row.get("outcome") == "REJECTED")
                 == {
                     "borrowed": "RCA_REPORT_TARGET_MISMATCH",
                     "swapped": "RCA_REPORT_TARGET_MISMATCH",

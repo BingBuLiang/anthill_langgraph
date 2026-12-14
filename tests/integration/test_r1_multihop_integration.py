@@ -24,14 +24,14 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
     proposed = False
 
     def candidate(symptom, index, target):
-        return "propose_result", {
+        return "save_diagnosis", {
             "kind": "CONCLUDE", "summary": "Each proposed cause has separate observations.",
             "hypothesis": target, "reports": [reports[target]],
             "locations": [{"device": "EXAMPLE", "object": "state record",
-                           "fault_kind": "OPERATIONAL", "references": [FACTS[index]]}],
-            "basis": list(FACTS),
-            "explained_symptoms": [{
-                "symptom": symptom, "explanation": "The two distinct state checks failed.",
+                           "fault_kind": "OPERATIONAL", "sources": [FACTS[index]]}],
+            "sources": list(FACTS),
+            "explains": [{
+                "symptom": symptom, "reason": "The two distinct state checks failed.",
             }],
         }
 
@@ -70,14 +70,14 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
                 with store.transaction(write=False) as tx:
                     [symptom] = tx.get(CASE).task.goal.symptoms
                 return [candidate(symptom.symptom_id, i, target) for i, target in enumerate(targets)]
-            if feedback and feedback[0]["name"] == "propose_result":
+            if feedback and feedback[0]["name"] == "save_diagnosis":
                 assert feedback[0]["outcome"] == "EXECUTED", feedback
                 if not supported:
                     assert feedback[1]["reason_code"] == "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"
                     return [WAIT]
                 return [("finish", {
-                    "content": "Adopt both mechanisms only if the formal requirements hold.",
-                    "references": [row["result"] for row in feedback],
+                    "note": "Adopt both mechanisms only if the formal requirements hold.",
+                    "results": [row["result"] for row in feedback],
                 }), WAIT]
             return [WAIT]
 

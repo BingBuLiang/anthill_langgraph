@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from test_q1_result_contract import _archived_save_args
 from test_runtime_evaluation import CASE, diagnose
 
 from anthill.agents.registry import AgentRoleRegistry
@@ -53,14 +54,15 @@ def test_q1_frozen_dispatch(tmp_path, monkeypatch, number, column, migrate):
             con.execute("UPDATE instances SET status='RUNNING',ready=2 WHERE capability='diagnosis.verifier'")
         reply = json.loads(con.execute("SELECT reply FROM model_turns WHERE turn=?", (turn,)).fetchone()[0])
         fn = reply["tool_calls"][0]["function"]
-        assert fn["arguments"] == raw
+        assert fn["name"] == "propose_result" and fn["arguments"] == raw
+        fn["name"] = "save_diagnosis"
         if migrate:
             # Fixture-only transcription of the known misplaced closing delimiters.
             old = json.loads(raw.replace(', "explained_symptoms"', '}], "explained_symptoms"')[:-1])
             [mechanism] = old.pop("selected")
             for symptom in old["explained_symptoms"]:
                 assert symptom.pop("hypotheses") == [mechanism["hypothesis"]]
-            fn["arguments"] = json.dumps(old | mechanism)
+            fn["arguments"] = json.dumps(_archived_save_args(old | mechanism))
         con.execute("UPDATE model_turns SET finished=0,reply=? WHERE turn=?", (json.dumps(reply), turn))
     con.close()
     store = SQLiteDomainStore(path)
@@ -74,6 +76,7 @@ def test_q1_frozen_dispatch(tmp_path, monkeypatch, number, column, migrate):
         if migrate:
             assert result["outcome"] == "EXECUTED", result
             [entry] = saved
+            assert result["status"] == "SAVED"
             assert entry["ref"] == result["result"]
             assert entry["proposal"]["reports"] == mechanism["reports"]
             assert entry["proposal"]["summary"] == old["summary"]
@@ -111,7 +114,7 @@ async def test_sdk_json_error_is_actionable_without_echoing_arguments(tmp_path, 
     raw = '{"summary":"private-token"\n!}'
 
     def respond(ctx):
-        return [("propose_result", {})] if len(wires) == 1 else [("wait", {})]
+        return [("save_diagnosis", {})] if len(wires) == 1 else [("wait", {})]
 
     def corrupt_first_reply(ctx, payload):
         if len(wires) == 1:

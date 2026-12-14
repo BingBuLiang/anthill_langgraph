@@ -37,14 +37,14 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
             if index == 0:
                 choice["locations"].append({
                     "device": "EXAMPLE", "object": "related unscored interface",
-                    "fault_kind": "OPERATIONAL", "references": [FACT],
+                    "fault_kind": "OPERATIONAL", "sources": [FACT],
                 })
-                choice["output_selections"] = [
-                    {"location_index": 0, "destination": addr, "fault_reason": "missing static route"}
+                choice["locations"][0]["outputs"] = [
+                    {"destination": addr, "fault_reason": "missing static route"}
                     for addr in ("203.0.113.4", "203.0.113.3")
                 ]
             else:
-                choice["output_selections"] = [{
+                choice["locations"][0]["outputs"] = [{
                     "fault_port": "Eth4", "fault_reason": "interface IP error",
                 }]
         if scenario == "competing":
@@ -52,8 +52,8 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
         return name, args
 
     def finish(ref):
-        return ("finish", {"content": "Close with the supported result.",
-                           "references": ref if isinstance(ref, list) else [ref]})
+        return ("finish", {"note": "Close with the supported result.",
+                           "results": ref if isinstance(ref, list) else [ref]})
 
     if scenario == "unacknowledged":
         invoke = OpenAIStructuredModel.invoke
@@ -110,7 +110,7 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
             assert rejection["outcome"] == "REJECTED", feedback
             assert rejection["reason_code"] == "RESULT_FEEDBACK_PENDING"
             [notice] = view["diagnostic_coverage"]
-            pending = next((item["result"] for item in feedback if item["name"] == "propose_result"), drafts[0])
+            pending = next((item["result"] for item in feedback if item["name"] == "save_diagnosis"), drafts[0])
             assert notice["result_ref"] == pending
             with store.transaction(write=False) as tx:
                 if scenario in {"duplicate", "reverse"}:
@@ -202,13 +202,13 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
             assert feedback[0]["detail"][0]["repair"] == "reasoning"
             return [WAIT]
         if scenario == "bad_id":
-            assert feedback[0]["detail"][0]["field_path"] == "references[0]"
+            assert feedback[0]["detail"][0]["field_path"] == "results[0]"
             assert feedback[0]["detail"][0]["repair"] == "FINISH"
             return [finish(drafts[0])]
         if scenario == "partial" and turn == verified + 4:
             assert feedback[0]["reason_code"] == "RCA_REPORT_NOT_CITED_OR_DELIVERED"
             assert len(view["submitted_results"]) == 1
-            return [("propose_result", {"kind": "PARTIAL", "basis": [FACT],
+            return [("save_diagnosis", {"kind": "PARTIAL", "sources": [FACT],
                      "summary": "One finding remains.", "unresolved": ["Second investigation failed."]})]
         [notice] = view["diagnostic_coverage"]
         drafts.append(feedback[0]["result"])
@@ -278,5 +278,5 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
             if scenario == "same_batch":
                 assert turns[GDA] == verified + 4
             assert [row["name"] for row in tx.actions(CASE, finish_rows[0]["turn"])] == [
-                "propose_result", "finish",
+                "save_diagnosis", "finish",
             ]

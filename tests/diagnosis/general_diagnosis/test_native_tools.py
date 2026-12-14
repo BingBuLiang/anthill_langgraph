@@ -105,10 +105,14 @@ def test_role_specific_communication_models_and_parser(role):
         "finish": {"content": "Adopt the finding.", "references": ["result:one"]},
     }.items():
         schema = menu[name]
+        wire = {"results": args["references"], "note": args["content"]} if name == "finish" else args
         assert schema["additionalProperties"] is False
-        assert set(schema.get("required", [])) <= args.keys()
+        assert set(schema.get("required", [])) <= wire.keys()
+        if name == "finish":
+            with pytest.raises(ValueError, match="INVALID_ACTION"):
+                native_action(call(name, json.dumps(args)), {}, capability=role)
         assert all("description" in field for field in schema["properties"].values())
-        assert native_action(call(name, json.dumps(args)), {}, capability=role) == (name, args)
+        assert native_action(call(name, json.dumps(wire)), {}, capability=role) == (name, args)
         for bad in [args | {"producer": "fake"}, *(
             args | {field: value} for field in args for value in [False, 1, None, {}, " "]
         )]:

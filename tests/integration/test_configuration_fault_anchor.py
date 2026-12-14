@@ -205,14 +205,14 @@ async def runtime_anchor(
             anchor = {
                 "fault_kind": "MISSING",
                 "object": "device configuration",
-                "references": [*spans, *([refs["claim"]] if claim_coverage else [])],
+                "sources": [*spans, *([refs["claim"]] if claim_coverage else [])],
             }
             if n == 4:
                 assert feedback[0]["outcome"] == "REJECTED"
             anchor.update((alter if n == 3 else correct) or {})
             return [
                 (
-                    "propose_result",
+                    "save_diagnosis",
                     {
                         "kind": "CONCLUDE",
                         "summary": "Configuration caused the recorded problem.",
@@ -220,14 +220,14 @@ async def runtime_anchor(
                             "reports": [refs["report"]],
                             "locations": [anchor, dict(anchor, object="Second relevant location")]
                             if two_locations else [anchor],
-                        "basis": [refs["claim"]] if claim_coverage else [spans[0]],
-                        "explained_symptoms": [dict(symptom="symptom-1",explanation="The recorded operation was blocked.")],
+                        "sources": [refs["claim"]] if claim_coverage else [spans[0]],
+                        "explains": [dict(symptom="symptom-1", reason="The recorded operation was blocked.")],
                     },
                 )
             ]
         if n == 4 and precheck_error:
             assert feedback[0]["reason_code"] == precheck_error
-            assert feedback[0]["detail"][0]["field_path"] == "locations[0].references[0]"
+            assert feedback[0]["detail"][0]["field_path"] == "locations[0].sources[0]"
             return [runtime.WAIT]
         if n == 4 or n == 5 and correct is not None:
             if feedback[0]["outcome"] == "REJECTED":
@@ -241,8 +241,8 @@ async def runtime_anchor(
                 (
                     "finish",
                     {
-                        "content": "End using the configuration source and review.",
-                        "references": [feedback[0]["result"]],
+                        "note": "End using the configuration source and review.",
+                        "results": [feedback[0]["result"]],
                     },
                 ),
                 runtime.WAIT,
@@ -258,7 +258,7 @@ async def runtime_anchor(
         )
         assert tx.get(runtime.CASE).diagnosis_result == result.diagnosis_result
         outcomes = [e for e in log if e["kind"] == "action" and e["name"] == "finish"]
-    rejected = [e for e in log if e.get("name") == "propose_result" and e["outcome"] == "REJECTED"]
+    rejected = [e for e in log if e.get("name") == "save_diagnosis" and e["outcome"] == "REJECTED"]
     if rejected and correct is None:
         assert not outcomes and not any(e["kind"] == "result_proposed" for e in log)
     outcomes = rejected + outcomes
@@ -348,7 +348,7 @@ async def runtime_anchor(
             {
                 "fault_kind": "INCORRECT",
                 "object": "a source not in the evidence",
-                "references": ["span:never-seen"],
+                "sources": ["span:never-seen"],
             },
             "show running-config",
             True,
@@ -397,7 +397,7 @@ async def runtime_anchor(
         ),
         (
             CONFIG,
-            {"references": ["ev:another-case:raw-cli"]},
+            {"sources": ["ev:another-case:raw-cli"]},
             "show running-config",
             True,
             None,

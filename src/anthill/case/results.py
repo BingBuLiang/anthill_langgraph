@@ -182,7 +182,7 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None, *, va
                 if ref not in valid:
                     raise ReferenceIssue(
                         "RCA", "RELATION_NOT_CURRENT_OR_DELIVERED", f"relation_refs[{i}]", "",
-                        guidance="Use a current delivered relation in propose_result.",
+                        guidance="Use a current delivered relation in save_diagnosis.",
                     )
         return proposal, chosen, basis
 
@@ -210,24 +210,24 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None, *, va
     field = issue["field"]
     message = issue["message"]
     repair = "Result"
-    guidance = "Correct this Result field with propose_result and select the saved Result in FINISH."
+    guidance = "Correct this Result field with save_diagnosis and select the saved Result in FINISH."
     if code == "CLAIM_SOURCE_NOT_DELIVERED":
         repair = "reasoning"
-        guidance = "Check the Claim grounding or submit a different lawful basis with propose_result."
+        guidance = "Check the Claim grounding or submit a different lawful basis with save_diagnosis."
     elif code == "DIAGNOSIS_BASIS_NOT_DELIVERED":
         message = "The cited evidence was not delivered to the current GDA."
         guidance = (
-            "Obtain authorized delivery or submit a corrected propose_result with a delivered basis. "
-            "Repeating FINISH or editing finish.references alone cannot repair this Result."
+            "Obtain authorized delivery or submit a corrected save_diagnosis with a delivered basis. "
+            "Repeating FINISH or editing finish.results alone cannot repair this Result."
         )
     elif code == "CTBENCH_ANSWER_FIELDS":
-        guidance = "Correct the output selection with propose_result. Changing finish.content cannot change it."
+        guidance = "Correct the output selection with save_diagnosis. Changing finish.note cannot change it."
     elif code.startswith(("HYPOTHESIS_", "CLAIM_", "RCA_REPORT_", "RCA_INDEPENDENT_",
                           "RCA_STRUCTURE_", "RCA_CONTESTED_", "RCA_DECISIVE_")):
         repair = "reasoning"
         guidance = (
             "Review current versions, evidence, independent REPORTs and objections. "
-            "Resolve the indicated issue before resubmitting with propose_result or select a valid Result."
+            "Resolve the indicated issue before resubmitting with save_diagnosis or select a valid Result."
         )
     raise ReferenceIssue(
         kind, problem, field, "", guidance=guidance,
@@ -253,18 +253,19 @@ def _combine(proposals, task):
     for p in proposals:
         if p.decision == DiagnosisDecision.CONCLUDE:
             if selections.intersection(p.selected_hypotheses):
-                conflict("Select only one revision of each RCA in finish.references.")
+                conflict("Select only one revision of each RCA in finish.results.")
             selections.update(p.selected_hypotheses)
         for target, reports in p.reports_by_target.items():
             mechanisms[target] = tuple(dict.fromkeys((*mechanisms.get(target, ()), *reports)))
     if any(row.ref in selections for row in distinct("alternative_hypotheses")):
-        conflict("A selected RCA is also an alternative. Choose consistent Results or revise with propose_result.")
+        conflict("A selected RCA is also an alternative. Choose consistent Results or revise with save_diagnosis.")
     partial = DiagnosisDecision.PARTIAL in decisions
     missing = {s.symptom_id for s in task.goal.symptoms} - set(distinct("explained_symptoms"))
     if missing and not partial:
         raise ReferenceIssue(
             "RCA", "UNEXPLAINED_SYMPTOMS", "references", "",
-            guidance=f"Select Results covering {sorted(missing)} or submit an explicit PARTIAL with unresolved symptoms.",
+            guidance="Investigate the remaining symptoms, select another valid Result, or save an explicit partial diagnosis.",
+            details={"unexplained_symptoms": sorted(missing)},
         )
     if len(proposals) == 1:
         return proposals[0]
@@ -318,14 +319,14 @@ def admit_finish(tx, case_id, actor, content, result_ids, identity, *, topology_
         if candidate is None or candidate["actor"] != actor:
             raise ReferenceIssue(
                 "FINISH", "PROPOSAL_REQUIRED", f"references[{index}]", "",
-                guidance="Use only your saved Result IDs in finish.references.",
+                guidance="Use only your saved Result IDs in finish.results.",
             )
         try:
             action = TERMINAL_PROPOSAL.validate_python(candidate["proposal"])
         except ValidationError as error:
             raise ReferenceIssue(
                 "RESULT", "INVALID_STRUCTURE", f"references[{index}]", "",
-                guidance="Resubmit each RCA separately with propose_result and select the new Results.",
+                guidance="Resubmit each RCA separately with save_diagnosis and select the new Results.",
                 details={"repair": "Result", "result_ref": ref},
             ) from error
         proposal, chosen, sources = _validate(
@@ -344,7 +345,7 @@ def admit_finish(tx, case_id, actor, content, result_ids, identity, *, topology_
     if not proposals:
         raise ReferenceIssue(
             "FINISH", "PROPOSAL_REQUIRED", "references", "",
-            guidance="Select at least one Result saved by propose_result in finish.references.",
+            guidance="Select at least one Result saved by save_diagnosis in finish.results.",
         )
     try:
         proposal = _combine(proposals, case.task)
@@ -353,7 +354,7 @@ def admit_finish(tx, case_id, actor, content, result_ids, identity, *, topology_
         field = ".".join(map(str, issue["loc"]))
         raise ReferenceIssue(
             "FINISH", "INCOMPATIBLE_RESULTS", "references", "",
-            guidance="Choose compatible Results or resubmit more concise text with propose_result.",
+            guidance="Choose compatible Results or resubmit more concise text with save_diagnosis.",
             details={"message": f"Combined {field}: {issue['msg']}"},
         ) from error
     sources, index = freeze_result_sources(basis)

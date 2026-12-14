@@ -20,7 +20,7 @@ async def test_gda_preserves_tools_after_repeated_invalid_batches(tmp_path, monk
 
     def respond(ctx):
         items = ctx["workbench"]["feedback"]
-        assert {"read_network", "record_hypotheses", "propose_result", "request"} <= menus[-1]
+        assert {"read_network", "record_hypotheses", "save_diagnosis", "request"} <= menus[-1]
         if 1 < len(menus) <= 7:
             assert [item["ordinal"] for item in items] == [0, 1]
             assert all(item["outcome"] == "REJECTED" for item in items)

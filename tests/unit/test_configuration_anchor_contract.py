@@ -18,6 +18,7 @@ from anthill.evidence.observation_records import RawOutputRef
 from anthill.evidence.status import ObservationStatus
 from anthill.host.executor import runtime_hooks
 from anthill.network.capabilities import containerlab_capabilities
+from anthill.reasoning.result_proposals import SaveDiagnosis
 
 MISSING = {"fault_kind": "MISSING", "object": "设备缺少所需策略", "references": ["span:configured"]}
 
@@ -49,30 +50,29 @@ def test_native_location_schema_only_exposes_generic_fields(change, accepted):
     tool = runtime_hooks(
         roles=AgentRoleRegistry.from_package(), read_gateway=None, capabilities=containerlab_capabilities(),
         epochs=ContextEpochs(),
-    )["tools"]["propose_result"][0]["function"]
+    )["tools"]["save_diagnosis"][0]["function"]
     schema = tool["parameters"]
     location = MISSING | change
+    native = dict(location)
+    native["sources"] = native.pop("references")
+    native["outputs"] = [{"fault_reason": "policy error", "fault_port": "P1"}]
     use = {
-        "kind": "CONCLUDE",
         "summary": "Controlled example.",
-        "hypothesis": "hyp:edge@1", "reports": ["m:fixture"], "locations": [location],
-        "output_selections": [{"location_index": 0, "fault_reason": "policy error", "fault_port": "P1"}],
-        "explained_symptoms": [
-            {"symptom": "symptom-1", "explanation": "The control failed."}
-        ],
+        "hypothesis": "hyp:edge@1", "reports": ["m:fixture"], "locations": [native],
+        "explains": [{"symptom": "symptom-1", "reason": "The control failed."}],
     }
-    assert set(schema["$defs"]["FaultLocation"]["properties"]) == {
-        "device", "object", "fault_kind", "references",
+    assert set(schema["$defs"]["Location"]["properties"]) == {
+        "device", "object", "fault_kind", "sources", "outputs",
     }
-    assert "anchors" not in schema["$defs"]["ConcludeAction"]["properties"]
+    assert not {"anchors", "output_selections"} & schema["properties"].keys()
     assert jsonschema.Draft202012Validator(schema).is_valid(use) is accepted
     if accepted:
-        assert TERMINAL_PROPOSAL.validate_python(use).locations[0] == (
-            FaultLocation.model_validate(location)
-        )
+        action = SaveDiagnosis.model_validate(use).terminal()
+        assert action.locations[0] == FaultLocation.model_validate(location)
+        assert action.output_selections[0].location_index == 0
     else:
         with pytest.raises(ValidationError):
-            TERMINAL_PROPOSAL.validate_python(use)
+            SaveDiagnosis.model_validate(use).terminal()
 
 
 def test_location_object_must_not_be_blank():

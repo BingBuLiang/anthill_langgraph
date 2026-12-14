@@ -183,45 +183,45 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
             assert item["target_ref"] == target
             return [
                 (
-                    "propose_result",
+                    "save_diagnosis",
                     {
                         "kind": "CONCLUDE",
                         "summary": mechanism,
-                        "basis": [rib_source],
+                        "sources": [rib_source],
                             "hypothesis": target,
                             "reports": [review],
                             "locations": [{
                                 "device": EDGE,
                                 "fault_kind": "OPERATIONAL",
                                 "object": "IP routing table",
-                                "references": [rib_source],
+                                "sources": [rib_source],
                             }
                         ],
-                        "explained_symptoms": [
-                            dict(symptom="symptom-1",explanation="Missing return routing prevents completion of the flow.")
+                        "explains": [
+                            dict(symptom="symptom-1", reason="Missing return routing prevents completion of the flow.")
                         ],
                     },
                 )
             ]
         if n == 5 and items[0]["outcome"] == "EXECUTED":
             return [
-                ("finish", {"content": mechanism, "references": [items[0]["result"]]})
+                ("finish", {"note": mechanism, "results": [items[0]["result"]]})
             ]
         if n == 5:
             assert items[0]["outcome"] == "REJECTED", items
             return [
                 (
-                    "propose_result",
+                    "save_diagnosis",
                     {
                         "kind": "PARTIAL",
                         "summary": "The table lacks a private route.",
-                        "basis": [rib_source],
+                        "sources": [rib_source],
                         "unresolved": [GAP],
                     },
                 )
             ]
         assert n == 6, items
-        return [("finish", {"content": "Partial only.", "references": [items[0]["result"]]})]
+        return [("finish", {"note": "Partial only.", "results": [items[0]["result"]]})]
 
     result, _ = await diagnose(
         store,
@@ -248,7 +248,7 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
         assert (review in dict(delivered_messages(tx, case_id, tx.execution(case_id)[0])))
         assert tx.budget(case_id)[1].used[BudgetResource.NETWORK_READ] == 2
         assert tx.get(case_id).diagnosis_result == result.diagnosis_result
-        finishes = [e for e in log if e.get("name") == "finish" or (e.get("name") == "propose_result" and e["outcome"] == "REJECTED")]
+        finishes = [e for e in log if e.get("name") == "finish" or (e.get("name") == "save_diagnosis" and e["outcome"] == "REJECTED")]
         expected = record["reviews"][0]["verdict"] == "SUPPORTED"
         assert [e["outcome"] for e in finishes] == (
             ["ACCEPTED"] if expected else ["REJECTED", "ACCEPTED"]

@@ -93,7 +93,7 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
         if n in (3, 4) or (n == 5 and not correct):
             action, args = proposal(refs["target"], [refs["report"]])
             if n == 3 or not correct:
-                args["basis"] = ["ev:missing"]
+                args["sources"] = ["ev:missing"]
             if n > 3:
                 assert feedback[0]["reason_code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED"
                 assert any(
@@ -106,8 +106,8 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
                 (
                     "finish",
                     {
-                        "content": "Use the recorded independent result.",
-                        "references": [feedback[0]["result"]],
+                        "note": "Use the recorded independent result.",
+                        "results": [feedback[0]["result"]],
                     },
                 ),
                 WAIT,
@@ -115,10 +115,10 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
         if n == 6:
             assert feedback[0]["reason_code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED"
             return [
-                ("propose_result", {"kind": "ABSTAIN", "reason": "Cannot establish the basis."})
+                ("save_diagnosis", {"kind": "ABSTAIN", "reason": "Cannot establish the basis."})
             ]
         return [
-            ("finish", {"content": "No lawful conclusion.", "references": [feedback[0]["result"]]})
+            ("finish", {"note": "No lawful conclusion.", "results": [feedback[0]["result"]]})
         ]
 
     result, _ = await diagnose(store, monkeypatch, respond, environment=env)
@@ -130,11 +130,11 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
     failures = [
         e
         for e in restored["events"]
-        if e["kind"] == "action" and e.get("name") == "propose_result" and e["outcome"] == "REJECTED"
+        if e["kind"] == "action" and e.get("name") == "save_diagnosis" and e["outcome"] == "REJECTED"
     ]
     assert len(failures) == (1 if correct else 3)
     for failure in failures:
         [issue] = failure["detail"]
-        assert issue["field_path"] == "basis[0]"
-        assert "propose_result" in issue["next_step"]
+        assert issue["field_path"] == "sources[0]"
+        assert "save_diagnosis" in issue["next_step"]
     assert sum(e["kind"] == "result_proposed" for e in restored["events"]) == 1

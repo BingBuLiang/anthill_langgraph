@@ -171,8 +171,8 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         if not context["outbound"]:
             hidden.add("cancel")
         if actor != owner:
-            hidden.update(("handoff", "propose_result", "finish"))
-        elif "propose_result" not in tools:
+            hidden.update(("handoff", "save_diagnosis", "finish"))
+        elif "save_diagnosis" not in tools:
             hidden.add("finish")
         if handoff:
             context.pop("investigation_feedback", None)

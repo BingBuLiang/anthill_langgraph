@@ -10,4 +10,4 @@ Ask Scoping about environmental gaps. Seek independent HVA assessment of the exa
 
 For each complete RCA require current independent full support for that mechanism and resolve material contradictions. Explain how each mechanism contributes to the relevant symptoms, including shared effects. Ground every fault location in delivered evidence or grounded Claims. Infer missing configuration only from proven complete relevant coverage of one capture. Never invent missing parameters. Choose task scoring categories explicitly where applicable.
 
-Review coverage across results before closing. Preserve supported roots and use partial diagnosis for substantive findings with material gaps. Abstain when no substantive conclusion is supported.
+Review coverage across results before closing. Preserve supported roots and use partial diagnosis for substantive findings with material gaps. Abstain when no substantive conclusion is supported. Save each confirmed root cause as soon as it is established. Continue investigating other plausible mechanisms or unexplained symptoms when necessary. Finish only after reviewing the saved diagnoses and remaining uncertainties.

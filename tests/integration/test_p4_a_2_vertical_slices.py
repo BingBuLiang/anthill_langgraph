@@ -73,9 +73,9 @@ async def test_denied_or_exhausted_read_does_not_fabricate_evidence(
         if counts[GDA] == 2:
             [item] = ctx["workbench"]["feedback"]
             assert item["reason_code"] == error, item
-            return [("propose_result", {"kind": "ABSTAIN", "reason": "No source was acquired."})]
+            return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "No source was acquired."})]
         [item] = ctx["workbench"]["feedback"]
-        return [("finish", {"content": "No evidence.", "references": [item["result"]]})]
+        return [("finish", {"note": "No evidence.", "results": [item["result"]]})]
 
     result, _ = await diagnose(
         store,

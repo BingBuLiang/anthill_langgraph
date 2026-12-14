@@ -125,7 +125,7 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
             assert feedback[0]["outcome"] == "REJECTED"
             return [
                 (
-                    "propose_result",
+                    "save_diagnosis",
                     {
                         "kind": "ABSTAIN",
                         "reason": "Guidance alone does not establish a cause.",
@@ -133,7 +133,7 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
                 )
             ]
         return [
-            ("finish", {"content": "No established cause.", "references": [feedback[0]["result"]]})
+            ("finish", {"note": "No established cause.", "results": [feedback[0]["result"]]})
         ]
 
     result, _ = await diagnose(

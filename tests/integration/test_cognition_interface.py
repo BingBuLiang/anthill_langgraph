@@ -232,7 +232,7 @@ async def test_correction_counterevidence_and_independent_recheck_of_revised_mec
             assert rows[0]["outcome"] == "REJECTED", rows
             return request(refs["revised"])
         assert n == 11 and rows[0]["outcome"] == "EXECUTED", rows
-        return [("finish", {"content": revised, "references": [rows[0]["result"]]})]
+        return [("finish", {"note": revised, "results": [rows[0]["result"]]})]
 
     result, _ = await diagnose(store, monkeypatch, respond, menus=menus,
                                environment=StructuralEnvironment(), allow_model_raw_output=True)

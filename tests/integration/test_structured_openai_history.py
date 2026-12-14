@@ -48,7 +48,7 @@ async def test_archived_stop_replays_as_text_and_allows_result_and_finish(tmp_pa
         assert history[0] == STOP_CHOICE["message"]
         assert "native_history" not in loads(wire["messages"][-1]["content"])["workbench"]
     call, tool = final["messages"][-3:-1]
-    assert call["tool_calls"][0]["function"]["name"] == "propose_result"
+    assert call["tool_calls"][0]["function"]["name"] == "save_diagnosis"
     assert tool["role"] == "tool" and tool["tool_call_id"] == call["tool_calls"][0]["id"]
     with store.transaction(write=False) as tx:
         assert tx.history(CASE, GDA)[0][0] == REPLAY

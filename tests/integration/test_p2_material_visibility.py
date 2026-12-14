@@ -300,9 +300,9 @@ async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path
     scoping = "diagnosis.scoping"
 
     def draft():
-        return "propose_result", {
+        return "save_diagnosis", {
             "kind": "PARTIAL", "summary": "The fixture reports 41 records.",
-            "basis": [source["material_ref"]], "unresolved": ["The cause remains unknown."],
+            "sources": [source["material_ref"]], "unresolved": ["The cause remains unknown."],
         }
 
     def respond(ctx):
@@ -327,8 +327,8 @@ async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path
         if n == 2:
             [denial] = feedback
             assert denial["reason_code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED"
-            assert denial["detail"][0]["field_path"] == "basis[0]"
-            assert "propose_result" in denial["detail"][0]["next_step"]
+            assert denial["detail"][0]["field_path"] == "sources[0]"
+            assert "save_diagnosis" in denial["detail"][0]["next_step"]
             with store.transaction(write=False) as tx:
                 assert not any(e["kind"] == "result_proposed" for e in tx.diagnosis_events(CASE))
                 assert source["material_ref"] not in material_delivered(tx, CASE, GDA)

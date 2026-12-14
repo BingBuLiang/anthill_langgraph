@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from pydantic_core import to_json
 
 from anthill.communication.messages import ACTIONS, action_schema, validate_action
+from anthill.reasoning.result_proposals import Finish as FinishProposal
 from anthill.evidence.material_names import (
     CaseReferences,
     map_material_refs,
@@ -295,7 +296,8 @@ def _communication_options(capability):
 def communication_tools(*, capability=None, bindings=None) -> list[dict]:
     tools = []
     for name in ACTIONS:
-        schema = action_schema(name, **_communication_options(capability))
+        schema = (FinishProposal.model_json_schema() if name == "finish"
+                  else action_schema(name, **_communication_options(capability)))
         if name == "request" and capability == GENERAL:
             schema["required"].remove("receiver")
             schema["anyOf"] = [{"required": ["receiver"]}, {
@@ -356,9 +358,12 @@ def native_action(call: dict, tools, *, capability=None, bindings=None) -> tuple
                 if isinstance(review, dict):
                     review.setdefault("target_ref", bindings["target"])
     try:
+        if name == "finish":
+            return name, FinishProposal.model_validate(arguments, strict=True).internal()
         return name, validate_action(name, arguments, **_communication_options(capability))
     except ValidationError as error:
-        schema = action_schema(name, **_communication_options(capability))
+        schema = (FinishProposal.model_json_schema() if name == "finish"
+                  else action_schema(name, **_communication_options(capability)))
         raise ModelCallFailed(
             "INVALID_ACTION", code="INVALID_ACTION", stage="TOOL_ARGUMENT_VALIDATION",
             detail=validation_detail(error, schema, redact_unknown=True),
