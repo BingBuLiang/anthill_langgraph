@@ -3,19 +3,15 @@
 from collections.abc import Callable
 from json import dumps
 from re import fullmatch
-from time import monotonic
 
 from pydantic import JsonValue
 
 from anthill.network.read_types import ObjectType
-from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.topology.requests import QueryTopologyAction
-from anthill.topology.paths import PathQuery, PathResult
 from anthill.evidence.references import ReferenceIssue
-from anthill.network.path_reconstruction import reconstruct_path
 from anthill.evidence.references import bind_delivered_version
 from anthill.evidence.references import canonical_ref
-from anthill.topology.query import TopologySelection, object_within_devices
+from anthill.topology.query import TopologySelection
 from anthill.topology.versions import (
     present_topology_versions,
     project_topology_material,
@@ -24,46 +20,10 @@ from anthill.topology.versions import (
 
 
 def inspect_topology(
-    query: QueryTopologyAction, *, offset: int, device: str | None, devices: frozenset[str],
-    relations: Callable[[], TopologySelection], path_query: Callable[[PathQuery], PathResult] | None,
+    query: QueryTopologyAction, *, offset: int, device: str | None, selection: TopologySelection,
     delivered: dict[str, set[int | str]], cursor: Callable[[int], str],
 ) -> dict[str, JsonValue]:
     coverage = "CURRENT_CASE_STRUCTURAL_KNOWLEDGE"
-    if query.path_query is not None:
-        if not all(object_within_devices(obj, devices) for obj in (
-            query.path_query.start, query.path_query.target,
-        ) if obj is not None):
-            raise PermissionDenied("TOPOLOGY_PATH_OUTSIDE_SCOPE")
-        if path_query is None:
-            raise ContractViolation("PATH_QUERY_UNAVAILABLE")
-        path = path_query(query.path_query)
-        if query.path_query.kind.value == "ROUTE_CANDIDATE":
-            interpretation = (
-                "Positive scoped RIB candidates, not a forwarding path or negative lookup. "
-                "Related route segments are separate local reports; a verified interface identity "
-                "does not establish which routing instance would be used on ingress."
-            ) if path.related_route_segments else (
-                "Positive scoped RIB candidates, not a forwarding path or negative lookup."
-            )
-        elif path.completeness == "COMPLETE":
-            interpretation = "This query found a structural path. Forwarding requires separate evidence."
-        elif any(chain.reaches_target for chain in path.paths):
-            interpretation = (
-                "A candidate or partial path reaches the target in the available model. "
-                "Neither a complete structure nor actual forwarding was established."
-            )
-        else:
-            interpretation = (
-                "This query did not establish a path to the target from currently accessible "
-                "structural relationships. Actual forwarding remains unverified."
-            )
-        return {
-            "mode": query.mode, "coverage": coverage, "path_kind": query.path_query.kind.value,
-            "interpretation": interpretation,
-            "path_result": path.model_dump(mode="json", exclude_defaults=True)
-            | {"completeness": path.completeness},
-        }
-    selection = relations()
     if query.mode == "LIST_DEVICES":
         devices_page: list[JsonValue] = [
             node.model_dump(mode="json", include={"id", "object"})
@@ -203,40 +163,7 @@ def topology_content_keys(details: dict) -> set[tuple]:
         ) if name in row}, sort_keys=True))
         for row in rows
     }
-    if path := details.get("path_result"):
-        related = path.get("related_route_segments", ())
-        keys.update((
-            "route_candidate", row["report_ref"], row["resolution"],
-            dumps(row.get("resolved_endpoint"), sort_keys=True),
-        ) for row in (
-            *path.get("route_candidates", ()), *(segment["candidate"] for segment in related),
-        ))
-        keys.update((
-            "related_route_segment", segment["after_report_ref"], segment["candidate"]["report_ref"],
-            dumps(segment["ingress_endpoint"], sort_keys=True), segment["continuity"],
-        ) for segment in related)
-    if path and path.get("paths"):
-        result = PathResult.model_validate(path)
-        keys.add(("topology_path", result.completeness, tuple(
-            (chain.completeness, tuple(
-                (hop.start.model_dump_json(), hop.end.model_dump_json() if hop.end else "",
-                 hop.prefix_list, hop.origin, hop.direction, hop.edge_refs, hop.observation_refs)
-                for hop in chain.hops
-            )) for chain in result.paths
-        ), tuple((gap.reason, gap.frontier.model_dump_json()) for gap in result.gaps)))
     return keys
-
-
-def query_path(
-    requested: PathQuery, *, relations: Callable[[], TopologySelection],
-    seconds: float, case_revision: int,
-) -> PathResult:
-    """Bind the current role's selection and case deadline to the existing path query."""
-    deadline = monotonic() + max(0, seconds)
-
-    return reconstruct_path(
-        requested, relations(), deadline=deadline,
-    ).model_copy(update={"case_revision": case_revision})
 
 
 def recalled_structure(projection: TopologySelection, ref: str) -> dict | None:

@@ -52,6 +52,7 @@ async def test_new_address_candidate_does_not_block_historical_query_or_handoff(
                             "purpose": "Read the recorded attachment."}
 
     def respond(ctx):
+        assert "reference_associations" not in ctx["workbench"]["topology"]
         role = ctx["capability"]
         counts[role] += 1
         if role == GDA:
@@ -84,11 +85,13 @@ async def test_new_address_candidate_does_not_block_historical_query_or_handoff(
     assert before["outcome"] == after["outcome"] == "EXECUTED"
     assert before["result"]["references"] and not before["result"]["nodes"]
     assert before["result"]["references"] == after["result"]["references"]
+    assert any(match["endpoint"]["identity"] == {"device": other, "name": "Eth-Trunk3"}
+               for row in after["result"]["reference_associations"] for match in row["matches"])
     assert any(n["object"]["identity"] == {"device": other, "name": "Eth-Trunk3"}
                for n in after["result"]["nodes"])
     with store.transaction(write=False) as tx:
         topology = tx.topology(CASE)
-        assert not any(edge.relation_type.value in {"PHYSICAL_LINK", "REFERENCE_BINDING"}
+        assert not any(edge.relation_type.value == "PHYSICAL_LINK"
                        for edge in topology.edges.values())
         assert tx.handoff_count(CASE) == 1
         assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 3

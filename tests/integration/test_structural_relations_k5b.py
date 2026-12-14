@@ -53,12 +53,7 @@ async def test_association_never_supplies_missing_gateway_or_physical_path(tmp_p
                 relation("different_sample_corroboration", virtual_ip="192.0.2.20"),
             )]
         if phase == 4:
-            return [("query_topology", {"mode": "FIND_PATH", "path_query": {
-                "kind": "STRUCTURAL", "start": {
-                    "object_type": "INTERFACE", "identity": {"device": "EXAMPLE", "name": "e1"},
-                },
-                "target": {"object_type": "INTERFACE", "identity": {"device": "PAPER", "name": "e2"}},
-            }})]
+            return [("query_topology", {"mode": "GET_NEIGHBORS", "device": "EXAMPLE"})]
         return [WAIT]
 
     await structural_case(store, monkeypatch, respond, environment=DualEndpointEnvironment())
@@ -82,6 +77,4 @@ async def test_association_never_supplies_missing_gateway_or_physical_path(tmp_p
             "open:different_sample_corroboration": 3,
         }[edge.relation_label]
     [query] = records(store, "query_topology")
-    path = query["result"]["path_result"]
-    assert path["completeness"] != "COMPLETE"
-    assert not any(candidate.get("reaches_target") for candidate in path.get("paths", ()))
+    assert {row["relation_type"] for row in query["result"]["edges"]} == {"OPEN"}

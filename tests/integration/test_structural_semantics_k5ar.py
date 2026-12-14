@@ -126,4 +126,3 @@ async def test_route_interpretations_stay_open_and_keep_both_sources(
     local = topology.nodes[relation.source]
     assert set(local.attributes) == interpretations
     assert all(local.attribute_sources[key][0].refs == (saved[0],) for key in interpretations)
-    assert not topology.route_observations(local.id)

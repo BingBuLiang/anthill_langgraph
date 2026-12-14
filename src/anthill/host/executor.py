@@ -65,7 +65,7 @@ from anthill.network.errors import CliCommandDenied
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES, MAX_WINDOW_BYTES
 from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.reasoning.graph import EpistemicState
-from anthill.topology.inspection import inspect_topology, query_path, recalled_structure
+from anthill.topology.inspection import inspect_topology, recalled_structure
 from anthill.topology.query import select_topology
 from anthill.topology.relations import TopologyProducer
 from anthill.topology.requests import QueryTopologyAction
@@ -550,12 +550,7 @@ def runtime_hooks(
             if ref.startswith("topology:"):
                 delivered.setdefault(ref, set()).add(version)
         result = inspect_topology(
-            query, offset=offset, device=device, devices=devices, relations=lambda: selection,
-            path_query=lambda requested: query_path(
-                requested, relations=lambda: selection,
-                seconds=tx.execution(case_id)[1]["deadline"] - time(),
-                case_revision=case.revision,
-            ),
+            query, offset=offset, device=device, selection=selection,
             delivered=delivered, cursor=lambda position: f"{stamp}:{position}",
         )
 
@@ -1249,7 +1244,7 @@ def runtime_hooks(
         ("query_topology", _tool(
             "query_topology", QueryTopologyAction, query_structure,
             "Query current accessible topology knowledge, not the network itself. Empty results do not prove "
-            "absence. FIND_PATH returns candidates, not proof of forwarding.",
+            "absence. Structural facts do not prove forwarding.",
         )),
         ("propose_hypotheses", _tool(
             "propose_hypotheses", ProposeHypotheses, write_cognition,

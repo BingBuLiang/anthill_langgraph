@@ -61,7 +61,6 @@ class NetworkRelationType(StrEnum):
     ROUTE_MAP_BOUND_TO_PEER = "ROUTE_MAP_BOUND_TO_PEER"
     VLAN_CONFIGURED_ON_INTERFACE = "VLAN_CONFIGURED_ON_INTERFACE"
     ROUTE_NEXT_HOP = "ROUTE_NEXT_HOP"
-    REFERENCE_BINDING = "REFERENCE_BINDING"
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,12 +81,6 @@ class RelationSpec:
 
 
 RELATION_SPECS: dict[NetworkRelationType, RelationSpec] = {
-    NetworkRelationType.REFERENCE_BINDING: RelationSpec(
-        kind=NetworkRelationKind.CONTROL, directed=True,
-        source_types=frozenset({ObjectType.DEVICE, ObjectType.INTERFACE}),
-        target_types=frozenset({ObjectType.INTERFACE}),
-        caveat="An independently sourced identity binding; not a topology or forwarding hop.",
-    ),
     NetworkRelationType.ROUTE_NEXT_HOP: RelationSpec(
         kind=NetworkRelationKind.CONTROL, directed=True,
         source_types=frozenset({ObjectType.DEVICE, ObjectType.INTERFACE}),
@@ -393,13 +386,6 @@ class TopologySource(StrictModel):
         return result
 
 
-class SourcedRouteObservation(StrictModel):
-    """One row and the independent, alternative supports of that row."""
-
-    value: RouteObservation
-    sources: tuple[TopologySource, ...] = Field(min_length=1)
-
-
 class TopologyNode(StrictModel):
     id: str
     object: TopologyObjectRef
@@ -414,7 +400,6 @@ class TopologyEdge(StrictModel):
     target: str | UnresolvedEndpoint
     relation_type: TopologyRelationType
     open_semantics: OpenTopologyRelation | None = None
-    resolves: str | None = None
     attributes: dict[str, JsonValue] = Field(default_factory=dict)
     sources: tuple[TopologySource, ...] = Field(min_length=1)
     attribute_sources: dict[str, tuple[TopologySource, ...]] = Field(default_factory=dict)
@@ -423,8 +408,6 @@ class TopologyEdge(StrictModel):
     def tagged_semantics(self) -> Self:
         if (self.relation_type == "OPEN") != (self.open_semantics is not None):
             raise ValueError("only OPEN relationships require an open semantics descriptor")
-        if (self.relation_type is NetworkRelationType.REFERENCE_BINDING) != bool(self.resolves):
-            raise ValueError("binding requires a specific reported relation")
         return self
 
     @model_serializer(mode="wrap")
@@ -432,8 +415,6 @@ class TopologyEdge(StrictModel):
         result = serialize(self)
         if self.open_semantics is None:
             result.pop("open_semantics", None)
-        if self.resolves is None:
-            result.pop("resolves", None)
         return result
 
     @property

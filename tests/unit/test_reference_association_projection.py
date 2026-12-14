@@ -1,4 +1,4 @@
-"""Non-authoritative address association holds independently of graph binding."""
+"""Address matches remain non-authoritative and respect source visibility."""
 from datetime import UTC, datetime
 
 from anthill.network.object_ref import ObjectRef
@@ -38,7 +38,7 @@ def _graph(addresses):
         kind="RIB_NEXT_HOP", observer="A", prefix="0.0.0.0/0", routing_context="default",
         next_hop="192.0.2.5", out_interface="eth0",
     ), sa)
-    observations = [a]
+    observations = [a, _material("A", "second-rib")[0]]
     nodes = {}
     for device, context, state in addresses:
         ident, identity_source = _material(device, "identity")
@@ -88,8 +88,8 @@ def test_unknown_scope_and_current_address_sources_are_checked_without_citation(
     assert set(selected.citation_basis()) == {report.id, *graph.nodes}
 
 
-def test_observer_local_context_distinction_and_separate_competing_actual_proofs():
-    graph, report, origin, nodes, project = _graph([
+def test_observer_local_context_distinction_and_multiple_address_matches():
+    _, report, _, _, project = _graph([
         ("A", "blue", "s"), ("B", "blue", "s"), ("C", "default", "s"), ("D", None, "s"),
     ])
     sel = project()
@@ -102,18 +102,6 @@ def test_observer_local_context_distinction_and_separate_competing_actual_proofs
     narrow = sel.reference_associations(report.id, limit=1)
     assert len(narrow.matches) == 1 and narrow.omitted_matches == 3
     assert narrow.match_status == full.match_status and narrow.resolution == "UNRESOLVED"
-    graph.put_edge(NetworkRelationType.REFERENCE_BINDING, origin.id, nodes["B"], TopologySource(
-        origin="OBSERVATION_DERIVED", refs=("obs:A:rib", "obs:B:address"),
-    ), resolves=report.id)
-    p = project()
-    assert p.reference_associations(report.id) is None
-    assert next(r.summary for r in p.edges if r.summary.id == report.id).resolution == "RESOLVED"
-    graph.put_edge(NetworkRelationType.REFERENCE_BINDING, origin.id, nodes["C"], TopologySource(
-        origin="OBSERVATION_DERIVED", refs=("obs:A:rib", "obs:C:address"),
-    ), resolves=report.id)
-    p = project()
-    assert p.reference_associations(report.id) is None
-    assert next(r.summary for r in p.edges if r.summary.id == report.id).resolution == "AMBIGUOUS"
     p = project(lambda o: o.observation_id not in {"obs:B:address", "obs:C:address"})
     projected = p.reference_associations(report.id)
     assert projected.resolution == "UNRESOLVED" and projected.omitted_matches == 0
@@ -141,8 +129,8 @@ def test_versioned_relation_detail_uses_current_and_actual_delivered_version(tmp
     def get(ref):
         return inspect_topology(
             QueryTopologyAction(mode="GET_RELATION_DETAIL", relation_ref=ref),
-            offset=0, device=None, devices=frozenset({"A", "B"}), relations=selection,
-            path_query=None, delivered=delivered, cursor=str,
+            offset=0, device=None, selection=selection(),
+            delivered=delivered, cursor=str,
         )
 
     first_version = f"{report.id}@{topology_version(selection().citation_basis()[report.id])}"
@@ -154,11 +142,11 @@ def test_versioned_relation_detail_uses_current_and_actual_delivered_version(tmp
     delivered[report.id] = {saved["edges"][0]["version_ref"].rsplit("@", 1)[1]}
     assert get(first_version)["edges"][0]["resolution"] == "UNRESOLVED"
 
-    graph.put_edge(NetworkRelationType.REFERENCE_BINDING, origin.id, nodes["B"], TopologySource(
-        origin="OBSERVATION_DERIVED", refs=("obs:A:rib", "obs:B:address"),
-    ), resolves=report.id)
+    graph.put_edge(report.relation_type, origin.id, report.target, TopologySource(
+        origin="OBSERVATION_DERIVED", refs=("obs:A:second-rib",),
+    ))
     new = get(report.id)["edges"][0]
-    assert new["resolution"] == "RESOLVED" and new["version_ref"] != first_version
+    assert new["resolution"] == "UNRESOLVED" and new["version_ref"] != first_version
     with pytest.raises(ReferenceIssue, match="TOPOLOGY_STALE"):
         get(first_version)
     with pytest.raises(ReferenceIssue, match="TOPOLOGY_NOT_DELIVERED"):

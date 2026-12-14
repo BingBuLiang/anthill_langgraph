@@ -10,6 +10,7 @@ from time import time
 
 import httpx
 import pytest
+from test_interaction_history_completion import copy_q37_replay_facts
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.records import CaseStatus, OutputSpec
@@ -284,7 +285,7 @@ async def test_q37_undelivered_basis_rejected_before_result_save(tmp_path, monke
     assert call["function"]["name"] == "propose_result"
     with sqlite3.connect(archive.as_uri() + "?mode=ro&immutable=1", uri=True) as source:
         with sqlite3.connect(replay) as db:
-            source.backup(db)
+            copy_q37_replay_facts(source, db)
             case, actor, limits = db.execute("SELECT case_id,owner,limits FROM cases").fetchone()
             assert actor == "diagnosis.general"
             assert db.execute("""

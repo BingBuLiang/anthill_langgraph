@@ -29,7 +29,7 @@ def _reported_endpoint(ref: UnresolvedEndpoint) -> dict:
 
 
 def topology_svg_view(pool: TopologyPool) -> dict:
-    """Keep reports separate from the bindings recorded for them."""
+    """Display reported endpoints separately from established objects."""
     nodes = {}
     for ref, node in pool.nodes.items():
         obj = node.object
@@ -44,7 +44,7 @@ def topology_svg_view(pool: TopologyPool) -> dict:
         connected.update(edge.node_refs)
         target = edge.target
         relations.append({
-            "title": edge.id + (f" · resolves {edge.resolves}" if edge.resolves else ""),
+            "title": edge.id,
             "source": nodes[edge.source],
             "target": nodes[target] if isinstance(target, str) else _reported_endpoint(target),
             "label": edge.relation_label,

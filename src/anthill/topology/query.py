@@ -91,8 +91,6 @@ class EdgeUse:
 
     trusted: bool = False
     open_semantics: OpenTopologyRelation | None = None
-    resolves: str | None = None
-    binding_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,20 +360,6 @@ class TopologySelection:
                 len(edge.summary.conflicting_relation_refs),
             )
         )
-
-
-def original_report_proof(row: dict) -> dict:
-    """Drop only derived resolution from an independently cited raw report."""
-    original = row.get("reported_target") or row.get("target_object")
-    if not isinstance(original, dict) or original.get("kind") not in {
-        "REPORTED_ENDPOINT", "RIB_NEXT_HOP",
-    }:
-        return row
-    return {
-        **{key: value for key, value in row.items()
-           if key not in {"reported_target", "resolution", "binding_refs"}},
-        "target_object": original,
-    }
 
 
 def object_within_devices(
@@ -701,7 +685,7 @@ def select_topology(
                 trusted=edge.open_semantics is None and _is_trusted(
                     edge.semantic_relation, source, evidence, initial_left, initial_right,
                 ),
-                open_semantics=edge.open_semantics, resolves=edge.resolves,
+                open_semantics=edge.open_semantics,
             ))
 
     if devices is not None:
@@ -711,30 +695,6 @@ def select_topology(
                 row.left, row.right, row.original_target,
             ))
         ]
-
-    bindings: dict[str, list[EdgeUse]] = defaultdict(list)
-    for row in rows:
-        if row.resolves is not None and row.source.applicability is CURRENT:
-            bindings[row.resolves].append(row)
-    resolved_rows = []
-    for row in rows:
-        candidates = bindings.get(row.source.edge_ref, ())
-        if not candidates or not isinstance(row.original_target, UnresolvedEndpoint):
-            resolved_rows.append(row)
-            continue
-        choices = {object_fingerprint(entry.right): entry.right for entry in candidates}
-        if not isinstance(row.right, UnresolvedEndpoint):
-            choices[object_fingerprint(row.right)] = row.right
-        refs = tuple(dict.fromkeys(entry.source.edge_ref for entry in candidates))
-        chosen = next(iter(choices.values())) if len(choices) == 1 else row.original_target
-        source = row.source if len(choices) == 1 else row.source.model_copy(update={
-            "reasons": tuple(dict.fromkeys((*row.source.reasons, "IDENTITY_CONFLICT"))),
-        })
-        resolved_rows.append(replace(
-            row, right=chosen, source=source,
-            key=(row.key[0], row.key[1], object_fingerprint(chosen)), binding_refs=refs,
-        ))
-    rows = resolved_rows
 
     nodes = []
     address_observations = {}
@@ -938,14 +898,12 @@ def edge_detail(
         reported_target=report if resolution != "UNRESOLVED" else None,
         resolution=resolution,
         basis=(
-            "DERIVED" if first.resolves else "REPORTED" if report is not None else
+            "REPORTED" if report is not None else
             "DECLARED" if (
                 first.source.origin in {RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED}
                 or first.key[0] in {BINDING.value, NetworkRelationType.VLAN_CONFIGURED_ON_INTERFACE}
             ) else None
         ),
-        resolves=first.resolves,
-        binding_refs=first.binding_refs,
         attributes=dict(first.attributes),
         attribute_sources=dict(first.attribute_sources),
         sources=tuple(row.source for row in ordered[offset:stop]),

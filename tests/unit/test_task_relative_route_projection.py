@@ -42,4 +42,3 @@ def test_alternatives_remain_scoped_and_sparse_without_global_route_or_nat_infer
     assert max(ids.index("edge:a"),ids.index("edge:b")) < ids.index("edge:red")
     assert {g.summary.target_object.routing_context for g in items} == {"green","blue","red"}
     assert all(g.summary.basis == "REPORTED" and g.summary.resolution == "UNRESOLVED" for g in items)
-    assert all(not g.summary.binding_refs and not g.summary.resolves for g in items)

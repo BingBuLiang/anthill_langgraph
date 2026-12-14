@@ -54,7 +54,7 @@ from anthill.network.inventory import AttestedInventory
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 _CONNECTION_RELATIONS = {
-    "ROUTE_NEXT_HOP", "PHYSICAL_LINK", "NEIGHBOR_REPORTED", "REFERENCE_BINDING", "REPORTED_CONNECTIVITY",
+    "ROUTE_NEXT_HOP", "PHYSICAL_LINK", "NEIGHBOR_REPORTED", "REPORTED_CONNECTIVITY",
 }
 
 
@@ -84,7 +84,6 @@ def build_context_pack(
     relation_projection: TopologySelection | None = None,
     research_topology: bool = False,
     focus_handoff: bool = False,
-    show_reference_associations: bool = False,
     prioritize_connection_ports: bool = False,
     acquired_topology: Collection[str] = (),
     skill_catalog: tuple[SkillCatalogEntry, ...] = (),
@@ -193,13 +192,6 @@ def build_context_pack(
         )
         for group in visible_groups
     )
-    associations = []
-    if show_reference_associations and relations:
-        matches = projection.reference_association_view()
-        associations = [
-            item for row in relations
-            if (item := matches.reference_associations(row.id, limit=2)) is not None and item.matches
-        ]
     connection_ports = set()
     if prioritize_connection_ports:
         # Keep the ports for a few already-ranked, task-relevant relations ahead
@@ -210,9 +202,6 @@ def build_context_pack(
             if row.relation_type in _CONNECTION_RELATIONS
             for endpoint in (row.source_object, row.target_object)
             if getattr(endpoint, "object_type", None) == "INTERFACE"
-        )
-        connection_ports.update(
-            object_fingerprint(match.endpoint) for item in associations[:4] for match in item.matches
         )
     nodes = sorted(
         node_candidates,
@@ -414,8 +403,6 @@ def build_context_pack(
         topology=PackTopology(
             nodes=tuple(nodes[:limit]),
             edges=relations,
-            reference_associations=tuple(associations[:4]),
-            omitted_reference_associations=max(0, len(associations) - 4),
             omitted_nodes=len(projection.nodes) - min(len(nodes), limit),
             omitted_edges=(sum(any(row.source.applicability is RelationApplicability.CURRENT
                                    for row in group.rows) for group in projection.edges) - len(relations)
@@ -481,7 +468,7 @@ def _select_relation_groups(
     )]
     # Scope continuity is observer-local. An identical VRF name on another
     # device (or the same address in another VRF) does not join two reports.
-    coverage, via, bindings, locality = set(), {}, set(), {}
+    coverage, via, locality = set(), {}, {}
     observers = (observers or set()) | hints | task_hints
     route_scopes = route_scopes or set()
     for group in current:
@@ -500,7 +487,6 @@ def _select_relation_groups(
                 address in ip_network(report.prefix) for address in addresses
             ):
                 coverage.add(detail.id)
-                bindings.update(detail.binding_refs)
                 if report.next_hop:
                     via.setdefault((report.observer, report.routing_context), set()).add(ip_address(report.next_hop))
 
@@ -525,7 +511,7 @@ def _select_relation_groups(
         # whole wire merely because their capture just arrived.
         if explicit: rank = 0
         elif corrected: rank = 1
-        elif detail.id in coverage or detail.id in bindings: rank = 2
+        elif detail.id in coverage: rank = 2
         elif specific or transit: rank = 3
         elif not rib and (direct or acquired_here): rank = 4
         elif not research and (direct or acquired_here): rank = 5

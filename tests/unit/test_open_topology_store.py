@@ -17,8 +17,7 @@ from anthill.topology.relations import (
     OpenTopologyObject,
     OpenTopologyRelation,
     RelationOrigin,
-    SourcedRouteObservation,
-    RouteObservation,
+    RouteNextHopRef,
     TopologySource,
     object_fingerprint,
 )
@@ -34,15 +33,6 @@ def _route_source(observation: str, start: int) -> TopologySource:
         for left, right in [(243, 268), (start, start + 102)]
     )
     return TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=locators)
-
-
-def _captured(prefix: str, source: TopologySource, *, hop: str | None = None) -> SourcedRouteObservation:
-    return SourcedRouteObservation(
-        value=RouteObservation(
-            prefix=prefix, routing_context="default", out_interface="Vlanif202", next_hop=hop,
-        ),
-        sources=(source,),
-    )
 
 
 def _interface() -> ObjectRef:
@@ -124,25 +114,30 @@ def test_repair_one_route_preserves_siblings_and_progress_while_sources_version(
     graph = TopologyPool(case_id=CASE)
     original = _route_source("original", 425)
     sibling = _route_source("original", 4279)
-    first = _captured("0.0.0.0/0", original, hop="10.1.200.5")
-    second = _captured("10.1.200.4/30", sibling)
+    kind = NetworkRelationType.ROUTE_NEXT_HOP
+    first = RouteNextHopRef(
+        kind="RIB_NEXT_HOP", observer="CORE", routing_context="default",
+        prefix="0.0.0.0/0", next_hop="10.1.200.5", out_interface="Vlanif202",
+    )
+    second = RouteNextHopRef(
+        kind="RIB_NEXT_HOP", observer="CORE", routing_context="default",
+        prefix="10.1.200.4/30", out_interface="Vlanif202",
+    )
     node = graph.put_node(_interface(), sibling)
-    other = graph.put_route_observation(node.id, second)
-    saved = graph.put_route_observation(node.id, first)
-    assert graph.put_route_observation(node.id, first) == saved
+    other = graph.put_edge(kind, node.id, second, sibling)
+    saved = graph.put_edge(kind, node.id, first, original)
+    assert graph.put_edge(kind, node.id, first, original) == saved
 
     missing = TopologyPool(case_id=CASE)
     missing.put_node(_interface(), sibling)
-    assert missing.put_route_observation(node.id, second) == other
-    restored = missing.put_route_observation(node.id, first)
+    assert missing.put_edge(kind, node.id, second, sibling) == other
+    restored = missing.put_edge(kind, node.id, first, original)
     assert missing.edges[other.id] == other and restored.id == saved.id
     assert restored.sources == (original,)
-    assert missing.put_route_observation(node.id, first) == restored
+    assert missing.put_edge(kind, node.id, first, original) == restored
     independent = _route_source("new-observation", 425)
     before = missing.fingerprints()
-    updated = missing.put_route_observation(
-        node.id, first.model_copy(update={"sources": (independent,)}),
-    )
+    updated = missing.put_edge(kind, node.id, first, independent)
     assert missing.fingerprints() != before and semantic_attributes(updated) == semantic_attributes(restored)
     assert len(updated.sources) == 2 and missing.edges[other.id] == other
     assert not missing.nodes[node.id].attributes
@@ -166,9 +161,10 @@ def test_new_topology_graph_reopens_from_current_sqlite_and_v14_files_are_untouc
         "OPEN", iface.id, obj.id, material,
         open_semantics=OpenTopologyRelation(label="reports_contract", scope={"vrf": "blue"}),
     )
-    graph.put_route_observation(
-        iface.id, _captured("0.0.0.0/0", material, hop="10.1.200.5"),
-    )
+    graph.put_edge(NetworkRelationType.ROUTE_NEXT_HOP, iface.id, RouteNextHopRef(
+        kind="RIB_NEXT_HOP", observer="CORE", routing_context="default",
+        prefix="0.0.0.0/0", next_hop="10.1.200.5", out_interface="Vlanif202",
+    ), material)
     with store.transaction() as tx:
         tx.create(CaseRecord(case_id=CASE, task=task))
         tx.replace_topology(TopologyPool(case_id=CASE), graph)
@@ -196,8 +192,12 @@ def test_reported_rib_changes_retain_independent_original_facts() -> None:
     for mark, gateway in (("old", "10.1.200.1"), ("new", "10.1.200.5")):
         src = _route_source(mark, 425)
         node = graph.put_node(_interface(), src)
-        values.append(graph.put_route_observation(node.id, _captured("0.0.0.0/0", src, hop=gateway)))
+        target = RouteNextHopRef(
+            kind="RIB_NEXT_HOP", observer="CORE", routing_context="default",
+            prefix="0.0.0.0/0", next_hop=gateway, out_interface="Vlanif202",
+        )
+        values.append(graph.put_edge(NetworkRelationType.ROUTE_NEXT_HOP, node.id, target, src))
     assert len(graph.edges) == 2 and all(graph.edges[entry.id] == entry for entry in values)
-    assert {row.value.next_hop for row in graph.route_observations(node.id)} == {
+    assert {edge.target.next_hop for edge in graph.edges.values()} == {
         "10.1.200.1", "10.1.200.5",
     }

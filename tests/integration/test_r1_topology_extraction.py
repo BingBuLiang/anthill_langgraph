@@ -21,7 +21,6 @@ from anthill.network.cli_topology import (
     scoped_public_ipv4_route,
     source_locator,
 )
-from anthill.topology.ingestion import bind_corroborated_endpoints
 from anthill.topology.pool import TopologyPool
 from anthill.network.raw_outputs import RawOutputStore
 from anthill.topology.query import TopologySelection, material_anchor, select_topology
@@ -256,10 +255,7 @@ def test_exact_public_route_proof_uses_only_complete_cited_p7_rows():
                if prefix != expected.prefix)
 
 
-def test_typed_route_binding_needs_exact_observer_egress_and_rechecks_remote_evidence(make_capture):
-    from anthill.topology.paths import PathQuery
-    from anthill.network.path_reconstruction import reconstruct_path
-
+def test_scoped_route_report_and_remote_address_visibility(make_capture):
     rib, routes = make_capture("display ip routing-table", (
         b"Routing Table : blue\n"
         b"0.0.0.0/0 Static 60 0 D 192.0.2.2 Eth0\n"
@@ -288,162 +284,55 @@ def test_typed_route_binding_needs_exact_observer_egress_and_rechecks_remote_evi
         (), attributes=(*routes, *neighbors, *addresses), locate=locate,
     )
     [original] = [edge for edge in combined.edges.values() if edge.relation_type == "ROUTE_NEXT_HOP"]
-    outside = TopologyPool(case_id=rib.case_id).ingest((), attributes=(*routes, *addresses), locate=locate)
-    assert not any(edge.resolves for edge in bind_corroborated_endpoints(outside, known, locate).edges.values())
-    bound = bind_corroborated_endpoints(combined, known, locate)
-    assert bound.edges[original.id] == original
-    [binding] = [edge for edge in bound.edges.values() if edge.resolves == original.id]
-    assert {source(ref) for ref in binding.sources[0].refs} == set(observations)
-    assert not any(edge.relation_type == "PHYSICAL_LINK" for edge in bound.edges.values())
+    assert not any(edge.relation_type == "PHYSICAL_LINK" for edge in combined.edges.values())
     epochs = ContextEpochs(config_epoch="config:fixture", state_epoch="state:fixture")
 
-    def projection(permitted, rows=None, graph=bound):
+    def projection(permitted, rows=None):
         return select_topology(
-            topology=graph, observations=tuple(rows or observations.values()), ledger=InMemoryEvidenceLedger(),
+            topology=combined, observations=tuple(rows or observations.values()), ledger=InMemoryEvidenceLedger(),
             epochs=epochs, capabilities=CapabilityRegistry(()), raw_material=source,
             devices=known, permits=permitted,
         )
 
-    start = ObjectRef(object_type="DEVICE", identity={"device": "CORE"})
-    query = PathQuery(kind="ROUTE_CANDIDATE", start=start, destination="203.0.113.4", routing_context="blue")
     visible = projection(lambda row: True)
-    one_hop = reconstruct_path(query, visible)
-    [candidate] = one_hop.route_candidates
-    assert candidate.report == original.target and candidate.report_ref == original.id
-    assert candidate.resolution == "RESOLVED" and candidate.binding_refs == (binding.id,)
-    assert candidate.resolved_endpoint.identity == {"device": "PEER", "name": "Eth1"}
-    assert one_hop.completeness == "PARTIAL" and one_hop.operational_status == "UNVERIFIED"
-    assert not one_hop.paths
-    revoked = reconstruct_path(query, projection(lambda row: row.device != "PEER"))
-    [remaining] = revoked.route_candidates
-    assert remaining.report == original.target and remaining.resolution == "UNRESOLVED"
-    assert not remaining.binding_refs
+    [match] = visible.reference_associations(original.id).matches
+    assert match.endpoint.identity == {"device": "PEER", "name": "Eth1"}
+    assert match.address_observation_refs == (peer.observation_id,)
     expired = peer.model_copy(update={"payload": {**peer.payload, "state_epoch": "state:retired"}})
-    old = reconstruct_path(query, projection(lambda row: True, (rib, lldp, expired)))
-    assert old.route_candidates[0].resolution == "UNRESOLVED"
-    assert bound.edges[original.id] == original
+    for restricted in (
+        projection(lambda row: row.device != "PEER"),
+        projection(lambda row: True, (rib, lldp, expired)),
+    ):
+        assert not restricted.reference_associations(original.id).matches
+        [report] = restricted.find_reported_next_hops("192.0.2.2", "CORE", "blue")
+        assert report.id == original.id and report.resolution == "UNRESOLVED"
     assert visible.find_reported_next_hops("192.0.2.2", "CORE", "blue")[0].id == original.id
     assert not visible.find_interface_address("192.0.2.2", "CORE", "blue")
     assert not visible.find_reported_next_hops("192.0.2.2", "CORE", "red")
-    mismatch = reconstruct_path(query.model_copy(update={"routing_context": "red"}), visible)
-    assert mismatch.completeness == "UNKNOWN" and not mismatch.route_candidates
-    assert any("MISSING_KNOWLEDGE" in gap.detail for gap in mismatch.gaps)
-    for kind in ("DATA_DERIVED", "DATA_OBSERVED"):
-        with pytest.raises(ValueError, match="STRUCTURAL.*ROUTE_CANDIDATE"):
-            PathQuery(kind=kind, start=start)
 
 
-# These are archived control-plane observations, never live device reads.
-_VENDOR_CAPTURE = {
-    "fw-rib": ("FW_02", "display ip routing-table", "ctbench-display"),
-    "fw-ospf": ("FW_02", "display ospf peer", "ctbench-display"),
-    "csr-ospf": ("BJHQ_CSR1000V_GW_01", "show ip ospf neighbor", "ctbench-show"),
-    "csr-ip": ("BJHQ_CSR1000V_GW_01", "show ip interface brief", "ctbench-show"),
-    "csr-config": ("BJHQ_CSR1000V_GW_01", "show running-config", "ctbench-show"),
-    "csr-rib": ("BJHQ_CSR1000V_GW_01", "show ip route", "ctbench-show"),
-    "csr-arp": ("BJHQ_CSR1000V_GW_01", "show ip arp", "ctbench-show"),
-    "csr-lldp": ("BJHQ_CSR1000V_GW_01", "show lldp neighbors", "ctbench-show"),
-    "isp-arp": ("ChinaUnicom_SW", "display arp", "ctbench-display"),
-    "isp-ip": ("ChinaUnicom_SW", "display ip interface brief", "ctbench-display"),
-}
-
-
-def _cross_vendor(make_capture, keys, replacements=None, omitted=()):
-    observations, writes = {}, []
-    replacements = replacements or {}
-    for key in keys:
-        if key in omitted:
-            continue
-        device, command, platform = _VENDOR_CAPTURE[key]
-        filename = command.replace(" ", "_") + ".txt"
-        raw = (ROOT / "CTBench_question" / "37" / device / filename).read_bytes()
-        if key in replacements:
-            old, new = replacements[key]
-            assert old in raw
-            raw = raw.replace(old, new)
-        record, derived = make_capture(command, raw, device=device.upper(), label="-" + key,
-                                       platform=platform, source="CTBENCH_STATIC_REPLAY")
-        observations[record.observation_id] = record
-        writes.extend(derived)
-
-    def resolve(ref):
-        ident, digest, start, end = source_locator(ref)
-        raw, = observations[ident].raw_output_refs
-        assert digest == raw.digest and 0 <= start < end <= raw.captured_bytes
-        return ident
+@pytest.mark.parametrize(("device", "command", "platform", "next_hop"), [
+    ("FW_02", "display ip routing-table", "ctbench-display", "10.1.200.22"),
+    ("BJHQ_CSR1000V_GW_01", "show ip route", "ctbench-show", "100.100.100.254"),
+])
+def test_q37_default_route_keeps_local_egress_and_capture_source(make_capture, device, command, platform, next_hop):
+    filename = command.replace(" ", "_") + ".txt"
+    raw = (ROOT / "CTBench_question" / "37" / device / filename).read_bytes()
+    record, writes = make_capture(command, raw, device=device, platform=platform, source="CTBENCH_STATIC_REPLAY")
 
     def locate(ref):
-        return material_anchor(observations[resolve(ref)])
+        ident, digest, start, end = source_locator(ref)
+        assert ident == record.observation_id and digest == record.raw_output_refs[0].digest
+        assert 0 <= start < end <= len(raw)
+        return material_anchor(record)
 
-    graph = TopologyPool(case_id="case:topology").ingest((), attributes=writes, locate=locate)
-    devices = frozenset(o.device for o in observations.values())
-    bound = bind_corroborated_endpoints(graph, devices, locate)
-
-    def selection(permits=lambda o: True, stale=None):
-        rows = [o if not o.observation_id.endswith("-" + str(stale)) else o.model_copy(
-            update={"payload": {**o.payload, "config_epoch": "old"}}) for o in observations.values()]
-        return select_topology(topology=bound, observations=tuple(rows), ledger=InMemoryEvidenceLedger(),
-            epochs=ContextEpochs(config_epoch="config:fixture", state_epoch="state:fixture"),
-            capabilities=CapabilityRegistry(()), raw_material=resolve, devices=devices, permits=permits)
-
+    graph = TopologyPool(case_id=record.case_id).ingest((), attributes=writes, locate=locate)
     [original] = [e for e in graph.edges.values() if getattr(e.target, "prefix", "") == "0.0.0.0/0"]
-    assert original == bound.edges[original.id]
-    bindings = [e for e in bound.edges.values() if e.resolves == original.id]
-    return original, bindings, bound, selection, resolve
-
-
-_OSPF_KEYS = ("fw-rib", "fw-ospf", "csr-ospf", "csr-config", "csr-ip")
-_ARP_KEYS = ("csr-rib", "csr-ip", "csr-lldp", "csr-arp", "isp-arp", "isp-ip")
-
-
-@pytest.mark.parametrize(("keys", "device", "name"), [
-    (_OSPF_KEYS, "BJHQ_CSR1000V_GW_01", "Port-channel2"),
-    (_ARP_KEYS, "CHINAUNICOM_SW", "Vlanif100"),
-], ids=["reciprocal-ospf", "gateway-on-logical-interface"])
-def test_q37_cross_vendor_exact_report_owner_and_each_required_source(make_capture, keys, device, name):
-    original, bindings, graph, selection, resolve = _cross_vendor(make_capture, keys)
-    binding, = bindings
-    assert graph.nodes[binding.target].object.identity == {"device": device, "name": name}
-    assert len(binding.sources) >= 1
-    assert all({resolve(ref).split("-", 1)[1] for ref in material.refs} == set(keys)
-               for material in binding.sources)
-    if keys == _ARP_KEYS:
+    assert original.target.observer == device and original.target.next_hop == next_hop
+    assert all(locate(ref) for source in original.sources for ref in source.refs)
+    assert not any(e.relation_type == "PHYSICAL_LINK" for e in graph.edges.values())
+    if command == "show ip route":
         assert original.target.out_interface is None
         assert original.attributes["connected_egress_candidate"] == {
             "routing_context": "default", "connected_prefix": "100.100.100.0/24",
             "interface": "GigabitEthernet1"}
-    def resolved(projected):
-        return [r for e in projected.edges for r in e.rows if r.source.edge_ref == original.id
-                and not hasattr(r.right, "observer")]
-    assert resolved(selection())
-    # One denied or stale premise cannot authorize an identity binding.
-    for key in keys[1:]:
-        assert not resolved(selection(lambda row, denied=key: not row.observation_id.endswith("-" + denied)))
-        assert not resolved(selection(stale=key))
-    assert not any(e.relation_type == "PHYSICAL_LINK" for e in graph.edges.values())
-
-
-@pytest.mark.parametrize(("keys", "replacements", "omitted"), [
-    (_OSPF_KEYS, {}, ("csr-config",)),
-    (_OSPF_KEYS, {"csr-config": (b"router-id 10.1.254.6", b"router-id 192.0.2.201")}, ()),
-    (_OSPF_KEYS, {"csr-config": (b"network 10.1.200.22 0.0.0.0 area 0",
-                                 b"network 10.1.200.22 0.0.0.0 area 42")}, ()),
-    (_OSPF_KEYS, {"csr-config": (b"interface Port-channel2", b"interface Port-channel2\n vrf forwarding RED")}, ()),
-    (_OSPF_KEYS, {"csr-ospf": (b"FULL/", b"INIT/")}, ()),
-    (_ARP_KEYS, {}, ("isp-ip",)),
-    (_ARP_KEYS, {}, ("csr-arp",)),  # LLDP alone is not ownership of a remote SVI.
-    (_ARP_KEYS, {"isp-arp": (b"100.100.100.254 381f-0011-1200", b"100.100.100.254 7777-0011-1200")}, ()),
-    (_ARP_KEYS, {"isp-ip": (b"Vlanif100                   100.100.100.254/24 up       up       --",
-                            b"Vlanif100                   100.100.100.254/24 up       up       RED")}, ()),
-    (_ARP_KEYS, {"csr-rib": (b"C        100.100.100.0/24", b"L        100.100.100.0/24")}, ()),
-    (_ARP_KEYS, {"csr-arp": (b"Protocol  Address", b"VRF: RED\nProtocol  Address")}, ()),
-    (_ARP_KEYS, {"csr-rib": (b"C        100.100.100.0/24",
-                             b"S        100.100.100.254/32 [1/0] via 10.10.100.1\nC        100.100.100.0/24")}, ()),
-    (_ARP_KEYS, {"csr-rib": (b"C        100.100.100.0/24",
-                             b"C        100.100.100.0/24 is directly connected, GigabitEthernet9\nC        100.100.100.0/24")}, ()),
-], ids=["no-local-metadata", "contradictory-rid", "mismatched-area", "same-ip-wrong-vrf",
-        "neighbor-not-full", "remote-arp-alone", "physical-peer-not-router",
-        "arp-mac-conflict", "overlapping-address-space", "not-connected", "scoped-arp", "conflicting-specific", "ambiguous-egress"])
-def test_cross_vendor_rejects_incomplete_or_conflicting_binding(make_capture, keys, replacements, omitted):
-    original, bindings, _, _, _ = _cross_vendor(make_capture, keys, replacements, omitted)
-    assert original.target.next_hop and not bindings

@@ -16,7 +16,7 @@ from anthill.host.scopes import ScopeReadiness
 from anthill.knowledge.skill_material import KnowledgeSlice, SkillCatalogEntry, SkillLoadFeedback
 from anthill.reasoning.records import Hypothesis
 from anthill.topology.details import TopologyEdgeDetail
-from anthill.topology.relations import ReferenceAssociations, TopologyNode
+from anthill.topology.relations import TopologyNode
 
 FocusRef = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -61,8 +61,6 @@ class PackTopology(StrictModel):
     edges: tuple[TopologyEdgeDetail, ...] = ()
     omitted_nodes: int = 0
     omitted_edges: int = 0
-    reference_associations: tuple[ReferenceAssociations, ...] = ()
-    omitted_reference_associations: int = 0
 
 
 class EvidenceSummary(StrictModel):

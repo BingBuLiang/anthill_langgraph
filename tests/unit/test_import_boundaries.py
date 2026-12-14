@@ -13,7 +13,6 @@ import pytest
     "anthill.case.application",
     "anthill.reasoning.graph",
     "anthill.workbench.context_pack",
-    "anthill.network.path_reconstruction",
     "anthill.topology.structural_assertions",
     "anthill.evidence.topology_sources",
 ])

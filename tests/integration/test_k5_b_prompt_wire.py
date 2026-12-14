@@ -41,6 +41,16 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
         named = {"read_cli", "read_network", "query_topology", "inspect_evidence", "restore_evidence", "assert_structure"}
         assert all(schemas[name]["description"] for name in named if name in schemas)
         assert "Empty results do not prove absence" in schemas["query_topology"]["description"]
+        query = schemas["query_topology"]["parameters"]
+        assert set(query["properties"]["mode"]["enum"]) == {
+            "LIST_DEVICES", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES",
+            "GET_RELATION_DETAIL", "GET_NODE", "FIND_ADDRESS",
+        }
+        assert set(query["properties"]) == {
+            "mode", "device", "relation_type", "relation_ref", "cursor", "node_ref",
+            "address", "routing_context",
+        }
+        assert not query.get("$defs")
         assert "basis_refs" in schemas["assert_structure"]["description"]
         assert "why it matters" in schemas["read_cli"]["parameters"]["properties"]["purpose"]["description"]
         assert set(schemas["handoff"]["parameters"]["properties"]) == {

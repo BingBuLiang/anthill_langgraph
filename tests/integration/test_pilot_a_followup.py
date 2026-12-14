@@ -41,10 +41,6 @@ def test_af1_registered_archive_schemas_and_precise_errors():
     for payload in (
         {"mode": "GET_RELATION_DETAIL", "relation_ref": "rel:1"},
         {"mode": "GET_RELATIONS", "device": "EXAMPLE"},
-        {"mode": "FIND_PATH", "path_query": {
-            "kind": "STRUCTURAL", "start": {"object_type": "DEVICE", "identity": {"device": "LEFT"}},
-            "target": {"object_type": "DEVICE", "identity": {"device": "RIGHT"}},
-        }},
     ):
         assert QueryTopologyAction.model_validate(payload).mode == payload["mode"]
         for model in (ReadEvidenceAction, SearchEvidenceAction):

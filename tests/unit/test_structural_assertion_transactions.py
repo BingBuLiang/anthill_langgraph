@@ -285,7 +285,7 @@ def test_route_like_attribute_needs_reason_and_cannot_write_rib(transaction, key
     assert result["outcome"] == "WRITTEN"
     [node] = graph(store, case_id).nodes.values()
     assert node.attributes[f"open:{key.lower()}"]["prefix"] == "0.0.0.0/0"
-    assert not graph(store, case_id).route_observations(node.id)
+    assert not graph(store, case_id).edges
 
 
 def test_bare_subject_only_resolves_a_permitted_inventory_device(transaction):

@@ -4,19 +4,17 @@ from pydantic import Field, model_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
-from anthill.topology.paths import PathQuery
 
 
 class QueryTopologyAction(StrictModel):
     """Look up committed or reported structural knowledge within the current scope."""
     mode: Literal[
         "LIST_DEVICES", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES",
-        "FIND_PATH", "GET_RELATION_DETAIL", "GET_NODE", "FIND_ADDRESS",
+        "GET_RELATION_DETAIL", "GET_NODE", "FIND_ADDRESS",
     ]
     device: str | None = Field(default=None, max_length=120)
     relation_type: str | None = Field(default=None, max_length=100)
     relation_ref: str | None = Field(default=None, max_length=400)
-    path_query: PathQuery | None = None
     cursor: str | None = Field(default=None, max_length=80)
     node_ref: str | None = Field(default=None, max_length=400)
     address: str | None = Field(default=None, max_length=80, description="Exact IP or colon-separated MAC.")
@@ -36,28 +34,16 @@ class QueryTopologyAction(StrictModel):
                 "Supply relation_ref for GET_RELATION_DETAIL. Omit it for other modes.",
                 {"field": "relation_ref"},
             )
-        if (self.mode == "FIND_PATH") != (self.path_query is not None):
-            raise PydanticCustomError(
-                "evidence_topology_path_selector",
-                "Supply path_query for FIND_PATH. Omit it for other modes.",
-                {"field": "path_query"},
-            )
         if self.mode == "GET_NEIGHBORS" and not self.device:
             raise PydanticCustomError(
                 "evidence_topology_neighbor_selector",
                 "Supply device for GET_NEIGHBORS.",
                 {"field": "device"},
             )
-        if self.mode in {"FIND_PATH", "GET_RELATION_DETAIL", "GET_NODE"} and (self.device or self.relation_type):
+        if self.mode in {"GET_RELATION_DETAIL", "GET_NODE"} and (self.device or self.relation_type):
             raise PydanticCustomError(
                 "evidence_topology_exclusive_selector",
-                "For FIND_PATH or GET_RELATION_DETAIL, use its selector and omit extra filters.",
-                {"field": "mode"},
-            )
-        if self.mode == "FIND_PATH" and self.cursor:
-            raise PydanticCustomError(
-                "evidence_topology_path_scope",
-                "FIND_PATH searches current structural relationships. Omit cursor.",
+                "For GET_NODE or GET_RELATION_DETAIL, use its selector and omit extra filters.",
                 {"field": "mode"},
             )
         if self.mode in {"LIST_DEVICES", "FIND_ADDRESS"} and self.relation_type:

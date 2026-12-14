@@ -21,8 +21,6 @@ from anthill.topology.relations import (
     RelationInput,
     RelationOrigin,
     RouteNextHopRef,
-    RouteObservation,
-    SourcedRouteObservation,
     TopologyEdge,
     TopologyNode,
     TopologyObjectRef,
@@ -202,7 +200,6 @@ class TopologyPool(StrictModel):
                 raise ValueError("topology edge identity or endpoint mismatch")
             source, target = self.endpoints(edge)
             _check_endpoints(edge.relation_type, source, target)
-            self._check_binding(edge.relation_type, edge.source, edge.resolves)
             if edge.open_semantics is not None and (
                 OpenTopologyRelation.model_validate(edge.open_semantics.model_dump())
                 != edge.open_semantics
@@ -210,7 +207,6 @@ class TopologyPool(StrictModel):
                 raise ValueError("noncanonical open relationship")
             if self.edge_id(
                 edge.relation_type, edge.source, edge.target, open_semantics=edge.open_semantics,
-                resolves=edge.resolves,
             ) != key:
                 raise ValueError("topology edge key mismatch")
         for entity in (*self.nodes.values(), *self.edges.values()):
@@ -265,7 +261,7 @@ class TopologyPool(StrictModel):
 
     def edge_id(
         self, kind: TopologyRelationType, source: str, target: str | UnresolvedEndpoint, *,
-        open_semantics: OpenTopologyRelation | None = None, resolves: str | None = None,
+        open_semantics: OpenTopologyRelation | None = None,
     ) -> str:
         meaning, directed = _edge_identity(kind, open_semantics)
         if isinstance(target, UnresolvedEndpoint):
@@ -273,17 +269,7 @@ class TopologyPool(StrictModel):
                 raise ValueError("unresolved targets require a directed report")
             return topology_id("edge", self.case_id, meaning, source, object_fingerprint(target))
         endpoints = (source, target) if directed else sorted((source, target))
-        key = (*endpoints, resolves) if resolves else endpoints
-        return topology_id("edge", self.case_id, meaning, *key)
-
-    def _check_binding(self, kind: TopologyRelationType, source: str, resolves: str | None) -> None:
-        if kind is not NetworkRelationType.REFERENCE_BINDING:
-            if resolves is not None:
-                raise ValueError("only a binding can resolve a reported relation")
-            return
-        report = self.edges.get(resolves or "")
-        if report is None or not isinstance(report.target, UnresolvedEndpoint) or report.source != source:
-            raise ValueError("binding must refer to its original scoped report")
+        return topology_id("edge", self.case_id, meaning, *endpoints)
 
     def endpoints(self, edge: TopologyEdge) -> tuple[TopologyObjectRef, EndpointRef]:
         target = self.nodes[edge.target].object if isinstance(edge.target, str) else edge.target
@@ -306,18 +292,16 @@ class TopologyPool(StrictModel):
     def put_edge(
         self, kind: TopologyRelationType, source: str, target: str | UnresolvedEndpoint,
         material: TopologySource, *, open_semantics: OpenTopologyRelation | None = None,
-        resolves: str | None = None,
     ) -> TopologyEdge:
         if source not in self.nodes or (isinstance(target, str) and target not in self.nodes):
             raise ContractViolation("TOPOLOGY_ENDPOINT_UNAVAILABLE")
         endpoint = self.nodes[target].object if isinstance(target, str) else target
         _check_endpoints(kind, self.nodes[source].object, endpoint)
-        self._check_binding(kind, source, resolves)
         _, directed = _edge_identity(kind, open_semantics)
         if not directed:
             assert isinstance(target, str)
             source, target = sorted((source, target))
-        identity = self.edge_id(kind, source, target, open_semantics=open_semantics, resolves=resolves)
+        identity = self.edge_id(kind, source, target, open_semantics=open_semantics)
         edge = self.edges.get(identity)
         merge = _route_supports if isinstance(target, RouteNextHopRef) else _sources
         sources = merge(*edge.sources, material) if edge else (material,)
@@ -325,36 +309,11 @@ class TopologyPool(StrictModel):
             edge.model_copy(update={"sources": sources}) if edge
             else TopologyEdge(
                 id=identity, source=source, target=target, relation_type=kind,
-                open_semantics=open_semantics, sources=sources, resolves=resolves,
+                open_semantics=open_semantics, sources=sources,
             )
         )
         self.edges[identity] = updated
         return updated
-
-    def put_route_observation(
-        self, node_id: str, item: SourcedRouteObservation,
-    ) -> TopologyEdge:
-        """Commit scoped reported route sources to the canonical relation set."""
-        node = self.nodes[node_id]
-        target = RouteNextHopRef.model_validate({
-            **item.value.model_dump(), "kind": "RIB_NEXT_HOP",
-            "observer": node.object.identity["device"],
-        })
-        for material in item.sources:
-            edge = self.put_edge(NetworkRelationType.ROUTE_NEXT_HOP, node_id, target, material)
-        return edge
-
-    def route_observations(self, node_id: str) -> tuple[SourcedRouteObservation, ...]:
-        """Read reported route values and sources, without fabricating a FIB view."""
-        return tuple(
-            SourcedRouteObservation(
-                value=RouteObservation.model_validate(edge.target.model_dump(exclude={
-                    "kind", "observer",
-                })), sources=edge.sources,
-            )
-            for edge in self.edges.values()
-            if edge.source == node_id and isinstance(edge.target, RouteNextHopRef)
-        )
 
     def ingest(
         self, relations: Sequence[RelationInput], *,

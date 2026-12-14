@@ -46,7 +46,5 @@ async def test_real_capture_mixed_assertions_preserve_only_independent_facts(tmp
     with store.transaction(write=False) as tx:
         topology = tx.topology(result.case_id)
         assert any(edge.relation_type == "ROUTE_NEXT_HOP" for edge in topology.edges.values())
-        assert not any(edge.relation_type == "REFERENCE_BINDING"
-                       for edge in topology.edges.values())
         assert not any(node.object.identity.get("device") == "OTHER"
                        for node in topology.nodes.values())

@@ -213,9 +213,8 @@ def stage_structural_assertion(
     """Apply an item to a private draft using already-authorized source roots.
 
     Agent properties are namespaced separately from parser-owned attributes.
-    Canonical route/identity-binding edges remain the deterministic producers'
-    responsibility. Typed bindings need exact positive material. New Agent
-    writes retain AGENT_PROPOSED provenance.
+    Canonical route reports come from observations. Typed links need exact
+    positive material. New Agent writes retain AGENT_PROPOSED provenance.
     """
     if original.case_id != graph.case_id:
         raise ContractViolation("TOPOLOGY_CASE_MISMATCH")
@@ -303,9 +302,9 @@ def stage_structural_assertion(
     endpoints = tuple(located)
     label = item.relation
     kind = NetworkRelationType.__members__.get(label.upper()) if label else None
-    if kind in {NetworkRelationType.REFERENCE_BINDING, NetworkRelationType.ROUTE_NEXT_HOP}:
+    if kind is NetworkRelationType.ROUTE_NEXT_HOP:
         return _failure("UNSUPPORTED_REPRESENTATION", "STRUCTURAL_USE_OBSERVED_RELATION", "relation",
-                        "Use an existing observation-derived relation for identity binding or a scoped RIB route.")
+                        "Use an existing observation-derived relation for a scoped RIB route.")
     if kind is not None:
         assert right is not None
         try:

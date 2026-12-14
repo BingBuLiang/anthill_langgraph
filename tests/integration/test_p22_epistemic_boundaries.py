@@ -21,21 +21,6 @@ async def test_positive_local_observation_does_not_create_data_plane_paths(tmp_p
         if n == 2:
             [observation] = ctx["workbench"]["feedback"]
             assert observation["outcome"] == "EXECUTED", observation
-            start = {"object_type": "DEVICE", "identity": {"device": "EXAMPLE"}}
-            return [
-                (
-                    "query_topology",
-                    {"mode": "FIND_PATH", "path_query": {"kind": kind, "start": start}},
-                )
-                for kind in ("DATA_OBSERVED", "DATA_DERIVED")
-            ]
-        if n == 3:
-            feedback = ctx["workbench"]["feedback"]
-            assert len(feedback) == 2
-            for event in feedback:
-                assert event["outcome"] == "REJECTED"
-                assert event["detail"][0]["field_path"] == "path_query.kind"
-                assert event["detail"][0]["constraint"] == "enum"
         return [WAIT]
 
     await diagnose(store, monkeypatch, respond, environment=environment)

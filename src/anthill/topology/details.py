@@ -43,9 +43,7 @@ class TopologyEdgeDetail(StrictModel):
     target_object: EndpointRef
     reported_target: UnresolvedEndpoint | None = None
     resolution: Literal["UNRESOLVED", "RESOLVED", "AMBIGUOUS"] | None = None
-    basis: Literal["REPORTED", "DECLARED", "DERIVED"] | None = None
-    resolves: str | None = None
-    binding_refs: tuple[str, ...] = ()
+    basis: Literal["REPORTED", "DECLARED"] | None = None
     attributes: dict[str, JsonValue] = Field(default_factory=dict)
     attribute_sources: dict[str, tuple[TopologySource, ...]] = Field(default_factory=dict)
     sources: tuple[TopologySupport, ...]
