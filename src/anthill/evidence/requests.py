@@ -1,4 +1,4 @@
-from typing import Literal, Self
+from typing import Self
 
 from pydantic import Field, model_validator
 from pydantic_core import PydanticCustomError
@@ -21,7 +21,6 @@ def _validate_byte_range(byte_range: tuple[int, int] | None) -> None:
 class SearchEvidenceAction(StrictModel):
     """Find matching bounded windows in the Evidence Pool without reading a device."""
 
-    operation: Literal["search"] = "search"
     observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=4)
     stream: OutputStream | None = None
     query: str = Field(min_length=1, max_length=256, description="Search archived text for a literal term relevant to the current question.")
@@ -54,7 +53,6 @@ class ReadEvidenceAction(StrictModel):
                 "properties": {"line": {"type": "integer"}, "byte_range": {"type": "array"}}},
     }}
 
-    operation: Literal["restore"] = "restore"
     observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=1)
     stream: OutputStream | None = None
     byte_range: tuple[Offset, Offset] | None = Field(

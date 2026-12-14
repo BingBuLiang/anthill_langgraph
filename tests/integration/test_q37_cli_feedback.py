@@ -114,3 +114,59 @@ async def test_q37_catalog_and_batch_feedback_on_actual_native_wire(
     assert client.reads == [(CISCO, valid)] and len(wires) >= 8
     with store.transaction(write=False) as tx:
         assert sum(row["kind"] == "external_started" for row in tx.diagnosis_events(CASE)) == 1
+
+
+@pytest.mark.parametrize("workbench", [False, True])
+async def test_command_error_is_archived_and_reused_without_claiming_policy_output(
+    tmp_path, monkeypatch, workbench,
+):
+    from test_ca_a_structural_discovery import read, run_captures
+
+    command = "display security-policy"
+    capture = f"<EXAMPLE> {command}\n                   ^\nError:Incomplete command found at '^' position."
+    store = SQLiteDomainStore(tmp_path / "cli.db")
+    wires = []
+
+    def respond(ctx):
+        menu = {item["function"]["name"]: item["function"] for item in wires[-1]["tools"]}
+        assert "read_cli" in menu and "read_network" not in menu
+        for name in ("query_topology", "restore_evidence", "search_evidence", "recall"):
+            assert "operation" not in menu[name]["parameters"]["properties"]
+        assert "purpose" not in menu["load_skill"]["parameters"]["properties"]
+        if len(wires) == 1:
+            return [read(command)]
+        if len(wires) in (2, 3):
+            [item] = feedback_from_wire(ctx, wires[-1])
+            value = item["result"]
+            assert value["status"] == "SUCCEEDED"
+            assert value["cli_status"] == "COMMAND_ERROR"
+            assert value["raw_delivery"] == ("ATTACHED" if len(wires) == 2 else "ALREADY_VISIBLE")
+            assert sum(m.get("content", "").count("Incomplete command") for m in wires[-1]["messages"]
+                       if m.get("content")) == 1
+            if len(wires) == 2:
+                return [read(command)]
+        return [WAIT]
+
+    _, _, reads = await run_captures(
+        store, monkeypatch, respond, {"EXAMPLE": {command: capture}}, submitted=wires,
+        allow_model_raw_output=True, workbench_enabled=workbench,
+    )
+    assert reads == [("EXAMPLE", command)] and len(wires) >= 3
+    with store.transaction(write=False) as tx:
+        [obs] = tx.observations(CASE)
+        assert obs.payload["http_status"] == 200 and obs.payload["cli_status"] == "COMMAND_ERROR"
+        [raw] = obs.raw_output_refs
+        assert raw.captured_bytes == len(capture.encode()) and raw.capture_complete
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("", "EMPTY_OUTPUT"),
+    ("<EXAMPLE> display version\n", "EMPTY_OUTPUT"),
+    ("% Invalid input detected at '^' marker.", "COMMAND_ERROR"),
+    ("description Error:Incomplete command", "OUTPUT_PRESENT"),
+    ("!\nbanner login\nError:Incomplete command\nend", "OUTPUT_PRESENT"),
+])
+def test_cli_response_envelope(text, expected):
+    from anthill.network.errors import cli_output_status
+
+    assert cli_output_status("display version", text) == expected

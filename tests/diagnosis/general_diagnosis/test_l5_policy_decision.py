@@ -269,8 +269,9 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
         == f"{DEVICE};{DESTINATION};import-policy"
     )
     assert result.proposal.anchors[0].evidence_ref == entry.evidence_id
-    _, duplicate = admit(payload | {"selected": payload["selected"] * 2})
-    assert any(row["code"] == "DUPLICATE_SELECTED_HYPOTHESIS" for row in duplicate["errors"])
+    with pytest.raises(ValidationError) as duplicate:
+        admit(payload | {"selected": payload["selected"] * 2})
+    assert duplicate.value.errors()[0]["loc"] == ("selected",)
 
     different_source = anchor.model_copy(update={"evidence": binding.evidence_id})
     selected = {

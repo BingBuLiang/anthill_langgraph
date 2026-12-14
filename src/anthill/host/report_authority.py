@@ -316,14 +316,19 @@ def current_evaluations(tx, case_id, actor, state, *, topology_version=lambda re
     return active
 
 
-def require_selected_evaluations(target, refs, *, current, delivered, finish_pins):
-    if any(ref not in finish_pins or ref not in delivered for ref in refs):
-        raise ContractViolation("RCA_EVALUATION_NOT_CITED_OR_DELIVERED")
-    candidates = [current.get(ref) for ref in refs]
-    if any(item is None for item in candidates):
-        raise ContractViolation("RCA_EVALUATION_NOT_APPLICABLE")
-    if any(item["target_ref"] != target for item in candidates):
-        raise ContractViolation("RCA_EVALUATION_TARGET_MISMATCH")
+def require_selected_evaluations(target, refs, field, *, current, delivered):
+    for i, ref in enumerate(refs):
+        if ref not in delivered:
+            raise ReferenceIssue(
+                "RCA", "EVALUATION_NOT_CITED_OR_DELIVERED", f"{field}[{i}]", "",
+                guidance="Use an applicable independent evaluation delivered through REPORT.",
+            )
+        if current[ref]["target_ref"] != target:
+            raise ReferenceIssue(
+                "RCA", "EVALUATION_TARGET_MISMATCH", f"{field}[{i}]", "",
+                guidance="Cite an evaluation for the selected exact mechanism version.",
+            )
+    candidates = [current[ref] for ref in refs]
     if any(
         item["target_ref"] == target and item["verdict"] == "REFUTED" for item in current.values()
     ):

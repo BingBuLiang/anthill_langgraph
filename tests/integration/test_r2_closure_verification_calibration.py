@@ -54,11 +54,7 @@ async def test_claim_evaluation_is_valid_report_but_cannot_support_a_different_h
                 assert event["message"]["references"] == [refs["evaluation"]]
                 return [proposal(refs["hypothesis"], [refs["evaluation"]])]
             if n == 5:
-                [candidate] = feedback
-                return [("finish", {
-                    "content": "Attempt to use the local Claim evaluation for the mechanism.",
-                    "references": [candidate["result"], refs["evaluation"]],
-                }), WAIT]
+                assert feedback[0]["reason_code"] == "RCA_EVALUATION_TARGET_MISMATCH"
             return [WAIT]
 
         assert role == HVA and context["inbound"]
@@ -97,6 +93,6 @@ async def test_claim_evaluation_is_valid_report_but_cannot_support_a_different_h
         assert evaluation["evaluation"]["verdict"] == verdict
         owner, _ = tx.execution(CASE)
         assert evaluation_delivered(tx, CASE, owner, evaluation["ref"])
-        [finish] = [e for e in events if e["kind"] == "action" and e["name"] == "finish"]
+        [finish] = [e for e in events if e["kind"] == "action" and e["name"] == "propose_result"]
         assert finish["outcome"] == "REJECTED"
         assert tx.get(CASE).diagnosis_result is None

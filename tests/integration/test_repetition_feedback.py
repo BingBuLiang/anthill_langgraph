@@ -32,7 +32,7 @@ def test_role_advice_and_invocation_boundary(role, owner, inbound, hint):
     basis = {"case": 1, "topology": "v1", "repetition": "task-evidence-v1"}
     old = exchange("a", "restore_evidence", {"observation_ids": ["obs:x"], "before": 0},
                    result={"text": "resident text", "material_ref": "span:x", "start_byte": 0, "end_byte": 13})
-    visible = [exchange(turn, "restore_evidence", {"operation": "restore", "observation_ids": ["obs:x"],
+    visible = [exchange(turn, "restore_evidence", {"observation_ids": ["obs:x"],
                                                  "stream": "stdout"},
                         result={"status": "ALREADY_VISIBLE", "material_ref": "span:x",
                                 "start_byte": 0, "end_byte": 13})

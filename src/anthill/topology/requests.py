@@ -9,7 +9,6 @@ from anthill.topology.paths import PathQuery
 
 class QueryTopologyAction(StrictModel):
     """Look up committed or reported structural knowledge within the current scope."""
-    operation: Literal["query_topology"] = "query_topology"
     mode: Literal[
         "LIST_DEVICES", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES",
         "FIND_PATH", "GET_RELATION_DETAIL", "GET_NODE", "FIND_ADDRESS",

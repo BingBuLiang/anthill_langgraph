@@ -254,6 +254,10 @@ async def diagnose(
 )
 async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "causal.db")
+    preflight = scenario in {
+        "partial", "partial_sum", "refuted", "conflict", "undetermined", "provisional",
+        "stale", "wrong_target", "uncovered_second", "undelivered", "cancelled",
+    }
     counts = Counter()
     targets, refs = [], []
     partial = scenario in {"partial", "partial_sum"}
@@ -354,6 +358,14 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
             if scenario == "stale":
                 n -= 1
             if n == 4 and scenario not in {"not_independent", "unauthorized"}:
+                if scenario in {"undelivered", "cancelled"}:
+                    assert feedback[0]["reason_code"] == "RCA_EVALUATION_NOT_CITED_OR_DELIVERED"
+                    if scenario == "undelivered":
+                        assert ctx["outbound"], "Rejected proposal must preserve open requests"
+                    return [WAIT]
+                if preflight:
+                    assert feedback[0]["outcome"] == "REJECTED", feedback
+                    return [WAIT]
                 assert feedback[0]["outcome"] == "EXECUTED", feedback
                 if scenario == "invalidated":
                     with store.transaction() as tx:
@@ -373,10 +385,8 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
                     ),
                     WAIT,
                 ]
-            if n == 5 and scenario not in {"not_independent", "unauthorized"}:
+            if n == 5 and not preflight and scenario not in {"not_independent", "unauthorized"}:
                 assert feedback[0]["outcome"] == "REJECTED", feedback
-                if scenario == "undelivered":
-                    assert ctx["outbound"], "Rejected FINISH did not preserve the open request"
             return [WAIT]
 
         if scenario == "cancelled" and n == 4:
@@ -463,7 +473,10 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
                 evaluation_delivered(tx, CASE, root, ref) == (scenario not in {"undelivered", "cancelled"})
                 for ref in refs
             )
-            [finish] = [e for e in actions if e["name"] == "finish"]
+            if preflight:
+                assert not any(e["kind"] == "result_proposed" for e in log)
+                assert not any(e["name"] == "finish" for e in actions)
+            [finish] = [e for e in actions if e["name"] == ("propose_result" if preflight else "finish")]
             assert finish["outcome"] == (
                 "ACCEPTED" if scenario in {"full", "missing"} else "REJECTED"
             ), finish

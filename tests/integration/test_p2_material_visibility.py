@@ -280,3 +280,63 @@ async def test_interface_only_catalog_limits_read_and_restore(tmp_path, monkeypa
         [obs] = tx.observations(CASE)
         assert obs.request.args["command"] == scoped
         assert outside not in str(tx.evidence(CASE, include_invalid=True))
+
+
+@pytest.mark.parametrize("workbench", [False, True])
+async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path, monkeypatch, workbench):
+    from test_runtime_evaluation import GDA, feedback_from_wire
+    from test_runtime_p2a import finish
+    from anthill.case.records import CaseStatus
+
+    replay = Replay()
+    store = SQLiteDomainStore(tmp_path / "handoff.db")
+    calls, turns, source = [], Counter(), {}
+    scoping = "diagnosis.scoping"
+
+    def draft():
+        return "propose_result", {
+            "kind": "PARTIAL", "summary": "The fixture reports 41 records.",
+            "basis": [source["material_ref"]], "unresolved": ["The cause remains unknown."],
+        }
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        feedback = feedback_from_wire(ctx, calls[-1])
+        if role == scoping:
+            if n == 1:
+                return [READ]
+            source.update(feedback[0]["result"])
+            return [("handoff", {
+                "receiver": GDA, "content": "Investigate the observed count.",
+                "references": [source["material_ref"]],
+            })]
+        assert role == GDA
+        if n == 1:
+            [event] = ctx["events"]
+            assert event["source_only_refs"] == [source["material_ref"]]
+            assert MARKER not in json.dumps(calls[-1])
+            return [draft()]
+        if n == 2:
+            [denial] = feedback
+            assert denial["reason_code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED"
+            assert denial["detail"][0]["field_path"] == "basis[0]"
+            assert "propose_result" in denial["detail"][0]["next_step"]
+            with store.transaction(write=False) as tx:
+                assert not any(e["kind"] == "result_proposed" for e in tx.diagnosis_events(CASE))
+                assert source["material_ref"] not in material_delivered(tx, CASE, GDA)
+            return [("restore_evidence", {"observation_ids": [source["observation_id"]]})]
+        if n == 3:
+            assert MARKER in json.dumps(calls[-1])
+            return [draft()]
+        assert n == 4 and feedback[0]["outcome"] == "EXECUTED"
+        return [finish(feedback)]
+
+    result, _ = await diagnose(
+        store, monkeypatch, respond, root=scoping, submitted=calls,
+        environment=replay.environment(), host_policy=READ_POLICY,
+        capabilities=CapabilityRegistry(()), allow_model_raw_output=True, workbench_enabled=workbench,
+    )
+    assert result.status == CaseStatus.COMPLETED and replay.reads == 1
+    assert result.diagnosis_result.diagnostic_decision == "partial"

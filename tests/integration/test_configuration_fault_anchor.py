@@ -90,6 +90,7 @@ async def runtime_anchor(
     complete=True,
     alter=None,
     windows=None,
+    precheck_error=None,
     transition=None,
     correct=None,
 ):
@@ -185,7 +186,7 @@ async def runtime_anchor(
                 ),
                 runtime.WAIT,
             ]
-        if n == 3 or n == 5 and correct is not None:
+        if n == 3 or n == 4 and correct is not None:
             assert spans and refs["evaluation"]
             anchor = {
                 "device": "EXAMPLE",
@@ -196,6 +197,8 @@ async def runtime_anchor(
                 "evidence": spans[0],
                 "expected_spec": {"match": "EXACT_ENTRY", "tokens": ["vlan", "120"]},
             }
+            if n == 4:
+                assert feedback[0]["outcome"] == "REJECTED"
             anchor.update((alter if n == 3 else correct) or {})
             return [
                 (
@@ -215,7 +218,14 @@ async def runtime_anchor(
                     },
                 )
             ]
-        if n == 4 or n == 6 and correct is not None:
+        if n == 4 and precheck_error:
+            assert feedback[0]["reason_code"] == precheck_error
+            assert feedback[0]["detail"][0]["field_path"] == "selected[0].anchors[0].evidence"
+            return [runtime.WAIT]
+        if n == 4 or n == 5 and correct is not None:
+            if feedback[0]["outcome"] == "REJECTED":
+                assert not transition
+                return [runtime.WAIT]
             assert feedback[0]["outcome"] == "EXECUTED", feedback
             if transition and n == 4:
                 with store.transaction() as tx:
@@ -241,6 +251,10 @@ async def runtime_anchor(
         )
         assert tx.get(runtime.CASE).diagnosis_result == result.diagnosis_result
         outcomes = [e for e in log if e["kind"] == "action" and e["name"] == "finish"]
+    rejected = [e for e in log if e.get("name") == "propose_result" and e["outcome"] == "REJECTED"]
+    if rejected and correct is None:
+        assert not outcomes and not any(e["kind"] == "result_proposed" for e in log)
+    outcomes = rejected + outcomes
     assert len(wires) >= 7
     return result, outcomes, spans
 
@@ -433,6 +447,7 @@ async def test_native_configuration_anchor(
         command=command,
         complete=complete,
         windows=windows,
+        precheck_error=error if error == "DIAGNOSIS_BASIS_NOT_DELIVERED" else None,
     )
     if error:
         assert outcome["reason_code"] == error

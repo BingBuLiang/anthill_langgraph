@@ -18,6 +18,7 @@ from anthill.ctbench.client import CTBenchClient
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
+from anthill.network.errors import cli_output_status
 from anthill.network.containerlab import LabSnapshot
 from anthill.network.output_session import OutputSession
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
@@ -182,6 +183,7 @@ class CTBenchSession:
             ) and isinstance(body.get("result"), str):
                 if reply.status == 200 and body.get("status") == "success":
                     text = body["result"]
+                    payload["cli_status"] = cli_output_status(command, text)
                 elif reply.status == 422:
                     error = (
                         "CTBENCH_CAPTURE_MISSING" if body.get("reason") else "CTBENCH_CLI_ERROR"
@@ -232,7 +234,7 @@ class CTBenchSession:
             "TIMEOUT": ObservationStatus.TIMED_OUT,
             "PERMISSION_DENIED": ObservationStatus.PERMISSION_DENIED,
         }.get(error, ObservationStatus.FAILED)
-        if status is ObservationStatus.SUCCEEDED and command in {
+        if payload.get("cli_status") == "OUTPUT_PRESENT" and command in {
             CONFIG_CAPTURE, "show running-config",
         }:
             payload["command_family"] = STATIC_REPLAY_CONFIGURATION
@@ -240,6 +242,7 @@ class CTBenchSession:
         if (
             status is ObservationStatus.SUCCEEDED and archive_status == "AVAILABLE"
             and text is not None and payload["platform"] == PLATFORM
+            and payload.get("cli_status") == "OUTPUT_PRESENT"
         ):
             if facts := parse_vrp_topology(request.device, command, data):
                 payload[VRP_TOPOLOGY_FACT] = [fact.model_dump(mode="json") for fact in facts]

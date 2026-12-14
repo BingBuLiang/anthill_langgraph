@@ -58,6 +58,9 @@ async def test_persistent_hva_cannot_handoff_or_erase_valid_refutation(
                 return [proposal(refs["target"], [refs["current"]])]
             if n == 4:
                 [draft] = feedback
+                if earlier_verdict == "REFUTED":
+                    assert draft["outcome"] == "REJECTED"
+                    return [WAIT]
                 return [("finish", {
                     "content": "Decide on the entire mechanism.",
                     "references": [draft["result"], refs["current"]],
@@ -98,7 +101,7 @@ async def test_persistent_hva_cannot_handoff_or_erase_valid_refutation(
         assert tx.message(CASE, refs["request"])["receiver"] == refs["original"]
         assert evaluation_delivered(tx, CASE, owner, refs["current"])
         assert not evaluation_delivered(tx, CASE, owner, refs["former"])
-        [finish] = [e for e in events if e["kind"] == "action" and e["name"] == "finish"]
+        [finish] = [e for e in events if e["kind"] == "action" and e["name"] == ("finish" if accepted else "propose_result")]
         assert finish["outcome"] == ("ACCEPTED" if accepted else "REJECTED")
         if not accepted:
             assert finish["reason_code"] == "RCA_CONTESTED_MECHANISM"

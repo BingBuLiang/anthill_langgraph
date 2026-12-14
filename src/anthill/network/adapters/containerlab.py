@@ -65,6 +65,7 @@ from anthill.network.frr import (
     compile_read,
 )
 from anthill.network.route_projection import exact_loc_rib_stdout
+from anthill.network.errors import cli_output_status
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 
 _EXCERPT_BYTES = 4096
@@ -211,6 +212,10 @@ class ContainerlabReadGateway:
             "safety_policy_version": decision.policy_version,
             "admission_decision": "ADMITTED",
         }
+        if capture.status == "SUCCESS" and not capture.truncated:
+            payload["cli_status"] = cli_output_status(
+                decision.normalized_command, capture.stdout.decode("utf-8", errors="replace"),
+            )
         return self._capture_record(request, capture, payload, started)
 
     def _capture_record(

@@ -42,17 +42,16 @@ class CliReadProposal(StrictModel):
 
 
 class SkillLoadProposal(StrictModel):
-    """Model-facing Skill discovery or loading proposal (Stage K1-K3)."""
+    """Model-facing Skill discovery or loading proposal."""
 
     skill_id: Text | None = None
     section: Text | None = None
     query: Text | None = None
-    purpose: Text | None = None
 
     @model_validator(mode="after")
     def _require_target(self) -> "SkillLoadProposal":
-        if self.skill_id is None and self.query is None:
+        if (self.skill_id is None) == (self.query is None) or (self.query and self.section):
             raise PydanticCustomError(
-                "diagnosis_skill_target_required", "SkillLoadProposal requires skill_id or query",
+                "diagnosis_skill_target_required", "Use query alone for discovery, or skill_id with an optional section",
             )
         return self

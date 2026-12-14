@@ -30,8 +30,11 @@ async def test_claimed_anchor_identity_does_not_authorize_its_source(
     tmp_path, monkeypatch, alter, reason
 ):
     store = SQLiteDomainStore(tmp_path / "authority.db")
-    result, [finish], _ = await runtime_anchor(store, monkeypatch, alter=alter)
-    assert finish["reason_code"] == reason
+    result, [denial], _ = await runtime_anchor(
+        store, monkeypatch, alter=alter,
+        precheck_error=reason if "evidence" in alter else None,
+    )
+    assert denial["reason_code"] == reason
     assert result.status == CaseStatus.STOPPED and result.diagnosis_result is None
 
 

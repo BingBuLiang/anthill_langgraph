@@ -35,6 +35,8 @@ async def test_actual_native_validation_feedback_and_parser_reuse(tmp_path, monk
     rejected, accepted = records(store, "assert_structure")
     assert rejected["outcome"] == "REJECTED" and rejected["reason_code"] == "INVALID_ACTION"
     assert rejected.get("result") is None
+    assert [d["field_path"] for d in rejected["detail"]] == ["assertions"]
+    assert "removals" not in str(rejected["detail"])
     assert accepted["ordinal"] == 1
     assert accepted["result"]["assertions"][0]["outcome"] == "WRITTEN"
     assert len(graph(store).nodes) == 1
@@ -150,7 +152,7 @@ async def test_q1_vrrp_replay_schema_and_cited_typed_relation(tmp_path, monkeypa
         question=f"Destination 192.0.2.10 is unreachable from {device}.",
     )
     invalid, repeated, wrong, corrected = (row["result"] for row in records(store, "assert_structure"))
-    assert invalid["assertions"][0]["field_path"] == "relation"
+    assert invalid["assertions"][0]["field_path"] == "assertions[0].relation"
     assert "lowercase" in invalid["assertions"][0]["detail"] and "retry_guidance" not in invalid
     assert "Do not resubmit it as-is" in repeated["retry_guidance"] and "HANDOFF or REPORT" in repeated["retry_guidance"]
     assert wrong["assertions"][0]["code"] == "STRUCTURAL_RELATION_ENDPOINTS"
@@ -165,3 +167,30 @@ async def test_q1_vrrp_replay_schema_and_cited_typed_relation(tmp_path, monkeypa
     assert result.nodes[edge.target].object.identity["name"] == "Vlanif120"
     [source] = edge.sources
     assert source.origin == "AGENT_PROPOSED" and source.refs == (pin,)
+
+
+async def test_vrrp_locator_reports_the_failed_endpoint(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "locator.db")
+    turns = 0
+
+    def respond(ctx):
+        nonlocal turns
+        turns += 1
+        if turns == 1:
+            return [restore(archive_raw(store))]
+        if turns == 2:
+            pin = ctx["workbench"]["feedback"][0]["result"]["material_ref"]
+            return [assert_items(
+                item(pin, "EXAMPLE:Vlanif110:VRID5", relation="vrrp_instance_on_interface",
+                     target="DEVICE interface Vlanif110"),
+                item(pin, "DEVICE EXAMPLE interface Vlanif110"),
+            )]
+        return [WAIT]
+
+    await structural_case(store, monkeypatch, respond)
+    [batch] = records(store, "assert_structure")
+    first, second = batch["result"]["assertions"]
+    assert first["field_path"] == "assertions[0].target"
+    assert first["code"] == "STRUCTURAL_TARGET_UNRESOLVED"
+    assert second["field_path"] == "assertions[1].subject"
+    assert "without a DEVICE prefix" in second["detail"]

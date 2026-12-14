@@ -19,6 +19,11 @@ def material_delivered(tx, case_id, actor):
     }
 
 
+def source_only_refs(pins, received):
+    """Only annotate already visible citations. This confers no authority or receipt."""
+    return [pin for pin in pins if pin.startswith(("ev:", "span:")) and pin not in received]
+
+
 def delivered_messages(tx, case_id, actor):
     """Actual recipient confirmations paired with the pins visible on that exact delivery."""
     inbox = dict(tx.confirmed(case_id, actor))
@@ -88,9 +93,6 @@ def repetition_feedback(history, basis, previous_basis, *, role, is_owner, has_r
             if name in {"read_cli", "read_network"}:
                 args = {key: value for key, value in args.items() if key not in {"purpose", "refresh_reason"}}
             if name in {"restore_evidence", "search_evidence", "query_topology", "recall"}:
-                default_operation = {"restore_evidence": "restore", "search_evidence": "search"}.get(name, name)
-                if args.get("operation") == default_operation:
-                    args.pop("operation")  # The selected tool already fixes this value.
                 args = {key: value for key, value in args.items() if value is not None}
                 if name in {"restore_evidence", "search_evidence"} and args.get("stream") == "stdout":
                     args.pop("stream")
@@ -192,7 +194,9 @@ def repetition_feedback(history, basis, previous_basis, *, role, is_owner, has_r
         "inspect_evidence": "Use the existing fact; if a different fact is needed, select its exact evidence reference.",
         "query_topology": "Change the query or gather a different authorized observation. An empty result is not proof of absence.",
     }.get(key[0], "Use the existing result, change the input or source, or pursue a different action.")
-    if key[0] == "finish" and event.get("reason_code") == "CTBENCH_ANSWER_FIELDS":
+    if key[0] in {"finish", "propose_result"} and event.get("detail") and event["detail"][0].get("next_step"):
+        advice = event["detail"][0]["next_step"]
+    elif key[0] == "finish" and event.get("reason_code") == "CTBENCH_ANSWER_FIELDS":
         advice = ("Correct the indicated anchor field with propose_result and cite the new Result. "
                   "Repeating FINISH or editing only its content does not change the anchor.")
     elif key[0] in PARAMETERS:
@@ -250,6 +254,9 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
         and all(isinstance(ref, str) and ref in context["workbench"].get("material_refs", ())
                 for ref in materials)
     ):
+        return False
+    notices = {item["result_ref"] for item in context["workbench"].get("diagnostic_coverage", ())}
+    if any(pin.startswith("result:") and pin not in notices for pin in materials):
         return False
     receipts = set(confirmed)
     tx.confirm(case_id, actor, turn, receipts)

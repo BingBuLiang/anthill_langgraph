@@ -6,7 +6,7 @@ from json import dumps
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.decision_basis import evidence_version
 from anthill.evidence.epochs import current_epochs
-from anthill.host.history import delivered_requests, repetition_feedback
+from anthill.host.history import delivered_requests, material_delivered, repetition_feedback, source_only_refs
 
 
 def load_context(tx, case_id, actor, roles, authorize, resolve, project):
@@ -57,6 +57,14 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
         "backlog": len(pending) - len(batch),
         "workbench": project(tx, case_id, actor, history) if project else {},
     }
+    # Mark visible provenance on this wire without changing the authoritative message.
+    if events:
+        received = material_delivered(tx, case_id, actor) | set(context["workbench"].get("material_refs", ()))
+        for item in events:
+            if message := item.get("message"):
+                indirect = source_only_refs(message["references"], received)
+                if indirect:
+                    item["source_only_refs"] = indirect
     if actor == owner:
         context["task"] = task.question
     if source := context["workbench"].get("source_revision"):

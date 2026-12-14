@@ -12,11 +12,12 @@ from anthill.agents.cognition import ProposeHypotheses, ReviseHypothesis, Submit
 from anthill.agents.general_diagnosis.terminal import TerminalAction
 from anthill.agents.inspection import RecallEvidenceAction
 from anthill.agents.reads import CliReadProposal, DiagnosisReadProposal, ListCommands, SkillLoadProposal
-from anthill.case.decision import candidate_for, propose_result
+from anthill.case.decision import candidate_for
+from anthill.case.results import propose_result
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.capture import capture_within_projection
 from anthill.host.budget import reservation_key
-from anthill.host.history import delivered_messages, delivered_requests, material_delivered, previous_structural_rejections, raw_span_visible
+from anthill.host.history import delivered_messages, delivered_requests, material_delivered, previous_structural_rejections, raw_span_visible, source_only_refs
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.excerpts import EvidenceSpan
 from anthill.evidence.interpreter import ObservationInterpreter
@@ -72,7 +73,7 @@ from anthill.topology.structural_assertions import (
 from anthill.topology.removals import stage_topology_removals
 from anthill.topology.updates import (
     DirectedRemovals, MAX_STRUCTURAL_RESULT_BYTES,
-    ScopingStructuralAssertions,
+    StructuralChange,
     StructuralAssertionArguments,
     structural_schema_feedback, validate_structural_assertion,
 )
@@ -206,7 +207,18 @@ def runtime_hooks(
         return pin if pin in material_delivered(tx, case_id, actor) else None
 
     def authorize(tx, case_id, actor, op, target):
-        if op == "menu" and target == "list_commands":
+        if op in {"menu", "dispatch"}:
+            if target in {"read_network", "read_cli"}:
+                task = tx.get(case_id).task
+                allowed = task.allowed_operations - task.denied_operations
+                return READ_CLI in allowed if target == "read_cli" else bool(allowed - {READ_CLI})
+            if target in {"restore_evidence", "search_evidence"}:
+                if not allow_model_raw_output or store is None:
+                    if op == "dispatch":
+                        raise PermissionDenied("ARCHIVE_TEXT_DISABLED")
+                    return False
+            if target != "list_commands" or op == "dispatch":
+                return True
             task = tx.get(case_id).task
             if (not command_catalog or not read_gateway or READ_CLI not in task.allowed_operations
                     or READ_CLI in task.denied_operations):
@@ -234,7 +246,7 @@ def runtime_hooks(
             return False
         if op in {"receive", "accept_handoff"}:
             return target in tx.instances(case_id)
-        return op in {"dispatch", "finish"}
+        return op == "finish"
 
     def snapshot(tx, case_id):
         return topology_snapshot(tx, case_id, store, epochs, capabilities, allow_model_raw_output)
@@ -395,8 +407,23 @@ def runtime_hooks(
                             if "version_ref" in row and row["version_ref"] == topology_pins.get(row.get("id")))
             if event["name"] in {"propose_hypotheses", "revise_hypothesis", "submit_claims"} and isinstance(result, dict):
                 refs.update(pin for key in ("claims", "hypotheses") for pin in result.get(key, ()))
+        # Source citations explain provenance. Seeing one in the graph or an evaluation
+        # does not grant a new receipt for its underlying text.
+        received = material_delivered(tx, case_id, actor) | refs
+        for evaluation in output["evaluations"]:
+            indirect = source_only_refs(evaluation["references"], received)
+            if indirect:
+                evaluation["source_only_refs"] = indirect
+        for node in output.get("cognition", {}).get("nodes", ()):
+            if node.get("kind") == "evidence" and node.get("ref") not in received:
+                node["source_only"] = True
         output["material_refs"] = sorted(refs)
         return output
+
+    def submit_result(tx, case_id, actor, action):
+        return propose_result(
+            tx, case_id, actor, action, topology_basis=lambda _: snapshot(tx, case_id)[3].citation_basis(),
+        )
 
     def write_cognition(tx, case_id, actor, proposal):
         _require_current_basis(tx, case_id, actor)
@@ -476,7 +503,11 @@ def runtime_hooks(
         return {**result, "_selection_version": topology_version(selection.citation_basis())}
     def cli_stdout(tx, case_id, actor, observation, result):
         """Publish an authorized first stdout window using the existing span contract."""
-        if not allow_model_raw_output or store is None or observation.operation != READ_CLI:
+        if observation.operation != READ_CLI:
+            return result
+        if cli_status := observation.payload.get("cli_status"):
+            result = {**result, "cli_status": cli_status}
+        if not allow_model_raw_output or store is None:
             return result
         result = {key: value for key, value in result.items() if key != "archived_stdout"}
         case = tx.get(case_id)
@@ -1121,6 +1152,9 @@ def runtime_hooks(
                 results.append(structural_schema_feedback(exc, proposal))
             else:
                 results.append(evaluate(item, index))
+            row = results[-1]
+            if field := row.get("field_path"):
+                row["field_path"] = f"assertions[{index}]" + ("" if field == "assertion" else f".{field}")
         written = sum(row["outcome"] in {"WRITTEN", "ALREADY_EXISTS"} for row in results)
         status = "COMPLETED" if written == len(results) else "PARTIAL" if written else "REJECTED"
         result = {"status": status, "assertions": results}
@@ -1187,17 +1221,17 @@ def runtime_hooks(
             "Bind it to request_id and cite the returned evaluation_ref in the REPORT for that request.",
         )),
         ("propose_result", _tool(
-            "propose_result", TerminalAction, propose_result,
-            "Propose a complete or partial diagnosis or abstention. This does not finish the case. "
+            "propose_result", TerminalAction, submit_result,
+            "Submit one supported RCA per CONCLUDE or an explicit PARTIAL or ABSTAIN. Cite delivered sources. Saving returns a Result ID and does not close the Case. "
             "Review coverage feedback on the next model input before calling FINISH on a new decision.",
         )),
         ("assert_structure", _tool(
-            "assert_structure", ScopingStructuralAssertions | DirectedRemovals, assert_structure,
+            "assert_structure", StructuralChange, assert_structure,
             "Add missing structure supported by delivered sources. Name a device, visible node or network "
             "object and cite its basis_refs. For a link use lowercase relation and an explicit target. "
-            "Example: 'DEVICE interface Vlanif100 vrrp 6 ipv4' -> 'DEVICE interface Vlanif100' "
-            "with vrrp_instance_on_interface and a current delivered observation of that binding. "
-            "Submit properties on their owning object separately.",
+            "Use the exact name from readable_devices. For an interface append the word interface and its observed name. "
+            "For a VRRP instance also append vrrp, the observed group number and address family, separated by spaces. "
+            "Submit up to four assertions or use removals alone to retract supported items.",
             menu_model=StructuralAssertionArguments,
         )),
         ("load_skill", _tool(
@@ -1210,7 +1244,7 @@ def runtime_hooks(
         )),
         ("recall", _tool(
             "recall", RecallEvidenceAction, recall,
-            "Revisit an authorized record or earlier interaction without reading a device.",
+            "Revisit an authorized record. Interaction returns action summaries by turn ID, not REQUEST contents.",
         )),
         ("search_evidence", _tool(
             "search_evidence", SearchEvidenceAction, search_archive,
@@ -1223,7 +1257,7 @@ def runtime_hooks(
         )),
         ("read_cli", _tool(
             "read_cli", CliReadProposal, prepare_read,
-            "Run an authorized read-only CLI command. The result may include the first text window.", external=True,
+            "Read authorized CLI output. status describes collection. cli_status COMMAND_ERROR or EMPTY_OUTPUT leaves the requested state unknown. OUTPUT_PRESENT only means text is available.", external=True,
         )),
     ])
     return {"tools": tools, "authorize": authorize, "resolve": resolve, "project": project}
@@ -1302,7 +1336,7 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
         windows = context["workbench"].get("evidence_working_set", ())
         restored = [row for row in context["workbench"].get("feedback", ())
                     if row["name"] in {"restore_evidence", "read_cli"} and "text" in row.get("result", {})]
-        diagnostic_keys = {"diagnostic_hypotheses", "current_result_ref", "diagnostic_coverage"}
+        diagnostic_keys = {"diagnostic_hypotheses", "current_result_ref", "diagnostic_coverage", "submitted_results"}
         diagnostic = {key: context["workbench"][key] for key in diagnostic_keys if key in context["workbench"]}
         if topology_pins or sent_evaluations or catalogs or history or queries or restored or windows or diagnostic:
             current = project(tx, case_id, actor, tx.history(case_id, actor)) if project else {}

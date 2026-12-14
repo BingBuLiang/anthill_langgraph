@@ -78,21 +78,14 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
                         tx.mark_evidence_invalid(CASE, SECOND, "Source withdrawn")
                 if conflict:
                     return [proposal(subjects[0], [reports[1]])]
-                name, args = proposal(subjects[0], [reports[0]], second=subjects[1])
-                args["selected"][1]["evaluations"] = [reports[1]]
-                if mode == "swap":
-                    args["selected"][1]["evaluations"] = [reports[0]]
-                    args["selected"][0]["evaluations"] = [reports[1]]
+                checks = reports[::-1] if mode == "swap" else reports
+                calls = [proposal(target, [review]) for target, review in zip(subjects, checks, strict=True)]
                 if mode == "unexplained":
-                    args["explained_symptoms"] = [
-                        {
-                            "symptom": "symptom-1",
-                            "explanation": "Only one factor.",
-                            "hypotheses": subjects[:1],
-                        },
-                    ]
-                return [(name, args)]
+                    calls[1][1]["explained_symptoms"][0]["hypotheses"] = subjects[:1]
+                return calls
             if n == 5:
+                if any(item["outcome"] == "REJECTED" for item in feedback):
+                    return [WAIT]
                 assert feedback[-1]["outcome"] == "EXECUTED", feedback
                 if mode == "late_recipient_denial":
                     with store.transaction() as tx:
@@ -103,7 +96,7 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
                         "finish",
                         {
                             "content": "Complete explanation.",
-                            "references": [feedback[-1]["result"], *adopted],
+                            "references": [*(item["result"] for item in feedback), *adopted],
                         },
                     )
                 ]
@@ -206,7 +199,9 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
         assert evaluation_delivered(tx, CASE, owner, reports[0]) == (mode != "recipient_denied")
         assert evaluation_delivered(tx, CASE, owner, reports[1])
         assert not tx.relations(CASE)
-        [finish] = [e for e in log if e["kind"] == "action" and e["name"] == "finish"]
+        [finish, *_] = [e for e in log if e["kind"] == "action" and (
+            e["name"] == "finish" or e["name"] == "propose_result" and e["outcome"] == "REJECTED"
+        )]
         assert tx.get(CASE).status == result.status
     restored = recover_diagnosis_trace(store, CASE)
     assert restored["checkpoint_status"] == "COMPLETE"

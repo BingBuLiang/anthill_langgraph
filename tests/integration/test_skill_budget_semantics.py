@@ -8,7 +8,7 @@ from anthill.host.resources import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.capabilities import CapabilityRegistry
 
-SKILL = ("load_skill", {"skill_id": "diagnostic.ospf", "purpose": "Review a general mechanism."})
+SKILL = ("load_skill", {"skill_id": "diagnostic.ospf"})
 
 
 @pytest.mark.parametrize("stage", ("before", "after", "never"))

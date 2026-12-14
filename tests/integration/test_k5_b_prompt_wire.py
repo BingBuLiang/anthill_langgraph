@@ -34,6 +34,8 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
             assert [call["id"] for call in assistant["tool_calls"]] == [
                 result["tool_call_id"] for result in results
             ]
+        static = json.dumps([body["messages"][0], body["tools"]]).lower()
+        assert not any(token in static for token in ("edge_a ", "vlanif100", "vlanif120", "core_sw_01", "fw_02"))
         schemas = {row["function"]["name"]: row["function"] for row in body["tools"]}
         assert {"read_cli", "query_topology", "assert_structure", "handoff"} <= schemas.keys()
         named = {"read_cli", "read_network", "query_topology", "inspect_evidence", "restore_evidence", "assert_structure"}

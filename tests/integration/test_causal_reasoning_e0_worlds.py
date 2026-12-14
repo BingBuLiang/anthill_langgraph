@@ -213,11 +213,11 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
                     },
                 )
             ]
-        if n == 5:
+        if n == 5 and items[0]["outcome"] == "EXECUTED":
             return [
                 ("finish", {"content": mechanism, "references": [items[0]["result"], evaluation]})
             ]
-        if n == 6:
+        if n == 5:
             assert items[0]["outcome"] == "REJECTED", items
             return [
                 (
@@ -230,7 +230,7 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
                     },
                 )
             ]
-        assert n == 7, items
+        assert n == 6, items
         return [("finish", {"content": "Partial only.", "references": [items[0]["result"]]})]
 
     result, _ = await diagnose(
@@ -258,7 +258,7 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
         assert evaluation_delivered(tx, case_id, tx.execution(case_id)[0], evaluation)
         assert tx.budget(case_id)[1].used[BudgetResource.NETWORK_READ] == 2
         assert tx.get(case_id).diagnosis_result == result.diagnosis_result
-        finishes = [e for e in log if e.get("name") == "finish"]
+        finishes = [e for e in log if e.get("name") == "finish" or (e.get("name") == "propose_result" and e["outcome"] == "REJECTED")]
         expected = record["evaluation"]["verdict"] == "SUPPORTED"
         assert [e["outcome"] for e in finishes] == (
             ["ACCEPTED"] if expected else ["REJECTED", "ACCEPTED"]
@@ -313,7 +313,7 @@ async def test_e0_three_clean_worlds_and_independent_report_references(tmp_path,
         )
         contexts = [json.loads(w["messages"][-1]["content"]) for w in wires]
         assert [ctx["capability"] for ctx in contexts] == [GDA] * 3 + [HVA] * 4 + [GDA] * (
-            2 if status == "SUPPORTED" else 4
+            2 if status == "SUPPORTED" else 3
         )
         hva_wire, gda_wire = wires[5], wires[7]
         assert verdicts[status] not in encoded(hva_wire).decode()

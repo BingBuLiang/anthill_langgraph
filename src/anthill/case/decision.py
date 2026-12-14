@@ -1,7 +1,6 @@
 """Validate a diagnosis against bound evidence, hypotheses and independent evaluations."""
 
 from collections.abc import Callable
-from secrets import token_urlsafe
 
 from pydantic import TypeAdapter
 
@@ -11,8 +10,6 @@ from anthill.agents.general_diagnosis.terminal import (
     PartialAction,
     TerminalAction,
 )
-from anthill.case.diagnosis import DiagnosisResult
-from anthill.ctbench.output import scoring_line
 from anthill.case.result_contract import DiagnosisDecision, DiagnosisDecisionProposal
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.references import ReferenceIssue
@@ -21,7 +18,7 @@ from anthill.evidence.references import canonical_ref
 from anthill.reasoning.records import BoundRef
 
 
-def evaluate_response(
+def evaluate_response[T](
     action: TerminalAction,
     *,
     case,
@@ -32,8 +29,8 @@ def evaluate_response(
     require_evaluations: Callable,
     bind_evaluation: Callable,
     check_output: Callable,
-    assemble: Callable,
-) -> tuple[DiagnosisResult | None, dict | None]:
+    assemble: Callable[..., T],
+) -> tuple[T | None, dict | None]:
     """Check the structured proposal and its exact pins without mutating the Case."""
     assert isinstance(action, (ConcludeAction, PartialAction, AbstainAction))
     errors: list[dict] = []
@@ -45,7 +42,7 @@ def evaluate_response(
         try:
             return fn(*args)
         except ReferenceIssue as exc:
-            error(exc.field, exc.code, exc.guidance, reference=exc.ref)
+            error(field if exc.field == "references" else exc.field, exc.code, exc.guidance, reference=exc.ref)
         except (PermissionDenied, ContractViolation) as exc:
             code = str(exc).partition(":")[0]
             if isinstance(exc, RawOutputError) or code == "DECISION_ANCHOR_ARCHIVE_INTEGRITY":
@@ -93,67 +90,59 @@ def evaluate_response(
     if complete:
         assert bind_anchor is not None
         adopted = set()
-        explicit = {canonical_ref(item.hypothesis) for item in action.selected}
+        [item] = action.selected
         output = case.task.output_spec
-        for index, item in enumerate(action.selected):
-            path = f"selected[{index}]"
-            subject = hypothesis(item.hypothesis, f"{path}.hypothesis")
-            for j, location in enumerate(item.anchors):
-                field = f"{path}.anchors[{j}]"
-                anchor = check(field, bind_anchor, location, canonical_ref(item.hypothesis), field)
-                if output is not None and output.fault_reasons_by_locator:
-                    check(field, check_output, anchor[0] if anchor else location, output, field)
-                if subject and location.device.upper() not in {
-                    name.upper() for name in subject.fault_targets
-                }:
-                    error(
-                        f"{field}.device",
-                        "RCA_ANCHOR_OUTSIDE_MECHANISM_FAULT_TARGETS",
-                        "Select an anchor within this hypothesis's allowed attribution targets.",
-                    )
-                if anchor:
-                    check(field, case.task.require_fault_targets, (anchor[0].device,))
-                    anchors.append(anchor[0])
-                    bindings.append(anchor[1])
-            for evaluation_index, ref in enumerate(item.evaluations):
-                if ref in adopted:
-                    error(
-                        f"{path}.evaluations[{evaluation_index}]",
-                        "RCA_DUPLICATE_EVALUATION_REFERENCE",
-                        "Adopt an independent evaluation only once.",
-                        reference=ref,
-                    )
-                adopted.add(ref)
-            if subject is None:
-                continue
-            if subject.ref in chosen:
+        path = "selected[0]"
+        subject = hypothesis(item.hypothesis, f"{path}.hypothesis")
+        for j, location in enumerate(item.anchors):
+            field = f"{path}.anchors[{j}]"
+            anchor = check(field, bind_anchor, location, canonical_ref(item.hypothesis), field)
+            if output is not None and output.fault_reasons_by_locator:
+                supplied = check(field, check_output, location, output, field)
+                if supplied and anchor:
+                    check(field, check_output, anchor[0], output, field)
+            if subject and location.device.upper() not in {
+                name.upper() for name in subject.fault_targets
+            }:
                 error(
-                    f"{path}.hypothesis",
-                    "DUPLICATE_SELECTED_HYPOTHESIS",
-                    "Select each mechanism once.",
-                    reference=subject.ref,
+                    f"{field}.device",
+                    "RCA_ANCHOR_OUTSIDE_MECHANISM_FAULT_TARGETS",
+                    "Select an anchor within this hypothesis's allowed attribution targets.",
                 )
+            if anchor:
+                check(field, case.task.require_fault_targets, (anchor[0].device,))
+                anchors.append(anchor[0])
+                bindings.append(anchor[1])
+        for evaluation_index, ref in enumerate(item.evaluations):
+            if ref in adopted:
+                error(
+                    f"{path}.evaluations[{evaluation_index}]",
+                    "RCA_DUPLICATE_EVALUATION_REFERENCE",
+                    "Adopt an independent evaluation only once.",
+                    reference=ref,
+                )
+            adopted.add(ref)
+        if subject is not None:
             chosen[subject.ref] = subject
             check(
                 f"{path}.evaluations",
                 require_evaluations,
                 f"{subject.ref}@{subject.version}",
                 item.evaluations,
+                f"{path}.evaluations",
             )
             evaluations_by_hypothesis[subject.ref] = item.evaluations
-        evaluation_refs = tuple(
-            dict.fromkeys(ref for item in action.selected for ref in item.evaluations)
-        )
+        evaluation_refs = item.evaluations
 
         expected = {row.symptom_id for row in case.task.goal.symptoms}
-        seen_symptoms, explained = set(), set()
+        seen_symptoms = set()
         for index, item in enumerate(action.explained_symptoms):
             path = f"explained_symptoms[{index}]"
             if item.symptom not in expected or item.symptom in seen_symptoms:
                 error(
                     f"{path}.symptom",
                     "RCA_INVALID_SYMPTOM",
-                    "Use each Task symptom ID exactly once.",
+                    "Use each relevant Task symptom ID once per Result.",
                     reference=item.symptom,
                 )
             seen_symptoms.add(item.symptom)
@@ -161,7 +150,7 @@ def evaluate_response(
             for link_index, ref in enumerate(item.hypotheses):
                 linked = hypothesis(ref, f"{path}.hypotheses[{link_index}]")
                 if linked is not None:
-                    if linked.ref not in explicit or linked.ref in links:
+                    if linked.ref not in chosen or linked.ref in links:
                         error(
                             f"{path}.hypotheses[{link_index}]",
                             "RCA_INVALID_SYMPTOM_HYPOTHESIS",
@@ -169,20 +158,7 @@ def evaluate_response(
                             reference=ref,
                         )
                     links.append(linked.ref)
-            explained.update(links)
             symptoms.append(item.model_copy(update={"hypotheses": tuple(links)}))
-        if expected - seen_symptoms:
-            error(
-                "explained_symptoms",
-                "RCA_UNEXPLAINED_SYMPTOMS",
-                f"Explain the remaining Task symptoms: {sorted(expected - seen_symptoms)}.",
-            )
-        if explicit - explained and not expected - seen_symptoms:
-            error(
-                "explained_symptoms",
-                "RCA_UNLINKED_MECHANISM",
-                "Associate each selected mechanism with at least one symptom.",
-            )
 
         for i, raw in enumerate(action.alternative_hypotheses):
             field = f"alternative_hypotheses[{i}]"
@@ -245,27 +221,6 @@ def evaluate_response(
 
 
 TERMINAL_PROPOSAL = TypeAdapter(TerminalAction)
-
-
-def propose_result(tx, case_id, actor, action):
-    """Publish the Agent's structured anchors and reasoning without ending the task."""
-    if tx.execution(case_id)[0] != actor:
-        raise ContractViolation("FINISH_ROOT_REQUIRED")
-    action = TERMINAL_PROPOSAL.validate_python(action)
-    output = tx.get(case_id).task.output_spec
-    if isinstance(action, ConcludeAction) and output is not None and output.fault_reasons_by_locator:
-        for i, selected in enumerate(action.selected):
-            for j, anchor in enumerate(selected.anchors):
-                scoring_line(anchor, output, f"selected[{i}].anchors[{j}]")
-    ref = f"result:{token_urlsafe(9)}"
-    tx.record(
-        case_id,
-        kind="result_proposed",
-        actor=actor,
-        ref=ref,
-        proposal=action.model_dump(mode="json"),
-    )
-    return ref
 
 
 def candidate_for(tx, case_id, ref):

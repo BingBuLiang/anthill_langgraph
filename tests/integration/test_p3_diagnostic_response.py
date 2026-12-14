@@ -3,7 +3,7 @@
 from collections import Counter
 
 import pytest
-from test_runtime_evaluation import CASE, FACT, GDA, INSPECT, WAIT, append_observation, diagnose
+from test_runtime_evaluation import CASE, FACT, GDA, INSPECT, append_observation, diagnose
 
 from anthill.case.records import CaseStatus
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
@@ -87,8 +87,6 @@ async def test_unsubstantiated_partial_returns_real_feedback_and_can_be_correcte
                 )
             ]
         if attempts == 2:
-            return [("finish", {"content": "Finish.", "references": [feedback[0]["result"]]}), WAIT]
-        if attempts == 3:
             assert feedback[0]["reason_code"] == "PARTIAL_SUBSTANTIVE_BASIS_REQUIRED"
             return [
                 ("propose_result", {"kind": "ABSTAIN", "reason": "No lawful evidentiary basis."})
@@ -104,7 +102,7 @@ async def test_unsubstantiated_partial_returns_real_feedback_and_can_be_correcte
         ]
 
     result, _ = await diagnose(store, monkeypatch, respond)
-    assert attempts == 4 and result.status == CaseStatus.ABSTAINED
+    assert attempts == 3 and result.status == CaseStatus.ABSTAINED
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
     assert sum(event["kind"] == "finished" for event in log) == 1

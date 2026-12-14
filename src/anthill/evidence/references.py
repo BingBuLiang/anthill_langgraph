@@ -12,19 +12,19 @@ from anthill.evidence.observation_records import ObservationRecord
 from anthill.topology.versions import topology_version
 
 _GUIDANCE = {
-    "NOT_FOUND": "Use an exact reference from current Case context or look.",
+    "NOT_FOUND": "Use an exact reference from the current Case context.",
     "OUTSIDE_SCOPE": "Use material within the authorized scope or request a new authorized assignment.",
     "SOURCE_UNAVAILABLE": "Retrieve a successful observation from an authorized source.",
     "WRONG_SOURCE": "Read configuration on the anchored device and cite that evidence.",
     "DEVICE_MISMATCH": "Use configuration evidence from the device named in this anchor.",
-    "NOT_DELIVERED": "Use look to retrieve the fact or archive window before citing it.",
+    "NOT_DELIVERED": "Use inspect_evidence for a fact or restore_evidence for archived text before citing it.",
     "STALE": "Obtain current evidence or reassess using current dependencies.",
     "NO_DIRECTIONAL_BASIS": (
         "Use this Topology reference as a neutral GROUNDS source. For SUPPORTS or REFUTES, "
-        "retrieve actual Evidence with look or cite an applicable Claim."
+        "cite delivered Evidence or cite an applicable Claim."
     ),
     "NOT_CURRENT_OR_DELIVERED": "Retrieve the current topology node or edge before citing it.",
-    "RANGE_MISMATCH": "Retrieve the current archive range and use its delivered span or receipt ID.",
+    "RANGE_MISMATCH": "Retrieve the current archive range and use its delivered material_ref.",
     "WRONG_TYPE": "Use a reference of the type required by this field.",
     "QUOTE_REQUIRED": "Replace the bare ID with source and an exact, unique excerpt of delivered stdout.",
     "OBJECT_NOT_RECORD": (

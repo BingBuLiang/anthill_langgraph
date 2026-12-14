@@ -10,9 +10,12 @@ from pydantic import (
     JsonValue,
     TypeAdapter,
     ValidationError,
+    WrapValidator,
     field_validator,
     model_validator,
 )
+
+from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import ProposalText, StrictModel
 
@@ -101,7 +104,7 @@ class _AssertionModel(StrictModel):
 class StructuralAssertion(_AssertionModel):
     """One sourced network discovery. Supply both relation and target for a link."""
 
-    subject: _Text = Field(description="Device, visible node, or device and named network object.")
+    subject: _Text = Field(description="Use a name from readable_devices or a visible node ref. For interfaces append the word interface and the observed interface name.")
     attributes: _Attributes | None = None
     relation: _Label | None = Field(default=None, description=(
         "Lowercase snake_case. For vrrp_instance_on_interface, use the VRRP instance as "
@@ -156,6 +159,18 @@ class ScopingStructuralAssertions(_AssertionModel):
     ]
 
 
+def _validate_change(value, handler):
+    if not isinstance(value, dict):
+        return handler(value)
+    if ("assertions" in value) == ("removals" in value):
+        raise PydanticCustomError("scoping_change_branch", "Supply exactly one of assertions or removals.")
+    model = ScopingStructuralAssertions if "assertions" in value else DirectedRemovals
+    return model.model_validate(value)
+
+
+StructuralChange = Annotated[ScopingStructuralAssertions | DirectedRemovals, WrapValidator(_validate_change)]
+
+
 def _check_item_size(item: JsonValue) -> JsonValue:
     if (
         len(dumps(item, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode())
@@ -182,12 +197,12 @@ def structural_schema_feedback(error: ValueError, proposal: JsonValue) -> dict[s
         issue = error.errors(include_input=False, include_context=False, include_url=False)[0]
         head = issue["loc"][0] if issue["loc"] else None
         hints = {
-            "subject": "Use a device, current topology node ref or 'DEVICE OBJECT_TYPE OBJECT_NAME'.",
+            "subject": "Use a readable device name, a visible node ref or a readable device name followed by the word interface and the observed interface name.",
             "target": "Use a device or an explicitly named/current topology node; supply relation too.",
             "relation": "Use lowercase snake_case: ^[a-z][a-z0-9_]*$ (up to 64 characters), "
                         "for example vrrp_instance_on_interface. Supply target too.",
             "basis_refs": "Supply 1–8 distinct, current delivered evidence references as a JSON list.",
-            "attributes": "Use a JSON object with 1–8 distinct property names and bounded JSON values.",
+            "attributes": "Use 1–8 distinct attribute names (letters, digits, underscores and spaces). Put IPs and prefixes in values.",
             "reason": "Use nonblank text under 512 UTF-8 bytes, without control characters.",
         }
         if head in hints:

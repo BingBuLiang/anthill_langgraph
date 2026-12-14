@@ -173,10 +173,10 @@ async def _turn(
     """Resume from the committed action prefix, never by issuing a second model request."""
     definition = roles.get(row["capability"])
     available = {tag: tools[tag] for tag in definition.tool_tags}
-    if "list_commands" in available:
+    if available:
         with store.transaction(write=False) as tx:
-            if not authorize(tx, case_id, actor, "menu", "list_commands"):
-                del available["list_commands"]
+            available = {tag: tool for tag, tool in available.items()
+                         if authorize(tx, case_id, actor, "menu", tag)}
     turn = row["turn"] or await _invoke(
         store, case_id, actor, roles, invoke, authorize, resolve, project, available, retry,
     )

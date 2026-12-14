@@ -187,7 +187,7 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
     missing_evaluation = await act("replay-q1-without-evaluation", "finish", {
         **finish, "references": [admitted["result"]],
     })
-    assert missing_evaluation["reason_code"] == "RCA_EVALUATION_NOT_CITED_OR_DELIVERED", missing_evaluation
+    assert missing_evaluation["reason_code"] == "FINISH_EVALUATION_CITATIONS_MISMATCH", missing_evaluation
     with store.transaction(write=False) as tx:
         assert tx.get(case).status is CaseStatus.RUNNING
     final = await act("replay-q1-corrected-finish", "finish", {
@@ -267,3 +267,56 @@ async def test_recorded_q1_finish_cites_only_the_evaluations_adopted_by_the_resu
         events = tx.diagnosis_events(case)
         assert [e for e in events if e["kind"] == "result_proposed"] == [proposal]
         assert sum(e["kind"] == "finished" for e in events) == 1
+
+
+async def test_q37_undelivered_basis_rejected_before_result_save(tmp_path, monkeypatch):
+    root = os.environ.get("ANTHILL_TRACE_ROOT")
+    if not root:
+        pytest.skip("Set ANTHILL_TRACE_ROOT to replay the archived Q37 Result.")
+    directory = Path(root).resolve() / "20261214-095450-Q37"
+    archive = directory / "state.sqlite3"
+    replay = tmp_path / "state.sqlite3"
+    message = loads((directory / "sdk/0069-response.json").read_text())["body"]["choices"][0]["message"]
+    [call] = message["tool_calls"]
+    assert call["function"]["name"] == "propose_result"
+    with sqlite3.connect(archive.as_uri() + "?mode=ro&immutable=1", uri=True) as source:
+        with sqlite3.connect(replay) as db:
+            source.backup(db)
+            case, actor, limits = db.execute("SELECT case_id,owner,limits FROM cases").fetchone()
+            assert actor == "diagnosis.general"
+            assert db.execute("""
+                SELECT count(*) FROM diagnosis_events WHERE json_extract(payload,'$.name')='finish'
+                AND json_extract(payload,'$.reason_code')='DIAGNOSIS_BASIS_NOT_DELIVERED'
+            """).fetchone() == (11,)
+            cutoff, revision = db.execute("""
+                SELECT sequence,json_extract(payload,'$.basis.case') FROM diagnosis_events
+                WHERE json_extract(payload,'$.kind')='invoked' ORDER BY sequence LIMIT 1 OFFSET 68
+            """).fetchone()
+            db.execute("DELETE FROM diagnosis_events WHERE sequence>=?", (cutoff,))
+            db.execute("DELETE FROM model_turns WHERE rowid IN (SELECT rowid FROM model_turns ORDER BY rowid LIMIT -1 OFFSET 68)")
+            db.execute("UPDATE instances SET status='RUNNING',ready=1 WHERE capability=?", (actor,))
+            db.execute("""
+                UPDATE cases SET revision=?,payload=json_set(payload,'$.status','RUNNING','$.revision',?),limits=?
+            """, (revision, revision, dumps(loads(limits) | {"deadline": time() + 60})))
+    copytree(directory / "state.sqlite3.raw_outputs", tmp_path / "state.sqlite3.raw_outputs")
+    store = SQLiteDomainStore(replay)
+    roles = AgentRoleRegistry.from_package()
+    with store.transaction(write=False) as tx:
+        epochs = current_epochs(tx, case)
+    from types import SimpleNamespace
+
+    def archive_gateway(*_):
+        return SimpleNamespace(replay_commands=lambda *args, **kwargs: ())
+
+    hooks = runtime_hooks(roles=roles, read_gateway=archive_gateway, capabilities=None, epochs=epochs,
+                          allow_model_raw_output=True, store=store, workbench_enabled=False)
+    rejected = await _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch,
+                                    "q37-proposal", {"tool_calls": [call]})
+    assert rejected["reason_code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED", rejected
+    [issue] = rejected["detail"]
+    assert issue["field_path"] == "basis[6]" and issue["repair"] == "Result"
+    assert "not delivered" in issue["message"] and "current GDA" in issue["message"]
+    assert "propose_result" in issue["next_step"] and "finish.references" in issue["next_step"]
+    with store.transaction(write=False) as tx:
+        assert tx.get(case).status is CaseStatus.RUNNING
+        assert not any(e["kind"] == "result_proposed" for e in tx.diagnosis_events(case))

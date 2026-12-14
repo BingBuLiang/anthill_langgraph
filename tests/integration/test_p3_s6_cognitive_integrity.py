@@ -94,7 +94,7 @@ async def test_adverse_causal_comparison_cannot_be_hidden_by_a_supportive_evalua
             args["summary"] += " The direct record covers the alternative."
             args["limitations"] = ["Only this observation was formally adopted."]
             return [(name, args)]
-        if n == 4:
+        if n == 4 and not adverse:
             return [
                 (
                     "finish",
@@ -105,7 +105,7 @@ async def test_adverse_causal_comparison_cannot_be_hidden_by_a_supportive_evalua
                 ),
                 WAIT,
             ]
-        if n == 5:
+        if n == 4:
             assert feedback[0]["reason_code"] == "RCA_DECISIVE_CONTRADICTION"
         return [WAIT]
 

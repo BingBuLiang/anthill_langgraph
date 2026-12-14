@@ -4,9 +4,8 @@ from datetime import UTC, datetime
 
 import pytest
 
-from anthill.case.decision import propose_result
 from anthill.case.records import CaseRecord, CaseStatus, DiagnosisGoal, TaskContract
-from anthill.case.results import admit_finish
+from anthill.case.results import admit_finish, propose_result
 from anthill.contracts.errors import ContractViolation
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.evidence.epochs import ContextEpochs
@@ -206,7 +205,7 @@ def report(tx, evaluation, *, actor=HVA, request=REQUEST, confirm=True, disclose
         )
 
 
-def finish(tx, refs, *, target=TARGET, cite=True, other_refs=None, anchor=None, extra=None, topology_basis=None):
+def single_proposal(target, refs, anchor=None):
     anchor = anchor or {
         "device": "EXAMPLE",
         "object": "state record",
@@ -214,7 +213,7 @@ def finish(tx, refs, *, target=TARGET, cite=True, other_refs=None, anchor=None, 
         "evidence": FACT,
         "kind": "NON_CONFIGURATION",
     }
-    action = {
+    return {
         "kind": "CONCLUDE",
         "summary": "Observed state explains the missing entry.",
         "selected": [
@@ -233,19 +232,16 @@ def finish(tx, refs, *, target=TARGET, cite=True, other_refs=None, anchor=None, 
             )
         ],
     }
-    substantive_citations = list(refs)
+
+
+def finish(tx, refs, *, target=TARGET, cite=True, other_refs=None, anchor=None, extra=None, topology_basis=None):
+    actions = [single_proposal(target, refs, anchor)]
     if other_refs is not None:
-        action["selected"].append(
-            {
-                "hypothesis": "hyp:two@1",
-                "evaluations": list(other_refs),
-                "anchors": anchor if isinstance(anchor, list) else [anchor],
-            }
-        )
-        action["explained_symptoms"][0]["hypotheses"].append("hyp:two@1")
-        substantive_citations.extend(other_refs)
-    candidate = propose_result(tx, CASE, ROOT, action | (extra or {}))
-    pins = [candidate, *(substantive_citations if cite else ())]
+        actions.append(single_proposal("hyp:two@1", other_refs, anchor))
+    candidates = [propose_result(tx, CASE, ROOT, item | (extra or {}), topology_basis=topology_basis)
+                  for item in actions]
+    substantive_citations = [*refs, *(other_refs or ())]
+    pins = [*candidates, *(substantive_citations if cite else ())]
     return admit_finish(
         tx,
         CASE,
@@ -332,7 +328,8 @@ def test_undelivered_withheld_or_uncited_evaluation_cannot_complete(
     with store.transaction() as tx:
         ref = assess(tx, evidence)
         report(tx, ref, confirm=confirm, disclose=disclose)
-        with pytest.raises(ContractViolation, match="RCA_EVALUATION_NOT_CITED_OR_DELIVERED"):
+        expected = "RCA_EVALUATION_NOT_CITED_OR_DELIVERED" if cite else "FINISH_EVALUATION_CITATIONS_MISMATCH"
+        with pytest.raises(ContractViolation, match=expected):
             finish(tx, [ref], cite=cite)
 
 
@@ -428,6 +425,13 @@ def test_no_aggregation_of_partial_reports(authority):
             finish(tx, refs)
 
 
+@pytest.mark.parametrize("authority", [
+    DiagnosisGoal.single_symptom("Missing entry."),
+    DiagnosisGoal.model_validate({"symptoms": [
+        {"symptom_id": "symptom-1", "description": "Missing entry."},
+        {"symptom_id": "symptom-2", "description": "Blocked operation."},
+    ]}),
+], indirect=True)
 @pytest.mark.parametrize("coverage", ["FULL_MECHANISM", "PARTIAL"])
 def test_t40_multiple_mechanisms_require_independent_support_per_exact_version(authority, coverage):
     store, evidence = authority
@@ -472,6 +476,16 @@ def test_t40_multiple_mechanisms_require_independent_support_per_exact_version(a
         if coverage == "PARTIAL":
             with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED"):
                 finish(tx, [first], other_refs=[second])
+        elif len(tx.get(CASE).task.goal.symptoms) == 2:
+            a = propose_result(tx, CASE, ROOT, single_proposal(TARGET, [first]))
+            with pytest.raises(ContractViolation, match="RCA_UNEXPLAINED_SYMPTOMS"):
+                admit_finish(tx, CASE, ROOT, "Close.", [a, first], ("root-turn", "finish"))
+            action = single_proposal(second_target, [second])
+            action["explained_symptoms"][0]["symptom"] = "symptom-2"
+            b = propose_result(tx, CASE, ROOT, action)
+            result = admit_finish(tx, CASE, ROOT, "Close.", [a, b, a, first, second], ("root-turn", "finish"))
+            assert result.proposal.explained_symptoms == ("symptom-1", "symptom-2")
+            assert len(result.anchor_bindings) == 2
         else:
             result = finish(tx, [first], other_refs=[second])
             assert result.proposal.symptom_explanations[0].hypotheses == ("hyp:one", "hyp:two")
@@ -834,6 +848,7 @@ def test_relation_adoption_and_counterevidence(authority, relation):
     with store.transaction() as tx:
         ref = assess(tx, evidence)
         report(tx, ref)
+        saved = propose_result(tx, CASE, ROOT, single_proposal(TARGET, [ref]))
         producer = Producer(role="diagnosis.general", instance_handle=ROOT)
         edge = Relation(
             source=BoundRef(ref=FACT, version=evidence_pin(tx.evidence(CASE)[0])),
@@ -854,6 +869,10 @@ def test_relation_adoption_and_counterevidence(authority, relation):
         if relation == "REFUTES":
             with pytest.raises(ContractViolation, match="RCA_CONTESTED_MECHANISM"):
                 finish(tx, [ref])
+            with pytest.raises(ContractViolation, match="RCA_CONTESTED_MECHANISM") as rejected:
+                admit_finish(tx, CASE, ROOT, "Close", [saved, ref], ("root-turn", "finish"))
+            assert rejected.value.details["repair"] == "reasoning"
+            assert rejected.value.details["result_ref"] == saved
         else:
             with pytest.raises(ContractViolation, match="RCA_RELATION_NOT_CURRENT_OR_DELIVERED"):
                 finish(tx, [ref], extra={"relation_refs": [edge.ref]})
@@ -1106,3 +1125,34 @@ def test_authorized_request_preview_cannot_substitute_for_delivery(authority, st
         assert hooks["authorize"](tx, CASE, HVA, "disclose", (ROOT, pin)) is (status == "confirmed")
         delivered_pins = material_delivered(tx, CASE, HVA)
         assert (pin in delivered_pins) is (status == "confirmed")
+
+
+@pytest.mark.parametrize("delivered_to_producer", [False, True])
+def test_shared_claim_in_result_uses_producer_delivery(authority, delivered_to_producer):
+    store, evidence = authority
+    with store.transaction() as tx:
+        ref = assess(tx, evidence)
+        report(tx, ref)
+        fact = tx.evidence(CASE)[0].model_copy(update={"evidence_id": "ev:observation:private"})
+        tx.append_evidence(fact)
+        pin = f"{fact.evidence_id}@{evidence_pin(fact)}"
+        if delivered_to_producer:
+            tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[pin])
+        producer = Producer(role=HVA, instance_handle=HVA)
+        claim = Claim(ref="claim:shared", statement="Independent observation.", version=1, producer=producer)
+        edge = Relation(source=BoundRef(ref=fact.evidence_id, version=evidence_pin(fact)),
+                        target=BoundRef(ref=claim.ref, version=1), relation="GROUNDS", producer=producer)
+        commit = CognitionCommit(case_id=CASE, producer=producer, invocation="hva-turn",
+                                 tool_call_id="shared", request_digest="shared", claims=(claim,), relations=(edge,))
+        tx.record(CASE, kind="cognition_committed", payload=commit.model_dump(mode="json"))
+        tx.record(CASE, kind="material_delivered", actor=ROOT, turn="root-turn", refs=["claim:shared@1"])
+        action = single_proposal(TARGET, [ref]) | {"basis": ["claim:shared@1"]}
+        if delivered_to_producer:
+            saved = propose_result(tx, CASE, ROOT, action)
+            result = admit_finish(tx, CASE, ROOT, "Close.", [saved, ref], ("root-turn", "finish"))
+            assert fact.evidence_id in result.evidence_ids
+        else:
+            with pytest.raises(ContractViolation, match="CLAIM_SOURCE_NOT_DELIVERED"):
+                propose_result(tx, CASE, ROOT, action)
+            assert not any(row["kind"] == "result_proposed" for row in tx.diagnosis_events(CASE))
+        assert pin not in material_delivered(tx, CASE, ROOT)

@@ -56,8 +56,6 @@ def project_workbench(context: dict) -> dict:
         ):
             feedback.pop("archived_stdout", None)
     project_topology_material(context.get("topology") or {})
-    if (context.get("evidence_access_feedback") or {}).get("operation") == "query_topology":
-        project_topology_material(context["evidence_access_feedback"])
     if constraints.get("allowed_operations") and (
         transparency := context.get("capability_transparency")
     ):

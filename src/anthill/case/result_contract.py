@@ -72,10 +72,10 @@ class FaultAnchor(StrictModel):
         default=None, description="CTBench destination-IP locator: one IPv4 or IPv6 address. Use it instead of fault_port when the category requires a destination.",
     )
     fault_port: Text | None = Field(
-        default=None, description="CTBench fault-port locator: the exact interface identifier (for example Vlanif120), not a configuration command. Use it instead of destination for port categories.",
+        default=None, description="Use the exact observed interface identifier for port categories. Omit destination.",
     )
     fault_reason: Text | None = Field(
-        default=None, description="One allowed CTBench category label (for example 'interface IP error'), never prose. Put the causal explanation in the result summary and symptom explanation.",
+        default=None, description="Use one category label from the current output specification. Put the causal explanation in the result summary and symptom explanation.",
     )
 
 
@@ -177,10 +177,10 @@ class ResponseAnchor(StrictModel):
         default=None, description="CTBench destination-IP locator: one IPv4 or IPv6 address. Use it instead of fault_port when the category requires a destination.",
     )
     fault_port: Text | None = Field(
-        default=None, description="CTBench fault-port locator: the exact interface identifier (for example Vlanif120), not a configuration command. Use it instead of destination for port categories.",
+        default=None, description="Use the exact observed interface identifier for port categories. Omit destination.",
     )
     fault_reason: Text | None = Field(
-        default=None, description="One allowed CTBench category label (for example 'interface IP error'), never prose. Put the causal explanation in the result summary and symptom explanation.",
+        default=None, description="Use one category label from the current output specification. Put the causal explanation in the result summary and symptom explanation.",
     )
 
     @model_validator(mode="before")

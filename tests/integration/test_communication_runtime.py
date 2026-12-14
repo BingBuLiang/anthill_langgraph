@@ -1158,7 +1158,8 @@ async def test_missing_required_tool_fails_before_sdk_call(store):
 
 def terminal_setup(store):
     from anthill.case.results import admit_finish
-    from anthill.case.decision import candidate_for, propose_result
+    from anthill.case.decision import candidate_for
+    from anthill.case.results import propose_result
     from anthill.host.diagnosis_context import diagnosis_context
 
     def resolve(tx, case, actor, ref):

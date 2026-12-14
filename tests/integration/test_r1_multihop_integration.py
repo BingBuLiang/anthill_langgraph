@@ -22,18 +22,18 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
     targets = []
     proposed = False
 
-    def candidate(symptom):
+    def candidate(symptom, index, target):
         return "propose_result", {
             "kind": "CONCLUDE", "summary": "Each proposed cause has separate observations.",
             "selected": [{
                 "hypothesis": target, "evaluations": [reports[target]],
                 "anchors": [{"device": "EXAMPLE", "object": "state record", "entry": "closed",
                            "kind": "NON_CONFIGURATION", "evidence": FACTS[index]}],
-            } for index, target in enumerate(targets)],
+            }],
             "basis": list(FACTS),
             "explained_symptoms": [{
                 "symptom": symptom, "explanation": "The two distinct state checks failed.",
-                "hypotheses": targets,
+                "hypotheses": [target],
             }],
         }
 
@@ -71,12 +71,15 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
                 proposed = True
                 with store.transaction(write=False) as tx:
                     [symptom] = tx.get(CASE).task.goal.symptoms
-                return [candidate(symptom.symptom_id)]
+                return [candidate(symptom.symptom_id, i, target) for i, target in enumerate(targets)]
             if feedback and feedback[0]["name"] == "propose_result":
                 assert feedback[0]["outcome"] == "EXECUTED", feedback
+                if not supported:
+                    assert feedback[1]["reason_code"] == "RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED"
+                    return [WAIT]
                 return [("finish", {
                     "content": "Adopt both mechanisms only if the formal requirements hold.",
-                    "references": [feedback[0]["result"], *reports.values()],
+                    "references": [*(row["result"] for row in feedback), *reports.values()],
                 }), WAIT]
             return [WAIT]
 

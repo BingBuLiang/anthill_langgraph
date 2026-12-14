@@ -54,10 +54,15 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_evaluation
                 return [proposal(refs["target"], [refs["evaluation"]])]
             if n == 4:
                 [draft] = feedback
-                return [finish(draft["result"]), WAIT]
+                assert draft["reason_code"] == "RCA_EVALUATION_NOT_CITED_OR_DELIVERED"
+                assert draft["detail"][0]["field_path"] == "selected[0].evaluations[0]"
+                assert "result" not in draft
+                # Neither the pending evaluation nor an invented draft can bypass FINISH.
+                return [finish("result:absent"), WAIT]
             if n == 5:
                 assert feedback[0]["outcome"] == "REJECTED"
                 assert feedback[0]["reason_code"] == "REFERENCE_DENIED"
+                assert feedback[0]["detail"][0]["field_path"] == "references[0]"
                 [request] = context["outbound"]
                 assert request == refs["request"]
                 return [("inform", {"receiver": HVA, "content": "Send your finished assessment."}), WAIT]
@@ -69,6 +74,10 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_evaluation
                 return [proposal(refs["target"], [refs["evaluation"]])]
             if n == 7:
                 [draft] = feedback
+                if verdict != "SUPPORTED":
+                    assert draft["reason_code"] == ("RCA_CONTESTED_MECHANISM" if verdict == "REFUTED"
+                                                    else "RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED")
+                    return [WAIT]
                 return [finish(draft["result"]), WAIT]
             return [WAIT]
 
@@ -100,9 +109,9 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_evaluation
         owner, _ = tx.execution(CASE)
         events = tx.diagnosis_events(CASE)
         finish = [event for event in events if event["kind"] == "action" and event["name"] == "finish"]
-        assert [row["outcome"] for row in finish] == [
-            "REJECTED", "ACCEPTED" if verdict == "SUPPORTED" else "REJECTED",
-        ]
+        assert [row["outcome"] for row in finish] == (
+            ["REJECTED", "ACCEPTED"] if verdict == "SUPPORTED" else ["REJECTED"]
+        )
         assert evaluation_delivered(tx, CASE, owner, refs["evaluation"])
         assert not tx.relations(CASE)
         assert all(event.get("outcome") != "CANCELLED" for event in events)

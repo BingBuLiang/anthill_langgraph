@@ -90,7 +90,7 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
                 ),
                 WAIT,
             ]
-        if n in {3, 5, 7}:
+        if n in (3, 4) or (n == 5 and not correct):
             action, args = proposal(refs["target"], [refs["evaluation"]])
             if n == 3 or not correct:
                 args["basis"] = ["ev:missing"]
@@ -101,7 +101,7 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
                     for node in ctx["workbench"]["cognition"]["nodes"]
                 )
             return [(action, args)]
-        if n in {4, 6, 8}:
+        if n == 5 and correct:
             return [
                 (
                     "finish",
@@ -112,7 +112,7 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
                 ),
                 WAIT,
             ]
-        if n == 9:
+        if n == 6:
             assert feedback[0]["reason_code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED"
             return [
                 ("propose_result", {"kind": "ABSTAIN", "reason": "Cannot establish the basis."})
@@ -130,6 +130,11 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
     failures = [
         e
         for e in restored["events"]
-        if e["kind"] == "action" and e.get("name") == "finish" and e["outcome"] == "REJECTED"
+        if e["kind"] == "action" and e.get("name") == "propose_result" and e["outcome"] == "REJECTED"
     ]
     assert len(failures) == (1 if correct else 3)
+    for failure in failures:
+        [issue] = failure["detail"]
+        assert issue["field_path"] == "basis[0]"
+        assert "propose_result" in issue["next_step"]
+    assert sum(e["kind"] == "result_proposed" for e in restored["events"]) == 1

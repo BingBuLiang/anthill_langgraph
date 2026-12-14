@@ -26,13 +26,13 @@ class SelectedMechanism(StrictModel):
 
 
 class ConcludeAction(StrictModel):
-    """Select the independently supported mechanisms and explain the task symptoms."""
+    """Submit one independently supported mechanism and explain its relevant symptoms."""
 
     kind: Literal["CONCLUDE"] = "CONCLUDE"
     summary: Text = Field(
         description="Explain the fault mechanism and supporting reasoning in natural language. Anchor fault_reason is only the CTBench category label."
     )
-    selected: tuple[SelectedMechanism, ...] = Field(min_length=1, max_length=16)
+    selected: tuple[SelectedMechanism, ...] = Field(min_length=1, max_length=1)
     basis: tuple[DirectBasisRef, ...] = Field(
         min_length=1,
         max_length=32,
@@ -41,7 +41,7 @@ class ConcludeAction(StrictModel):
     explained_symptoms: tuple[SymptomExplanation, ...] = Field(
         min_length=1,
         max_length=32,
-        description="Give every Task symptom ID, its explanation and the exact mechanisms involved.",
+        description="Give each Task symptom ID explained by this RCA, its explanation and the exact mechanisms involved.",
     )
     relation_refs: tuple[Text, ...] = Field(
         default=(),

@@ -164,28 +164,23 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
             return [ask_verifier(1), WAIT]
         if turn == 4:
             assert len(evaluations) == 2
-            action, args = proposal(subjects[0], evaluations[:1], second=subjects[1])
-            args["selected"][1]["evaluations"] = [
-                evaluations[0] if scenario in {"borrowed", "swapped"} else evaluations[1],
-            ]
-            if scenario == "swapped":
-                args["selected"][0]["evaluations"] = evaluations[1:]
-            args["selected"][1]["anchors"] = [
-                {**anchor, "evidence": SECOND} for anchor in args["selected"][1]["anchors"]
-            ]
-            args["basis"] = [FACT, SECOND]
-            return [
-                ("request", {"receiver": SCP, "content": "Continue another lawful check."}),
-                (action, args),
-            ]
+            reviews = evaluations[::-1] if scenario == "swapped" else evaluations
+            first = proposal(subjects[0], reviews[:1])
+            second = proposal(subjects[1], reviews[:1] if scenario == "borrowed" else reviews[1:])
+            second[1]["selected"][0]["anchors"][0]["evidence"] = SECOND
+            second[1]["basis"] = [SECOND]
+            return [("request", {"receiver": SCP, "content": "Continue another lawful check."}), first, second]
         if turn == 5:
-            assert feedback[-1]["outcome"] == "EXECUTED"
             assert ctx["outbound"] == continuations
+            saved = [row["result"] for row in feedback if row["name"] == "propose_result" and "result" in row]
+            assert len(saved) == {"swapped": 0, "full": 2}.get(scenario, 1)
+            for notice in ctx["workbench"].get("diagnostic_coverage", []):
+                assert notice["open_requests"] == continuations
             with store.transaction(write=False) as tx:
-                draft = candidate_for(tx, CASE, feedback[-1]["result"])
-                assert draft["actor"] == GDA and draft["proposal"]["kind"] == "CONCLUDE"
-                selected = draft["proposal"]["selected"]
-                assert [item["hypothesis"] for item in selected] == subjects
+                for ref, subject in zip(saved, subjects[:len(saved)], strict=True):
+                    draft = candidate_for(tx, CASE, ref)
+                    assert draft["actor"] == GDA
+                    assert draft["proposal"]["selected"][0]["hypothesis"] == subject
                 assert all(evaluation_delivered(tx, CASE, GDA, ref) for ref in evaluations)
                 assert tx.get(CASE).status == CaseStatus.RUNNING
                 assert tx.get(CASE).diagnosis_result is None
@@ -197,7 +192,7 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
                     "finish",
                     {
                         "content": "Finish only with a separately supported second mechanism.",
-                        "references": [feedback[-1]["result"], *evaluations],
+                        "references": [*saved, *evaluations],
                     },
                 ),
                 WAIT,
@@ -282,9 +277,9 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
             assert not admitted.evaluation_refs and not admitted.evaluations_by_hypothesis
             assert [row["outcome"] for row in finish] == ["REJECTED", "ACCEPTED"]
             assert (
-                finish[0]["reason_code"]
+                next(row["reason_code"] for row in log if row.get("name") == "propose_result" and row.get("outcome") == "REJECTED")
                 == {
-                    "borrowed": "RCA_DUPLICATE_EVALUATION_REFERENCE",
+                    "borrowed": "RCA_EVALUATION_TARGET_MISMATCH",
                     "swapped": "RCA_EVALUATION_TARGET_MISMATCH",
                     "partial": "RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED",
                 }[scenario]

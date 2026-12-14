@@ -12,7 +12,6 @@ from anthill.host.exceptions import BudgetExceeded
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.host.budget import BudgetLedger
 from anthill.host.diagnosis_context import result_feedback
-from anthill.host.history import material_delivered
 from anthill.evidence.references import ReferenceIssue
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import native_action
@@ -33,7 +32,7 @@ _PUBLIC_PERMISSION_GUIDANCE = {
         "use restore_evidence with the authorized observation_id and its byte_range or line selector."
     ),
     "RECALL_CURSOR_INVALID": "Restart recall or use the cursor returned for the same target.",
-    "RECALL_UNAVAILABLE": "Use a current authorized record and the matching target kind.",
+    "RECALL_UNAVAILABLE": "Use a current authorized record. Interaction accepts your own turn ID, not a message or request ID.",
     "TOPOLOGY_CURSOR_STALE": "Restart the topology query against the current view.",
     "TOPOLOGY_DEVICE_OUTSIDE_SCOPE": "Choose a device in readable_devices.",
     "USE_READ_CLI": "For CLI reads, use read_cli with device, command, and purpose.",
@@ -108,11 +107,16 @@ def drain_cleanup(tx, case_id):
                   outcome="CANCELLED", reason_code="CASE_TERMINAL")
 
 
-def _pins(tx, case_id, actor, args, resolve):
+def _pins(tx, case_id, actor, args, resolve, *, finish=False):
     pins = []
-    for ref in args.get("references", ()):
+    for index, ref in enumerate(args.get("references", ())):
         pin = resolve(tx, case_id, actor, ref)
         if not isinstance(pin, str) or not pin:
+            if finish:
+                raise ReferenceIssue(
+                    "REFERENCE", "DENIED", f"references[{index}]", "",
+                    guidance="Correct finish.references using your saved Results and their adopted delivered evaluations.",
+                )
             raise ValueError("REFERENCE_DENIED")
         pins.append(pin)
     return pins
@@ -123,16 +127,14 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize, resolve
     owner, limits = tx.execution(case_id)
     if owner != actor or admit_finish is None or not authorize(tx, case_id, actor, "finish", actor):
         raise ValueError("POLICY_DENIED")
-    _, pending = result_feedback(
-        tx.diagnosis_events(case_id), actor, material_delivered(tx, case_id, actor),
-    )
-    if pending:
+    _, pending = result_feedback(tx.diagnosis_events(case_id), actor)
+    _, reply, _ = tx.turn(case_id, identity[0])
+    if pending or any(call["function"]["name"] == "propose_result" for call in reply["tool_calls"]):
         raise ReferenceIssue(
             "RESULT", "FEEDBACK_PENDING", "references", "",
-            guidance="Review the coverage feedback on the next model input before FINISH. "
-                     "Do not resubmit an unchanged Result to obtain feedback.",
+            guidance="Submit FINISH in a separate model turn after receiving coverage feedback for saved Results.",
         )
-    pins = _pins(tx, case_id, actor, args, resolve)
+    pins = _pins(tx, case_id, actor, args, resolve, finish=True)
     basis = tx.changes
     result = admit_finish(tx, case_id, actor, args["content"], pins, identity)
     if tx.changes != basis or tx.execution(case_id)[0] != actor:
@@ -280,10 +282,10 @@ def dispatch(
             feedback["detail"] = [{
                 "code": feedback["reason_code"], "field_path": error.field[:160],
                 "message": str(error.details.get("message", error.guidance))[:1200],
-                "next_step": (
-                    "Correct this field and call propose_result again."
-                    if name == "propose_result" else error.guidance[:1200]
-                ),
+                "next_step": error.guidance[:1200],
+                **({"repair": error.details.get("repair", "FINISH" if name == "finish" else "Result")}
+                   if not report_targets else {}),
+                **({"result_ref": error.details["result_ref"]} if "result_ref" in error.details else {}),
                 **({key: error.details[key] for key in (
                     "required_targets", "evaluated_targets", "missing_targets", "targets_withheld",
                 ) if key in error.details} if report_targets else {}),

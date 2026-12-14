@@ -12,8 +12,8 @@ from anthill.topology.requests import QueryTopologyAction
 
 def test_af1_registered_archive_schemas_and_precise_errors():
     schema = ReadEvidenceAction.model_json_schema()
-    assert schema["properties"]["operation"]["const"] == "restore"
-    request = {"operation": "restore", "observation_ids": ["obs:1"],
+    assert "operation" not in schema["properties"]
+    request = {"observation_ids": ["obs:1"],
                "stream": "stdout", "byte_range": [0, 800]}
     with pytest.raises(ValidationError) as exc:
         ReadEvidenceAction.model_validate({**request, "line": 1})
@@ -31,21 +31,22 @@ def test_af1_registered_archive_schemas_and_precise_errors():
     assert token not in json.dumps(detail)
     assert "receipt_id" not in json.dumps(detail)
 
-    for payload in (
-        {"operation": "search", "observation_ids": ["obs:1"], "stream": "stdout", "query": "fixture"},
-        request,
+    for model, payload in (
+        (SearchEvidenceAction, {"observation_ids": ["obs:1"], "stream": "stdout", "query": "fixture"}),
+        (ReadEvidenceAction, request),
     ):
-        model = ReadEvidenceAction if payload["operation"] == "restore" else SearchEvidenceAction
-        assert model.model_validate(payload).operation == payload["operation"]
+        model.model_validate(payload)
+        with pytest.raises(ValidationError):
+            model.model_validate({**payload, "operation": "restore"})
     for payload in (
-        {"operation": "query_topology", "mode": "GET_RELATION_DETAIL", "relation_ref": "rel:1"},
-        {"operation": "query_topology", "mode": "GET_RELATIONS", "device": "EXAMPLE"},
-        {"operation": "query_topology", "mode": "FIND_PATH", "path_query": {
+        {"mode": "GET_RELATION_DETAIL", "relation_ref": "rel:1"},
+        {"mode": "GET_RELATIONS", "device": "EXAMPLE"},
+        {"mode": "FIND_PATH", "path_query": {
             "kind": "STRUCTURAL", "start": {"object_type": "DEVICE", "identity": {"device": "LEFT"}},
             "target": {"object_type": "DEVICE", "identity": {"device": "RIGHT"}},
         }},
     ):
-        assert QueryTopologyAction.model_validate(payload).operation == payload["operation"]
+        assert QueryTopologyAction.model_validate(payload).mode == payload["mode"]
         for model in (ReadEvidenceAction, SearchEvidenceAction):
             with pytest.raises(ValidationError):
                 model.model_validate(payload)

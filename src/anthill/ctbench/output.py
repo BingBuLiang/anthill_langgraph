@@ -73,7 +73,7 @@ def scoring_line(anchor: FaultAnchor | ResponseAnchor, output: OutputSpec, field
             raise issue(key, "Supply one destination IP without a zone identifier.")
     else:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]*", value):
-            raise issue(key, "Supply a single interface identifier, for example Vlanif120, without spaces.")
+            raise issue(key, "Supply a single observed interface identifier without spaces.")
         if isinstance(anchor, ResponseAnchor) and anchor.kind == "CONFIGURATION":
             interface = re.fullmatch(r"interface[ \t]+(\S+)", anchor.object, re.IGNORECASE)
             if interface and value.casefold() != interface[1].casefold():

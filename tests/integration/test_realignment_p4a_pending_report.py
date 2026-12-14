@@ -107,6 +107,7 @@ async def test_committed_review_is_not_visible_until_actual_confirmed_delivery(
                 assert assessment["references"] == [] and assessment["references_withheld"]
             else:
                 assert assessment["references"][0].startswith(FACT + "@")
+                assert assessment["source_only_refs"] == assessment["references"]
             with store.transaction(write=False) as tx:
                 assert not evaluation_delivered(
                     tx, CASE, ctx["instance_handle"], refs["evaluation"]

@@ -720,7 +720,7 @@ def test_inline_routes_prune_only_affected_support_and_project_no_private_locato
     assert first_line not in str(view) and second_line not in str(view)
 
     feedback = inspect_topology(QueryTopologyAction(
-        operation="query_topology", mode="GET_RELATIONS", device="A",
+        mode="GET_RELATIONS", device="A",
         relation_type="ROUTE_NEXT_HOP",
     ), offset=0, device="A", devices=frozenset({"A"}), relations=lambda: full,
         path_query=None, delivered={}, cursor=str)

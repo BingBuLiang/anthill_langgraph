@@ -117,6 +117,11 @@ def response_sources(tx, case_id, actor, epochs, state, bind_version, *, topolog
             expected = reference if reference == version else f"{reference}@{version}"
             candidates = [pin for pin in candidates if pin == expected]
         if len(candidates) != 1:
+            if producer:
+                raise ReferenceIssue(
+                    "CLAIM", "SOURCE_NOT_DELIVERED", field, "",
+                    guidance="The Claim source lacks a confirmed delivery to its original producer.",
+                )
             raise ContractViolation("DIAGNOSIS_BASIS_NOT_DELIVERED")
         evidence, observation, span = evidence_source(
             tx,
@@ -141,6 +146,11 @@ def response_sources(tx, case_id, actor, epochs, state, bind_version, *, topolog
             anchor.evidence, None, (), field, verify_archive=anchor.fault_kind != "MISSING"
         )
         source = tx.observation(case_id, binding.observation_id)
+        if source is not None and source.payload.get("cli_status") in {"COMMAND_ERROR", "EMPTY_OUTPUT"}:
+            raise ReferenceIssue(
+                "CONFIGURATION_ANCHOR", "WRONG_SOURCE", f"{field}.evidence", anchor.evidence,
+                guidance="This capture contains no usable CLI output. Cite a successful source for the anchor.",
+            )
         if source is None or source.device.casefold() != anchor.device.casefold():
             raise ContractViolation("CONFIGURATION_ANCHOR_DEVICE_MISMATCH")
         config = is_configuration_source(source, binding.origin is EvidenceOrigin.EXPLICIT_CONFIG)

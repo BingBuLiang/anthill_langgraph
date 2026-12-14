@@ -50,7 +50,7 @@ REPLAY_GUIDANCE = (
     "These are static CTBench captures. For device acquisition, use authorized READ_CLI requests "
     "from "
     "the public replay command catalog. A capture missing for a device leaves a knowledge gap. "
-    "Revisit archived stdout with look. Keep causal claims within what the "
+    "Revisit archived stdout with restore_evidence when available. Keep causal claims within what the "
     "captured configuration and runtime output directly support."
 )
 DEFAULT_CASE_CALL_LIMIT = 70

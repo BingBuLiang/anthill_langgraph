@@ -178,10 +178,10 @@ def locate_assertion_subjects(
         except ValueError:
             if value.startswith("topology:"):
                 return "Use an exact current node reference from a topology query, not an edge or stale version."
-            return ("Use a device, a uniquely visible 'DEVICE OBJECT_NAME', or an explicit "
-                    "'DEVICE OBJECT_TYPE OBJECT_NAME' (for example, 'DEVICE interface Vlanif100'). "
-                    "For VRRP use 'DEVICE interface Vlanif100 vrrp 6 ipv4', or 'DEVICE:Vlanif100:VRID6' "
-                    "with a source identifying a unique instance.")
+            return ("Start with the actual readable device name, without a DEVICE prefix. "
+                    "For interfaces append the word interface and the observed interface name. "
+                    "For a VRRP instance also append vrrp, the observed group number and address family, separated by spaces. "
+                    "A short local name must identify a unique visible object.")
         return ("An address or prefix alone does not identify a topology object. "
                 "A missing route is a statement about a scoped routing table, not a link to a prefix. "
                 "Keep it as an observation or unresolved finding if it cannot be represented here.")
@@ -197,7 +197,7 @@ def locate_assertion_subjects(
             assert item.target is not None
             right = locate(item.target)
         except (ValueError, ContractViolation):
-            return _failure("AMBIGUOUS_SUBJECT", "STRUCTURAL_SUBJECT_UNRESOLVED", "target",
+            return _failure("AMBIGUOUS_SUBJECT", "STRUCTURAL_TARGET_UNRESOLVED", "target",
                             locator_hint(item.target))
     return left, right
 

@@ -328,8 +328,12 @@ def tool_result(call_id: str, result: dict) -> dict:
 
 
 def communication_tools() -> list[dict]:
-    """A single capability-independent native schema; only references are optional."""
+    """Communication schemas. FINISH requires explicit Result references."""
     descriptions = {
+        "finish": (
+            "After coverage feedback select one or more saved result: IDs and exactly their adopted v: evaluations. "
+            "To change basis or anchors submit propose_result again and cite the new Result."
+        ),
         "request": (
             "Ask another role to investigate. In a GDA-to-HVA verification REQUEST, each exact "
             "Hypothesis or Claim version in references is a separate formal evaluation target. "
@@ -354,7 +358,7 @@ def communication_tools() -> list[dict]:
                         else {"type": "string"}
                         for key in fields
                     },
-                    "required": [key for key in fields if key != "references"],
+                    "required": [key for key in fields if key != "references" or name == "finish"],
                     "additionalProperties": False,
                 },
             },

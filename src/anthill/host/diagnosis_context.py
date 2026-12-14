@@ -1,6 +1,4 @@
-"""Derive GDA's candidate and draft coverage view from existing Case records."""
-
-from json import dumps
+"""Derive GDA coverage feedback from submitted Results and current Case records."""
 
 from anthill.host.history import material_delivered
 from anthill.host.report_authority import current_evaluations, evaluation_delivered, evaluations
@@ -8,38 +6,27 @@ from anthill.reasoning.graph import EpistemicState
 from anthill.topology.versions import topology_version
 
 
-def _signature(value, field=None):
-    # Order and presentation prose do not constitute a new diagnostic decision.
-    if isinstance(value, dict):
-        return {key: _signature(item, key) for key, item in value.items()
-                if key not in {"summary", "explanation"}}
-    if isinstance(value, (list, tuple)):
-        items = [_signature(item) for item in value]
-        if field in {
-            "selected", "anchors", "evaluations", "hypotheses", "basis", "explained_symptoms",
-            "alternative_hypotheses", "relation_refs", "limitations", "unresolved",
-        }:
-            return sorted(items, key=lambda item: dumps(item, sort_keys=True))
-        return items
-    return value
-
-
-def result_feedback(log, actor, delivered):
-    """Find the latest owned Result and the first undelivered draft of each distinct decision."""
-    current, pending, seen = {}, [], set()
+def result_feedback(log, actor):
+    """Only a later SDK receipt can acknowledge a successful submission, including reuse."""
+    saved, pending = {}, {}
     for row in log:
-        if row["kind"] != "result_proposed" or row["actor"] != actor:
+        if row.get("actor") != actor:
             continue
-        current = row
-        signature = dumps(_signature(row["proposal"]), sort_keys=True)
-        if signature not in seen and row["ref"] not in delivered:
-            pending.append(row)
-        seen.add(signature)
-    return current, pending
+        if row["kind"] == "result_proposed":
+            saved[row["ref"]] = pending[row["ref"]] = row
+        elif row["kind"] == "action" and row["name"] == "propose_result" and row["outcome"] == "EXECUTED":
+            ref = row["result"]
+            # Reusing an identical submission also makes it the latest one.
+            saved[ref] = saved.pop(ref)
+            pending[ref] = saved[ref]
+        elif row["kind"] == "material_delivered":
+            for ref in row["refs"]:
+                pending.pop(ref, None)
+    return saved, list(pending.values())
 
 
 def diagnosis_context(tx, case, actor, structure, *, graph_pins):
-    """Return current candidate facts and one advisory per structurally distinct proposal."""
+    """Show saved Results and pending coverage feedback to their author."""
     case_id = case.case_id
     log = tx.diagnosis_events(case_id)
     state = EpistemicState.from_events(case_id, log)
@@ -73,7 +60,17 @@ def diagnosis_context(tx, case, actor, structure, *, graph_pins):
                     "applicable": row["ref"] in active,
                 })
 
-    current, pending = result_feedback(log, actor, delivered)
+    saved, pending = result_feedback(log, actor)
+    current = next(reversed(saved.values()), {})
+    submitted = [{
+        "result_ref": row["ref"], "kind": row["proposal"]["kind"],
+        "hypotheses": list(_selected(row["proposal"], candidates)),
+        "evaluations": [ref for item in row["proposal"].get("selected", ()) for ref in item["evaluations"]]
+                       or row["proposal"].get("evaluations", []),
+        "limitations": row["proposal"].get("limitations", []),
+        "unresolved": row["proposal"].get("unresolved", []),
+    } for row in saved.values()]
+    selected_pins = {pin for item in submitted for pin in item["hypotheses"]}
     notices = []
     for row in pending:
         action = row["proposal"]
@@ -92,16 +89,9 @@ def diagnosis_context(tx, case, actor, structure, *, graph_pins):
                 ]}
                 for pin, anchors in selected.items()
             ],
-            "not_selected": [pin for pin in candidates if pin not in selected],
-            "guidance": (
-                "If the identified faults were corrected, would the expected behavior return? "
-                "Check for unexplained observations, unresolved functional dependencies, "
-                "or other candidate mechanisms. "
-                "Unselected candidates may compete rather than coexist. "
-                "If the present evidence is sufficient, you can FINISH normally. "
-                "You do not need to prove that no other faults exist. "
-                "Otherwise investigate, verify, revise the Result, or preserve uncertainty."
-            ),
+            "not_selected": [pin for pin in candidates if pin not in selected_pins],
+            "open_requests": [ref for ref, (sender, _) in tx.relations(case_id).items() if sender == actor],
+            "guidance": "Select saved Results in FINISH, continue investigation or submit a revision.",
         })
 
     selected = _selected(current.get("proposal", {}), candidates)
@@ -111,12 +101,13 @@ def diagnosis_context(tx, case, actor, structure, *, graph_pins):
     return {
         "diagnostic_hypotheses": list(candidates.values()),
         "current_result_ref": current.get("ref"),
+        **({"submitted_results": submitted} if submitted else {}),
         **({"diagnostic_coverage": notices} if notices else {}),
     }
 
 
 def _selected(proposal, candidates):
-    # An executed draft is not necessarily admissible. Do not promote unchecked or stale pins.
+    # A saved Result can become stale. Show only its current candidate links.
     items = proposal.get("selected", ())
     if proposal.get("kind") == "PARTIAL":
         items = [{"hypothesis": pin, "anchors": []} for pin in proposal["hypotheses"]]

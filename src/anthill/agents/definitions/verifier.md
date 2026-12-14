@@ -24,7 +24,7 @@ Use visible material for the next judgment. Restore folded text when you need to
 
 ## Evidence sufficiency under limited observability
 
-Assess the assigned proposition using the evidence you received and applicable domain knowledge. Converging configuration and operational observations, protocol semantics, and meaningful comparisons can support a causal mechanism without direct measurement of every event. Seek additional observations when they could change the judgment. An unavailable observation adds no support or refutation by itself.
+Assess the assigned proposition using the evidence you received and applicable domain knowledge. Converging configuration and operational observations, protocol semantics, and meaningful comparisons can support a causal mechanism without direct measurement of every event. Seek additional observations when they could change the judgment. The `source_only` and `source_only_refs` markers identify provenance without delivery. For direct citation obtain your own authorized evidence. A CLI command error or empty response leaves the requested fact unknown.
 
 Distinguish an observed anomaly from its causal contribution. Several confirmed premises can leave a necessary causal link unresolved. A premise assessment applies to that premise. A full-mechanism assessment must account for material conditions that could change the causal conclusion or attribution. A limitation that affects only precision can coexist with sufficient support.
 

@@ -545,6 +545,7 @@ def extract_cli_topology(
     request = observation.request
     if (
         request is None or not observation.matches_request(request) or request.operation != READ_CLI
+        or observation.payload.get("cli_status") in {"COMMAND_ERROR", "EMPTY_OUTPUT"}
         or observation.status is not ObservationStatus.SUCCEEDED
         or observation.raw_archive_status != "AVAILABLE"
     ):
@@ -804,6 +805,7 @@ def scoped_linux_cli_rows(
     request = observation.request
     if (
         request is None or not observation.matches_request(request) or request.operation != READ_CLI
+        or observation.payload.get("cli_status") in {"COMMAND_ERROR", "EMPTY_OUTPUT"}
         or observation.status is not ObservationStatus.SUCCEEDED
         or observation.payload.get("platform") not in {"ctbench-ip", "linux"}
         or stdout.stream != "stdout" or not 0 <= start < end <= stdout.captured_bytes

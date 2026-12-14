@@ -42,7 +42,7 @@ def captured_config_view(source: ObservationRecord) -> tuple[str, str | None, bo
         ):
             return "frr", "router bgp", False
         return None
-    if source.operation != READ_CLI:
+    if source.operation != READ_CLI or source.payload.get("cli_status") in {"COMMAND_ERROR", "EMPTY_OUTPUT"}:
         return None
     command = request.args.get("command")
     if not isinstance(command, str) or source.payload.get("executed_command") != command:
