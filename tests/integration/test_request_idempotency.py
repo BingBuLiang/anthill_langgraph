@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from test_interaction_history_completion import copy_q37_replay_facts
+from test_interaction_history_completion import copy_history_fixture
 from test_communication_runtime import allow, ask, create, role
 from test_interaction_c0_native_wire import response
 from test_runtime_evaluation import (
@@ -172,7 +172,7 @@ async def test_q37_three_recorded_requests_one_delivery(tmp_path, monkeypatch):
     archive, replay = directory / "state.sqlite3", tmp_path / "state.sqlite3"
     with sqlite3.connect(archive.as_uri() + "?mode=ro&immutable=1", uri=True) as source:
         with sqlite3.connect(replay) as db:
-            copy_q37_replay_facts(source, db)
+            copy_history_fixture(source, db)
             case, limits = db.execute("SELECT case_id,limits FROM cases").fetchone()
             count = db.execute("SELECT count(*) FROM messages WHERE primitive='REQUEST'")
             assert count.fetchone() == (3,)

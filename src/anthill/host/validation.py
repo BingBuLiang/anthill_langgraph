@@ -254,6 +254,9 @@ def validation_detail(
             limit = context.get(bound)
             constraint = f"{bound}={limit}"
             message = f"Supply a number {direction} {limit}."
+            field = schema.get("properties", {}).get(path, {}) if isinstance(schema, dict) else {}
+            if "minimum" in field and "maximum" in field:
+                message = f"Supply a number from {field['minimum']} to {field['maximum']} inclusive."
         elif error_type in _VALUE_DETAILS or error_type.startswith(_CUSTOM_PREFIXES):
             message = issue["msg"]  # Static templates from the proposal contracts.
             constraint = error_type

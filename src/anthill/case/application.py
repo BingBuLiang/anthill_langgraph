@@ -33,7 +33,7 @@ from anthill.infrastructure.storage.diagnosis import persist_initial
 from anthill.network.capabilities import containerlab_capabilities
 from anthill.network.inventory import attested_inventory
 from anthill.network.raw_outputs import RawOutputStore
-from anthill.topology.ingestion import initial_topology
+from anthill.topology.pool import Node, Support, TopologyPool
 
 
 def _deployment(network):
@@ -122,8 +122,16 @@ class VerificationCaseApplication:
             command=command, interpretation=interpretation, policy=policy, seed_hints=seed_hints,
         )
         case = CaseRecord(case_id=case_id, task=task)
-        topology, gaps = initial_topology(case, known_devices=network.topology.devices)
+        topology = TopologyPool(case_id=case_id)
         epochs, inventory = _deployment(network)
+        if network.inventory_source_ref and inventory.config_epoch:
+            for device in sorted(inventory.devices):
+                if task.can_read(device):
+                    topology.nodes[device] = Node(
+                        id=device, type="device", supports=[Support(
+                            sources=[inventory.source_ref], basis="observed", note="Inventory membership only",
+                        )],
+                    )
         trace.events.append({
             "kind": "initialized", "scenario_id": command.scenario_id,
             "runtime": runtime_source_identity(), **epochs.model_dump(mode="json"),
@@ -153,7 +161,7 @@ class VerificationCaseApplication:
                 task=task, scope=scope,
                 context=initial_context(lab=inventory.lab_name, task=task, epochs=epochs)
                 if self._workbench_enabled else None,
-                notes=notes, network_context=topology, network_gaps=gaps,
+                notes=notes, network_context=topology,
                 capabilities=self._capabilities,
             ),
             context_pack=build_context_pack(

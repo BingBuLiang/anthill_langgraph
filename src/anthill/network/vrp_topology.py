@@ -17,7 +17,7 @@ from anthill.evidence.records import EvidenceRecord
 from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
 from anthill.network.reads import READ_CLI
 from anthill.network.capabilities import VrrpInstanceEntry
-from anthill.topology.pool import canonical_object
+from anthill.network.objects import validate_object
 
 PLATFORM = "huawei-vrp-ctbench"
 FACT = "vrp_cli_topology"
@@ -303,9 +303,9 @@ def vrp_facts(observation: ObservationRecord) -> dict[str, VrpFact]:
     for entry in entries:
         try:
             fact = VrpFact.model_validate(entry)
-            canonical_object(fact.object)
+            validate_object(fact.object)
             if fact.interface is not None:
-                canonical_object(_object(observation.device, ObjectType.INTERFACE, name=fact.interface))
+                validate_object(_object(observation.device, ObjectType.INTERFACE, name=fact.interface))
         except (ValidationError, ContractViolation):
             continue
         if (

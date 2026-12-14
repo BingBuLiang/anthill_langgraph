@@ -90,6 +90,8 @@ def project_material_arguments(
                 return value
             if name in names.index:
                 return names.index[name]
+            if key == "sources":
+                return value  # Reject this operation independently during source validation.
 
             # Suggestions come only from this authorized request, never a Case search.
             preferred = (

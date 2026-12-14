@@ -1,359 +1,278 @@
-"""Canonical nodes and edges for the current Case topology."""
+"""Case-local open property graph. Only explicit operations change knowledge."""
 
-from collections.abc import Callable, Mapping, Sequence
-from hashlib import sha256
-from json import dumps
-from typing import Self, overload
+import json
+from ipaddress import ip_address
+from math import isfinite
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import Field, JsonValue, model_validator
+from pydantic import Field, StrictInt, TypeAdapter, field_validator, model_validator
 
-from anthill.contracts.base import StrictModel
-from anthill.network.object_ref import ObjectRef
-from anthill.network.read_types import ObjectType
-from anthill.contracts.errors import ContractViolation
-from anthill.evidence.records import VersionAnchor
-from anthill.topology.relations import (
-    RELATION_SPECS,
-    EndpointRef,
-    NetworkRelationType,
-    OpenTopologyObject,
-    OpenTopologyRelation,
-    RelationInput,
-    RelationOrigin,
-    RouteNextHopRef,
-    TopologyEdge,
-    TopologyNode,
-    TopologyObjectRef,
-    TopologyRelationType,
-    TopologySource,
-    UnresolvedEndpoint,
-    object_fingerprint,
-    require_relation_endpoints,
-)
-from anthill.network.objects import validate_object
+from pydantic.json_schema import SkipJsonSchema
 
-type MaterialAnchor = Callable[[str], VersionAnchor | None]
-type ObservedAttributes = tuple[ObjectRef | RelationInput, dict[str, JsonValue], TopologySource]
+from anthill.contracts.base import StrictModel, ProposalText as Text
 
 
-@overload
-def canonical_object(ref: ObjectRef) -> ObjectRef: ...
+def canonical(value):
+    """Canonical JSON, including numeric equality without coercing booleans."""
+    def normalize(item):
+        if item is None or type(item) in (bool, str, int):
+            return item
+        if type(item) is float and isfinite(item):
+            return int(item) if item.is_integer() else item
+        if type(item) is list:
+            return [normalize(v) for v in item]
+        if type(item) is dict and all(type(k) is str for k in item):
+            return {k: normalize(v) for k, v in item.items()}
+        raise ValueError("Expected finite JSON values and string keys.")
+
+    return json.dumps(normalize(value), sort_keys=True, separators=(",", ":"))
 
 
-@overload
-def canonical_object(ref: OpenTopologyObject) -> OpenTopologyObject: ...
+class Support(StrictModel):
+    sources: list[Text] = Field(min_length=1)
+    basis: Literal["observed", "inferred", "unresolved"]
+    note: str | None = None
+
+    @field_validator("note")
+    @classmethod
+    def empty_note(cls, note):
+        return note or None
+
+    @field_validator("sources")
+    @classmethod
+    def unique(cls, refs):
+        return list(dict.fromkeys(refs))
 
 
-def canonical_object(ref: TopologyObjectRef) -> TopologyObjectRef:
-    """Normalize catalog identity; do not route OPEN through the global object catalog."""
-    if isinstance(ref, OpenTopologyObject):
-        return OpenTopologyObject.model_validate(ref.model_dump())
-    if ref.object_type is ObjectType.INTERFACE and "reported_device" in ref.identity:
-        raise ValueError("reported endpoint cannot be stored as an interface object")
-    qualifiers = {
-        ObjectType.VLAN: ("bridge_domain",),
-        ObjectType.VRRP_INSTANCE: ("vrf",),
-        ObjectType.BGP_PEER: ("instance",),
-    }.get(ref.object_type, ())
-    identity = {key: value for key, value in ref.identity.items() if key not in qualifiers}
-    validated = validate_object(ObjectRef(object_type=ref.object_type, identity=identity))
-    values = {
-        key: str(value) for key, value in validated.model_dump(mode="json").items()
-        if key in identity and value is not None
-    }
-    if "device" in values:
-        values["device"] = values["device"].upper()
-    values.update({key: ref.identity[key].strip() for key in qualifiers if key in ref.identity})
-    if any(not value for value in values.values()):
-        raise ContractViolation("TOPOLOGY_IDENTITY_BLANK")
-    return ObjectRef(object_type=ref.object_type, identity=values)
+class ValueRecord(Support):
+    value: Any
+
+    @field_validator("value")
+    @classmethod
+    def json_value(cls, value):
+        canonical(value)
+        return value
 
 
-def topology_id(kind: str, case_id: str, *identity: object) -> str:
-    wire = dumps((case_id, identity), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return f"topology:{kind}:{sha256(wire.encode()).hexdigest()[:32]}"
+class Node(StrictModel):
+    id: Text
+    type: Text
+    properties: dict[str, list[ValueRecord]] = Field(default_factory=dict)
+    supports: list[Support] = Field(min_length=1)
+    retracted: bool = False
+    reason: Text | None = None
 
 
-def _sources(*values: TopologySource) -> tuple[TopologySource, ...]:
-    keyed: dict[tuple[str, tuple[str, ...]], TopologySource] = {}
-    for item in values:
-        key = (item.origin.value, tuple(sorted(item.refs)))
-        # Repeating the same material does not create independent support.
-        keyed.setdefault(key, item)
-    return tuple(keyed[key] for key in sorted(keyed))
+class Edge(StrictModel):
+    id: str = Field(pattern=r"^e[1-9][0-9]*$")
+    source: Text
+    relation: Text
+    target: Text
+    properties: dict[str, Any] = Field(default_factory=dict)
+    supports: list[Support] = Field(min_length=1)
+    retracted: bool = False
+    reason: Text | None = None
+
+    def key(self):
+        return self.source, self.relation, self.target, canonical(self.properties)
 
 
-def semantic_attributes(entity: TopologyNode | TopologyEdge) -> dict[str, JsonValue]:
-    return entity.attributes
+class UpsertNode(Support):
+    op: Literal["upsert_node"]
+    id: Text
+    type: Text
+    properties: dict[str, Any] = Field(default_factory=dict)
 
 
-def _route_support_key(source: TopologySource) -> tuple[str, ...]:
-    if source.origin is RelationOrigin.OBSERVATION_DERIVED:
-        return tuple(sorted(source.refs))
-    return (source.origin.value, *sorted(source.refs))
+class AddEdge(Support):
+    op: Literal["add_edge"]
+    source: Text
+    relation: Text
+    target: Text
+    properties: dict[str, Any] = Field(default_factory=dict)
 
 
-def _route_supports(*values: TopologySource) -> tuple[TopologySource, ...]:
-    by_record: dict[tuple[str, ...], TopologySource] = {}
-    for value in values:
-        by_record.setdefault(_route_support_key(value), value)
-    return tuple(by_record.values())
+class ReviseProperty(ValueRecord):
+    op: Literal["revise"]
+    node_id: Text
+    property: str
 
 
-def _edge_identity(
-    kind: TopologyRelationType, open_semantics: OpenTopologyRelation | None,
-) -> tuple[str, bool]:
-    if kind == "OPEN" and open_semantics is not None:
-        return open_semantics.semantic_key, True
-    if isinstance(kind, NetworkRelationType) and open_semantics is None:
-        return kind.value, RELATION_SPECS[kind].directed
-    raise ValueError("only OPEN relationships require an open semantics descriptor")
+class ReviseEdge(Support):
+    op: Literal["revise"]
+    edge_id: Text
+    properties: dict[str, Any]
 
 
-def _check_endpoints(
-    kind: TopologyRelationType, source: TopologyObjectRef, target: EndpointRef,
-) -> None:
-    if kind == "OPEN":
-        if isinstance(target, UnresolvedEndpoint):
-            raise ValueError("OPEN relationships require established endpoints")
-        if object_fingerprint(source) == object_fingerprint(target):
-            raise ValueError("a topology edge requires distinct endpoints")
-        if any("reporter" in item.identity for item in (source, target)):
-            raise ValueError("a report-local endpoint requires its canonical reporting relation")
-        return
-    if not isinstance(source, ObjectRef) or not isinstance(target, (ObjectRef, UnresolvedEndpoint)):
-        raise ValueError("canonical relationships require canonical endpoints")
-    require_relation_endpoints(kind, source, target)
+class RetractNode(StrictModel):
+    op: Literal["retract"]
+    node_id: Text
+    property: str | SkipJsonSchema[None] = None
+    reason: Text
+
+    @field_validator("property")
+    @classmethod
+    def explicit_key(cls, key):
+        if key is None:
+            raise ValueError("Specify a property name or omit property to retract the node")
+        return key
 
 
-def compare_sources(
-    existing: Sequence[TopologySource], incoming: TopologySource, locate: MaterialAnchor,
-) -> int:
-    """Return the direction of a definite chronological update within one scope."""
-    old = [locate(ref) for source in existing for ref in source.refs]
-    new = [locate(ref) for ref in incoming.refs]
-    if not old or any(anchor is None for anchor in (*old, *new)):
-        return 0
-    anchors = [anchor for anchor in (*old, *new) if anchor is not None]
-    scopes = {
-        (anchor.config_epoch, anchor.state_epoch, anchor.version_scope) for anchor in anchors
-    }
-    if len(scopes) != 1 or any(not value for value in next(iter(scopes))[:2]):
-        return 0
-    old_anchors, new_anchors = anchors[:len(old)], anchors[len(old):]
-    if max(item.collection_ended_at or item.observed_at for item in old_anchors) < min(
-        item.collection_started_at or item.observed_at for item in new_anchors
-    ):
-        return 1
-    if max(item.collection_ended_at or item.observed_at for item in new_anchors) < min(
-        item.collection_started_at or item.observed_at for item in old_anchors
-    ):
-        return -1
-    return 0
+class RetractEdge(StrictModel):
+    op: Literal["retract"]
+    edge_id: Text
+    reason: Text
 
 
-def update_attributes(
-    entity: TopologyNode | TopologyEdge, values: Mapping[str, tuple[JsonValue, TopologySource]],
-    locate: MaterialAnchor,
-) -> tuple[dict[str, JsonValue], dict[str, tuple[TopologySource, ...]], tuple[str, ...]]:
-    attributes = dict(entity.attributes)
-    bases = dict(entity.attribute_sources)
-    conflicts = []
-    for name, (value, source) in values.items():
-        old_sources = bases.get(name, ())
-        if not old_sources:
-            attributes[name], bases[name] = value, (source,)
-        elif name in attributes and attributes[name] == value:
-            newest = compare_sources(old_sources, source, locate)
-            if newest == 1:
-                bases[name] = (source,)
-            elif newest == 0:
-                bases[name] = _sources(*old_sources, source)
-        else:
-            newest = compare_sources(old_sources, source, locate)
-            if newest == 1:
-                attributes[name], bases[name] = value, (source,)
-            elif newest == 0:
-                attributes.pop(name, None)
-                bases[name] = _sources(*old_sources, source)
-                conflicts.append(name)
-    return attributes, bases, tuple(conflicts)
+type Operation = UpsertNode | AddEdge | ReviseProperty | ReviseEdge | RetractNode | RetractEdge
+operation = TypeAdapter(Operation)
+
+
+class Changes(StrictModel):
+    operations: list[Any] = Field(min_length=1)
+
+
+class ChangeMenu(StrictModel):
+    operations: list[Operation] = Field(min_length=1)
+
+
+class Query(StrictModel):
+    node: Text | None = None
+    address: Text | None = None
+    relation: Text | None = None
+    limit: Annotated[StrictInt, Field(ge=1, le=200)] = 50
+
+    @field_validator("address")
+    @classmethod
+    def valid_address(cls, value):
+        if value is not None:
+            ip_address(value)
+        return value
+
+
+def merge(rows, incoming):
+    for i, row in enumerate(rows):
+        if row.basis != incoming.basis or row.note != incoming.note:
+            continue
+        if isinstance(row, ValueRecord) and canonical(row.value) != canonical(incoming.value):
+            continue
+        sources = list(dict.fromkeys(row.sources + incoming.sources))
+        return [*rows[:i], row.model_copy(update={"sources": sources}), *rows[i+1:]]
+    return [*rows, incoming]
+
+
+def content(entity):
+    data = entity.model_dump(mode="json", exclude_defaults=True)
+    if not entity.properties:
+        data.pop("properties", None)
+    return data
 
 
 class TopologyPool(StrictModel):
-    """The Case's current structure, keyed by stable canonical identities."""
-
-    case_id: str = Field(min_length=1)
-    nodes: dict[str, TopologyNode] = Field(default_factory=dict)
-    edges: dict[str, TopologyEdge] = Field(default_factory=dict)
+    case_id: Text
+    nodes: dict[str, Node] = Field(default_factory=dict)
+    edges: dict[str, Edge] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_graph(self) -> Self:
-        for key, node in self.nodes.items():
-            if (
-                key != node.id or canonical_object(node.object) != node.object
-                or self.node_id(node.object) != key
-            ):
-                raise ValueError("topology node identity mismatch")
-        for key, edge in self.edges.items():
-            if key != edge.id or any(ref not in self.nodes for ref in edge.node_refs):
-                raise ValueError("topology edge identity or endpoint mismatch")
-            source, target = self.endpoints(edge)
-            _check_endpoints(edge.relation_type, source, target)
-            if edge.open_semantics is not None and (
-                OpenTopologyRelation.model_validate(edge.open_semantics.model_dump())
-                != edge.open_semantics
-            ):
-                raise ValueError("noncanonical open relationship")
-            if self.edge_id(
-                edge.relation_type, edge.source, edge.target, open_semantics=edge.open_semantics,
-            ) != key:
-                raise ValueError("topology edge key mismatch")
-        for entity in (*self.nodes.values(), *self.edges.values()):
-            if (
-                not entity.sources
-                or not entity.attributes.keys() <= entity.attribute_sources.keys()
-                or any(not name.strip() or not sources
-                       for name, sources in entity.attribute_sources.items())
-            ):
-                raise ValueError("topology attributes require source references")
+        keys = set()
+        for name, node in self.nodes.items():
+            if node.id != name:
+                raise ValueError("Node ID mismatch")
+        for name, edge in self.edges.items():
+            if edge.id != name or any(ref not in self.nodes for ref in (edge.source, edge.target)):
+                raise ValueError("Invalid edge identity or endpoint")
+            key = edge.key()
+            if not edge.retracted:
+                if key in keys or self.nodes[edge.source].retracted or self.nodes[edge.target].retracted:
+                    raise ValueError("Duplicate edge or withdrawn endpoint")
+                keys.add(key)
         return self
 
-    def fingerprints(self) -> dict[str, str]:
-        """Compare current entities across a pass without retaining previous graph data."""
-        return {
-            row.id: sha256(dumps(
-                row.model_dump(mode="json"), sort_keys=True, separators=(",", ":"),
-            ).encode()).hexdigest()
-            for row in (*self.nodes.values(), *self.edges.values())
-        }
-
-    def changed_attributes(self, previous: Self) -> dict[str, list[str]]:
-        changes = {}
-        for table, old_table in ((self.nodes, previous.nodes), (self.edges, previous.edges)):
-            for ref, entity in table.items():
-                old = old_table.get(ref)
-                fields = set(entity.attribute_sources) | entity.attributes.keys()
-                if old is not None:
-                    fields.update(old.attribute_sources.keys() | old.attributes.keys())
-                    fields = {
-                        name for name in fields
-                        if entity.attribute_sources.get(name) != old.attribute_sources.get(name)
-                        or entity.attributes.get(name) != old.attributes.get(name)
-                        or (name in entity.attributes) != (name in old.attributes)
-                    }
-                if fields:
-                    changes[ref] = sorted(fields)
-        return changes
-
-    def semantic_key(self, ref: str) -> tuple:
-        """Order known graph objects without depending on Case-bound identities."""
-        if ref in self.nodes:
-            return "", object_fingerprint(self.nodes[ref].object)
-        edge = self.edges[ref]
-        endpoints = tuple(map(object_fingerprint, self.endpoints(edge)))
-        if not edge.directed:
-            endpoints = tuple(sorted(endpoints))
-        return edge.semantic_relation, *endpoints
-
-    def node_id(self, ref: TopologyObjectRef) -> str:
-        return topology_id("node", self.case_id, object_fingerprint(ref))
-
-    def edge_id(
-        self, kind: TopologyRelationType, source: str, target: str | UnresolvedEndpoint, *,
-        open_semantics: OpenTopologyRelation | None = None,
-    ) -> str:
-        meaning, directed = _edge_identity(kind, open_semantics)
-        if isinstance(target, UnresolvedEndpoint):
-            if not directed:
-                raise ValueError("unresolved targets require a directed report")
-            return topology_id("edge", self.case_id, meaning, source, object_fingerprint(target))
-        endpoints = (source, target) if directed else sorted((source, target))
-        return topology_id("edge", self.case_id, meaning, *endpoints)
-
-    def endpoints(self, edge: TopologyEdge) -> tuple[TopologyObjectRef, EndpointRef]:
-        target = self.nodes[edge.target].object if isinstance(edge.target, str) else edge.target
-        return self.nodes[edge.source].object, target
-
-    def put_node(
-        self, ref: TopologyObjectRef, material: TopologySource,
-    ) -> TopologyNode:
-        ref = canonical_object(ref)
-        identity = self.node_id(ref)
-        node = self.nodes.get(identity)
-        sources = _sources(*node.sources, material) if node else (material,)
-        updated = (
-            node.model_copy(update={"sources": sources}) if node
-            else TopologyNode(id=identity, object=ref, sources=sources)
-        )
-        self.nodes[identity] = updated
-        return updated
-
-    def put_edge(
-        self, kind: TopologyRelationType, source: str, target: str | UnresolvedEndpoint,
-        material: TopologySource, *, open_semantics: OpenTopologyRelation | None = None,
-    ) -> TopologyEdge:
-        if source not in self.nodes or (isinstance(target, str) and target not in self.nodes):
-            raise ContractViolation("TOPOLOGY_ENDPOINT_UNAVAILABLE")
-        endpoint = self.nodes[target].object if isinstance(target, str) else target
-        _check_endpoints(kind, self.nodes[source].object, endpoint)
-        _, directed = _edge_identity(kind, open_semantics)
-        if not directed:
-            assert isinstance(target, str)
-            source, target = sorted((source, target))
-        identity = self.edge_id(kind, source, target, open_semantics=open_semantics)
-        edge = self.edges.get(identity)
-        merge = _route_supports if isinstance(target, RouteNextHopRef) else _sources
-        sources = merge(*edge.sources, material) if edge else (material,)
-        updated = (
-            edge.model_copy(update={"sources": sources}) if edge
-            else TopologyEdge(
-                id=identity, source=source, target=target, relation_type=kind,
-                open_semantics=open_semantics, sources=sources,
-            )
-        )
-        self.edges[identity] = updated
-        return updated
-
-    def ingest(
-        self, relations: Sequence[RelationInput], *,
-        attributes: Sequence[ObservedAttributes] = (), locate: MaterialAnchor | None = None,
-    ) -> Self:
-        if not (relations or attributes):
-            return self
-        updated = self.model_copy(deep=True)
-        reports = tuple(
-            item for item, _, _ in attributes
-            if isinstance(item, RelationInput) and isinstance(item.target_object, UnresolvedEndpoint)
-        )
-        for relation in (*relations, *reports):
-            if self.case_id != relation.case_id:
-                raise ContractViolation("TOPOLOGY_CASE_MISMATCH")
-            updated.put_edge(
-                relation.relation_type,
-                updated.put_node(relation.source_object, relation.material).id,
-                (relation.target_object if isinstance(relation.target_object, UnresolvedEndpoint)
-                 else updated.put_node(relation.target_object, relation.material).id),
-                relation.material,
-            )
-        for target, values, source in attributes:
-            if isinstance(target, RelationInput):
-                left = updated.node_id(canonical_object(target.source_object))
-                right = (
-                    target.target_object if isinstance(target.target_object, UnresolvedEndpoint)
-                    else updated.node_id(canonical_object(target.target_object))
-                )
-                entity = updated.edges[updated.edge_id(target.relation_type, left, right)]
+    def apply(self, item: Operation, *, visible=None):
+        """Validate before the single dictionary assignment for each operation."""
+        active = {e.key(): e.id for e in self.edges.values() if not e.retracted}
+        old = None
+        if isinstance(item, Support):
+            support = Support(sources=item.sources, basis=item.basis, note=item.note)
+        if isinstance(item, UpsertNode):
+            canonical(item.properties)
+            node = self.nodes.get(item.id)
+            if node and node.type != item.type:
+                raise ValueError("Node type cannot change")
+            if node and not node.retracted and visible and item.id not in visible.nodes:
+                raise ValueError("Node unavailable")
+            if node is None or node.retracted:
+                node = Node(id=item.id, type=item.type, supports=[support])
+            props = node.properties.copy()
+            for key, value in item.properties.items():
+                record = ValueRecord(value=value, **support.model_dump())
+                props[key] = merge(props.get(key, []), record)
+            entity = node.model_copy(update={"properties": props, "supports": merge(node.supports, support)})
+        elif isinstance(item, AddEdge):
+            missing = [key for key in dict.fromkeys((item.source, item.target))
+                       if key not in (visible or self).nodes or self.nodes[key].retracted]
+            if missing:
+                return {"ok": False, "code": "MISSING_ENDPOINT", "missing": missing}
+            key = item.source, item.relation, item.target, canonical(item.properties)
+            if ref := active.get(key):
+                edge = self.edges[ref]
+                if visible and ref not in visible.edges:
+                    raise ValueError("Edge unavailable")
+                entity = edge.model_copy(update={"supports": merge(edge.supports, support)})
             else:
-                entity = updated.put_node(target, source)
-            if values:
-                if locate is None:
-                    raise ContractViolation("TOPOLOGY_MATERIAL_ANCHOR_REQUIRED")
-                ordinary = {name: (value, source) for name, value in values.items()}
-                merged, bases, _ = update_attributes(entity, ordinary, locate)
-                replacement = {"attributes": merged, "attribute_sources": bases}
-                if isinstance(entity, TopologyNode):
-                    updated.nodes[entity.id] = entity.model_copy(update=replacement)
+                number = max((int(k[1:]) for k in self.edges), default=0) + 1
+                entity = Edge(id=f"e{number}", source=item.source, relation=item.relation,
+                              target=item.target, properties=item.properties, supports=[support])
+        else:
+            is_edge = isinstance(item, (ReviseEdge, RetractEdge))
+            retract = isinstance(item, (RetractNode, RetractEdge))
+            key = item.edge_id if is_edge else item.node_id
+            current = (self.edges if is_edge else self.nodes).get(key)
+            if not current:
+                raise ValueError(f"Unknown target: {key}")
+            if current.retracted:
+                if retract and (is_edge or item.property is None):
+                    return {"ok": True, "id": key, "changed": False}
+                raise ValueError(f"Retracted target: {key}")
+            shown = (visible.edges if is_edge else visible.nodes).get(key) if visible else current
+            if not shown:
+                raise ValueError("Target unavailable")
+            if not is_edge and item.property is not None:
+                prop = item.property
+                if prop not in current.properties or current.properties[prop] != shown.properties.get(prop):
+                    raise ValueError(f"Unknown or unavailable property: {prop}")
+                props = current.properties.copy()
+                old = [v.model_dump(exclude_none=False) for v in props.pop(prop)]
+                if not retract:
+                    props[prop] = [ValueRecord(value=item.value, **support.model_dump())]
+                entity = current.model_copy(update={"properties": props})
+            else:
+                if current != shown:
+                    raise ValueError("Target has unavailable sources")
+                old = content(current)
+                if retract:
+                    if not is_edge:
+                        links = sorted((e.id for e in self.edges.values() if not e.retracted
+                                        and key in (e.source, e.target)), key=lambda x: int(x[1:]))
+                        if links:
+                            return {"ok": False, "code": "ACTIVE_EDGES",
+                                    "edges": [i for i in links if not visible or i in visible.edges]}
+                    entity = current.model_copy(update={"retracted": True, "reason": item.reason})
                 else:
-                    updated.edges[entity.id] = entity.model_copy(update=replacement)
-        return updated
+                    entity = current.model_copy(update={"properties": item.properties, "supports": [support]})
+                    if (other := active.get(entity.key())) and other != key:
+                        if visible and other not in visible.edges:
+                            raise ValueError("Edge unavailable")
+                        return {"ok": False, "code": "DUPLICATE_EDGE", "existing_id": other}
+        table = self.edges if isinstance(entity, Edge) else self.nodes
+        changed = canonical(content(entity)) != canonical(content(table[entity.id])) if entity.id in table else True
+        if changed:
+            table[entity.id] = entity
+        return {"ok": True, "id": entity.id, "changed": changed, **({"old": old} if old is not None else {})}
+
+    def citation_basis(self):
+        from anthill.topology.versions import entity_ref
+        return {entity_ref(kind, key): content(row)
+                for kind, rows in (("node", self.nodes), ("edge", self.edges))
+                for key, row in rows.items() if not row.retracted}

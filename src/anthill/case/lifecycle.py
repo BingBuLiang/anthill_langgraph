@@ -39,7 +39,7 @@ async def run_diagnosis(
         store, case_id, root=root, roles=roles, invoke=model.invoke, limits=limits, quotas=quotas,
         budget=budget, recover=recover, validate_report=validate_report,
         admit_finish=partial(admit_finish, topology_basis=lambda tx: topology_snapshot(
-            tx, case_id, store, epochs, capabilities, allow_model_raw_output,
+            tx, case_id, epochs, allow_model_raw_output,
         )[3].citation_basis()),
         recover_context=(
             (lambda tx, case: tx.record(case, kind="runtime_epochs", **epochs.model_dump()))

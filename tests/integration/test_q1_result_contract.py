@@ -10,7 +10,7 @@ from time import time
 
 import httpx
 import pytest
-from test_interaction_history_completion import copy_q37_replay_facts
+from test_interaction_history_completion import copy_history_fixture
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.records import CaseStatus, OutputSpec
@@ -104,7 +104,7 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
     replay = tmp_path / "state.sqlite3"
     with sqlite3.connect(archived.as_uri() + "?immutable=1", uri=True) as source:
         with sqlite3.connect(replay) as branch:
-            source.backup(branch)
+            copy_history_fixture(source, branch)
             turns = branch.execute("SELECT turn,actor,reply FROM model_turns WHERE reply IS NOT NULL ORDER BY rowid")
             turns = turns.fetchall()
             proposal_call, = loads(turns[28][2])["tool_calls"]
@@ -211,7 +211,7 @@ async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
     replay = tmp_path / "state.sqlite3"
     with sqlite3.connect(archive.as_uri() + "?mode=ro&immutable=1", uri=True) as source:
         with sqlite3.connect(replay) as db:
-            source.backup(db)
+            copy_history_fixture(source, db)
             case, actor, limits, payload = db.execute("SELECT case_id,owner,limits,payload FROM cases").fetchone()
             original = loads(payload)["diagnosis_result"]
             first, retry = db.execute("""
@@ -285,7 +285,7 @@ async def test_q37_undelivered_basis_rejected_before_result_save(tmp_path, monke
     assert call["function"]["name"] == "propose_result"
     with sqlite3.connect(archive.as_uri() + "?mode=ro&immutable=1", uri=True) as source:
         with sqlite3.connect(replay) as db:
-            copy_q37_replay_facts(source, db)
+            copy_history_fixture(source, db)
             case, actor, limits = db.execute("SELECT case_id,owner,limits FROM cases").fetchone()
             assert actor == "diagnosis.general"
             assert db.execute("""

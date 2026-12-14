@@ -180,7 +180,7 @@ def test_execute_without_model_only_initializes_the_case(
 
 
 @pytest.mark.parametrize("show_topology", [False, True])
-def test_reported_topology_becomes_a_local_network_context(
+def test_reported_topology_stays_task_context(
     tmp_path, capsys, fake_docker, monkeypatch, show_topology
 ) -> None:
     fake_docker.configure(scenario(present=False))
@@ -208,26 +208,19 @@ def test_reported_topology_becomes_a_local_network_context(
 
         with SQLiteDomainStore(state, read_only=True).transaction(write=False) as tx:
             pool = tx.topology(result["case_id"])
-        assert len(pool.edges) == 4
+        assert not pool.edges
         assert json.loads(topology_json.read_text()) == pool.model_dump(mode="json")
-        assert "REPORTED_CONNECTIVITY" in list(parse(topology_svg).getroot().itertext())
+        assert "No topology objects were committed for this Case." in list(parse(topology_svg).getroot().itertext())
         assert f"topology_pool_svg={topology_svg}" in output.err
         assert topology_json.stat().st_mode & 0o077 == 0
         assert topology_svg.stat().st_mode & 0o077 == 0
     else:
         assert not topology_json.exists() and not topology_svg.exists()
-    # 节点清单里的五台设备不会自动连成一条链；只有 η 里的连接陈述才成边。
-    # 设备级报告只得到 REPORTED_CONNECTIVITY，不是接口级 PHYSICAL_LINK。
-    assert "topology (5 nodes, 4 edges)" in answer
-    assert (
-        any(
-            f"REPORTED_CONNECTIVITY [USER_REPORTED] DEVICE(device={left}) — DEVICE(device={right})"
-            in answer for left, right in (("CLIENT", "CE"), ("CE", "CLIENT"))
-        )
-    )
-    _assert_only_model_expressible("PHYSICAL_LINK", answer)
-    assert "refs: reported-context:0" in answer
-    assert "gaps: (none)" in answer
+    with SQLiteDomainStore(state, read_only=True).transaction(write=False) as tx:
+        task = tx.get(result["case_id"]).task
+        assert task.question == question and task.reported_context
+        assert all(item.statement in answer for item in task.reported_context)
+        assert not tx.topology(result["case_id"]).edges
     # 这只是初始化：没有设备读取，也没有任何结论。
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert verbs == ["info", "ps"]
@@ -352,24 +345,6 @@ def test_question_without_a_symptom_is_refused_when_no_agent_is_configured(
     err = capsys.readouterr().err
     assert "no identifiable fault symptom" in err
     assert "NO_SYMPTOM" in err
-
-
-def _assert_only_model_expressible(term: str, answer: str) -> None:
-    r"""P0-3：某关系类型只能出现在“模型可表达”面，绝不能出现在“已观察到”面。
-
-    能力透明投影把“模型能表达”与“本案例已观察到”分成两行：模型能表达
-    `PHYSICAL_LINK` ≠ 本案例观察到了物理链路。该断言锁定这一点。
-    """
-    lines = answer.splitlines()
-    model = [
-        line for line in lines
-        if line.lstrip().startswith("model-expressible relation-types:")
-    ]
-    observed = [
-        line for line in lines if line.lstrip().startswith("observed relation-types:")
-    ]
-    assert model and any(term in line for line in model), f"{term} should be expressible"
-    assert all(term not in line for line in observed), f"{term} must not be listed as observed"
 
 
 def _peer_summary(total_peers: int = 1) -> str:

@@ -2,8 +2,7 @@
 
 import pytest
 
-from anthill.network.object_ref import ObjectRef
-from anthill.topology.relations import RelationOrigin, TopologySource
+from anthill.topology.pool import UpsertNode
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 from test_runtime_evaluation import CASE, WAIT
@@ -31,10 +30,8 @@ async def test_structural_commit_never_applies_actions_bound_to_changed_context(
                 before = tx.topology(CASE)
                 if changed == "topology":
                     revised = before.model_copy(deep=True)
-                    revised.put_node(
-                        ObjectRef(object_type="INTERFACE", identity={"device": "EXAMPLE", "name": "other"}),
-                        TopologySource(origin=RelationOrigin.USER_REPORTED, refs=("report:other",)),
-                    )
+                    revised.apply(UpsertNode(op="upsert_node", id="other", type="device",
+                                             basis="observed", sources=["span:other"]))
                     tx.replace_topology(before, revised)
                     before = revised
                 elif changed == "case":
@@ -48,7 +45,7 @@ async def test_structural_commit_never_applies_actions_bound_to_changed_context(
     await structural_case(store, monkeypatch, respond)
     [record] = records(store, "assert_structure")
     if changed == "evidence":
-        assert [item["outcome"] for item in record["result"]["assertions"]] == ["SOURCE_NOT_AUTHORIZED"] * 2
+        assert [item["ok"] for item in record["result"]["operations"]] == [False, False]
     else:
         assert record["outcome"] == "REJECTED"
         assert record["reason_code"] == (
@@ -79,10 +76,5 @@ async def test_legacy_untyped_or_undelivered_input_cannot_publish_structure(tmp_
 
     await structural_case(store, monkeypatch, respond)
     [record] = records(store, "assert_structure")
-    if record["outcome"] == "EXECUTED":
-        assert record["result"]["assertions"][0]["outcome"] in {
-            "INVALID_ARGUMENTS", "SOURCE_NOT_AUTHORIZED",
-        }
-    else:
-        assert record["outcome"] == "REJECTED" and record["reason_code"] == "INVALID_ACTION"
+    assert record["outcome"] == "REJECTED"
     assert not graph(store).nodes and not graph(store).edges

@@ -66,10 +66,10 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
                 pins["source"] = feedback[0]["result"]["material_ref"]
                 return [assert_items(item(pins["source"]))]
             if n == 3:
-                [ref] = feedback[0]["result"]["assertions"][0]["refs"]
-                return [("query_topology", {"mode": "GET_NODE", "node_ref": ref})]
+                ref = feedback[0]["result"]["operations"][0]["id"]
+                return [("query_topology", {"node": ref})]
             if n == 4:
-                pins["node"] = feedback[0]["result"]["node"]["version_ref"]
+                [pins["node"]] = [p for p in ctx["workbench"]["material_refs"] if p.startswith("topology:node:")]
                 assert pins["node"] in ctx["workbench"]["material_refs"]
                 return [("report", {"request_id": pins["scoping"], "content": "Interface recorded.", "references": [pins["node"]]}), WAIT]
             if n == 5:
@@ -77,11 +77,9 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
                 pins["scoping"] = ctx["inbound"][0]
                 return [capture(store, "new", "hostname EXAMPLE\n!\nend\n")]
             if n == 6:
-                return [("assert_structure", {"removals": [{
-                    "ref": pins["node"], "basis_refs": [feedback[0]["result"]["material_ref"]],
-                    "reason": "Interface missing from the later complete configuration.",
-                }]})]
-            assert n == 7 and feedback[0]["result"]["status"] == "COMMITTED", feedback
+                return [assert_items({"op": "retract", "node_id": "EXAMPLE interface eth0",
+                                     "reason": "No longer in the configuration."})]
+            assert n == 7 and feedback[0]["result"]["operations"][0]["ok"], feedback
             return [("report", {"request_id": pins["scoping"], "content": "Withdrawn."}), WAIT]
         if role == HVA:
             if n == 1:
@@ -135,8 +133,8 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
         state = EpistemicState.from_events(CASE, events)
         node, version = pins["node"].split("@")
         assert any(r.source.ref == node and r.source.version == version for r in state.relations)
-        assert tx.topology_at(CASE, pins["node"]).id == node
-        assert (node in tx.topology(CASE).nodes) == (not withdraw)
+        assert tx.topology_at(CASE, pins["node"]).id == "EXAMPLE interface eth0"
+        assert tx.topology(CASE).nodes["EXAMPLE interface eth0"].retracted == withdraw
         assert tx.span(CASE, pins["source"])
         assert evaluation_delivered(tx, CASE, tx.execution(CASE)[0], pins["review"])
         [finish] = [e for e in events if e["kind"] == "action" and e["name"] == "finish"]

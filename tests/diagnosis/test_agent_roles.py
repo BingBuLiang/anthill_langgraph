@@ -97,7 +97,7 @@ def test_diagnosis_prompt_allows_scoped_config_fallback_with_real_anchor() -> No
 def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
 
-    assert "`assert_structure`" in instructions and "delivered `basis_refs`" in instructions
+    assert "`assert_structure`" in instructions and "delivered facts or spans" in instructions
     assert "physical adjacency, and actual forwarding each require supporting material" in instructions
     assert "Leave incident-level causation to diagnosis." in instructions
     assert "within authorized devices, operations, and selectors" in instructions

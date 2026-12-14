@@ -21,11 +21,9 @@ from collections.abc import Mapping, Sequence
 from anthill.ctbench.output import requested_destination, scoring_line
 from anthill.case.records import CaseStatus, OutputSpec, TaskContract
 from anthill.case.diagnosis import DiagnosisResult
-from anthill.topology.relations import RELATION_SPECS, EndpointRef, OpenTopologyObject
 from anthill.host.scopes import InvestigationScope
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.topology.pool import TopologyPool
-from anthill.network.derivation import DerivationGap
 
 _INIT_NOTE = (
     "note: 本次只完成任务解释、策略核定与初始范围初始化。"
@@ -40,7 +38,6 @@ def render_task_initialization(
     context: Mapping[str, str] | None = None,
     notes: Sequence[str] = (),
     network_context: TopologyPool | None = None,
-    network_gaps: Sequence[DerivationGap] = (),
     capabilities: CapabilityRegistry | None = None,
 ) -> str:
     r"""渲染任务初始化结果：$g,\pi,\omega,\eta$ 与 $\rho_0$。
@@ -51,9 +48,6 @@ def render_task_initialization(
         context: 接入上下文（实验名、可读设备、快照标签），仅用于展示。
         notes: 任务解释阶段的说明，供人工复核。
         network_context: 局部网络关系视图 $\widehat T_0$；给出时展示已知关系。
-            展示的每条关系都带来源，且明确标注“不是已验证拓扑”。
-        network_gaps: 没有派生出关系的输入及其原因；与关系一起展示，
-            避免“视图里没有”被读成“网络里没有”。
         capabilities: 能力注册表；给出时展示能力透明投影（模型可表达 / 适配器
             可读 / 策略允许 / 案例已观察到），缺省时不展示该投影。
 
@@ -112,48 +106,12 @@ def render_task_initialization(
             f"  rationale: {scope.rationale}",
         ]
     )
-    if network_context is not None:
-        lines.extend(_network_context_lines(network_context, network_gaps))
-
     if context:
         lines.append("context: " + ", ".join(f"{key}={value}" for key, value in context.items()))
     for note in notes:
         lines.append(f"note: {note}")
     lines.append(_INIT_NOTE)
     return "\n".join(lines)
-
-
-def _network_context_lines(
-    view: TopologyPool, gaps: Sequence[DerivationGap]
-) -> list[str]:
-    lines = [f"topology ({len(view.nodes)} nodes, {len(view.edges)} edges)"]
-    if not view.edges:
-        lines.append("  relations: (none)")
-    for edge in view.edges.values():
-        source, target = view.endpoints(edge)
-        arrow = "→" if edge.directed else "—"
-        origins = ", ".join(sorted({item.origin.value for item in edge.sources}))
-        lines.append(
-            f"  - {edge.relation_label} [{origins}] "
-            f"{_ref_line(source)} {arrow} {_ref_line(target)}"
-        )
-        lines.append(f"    refs: {', '.join(ref for item in edge.sources for ref in item.refs)}")
-    if not gaps:
-        lines.append("  gaps: (none)")
-        return lines
-    lines.append("  gaps (no relation derived; not evidence of absence):")
-    for gap in gaps:
-        lines.append(f"  - {gap.source_ref}: {gap.reason.value} ({gap.detail})")
-    return lines
-
-
-def _ref_line(ref: EndpointRef) -> str:
-    r"""把一个对象引用渲染成 `TYPE(key=value, ...)`；缺失的身份键不补。"""
-    identity = ", ".join(f"{key}={value}" for key, value in sorted(ref.identity.items()))
-    if isinstance(ref, OpenTopologyObject):
-        scope = ", ".join(f"{key}={value}" for key, value in sorted(ref.scope.items()))
-        return f"open:{ref.domain_type}({identity})" + (f" [{scope}]" if scope else "")
-    return f"{ref.object_type.value if ref.object_type else 'UNRESOLVED'}({identity})"
 
 
 def _capability_transparency_lines(
@@ -174,10 +132,6 @@ def _capability_transparency_lines(
         return ["capability transparency: (capabilities not provided)"]
     lines = ["capability transparency:"]
     lines.append(
-        "  model-expressible relation-types: "
-        + _join(rel.value for rel in sorted(RELATION_SPECS, key=lambda rel: rel.value))
-    )
-    lines.append(
         "  adapter-can-read operations: "
         + ("(none)" if not registered else _join(sorted(registered)))
     )
@@ -188,13 +142,13 @@ def _capability_transparency_lines(
         )
     if network_context is not None:
         observed = sorted(
-            {record.relation_label for record in network_context.edges.values()}
+            {record.relation for record in network_context.edges.values() if not record.retracted}
         )
         lines.append(
             "  observed relation-types: " + ("(none yet)" if not observed else _join(observed))
         )
     lines.append(
-        "  note: model-expressible ≠ adapter-readable ≠ policy-allowed ≠ case-observed; "
+        "  note: adapter-readable ≠ policy-allowed ≠ case-observed; "
         "empty observed lists mean not yet observed, not absent from the network"
     )
     return lines

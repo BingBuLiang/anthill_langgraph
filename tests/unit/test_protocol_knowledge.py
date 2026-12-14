@@ -29,7 +29,6 @@ from anthill.case.records import (
 )
 from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation
-from anthill.topology.relations import NetworkRelationType
 from anthill.host.scopes import (
     InvestigationScope,
 )
@@ -43,7 +42,6 @@ from anthill.knowledge import (
     protocol_acronyms,
     protocol_knowledge_for_text,
     register_protocol,
-    relation_types_for,
     schema_version,
     validate_protocol_vocabulary,
 )
@@ -140,8 +138,6 @@ def test_bgp_domain_exposes_its_semantic_surface() -> None:
     assert ObjectType.BGP_ROUTE in object_types_for("bgp")
     assert "READ_BGP_PEER_STATUS" in operations_for("bgp")
     assert "READ_BGP_PEER" in operations_for("bgp")
-    assert NetworkRelationType.BGP_PEER_ON_DEVICE in relation_types_for("bgp")
-    assert NetworkRelationType.BGP_PEER_CONFIGURED in relation_types_for("bgp")
 
 
 def test_acronym_vocabulary_is_complete() -> None:

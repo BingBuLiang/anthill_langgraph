@@ -64,8 +64,8 @@ async def run_captures(store, monkeypatch, respond, captures, *, readable=None, 
     return result, wires, replay.reads
 
 
-def query(mode, **args):
-    return "query_topology", {"mode": mode, **args}
+def query(**args):
+    return "query_topology", args
 
 
 def read(command, device=DEVICE):
@@ -73,7 +73,7 @@ def read(command, device=DEVICE):
 
 
 @pytest.mark.parametrize("root", [GDA, "diagnosis.scoping"])
-async def test_only_authorized_real_capture_can_refine_a_prior_empty_topology_query(
+async def test_authorized_capture_alone_does_not_change_address_query(
     root, tmp_path, monkeypatch,
 ):
     store = SQLiteDomainStore(tmp_path / "structure.db")
@@ -84,7 +84,7 @@ async def test_only_authorized_real_capture_can_refine_a_prior_empty_topology_qu
         n += 1
         feedback = context["workbench"]["feedback"]
         if n == 1:
-            return [query("FIND_ADDRESS", address="192.0.2.7")]
+            return [query(address="192.0.2.7")]
         if n == 2:
             [empty] = feedback
             assert empty["outcome"] == "EXECUTED" and not empty["result"].get("nodes")
@@ -96,12 +96,11 @@ async def test_only_authorized_real_capture_can_refine_a_prior_empty_topology_qu
             return [read("ip addr")]
         if n == 4:
             assert feedback[0]["result"]["status"] == "SUCCEEDED"
-            return [query("FIND_ADDRESS", address="192.0.2.7")]
+            return [query(address="192.0.2.7")]
         if n == 5:
             [lookup] = feedback
             assert lookup["outcome"] == "EXECUTED"
-            assert lookup["result"]["nodes"]
-            assert "192.0.2.7" in str(lookup["result"])
+            assert not lookup["result"].get("nodes")
         return [WAIT]
 
     result, _, reads = await run_captures(
@@ -114,5 +113,47 @@ async def test_only_authorized_real_capture_can_refine_a_prior_empty_topology_qu
         [observation] = tx.observations(CASE)
         assert observation.device == DEVICE
         topology = tx.topology(CASE)
-        assert any(node.object.identity["device"] == DEVICE for node in topology.nodes.values())
-        assert all(node.object.identity["device"] != "PRIVATE" for node in topology.nodes.values())
+        assert list(topology.nodes) == [DEVICE] and not topology.edges
+        [support] = topology.nodes[DEVICE].supports
+        assert tx.inventory(CASE, support.sources[0]).devices == {DEVICE, "PRIVATE"}
+        assert support.note == "Inventory membership only" and not topology.nodes[DEVICE].properties
+        case = tx.get(CASE)
+    assert store.read_raw_output(
+        case, observation.observation_id, "stdout", byte_range=(0, len(ADDRESS)),
+    ).text == ADDRESS
+
+
+@pytest.mark.parametrize("workbench", [True, False])
+async def test_reads_preserve_full_archives_without_populating_graph(tmp_path, monkeypatch, workbench):
+    captures = {
+        "ip route": "".join(
+            f"10.{i // 256}.{i % 256}.0/24 via 192.0.2.1 dev eth0\n" for i in range(500)
+        ),
+        "ip neigh show dev eth0": "192.0.2.1 dev eth0 lladdr 00:11:22:33:44:55 REACHABLE\n",
+        "show running-config": "interface Ethernet0\n ip address 192.0.2.7 255.255.255.0\nend\n",
+    }
+    store = SQLiteDomainStore(tmp_path / "reads.db")
+    commands = iter(captures)
+
+    def respond(context):
+        if workbench:
+            topology = context["workbench"]["topology"]
+            assert [n["id"] for n in topology["nodes"]] == [DEVICE] and not topology["edges"]
+        command = next(commands, None)
+        return [read(command)] if command else [WAIT]
+
+    _, _, reads = await run_captures(
+        store, monkeypatch, respond, {DEVICE: captures}, workbench_enabled=workbench,
+    )
+    assert reads == [(DEVICE, command) for command in captures]
+    with store.transaction(write=False) as tx:
+        graph = tx.topology(CASE)
+        assert list(graph.nodes) == [DEVICE] and not graph.nodes[DEVICE].properties and not graph.edges
+        observations = tx.observations(CASE)
+        assert len(observations) == len(captures)
+        for observation in observations:
+            [raw] = observation.raw_output_refs
+            assert raw.capture_complete and not raw.truncated
+            assert store.raw_outputs(CASE).read_capture(
+                raw.digest, raw.captured_bytes, account=lambda _: None,
+            ) == captures[observation.request.args["command"]].encode()

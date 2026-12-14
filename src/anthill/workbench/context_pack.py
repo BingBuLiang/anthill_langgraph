@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from ipaddress import ip_address, ip_network
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Literal
 
@@ -32,31 +31,16 @@ from anthill.evidence.records import EvidenceRecord
 from anthill.evidence.excerpts import EvidenceSpan
 from anthill.network.reads import READ_CLI
 from anthill.evidence.observation_records import ObservationRecord
-from anthill.topology.relations import (
-    RELATION_SPECS, EndpointRef, OpenTopologyObject, RelationOrigin, RouteNextHopRef, object_fingerprint,
-)
 from anthill.host.scopes import InvestigationScope
-from anthill.topology.details import RelationApplicability, TopologySupport
 from anthill.evidence.ledger import source_observation_ids
 from anthill.evidence.selection import (
     ContextPackEvidence, _epoch_match, _evidence_matches, _normalized, _select_evidence,
 )
 from anthill.network.capabilities import CapabilityRegistry
-from anthill.topology.conflicts import _has_relation_conflict
-from anthill.topology.pool import TopologyPool
-from anthill.topology.query import (
-    EdgeQuery,
-    TopologySelection,
-    select_topology,
-    edge_detail,
-)
+from anthill.topology.pool import TopologyPool, content
+from anthill.topology.versions import entity_ref
 from anthill.network.inventory import AttestedInventory
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
-
-_CONNECTION_RELATIONS = {
-    "ROUTE_NEXT_HOP", "PHYSICAL_LINK", "NEIGHBOR_REPORTED", "REPORTED_CONNECTIVITY",
-}
-
 
 def initial_context(*, lab: str, task: TaskContract, epochs: ContextEpochs) -> dict[str, str]:
     """Render authorized devices and already-bound epochs, never provide authority."""
@@ -81,7 +65,7 @@ def build_context_pack(
     focus: ContextPackFocus | None = None,
     read_feedback: ReadFeedback | None = None,
     observations: Sequence[ObservationRecord] = (),
-    relation_projection: TopologySelection | None = None,
+    relation_projection: TopologyPool | None = None,
     research_topology: bool = False,
     focus_handoff: bool = False,
     prioritize_connection_ports: bool = False,
@@ -131,98 +115,34 @@ def build_context_pack(
         )
     requested_relations = set(selection.topology_refs)
     recent_read_refs = {read_feedback.observation_id, *read_feedback.evidence_refs} if read_feedback else set()
-    projection = relation_projection or select_topology(
-        topology=network_view,
-        observations=observations, ledger=ledger, capabilities=capabilities, epochs=target,
-        invalidations=getattr(ledger, "invalidations", None),
-    )
+    projection = relation_projection or TopologyPool(case_id=case.case_id)
+    if projection.case_id != case.case_id:
+        raise ContractViolation("CASE_MISMATCH: topology projection belongs to another case")
     specific_topology_hints = (hints | symptom_hints) - _normalized(tuple(case.task.readable_devices))
-    selected_groups = _select_relation_groups(
-        projection, hints, requested_relations, recent_read_refs, specific_topology_hints,
-        acquired=set(acquired_topology), task_hints=symptom_hints, research=research_topology,
-        observers=_normalized(tuple(scope.observation_targets)),
-        route_scopes={(item.device.casefold(), item.vrf, item.interface) for item in scope.targets},
-    )
     observation_by_ref = {row.observation_id: row for row in observations}
+    def tokens(node):
+        return _normalized((node.id, node.type, *node.id.split("/")))
 
-    def source_order(source: TopologySupport) -> tuple:
-        return (
-            source.origin.value,
-            tuple(sorted(_observation_key(observation_by_ref[ref])
-                         for ref in source.observation_refs if ref in observation_by_ref)),
-            source.declared_source_refs,
-            source.reasons,
-        )
+    def priority(node):
+        return (entity_ref("node", node.id) not in requested_relations,
+                not bool(specific_topology_hints & tokens(node)), not bool(hints & tokens(node)), node.id)
 
-    visible_groups = selected_groups if research_topology else selected_groups[:limit]
-    # A device match alone can fan out to every local port. Narrow the
-    # handoff only when an authorized object matches a more specific task hint.
-    # Keep the full exploration view and the underlying Pool intact.
-    node_candidates = projection.nodes
-    if focus_handoff and research_topology and specific_topology_hints:
-        focused_objects = {
-            object_fingerprint(node.object) for node in projection.nodes
-            if specific_topology_hints & _selection_tokens(node.object)
-        }
-        if focused_objects:
-            visible_groups = [
-                group for group in visible_groups
-                if group.summary.id in requested_relations
-                or group.summary.relation_type in _CONNECTION_RELATIONS
-                or _has_relation_conflict(group)
-                or any(object_fingerprint(obj) in focused_objects
-                       for obj in (group.summary.source_object, group.summary.target_object))
-            ]
-            focused_objects.update(
-                object_fingerprint(obj) for group in visible_groups
-                for obj in (group.summary.source_object, group.summary.target_object)
-            )
-            node_candidates = tuple(
-                node for node in projection.nodes
-                if node.id in requested_relations or object_fingerprint(node.object) in focused_objects
-                or (node.object.object_type == "DEVICE" and hints & _selection_tokens(node.object))
-            )
-    relations = tuple(
-        edge_detail(
-            sorted(
-                (row for row in group.rows if row.source.applicability is RelationApplicability.CURRENT),
-                key=lambda row: source_order(row.source),
-            ),
-            tuple(sorted(group.summary.conflicting_relation_refs, key=network_view.semantic_key)),
-        )
-        for group in visible_groups
-    )
-    connection_ports = set()
-    if prioritize_connection_ports:
-        # Keep the ports for a few already-ranked, task-relevant relations ahead
-        # of a large flat inventory. Do not promote all ports on a focused device.
-        connection_ports.update(
-            object_fingerprint(endpoint)
-            for row in relations[:4]
-            if row.relation_type in _CONNECTION_RELATIONS
-            for endpoint in (row.source_object, row.target_object)
-            if getattr(endpoint, "object_type", None) == "INTERFACE"
-        )
-    nodes = sorted(
-        node_candidates,
-        key=lambda row: (
-            row.id not in requested_relations,
-            object_fingerprint(row.object) not in connection_ports,
-            not bool(specific_topology_hints & _selection_tokens(row.object)),
-            not bool(hints & _selection_tokens(row.object)),
-            object_fingerprint(row.object),
-        ),
-    )
-    source_refs = {ref for item in relations for source in item.sources for ref in source.evidence_refs}
+    nodes = sorted(projection.nodes.values(), key=priority)
+    edges = sorted(projection.edges.values(), key=lambda e: (
+        entity_ref("edge", e.id) not in requested_relations,
+        min(priority(projection.nodes[k])[:-1] for k in (e.source, e.target)),
+        entity_ref("edge", e.id) not in acquired_topology,
+        not any(ref in recent_read_refs for group in e.supports for ref in group.sources),
+        int(e.id[1:]),
+    ))
+    relations = edges if research_topology else edges[:limit]
+    source_refs = {ref for item in relations for group in item.supports for ref in group.sources}
     read_refs = set(read_feedback.evidence_refs) & active.keys() if read_feedback else set()
     # A graph citation is metadata. Deliver bounded, complete fact rows separately
     # when they support already-visible Scoping knowledge.
     shown_sources = set(source_refs)
     for node in nodes[:limit]:
-        shown_sources.update(
-            ref for key in node.attributes for source in node.attribute_sources.get(key, ())
-            if source.origin is RelationOrigin.OBSERVATION_DERIVED for ref in source.refs
-        )
+        shown_sources.update(ref for values in node.properties.values() for value in values for ref in value.sources)
     scoped_facts = {
         ref for ref in shown_sources if scoped_operations is not None
         and (record := active.get(ref)) is not None and record.fact.get("kind") == VRP_TOPOLOGY_FACT
@@ -245,9 +165,9 @@ def build_context_pack(
     def fact_rank(ref: str) -> tuple:
         row = active[ref]
         obj = ObjectRef.model_validate(row.fact["object"])
-        specific = bool(specific_topology_hints & _selection_tokens(obj))
+        specific = bool(specific_topology_hints & _normalized(tuple(obj.identity.values())))
         return (not specific, obj.object_type != "INTERFACE", row.origin is not EvidenceOrigin.EXPLICIT_CONFIG,
-                -len(row.fact.get("attributes", {})), object_fingerprint(obj), evidence_key(row))
+                -len(row.fact.get("attributes", {})), sorted(obj.identity.items()), evidence_key(row))
 
     priority_facts = {ref: index for index, ref in enumerate(sorted(scoped_facts, key=fact_rank)[:max(1, limit // 2)])}
     source_refs.update(scoped_facts)
@@ -313,19 +233,10 @@ def build_context_pack(
     # 的操作在读取授权层以 PermissionDenied / UnsupportedCapability 显式拒绝，
     # 不会回落成本例观测里的“空”。
     capability_transparency = PackCapabilityTransparency() if scoped_operations is not None else PackCapabilityTransparency(
-        model_expressible_relation_types=tuple(
-            relation_type.value for relation_type in sorted(RELATION_SPECS, key=lambda t: t.value)
-        ),
         adapter_can_read_operations=tuple(sorted(capabilities.operations)),
         policy_allowed_operations=tuple(sorted(allowed_operations)),
-        observed_relation_types=tuple(
-            sorted(
-                {
-                    group.summary.relation_label for group in projection.edges for row in group.rows
-                    if row.source.origin is RelationOrigin.OBSERVATION_DERIVED
-                }
-            )
-        ),
+        observed_relation_types=tuple(sorted({edge.relation for edge in projection.edges.values()
+                                              if any(g.basis == "observed" for g in edge.supports)})),
         observed_evidence_operations=tuple(
             sorted({record.capability for record in active.values() if record.capability})
         ),
@@ -401,12 +312,10 @@ def build_context_pack(
         ),
         target_epochs=target,
         topology=PackTopology(
-            nodes=tuple(nodes[:limit]),
-            edges=relations,
-            omitted_nodes=len(projection.nodes) - min(len(nodes), limit),
-            omitted_edges=(sum(any(row.source.applicability is RelationApplicability.CURRENT
-                                   for row in group.rows) for group in projection.edges) - len(relations)
-                           if research_topology else len(selected_groups) - len(relations)),
+            nodes=tuple(content(n) for n in nodes[:limit]),
+            edges=tuple(content(e) for e in relations),
+            omitted_nodes=max(0, len(nodes) - limit),
+            omitted_edges=len(edges) - len(relations),
         ),
         evidence_summary=visible_evidence,
         evidence_lineage=lineage,
@@ -435,105 +344,6 @@ def build_context_pack(
         omitted_retained_spans=omitted_retained_spans,
     )
     return pack.model_copy(deep=True)
-
-
-def _selection_tokens(endpoint: EndpointRef) -> set[str]:
-    tokens = tuple(
-        value for key, value in endpoint.identity.items()
-        if key not in {"observation", "vrf", "afi_safi", "stage"}
-    )
-    if isinstance(endpoint, OpenTopologyObject):
-        tokens += (endpoint.domain_type, *endpoint.scope.values())
-    return _normalized(tokens)
-
-
-def _select_relation_groups(
-    projection: TopologySelection, hints: set[str], requested: set[str],
-    recent: set[str], specific_hints: set[str], *, acquired: set[str] | None = None,
-    task_hints: set[str] | None = None, research: bool = False,
-    observers: set[str] | None = None,
-    route_scopes: set[tuple[str, str | None, str | None]] | None = None,
-) -> list[EdgeQuery]:
-    """Rank already authorized positive reports; selection is never route computation."""
-    acquired = acquired or set()
-    task_hints = task_hints or set()
-    addresses = set()
-    for value in task_hints | specific_hints:
-        try:
-            addresses.add(ip_address(value))
-        except ValueError:
-            pass
-    current = [g for g in projection.edges if any(
-        row.source.applicability is RelationApplicability.CURRENT for row in g.rows
-    )]
-    # Scope continuity is observer-local. An identical VRF name on another
-    # device (or the same address in another VRF) does not join two reports.
-    coverage, via, locality = set(), {}, {}
-    observers = (observers or set()) | hints | task_hints
-    route_scopes = route_scopes or set()
-    for group in current:
-        detail = group.summary
-        report = detail.reported_target or detail.target_object
-        if detail.relation_type == "ROUTE_NEXT_HOP" and isinstance(report, RouteNextHopRef):
-            matching_observer = report.observer.casefold() in observers
-            matching_scope = any(device == report.observer.casefold() and vrf is not None
-                                 and vrf == report.routing_context and (iface is None or iface == report.out_interface)
-                                 for device, vrf, iface in route_scopes)
-            recent_source = any(recent.intersection((*row.source.evidence_refs, *row.source.observation_refs))
-                                for row in group.rows)
-            locality[detail.id] = (0 if matching_scope else 1 if matching_observer else
-                                   2 if detail.id in acquired or recent_source else 3)
-            if (not research or locality[detail.id] < 3) and any(
-                address in ip_network(report.prefix) for address in addresses
-            ):
-                coverage.add(detail.id)
-                if report.next_hop:
-                    via.setdefault((report.observer, report.routing_context), set()).add(ip_address(report.next_hop))
-
-    ranked = {}
-    neighborhood = set()
-    for group in current:
-        detail = group.summary
-        tokens = _selection_tokens(detail.source_object) | _selection_tokens(detail.target_object)
-        report = detail.reported_target or detail.target_object
-        explicit = detail.id in requested
-        corrected = _has_relation_conflict(group)
-        acquired_here = detail.id in acquired or any(recent.intersection((*row.source.evidence_refs, *row.source.observation_refs))
-                                                     for row in group.rows)
-        transit = isinstance(report, RouteNextHopRef) and any(
-            addr in ip_network(report.prefix) for addr in via.get((report.observer, report.routing_context), ())
-        )
-        specific = bool(specific_hints & tokens)
-        direct = bool(hints & tokens)
-        rib = isinstance(report, RouteNextHopRef)
-        # Outside research the existing item limit still applies. Inside it,
-        # unmatched bulk RIB rows remain queryable rather than consuming the
-        # whole wire merely because their capture just arrived.
-        if explicit: rank = 0
-        elif corrected: rank = 1
-        elif detail.id in coverage: rank = 2
-        elif specific or transit: rank = 3
-        elif not rib and (direct or acquired_here): rank = 4
-        elif not research and (direct or acquired_here): rank = 5
-        else: continue
-        ranked[detail.id] = rank
-        neighborhood.update(group.rows[0].key[1:])
-    for group in current:
-        detail = group.summary
-        if detail.id in ranked or not neighborhood.intersection(group.rows[0].key[1:]):
-            continue
-        if research and isinstance(detail.reported_target or detail.target_object, RouteNextHopRef):
-            continue
-        ranked[detail.id] = 6
-    return sorted((group for group in current if group.summary.id in ranked), key=lambda group: (
-        ranked[group.summary.id],
-        locality.get(group.summary.id, 1),
-        not any(recent.intersection((*row.source.evidence_refs, *row.source.observation_refs)) for row in group.rows),
-        group.rows[0].key,
-        tuple(sorted(map(object_fingerprint, (
-            group.rows[0].original_source, group.rows[0].original_target,
-        )))),
-    ))
 
 
 def _observed_command(row: ObservationRecord) -> str | None:

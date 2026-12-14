@@ -33,8 +33,6 @@ _PUBLIC_PERMISSION_GUIDANCE = {
     ),
     "RECALL_CURSOR_INVALID": "Restart recall or use the cursor returned for the same target.",
     "RECALL_UNAVAILABLE": "Use message for your message ID or interaction for your turn ID.",
-    "TOPOLOGY_CURSOR_STALE": "Restart the topology query against the current view.",
-    "TOPOLOGY_DEVICE_OUTSIDE_SCOPE": "Choose a device in readable_devices.",
     "USE_READ_CLI": "For CLI reads, use read_cli with device, command, and purpose.",
 }
 

@@ -3,15 +3,12 @@
 import json
 from hashlib import sha256
 
-import pytest
 from test_interaction_c0_native_wire import ROOT, diagnose, response
 from test_runtime_evaluation import WAIT
 
-from anthill.network.object_ref import ObjectRef
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
-from anthill.topology.versions import topology_version
 
 CAPTURES = ROOT / "CTBench_question/37"
 CORE = "CORE_SW_01"
@@ -58,64 +55,33 @@ def read(command):
     return "read_cli", {"device": CORE, "command": command, "purpose": "Inspect the local record."}
 
 
-@pytest.mark.parametrize("selector", (f"vip {VIP}", "", "ipv6", "ipv4"))
-async def test_vrrp_selector_preserves_canonical_instance_and_refuses_conflict(
-    tmp_path, monkeypatch, selector,
-):
+async def test_vrrp_capture_remains_accessible_to_explicit_property_write(tmp_path, monkeypatch):
     replay = CapturedRead([CLI])
     turns = []
-    refs = []
 
     async def provider(body, ctx):
         turns.append(ctx)
-        stage = len(turns)
-        if stage == 1:
+        if len(turns) == 1:
             return response(read(CLI))
-        if stage == 2:
-            [feedback] = ctx["workbench"]["feedback"]
-            return response(("restore_evidence", {
-                "observation_ids": [feedback["result"]["observation_id"]],
-            }))
-        if stage == 3:
+        if len(turns) == 2:
+            [read_event] = ctx["workbench"]["feedback"]
+            return response(("restore_evidence", {"observation_ids": [read_event["result"]["observation_id"]]}))
+        if len(turns) == 3:
             [restored] = ctx["workbench"]["feedback"]
-            pin = restored["result"]["material_ref"]
-            refs.append(pin)
-            return response(("assert_structure", {"assertions": [{
-                "subject": f"{CORE} {INTERFACE} VRRP group 5 {selector}".strip(),
-                "basis_refs": [pin],
+            return response(("assert_structure", {"operations": [{
+                "op": "upsert_node", "id": f"{CORE}/{INTERFACE}", "type": "interface",
+                "sources": [restored["result"]["material_ref"]], "basis": "observed",
+                "properties": {"virtual_ip": VIP},
             }]}))
-        if stage == 4:
-            [feedback] = ctx["workbench"]["feedback"]
-            [result] = feedback["result"]["assertions"]
-            if selector == "ipv6":
-                assert feedback["result"]["status"] == "REJECTED"
-                assert result["outcome"] == "AMBIGUOUS_SUBJECT", result
-                assert result["code"] == "STRUCTURAL_VRRP_SOURCE_REQUIRED"
-                assert not result.get("refs")
-            else:
-                # The cited window identifies exactly one instance, even without a family.
-                assert result["outcome"] == "ALREADY_EXISTS", result
-                assert result["basis_indices"] == [0]
         return response(WAIT)
 
-    result, store, _ = await diagnose(
-        tmp_path, monkeypatch, replay.environment(), scenario(), provider,
-    )
-    assert replay.calls == [CLI] and len(turns) >= 4
+    result, store, _ = await diagnose(tmp_path, monkeypatch, replay.environment(), scenario(), provider)
     with store.transaction(write=False) as tx:
-        g = tx.topology(result.case_id)
-        identifier = g.node_id(ObjectRef(object_type="VRRP_INSTANCE", identity={
-            "device": CORE, "interface": INTERFACE, "vrid": "5", "family": "ipv4",
-        }))
-        assert g.nodes[identifier].attributes["virtual_ip"] == VIP
-        before = turns[2]["workbench"]["source_revision"]["topology"]
-        assert turns[3]["workbench"]["source_revision"]["topology"] == before
-        assert topology_version(g.model_dump(mode="json")) == before
-        if selector != "ipv6":
-            [feedback] = turns[3]["workbench"]["feedback"]
-            assert feedback["result"]["assertions"][0]["refs"] == [identifier]
+        node = tx.topology(result.case_id).nodes[f"{CORE}/{INTERFACE}"]
+        [record] = node.properties["virtual_ip"]
+        assert record.value == VIP
         [observation] = tx.observations(result.case_id)
-        span = tx.span(result.case_id, refs[0])
+        span = tx.span(result.case_id, record.sources[0])
         assert span.observation_id == observation.observation_id
         assert (span.start_byte, span.end_byte) == (0, len(replay.captures[CLI]))
         assert observation.raw_output_refs[0].digest == sha256(replay.captures[CLI]).hexdigest()

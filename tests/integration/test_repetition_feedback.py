@@ -244,12 +244,20 @@ async def test_repeated_denied_batch_warns_without_forcing_handoff(tmp_path, mon
         assert tx.handoff_count(CASE) == 0
 
 
-def test_recorded_q37_already_visible_read_batches():
+def history_branch(archive, tmp_path):
+    from test_interaction_history_completion import copy_history_fixture
+    path = tmp_path / "history.db"
+    with sqlite3.connect(archive.as_uri() + "?mode=ro&immutable=1", uri=True) as source, sqlite3.connect(path) as db:
+        copy_history_fixture(source, db)
+    return SQLiteDomainStore(path, read_only=True)
+
+
+def test_recorded_q37_already_visible_read_batches(tmp_path):
     trace = os.environ.get("ANTHILL_Q37_CACHE_TRACE")
     if not trace:
         pytest.skip("Set ANTHILL_Q37_CACHE_TRACE to replay the cached-read Q37 trace.")
     archive = (Path(trace) / "state.sqlite3").resolve()
-    store = SQLiteDomainStore(archive, read_only=True)
+    store = history_branch(archive, tmp_path)
     with sqlite3.connect(archive.as_uri() + "?immutable=1", uri=True) as db:
         case, = db.execute("SELECT case_id FROM cases").fetchone()
         turns = [turn for turn, in db.execute("SELECT turn FROM model_turns WHERE reply IS NOT NULL ORDER BY rowid")]
@@ -360,14 +368,14 @@ def test_cached_batch_streak_resets_on_new_material_or_delivery():
         assert next_hint["actions"][0]["count"] == (2 if replaced else 3)
 
 
-def test_q37_exact_interleaved_history_and_terminal_error():
+def test_q37_exact_interleaved_history_and_terminal_error(tmp_path):
     root = os.environ.get("ANTHILL_TRACE_ROOT")
     if not root:
         pytest.skip("Set ANTHILL_TRACE_ROOT for the Q37 interrupted cycles.")
     path = Path(root).resolve() / "20261214-095450-Q37" / "state.sqlite3"
     with sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True) as db:
         case, = db.execute("SELECT case_id FROM cases").fetchone()
-    with SQLiteDomainStore(path, read_only=True).transaction(write=False) as tx:
+    with history_branch(path, tmp_path).transaction(write=False) as tx:
         log = tx.diagnosis_events(case)
         for actor in ("diagnosis.scoping", "diagnosis.general"):
             history = tx.history(case, actor)
@@ -486,8 +494,8 @@ def test_epoch_change_drops_only_older_executions():
 
 def test_new_evidence_for_requested_target_and_unchanged_topology_output():
     def query(turn):
-        return exchange(turn, "query_topology", {"mode": "LIST_DEVICES"},
-                        result={"devices": ["A"], "_selection_version": turn})
+        return exchange(turn, "query_topology", {},
+                        result={"nodes": [{"id": "A", "type": "device"}], "edges": [], "_selection_version": turn})
     assert repetition_feedback([query("a"), query("b")])["count"] == 2
     history = [exchange(t, "request", {"receiver": "verifier", "references": ["hyp:a@1"],
                                        "content": "Check this target."}) for t in "ab"]

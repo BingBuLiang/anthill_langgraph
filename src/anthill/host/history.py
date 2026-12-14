@@ -5,6 +5,7 @@ from json import dumps, loads
 
 from anthill.communication.messages import PARAMETERS
 from anthill.contracts.errors import PermissionDenied
+from anthill.topology.versions import entity_ref, topology_version
 
 
 def material_delivered(tx, case_id, actor):
@@ -111,9 +112,6 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             changed[row["evaluation"]["target_ref"].partition("@")[0]] = pos
         elif kind == "closed":
             changed[row["request_id"]] = pos
-        elif kind == "topology_retracted":
-            for pin in row["pins"]:
-                changed[pin.partition("@")[0]] = pos
 
     def since(name, args, result):
         start = max(boundary, changed.get(name, 0))
@@ -189,8 +187,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                         "_archive_digest", "_archive_stamp",
                     }}
             elif name == "assert_structure":
-                fresh = any(r["outcome"] == "WRITTEN" for r in result.get("assertions", ()))
-                result = {k: v for k, v in result.items() if k != "retry_guidance"}
+                fresh = any(r.get("changed") for r in result.get("operations", ()))
             elif name in {"search_evidence", "query_topology"}:
                 ignored = {"reused_result", "_selection_version"}
                 result = {k: v for k, v in result.items() if k not in ignored}
@@ -250,7 +247,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
         result = result if isinstance(result, dict) else {}
         detail = next(iter(event.get("detail") or ()), {})
         if name == "assert_structure":
-            detail = next((row for row in result.get("assertions", ()) if row.get("code")), detail)
+            detail = next((row for row in result.get("operations", ()) if row.get("code")), detail)
         code = event.get("reason_code") or detail.get("code") or result.get("error_code")
         notice = {"tool": name, "last_tool_call_id": call["id"], "count": counts[key],
                   "outcome": status, "status": result.get("status", status)}
@@ -304,13 +301,32 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
     return {"kind": "REPEATED_TOOL_BATCH", "actions": notices}
 
 
-def _confirmed_raw_spans(tx, case_id, workbench, materials):
-    """Mark only exact raw text actually present on this turn, not citation-only pins."""
+def _confirmed_material(tx, case_id, workbench, materials):
+    """Archive only exact delivered topology rows and mark actually present raw text."""
     candidates = [event.get("result") for event in workbench.get("feedback", ())]
     candidates.extend(workbench.get("evidence_working_set", ()))
     for item in workbench.get("native_history", ()):
         if item["role"] == "tool":
             candidates.append(loads(item["content"]).get("result"))
+    pending = {ref for ref in materials if ref.startswith("topology:")}
+    if pending:
+        for row in tx.diagnosis_events(case_id):
+            if row["kind"] == "topology_archived":
+                pending.difference_update(row["entities"])
+    if pending:
+        entities = {}
+        for view in [workbench.get("topology", {}), *candidates]:
+            if not isinstance(view, dict):
+                continue
+            for kind in ("node", "edge"):
+                for row in view.get(kind + "s", ()):
+                    if not isinstance(row, dict) or not row.get("supports"):
+                        continue
+                    pin = f"{entity_ref(kind, row['id'])}@{topology_version(row)}"
+                    if pin in pending:
+                        entities[pin] = row
+        if entities:
+            tx.record(case_id, kind="topology_archived", entities=entities)
     spans = set()
     for result in candidates:
         if not isinstance(result, dict) or not isinstance(text := result.get("text"), str):
@@ -356,7 +372,7 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
         tx.record(case_id, kind="delivery", turn=turn, actor=actor,
                   confirmed=receipts, references=references)
     if materials:
-        raw = _confirmed_raw_spans(tx, case_id, context["workbench"], set(materials))
+        raw = _confirmed_material(tx, case_id, context["workbench"], set(materials))
         tx.record(case_id, kind="material_delivered", actor=actor, turn=turn, refs=list(materials),
                   **({"raw_spans": raw} if raw else {}))
     return True

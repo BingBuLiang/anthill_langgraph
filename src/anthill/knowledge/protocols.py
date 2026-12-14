@@ -18,7 +18,7 @@ r"""L1 结构化协议知识模型：带版本、可校验、可被 L1 各层消
    这是 $\Pi$ 的一种候选来源；协议域最终仍由 Host 按既有规则核定。
 2. **知识 ≠ 断言**：条目里的候选方向、模板、取证线索都不是 TRUE/FALSE，也不会写进
    Evidence；它们只是“值得先看哪里 / 还缺什么上下文 / 可以主动看什么”。
-3. **不发明对象类型与操作**：`object_types` / `operations` / `relation_types` 里
+3. **不发明对象类型与操作**：`object_types` / `operations` 里
    引用的东西必须已经被 `ObjectType` 与能力注册表登记；宁可少列，不列空壳。
 4. **版本化**：整份知识表带 `schema_version`，每条协议域条目再带自己的 `version`，
    使“改了协议知识”可以被审计，而不是暗改规则。
@@ -39,7 +39,6 @@ from pydantic import Field, field_validator, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.network.read_types import ObjectType
-from anthill.topology.relations import NetworkRelationType
 
 DEFAULT_SCHEMA_VERSION = "protocol-knowledge-v1"
 """知识表 schema 版本；注册表复用该值标记整表的可校验性。
@@ -63,14 +62,12 @@ def _mentions(haystack: str, keyword: str) -> bool:
 class ForensicLead(StrictModel):
     r"""面向辅助 Agent 的**主动取证**线索：为已确立协议域建议“可以主动看什么”。
 
-    它把“什么材料能缩小方向”显式化，但**不**执行任何判定：`object_types` /
-    `relation_types` 只描述与该线索相关的语义面，Agent 可以据此决定是否、如何
+    它把“什么材料能缩小方向”显式化，但**不**执行任何判定：`object_types` 只描述与该线索相关的语义面，Agent 可以据此决定是否、如何
     去取证据，而不是由本模型替它下结论。
     """
 
     question: str = Field(min_length=1)
     object_types: tuple[ObjectType, ...] = ()
-    relation_types: tuple[NetworkRelationType, ...] = ()
     rationale: str = Field(min_length=1)
 
 
@@ -87,7 +84,6 @@ class ProtocolDomainKnowledge(StrictModel):
         acronyms: 属于本协议域的大写缩写；用于对象线索过滤（``_unique_objects``）。
         object_types: 与该协议域相关的已登记对象类型。
         operations: 与该协议域相关的观测操作名（与能力注册表一致）。
-        relation_types: 与该协议域相关的已登记关系类型。
         forensics: 面向辅助 Agent 的主动取证线索。
         source: 条目来源；用于审计知识是内置还是外部引入。
         notes: 自由文本备注（不参与判定）。
@@ -102,7 +98,6 @@ class ProtocolDomainKnowledge(StrictModel):
     acronyms: tuple[str, ...] = ()
     object_types: tuple[ObjectType, ...] = ()
     operations: tuple[str, ...] = ()
-    relation_types: tuple[NetworkRelationType, ...] = ()
     forensics: tuple[ForensicLead, ...] = ()
     source: str = "anthill-builtin"
     notes: str = ""
@@ -122,7 +117,6 @@ class ProtocolDomainKnowledge(StrictModel):
             ("acronyms", self.acronyms),
             ("object_types", self.object_types),
             ("operations", self.operations),
-            ("relation_types", self.relation_types),
         ):
             if len(set(values)) != len(values):
                 raise ValueError(f"{name} must not repeat a value")
@@ -182,10 +176,6 @@ class ProtocolKnowledgeRegistry:
     def operations_for(self, domain: str) -> tuple[str, ...]:
         entry = self._entries.get(domain.strip().casefold())
         return () if entry is None else entry.operations
-
-    def relation_types_for(self, domain: str) -> tuple[NetworkRelationType, ...]:
-        entry = self._entries.get(domain.strip().casefold())
-        return () if entry is None else entry.relation_types
 
     def forensics_for(self, domain: str) -> tuple[ForensicLead, ...]:
         entry = self._entries.get(domain.strip().casefold())
@@ -261,17 +251,11 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
             ObjectType.ROUTE_MAP_ENTRY,
         ),
         operations=("READ_BGP_PEER_STATUS", "READ_BGP_PEER", "READ_BGP_ROUTE", "READ_IP_ROUTE"),
-        relation_types=(
-            NetworkRelationType.BGP_PEER_ON_DEVICE,
-            NetworkRelationType.BGP_PEER_CONFIGURED,
-            NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER,
-        ),
         forensics=(
             ForensicLead(
                 question="Which BGP neighbours does the device currently report, and in "
                 "which session state?",
                 object_types=(ObjectType.BGP_PEER,),
-                relation_types=(NetworkRelationType.BGP_PEER_ON_DEVICE,),
                 rationale=(
                     "per-neighbour session state locates the failure at the TCP/FSM "
                     "layer or the remote side, before touching routing. Confirm the "
@@ -296,7 +280,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
                 question="Which route-map stages are bound to the peer facing the "
                 "symptom, and what do they match?",
                 object_types=(ObjectType.ROUTING_POLICY, ObjectType.ROUTE_MAP_ENTRY),
-                relation_types=(NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER,),
                 rationale="a policy binding scopes where a prefix could be filtered",
             ),
         ),
@@ -320,13 +303,11 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         keywords=("vrrp", "dual-master", "dual master", "virtual router", "双主"),
         acronyms=("VRRP",),
         object_types=(ObjectType.VRRP_INSTANCE, ObjectType.INTERFACE),
-        relation_types=(NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,),
         forensics=(
             ForensicLead(
                 question="Which VRRP instances and VRIDs does the device report, and in "
                 "which role?",
                 object_types=(ObjectType.VRRP_INSTANCE,),
-                relation_types=(NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,),
                 rationale="instance roles and priority decide who should own the virtual "
                 "address",
             ),
@@ -390,7 +371,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         ),
         keywords=("route-policy", "route-map", "路由策略"),
         object_types=(ObjectType.ROUTING_POLICY, ObjectType.ROUTE_MAP_ENTRY),
-        relation_types=(NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER,),
     ),
     ProtocolDomainKnowledge(
         domain="forwarding",
@@ -475,9 +455,6 @@ def operations_for(domain: str) -> tuple[str, ...]:
     return _REGISTRY.operations_for(domain)
 
 
-def relation_types_for(domain: str) -> tuple[NetworkRelationType, ...]:
-    return _REGISTRY.relation_types_for(domain)
-
 
 def forensics_for(domain: str) -> tuple[ForensicLead, ...]:
     return _REGISTRY.forensics_for(domain)
@@ -509,7 +486,6 @@ __all__ = [
     "protocol_acronyms",
     "protocol_knowledge_for_text",
     "register_protocol",
-    "relation_types_for",
     "schema_version",
     "validate_protocol_vocabulary",
 ]

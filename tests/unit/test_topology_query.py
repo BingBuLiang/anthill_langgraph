@@ -1,537 +1,157 @@
-"""Exercise the production relation derivation and the Case-local projected semantics."""
-
-from datetime import UTC, datetime, timedelta
-
+"""Frozen open graph behavior, independent of the network adapter."""
 import pytest
-from fixtures.config_evidence import SAMPLE_BGP_RAW, produce_config_material
 
-from anthill.host.budget import BudgetLedger
-from anthill.workbench.context_pack import build_context_pack
-from anthill.network.inventory import AttestedInventory, EndpointAlias
-from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.network.object_ref import ObjectRef
-from anthill.evidence.epochs import ContextEpochs
-from anthill.workbench.views import ContextPackFocus
-from anthill.evidence.status import ObservationStatus
-from anthill.network.reads import ReadRequest
-from anthill.topology.relations import NetworkRelationType
-from anthill.host.scopes import InvestigationScope
-from anthill.topology.details import (
-    TopologyEdgeDetail,
-)
-from anthill.evidence.interpreter import ObservationInterpreter
-from anthill.evidence.ledger import InMemoryEvidenceLedger, InvalidationKind
-from anthill.evidence.observation_records import ObservationRecord
-from anthill.network.capabilities import containerlab_capabilities
-from anthill.topology.pool import TopologyPool
-from anthill.network.derivation import relations_from_observation_evidence
-from anthill.network.frr import READ_LLDP_NEIGHBORS
-from anthill.topology.query import TopologySelection, select_topology
+from anthill.topology.pool import TopologyPool, Query, operation, canonical
+from anthill.topology.query import inspect_topology, select_topology
 
-CASE = "case:projection"
-NOW = datetime(2026, 11, 26, tzinfo=UTC)
-EPOCHS = ContextEpochs(config_epoch="C1", state_epoch="S1")
+BASE = {"sources": ["span:a"], "basis": "observed"}
 
 
-def lldp(device, port, peer, peer_port, *, suffix="", observed_at=NOW, state="S1"):
-    oid = f"obs:{device}{suffix}"
-    request = ReadRequest(
-        request_id=f"req:{device}{suffix}",
-        case_id=CASE,
-        device=device,
-        operation=READ_LLDP_NEIGHBORS,
-    )
-    payload = {
-        "device": device, "completeness": "COMPLETE",
-        "adjacencies": [{
-            "local_device": device, "local_interface": port,
-            "remote_device": peer, "remote_interface": peer_port,
-        }],
-    }
-    return ObservationRecord(
-        observation_id=oid,
-        request_id=request.request_id,
-        case_id=CASE,
-        device=device,
-        operation=READ_LLDP_NEIGHBORS,
-        status=ObservationStatus.SUCCEEDED,
-        collected_at=observed_at,
-        payload=payload | {"config_epoch": "C1", "state_epoch": state},
-        request=request,
-    )
+def write(graph, op, **fields):
+    return graph.apply(operation.validate_python({
+        **(BASE if op != "retract" else {}), "op": op, **fields,
+    }))
 
 
-def inventory(*aliases, ref="inventory:laboratory", devices=frozenset("ABC")):
-    return AttestedInventory(
-        source_ref=ref,
-        lab_name="laboratory",
-        devices=devices,
-        config_epoch="C1",
-        endpoint_aliases=tuple(
-            EndpointAlias(
-                observation_id=obs.observation_id,
-                reporter=obs.device,
-                reported_device=reported,
-                reported_interface=port,
-                device=target,
-                interface=port,
-            )
-            for obs, reported, port, target in aliases
-        ),
-    )
+def node(graph, name, **props):
+    return write(graph, "upsert_node", id=name, type="virtual circuit", properties=props)
 
 
-def project_lldp(observations, inventories=(), epochs=EPOCHS, *, devices=None):
-    capabilities = containerlab_capabilities()
-    interpreter = ObservationInterpreter(capabilities)
-    ledger = InMemoryEvidenceLedger()
-    relations = []
-    for observation in observations:
-        records = interpreter.interpret_result(observation.request, observation).records
-        for record in records:
-            ledger.append_once(record)
-        relations.extend(relations_from_observation_evidence(observation, records).relations)
-    view = TopologyPool(case_id=CASE).ingest(relations)
-    return view, select_topology(
-        topology=view,
-        observations=observations,
-        ledger=ledger,
-        capabilities=capabilities,
-        epochs=epochs,
-        inventories=inventories,
-        devices=devices,
-    )
+def edge(graph, a="x", b="y", **props):
+    return write(graph, "add_edge", source=a, relation="new protocol", target=b, properties=props)
 
 
-def detail(projection: TopologySelection, ref: str) -> TopologyEdgeDetail:
-    return next(edge.summary for edge in projection.edges if edge.summary.id == ref)
+@pytest.fixture
+def graph():
+    g = TopologyPool(case_id="case:test")
+    for name in "xyz":
+        node(g, name)
+    return g
 
 
-def test_same_remote_name_stays_local_until_attested_and_versions_are_rechecked():
-    a = lldp("A", "a1", "shared-name", "b1")
-    a2 = lldp("A", "a1", "shared-name", "b1", suffix="repeat")
-    c = lldp("C", "c1", "shared-name", "b1")
-    aliases = inventory((a, "shared-name", "b1", "B"), (a2, "shared-name", "b1", "B"))
-
-    view, initial = project_lldp((a, a2, c))
-    assert len(initial.edges) == 2
-    assert {row.relation_type for row in view.edges.values()} == {NetworkRelationType.NEIGHBOR_REPORTED}
-    assert all("device" not in view.endpoints(row)[1].identity for row in view.edges.values())
-    _, resolved = project_lldp((a, a2, c), (aliases,))
-    assert len(resolved.edges) == 2
-    group = detail(resolved, next(iter(view.edges)))
-    assert group.target_object.identity == {"device": "B", "name": "b1"}
-    assert len({ref for row in group.sources for ref in row.observation_refs}) == 2
-    assert group.sources[0].alias_refs == (aliases.source_ref,)
-    assert view.endpoints(next(iter(view.edges.values())))[1].identity["reported_device"] == "SHARED-NAME"
-
-    _, changed = project_lldp(
-        (a, a2, c),
-        (aliases,),
-        ContextEpochs(
-            config_epoch="C2",
-            state_epoch="S2",
-        ),
-    )
-    assert len(changed.edges) == 2
-    restored = detail(changed, next(iter(view.edges)))
-    assert "reported_device" in restored.target_object.identity
-    assert not restored.sources[0].alias_refs
-    assert restored.sources[0].applicability == "STALE"
-
-    competing = inventory((a, "shared-name", "b1", "C"), ref="inventory:competing")
-    _, ambiguous = project_lldp((a, a2), (aliases, competing))
-    group = detail(ambiguous, next(iter(view.edges)))
-    assert "reported_device" in group.target_object.identity
-    assert "IDENTITY_CONFLICT" in group.sources[0].reasons
-    assert set(group.sources[0].alias_refs) == {aliases.source_ref, competing.source_ref}
+def test_parallel_edges_canonical_json_and_source_groups(graph):
+    first = edge(graph, prefix="default", vrf="blue", data=[1, {"a": None, "b": False}])
+    assert first["id"] == "e1"
+    assert not edge(graph, data=[1.0, {"b": False, "a": None}], vrf="blue", prefix="default")["changed"]
+    for basis, note in [("observed", ""), ("inferred", None), ("observed", "alternate")]:
+        result = write(graph, "add_edge", source="x", relation="new protocol", target="y",
+                       properties=graph.edges["e1"].properties, sources=["span:b", "span:b"], basis=basis, note=note)
+        assert result["id"] == "e1"
+    groups = graph.edges["e1"].supports
+    assert len(groups) == 3 and groups[0].sources == ["span:a", "span:b"]
+    for i, props in enumerate([{}, {"prefix": "p"}, {"prefix": "q"}, {"prefix": "p", "vrf": "blue"},
+                               {"prefix": "p", "vrf": "red"}, {"prefix": "p", "vrf": "red", "tag": None}], 2):
+        assert edge(graph, **props)["id"] == f"e{i}"
+    assert edge(graph, "y", "x")["id"] == "e8"
+    assert write(graph, "revise", edge_id="e1", properties={})["existing_id"] == "e2"
+    assert graph.edges["e1"].supports == groups
+    revised = write(graph, "revise", edge_id="e1", properties={"changed": 1})
+    assert revised["id"] == "e1" and len(revised["old"]["supports"]) == 3
+    assert graph.edges["e1"].properties == {"changed": 1} and len(graph.edges["e1"].supports) == 1
+    assert edge(graph, changed=1)["id"] == "e1"
 
 
-@pytest.mark.parametrize(
-    ("reverse_port", "when", "state"),
-    (("b1", NOW, "S1"), ("b1", NOW + timedelta(minutes=3), "S1"),
-     ("b1", NOW, "S2"), ("b2", NOW, "S1")),
-)
-def test_directional_reports_keep_independent_sources(reverse_port, when, state):
-    a = lldp("A", "a1", "B", "b1")
-    b = lldp("B", reverse_port, "A", "a1", observed_at=when, state=state)
-    aliases = inventory((a, "B", "b1", "B"), (b, "A", "a1", "A"))
-    view, projected = project_lldp((a, b), (aliases,))
-
-    assert len(projected.edges) == 2
-    projection = detail(projected, next(iter(view.edges)))
-    assert projection.sources[0].observation_refs == (a.observation_id,)
-    reverse = next(g.summary for g in projected.edges if g.summary.id != projection.id)
-    assert reverse.source_object.identity["name"] == reverse_port
-    assert reverse.sources[0].observation_refs == (b.observation_id,)
-    assert reverse.sources[0].applicability == ("CURRENT" if state == "S1" else "STALE")
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), {1: 2}, (1,), {1}, object()])
+def test_reject_non_json_without_partial_write(graph, bad):
+    with pytest.raises(ValueError):
+        node(graph, "x", other="valid", bad=bad)
+    assert not graph.nodes["x"].properties
+    assert canonical([True, False]) != canonical([1, 0])
+    assert canonical([1, 2]) != canonical([2, 1])
 
 
-def test_reverse_transport_failure_does_not_create_reverse_link():
-    a = lldp("A", "a1", "B", "b1")
-    b = lldp("B", "b1", "A", "a1").model_copy(update={"status": ObservationStatus.FAILED})
-    view, projected = project_lldp((a, b), (inventory((a, "B", "b1", "B")),))
-    assert len(projected.edges) == 1
-    assert detail(projected, next(iter(view.edges))).sources[0].observation_refs == (a.observation_id,)
+def test_node_revisions_and_visibility(graph):
+    node(graph, "x", state=True, untouched=1)
+    node(graph, "x", state=1)
+    write(graph, "upsert_node", id="x", type="virtual circuit", properties={"state": 1.0},
+          sources=["span:b"], note="")
+    write(graph, "upsert_node", id="x", type="virtual circuit", properties={"state": 1},
+          sources=["span:c"], basis="inferred")
+    item = graph.nodes["x"]
+    states = item.properties["state"]
+    assert len(states) == 3 and states[1].sources == ["span:a", "span:b"]
+    visible = select_topology(graph, lambda ref, _: ref != "span:b")
+    assert visible.nodes["x"].supports[0].basis == "inferred"
+    assert visible.nodes["x"].properties["state"] == [states[0], states[2]]
+    assert "span:b" not in str(inspect_topology(visible, Query()))
+    assert not select_topology(graph, lambda ref, _: False).nodes
+    result = write(graph, "revise", node_id="x", property="state", value=None)
+    assert len(result["old"]) == 3 and graph.nodes["x"].supports == item.supports
+    assert graph.nodes["x"].properties["untouched"] == item.properties["untouched"]
+    [row] = inspect_topology(graph, Query(node="x"))["nodes"][0]["properties"]["state"]
+    assert row["value"] is None
+    assert write(graph, "retract", node_id="x", property="state", reason="removed")["old"][0]["value"] is None
+    assert set(graph.nodes["x"].properties) == {"untouched"}
+    with pytest.raises(ValueError):
+        write(graph, "revise", node_id="x", property="missing", value=1)
 
 
-def test_current_config_conflict_preserves_both_sources_until_invalidation():
-    raw = SAMPLE_BGP_RAW.replace(
-        b"  neighbor 192.0.2.6 route-map FROM-ISP in\n",
-        b"  neighbor 192.0.2.6 route-map FROM-ISP in\n  neighbor 192.0.2.6 route-map SECOND in\n",
-    )
-    observation, records = produce_config_material(raw, CASE, "obs:config", "CE")
-    ledger = InMemoryEvidenceLedger()
-    for row in records:
-        ledger.append_once(row)
-    relations = relations_from_observation_evidence(observation, records).relations
-    first = next(
-        row for row in relations if row.source_object.identity["policy_name"] == "FROM-ISP"
-    )
-    capabilities = containerlab_capabilities()
-    view = TopologyPool(case_id=CASE).ingest(relations)
-    first_ref = view.edge_id(
-        first.relation_type, view.node_id(first.source_object), view.node_id(first.target_object),
-    )
-
-    def project() -> TopologyEdgeDetail:
-        projected = select_topology(
-            topology=TopologyPool(case_id=CASE).ingest(relations),
-            observations=(observation,),
-            ledger=ledger,
-            invalidations=ledger.invalidations,
-            capabilities=capabilities,
-            epochs=EPOCHS,
-        )
-        return detail(projected, first_ref)
-
-    group = project()
-    assert len(group.sources) == 1 and len(group.sources[0].observation_refs) == 1
-    assert len(group.conflicting_relation_refs) == 1
-    case = CaseRecord(
-        case_id=CASE,
-        task=TaskContract(
-            question="Which policy is bound to CE?",
-            goal=DiagnosisGoal.single_symptom("Policy question", object_hints=("CE",)),
-            readable_devices=frozenset({"CE"}),
-            allowed_operations=frozenset({"READ_DEVICE_CONFIG"}),
-        ),
-    )
-    view = TopologyPool(case_id=CASE).ingest(relations)
-    pack = build_context_pack(
-        case=case,
-        scope=InvestigationScope(
-            case_id=CASE,
-            scope_id="scope:budget",
-            revision=0,
-            observation_targets=frozenset({"CE"}),
-        ),
-        network_view=view,
-        ledger=ledger,
-        capabilities=capabilities,
-        budget=BudgetLedger({}),
-        budget_stage="VERIFICATION",
-        epochs=EPOCHS,
-        observations=(observation,),
-        focus=ContextPackFocus(topology_refs=(first_ref,), max_items=1),
-        relation_projection=select_topology(
-            topology=view,
-            observations=(observation,),
-            ledger=ledger,
-            capabilities=capabilities,
-            epochs=EPOCHS,
-        ),
-    )
-    (visible,) = pack.topology.edges
-    assert visible.conflicting_relation_refs == group.conflicting_relation_refs
-    opposing = view.edges[group.conflicting_relation_refs[0]]
-    ledger.mark_invalid(opposing.sources[0].refs[0], "withdrawn", kind=InvalidationKind.RELIABILITY)
-    group = project()
-    assert not group.conflicting_relation_refs
+def test_retract_recreate_and_missing_endpoint(graph):
+    node(graph, "x", foo=1)
+    assert edge(graph, b="absent")["missing"] == ["absent"]
+    edge(graph)
+    assert write(graph, "retract", node_id="x", reason="busy")["edges"] == ["e1"]
+    assert write(graph, "retract", edge_id="e1", reason="wrong")["old"]["source"] == "x"
+    assert not write(graph, "retract", edge_id="e1", reason="changed")["changed"]
+    assert graph.edges["e1"].reason == "wrong"
+    with pytest.raises(ValueError):
+        write(graph, "revise", edge_id="e1", properties={})
+    write(graph, "retract", node_id="x", reason="wrong")
+    assert not write(graph, "retract", node_id="x", reason="again")["changed"]
+    assert graph.nodes["x"].reason == "wrong"
+    assert edge(graph)["missing"] == ["x"]
+    with pytest.raises(ValueError):
+        write(graph, "upsert_node", id="x", type="different")
+    node(graph, "x")
+    assert not graph.nodes["x"].properties and graph.edges["e1"].retracted
+    assert edge(graph)["id"] == "e2"
 
 
-def test_expiring_inventory_attestation_leaves_the_observed_endpoint_untouched():
-    a = lldp("A", "a1", "B", "b1")
-    supplied = inventory((a, "B", "b1", "B"))
-    expiring = supplied.model_copy(
-        update={
-            "endpoint_aliases": (
-                supplied.endpoint_aliases[0].model_copy(
-                    update={"valid_until": NOW + timedelta(seconds=1)}
-                ),
-            )
-        }
-    )
-    view, _ = project_lldp((a,))
-    capabilities = containerlab_capabilities()
-    ledger = InMemoryEvidenceLedger()
-    assert a.request is not None
-    for evidence in ObservationInterpreter(capabilities).interpret_result(a.request, a).records:
-        ledger.append_once(evidence)
-
-    def at(time):
-        return (
-            select_topology(
-                topology=view,
-                observations=(a,),
-                ledger=ledger,
-                capabilities=capabilities,
-                inventories=(expiring,),
-                epochs=EPOCHS,
-                evaluated_at=time,
-            )
-            .edges[0]
-            .summary.target_object.identity
-        )
-
-    assert at(NOW)["device"] == "B"
-    assert at(NOW + timedelta(seconds=1)) == view.endpoints(next(iter(view.edges.values())))[1].identity
+def test_exact_address_and_filters(graph):
+    for vrf in ("blue", "red"):
+        node(graph, vrf+"/port", ips=["192.0.2.1/24", {"secondary": "2001:db8::1"}])
+    assert not graph.edges
+    for address in ("192.0.2.1", "2001:0db8::1"):
+        result = inspect_topology(graph, Query(address=address))
+        assert [n["id"] for n in result["nodes"]] == ["blue/port", "red/port"]
+    assert not inspect_topology(graph, Query(address="192.0.2.2"))["nodes"]
+    for i in range(12):
+        edge(graph, index=i, ip="192.0.2.1")
+    edge(graph, "y", "z")
+    result = inspect_topology(graph, Query(node="x", relation="new protocol", address="192.0.2.1", limit=1))
+    assert result["truncated"] and len(result["edges"]) == 1
+    assert result["nodes"][1] == {"id": "y", "type": "virtual circuit"}
+    assert [e["id"] for e in inspect_topology(graph, Query(node="x"))["edges"]] == [f"e{i}" for i in range(1,13)]
+    assert not inspect_topology(graph, Query(node="x", relation="new"))["nodes"]
+    assert Query().limit == 50 and Query(limit=200).limit == 200
+    for bad in ({"limit": True}, {"limit": 201}, {"limit": 0}, {"address": "192.0.2.1/24"}, {"cursor": 2}):
+        with pytest.raises(ValueError):
+            Query(**bad)
 
 
-def test_topology_query_cannot_expand_hidden_endpoints_or_cross_epochs():
-    observation = lldp("A", "a1", "B", "b1")
-    view, visible = project_lldp((observation,), devices=frozenset({"A", "B"}))
-    ref = next(iter(view.edges))
-    query = dict(mode="GET_NEIGHBORS", device="A", relation_type=None, offset=0,
-                 edge_ref=None)
-    [group] = visible.select_edges(**query)
-    assert group.sources[0].edge_ref == ref
-    assert group.sources[0].applicability == "CURRENT"
-    _, narrow = project_lldp((observation,), devices=frozenset({"A"}))
-    assert not narrow.select_edges(**query)
-    assert ref not in narrow.citation_basis()
-    _, changed = project_lldp(
-        (observation,), epochs=ContextEpochs(config_epoch="C2", state_epoch="S2"),
-        devices=frozenset({"A", "B"}),
-    )
-    assert not changed.select_edges(**query)
-    assert ref not in changed.citation_basis()
+def test_unambiguous_explicit_targets_and_no_resurrection(graph):
+    node(graph, "x", state=1)
+    edge(graph)
+    for fields in (
+        dict(op="retract", node_id="x", property=None, reason="ambiguous"),
+        dict(op="retract", node_id="x", edge_id="e1", reason="ambiguous"),
+        dict(op="revise", node_id="x", edge_id="e1", property="state", value=0),
+        dict(op="revise", edge_id="e1", properties={}, relation="other"),
+        dict(op="retract", edge_id="e1", reason=" "),
+    ):
+        with pytest.raises(ValueError):
+            write(graph, **fields)
+    assert inspect_topology(graph, Query())["edges"]
+    write(graph, "retract", edge_id="e1", reason="wrong")
+    write(graph, "retract", node_id="x", reason="wrong")
+    assert inspect_topology(graph, Query(node="x")) == {"nodes": [], "edges": [], "truncated": False}
 
 
-def test_withdrawing_observation_preserves_independent_proposal():
-    from anthill.topology.relations import RelationOrigin, TopologySource
-
-    source = lldp("A", "a1", "B", "b1")
-    aliases = inventory((source, "B", "b1", "B"))
-    capabilities = containerlab_capabilities()
-    evidence, = ObservationInterpreter(capabilities).interpret_result(source.request, source).records
-    ledger = InMemoryEvidenceLedger()
-    ledger.append_once(evidence)
-    derivation = relations_from_observation_evidence(source, (evidence,))
-    view = TopologyPool(case_id=CASE).ingest(derivation.relations)
-    edge, = view.edges.values()
-    view.put_edge(
-        edge.relation_type, edge.source, edge.target,
-        TopologySource(origin=RelationOrigin.AGENT_PROPOSED, refs=(f"observation:{source.observation_id}",)),
-    )
-
-    def selection():
-        return select_topology(
-            topology=view, observations=(source,), ledger=ledger,
-            capabilities=capabilities, epochs=EPOCHS, inventories=(aliases,),
-        )
-
-    current = selection()
-    assert {item.origin for item in detail(current, edge.id).sources} == {
-        RelationOrigin.OBSERVATION_DERIVED, RelationOrigin.AGENT_PROPOSED,
-    }
-    ledger.mark_invalid(evidence.evidence_id, "withdrawn", kind=InvalidationKind.RELIABILITY)
-    proposal_only = selection()
-    [visible] = proposal_only.select_edges(
-        mode="GET_RELATIONS", device="A", relation_type=None, offset=0, edge_ref=None,
-    )
-    assert [item.origin for item in visible.sources] == [RelationOrigin.AGENT_PROPOSED]
-
-
-def test_proposed_alias_cannot_veto_independently_supported_endpoint():
-    from anthill.topology.relations import RelationOrigin, TopologySource
-
-    observed = lldp("A", "a1", "reported-name", "b1")
-    other = lldp("A", "a1", "reported-name", "b1", suffix="alternate")
-    aliases = inventory((observed, "reported-name", "b1", "B"), (other, "reported-name", "b1", "C"))
-    capabilities = containerlab_capabilities()
-    evidence, = ObservationInterpreter(capabilities).interpret_result(observed.request, observed).records
-    ledger = InMemoryEvidenceLedger()
-    ledger.append_once(evidence)
-    graph = TopologyPool(case_id=CASE).ingest(relations_from_observation_evidence(
-        observed, (evidence,),
-    ).relations)
-    edge, = graph.edges.values()
-    graph.put_edge(
-        edge.relation_type, edge.source, edge.target,
-        TopologySource(origin=RelationOrigin.AGENT_PROPOSED, refs=(f"observation:{other.observation_id}",)),
-    )
-    projection = select_topology(
-        topology=graph, observations=(observed, other), ledger=ledger,
-        capabilities=capabilities, epochs=EPOCHS, inventories=(aliases,),
-    )
-    displayed = detail(projection, edge.id)
-    assert displayed.target_object.identity["device"] == "B"
-    supported, proposed = displayed.sources
-    assert supported.origin == RelationOrigin.OBSERVATION_DERIVED
-    assert proposed.origin == RelationOrigin.AGENT_PROPOSED
-    assert "UNQUALIFIED_IDENTITY_CONFLICT" in proposed.reasons
-
-
-def test_open_association_is_citable_in_authorized_queries_without_address_semantics():
+def test_query_limit_error_reports_both_bounds():
+    from anthill.host.validation import validation_detail
     from pydantic import ValidationError
 
-    from anthill.topology.relations import OpenTopologyObject, OpenTopologyRelation, TopologySource
-    from anthill.topology.versions import project_topology_material
-
-    reporter = lldp("A", "a1", "B", "b1")
-    peer = lldp("B", "b1", "A", "a1")
-    sources = TopologySource(
-        origin="AGENT_PROPOSED",
-        refs=(f"observation:{reporter.observation_id}", f"observation:{peer.observation_id}"),
-    )
-    graph = TopologyPool(case_id=CASE)
-    device_a = graph.put_node(ObjectRef(object_type="DEVICE", identity={"device": "A"}), sources)
-    device_b = graph.put_node(ObjectRef(object_type="DEVICE", identity={"device": "B"}), sources)
-    open_target = graph.put_node(OpenTopologyObject(
-        object_type="OPEN", domain_type="tunnel_monitor", identity={"device": "B", "local_id": "72"},
-        scope={"vrf": "blue"},
-    ), sources)
-    graph.nodes[open_target.id] = open_target.model_copy(update={
-        "attributes": {"open:probe_address": "192.0.2.8"},
-        "attribute_sources": {"open:probe_address": (sources,)},
-    })
-    by_scope = [
-        graph.put_edge(
-            "OPEN", device_a.id, device_b.id, sources,
-            open_semantics=OpenTopologyRelation(label="tenant_peer_association", scope={"vrf": vrf}),
-        )
-        for vrf in ("red", "blue")
-    ]
-    graph.put_edge(
-        "OPEN", device_a.id, open_target.id, sources,
-        open_semantics=OpenTopologyRelation(label="monitored_by", scope={"vrf": "blue"}),
-    )
-    with pytest.raises(ValidationError):
-        OpenTopologyRelation(label="PHYSICAL_LINK")
-
-    def project(devices=frozenset({"A", "B"})):
-        return select_topology(
-            topology=graph, observations=(reporter, peer), ledger=InMemoryEvidenceLedger(),
-            capabilities=containerlab_capabilities(), epochs=EPOCHS, devices=devices,
-        )
-
-    visible = project()
-    for mode in ("GET_RELATIONS", "GET_NEIGHBORS"):
-        filtered = visible.select_edges(
-            mode=mode, device="A", relation_type="open:tenant-peer-association", offset=0, edge_ref=None,
-        )
-        assert {row.id for row in filtered} == {edge.id for edge in by_scope}
-        assert {row.open_semantics.scope["vrf"] for row in filtered} == {"red", "blue"}
-        assert all(row.relation_type == "OPEN" and row.directed for row in filtered)
-        assert all(row.source_object == device_a.object and row.target_object == device_b.object for row in filtered)
-    assert not visible.select_edges(
-        mode="GET_DEPENDENCIES", device="A", relation_type=None, offset=0, edge_ref=None,
-    )
-    assert not project(frozenset({"A"})).select_edges(
-        mode="GET_RELATIONS", device="A", relation_type=None, offset=0, edge_ref=None,
-    )
-    assert visible.find_interface_address("192.0.2.8", None, None) == []
-    view = {
-        "nodes": [node.model_dump(mode="json") for node in visible.nodes if node.id == open_target.id],
-        "edges": [row.summary.model_dump(mode="json") for row in visible.edges],
-    }
-    project_topology_material(view)
-    assert view["nodes"][0]["open_attribute_support"] == {
-        "open:probe_address": [{"origin": "AGENT_PROPOSED"}],
-    }
-    assert all(
-        row["source_origins"] == ["AGENT_PROPOSED"] and row["relationship_guarantee"] == "OPEN_ASSOCIATION"
-        and "sources" not in row
-        for row in view["edges"]
-    )
-
-
-def test_inline_routes_prune_only_affected_support_and_project_no_private_locators():
-
-    from anthill.topology.inspection import inspect_topology
-    from anthill.topology.requests import QueryTopologyAction
-    from anthill.topology.relations import RouteNextHopRef, TopologySource
-    from anthill.topology.versions import project_topology_material
-
-    first = lldp("A", "a1", "B", "b1")
-    second = lldp("A", "a1", "B", "b1", suffix="later")
-    first_id, second_id = first.observation_id, second.observation_id
-    first_line = f"cli-topology-v1:{first_id}:{'a' * 64}:0:10"
-    second_line = f"cli-topology-v1:{second_id}:{'b' * 64}:0:10"
-    initial = TopologySource(origin="OBSERVATION_DERIVED", refs=(first_line,))
-    parsed = TopologySource(origin="OBSERVATION_DERIVED", refs=(second_line,))
-    graph = TopologyPool(case_id=CASE)
-    node = graph.put_node(ObjectRef(object_type="INTERFACE", identity={"device": "A", "name": "a1"}), parsed)
-    for prefix, material in (("0.0.0.0/0", initial), ("192.0.2.0/24", parsed)):
-        graph.put_edge(NetworkRelationType.ROUTE_NEXT_HOP, node.id, RouteNextHopRef(
-            kind="RIB_NEXT_HOP", observer="A", prefix=prefix, routing_context="default", out_interface="a1",
-        ), material)
-
-    proposal = TopologySource(
-        origin="AGENT_PROPOSED", refs=("span:route-wrapper",),
-        producer=dict(actor="private-actor", delegation_id="delegation", invocation="invocation",
-                      tool_call_id="tool", index=0),
-    )
-    graph.nodes[node.id] = graph.nodes[node.id].model_copy(update={
-        "attributes": {"open:observed_route": "203.0.113.0/24"},
-        "attribute_sources": {"open:observed_route": (proposal,)},
-    })
-
-    def project(*, first_available):
-        sources = {second_line: second_id}
-        if first_available:
-            sources[first_line] = sources["span:route-wrapper"] = first_id
-        return select_topology(
-            topology=graph, observations=(first, second), ledger=InMemoryEvidenceLedger(),
-            capabilities=containerlab_capabilities(), epochs=EPOCHS, raw_material=sources.get,
-        )
-
-    full = project(first_available=True)
-    surviving = project(first_available=False)
-    assert {row.summary.target_object.prefix for row in full.edges} == {
-        "0.0.0.0/0", "192.0.2.0/24",
-    }
-    assert [row.summary.target_object.prefix for row in surviving.edges] == ["192.0.2.0/24"]
-    assert surviving.nodes[0].id == full.nodes[0].id == node.id
-    assert surviving.citation_basis() != full.citation_basis()
-    view = {"edges": [row.summary.model_dump(mode="json") for row in full.edges]}
-    view["nodes"] = [row.model_dump(mode="json") for row in full.nodes]
-    assert "open:observed_route" in str(view)
-    assert "open:observed_route" not in str(surviving.nodes)
-    project_topology_material(view)
-    assert "span:route-wrapper" not in str(view) and "private-actor" not in str(view)
-    assert first_line not in str(view) and second_line not in str(view)
-
-    feedback = inspect_topology(QueryTopologyAction(
-        mode="GET_RELATIONS", device="A",
-        relation_type="ROUTE_NEXT_HOP",
-    ), offset=0, device="A", selection=full,
-        delivered={}, cursor=str)
-    assert {row["target_object"]["prefix"] for row in feedback["edges"]} == {
-        "0.0.0.0/0", "192.0.2.0/24",
-    }
-    assert "private-actor" not in str(feedback) and first_line not in str(feedback)
-
-def test_separate_configuration_captures_do_not_create_a_slot_conflict():
-    ledger = InMemoryEvidenceLedger()
-    graph = TopologyPool(case_id=CASE)
-    observations = []
-    for name in ("FIRST", "SECOND"):
-        raw = SAMPLE_BGP_RAW.replace(b"FROM-ISP", name.encode())
-        observation, records = produce_config_material(raw, CASE, f"obs:{name}", "CE")
-        observations.append(observation)
-        for row in records:
-            ledger.append_once(row)
-        graph = graph.ingest(relations_from_observation_evidence(observation, records).relations)
-    selection = select_topology(
-        topology=graph, observations=tuple(observations), ledger=ledger,
-        capabilities=containerlab_capabilities(), epochs=EPOCHS,
-    )
-    bindings = [group.summary for group in selection.edges
-                if group.summary.source_object.identity.get("policy_name") in {"FIRST", "SECOND"}]
-    assert {binding.source_object.identity["policy_name"] for binding in bindings} == {"FIRST", "SECOND"}
-    assert all(not binding.conflicting_relation_refs for binding in bindings)
-    assert {source.observation_refs for binding in bindings for source in binding.sources} == {
-        ("obs:FIRST",), ("obs:SECOND",),
-    }
+    with pytest.raises(ValidationError) as exc:
+        Query(limit=201)
+    [issue] = validation_detail(exc.value, Query.model_json_schema(), redact_unknown=True)
+    assert issue["field_path"] == "limit" and "1 to 200" in issue["message"]

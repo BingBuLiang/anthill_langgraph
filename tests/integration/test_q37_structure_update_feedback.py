@@ -24,18 +24,20 @@ async def test_real_capture_mixed_assertions_preserve_only_independent_facts(tmp
             ])
         if n == 3:
             rib, address = [step["result"]["material_ref"] for step in ctx["workbench"]["feedback"]]
-            return response(("assert_structure", {"assertions": [
-                {"subject": f"{CORE} interface Vlanif110", "basis_refs": [address]},
-                {"subject": f"{CORE} interface Vlanif110", "relation": "default_route_next_hop",
-                 "target": "OTHER interface eth0", "basis_refs": [rib]},
-                {"subject": f"{CORE} interface Vlanif110", "basis_refs": ["span:forged"]},
+            return response(("assert_structure", {"operations": [
+                {"op": "upsert_node", "id": CORE, "type": "device", "sources": [address], "basis": "observed"},
+                {"op": "add_edge", "source": CORE, "relation": "route_via", "target": "OTHER",
+                 "sources": [rib], "basis": "inferred"},
+                {"op": "upsert_node", "id": "OTHER", "type": "device",
+                 "sources": [address, "span:forged"], "basis": "observed"},
+                {"op": "upsert_node", "id": CORE, "type": "device", "properties": {"route_seen": True},
+                 "sources": [rib], "basis": "observed"},
             ]}))
         if n == 4:
             [feedback] = ctx["workbench"]["feedback"]
-            independent, remote, forged = feedback["result"]["assertions"]
-            assert independent["outcome"] == "ALREADY_EXISTS", independent
-            assert remote["outcome"] not in {"WRITTEN", "ALREADY_EXISTS"}
-            assert forged["outcome"] == "SOURCE_NOT_AUTHORIZED"
+            independent, remote, forged, extra = feedback["result"]["operations"]
+            assert independent["ok"] and extra["ok"]
+            assert remote["missing"] == ["OTHER"] and not forged["ok"]
             assert "span:forged" not in str(ctx)
         return response(WAIT)
 
@@ -45,6 +47,6 @@ async def test_real_capture_mixed_assertions_preserve_only_independent_facts(tmp
     assert replay.calls == [RIB, BRIEF] and len(turns) >= 4
     with store.transaction(write=False) as tx:
         topology = tx.topology(result.case_id)
-        assert any(edge.relation_type == "ROUTE_NEXT_HOP" for edge in topology.edges.values())
-        assert not any(node.object.identity.get("device") == "OTHER"
-                       for node in topology.nodes.values())
+        assert not topology.edges
+        node = topology.nodes[CORE]
+        assert node.id == CORE and node.properties["route_seen"][0].value is True

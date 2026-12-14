@@ -7,7 +7,8 @@ from anthill.evidence.references import bind_delivered_version
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.records import BoundRef, Producer
-from anthill.topology.versions import topology_ref, topology_version
+from anthill.topology.pool import Edge, content
+from anthill.topology.versions import entity_ref, topology_ref, topology_version
 
 
 def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
@@ -141,7 +142,8 @@ def recover_cognition(tx, case_id):
             raise ContractViolation("COGNITION_MATERIAL_NOT_DELIVERED")
         if topology_ref(ref):
             entity = tx.topology_at(case_id, pin)
-            valid = entity and entity.id == ref
+            valid = (entity and entity_ref("edge" if isinstance(entity, Edge) else "node", entity.id) == ref
+                     and topology_version(content(entity)) == version)
         elif ref.startswith("ev:"):
             record = records.get(ref)
             valid = (record and record.case_id == case_id and evidence_pin(record) == version

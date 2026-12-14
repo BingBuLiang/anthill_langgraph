@@ -103,7 +103,7 @@ async def test_length_correction_preserves_limits_and_never_replays_partial_call
                 "questions instead of repeating the entire analysis."
             )
             assert [m["role"] for m in submitted[-1]["messages"]] == ["system", "user"]
-            return [("query_topology", {"mode": "LIST_DEVICES"})]
+            return [("query_topology", {})]
         assert not any(e.get("system", {}).get("kind") == "retry" for e in ctx["events"])
         if n == 3:
             return [HANDOFF]

@@ -8,7 +8,6 @@ import sqlite3
 import pytest
 
 from anthill.host.history import repetition_feedback
-from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
 ARCHIVES = (
@@ -51,13 +50,14 @@ def test_archive_witness_is_present(trace_root, entry, tool, reason, expected):
     )) == expected
 
 
-def test_original_q37_denied_batch_produces_feedback(trace_root):
+def test_original_q37_denied_batch_produces_feedback(trace_root, tmp_path):
     archive = trace_root / "20261214-031443-Q37" / "state.sqlite3"
     assert archive.is_file()
     with sqlite3.connect(archive.as_uri() + "?mode=ro&immutable=1", uri=True) as db:
         case, = db.execute("SELECT case_id FROM cases").fetchone()
         turns = [turn for turn, in db.execute("SELECT turn FROM model_turns WHERE reply IS NOT NULL ORDER BY rowid")]
-    store = SQLiteDomainStore(archive, read_only=True)
+    from test_repetition_feedback import history_branch
+    store = history_branch(archive, tmp_path)
     role = "diagnosis.scoping"
     with store.transaction(write=False) as tx:
         history = []

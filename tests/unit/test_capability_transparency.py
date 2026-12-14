@@ -27,12 +27,6 @@ from anthill.evidence.status import CoverageCompleteness, EvidenceOrigin, Negati
 from anthill.host.resources import BudgetResource
 from anthill.network.read_types import ObjectType
 from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
-from anthill.topology.relations import (
-    RelationInput,
-    TopologySource,
-    NetworkRelationType,
-    RelationOrigin,
-)
 from anthill.host.scopes import InvestigationScope
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import (
@@ -77,17 +71,14 @@ def _evidence(evidence_id: str, device: str) -> EvidenceRecord:
     )
 
 
-def _peer_relation() -> RelationInput:
-    return RelationInput(
-               case_id=_CASE,
-               relation_type=NetworkRelationType.BGP_PEER_ON_DEVICE,
-               source_object=ObjectRef(
-            object_type=ObjectType.BGP_PEER,
-            identity={"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": "192.0.2.2"},
-        ),
-               target_object=_device("CE"),
-               material=TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=("ev:peer",)),
-           )
+def _peer_graph(ref):
+    from anthill.topology.pool import UpsertNode, AddEdge
+    graph = TopologyPool(case_id=_CASE)
+    basis = dict(basis="observed", sources=[ref])
+    for key in ("CE", "CE/192.0.2.2"):
+        graph.apply(UpsertNode(op="upsert_node", id=key, type="endpoint", **basis))
+    graph.apply(AddEdge(op="add_edge", source="CE", relation="peer", target="CE/192.0.2.2", **basis))
+    return graph
 
 
 @pytest.fixture
@@ -95,7 +86,7 @@ def transparency_materials():
     record = _evidence("ev:peer", "CE")
     ledger = InMemoryEvidenceLedger()
     ledger.append_once(record)
-    view = TopologyPool(case_id=_CASE).ingest((_peer_relation(),))
+    view = _peer_graph(record.evidence_id)
     case = CaseRecord(
         case_id=_CASE,
         task=TaskContract(
@@ -124,7 +115,7 @@ def transparency_materials():
     return dict(
         case=case,
         scope=scope,
-        network_view=view,
+        network_view=view, relation_projection=view,
         ledger=ledger,
         capabilities=capabilities,
         budget=budget,
@@ -136,12 +127,6 @@ def transparency_materials():
 def test_four_faces_are_separate_and_honest(transparency_materials) -> None:
     pack = build_context_pack(**transparency_materials)
     face = pack.capability_transparency
-
-    # 1) 模型可表达的关系类型包含 VRRP（模型能表达），远大于“已观察到”。
-    assert NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE.value in (
-        face.model_expressible_relation_types
-    )
-    assert NetworkRelationType.BGP_PEER_ON_DEVICE.value in face.model_expressible_relation_types
 
     # 2) 适配器可读 = 注册表操作；注册表没有 VRRP 采集操作，因此适配器无法读 VRRP。
     assert set(face.adapter_can_read_operations) == {READ_BGP_ROUTE, READ_BGP_PEER_STATUS}
@@ -155,7 +140,7 @@ def test_four_faces_are_separate_and_honest(transparency_materials) -> None:
     assert READ_BGP_PEER_STATUS in face.adapter_can_read_operations
 
     # 4) 案例已观察到：只观察到了 BGP 关系与 PEER_STATUS 证据，绝不出现 VRRP。
-    assert set(face.observed_relation_types) == {NetworkRelationType.BGP_PEER_ON_DEVICE.value}
+    assert set(face.observed_relation_types) == {"peer"}
     assert set(face.observed_evidence_operations) == {READ_BGP_PEER_STATUS}
 
 
@@ -177,21 +162,16 @@ def test_initialization_render_shows_faces_and_does_not_claim_vrrp_observed(
         capabilities=capabilities,
     )
     assert "capability transparency:" in rendered
-    assert "model-expressible relation-types:" in rendered
+    assert "model-expressible relation-types:" not in rendered
     assert "adapter-can-read operations:" in rendered
     assert "policy-allowed operations:" in rendered
     assert "READ_BGP_ROUTE" in rendered
-    # 模型可表达 VRRP 关系，但本 Case 只观察到 BGP 关系：两者必须分开呈现。
-    model_line = next(
-        line for line in rendered.splitlines() if "model-expressible relation-types:" in line
-    )
-    assert "VRRP_INSTANCE_ON_INTERFACE" in model_line
     observed_line = next(
         line for line in rendered.splitlines() if "observed relation-types:" in line
     )
-    assert "BGP_PEER_ON_DEVICE" in observed_line
+    assert "peer" in observed_line
     assert "VRRP" not in observed_line
-    assert "model-expressible ≠ adapter-readable ≠ policy-allowed ≠ case-observed" in rendered
+    assert "adapter-readable ≠ policy-allowed ≠ case-observed" in rendered
 
 
 def test_render_without_registry_states_capabilities_missing(transparency_materials) -> None:

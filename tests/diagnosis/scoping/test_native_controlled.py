@@ -3,7 +3,6 @@
 from datetime import UTC, datetime
 
 from anthill.case.records import DiagnosisGoal
-from anthill.network.object_ref import ObjectRef
 from anthill.evidence.epochs import ContextEpochs, EpochMatch
 from anthill.workbench.views import (
     ContextPack,
@@ -69,23 +68,11 @@ def test_scoping_view_retains_evidence_and_authorization_without_mutating_host_c
     assert pack.model_dump(mode="json", exclude_defaults=True) == original
 
 
-def test_scoping_view_uses_capture_locators_for_edges_with_multiple_sources():
-    from anthill.topology.details import TopologyEdgeDetail, TopologySupport
-
-    left, right = (ObjectRef(object_type="INTERFACE", identity={"device": dev, "name": "eth0"})
-                   for dev in ("CE", "ISP"))
-    edge = TopologyEdgeDetail(
-        id="topology:edge:fixture", relation_type="PHYSICAL_LINK",
-        source_object=left, target_object=right,
-        sources=tuple(TopologySupport(
-            edge_ref="topology:edge:fixture", origin=origin, applicability="CURRENT",
-            material_refs=(ref,), observation_refs=(f"obs:{ref}",),
-        ) for origin, ref in (("AGENT_PROPOSED", "receipt:a"), ("OBSERVATION_DERIVED", "ev:b"))),
-    )
+def test_scoping_view_preserves_support_groups_without_mutating_source():
+    from anthill.workbench.views import PackTopology
+    edge = {"id": "e1", "source": "a", "target": "b", "relation": "links",
+            "supports": [{"basis": "observed", "sources": ["span:a"]},
+                         {"basis": "inferred", "sources": ["ev:b"], "note": "candidate"}]}
     pack = context().model_copy(update={"topology": PackTopology(edges=(edge,))})
     [visible] = project_workbench(pack.model_dump(mode="json", exclude_defaults=True))["topology"]["edges"]
-    assert visible == edge.model_dump(mode="json", exclude_defaults=True, exclude={"sources"}) | {
-        "source_captures": ["obs:ev:b", "obs:receipt:a"],
-        "source_origins": ["AGENT_PROPOSED", "OBSERVATION_DERIVED"],
-    }
-    assert pack.topology.edges[0].sources == edge.sources
+    assert visible == edge == pack.topology.edges[0]

@@ -15,7 +15,7 @@ async def test_startup_scoping_uses_shared_case_ceiling(tmp_path, monkeypatch):
     def respond(ctx):
         assert ctx["capability"] == SCOPING
         turns.append(ctx["instance_handle"])
-        return [("query_topology", {"mode": "LIST_DEVICES"})]
+        return [("query_topology", {})]
 
     _, wires = await diagnose(store, monkeypatch, respond, root=SCOPING,
                               quotas={BudgetResource.LLM_CALL: 10})

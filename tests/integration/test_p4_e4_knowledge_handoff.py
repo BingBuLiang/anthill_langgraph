@@ -58,10 +58,8 @@ async def test_local_structure_does_not_accept_remote_basis_or_uncommitted_refs(
             first, second = (e["result"]["material_ref"] for e in pack["feedback"])
             refs["local"] = first
             return [assert_items(
-                item(first, attributes={"circuit_label": "copper"},
-                     reason="The local interface record gives this label."),
-                item(second, attributes={"remote_marker": "other-private-token"},
-                     reason="A remote fixture is not proof of a local label."),
+                item(first, properties={"circuit_label": "copper"}),
+                item("span:undelivered", properties={"remote_marker": "other-private-token"}),
             )]
         cited = ["topology:uncommitted@1"] if n == 3 and forged_handoff else [refs["local"]]
         return [("handoff", {"receiver": GDA, "content": message, "references": cited}), WAIT]
@@ -75,15 +73,12 @@ async def test_local_structure_does_not_accept_remote_basis_or_uncommitted_refs(
         allow_model_raw_output=True, host_policy=policy,
     )
     [submission] = records(store, "assert_structure")
-    local, remote = submission["result"]["assertions"]
-    assert local["outcome"] == "WRITTEN"
-    assert remote["outcome"] == "SOURCE_NOT_AUTHORIZED"
-    assert remote["code"] == "STRUCTURAL_SOURCE_UNAVAILABLE"
-    [node] = [node for node in graph(store).nodes.values()
-              if node.object.identity.get("name") == "eth0"]
-    assert node.attributes["open:circuit_label"] == "copper"
-    assert node.attribute_sources["open:circuit_label"][0].refs == (refs["local"],)
-    assert "open:remote_marker" not in node.attributes
+    local, remote = submission["result"]["operations"]
+    assert local["ok"] and not remote["ok"]
+    [node] = graph(store).nodes.values()
+    assert node.properties["circuit_label"][0].value == "copper"
+    assert node.properties["circuit_label"][0].sources == [refs["local"]]
+    assert "remote_marker" not in node.properties
     transfers = records(store, "handoff")
     assert [e["outcome"] for e in transfers] == (
         ["REJECTED", "ACCEPTED"] if forged_handoff else ["ACCEPTED"]

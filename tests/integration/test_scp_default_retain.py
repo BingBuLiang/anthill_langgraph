@@ -32,7 +32,7 @@ async def test_scp_keeps_authorized_capture_without_recharging_and_drops_revocat
             return [("restore_evidence", {"observation_ids": [saved[0].observation_id]})]
         if stage == 3:
             assert MARKER in str(ctx)
-            return [("query_topology", {"mode": "LIST_DEVICES"})]
+            return [("query_topology", {})]
         if stage == 4:
             assert MARKER in str(working)
             with store.transaction() as tx:
@@ -42,7 +42,7 @@ async def test_scp_keeps_authorized_capture_without_recharging_and_drops_revocat
                     reason="The underlying capture is now withdrawn.",
                     recorded_at=datetime.now(UTC),
                 ))
-            return [("query_topology", {"mode": "LIST_DEVICES"})]
+            return [("query_topology", {})]
         assert MARKER not in str(ctx)
         assert not any(ref.startswith("span:") for ref in ctx["workbench"]["material_refs"])
         return [WAIT]

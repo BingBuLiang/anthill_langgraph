@@ -13,8 +13,8 @@ import pytest
     "anthill.case.application",
     "anthill.reasoning.graph",
     "anthill.workbench.context_pack",
-    "anthill.topology.structural_assertions",
-    "anthill.evidence.topology_sources",
+    "anthill.topology.query",
+    "anthill.host.topology_sources",
 ])
 def test_independent_import(module):
     subprocess.run(

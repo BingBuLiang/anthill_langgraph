@@ -42,22 +42,14 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
         assert all(schemas[name]["description"] for name in named if name in schemas)
         assert "Empty results do not prove absence" in schemas["query_topology"]["description"]
         query = schemas["query_topology"]["parameters"]
-        assert set(query["properties"]["mode"]["enum"]) == {
-            "LIST_DEVICES", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES",
-            "GET_RELATION_DETAIL", "GET_NODE", "FIND_ADDRESS",
-        }
-        assert set(query["properties"]) == {
-            "mode", "device", "relation_type", "relation_ref", "cursor", "node_ref",
-            "address", "routing_context",
-        }
-        assert not query.get("$defs")
-        assert "basis_refs" in schemas["assert_structure"]["description"]
+        assert set(query["properties"]) == {"node", "address", "relation", "limit"}
+        assert set(schemas["assert_structure"]["parameters"]["properties"]) == {"operations"}
         assert "why it matters" in schemas["read_cli"]["parameters"]["properties"]["purpose"]["description"]
         assert set(schemas["handoff"]["parameters"]["properties"]) == {
             "receiver", "content", "references",
         }
         if len(turns) == 1:
-            return response(READ, ("query_topology", {"mode": "LIST_DEVICES"}))
+            return response(READ, ("query_topology", {}))
         if len(turns) == 2:
             batch = ctx["workbench"]["feedback"]
             assert [row["name"] for row in batch] == ["read_cli", "query_topology"]

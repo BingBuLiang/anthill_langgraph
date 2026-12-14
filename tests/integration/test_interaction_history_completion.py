@@ -116,19 +116,17 @@ async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monke
                    if e.get("name") == "recall")
 
 
-def copy_q37_replay_facts(source, db):
-    """Keep the 095450 trace's local reports in the disposable SDK replay branch."""
+def copy_history_fixture(source, db):
+    """Fork only non-topology state. Never migrate or write an archived Case."""
+    from anthill.infrastructure.storage.sqlite_schema import SCHEMA, SCHEMA_VERSION
     source.backup(db)
-    # The nine retired identity edges are not premises of these messages or actions.
-    removed = db.execute("""
-        DELETE FROM topology_edges
-        WHERE json_extract(payload, '$.relation_type') NOT IN ('ROUTE_NEXT_HOP', 'VRRP_INSTANCE_ON_INTERFACE')
-        RETURNING edge_id
-    """).fetchall()
-    assert len(removed) == 9
-    for edge_id, in removed:
-        assert not db.execute("SELECT 1 FROM messages WHERE instr(pins, ?) OR instr(content, ?)",
-                              (edge_id, edge_id)).fetchone()
+    db.execute("PRAGMA journal_mode=DELETE")
+    db.execute("DROP TABLE topology_edges")
+    db.execute("DROP TABLE topology_nodes")
+    for statement in SCHEMA.split(";"):
+        if statement.strip().startswith("CREATE TABLE topology_"):
+            db.execute(statement)
+    db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
 @pytest.mark.parametrize(("turn", "sources"), [(45, [44]), (58, [52, 54, 56]), (68, [44, 66])])
@@ -150,7 +148,7 @@ async def test_q37_sdk_history(tmp_path, monkeypatch, turn, sources):
     archive, replay = directory / "state.sqlite3", tmp_path / "state.sqlite3"
     with sqlite3.connect(archive.as_uri() + "?mode=ro&immutable=1", uri=True) as source:
         with sqlite3.connect(replay) as db:
-            copy_q37_replay_facts(source, db)
+            copy_history_fixture(source, db)
             case, = db.execute("SELECT case_id FROM cases").fetchone()
             cutoff, actor = db.execute("""
                 SELECT sequence,json_extract(payload,'$.actor') FROM diagnosis_events

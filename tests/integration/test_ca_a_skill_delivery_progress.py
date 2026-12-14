@@ -78,9 +78,9 @@ async def test_repeated_invalid_discovery_does_not_force_scoping_handoff_or_drop
         if turns > 1:
             [previous] = context["workbench"]["feedback"]
             assert previous["outcome"] == "EXECUTED"
-            assert previous["result"]["assertions"][0]["outcome"] == "INVALID_ARGUMENTS"
+            assert previous["result"]["operations"][0]["ok"] is False
         if turns <= 3:
-            return [("assert_structure", {"assertions": [
+            return [("assert_structure", {"operations": [
                 {"subject": {"device": "EXAMPLE"}, "basis_refs": ["span:missing"]},
             ]})]
         return [("handoff", {"receiver": GDA, "content": "No structural assertion was made."}), WAIT]

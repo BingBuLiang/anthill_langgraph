@@ -6,7 +6,7 @@ from json import dumps
 from time import time
 from uuid import uuid4
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from anthill.agents.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
 from anthill.agents.general_diagnosis.terminal import TerminalAction
@@ -16,6 +16,7 @@ from anthill.case.decision import candidate_for
 from anthill.case.results import propose_result
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.capture import capture_within_projection
+from anthill.evidence.epochs import current_epochs
 from anthill.host.budget import reservation_key
 from anthill.host.history import (
     delivered_messages, delivered_requests, material_delivered, raw_span_visible, read,
@@ -31,7 +32,7 @@ from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_
 from anthill.evidence.references import evidence_pin
 from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
 from anthill.evidence.status import ObservationStatus
-from anthill.host.topology_sources import assertion_basis, topology_source_lookup
+from anthill.host.topology_sources import source_lookup
 from anthill.host.cognition import commit_cognition
 from anthill.host.decision_sources import evidence_source
 from anthill.host.diagnosis_context import diagnosis_context
@@ -41,7 +42,6 @@ from anthill.host.diagnosis_read import (
     diagnosis_read_request,
 )
 from anthill.host.native_tools import compact_schema
-from anthill.host.exceptions import BudgetExceeded
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.host.scope import initialize_scope, task_protocol_domains
 from anthill.host.read_coordinator import commit_observation
@@ -57,29 +57,14 @@ from anthill.host.report_authority import (
 )
 from anthill.host.resources import BudgetResource
 from anthill.host.evidence_access import prepare_archive_search, search_locator_current, verified_restore
-from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.knowledge.skill_material import KnowledgeSlice
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillSessionState
-from anthill.network.cli_topology import extract_cli_topology
 from anthill.network.errors import CliCommandDenied
-from anthill.network.raw_outputs import MAX_CAPTURE_BYTES, MAX_WINDOW_BYTES
+from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.reasoning.graph import EpistemicState
-from anthill.topology.inspection import inspect_topology, recalled_structure
-from anthill.topology.query import select_topology
-from anthill.topology.relations import TopologyProducer
-from anthill.topology.requests import QueryTopologyAction
-from anthill.topology.structural_assertions import (
-    locate_assertion_subjects,
-    stage_structural_assertion,
-)
-from anthill.topology.removals import stage_topology_removals
-from anthill.topology.updates import (
-    DirectedRemovals, MAX_STRUCTURAL_RESULT_BYTES,
-    StructuralChange,
-    StructuralAssertionArguments,
-    structural_schema_feedback, validate_structural_assertion,
-)
+from anthill.topology.query import inspect_topology, recalled_structure
+from anthill.topology.pool import Query, Changes, ChangeMenu, operation, Support
 from anthill.topology.versions import topology_rows, topology_version
 
 
@@ -118,7 +103,7 @@ def _charge(tx, case_id, resource):
     _reserve(tx, case_id, {resource: 1}, uuid4().hex, settle=True)
 
 
-def topology_snapshot(tx, case_id, store, epochs, capabilities, allow_model_raw_output):
+def topology_snapshot(tx, case_id, epochs, allow_model_raw_output):
     ledger = InMemoryEvidenceLedger()
     case = tx.get(case_id)
     observations = tuple(
@@ -129,21 +114,8 @@ def topology_snapshot(tx, case_id, store, epochs, capabilities, allow_model_raw_
         if row.observation_id in visible:
             ledger.append_once(row)
     topology = tx.topology(case_id)
-    raw_lookup = None
-    if store:
-        _, budget = tx.budget(case_id)
-        raw_lookup = topology_source_lookup(
-            store, case, DiagnosisTrace(case_id, store), epochs,
-            allow_text=allow_model_raw_output,
-            scan_limit=budget.available(BudgetResource.ARCHIVE_SCAN_BYTES),
-            permits_observation=lambda row: _authorize_observation(case.task, row),
-        )
-    selection = select_topology(
-        topology=topology, observations=observations, ledger=ledger, capabilities=capabilities,
-        epochs=epochs, inventories=tx.inventories(case_id),
-        devices=case.task.readable_devices, known_devices=case.task.readable_devices,
-        raw_material=raw_lookup, invalidations=lambda ref: tx.invalidations(case_id, ref),
-    )
+    _, visible_graph = source_lookup(tx, case, epochs, allow_model_raw_output)
+    selection = visible_graph(topology)
     return case, ledger, topology, selection, observations
 
 
@@ -252,7 +224,7 @@ def runtime_hooks(
         return op == "finish"
 
     def snapshot(tx, case_id):
-        return topology_snapshot(tx, case_id, store, epochs, capabilities, allow_model_raw_output)
+        return topology_snapshot(tx, case_id, epochs, allow_model_raw_output)
 
     def cli_denial(event):
         if event["name"] == "read_cli":
@@ -462,8 +434,7 @@ def runtime_hooks(
             if isinstance(result, dict) and "material_ref" in result:
                 refs.add(result["material_ref"])
             if event["name"] == "query_topology" and isinstance(result, dict):
-                refs.update(row["version_ref"] for row in topology_rows(result)
-                            if "version_ref" in row and row["version_ref"] == topology_pins.get(row.get("id")))
+                refs.update(topology_pins[key] for key in topology_rows(result) if key in topology_pins)
             if event["name"] in {"propose_hypotheses", "revise_hypothesis", "submit_claims"} and isinstance(result, dict):
                 refs.update(pin for key in ("claims", "hypotheses") for pin in result.get(key, ()))
         # Source citations explain provenance. Seeing one in the graph or an evaluation
@@ -528,33 +499,11 @@ def runtime_hooks(
         return {"device": device, "commands": list(commands), "coverage": "AUTHORIZED_STATIC_REPLAY_CATALOG"}
 
     def query_structure(tx, case_id, actor, query):
-        case, _, _, selection, _ = snapshot(tx, case_id)
-        devices = case.task.readable_devices
-        device = query.device.upper() if query.device else None
-        if device and device not in devices:
-            raise PermissionDenied("TOPOLOGY_DEVICE_OUTSIDE_SCOPE")
+        selection = snapshot(tx, case_id)[3]
         _charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
-        stamp = topology_version([
-            case.case_id, actor, query.model_dump(mode="json", exclude={"cursor"}),
-            selection.citation_basis(),
-        ])
-        offset = 0
-        if query.cursor:
-            previous, _, position = query.cursor.partition(":")
-            if previous != stamp or not position.isdecimal() or len(position) > 8:
-                raise PermissionDenied("TOPOLOGY_CURSOR_STALE")
-            offset = int(position)
-        delivered = {}
-        for pin in material_delivered(tx, case_id, actor):
-            ref, _, version = pin.rpartition("@")
-            if ref.startswith("topology:"):
-                delivered.setdefault(ref, set()).add(version)
-        result = inspect_topology(
-            query, offset=offset, device=device, selection=selection,
-            delivered=delivered, cursor=lambda position: f"{stamp}:{position}",
-        )
+        return {**inspect_topology(selection, query),
+                "_selection_version": topology_version(selection.citation_basis())}
 
-        return {**result, "_selection_version": topology_version(selection.citation_basis())}
     def cli_stdout(tx, case_id, actor, observation, result):
         """Publish an authorized first stdout window using the existing span contract."""
         if observation.operation != READ_CLI:
@@ -742,11 +691,10 @@ def runtime_hooks(
         admitted = AdmittedDiagnosisRead(request=request, gateway=gateway)
         reservation = reservation_key(case_id, request_id)
         _reserve(tx, case_id, {BudgetResource.NETWORK_READ: 1}, reservation)
+
         async def run():
-            result = await admitted.execute(ObservationInterpreter(capabilities), remaining_seconds=seconds)
-            (observation,) = observations.all_for_case(case_id)
-            parsed = extract_cli_topology(observation, store.raw_outputs(case_id)) if store else ()
-            return (*result, parsed)
+            return await admitted.execute(ObservationInterpreter(capabilities), remaining_seconds=seconds)
+
         def commit(fresh, value, error):
             if value is None:
                 if gateway.was_dispatched(request_id):
@@ -769,12 +717,8 @@ def runtime_hooks(
                 return {"status": "MODEL_CASE_CONTEXT_CHANGED"}
             if value is None or observation is None:
                 return {"status": error or "READ_FAILED"}
-            if value is not None:
-                feedback, result, parsed = value
-                commit_observation(
-                    fresh, observation, result, devices=case.task.readable_devices,
-                    cli_attributes=parsed,
-                )
+            feedback, result = value
+            commit_observation(fresh, observation, result)
             if error:
                 return {"status": error}
             latest = EpistemicState.from_events(case_id, fresh.diagnosis_events(case_id))
@@ -1041,180 +985,60 @@ def runtime_hooks(
     def assert_structure(tx, case_id, actor, action):
         _require_current_basis(tx, case_id, actor)
         case = tx.get(case_id)
-        devices = frozenset(case.task.readable_devices)
-        roots = {row.observation_id: row for row in tx.observations(case_id)}
-        active = {row.evidence_id: row for row in tx.evidence(case_id)}
         authority = material_delivered(tx, case_id, actor)
-        delivered_evidence = {
-            pin.partition("@")[0] for pin in authority
-            if pin.startswith("ev:") and material(tx, case_id, pin) == pin
-        }
-        context = tx.instances(case_id)[actor]
-        invocation = context["turn"]
-        _, reply, _ = tx.turn(case_id, invocation)
-        current_actions = tx.actions(case_id, invocation)
-        call_id = reply["tool_calls"][len(current_actions)]["id"]
-        requests = delivered_requests(tx, case_id, actor) & tx.relations(case_id).keys()
-        request = next(iter(requests)) if len(requests) == 1 else None
-        captures = {}
+        delivered_ids = {pin.partition("@")[0] for pin in authority}
+        original = tx.topology(case_id)
+        graph = original.model_copy(update={"nodes": original.nodes.copy(), "edges": original.edges.copy()})
+        lookup, visible_graph = source_lookup(
+            tx, case, epochs, allow_model_raw_output,
+            lambda size: _reserve(tx, case_id, {BudgetResource.ARCHIVE_SCAN_BYTES: size},
+                                  f"structural:{uuid4().hex}", settle=True),
+        )
 
-        def current(row):
-            return (
-                row is not None and row.case_id == case_id and row.device.upper() in devices
-                and row.status is ObservationStatus.SUCCEEDED and row.error_code is None
-                and _authorize_observation(case.task, row)
-                and bool(epochs.config_epoch and epochs.state_epoch)
-                and (row.payload.get("config_epoch"), row.payload.get("state_epoch"))
-                == (epochs.config_epoch, epochs.state_epoch)
-            )
-
-        def bind_sources(basis_refs):
-            refs = tuple(ref.partition("@")[0] for ref in basis_refs
-                         if (ref in authority and allow_model_raw_output if ref.startswith("span:")
-                             else resolve(tx, case_id, actor, ref)))
-            if len(refs) != len(basis_refs):
-                return {"outcome": "SOURCE_NOT_AUTHORIZED", "code": "STRUCTURAL_SOURCE_UNAVAILABLE"}
-            fact_refs = tuple(ref for ref in refs if not ref.startswith("span:"))
-            basis = assertion_basis(
-                fact_refs, delivered_evidence=delivered_evidence,
-                roots=roots, active=active, before_epochs=epochs, current=current,
-            )
-            if isinstance(basis, dict):
-                return _assertion_feedback(basis)
-            snapshots, windows = basis
-            for span_ref in (ref for ref in refs if ref.startswith("span:")):
-                if span_ref not in authority:
-                    return {"outcome": "SOURCE_NOT_AUTHORIZED", "code": "STRUCTURAL_SOURCE_UNAVAILABLE"}
-                span = tx.span(case_id, span_ref)
-                source = tx.observation(case_id, span.observation_id) if span else None
-                if source is None or not current(source):
-                    return {"outcome": "SOURCE_NOT_AUTHORIZED", "code": "STRUCTURAL_SOURCE_STALE"}
-                raw = next((row for row in source.raw_output_refs if row.stream == span.stream), None)
-                if (raw is None or raw.digest != span.blob_digest or span.stream != "stdout"
-                        or tx.invalidations(case_id, f"ev:{source.observation_id}:raw-cli")):
-                    return {"outcome": "SOURCE_NOT_AUTHORIZED", "code": "STRUCTURAL_SOURCE_UNAVAILABLE"}
-                capture_key = source.observation_id, raw.digest
-                if capture_key not in captures:
-                    if raw.captured_bytes > MAX_CAPTURE_BYTES - sum(map(len, captures.values())):
-                        raise BudgetExceeded("ARCHIVE_SCAN_BYTES_EXHAUSTED")
-                    scan = BudgetResource.ARCHIVE_SCAN_BYTES
-                    reservation = f"structural:{uuid4().hex}"
-                    _reserve(tx, case_id, {scan: raw.captured_bytes}, reservation, settle=True)
-                    captures[capture_key] = tx.raw_outputs(case_id).read_capture(
-                        raw.digest, raw.captured_bytes, account=lambda _: None,
-                    )
-                data = captures[capture_key][span.start_byte:span.end_byte]
-                if sha256(data).hexdigest() != span.slice_digest:
-                    return {"outcome": "SOURCE_NOT_AUTHORIZED", "code": "STRUCTURAL_SOURCE_CHANGED"}
-                snapshots[span_ref] = (source.observation_id,)
-                windows[span_ref] = ((source, raw, span.start_byte, span.end_byte, data),)
-
-            return refs, snapshots, windows
-
-        if isinstance(action, DirectedRemovals):
-            _, _, original, selection, _ = snapshot(tx, case_id)
-            graph = original.model_copy(deep=True)
-            pins = {f"{ref}@{topology_version(basis)}": ref
-                    for ref, basis in selection.citation_basis().items()}
-            visible = {pins[pin] for pin in authority if pin in pins}
-            items = []
-            for removal in action.removals:
-                if removal.ref not in pins or removal.ref not in authority:
-                    raise PermissionDenied("TOPOLOGY_REF_UNAVAILABLE")
-                items.append(removal.model_copy(update={"ref": pins[removal.ref]}))
-
-            def stdout_coverage(root, expected_digest):
-                data = captures.get((root, expected_digest))
-                if data is None:
-                    return None
-                from anthill.network.config_scope import captured_config_view, configuration_coverage
-
-                if view := captured_config_view(roots[root]):
-                    try:
-                        configuration_coverage(data, view[1] or "global", view)
-                    except ValueError:
-                        return None
-                delivered = _delivered_archive_ranges(tx, case_id, actor, root, "stdout", expected_digest)
-                verified = [(a, b, digest) for a, b, digest in delivered
-                            if 0 <= a < b <= len(data) and sha256(data[a:b]).hexdigest() == digest]
-                return {"unread_ranges": range_gaps((0, len(data)), verified)}
-
-            def removal_sources(refs, field):
-                bound = bind_sources(refs)
-                if isinstance(bound, dict):
-                    raise PermissionDenied(f"TOPOLOGY_SOURCE_UNAVAILABLE at {field}")
-                _, sources, _ = bound
-                return sources
-
-            _, budget = tx.budget(case_id)
-            previous_root = topology_source_lookup(
-                store, case, DiagnosisTrace(case_id, store), epochs, allow_text=allow_model_raw_output,
-                scan_limit=budget.available(BudgetResource.ARCHIVE_SCAN_BYTES),
-                permits_observation=lambda row: _authorize_observation(case.task, row),
-            ) if store else None
-            receipt, removals, _ = stage_topology_removals(
-                original, graph, action.model_copy(update={"removals": tuple(items)}),
-                visible_refs=visible, devices=devices, known_devices=devices | case.task.denied_read_devices,
-                evidence=active, observed=roots, resolve=removal_sources, topology_sources=previous_root,
-                stdout_coverage=stdout_coverage,
-            )
-            if receipt["status"] == "COMMITTED":
-                tx.replace_topology(original, type(graph).model_validate(graph.model_dump()))
-                tx.record(case_id, kind="topology_retracted", actor=actor, turn=invocation,
-                          tool_call_id=call_id, removals=removals,
-                          pins=[pin for pin, ref in pins.items() if ref in
-                                set(receipt["removed_refs"]) | set(receipt["topology_refs"])])
-            return receipt
-
-        def evaluate(item, index):
-            original = tx.topology(case_id)
-            graph = original.model_copy(deep=True)
-            _, _, _, selection, _ = snapshot(tx, case_id)
-            visible = {ref for ref, basis in selection.citation_basis().items()
-                       if f"{ref}@{topology_version(basis)}" in authority}
-            subjects = locate_assertion_subjects(
-                original, item, visible_refs=visible, known=devices, devices=devices,
-                can_read=case.task.can_read,
-                bind_visible_version=lambda ref: ref.partition("@")[0] if ref in authority else "",
-            )
-            if isinstance(subjects, dict):
-                return _assertion_feedback(subjects)
-            left, right = subjects
-            bound = bind_sources(item.basis_refs)
-            if isinstance(bound, dict):
-                return bound
-            refs, snapshots, windows = bound
-            item = item.model_copy(update={"basis_refs": refs})
-            result = stage_structural_assertion(
-                original, graph, item, left=left, right=right,
-                producer=TopologyProducer(
-                    actor=actor, delegation_id=request or actor,
-                    invocation=invocation, tool_call_id=call_id, index=index,
-                ),
-                visible_refs=visible, roots=roots, active=active,
-                snapshots=snapshots, windows=windows, current=current,
-            )
-            if graph != original and result["status"] == "COMMITTED":
-                tx.replace_topology(original, type(graph).model_validate(graph.model_dump()))
-            return _assertion_feedback(result)
+        def bind(item):
+            refs = []
+            for i, ref in enumerate(item.sources):
+                if ref == "task:question":
+                    if item.basis != "unresolved" or not (item.note or "").strip():
+                        raise ValueError("Task sources require unresolved basis and a note describing the gap")
+                else:
+                    if ref.startswith("obs:"):
+                        matches = [pin for pin in authority if pin.startswith("span:")
+                                   and (span := tx.span(case_id, pin)) and span.observation_id == ref]
+                        matches.extend(fact.evidence_id for fact in tx.evidence(case_id)
+                                       if fact.observation_id == ref
+                                       and f"{fact.evidence_id}@{evidence_pin(fact)}" in authority)
+                        if len(matches) == 1:
+                            ref = matches[0]
+                    pin = lookup(ref) if ref.partition("@")[0] in delivered_ids else None
+                    if not pin or pin not in authority:
+                        raise ValueError(f"sources[{i}] unavailable. Cite a delivered current fact or restore the exact span.")
+                    ref = pin.partition("@")[0]
+                refs.append(ref)
+            return item.model_copy(update={"sources": list(dict.fromkeys(refs))})
 
         results = []
-        for index, proposal in enumerate(action.assertions):
+        for index, raw in enumerate(action.operations):
             try:
-                item = validate_structural_assertion(proposal)
+                item = operation.validate_python(raw)
+                if isinstance(item, Support):
+                    item = bind(item)
+                result = graph.apply(item, visible=visible_graph(graph))
+            except ValidationError as exc:
+                branches = {}
+                for error in exc.errors(include_input=False, include_url=False):
+                    branches.setdefault(error["loc"][0], []).append(error)
+                error = min(branches.values(), key=len)[0]
+                path = ".".join(map(str, error["loc"][1:])) or "operation"
+                if error["type"] == "extra_forbidden":
+                    path = "<extra>"
+                result = {"ok": False, "code": "INVALID_OPERATION", "detail": f"{path}: {error['msg']}"}
             except ValueError as exc:
-                results.append(structural_schema_feedback(exc, proposal))
-            else:
-                results.append(evaluate(item, index))
-            row = results[-1]
-            if field := row.get("field_path"):
-                row["field_path"] = f"assertions[{index}]" + ("" if field == "assertion" else f".{field}")
-        written = sum(row["outcome"] in {"WRITTEN", "ALREADY_EXISTS"} for row in results)
-        status = "COMPLETED" if written == len(results) else "PARTIAL" if written else "REJECTED"
-        result = {"status": status, "assertions": results}
-        if len(dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) > MAX_STRUCTURAL_RESULT_BYTES:
-            raise ContractViolation("STRUCTURAL_RESULT_LIMIT")
-        return result
+                result = {"ok": False, "code": "INVALID_OPERATION", "detail": str(exc)}
+            results.append({"index": index, **result})
+        if any(row.get("changed") for row in results):
+            tx.replace_topology(original, graph)
+        return {"operations": results}
 
     def search_archive(tx, case_id, actor, selection):
         return prepare_archive_search(
@@ -1225,11 +1049,15 @@ def runtime_hooks(
     def recall(tx, case_id, actor, selection):
         from anthill.host.recall import actor_recall
         _charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
-        return actor_recall(
+        graph = snapshot(tx, case_id)[3] if selection.target.kind == "structure" else None
+        result = actor_recall(
             tx, case_id, actor, selection, epochs=epochs,
             message=lambda ref: recalled_message(tx, case_id, actor, ref),
-            structure=lambda ref: recalled_structure(snapshot(tx, case_id)[3], ref),
+            structure=lambda ref: recalled_structure(graph, ref),
         )
+        if graph is not None:
+            result["_selection_version"] = topology_version(graph.citation_basis())
+        return result
 
     tools = dict([
         _named("inspect_evidence", {
@@ -1242,9 +1070,9 @@ def runtime_hooks(
             "List exact static replay commands for one authorized device without reading it.",
         )),
         ("query_topology", _tool(
-            "query_topology", QueryTopologyAction, query_structure,
+            "query_topology", Query, query_structure,
             "Query current accessible topology knowledge, not the network itself. Empty results do not prove "
-            "absence. Structural facts do not prove forwarding.",
+            "absence. Use exact filters and a limit from 1 to 200 (default 50). Structural facts do not prove forwarding.",
         )),
         ("propose_hypotheses", _tool(
             "propose_hypotheses", ProposeHypotheses, write_cognition,
@@ -1269,13 +1097,10 @@ def runtime_hooks(
             "Review coverage feedback on the next model input before calling FINISH on a new decision.",
         )),
         ("assert_structure", _tool(
-            "assert_structure", StructuralChange, assert_structure,
-            "Add missing structure supported by delivered sources. Name a device, visible node or network "
-            "object and cite its basis_refs. For a link use lowercase relation and an explicit target. "
-            "Use the exact name from readable_devices. For an interface append the word interface and its observed name. "
-            "For a VRRP instance also append vrrp, the observed group number and address family, separated by spaces. "
-            "Submit up to four assertions or use removals alone to retract supported items.",
-            menu_model=StructuralAssertionArguments,
+            "assert_structure", Changes, assert_structure,
+            "Apply operations in order. Use readable node IDs, delivered facts or spans in sources, "
+            "and observed, inferred or unresolved basis. Revise a whole property or edge. Retract explicitly.",
+            menu_model=ChangeMenu,
         )),
         ("load_skill", _tool(
             "load_skill", SkillLoadProposal, load_skill,
@@ -1313,23 +1138,28 @@ def _named(name, schema, callback, description):
     }}, callback)
 
 
-def _assertion_feedback(receipt):
-    status = receipt["status"]
-    result = {"outcome": {"COMMITTED": "WRITTEN", "NO_CHANGE": "ALREADY_EXISTS"}.get(status, status)}
-    result.update({key: receipt[key] for key in
-                   ("code", "field_path", "detail", "changes", "basis_indices")
-                   if key in receipt})
-    if refs := receipt.get("topology_refs"):
-        result["refs"] = refs[:3]
-    return result
-
-
 def _feedback_current(event, material, tx, case_id, structure):
     result = event.get("result")
     if not isinstance(result, dict):
         return True
-    if event["name"] == "query_topology":
+    if event["name"] == "query_topology" or "_selection_version" in result:
         return result.get("_selection_version") == topology_version(structure)
+    if event["name"] == "assert_structure":
+        for operation_result in result["operations"]:
+            old = operation_result.get("old", [])
+            groups = old if isinstance(old, list) else list(old["supports"])
+            if isinstance(old, dict) and "type" in old:
+                groups.extend(v for values in old.get("properties", {}).values() for v in values)
+            for group in groups:
+                for ref in group["sources"]:
+                    if ref == "task:question":
+                        continue
+                    if isinstance(old, dict) and "type" in old and (inventory := tx.inventory(case_id, ref)):
+                        if (inventory.config_epoch == current_epochs(tx, case_id).config_epoch
+                                and tx.get(case_id).task.can_read(old["id"]) and old["id"] in inventory.devices):
+                            continue
+                    if not material(tx, case_id, ref):
+                        return False
     if event["name"] == "search_evidence":
         return search_locator_current(tx, case_id, result)
     if event["name"] in {"restore_evidence", "read_cli"} and "text" in result:

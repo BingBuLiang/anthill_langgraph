@@ -15,7 +15,7 @@ from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.vrp_topology import parse_vrp_topology
+from anthill.network.vrp_topology import parse_vrp_topology, vrp_facts
 
 ROOT = Path(__file__).resolve().parents[2]
 CAPTURES = ROOT / "CTBench_question" / "1"
@@ -80,7 +80,7 @@ def test_real_vrp_ranges_and_explicit_relations():
 
 
 @pytest.mark.parametrize(("number", "expected"), [(1, 0), (37, 6)])
-async def test_vrp_real_capture_derives_topology_before_handoff(tmp_path, monkeypatch, number, expected):
+async def test_vrp_real_capture_preserves_facts_without_writing_topology(tmp_path, monkeypatch, number, expected):
     device, command = "CORE_SW_01", "display vrrp verbose"
     folder = CAPTURES.parent / str(number)
     stdout = (folder / device / "display_vrrp_verbose.txt").read_bytes().decode()
@@ -115,7 +115,7 @@ async def test_vrp_real_capture_derives_topology_before_handoff(tmp_path, monkey
             [read] = ctx["workbench"]["feedback"]
             assert read["result"]["physical_reads"] == 1
             with store.transaction(write=False) as tx:
-                assert len(tx.topology(CASE).edges) == expected
+                assert not tx.topology(CASE).edges
             return [("handoff", {"receiver": GDA, "content": "Only local state was observed."}), WAIT]
         if turns[capability] == 1:
             [handoff] = [row["message"] for row in ctx["events"] if "message" in row]
@@ -137,12 +137,9 @@ async def test_vrp_real_capture_derives_topology_before_handoff(tmp_path, monkey
     assert physical == [command]
     with store.transaction(write=False) as tx:
         graph = tx.topology(CASE)
-        assert len(graph.edges) == expected
-        if expected:
-            assert len(graph.nodes) >= 12
-        assert all(row.relation_type.value == "VRRP_INSTANCE_ON_INTERFACE"
-                   for row in graph.edges.values())
+        assert list(graph.nodes) == [device] and not graph.nodes[device].properties and not graph.edges
         [observation] = tx.observations(CASE)
+        assert sum(f.binding == "vrrp_interface" for f in vrp_facts(observation).values()) == expected
         assert sum(row.fact["kind"] == "raw_cli" for row in tx.evidence(CASE)) == 1
         assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1
         assert tx.handoff_count(CASE) == 1

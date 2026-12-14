@@ -41,8 +41,8 @@ async def test_committed_topology_survives_handoff_without_private_receipts(
             [node] = graph(store).nodes.values()
             refs["node"] = node.id
             [visible] = ctx["workbench"]["topology"]["nodes"]
-            refs["pin"] = visible["version_ref"]
-            assert refs["pin"].startswith(node.id + "@")
+            assert visible["id"] == node.id
+            [refs["pin"]] = [p for p in ctx["workbench"]["material_refs"] if p.startswith("topology:node:")]
             return [("handoff", {"receiver": recipient, "content": "Continue structural review.",
                                  "references": [refs["pin"]]}), WAIT]
         assert cap == recipient

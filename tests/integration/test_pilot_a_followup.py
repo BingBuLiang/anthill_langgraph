@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
 from anthill.host.validation import validation_detail
-from anthill.topology.requests import QueryTopologyAction
+from anthill.topology.pool import Query
 
 
 def test_af1_registered_archive_schemas_and_precise_errors():
@@ -39,10 +39,9 @@ def test_af1_registered_archive_schemas_and_precise_errors():
         with pytest.raises(ValidationError):
             model.model_validate({**payload, "operation": "restore"})
     for payload in (
-        {"mode": "GET_RELATION_DETAIL", "relation_ref": "rel:1"},
-        {"mode": "GET_RELATIONS", "device": "EXAMPLE"},
+        {"node": "example"}, {"address": "192.0.2.1"},
     ):
-        assert QueryTopologyAction.model_validate(payload).mode == payload["mode"]
+        Query.model_validate(payload)
         for model in (ReadEvidenceAction, SearchEvidenceAction):
             with pytest.raises(ValidationError):
                 model.model_validate(payload)

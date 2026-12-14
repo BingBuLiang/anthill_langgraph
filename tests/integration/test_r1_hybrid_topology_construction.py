@@ -1,108 +1,96 @@
-"""Agent-grounded and parser-sourced topology preserve independent provenance."""
+"""Shared graph through real role dispatch and mocked provider transport."""
 
 from collections import Counter
 
-from test_p2_material_visibility import READ_POLICY
-from test_runtime_evaluation import CASE, GDA, HVA, WAIT
-from test_structural_assertions_k4 import (
-    SCOPING,
-    archive_raw,
-    assert_items,
-    graph,
-    item,
-    restore,
-    structural_case,
-)
+import pytest
 
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from test_p2_material_visibility import READ_POLICY
+from test_runtime_evaluation import GDA, HVA, WAIT, feedback_from_wire
+from test_structural_assertions_k4 import (
+    SCOPING, archive_raw, assert_items, graph, item, restore, structural_case,
+)
 
-CLIENT, PEER = "CLIENT_A", "CLIENT_B"
-ADDRESS = "192.0.2.10"
 
-
-async def test_one_committed_topology_reaches_scoping_gda_and_hva(tmp_path, monkeypatch):
-    store = SQLiteDomainStore(tmp_path / "hybrid.db")
+@pytest.mark.parametrize("workbench", [True, False])
+async def test_shared_graph_across_roles(tmp_path, monkeypatch, workbench):
+    store = SQLiteDomainStore(tmp_path / "shared.db")
     turns = Counter()
+    submitted = []
     state = {}
+    query = "query_topology", {"node": "A"}
 
     def respond(ctx):
         cap = ctx["capability"]
         turns[cap] += 1
         n = turns[cap]
+        wire = submitted[-1]
+        tools = {t["function"]["name"]: t["function"]["parameters"] for t in wire["tools"]}
+        assert {key for key in tools if "topology" in key or "structure" in key} == {
+            "query_topology", "assert_structure",
+        }
+        schema = tools["assert_structure"]
+        assert set(schema["properties"]) == {"operations"}
+        definitions = schema["$defs"]
+        support = {"op", "sources", "basis", "note"}
+        expected = {
+            "upsert_node": [support | {"id", "type", "properties"}],
+            "add_edge": [support | {"source", "relation", "target", "properties"}],
+            "revise": [support | {"node_id", "property", "value"}, support | {"edge_id", "properties"}],
+            "retract": [{"op", "node_id", "property", "reason"}, {"op", "edge_id", "reason"}],
+        }
+        for branch in definitions["Operation"]["anyOf"]:
+            shape = definitions[branch["$ref"].split("/")[-1]]
+            assert shape["additionalProperties"] is False
+            fields = shape["properties"]
+            expected[fields["op"]["const"]].remove(set(fields))
+        assert not any(expected.values())
+        assert set(tools["query_topology"]["properties"]) == {"node", "address", "relation", "limit"}
+        feedback = feedback_from_wire(ctx, wire)
         if cap == SCOPING:
             if n == 1:
-                observation = archive_raw(
-                    store, command="display interface brief", platform="ctbench-display",
-                )
-                return [restore(observation)]
+                return [restore(archive_raw(store, command="display interface brief", platform="ctbench-display"))]
             if n == 2:
-                [read] = ctx["workbench"]["feedback"]
-                state["span"] = read["result"]["material_ref"]
-                return [assert_items(item(state["span"]))]
-            [committed] = graph(store).nodes.values()
-            state["node"] = committed.id
-            return [("handoff", {"receiver": GDA, "content": "One local node is recorded."}), WAIT]
-        assert any(row["id"] == state["node"] for row in ctx["workbench"]["topology"]["nodes"])
-        assert state["span"] not in ctx["workbench"]["material_refs"]
-        if cap == HVA:
-            [request] = [event["message"] for event in ctx["events"]]
-            assert request["content"] == "Review the structural record."
-            return [("report", {"request_id": ctx["inbound"][0], "content": "No further conclusion."}), WAIT]
+                pin = state["span"] = feedback[0]["result"]["material_ref"]
+                return [assert_items(
+                    item(pin, "A", type="device", properties={"state": "initial"}),
+                    item(pin, "A/p"),
+                    {"op": "add_edge", "source": "A", "relation": "new_relation", "target": "A/p",
+                     "basis": "observed", "sources": [pin]},
+                )]
+            assert [r["id"] for r in feedback[0]["result"]["operations"]] == ["A", "A/p", "e1"]
+            return [("handoff", {"receiver": GDA, "content": "Inspect A."}), WAIT]
         if n == 1:
-            return [("request", {
-                "receiver": HVA, "content": "Review the structural record.",
-            }), WAIT]
+            assert state["span"] not in ctx["workbench"]["material_refs"]
+        if cap == HVA:
+            if n == 1:
+                return [query, restore(archive_raw(store, sample="later", text="Updated state.\n",
+                                                  command="display interface brief", platform="ctbench-display"))]
+            if n == 2:
+                assert feedback[0]["result"]["edges"][0]["id"] == "e1"
+                revision = {"op": "revise", "node_id": "A", "property": "state",
+                            "value": "updated", "basis": "inferred"}
+                return [assert_items(
+                    {**revision, "sources": [state["span"]]},
+                    {**revision, "sources": [feedback[1]["result"]["material_ref"]]},
+                )]
+            denied, accepted = feedback[0]["result"]["operations"]
+            assert not denied["ok"] and "sources[0]" in denied["detail"]
+            assert accepted["old"][0]["value"] == "initial"
+            return [("report", {"request_id": ctx["inbound"][0], "content": "Updated A."}), WAIT]
+        if n in (1, 3):
+            return [query]
+        if n in (2, 4):
+            result = feedback[0]["result"]
+            assert result["edges"][0]["relation"] == "new_relation"
+            [record] = result["nodes"][0]["properties"]["state"]
+            assert record["value"] == ("initial" if n == 2 else "updated")
+            if n == 2:
+                return [("request", {"receiver": HVA, "content": "Check A."}), WAIT]
         return [WAIT]
 
-    await structural_case(store, monkeypatch, respond, host_policy=READ_POLICY)
-    assert turns[SCOPING] == 3 and turns[GDA] >= 2 and turns[HVA] == 1
-    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-        topology = tx.topology(CASE)
-        node = topology.nodes[state["node"]]
-        assert node.object.identity == {"device": "EXAMPLE", "name": "eth0"}
-        assert {source.origin.value for source in node.sources} == {"AGENT_PROPOSED"}
-        assert not tx.relations(CASE)
-
-
-def test_address_context_and_ambiguous_attribute_preserve_independent_sources():
-    from anthill.network.object_ref import ObjectRef
-    from anthill.topology.relations import RelationOrigin, TopologySource
-    from anthill.topology.pool import TopologyPool
-    from anthill.topology.query import TopologySelection, object_within_devices
-
-    topology = TopologyPool(case_id="case:ambiguity")
-    parser = TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=("obs:parser",))
-    agent = TopologySource(origin=RelationOrigin.AGENT_PROPOSED, refs=("receipt:scoping",))
-    client = ObjectRef(object_type="INTERFACE", identity={"device": CLIENT, "name": "eth0"})
-    peer = ObjectRef(object_type="INTERFACE", identity={"device": PEER, "name": "eth0"})
-    graph = topology.ingest((), attributes=[
-        (client, {"ip_addresses": [
-            {"address": ADDRESS, "routing_context": "blue"},
-            {"address": "::ffff:" + ADDRESS, "routing_context": "blue"},
-        ]}, parser),
-        (peer, {"ip_addresses": [{"address": ADDRESS, "routing_context": "red"}]}, parser),
-        (peer, {"link_description": "first"}, parser),
-        (peer, {"link_description": "conflicting"}, agent),
-    ], locate=lambda _: None)
-    assert len(graph.nodes) == 2
-    disputed = graph.nodes[graph.node_id(peer)]
-    assert "link_description" not in disputed.attributes
-    assert set(source.origin for source in disputed.attribute_sources["link_description"]) == {
-        "OBSERVATION_DERIVED", "AGENT_PROPOSED",
-    }
-    projection = TopologySelection((), tuple(graph.nodes.values()))
-    assert len(projection.find_interface_address(ADDRESS, None, None)) == 2
-    [v6] = projection.find_interface_address("::ffff:" + ADDRESS, None, "blue")
-    assert v6["id"] == graph.node_id(client)
-    assert v6["attributes"]["ip_addresses"] == [
-        {"address": "::ffff:" + ADDRESS, "routing_context": "blue"},
-    ]
-    assert not projection.find_interface_address("::ffff:" + ADDRESS, None, "red")
-    [red] = projection.find_interface_address(ADDRESS, None, "red")
-    assert red["id"] == graph.node_id(peer)
-    reported = ObjectRef(object_type="INTERFACE", identity={
-        "reporter": CLIENT, "reported_device": PEER, "name": "eth0",
-    })
-    assert not object_within_devices(
-        reported, frozenset({CLIENT}), known_devices=frozenset({CLIENT, PEER}),
-    )
+    await structural_case(store, monkeypatch, respond, host_policy=READ_POLICY,
+                          submitted=submitted, workbench_enabled=workbench)
+    assert turns[SCOPING] == 3 and turns[GDA] >= 4 and turns[HVA] == 3
+    [final] = graph(SQLiteDomainStore(store.path, read_only=True)).nodes["A"].properties["state"]
+    assert final.value == "updated" and final.basis == "inferred"

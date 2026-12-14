@@ -31,7 +31,6 @@ from anthill.contracts.errors import ContractViolation
 from anthill.evidence.records import EvidenceRecord
 from anthill.evidence.excerpts import EvidenceSpan
 from anthill.evidence.observation_records import ObservationRecord, OutputStream, RawOutputRef
-from anthill.topology.relations import TopologyEdge, TopologyNode
 from anthill.evidence.ledger import EvidenceInvalidation
 from anthill.host.budget import BudgetLedger
 from anthill.host.permissions import authorize_raw_stream
@@ -44,7 +43,7 @@ from anthill.network.raw_outputs import (
     RawOutputWindow,
     RawSearchPage,
 )
-from anthill.topology.pool import TopologyPool
+from anthill.topology.pool import Edge, Node, TopologyPool, canonical
 
 _BUDGET = TypeAdapter(BudgetLedger)
 _BUSY_TIMEOUT_SECONDS = 5
@@ -616,20 +615,6 @@ class DomainTransaction:
         return row
 
     def record(self, case_id: str, **event) -> int:
-        if event.get("kind") == "material_delivered":
-            pins = {pin for pin in event["refs"] if pin.startswith("topology:") and "@" in pin}
-            if pins:
-                graph = self.topology(case_id)
-                for row in self.diagnosis_events(case_id):
-                    if row["kind"] == "topology_archived":
-                        pins.difference_update(row["entities"])
-                entities = {}
-                for pin in pins:
-                    ref = pin.rsplit("@", 1)[0]
-                    if entity := graph.nodes.get(ref) or graph.edges.get(ref):
-                        entities[pin] = entity.model_dump(mode="json")
-                if entities:
-                    self.record(case_id, kind="topology_archived", entities=entities)
         seq = self._one(
             "SELECT COALESCE(MAX(sequence),0)+1 AS next FROM diagnosis_events WHERE case_id=?",
             case_id,
@@ -755,52 +740,56 @@ class DomainTransaction:
         )
         edge_rows = {}
         for row in edges:
-            edge = TopologyEdge.model_validate_json(row["payload"])
-            if row["source_id"] != edge.source or row["target_id"] != (
-                edge.target if isinstance(edge.target, str) else None
-            ):
+            edge = Edge.model_validate_json(row["payload"])
+            if row["source_id"] != edge.source or row["target_id"] != edge.target:
                 raise ContractViolation("TOPOLOGY_ENDPOINT_STORAGE_MISMATCH")
             edge_rows[row["edge_id"]] = edge
         return TopologyPool(
             case_id=case_id,
-            nodes={row["node_id"]: TopologyNode.model_validate_json(row["payload"]) for row in nodes},
+            nodes={row["node_id"]: Node.model_validate_json(row["payload"]) for row in nodes},
             edges=edge_rows,
         )
 
-    def topology_at(self, case_id: str, pin: str) -> TopologyNode | TopologyEdge | None:
+    def topology_at(self, case_id: str, pin: str) -> Node | Edge | None:
         """Read an archived exact delivery without making it current or granting access."""
         for event in self.diagnosis_events(case_id):
             if event["kind"] == "topology_archived" and pin in event["entities"]:
-                model = TopologyNode if pin.startswith("topology:node:") else TopologyEdge
+                model = Node if pin.startswith("topology:node:") else Edge
                 return model.model_validate(event["entities"][pin])
         return None
 
     def replace_topology(self, before: TopologyPool, after: TopologyPool) -> None:
         """Persist a validated graph delta inside the caller's Case transaction."""
-        if before.case_id != after.case_id or self.topology(after.case_id) != before:
+        if before.case_id != after.case_id or canonical(
+            self.topology(after.case_id).model_dump()
+        ) != canonical(before.model_dump()):
             raise ContractViolation("TOPOLOGY_CONTEXT_CHANGED")
         after.validate_graph()
         case_id = after.case_id
-        self._db.executemany(
-            "DELETE FROM topology_edges WHERE case_id = ? AND edge_id = ?",
-            ((case_id, ref) for ref in before.edges.keys() - after.edges.keys()),
-        )
-        self._db.executemany(
-            "DELETE FROM topology_nodes WHERE case_id = ? AND node_id = ?",
-            ((case_id, ref) for ref in before.nodes.keys() - after.nodes.keys()),
-        )
+        if before.nodes.keys() - after.nodes.keys() or before.edges.keys() - after.edges.keys():
+            raise ContractViolation("TOPOLOGY_RETRACTION_REQUIRED")
+        if any(after.nodes[k].type != node.type for k, node in before.nodes.items()):
+            raise ContractViolation("TOPOLOGY_NODE_TYPE_CHANGED")
+        if set(after.edges) != {f"e{i}" for i in range(1, len(after.edges) + 1)}:
+            raise ContractViolation("TOPOLOGY_EDGE_SEQUENCE_INVALID")
+        for key, old in before.edges.items():
+            edge = after.edges[key]
+            if (edge.source, edge.relation, edge.target) != (old.source, old.relation, old.target) or (
+                old.retracted and edge.model_dump_json() != old.model_dump_json()
+            ):
+                raise ContractViolation("TOPOLOGY_EDGE_IDENTITY_CHANGED")
         self._db.executemany(
             """INSERT INTO topology_nodes VALUES (?, ?, ?)
                ON CONFLICT(case_id, node_id) DO UPDATE SET payload = excluded.payload""",
             ((case_id, ref, node.model_dump_json()) for ref, node in after.nodes.items()
-             if node != before.nodes.get(ref)),
+             if node is not before.nodes.get(ref)),
         )
         self._db.executemany(
             """INSERT INTO topology_edges VALUES (?, ?, ?, ?, ?)
                ON CONFLICT(case_id, edge_id) DO UPDATE SET payload = excluded.payload""",
-            ((case_id, ref, edge.source, edge.target if isinstance(edge.target, str) else None,
+            ((case_id, ref, edge.source, edge.target,
               edge.model_dump_json())
-             for ref, edge in after.edges.items() if edge != before.edges.get(ref)),
+             for ref, edge in after.edges.items() if edge is not before.edges.get(ref)),
         )
 
     def budget(self, case_id: str) -> tuple[int, BudgetLedger]:

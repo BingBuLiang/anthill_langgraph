@@ -15,7 +15,7 @@ from json import loads
 
 from pydantic_core import to_json
 
-from anthill.topology.versions import project_topology_material
+from anthill.topology.versions import topology_rows
 
 
 def project_workbench(context: dict) -> dict:
@@ -55,7 +55,6 @@ def project_workbench(context: dict) -> dict:
             for key in ("captured_bytes", "capture_complete", "truncated")
         ):
             feedback.pop("archived_stdout", None)
-    project_topology_material(context.get("topology") or {})
     if constraints.get("allowed_operations") and (
         transparency := context.get("capability_transparency")
     ):
@@ -204,25 +203,9 @@ def _present(value, seen):
             return _pick(value, "primitive", "message_id")
         seen.add(key)
         value = _pick(value, "primitive", "message_id", "correlation_ref", "payload")
-    if value.get("relation_type") == "ROUTE_NEXT_HOP":
-        value = value.copy()
-        target = value.get("reported_target") or value.get("target_object") or {}
-        if "prefix" in target and "observer" in target:
-            value.pop("reported_target" if value.get("reported_target") else "target_object")
-            for key, item in target.items():
-                field = {
-                    "observer": "source",
-                    "prefix": "destination_prefix",
-                    "interface": "egress",
-                    "out_interface": "egress",
-                }.get(key, key)
-                if field in value:
-                    value.setdefault("route", {})[field] = item
-                else:
-                    value[field] = item
     return {
         key: item
-        if key in {"fact", "attributes", "arguments", "parameters"}
+        if key in {"fact", "properties", "value", "arguments", "parameters"}
         else _present(item, seen)
         for key, item in value.items()
         if key not in _PRIVATE
@@ -332,10 +315,7 @@ def project_case(tx, case_id, actor, history, snapshot, budget, *, task_hints, c
     output["cognition"] = graph
     refs = set()
     topology_pins = {ref: f"{ref}@{topology_version(basis)}" for ref, basis in structure.items()}
-    for row in (*output["topology"]["nodes"], *output["topology"]["edges"]):
-        if pin := topology_pins.get(row["id"]):
-            row["version_ref"] = pin
-            refs.add(pin)
+    refs.update(topology_pins[key] for key in topology_rows(output["topology"]) if key in topology_pins)
     for item in output["evidence_summary"]:
         if pin := material(tx, case_id, item["evidence_id"]):
             item["version_ref"] = pin

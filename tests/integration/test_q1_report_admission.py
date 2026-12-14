@@ -8,6 +8,7 @@ import sqlite3
 from time import time
 
 import pytest
+from test_interaction_history_completion import copy_history_fixture
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.evidence.epochs import current_epochs
@@ -27,7 +28,7 @@ def test_q1_report_requires_both_requested_evaluations(tmp_path):
     replay = tmp_path / "state.sqlite3"
     with sqlite3.connect(archive.as_uri() + "?mode=ro&immutable=1", uri=True) as source:
         with sqlite3.connect(replay) as db:
-            source.backup(db)
+            copy_history_fixture(source, db)
             case, caller, limits = db.execute("SELECT case_id,owner,limits FROM cases").fetchone()
             rows = db.execute("""
                 SELECT e.payload,t.reply FROM diagnosis_events e JOIN model_turns t

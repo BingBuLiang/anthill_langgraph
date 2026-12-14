@@ -21,6 +21,7 @@ STATE = "state:fixture"
 
 
 class StructuralEnvironment(OfflineEnvironment):
+    inventory_source_ref = None
     snapshot = SimpleNamespace(config_epoch=CFG, state_epoch=STATE)
 
 
@@ -68,11 +69,11 @@ def restore(ref):
 
 
 def assert_items(*items):
-    return "assert_structure", {"assertions": list(items)}
+    return "assert_structure", {"operations": list(items)}
 
 
 def item(pin, subject="EXAMPLE interface eth0", **extra):
-    return {"subject": subject, "basis_refs": [pin], **extra}
+    return {"op": "upsert_node", "id": subject, "type": "interface", "sources": [pin], "basis": "observed", **extra}
 
 
 def records(store, name):
@@ -116,10 +117,9 @@ async def test_per_item_admission_preserves_real_prefix_and_actual_sdk_span(
     _, wires = await structural_case(store, monkeypatch, respond)
     [submit] = records(store, "assert_structure")
     assert submit["outcome"] == "EXECUTED"
-    accepted, rejected = submit["result"]["assertions"]
-    assert accepted["outcome"] == "WRITTEN"
-    assert rejected["outcome"] == ("SOURCE_NOT_AUTHORIZED" if forged else "INVALID_ARGUMENTS")
-    assert {row.object.identity.get("name") for row in graph(store).nodes.values()} == {"eth0"}
+    accepted, rejected = submit["result"]["operations"]
+    assert accepted["ok"] and not rejected["ok"]
+    assert list(graph(store).nodes) == ["EXAMPLE interface eth0"]
     assert not graph(store).edges
     assert "private-invalid" not in str(wires)
 
@@ -152,7 +152,7 @@ async def test_structural_fault_rolls_back_same_action_not_an_earlier_native_act
         await structural_case(store, monkeypatch, respond)
     [accepted] = records(store, "assert_structure")
     assert accepted["ordinal"] == 0
-    assert {row.object.identity.get("name") for row in graph(store).nodes.values()} == {"eth0"}
+    assert list(graph(store).nodes) == ["EXAMPLE interface eth0"]
 
 
 async def test_handoff_transfers_task_not_sender_capture_receipts(tmp_path, monkeypatch):
@@ -186,3 +186,46 @@ async def test_handoff_transfers_task_not_sender_capture_receipts(tmp_path, monk
     [denied] = records(store, "submit_claims")
     assert denied["outcome"] == "REJECTED"
     assert not graph(store).edges
+
+
+async def test_invalidated_source_filters_whole_group_and_exact_delivery(tmp_path, monkeypatch):
+    from test_runtime_evaluation import feedback_from_wire
+    store = SQLiteDomainStore(tmp_path / "groups.db")
+    submitted = []
+    snapshots = []
+    observed = []
+
+    def respond(ctx):
+        n = len(submitted)
+        feedback = feedback_from_wire(ctx, submitted[-1])
+        if n == 1:
+            observed.extend(archive_raw(store, sample=sample, text=sample) for sample in ("one", "two"))
+            return [restore(key) for key in observed]
+        if n == 2:
+            one, two = [row["result"]["material_ref"] for row in feedback]
+            return [assert_items(
+                item(one, "N", sources=[one, two], properties={"exclusive": "withdrawn"}),
+                item(two, "N", basis="inferred", properties={"retained": None}),
+                item("E999999", "Unknown"),
+                item("task:question", "gap", basis="unresolved", note="Not inspected"),
+                item("task:question", "wrong"),
+            )]
+        if n == 3:
+            assert [r["ok"] for r in feedback[0]["result"]["operations"]] == [True, True, False, True, False]
+            with store.transaction() as tx:
+                tx.mark_evidence_invalid(CASE, f"ev:{observed[0]}:raw-cli", "expired")
+            return [("query_topology", {"node": "N"})]
+        if n == 4:
+            [row] = feedback[0]["result"]["nodes"]
+            assert list(row["properties"]) == ["retained"]
+            assert row["properties"]["retained"][0]["value"] is None
+            assert [group["basis"] for group in row["supports"]] == ["inferred"]
+            snapshots.extend(p for p in ctx["workbench"]["material_refs"] if p.startswith("topology:node:N@"))
+        return [WAIT]
+
+    await structural_case(store, monkeypatch, respond, submitted=submitted)
+    [pin] = snapshots
+    with store.transaction(write=False) as tx:
+        archived = tx.topology_at(CASE, pin)
+        assert list(archived.properties) == ["retained"]
+        assert len(tx.topology(CASE).nodes["N"].supports) == 2

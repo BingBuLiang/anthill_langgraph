@@ -32,18 +32,9 @@ def test_partial_and_folded_streams_and_route_context():
         ],
     }
     route = {
-        "id": "topology:edge:1",
-        "relation_type": "ROUTE_NEXT_HOP",
-        "target_object": {
-            "observer": "R",
-            "prefix": "::/0",
-            "out_interface": "eth0",
-            "next_hop": "fe80::1",
-            "routing_context": "blue",
-        },
-        "resolution": "UNRESOLVED",
-        "version_ref": "edge@1",
-        "source_captures": ["obs:1"],
+        "id": "e1", "source": "R", "target": "peer", "relation": "route_via",
+        "properties": {"prefix": "::/0", "egress": "eth0", "context": "blue"},
+        "supports": [{"sources": ["span:1"], "basis": "unresolved"}],
     }
     payload = {
         "context": {"observation_summary": [raw], "topology": {"edges": [route]}},
@@ -70,6 +61,4 @@ def test_partial_and_folded_streams_and_route_context():
     assert item["streams"]["stderr"]["availability"] == "RETRIEVABLE"
     assert item["streams"]["stdout"]["coverage"] == "PARTIAL"
     [edge] = view["topology"]["edges"]
-    assert (edge["source"], edge["egress"], edge["routing_context"]) == ("R", "eth0", "blue")
-    assert edge["destination_prefix"] == "::/0" and edge["next_hop"] == "fe80::1"
-    assert edge["resolution"] == "UNRESOLVED" and edge["version_ref"] == "edge@1"
+    assert edge == route

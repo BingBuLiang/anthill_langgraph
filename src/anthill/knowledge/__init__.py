@@ -24,7 +24,6 @@ from anthill.knowledge.protocols import (
     protocol_acronyms,
     protocol_knowledge_for_text,
     register_protocol,
-    relation_types_for,
     schema_version,
     validate_protocol_vocabulary,
 )
@@ -43,7 +42,6 @@ __all__ = [
     "protocol_acronyms",
     "protocol_knowledge_for_text",
     "register_protocol",
-    "relation_types_for",
     "schema_version",
     "validate_protocol_vocabulary",
 ]

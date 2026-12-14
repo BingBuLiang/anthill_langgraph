@@ -209,10 +209,7 @@ def test_binding_relations_are_scoped_and_new_complete_config_supersedes_old_sou
 
     from fixtures.config_evidence import produce_config_material
 
-    from anthill.topology.relations import NetworkRelationType
     from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
-    from anthill.topology.pool import TopologyPool
-    from anthill.network.derivation import relations_from_observation_evidence
 
     alternate_router = b"""router bgp 65010 vrf blue
  address-family ipv4 unicast
@@ -232,27 +229,17 @@ exit
     )
     now = datetime.now(UTC)
     observation, evidence = produce_config_material(raw, CASE, OBS, "CE", collected_at=now)
-    bindings = relations_from_observation_evidence(observation, evidence).relations
-    assert all(
-        item.relation_type is NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER for item in bindings
-    )
+    bindings = [r for r in evidence if r.fact["kind"] == "peer_policy_binding"]
     assert {
-        (item.target_object.identity["vrf"], item.target_object.identity["afi_safi"],
-         item.target_object.identity["peer"], item.source_object.identity["stage"])
-        for item in bindings
+        (r.fact["vrf"], r.fact["afi_safi"], r.fact["peer"],
+         "bgp_import" if r.fact["direction"] == "in" else "bgp_export") for r in bindings
     } == {
         ("default", "ipv4", "192.0.2.6", "bgp_import"),
         ("default", "ipv4", "192.0.2.6", "bgp_export"),
         ("blue", "ipv4", "192.0.2.6", "bgp_export"),
         ("blue", "ipv6", "2001:db8::6", "bgp_import"),
     }
-    source_ids = {ref for item in bindings for ref in item.material.refs}
-    assert source_ids == {
-        item.evidence_id for item in evidence if item.fact["kind"] == "peer_policy_binding"
-    }
-    view = TopologyPool(case_id=CASE).ingest(bindings)
-    assert view.ingest(bindings) == view
-
+    source_ids = {r.evidence_id for r in bindings}
     ledger = InMemoryEvidenceLedger()
     for record in evidence:
         ledger.append_once(record)
@@ -260,7 +247,7 @@ exit
         b"Building configuration...\nCurrent configuration:\n!\n",
         CASE, "partial", "CE", collected_at=now + timedelta(seconds=1),
     )
-    assert not relations_from_observation_evidence(partial, partial_records).relations
+    assert not any(r.fact["kind"] == "peer_policy_binding" for r in partial_records)
     assert not supersede_stale_evidence(
         ledger, case_id=CASE, new_records=partial_records, observation=partial,
     )
@@ -270,14 +257,10 @@ exit
         b"Building configuration...\nCurrent configuration:\n!\nend\n",
         CASE, "newer", "CE", collected_at=now + timedelta(seconds=2),
     )
-    assert not relations_from_observation_evidence(newer, newer_records).relations
+    assert not any(r.fact["kind"] == "peer_policy_binding" for r in newer_records)
     invalidations = supersede_stale_evidence(
         ledger, case_id=CASE, new_records=newer_records, observation=newer,
     )
     assert source_ids <= {item.evidence_id for item in invalidations}
     assert not source_ids & {item.evidence_id for item in ledger.active_for_case(CASE)}
     assert source_ids <= {item.evidence_id for item in ledger.all_for_case(CASE)}
-    assert all(
-        view.edge_id(item.relation_type, view.node_id(item.source_object), view.node_id(item.target_object))
-        in view.edges for item in bindings
-    )

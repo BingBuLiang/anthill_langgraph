@@ -41,7 +41,7 @@ async def test_two_delegations_in_one_case_revision_use_one_history(tmp_path, mo
             assert len(ctx["inbound"]) == 2
             with store.transaction(write=False) as tx:
                 children.update({ref: tx.get(CASE).revision for ref in ctx["inbound"]})
-            return [("query_topology", {"mode": "LIST_DEVICES"})]
+            return [("query_topology", {})]
         [feedback] = ctx["workbench"]["feedback"]
         assert feedback["actor"] == actor and feedback["outcome"] == "EXECUTED"
         return [*(("report", {"request_id": ref, "content": "No new structural finding."})

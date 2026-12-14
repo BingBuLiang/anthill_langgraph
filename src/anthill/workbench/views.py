@@ -15,8 +15,6 @@ from anthill.host.resources import BudgetResource
 from anthill.host.scopes import ScopeReadiness
 from anthill.knowledge.skill_material import KnowledgeSlice, SkillCatalogEntry, SkillLoadFeedback
 from anthill.reasoning.records import Hypothesis
-from anthill.topology.details import TopologyEdgeDetail
-from anthill.topology.relations import TopologyNode
 
 FocusRef = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -57,8 +55,8 @@ class PackScope(StrictModel):
 
 
 class PackTopology(StrictModel):
-    nodes: tuple[TopologyNode, ...] = ()
-    edges: tuple[TopologyEdgeDetail, ...] = ()
+    nodes: tuple[dict, ...] = ()
+    edges: tuple[dict, ...] = ()
     omitted_nodes: int = 0
     omitted_edges: int = 0
 
@@ -108,7 +106,6 @@ class CapabilitySummary(StrictModel):
 class PackCapabilityTransparency(StrictModel):
     """区分可表达、适配器支持、策略允许与实际已观察的能力。"""
 
-    model_expressible_relation_types: tuple[str, ...] = ()
     adapter_can_read_operations: tuple[str, ...] = ()
     policy_allowed_operations: tuple[str, ...] = ()
     observed_relation_types: tuple[str, ...] = ()

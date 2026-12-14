@@ -40,7 +40,7 @@ async def test_actual_sdk_reuse_of_provider_ids_keeps_private_history_and_unique
                     children[message["message_id"]] = message
                 assert set(ctx["inbound"]) == set(children)
                 assert ctx["workbench"]["feedback"]
-                return response(("query_topology", {"mode": "LIST_DEVICES"}))
+                return response(("query_topology", {}))
             [local] = ctx["workbench"]["feedback"]
             assert local["actor"] == actor and local["outcome"] == "EXECUTED"
             return response(*(

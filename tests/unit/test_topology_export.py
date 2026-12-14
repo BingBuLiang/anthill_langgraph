@@ -2,13 +2,7 @@
 
 from xml.etree.ElementTree import fromstring
 
-from anthill.network.object_ref import ObjectRef
-from anthill.topology.relations import (
-    NetworkRelationType,
-    OpenTopologyObject,
-    RouteNextHopRef,
-    TopologySource,
-)
+from anthill.topology.pool import AddEdge, UpsertNode
 from anthill.infrastructure.diagnosis_graph_svg import render_topology_svg
 from anthill.topology.pool import TopologyPool
 from anthill.topology.visualization import topology_svg_view
@@ -16,19 +10,15 @@ from anthill.topology.visualization import topology_svg_view
 
 def test_svg_keeps_original_report_and_isolated_objects():
     pool = TopologyPool(case_id="case:topology")
-    source = TopologySource(origin="OBSERVATION_DERIVED", refs=("obs:fixture",))
-    left = pool.put_node(ObjectRef(object_type="INTERFACE", identity={"device": "A", "name": "eth1"}), source)
-    pool.put_node(OpenTopologyObject(object_type="OPEN", domain_type="service",
-                                     identity={"device": "A", "local_id": "wan"}), source)
-    pool.put_edge(NetworkRelationType.ROUTE_NEXT_HOP, left.id, RouteNextHopRef(
-        kind="RIB_NEXT_HOP", observer="A", prefix="0.0.0.0/0", routing_context="default",
-        next_hop="192.0.2.5", out_interface="eth1",
-    ), source)
+    common = dict(sources=["obs:fixture"], basis="observed")
+    for key in ("A", "B", "C"):
+        pool.apply(UpsertNode(op="upsert_node", id=key, type="service", **common))
+    pool.apply(AddEdge(op="add_edge", source="A", relation="depends", target="B", **common))
     before = pool.model_dump(mode="json")
     svg = render_topology_svg(topology_svg_view(pool))
     assert svg == render_topology_svg(topology_svg_view(pool))
     text = list(fromstring(svg).itertext())
-    assert "REPORTED NEXT HOP" in text
+    assert "depends" in text
     assert pool.model_dump(mode="json") == before
     assert "Objects without a recorded relation" in text and "service" in text
 

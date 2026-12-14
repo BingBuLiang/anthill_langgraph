@@ -16,18 +16,10 @@ from anthill.host.budget import BudgetLedger
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.network.object_ref import ObjectRef
 from anthill.host.resources import BudgetResource
 from anthill.case.records import CaseStatus
-from anthill.network.read_types import ObjectType
 from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import ContractViolation
-from anthill.topology.relations import (
-    RelationInput,
-    TopologySource,
-    NetworkRelationType,
-    RelationOrigin,
-)
 from anthill.evidence.observation_records import ObservationRecord
 
 CASE_ID = "case:p3-f1"
@@ -111,7 +103,7 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11, 12, 15, 17, 19, 20, 21, 22, 23])
+@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11, 12, 15, 17, 19, 20, 21, 22, 23, 24])
 @pytest.mark.parametrize("journal_mode", ["DELETE", "WAL"])
 def test_refuses_legacy_schema_without_touching_database_or_archive(
     tmp_path, legacy_version, journal_mode,
@@ -164,7 +156,7 @@ def test_new_schema_only_creates_current_tables(store):
         assert tx.get(CASE_ID).status is CaseStatus.CREATED
 
 
-@pytest.mark.parametrize("version", [8, 9, 10, 11, 12, 15, 17, 19, 20, 21, 22, 23, SCHEMA_VERSION + 1])
+@pytest.mark.parametrize("version", [8, 9, 10, 11, 12, 15, 17, 19, 20, 21, 22, 23, 24, SCHEMA_VERSION + 1])
 def test_refuses_legacy_schema_still_in_wal_without_opening_for_write(tmp_path, monkeypatch, version):
     path = tmp_path / "legacy.db"
 
@@ -230,36 +222,22 @@ def test_stale_case_cannot_overwrite_frozen_task_or_new_version(store: SQLiteDom
 
 
 def test_topology_reopens_and_merges_sources_on_one_edge(store: SQLiteDomainStore) -> None:
-    def endpoint(device):
-        return ObjectRef(object_type=ObjectType.INTERFACE, identity={"device": device, "name": "eth1"})
-
-    reported = RelationInput(
-        case_id=CASE_ID, relation_type=NetworkRelationType.PHYSICAL_LINK,
-        source_object=endpoint("CE"), target_object=endpoint("ISP"),
-        material=TopologySource(origin=RelationOrigin.USER_REPORTED, refs=("report:link",)),
-    )
-    declared = reported.model_copy(update={
-        "source_object": reported.target_object, "target_object": reported.source_object,
-        "material": TopologySource(origin=RelationOrigin.LAB_DECLARED, refs=("lab:topology",)),
-    })
-    with store.transaction() as tx:
-        empty = tx.topology(CASE_ID)
-        current = empty.ingest((reported,))
-        tx.replace_topology(empty, current)
-    reopened = SQLiteDomainStore(store.path)
-    with reopened.transaction() as tx:
-        assert tx.topology(CASE_ID) == current
-        assert current.ingest((reported,)) == current
-        combined = current.ingest((declared,))
-        tx.replace_topology(current, combined)
-        assert len(combined.nodes) == 2
-        assert set(combined.edges) == set(current.edges)
-        assert set(combined.edges[next(iter(combined.edges))].sources[0].refs) == {"lab:topology"}
-        assert {row.origin for edge in combined.edges.values() for row in edge.sources} == {
-            RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED,
-        }
-    with reopened.transaction(write=False) as tx:
-        assert tx.topology(CASE_ID) == combined
+    from anthill.topology.pool import UpsertNode, AddEdge
+    for i in range(2):
+        with SQLiteDomainStore(store.path).transaction() as tx:
+            before = tx.topology(CASE_ID)
+            current = before.model_copy(deep=True)
+            support = dict(basis="observed", sources=[f"span:{i}"])
+            for key in ("CE", "ISP"):
+                current.apply(UpsertNode(op="upsert_node", id=key, type="device", **support))
+            edge = AddEdge(op="add_edge", source="CE", relation="connects", target="ISP", **support)
+            assert current.apply(edge)["id"] == "e1"
+            assert not current.apply(edge)["changed"]
+            tx.replace_topology(before, current)
+    with SQLiteDomainStore(store.path).transaction(write=False) as tx:
+        graph = tx.topology(CASE_ID)
+        assert len(graph.nodes) == 2 and list(graph.edges) == ["e1"]
+        assert graph.edges["e1"].supports[0].sources == ["span:0", "span:1"]
 
 
 def test_conflicting_observation_rolls_back_transaction(store: SQLiteDomainStore) -> None:
@@ -380,3 +358,28 @@ def test_diagnosis_event_is_bound_to_exact_case_and_sequence(store: SQLiteDomain
         assert tx.diagnosis_event(CASE_ID, 1) == {"kind": "first"}
         assert tx.diagnosis_event(CASE_ID, 3) is None
         assert tx.diagnosis_event("case:other", 2) is None
+
+
+def test_short_ids_persist_through_revisions_and_retirement(store):
+    from anthill.topology.pool import operation
+    def commit(**fields):
+        with SQLiteDomainStore(store.path).transaction() as tx:
+            before = tx.topology(CASE_ID)
+            graph = before.model_copy(deep=True)
+            basis = {} if fields["op"] == "retract" else {"basis": "observed", "sources": ["span:x"]}
+            result = graph.apply(operation.validate_python({**basis, **fields}))
+            tx.replace_topology(before, graph)
+            return result
+    for key in ("a", "b"):
+        commit(op="upsert_node", id=key, type="unknown", properties={"n": 1})
+    link = dict(op="add_edge", source="a", relation="link", target="b")
+    assert commit(**link)["id"] == "e1"
+    assert commit(**link, properties={"vrf": "blue"})["id"] == "e2"
+    assert commit(op="revise", edge_id="e1", properties={"vrf": "blue"})["existing_id"] == "e2"
+    commit(op="revise", node_id="a", property="n", value=True)
+    commit(op="retract", edge_id="e2", reason="retired")
+    assert commit(**link, properties={"vrf": "blue"})["id"] == "e3"
+    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        graph = tx.topology(CASE_ID)
+        assert graph.nodes["a"].properties["n"][0].value is True
+        assert graph.edges["e2"].reason == "retired"

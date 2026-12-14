@@ -14,12 +14,6 @@ from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
 from anthill.network.reads import ReadRequest, ReadScope
-from anthill.topology.relations import (
-    RelationInput,
-    TopologySource,
-    NetworkRelationType,
-    RelationOrigin,
-)
 from anthill.host.scopes import InvestigationScope
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import (
@@ -74,17 +68,14 @@ def _evidence(evidence_id: str, device: str, epoch: int, *, case_id: str = _CASE
     )
 
 
-def _peer_relation(record: EvidenceRecord) -> RelationInput:
-    return RelationInput(
-               case_id=_CASE,
-               relation_type=NetworkRelationType.BGP_PEER_ON_DEVICE,
-               source_object=ObjectRef(
-            object_type=ObjectType.BGP_PEER,
-            identity={"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": "192.0.2.2"},
-        ),
-               target_object=_device("CE"),
-               material=TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=(record.evidence_id,)),
-           )
+def _peer_graph(ref):
+    from anthill.topology.pool import UpsertNode, AddEdge
+    graph = TopologyPool(case_id=_CASE)
+    basis = dict(basis="observed", sources=[ref])
+    for key in ("CE", "CE/192.0.2.2"):
+        graph.apply(UpsertNode(op="upsert_node", id=key, type="endpoint", **basis))
+    graph.apply(AddEdge(op="add_edge", source="CE", relation="peer", target="CE/192.0.2.2", **basis))
+    return graph
 
 
 @pytest.fixture
@@ -97,19 +88,7 @@ def materials():
     for record in (current, old, unrelated, foreign):
         ledger.append_once(record)
     ledger.mark_invalid(old.evidence_id, "old deployment")
-    reported = RelationInput(
-                   case_id=_CASE,
-                   relation_type=NetworkRelationType.REPORTED_CONNECTIVITY,
-                   source_object=_device("CE"),
-                   target_object=_device("CORE"),
-                   material=TopologySource(origin=RelationOrigin.USER_REPORTED, refs=("reported:0",)),
-               )
-    lab_declared = reported.model_copy(
-        update={
-            "material": TopologySource(origin=RelationOrigin.LAB_DECLARED, refs=("lab:link-1",)),
-        }
-    )
-    view = TopologyPool(case_id=_CASE).ingest((reported, lab_declared, _peer_relation(old), _peer_relation(current)))
+    view = _peer_graph(current.evidence_id)
     case = CaseRecord(
         case_id=_CASE,
         task=TaskContract(
@@ -138,7 +117,7 @@ def materials():
     return dict(
         case=case,
         scope=scope,
-        network_view=view,
+        network_view=view, relation_projection=view,
         ledger=ledger,
         capabilities=capabilities,
         budget=budget,
@@ -156,15 +135,8 @@ def test_pack_keeps_independent_versions_and_sources(materials) -> None:
     assert pack.capability_transparency.policy_allowed_operations == (READ_BGP_PEER_STATUS,)
     assert pack.task_constraints.excluded_fault_targets == ("ISP",)
 
-    edges = {edge.relation_type: edge for edge in pack.topology.edges}
-    assert {row.origin for row in edges["REPORTED_CONNECTIVITY"].sources} == {
-        RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED,
-    }
-    [peer] = edges["BGP_PEER_ON_DEVICE"].sources
-    assert peer.origin is RelationOrigin.OBSERVATION_DERIVED
-    assert peer.applicability == "CURRENT"
-    assert peer.material_refs == ("ev:current",)
-
+    [edge] = pack.topology.edges
+    assert edge["supports"] == [{"sources": ["ev:current"], "basis": "observed"}]
     evidence = {item.evidence_id: item for item in pack.evidence_summary}
     assert "ev:foreign" not in evidence
     assert "ev:old" not in evidence
@@ -175,10 +147,8 @@ def test_pack_keeps_independent_versions_and_sources(materials) -> None:
     assert all("discovery_intents" not in type(item).model_fields
                for item in pack.available_capabilities)
 
-    edge = edges["BGP_PEER_ON_DEVICE"]
-    edge.source_object.identity["device"] = "CHANGED"
-    topology = materials["network_view"]
-    assert topology.endpoints(topology.edges[edge.id])[0].identity["device"] == "CE"
+    edge["source"] = "CHANGED"
+    assert materials["network_view"].edges["e1"].source == "CE"
 
 
 def test_focused_pack_keeps_matching_peer_and_bounds_evidence(materials) -> None:
@@ -186,9 +156,7 @@ def test_focused_pack_keeps_matching_peer_and_bounds_evidence(materials) -> None
         **materials, focus=ContextPackFocus(object_hints=("192.0.2.2",), max_items=1)
     )
     [edge] = pack.topology.edges
-    assert edge.relation_type == "BGP_PEER_ON_DEVICE"
-    assert edge.sources[0].origin is RelationOrigin.OBSERVATION_DERIVED
-    assert edge.sources[0].material_refs == ("ev:current",)
+    assert edge["relation"] == "peer" and edge["supports"][0]["sources"] == ["ev:current"]
     (record,) = pack.evidence_summary
     assert record.evidence_id == "ev:current"
     assert record.active is True

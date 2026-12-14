@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 # Only typed reference slots cross the boundary. Never substitute within strings.
 _FIELDS = frozenset("""
-    evidence source_ref source_refs observation_id observation_ids observation_refs
+    evidence sources source_ref source_refs observation_id observation_ids observation_refs
     capture_ref source_captures evidence_id evidence_ref evidence_refs span_ref span_refs
     basis basis_refs grounds keep_refs reference_cues supporting_evidence_refs
     anchor_evidence_ref receipt_id window_source_refs
@@ -22,7 +22,7 @@ _DISPLAY = _FIELDS | {"ref", "refs", "version", "material_ref", "material_refs",
 _FEEDBACK = _DISPLAY | {"reference", "invalid_refs"}
 _OPAQUE = {"fact", "attributes", "identity", "scope", "configuration", "metadata"}
 _SHORT = re.compile(r"[Ee]([0-9]+)")
-_LONG = re.compile(r"(?:ev|obs|span|receipt|cli-topology-v1):[A-Za-z0-9_./:@-]+")
+_LONG = re.compile(r"(?:ev|obs|span|receipt):[A-Za-z0-9_./:@-]+")
 _HINTS = {"source_ref", "evidence_ref", "evidence_id", "span_ref", "observation_id"}
 
 
@@ -36,7 +36,8 @@ def map_material_refs(value, transform, *, fields=_FIELDS, key=""):
     if isinstance(value, dict):
         result = {}
         for k, v in value.items():
-            if k in _OPAQUE:
+            if (k in _OPAQUE or k == "properties" and not ("supports" in value and "type" in value)
+                    or k == "value" and "basis" in value):
                 result[k] = v
             elif k == "value" and key == "detail" and fields is _FEEDBACK and isinstance(v, str):
                 result[k] = transform(k, v)

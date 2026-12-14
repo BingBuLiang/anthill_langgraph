@@ -65,7 +65,7 @@ async def test_scoping_restore_remains_private_after_followup_and_handoff(tmp_pa
                 refs["span"] = action["result"]["material_ref"]
                 assert any(window["text"] == RAW.decode()
                            for window in workbench["evidence_working_set"])
-                return [("query_topology", {"mode": "LIST_DEVICES"})]
+                return [("query_topology", {})]
             assert n == 3
             assert any(window["text"] == RAW.decode() and window["evidence_ref"] == refs["span"]
                        for window in workbench["evidence_working_set"])

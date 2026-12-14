@@ -15,14 +15,14 @@ from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
-async def test_new_address_candidate_does_not_block_historical_query_or_handoff(
+async def test_q37_reads_do_not_create_address_candidates_or_block_handoff(
     tmp_path, monkeypatch,
 ):
     capture_root = Path(__file__).resolve().parents[2] / "CTBench_question" / "37"
     core, other = "Core_SW_01", "FW_02"
     rib, interfaces = "display ip routing-table", "display ip interface brief"
     planned = [(core, rib), (core, interfaces), (other, interfaces)]
-    query = ("query_topology", {"mode": "FIND_ADDRESS", "address": "10.1.200.5"})
+    query = ("query_topology", {"address": "10.1.200.5"})
     reply_by_capture = {
         (device, command): (
             capture_root / device / (command.replace(" ", "_") + ".txt")
@@ -83,15 +83,20 @@ async def test_new_address_candidate_does_not_block_historical_query_or_handoff(
     assert reads == planned
     before, after = records(store, "query_topology")
     assert before["outcome"] == after["outcome"] == "EXECUTED"
-    assert before["result"]["references"] and not before["result"]["nodes"]
-    assert before["result"]["references"] == after["result"]["references"]
-    assert any(match["endpoint"]["identity"] == {"device": other, "name": "Eth-Trunk3"}
-               for row in after["result"]["reference_associations"] for match in row["matches"])
-    assert any(n["object"]["identity"] == {"device": other, "name": "Eth-Trunk3"}
-               for n in after["result"]["nodes"])
+    for lookup in (before, after):
+        assert not lookup["result"].get("references")
+        assert not lookup["result"].get("reference_associations")
+        assert not lookup["result"].get("nodes")
     with store.transaction(write=False) as tx:
         topology = tx.topology(CASE)
-        assert not any(edge.relation_type.value == "PHYSICAL_LINK"
-                       for edge in topology.edges.values())
+        assert topology.nodes.keys() == catalog.keys() and not topology.edges
+        assert all(not n.properties for n in topology.nodes.values())
+        observations = tx.observations(CASE)
+        assert len(observations) == len(planned)
+        for row, key in zip(observations, planned, strict=True):
+            stdout, = row.raw_output_refs
+            assert store.raw_outputs(CASE).read_capture(
+                stdout.digest, stdout.captured_bytes, account=lambda _: None,
+            ) == reply_by_capture[key].encode()
         assert tx.handoff_count(CASE) == 1
         assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 3

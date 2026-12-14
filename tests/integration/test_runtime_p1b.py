@@ -5,10 +5,9 @@ from test_p2_material_visibility import READ, READ_POLICY, Replay
 from test_runtime_evaluation import CASE, diagnose
 from test_runtime_p2a import ABSTAIN, PROPOSE, finish
 
-from anthill.network.object_ref import ObjectRef
 from anthill.host.resources import BudgetResource
 from anthill.case.records import CaseStatus
-from anthill.topology.relations import RelationOrigin, TopologySource
+from anthill.topology.pool import UpsertNode
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.reasoning.graph import EpistemicState
@@ -42,12 +41,8 @@ async def test_cognition_rejects_external_revision_then_uses_fresh_snapshot(
                 else:
                     before = tx.topology(CASE)
                     graph = before.model_copy(deep=True)
-                    graph.put_node(
-                        ObjectRef(object_type="DEVICE", identity={"device": "EXAMPLE"}),
-                        TopologySource(
-                            origin=RelationOrigin.USER_REPORTED, refs=("report:fixture",)
-                        ),
-                    )
+                    graph.apply(UpsertNode(op="upsert_node", id="other", type="device",
+                                             basis="observed", sources=["span:other"]))
                     tx.replace_topology(before, graph)
             return [PROPOSE]
         if rounds == 2:
@@ -78,6 +73,7 @@ async def test_read_commit_rechecks_case_revision_after_dispatch(tmp_path, monke
             if self.reads:
                 with store.transaction() as tx:
                     before = tx.get(CASE)
+                    self.initial_graph = tx.topology(CASE)
                     tx.replace(before.advance(CaseStatus.RUNNING), before.revision)
             return response
 
@@ -106,5 +102,5 @@ async def test_read_commit_rechecks_case_revision_after_dispatch(tmp_path, monke
         [change] = [event for event in tx.diagnosis_events(CASE)
                     if event["kind"] == "read_context_changed"]
         assert change["reason_code"] == "MODEL_CASE_CONTEXT_CHANGED"
-        assert not tx.observations(CASE) and not tx.evidence(CASE) and not tx.topology(CASE).nodes
+        assert not tx.observations(CASE) and not tx.evidence(CASE) and tx.topology(CASE) == replay.initial_graph
         assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1
