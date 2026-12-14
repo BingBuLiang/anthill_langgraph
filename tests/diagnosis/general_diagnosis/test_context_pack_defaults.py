@@ -1,10 +1,9 @@
-from anthill.workbench.views import ContextPack, ContextPackFocus, EpistemicStateSummary
+from anthill.workbench.views import ContextPack, ContextPackFocus
 
 _RTR = "rtr-1"
 
 
-def test_context_pack_carries_empty_epistemic_state_by_default() -> None:
-    """构造方未注入时，ContextPack.epistemic_state 必须为零投影而非缺失。"""
+def test_context_pack_does_not_synthesize_empty_knowledge_or_inventory() -> None:
     from anthill.host.budget import BudgetLedger
     from anthill.workbench.context_pack import build_context_pack
     from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
@@ -37,6 +36,12 @@ def test_context_pack_carries_empty_epistemic_state_by_default() -> None:
         epochs=ContextEpochs(config_epoch="c1", state_epoch="s1"),
         focus=ContextPackFocus(),
     )
-    assert pack.epistemic_state == EpistemicStateSummary()
-    assert pack.model_dump_json()  # 仍可序列化
+    assert not set(pack.model_dump()).intersection({
+        "epistemic_state", "cognition_graph", "prior_verification_reports",
+        "question", "inventory_devices", "omitted_inventory_devices", "device_platforms",
+        "device_capabilities", "authorized_investigation", "evidence_access_options",
+        "read_feedback", "evidence_lineage",
+    })
+    assert pack.task_constraints.readable_devices == (_RTR,)
+    assert pack.diagnosis_goal == case.task.goal
     assert ContextPack.model_validate_json(pack.model_dump_json()) == pack

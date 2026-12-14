@@ -1,19 +1,17 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import Field, JsonValue, StringConstraints
+from pydantic import Field, StringConstraints
 
 from anthill.case.records import DiagnosisGoal
 from anthill.contracts.base import StrictModel
 from anthill.evidence.epochs import ContextEpochs, EpochMatch
 from anthill.evidence.excerpts import EvidenceSpan
-from anthill.evidence.feedback import ReadFeedback
 from anthill.evidence.observation_records import ArchiveStatus, NormalizationStatus, RawOutputRef
 from anthill.evidence.records import Coverage, VersionAnchor
 from anthill.evidence.status import EvidenceOrigin, ObservationStatus
 from anthill.host.resources import BudgetResource
 from anthill.host.scopes import ScopeReadiness
-from anthill.reasoning.records import Hypothesis
 
 FocusRef = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -75,26 +73,6 @@ class EvidenceSummary(StrictModel):
     """同一源观测派生的证据数量。"""
 
 
-class EvidenceSourceGroup(StrictModel):
-    """证据 Lineage 里一个“多证据共享同一源观测”的分组（INV-10 谱系去重）。"""
-
-    observation_id: str
-    evidence_count: int = Field(ge=2)
-    evidence_ids: tuple[str, ...] = ()
-
-
-class EvidenceLineage(StrictModel):
-    """按源观测汇总采样次数。保留同源的不同事实，不推断不同来源相互独立。"""
-
-    evidence_count: int = 0
-    source_observation_count: int = 0
-    shared_source_evidence_count: int = 0
-    unique_source_evidence_count: int = 0
-    known_shared_sources: tuple[EvidenceSourceGroup, ...] = ()
-    independence_unknown: bool = True
-    deduplication_note: str = ""
-
-
 class CapabilitySummary(StrictModel):
     """任务允许提议的已注册能力，具体读取仍由 Host 准入。"""
 
@@ -109,10 +87,6 @@ class PackCapabilityTransparency(StrictModel):
     policy_allowed_operations: tuple[str, ...] = ()
     observed_relation_types: tuple[str, ...] = ()
     observed_evidence_operations: tuple[str, ...] = ()
-
-
-class EpistemicStateSummary(StrictModel):
-    hypotheses: tuple[Hypothesis, ...] = ()
 
 
 class ObservationSummary(StrictModel):
@@ -137,32 +111,18 @@ class ContextPack(StrictModel):
 
     case_id: str
     diagnosis_goal: DiagnosisGoal
-    question: str = ""
-    inventory_devices: tuple[str, ...] = ()
-    omitted_inventory_devices: int = 0
-    device_platforms: dict[str, str] = {}
-    device_capabilities: dict[str, dict[str, str]] = {}
     task_constraints: PackTaskConstraints
     investigation_scope: PackScope
     target_epochs: ContextEpochs
     topology: PackTopology
     evidence_summary: tuple[EvidenceSummary, ...]
-    evidence_lineage: EvidenceLineage = EvidenceLineage()
-    """同源证据只计一次采样。"""
-    epistemic_state: EpistemicStateSummary = EpistemicStateSummary()
-    """只投影已提交的认识。"""
-    cognition_graph: dict[str, JsonValue] | None = None
-    prior_verification_reports: list[dict[str, JsonValue]] = Field(default_factory=list)
     available_capabilities: tuple[CapabilitySummary, ...]
     capability_transparency: PackCapabilityTransparency = PackCapabilityTransparency()
     """L1 能力透明投影：区分模型可表达 / 适配器可读 / 策略允许 / 案例已观察到。"""
     budget_stage: Literal["INITIALIZATION", "VERIFICATION"]
     remaining_budget: dict[BudgetResource, int | None]
-    read_feedback: ReadFeedback | None = None
-    authorized_investigation: dict[str, JsonValue] = {}
     observation_summary: tuple[ObservationSummary, ...] = ()
     omitted_observations: int = 0
     retained_spans: tuple[EvidenceSpan, ...] = ()
     omitted_retained_spans: int = 0
-    evidence_access_options: dict[str, JsonValue] = {}
     omitted_evidence: int = 0

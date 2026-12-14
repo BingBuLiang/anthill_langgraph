@@ -22,7 +22,7 @@ from anthill.workbench.projection import project_workbench
 
 OP = "READ_BGP_PEER_STATUS"
 
-def context(*, evidence=False, operations=None):
+def context(*, evidence=False):
     summary = ()
     if evidence:
         summary = (EvidenceSummary(
@@ -50,9 +50,6 @@ def context(*, evidence=False, operations=None):
         target_epochs=ContextEpochs(config_epoch="config:1", state_epoch="state:1"),
         topology=PackTopology(),
         available_capabilities=(), budget_stage="VERIFICATION", remaining_budget={},
-        authorized_investigation={"network_read_operations_by_device": (
-            operations if operations is not None else {"CE": [OP]}
-        )},
     )
 
 
@@ -62,7 +59,9 @@ def test_scoping_view_retains_evidence_and_authorization_without_mutating_host_c
     view = project_workbench(pack.model_dump(mode="json", exclude_defaults=True))
     assert view["diagnosis_goal"] == original["diagnosis_goal"]
     assert view["task_constraints"] == original["task_constraints"]
-    assert view["authorized_investigation"] == original["authorized_investigation"]
+    assert view["task_constraints"]["denied_read_devices"] == ["ISP"]
+    assert view["task_constraints"]["allowed_operations"] == [OP]
+    assert view["task_constraints"]["readable_devices"] == ["CE"]
     assert view["evidence_summary"] == original["evidence_summary"]
     assert view["budget_stage"] == original["budget_stage"]
     assert pack.model_dump(mode="json", exclude_defaults=True) == original

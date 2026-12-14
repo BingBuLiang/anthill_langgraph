@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 from anthill.host.budget import BudgetLedger
 from anthill.workbench.context_pack import build_context_pack
+from anthill.workbench.views import ContextPackFocus
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.evidence.epochs import (
     ContextEpochs,
@@ -107,16 +108,10 @@ def test_evidence_lineage_groups_same_source_without_merging_facts():
     })
     materials = _materials([first, second])
     pack = build_context_pack(**materials)
-    lineage = pack.evidence_lineage
-    assert lineage.evidence_count == 2
-    assert lineage.source_observation_count == len(source_observation_ids([first, second])) == 1
-    assert lineage.shared_source_evidence_count == 2
-    assert lineage.unique_source_evidence_count == 0
-    [group] = lineage.known_shared_sources
-    assert group.observation_id == "obs:shared"
-    assert set(group.evidence_ids) == {"ev:peer-a", "ev:peer-b"}
-    assert not lineage.independence_unknown and lineage.deduplication_note
-    assert type(lineage).model_validate_json(lineage.model_dump_json()) == lineage
+    assert source_observation_ids([first, second]) == {"obs:shared"}
+    assert {(row.evidence_id, row.observation_id) for row in pack.evidence_summary} == {
+        ("ev:peer-a", "obs:shared"), ("ev:peer-b", "obs:shared"),
+    }
     assert {row.evidence_id for row in materials["ledger"].active_for_case(_CASE)} == {
         "ev:peer-a", "ev:peer-b",
     }
@@ -124,4 +119,8 @@ def test_evidence_lineage_groups_same_source_without_merging_facts():
 
 def test_cache_replay_shares_observation_and_does_not_grow_source_count():
     rows = [_evidence(ref, "obs:1") for ref in ("ev:a", "ev:b", "ev:replay")]
-    assert build_context_pack(**_materials(rows)).evidence_lineage.source_observation_count == 1
+    pack = build_context_pack(**_materials(rows), focus=ContextPackFocus(max_items=1))
+    [visible] = pack.evidence_summary
+    assert visible.observation_id == "obs:1" and pack.omitted_evidence == 2
+    assert visible.shared_source_evidence_count == 3
+    assert source_observation_ids(rows) == {"obs:1"}

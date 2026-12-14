@@ -1,31 +1,12 @@
-r"""P2-1：证据 Lineage 反同源去重消费（`source_observation_ids` → L4 上下文视图）。
-
-**核心语义（INV-10 / §5.5）**
-
-同一次观测（一个 Source Observation）可以派生出多条 `EvidenceRecord`。在“多次
-独立交叉验证”的评估里，这些记录来自同一物理采样，**必须按源去重计权**，否则会
-把同一次采样重复计数。本组用例钉住 `ContextPack.evidence_lineage` 与
-`EvidenceSummary.shared_source_evidence_count` 的生成。
-
-**不能混同的事**
-
-- 共享同一来源只影响“独立计权”，**不影响事实是否已观察**——共享来源的两条
-  语义不同的事实都必须保留，不能删除；
-- 不同 `observation_id` **不等于统计独立**：跨源独立性受同设备重复采集、版本
-  相关性等因素影响，Lineage 无法确认，因此只要存在多于一个源观测，
-  `independence_unknown` 就是 `True`（保守标记）。
-
-本组测试只做**确定性可断言**的部分：同源已知非独立、跨源独立性未知、
-派生记录不因去重而丢失。
-"""
+"""Evidence identity and shared sources survive without a second lineage snapshot."""
 
 from datetime import UTC, datetime
 
 from anthill.host.budget import BudgetLedger
 from anthill.workbench.context_pack import build_context_pack
+from anthill.workbench.views import ContextPackFocus
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.evidence.epochs import ContextEpochs
-from anthill.workbench.views import EvidenceLineage
 from anthill.evidence.status import CoverageCompleteness, EvidenceOrigin, NegativeProofStatus
 from anthill.host.resources import BudgetResource
 from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
@@ -110,21 +91,8 @@ def test_same_source_is_deduplicated_not_independent() -> None:
     assert shared.evidence_id != also_shared.evidence_id
 
     pack = build_context_pack(**_materials([shared, also_shared]))
-    lineage = pack.evidence_lineage
-
-    assert lineage.evidence_count == 2
-    # 两次派生只对应一次物理采样。
-    assert lineage.source_observation_count == 1
     assert source_observation_ids([shared, also_shared]) == frozenset({"obs:1"})
-    assert lineage.shared_source_evidence_count == 2
-    assert lineage.unique_source_evidence_count == 0
-    assert [g.observation_id for g in lineage.known_shared_sources] == ["obs:1"]
-    (group,) = lineage.known_shared_sources
-    assert group.evidence_count == 2
-    assert set(group.evidence_ids) == {"ev:a", "ev:b"}
-    # 只有一个源观测，不存在需要评估“跨源独立性”的对子。
-    assert lineage.independence_unknown is False
-
+    assert {row.observation_id for row in pack.evidence_summary} == {"obs:1"}
     by_id = {item.evidence_id: item for item in pack.evidence_summary}
     assert by_id["ev:a"].shared_source_evidence_count == 2
     assert by_id["ev:b"].shared_source_evidence_count == 2
@@ -148,11 +116,11 @@ def test_same_source_never_drops_semantically_distinct_facts() -> None:
     assert set(by_id) == {"ev:peer-a", "ev:peer-b"}
     assert by_id["ev:peer-a"].observation_id == "obs:shared"
     assert by_id["ev:peer-b"].observation_id == "obs:shared"
-    assert pack.evidence_lineage.shared_source_evidence_count == 2
+    assert all(item.shared_source_evidence_count == 2 for item in by_id.values())
 
 
 def test_distinct_observations_are_not_claimed_independent() -> None:
-    """不同 `observation_id` 不等于统计独立：独立未知必须保守标记。"""
+    """不同观测保留来源标识，不将不同 ID 解释成统计独立。"""
     a = _evidence("ev:a", "obs:1", device="CE")
     b = _evidence("ev:b", "obs:2", device="ISP")
     b = b.model_copy(
@@ -162,27 +130,20 @@ def test_distinct_observations_are_not_claimed_independent() -> None:
         }
     )
 
-    pack = build_context_pack(**_materials([a, b]))
-    lineage = pack.evidence_lineage
-
-    assert lineage.evidence_count == 2
-    assert lineage.source_observation_count == 2
-    assert lineage.shared_source_evidence_count == 0
-    assert lineage.unique_source_evidence_count == 2
-    assert lineage.known_shared_sources == ()
-    # 关键：不同源 ≠ 独立；无法从 Lineage 断言统计独立性。
-    assert lineage.independence_unknown is True
-    assert "statistical independence" in lineage.deduplication_note.casefold()
+    materials = _materials([a, b])
+    [local] = build_context_pack(**materials).evidence_summary
+    assert local.observation_id == "obs:1"
+    pack = build_context_pack(**materials, focus=ContextPackFocus(object_hints=("CE", "ISP")))
+    assert source_observation_ids([a, b]) == frozenset({"obs:1", "obs:2"})
+    assert {row.observation_id for row in pack.evidence_summary} == {"obs:1", "obs:2"}
+    assert all(row.shared_source_evidence_count == 1 for row in pack.evidence_summary)
+    assert "independence" not in pack.model_dump_json()
 
 
-def test_pack_surfaces_lineage_to_the_model_layer() -> None:
-    """`ContextPack` 的 `evidence_lineage` 随模型投影一起序列化（L4 可消费）。"""
-    pack = build_context_pack(**_materials([_evidence("ev:a", "obs:1", device="CE")]))
-
+def test_pack_serializes_source_identity_without_a_second_lineage_snapshot() -> None:
+    pack = build_context_pack(**_materials([_evidence("ev:a", "obs:1")]))
     serialized = pack.model_dump(mode="json")
-    lineage = serialized["evidence_lineage"]
-    assert isinstance(lineage, dict)
-    assert lineage["evidence_count"] == 1
-    assert lineage["source_observation_count"] == 1
-    # 往返保持（StrictModel 可严格反序列化）。
-    assert EvidenceLineage.model_validate(pack.evidence_lineage) == pack.evidence_lineage
+    assert "evidence_lineage" not in serialized
+    [fact] = serialized["evidence_summary"]
+    assert fact["evidence_id"] == "ev:a" and fact["observation_id"] == "obs:1"
+    assert type(pack).model_validate_json(pack.model_dump_json()) == pack

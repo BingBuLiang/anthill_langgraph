@@ -1,13 +1,10 @@
 """Workbench material projection is distinct from SDK delivery authority."""
 
-import json
-
-from anthill.workbench.projection import project_request, project_workbench
+from anthill.workbench.projection import project_workbench
 
 
 def test_current_workbench_keeps_evidence_identity_without_archive_payload():
     projected = project_workbench({
-        "evidence_lineage": "private",
         "observation_summary": [{"observation_id": "o:1", "epochs": {"state": "private"}}],
         "evidence_summary": [
             {"observation_id": "o:1", "evidence_id": "raw:1", "subject_key": "s:1"},
@@ -21,7 +18,7 @@ def test_current_workbench_keeps_evidence_identity_without_archive_payload():
     assert all("fact" not in row for row in projected["evidence_summary"])
 
 
-def test_partial_and_folded_streams_and_route_context():
+def test_current_projection_keeps_stream_locators_and_route_context_without_minting_a_span():
     raw = {
         "observation_id": "obs:1",
         "device": "R",
@@ -36,29 +33,9 @@ def test_partial_and_folded_streams_and_route_context():
         "properties": {"prefix": "::/0", "egress": "eth0", "context": "blue"},
         "supports": [{"sources": ["span:1"], "basis": "unresolved"}],
     }
-    payload = {
-        "context": {"observation_summary": [raw], "topology": {"edges": [route]}},
-        "evidence_working_set": [
-            {
-                "observation_id": "obs:1",
-                "stream": "stdout",
-                "start_byte": 3,
-                "end_byte": 6,
-                "text": "abc",
-                "receipt_id": "hidden",
-                "evidence_ref": "span:1",
-            }
-        ],
-    }
-    wire = project_request([{"role": "user"}], payload)[0]["content"]
-    assert (
-        "hidden" not in wire
-        and "observation_summary" not in wire
-        and "evidence_working_set" not in wire
-    )
-    view = json.loads(wire)["context"]
-    [item] = view["materials"]
-    assert item["streams"]["stderr"]["availability"] == "RETRIEVABLE"
-    assert item["streams"]["stdout"]["coverage"] == "PARTIAL"
-    [edge] = view["topology"]["edges"]
-    assert edge == route
+    view = project_workbench({"observation_summary": [raw], "topology": {"edges": [route]}})
+    [source] = view["observation_summary"]
+    assert source["observation_id"] == "obs:1"
+    assert [row["stream"] for row in source["raw_output_refs"]] == ["stdout", "stderr"]
+    assert "evidence_working_set" not in view and "materials" not in view
+    assert view["topology"]["edges"] == [route]

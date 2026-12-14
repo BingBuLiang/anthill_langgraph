@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal
 
 from anthill.host.budget import BudgetLedger
@@ -13,8 +13,6 @@ from anthill.workbench.views import (
     CapabilitySummary,
     ContextPack,
     ContextPackFocus,
-    EvidenceLineage,
-    EvidenceSourceGroup,
     EvidenceSummary,
     ObservationSummary,
     PackCapabilityTransparency,
@@ -23,22 +21,18 @@ from anthill.workbench.views import (
     PackTaskConstraints,
 )
 from anthill.evidence.epochs import ContextEpochs, EpochMatch
-from anthill.evidence.feedback import ReadFeedback
 from anthill.evidence.status import EvidenceOrigin
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.records import EvidenceRecord
 from anthill.evidence.excerpts import EvidenceSpan
-from anthill.network.reads import READ_CLI
 from anthill.evidence.observation_records import ObservationRecord
 from anthill.host.scopes import InvestigationScope
-from anthill.evidence.ledger import source_observation_ids
 from anthill.evidence.selection import (
     ContextPackEvidence, _epoch_match, _evidence_matches, _normalized, _select_evidence,
 )
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.topology.pool import TopologyPool, content
 from anthill.topology.versions import entity_ref
-from anthill.network.inventory import AttestedInventory
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 def initial_context(*, lab: str, task: TaskContract, epochs: ContextEpochs) -> dict[str, str]:
@@ -62,13 +56,8 @@ def build_context_pack(
     budget_stage: Literal["INITIALIZATION", "VERIFICATION"],
     epochs: ContextEpochs | None = None,
     focus: ContextPackFocus | None = None,
-    read_feedback: ReadFeedback | None = None,
     observations: Sequence[ObservationRecord] = (),
     relation_projection: TopologyPool | None = None,
-    research_topology: bool = False,
-    focus_handoff: bool = False,
-    prioritize_connection_ports: bool = False,
-    acquired_topology: Collection[str] = (),
     retained_spans: Sequence[EvidenceSpan] = (),
     scoped_operations: frozenset[str] | None = None,
     permitted_context_material: Callable[[str], bool] | None = None,
@@ -85,8 +74,6 @@ def build_context_pack(
         raise ContractViolation("CASE_MISMATCH: context pack inputs belong to different cases")
     if scope.task_contract_revision != case.task.revision:
         raise ContractViolation("TASK_REVISION_MISMATCH: context pack scope has a different task")
-    if read_feedback is not None and read_feedback.request.case_id != case.case_id:
-        raise ContractViolation("READ_FEEDBACK_CASE_MISMATCH")
     target = epochs or ContextEpochs()
     selection = focus or ContextPackFocus()
     limit = selection.max_items
@@ -108,7 +95,6 @@ def build_context_pack(
             "UNKNOWN_EVIDENCE_DETAIL: " + ", ".join(sorted(unknown_detail))
         )
     requested_relations = set(selection.topology_refs)
-    recent_read_refs = {read_feedback.observation_id, *read_feedback.evidence_refs} if read_feedback else set()
     projection = relation_projection or TopologyPool(case_id=case.case_id)
     if projection.case_id != case.case_id:
         raise ContractViolation("CASE_MISMATCH: topology projection belongs to another case")
@@ -125,13 +111,10 @@ def build_context_pack(
     edges = sorted(projection.edges.values(), key=lambda e: (
         entity_ref("edge", e.id) not in requested_relations,
         min(priority(projection.nodes[k])[:-1] for k in (e.source, e.target)),
-        entity_ref("edge", e.id) not in acquired_topology,
-        not any(ref in recent_read_refs for group in e.supports for ref in group.sources),
         int(e.id[1:]),
     ))
-    relations = edges if research_topology else edges[:limit]
+    relations = edges[:limit]
     source_refs = {ref for item in relations for group in item.supports for ref in group.sources}
-    read_refs = set(read_feedback.evidence_refs) & active.keys() if read_feedback else set()
     # A graph citation is metadata. Deliver bounded, complete fact rows separately
     # when they support already-visible Scoping knowledge.
     shown_sources = set(source_refs)
@@ -165,26 +148,14 @@ def build_context_pack(
 
     priority_facts = {ref: index for index, ref in enumerate(sorted(scoped_facts, key=fact_rank)[:max(1, limit // 2)])}
     source_refs.update(scoped_facts)
-    # Give the new read a bounded window in the same evidence projection. Within
-    # that window prefer evidence whose subject matches the current focus.
-    relevant_read_refs = {
-        ref for ref in read_refs if _evidence_matches(active[ref], hints)
-    }
-    recent_detail = set(sorted(
-        read_refs, key=lambda ref: (ref not in relevant_read_refs, evidence_key(active[ref])),
-    )[:max(1, limit // 2)])
-    detail_ids.update(recent_detail)
     evidence = _select_evidence(
         case.case_id, ledger, active, hints, source_refs, detail_ids=detail_ids
     )
     evidence.sort(
         key=lambda record: (
             priority_facts.get(record.evidence_id, limit),
-            record.evidence_id not in recent_detail,
             record.evidence_id not in detail_ids,
-            record.evidence_id not in relevant_read_refs,
             record.evidence_id not in source_refs,
-            record.evidence_id not in read_refs,
             record.evidence_id not in active,
             _epoch_match(record.version, target) is not EpochMatch.MATCH,
             not _evidence_matches(record, hints),
@@ -194,10 +165,6 @@ def build_context_pack(
             evidence_key(record),
         )
     )
-    # P2-1 谱系去重：对**当前 Case 的全部活跃证据**（而非被 limit 裁切的可见子集）
-    # 计算 Lineage。同源派生多条证据必须按源去重计权（INV-10），但不得因此删除
-    # 任何语义不同的事实；不同源观测也不等于统计独立（见 `EvidenceLineage`）。
-    lineage = _evidence_lineage(tuple(active.values())) if scoped_operations is None else EvidenceLineage()
     shared_source_counts = _shared_source_counts(tuple(active.values()))
     visible_evidence = tuple(
         _evidence_summary(
@@ -208,13 +175,6 @@ def build_context_pack(
         )
         for record in evidence[: selection.evidence_max_items or limit]
     )
-
-    if read_feedback:
-        refs = tuple(row.evidence_id for row in visible_evidence if row.evidence_id in read_refs)
-        read_feedback = read_feedback.model_copy(update={
-            "evidence_refs": refs,
-            "omitted_evidence_refs": len(read_feedback.evidence_refs) - len(refs),
-        })
 
     task = case.task
     allowed_operations = (
@@ -242,8 +202,6 @@ def build_context_pack(
         and row.operation in task.allowed_operations - task.denied_operations
     )
     focused_observations = set(selection.observation_refs)
-    if read_feedback is not None:
-        focused_observations.add(read_feedback.observation_id)
     ordered_observations = sorted(visible_observations, key=lambda row: (
         row.observation_id not in focused_observations,
         not bool(_normalized((row.device,)) & hints),
@@ -312,7 +270,6 @@ def build_context_pack(
             omitted_edges=len(edges) - len(relations),
         ),
         evidence_summary=visible_evidence,
-        evidence_lineage=lineage,
         omitted_evidence=len(evidence) - len(visible_evidence),
         available_capabilities=tuple(
             CapabilitySummary(
@@ -326,7 +283,6 @@ def build_context_pack(
         remaining_budget={
             resource: budget.remaining(resource) for resource in sorted(budget.limits)
         } if scoped_operations is None else {},
-        read_feedback=read_feedback,
         observation_summary=summaries,
         omitted_observations=len(visible_observations) - len(summaries),
         retained_spans=visible_retained_spans,
@@ -392,130 +348,3 @@ def _shared_source_counts(records: Sequence[EvidenceRecord]) -> dict[str, int]:
     for record in records:
         counts[record.observation_id] = counts.get(record.observation_id, 0) + 1
     return counts
-
-
-def _evidence_lineage(records: Sequence[EvidenceRecord]) -> EvidenceLineage:
-    r"""从证据记录集合构造谱系去重视图（P2-1，消费 `source_observation_ids`）。
-
-    - 只把派生 >=2 条证据的源观测记为 `known_shared_sources`（已知非独立）；
-    - 独享源观测的证据是“一次物理采样对应一条事实”的正向前提；
-    - 只要存在多于一个源观测，`independence_unknown=True`：不同 `observation_id`
-      不等于统计独立（同设备重复采集、版本相关性等因素无法从 Lineage 确认）。
-    """
-    counts = _shared_source_counts(records)
-    source_count = len(source_observation_ids(records))
-    shared = {
-        observation_id: [
-            record.evidence_id
-            for record in records
-            if record.observation_id == observation_id
-        ]
-        for observation_id, count in counts.items()
-        if count >= 2
-    }
-    groups = tuple(
-        EvidenceSourceGroup(
-            observation_id=observation_id,
-            evidence_count=len(ids),
-            evidence_ids=tuple(sorted(ids)),
-        )
-        for observation_id, ids in sorted(shared.items())
-    )
-    shared_evidence = sum(count for count in counts.values() if count >= 2)
-    unique_evidence = sum(1 for count in counts.values() if count == 1)
-    if shared_evidence:
-        note = (
-            f"shared sources: {shared_evidence} evidence derive from "
-            f"{len(shared)} observations; deduplicate by source before independent "
-            f"weighting; different observation IDs do not imply statistical independence."
-        )
-    else:
-        note = (
-            "no known shared-source evidence; each evidence maps to a distinct "
-            "observation, yet different observation IDs still do not imply statistical "
-            "independence."
-        )
-    return EvidenceLineage(
-        evidence_count=len(records),
-        source_observation_count=source_count,
-        shared_source_evidence_count=shared_evidence,
-        unique_source_evidence_count=unique_evidence,
-        known_shared_sources=groups,
-        independence_unknown=source_count > 1,
-        deduplication_note=note,
-    )
-
-
-def with_investigation_view(
-    result: ContextPack, *, task: TaskContract, scope: InvestigationScope, limit: int,
-    readable: frozenset[str], inventory: AttestedInventory, per_device_platform: Mapping[str, str],
-    supported: frozenset[str] | None,
-    boundary: Collection[str] | None, devices: Collection[str],
-    scoped_read_operations: dict[str, list[str]] | None,
-) -> ContextPack:
-    """Present the supplied role scope. A missing boundary denotes General Diagnosis."""
-    focused_devices = scope.observation_targets
-    visible_devices = (
-        sorted(boundary) if boundary is not None else sorted(
-            readable, key=lambda name: (name not in focused_devices, name),
-        )[:limit]
-    )
-    if boundary is None and supported is not None:
-        allowed = supported & (task.allowed_operations - task.denied_operations)
-        summaries = tuple(row for row in result.available_capabilities if row.operation in allowed)
-        if READ_CLI in allowed:
-            summaries += (CapabilitySummary(operation=READ_CLI,
-                                            required_parameters=("command",)),)
-        result = result.model_copy(update={
-            "available_capabilities": summaries,
-            "capability_transparency": result.capability_transparency.model_copy(update={
-                "adapter_can_read_operations": tuple(sorted(supported)),
-                "policy_allowed_operations": tuple(sorted(allowed)),
-            }),
-        })
-    return result.model_copy(
-        update={
-            "question": task.question,
-            "inventory_devices": tuple(visible_devices) if boundary is None else (),
-            "omitted_inventory_devices": len(readable) - len(visible_devices) if boundary is None else 0,
-            "device_platforms": {
-                name: per_device_platform[name]
-                for name in visible_devices
-                if task.can_read(name) and name in per_device_platform
-            },
-            "device_capabilities": {
-                name: {
-                    op: status.value
-                    for op, status in ops.items()
-                    if op in task.allowed_operations - task.denied_operations
-                }
-                for name, ops in inventory.device_capabilities.items()
-                if name in visible_devices and task.can_read(name)
-            },
-            "authorized_investigation": {
-                "readable_devices": sorted(
-                    task.readable_devices - task.denied_read_devices
-                ),
-                "fault_attribution_exclusions": sorted(
-                    task.excluded_fault_targets
-                ),
-                "comparison_only_devices": sorted(
-                    (task.readable_devices - task.denied_read_devices)
-                    & task.excluded_fault_targets
-                ),
-                "investigation_focus_devices": sorted(scope.observation_targets & readable),
-                "attribution_candidate_devices": sorted(
-                    device for device in readable
-                    if task.allows_fault_target(device)
-                ),
-                "allowed_operations": sorted(
-                    task.allowed_operations - task.denied_operations
-                ),
-            }
-            if boundary is None else {
-                "network_read_operations_by_device": scoped_read_operations or {},
-                "seeds": sorted({item.upper() for item in devices}.intersection(boundary)),
-                "footprint": sorted(scope.observation_targets.intersection(boundary)),
-            },
-        }
-    )

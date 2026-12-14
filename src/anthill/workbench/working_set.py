@@ -8,24 +8,6 @@ from anthill.evidence.coverage import range_gaps
 from anthill.evidence.receipts import Receipt
 
 
-def projection_basis(context: dict, *, explicit=(), confirmed_counter_reports=()) -> tuple[set[str], set[str]]:
-    """Extract bounded signal from the existing, authorized knowledge projection.
-
-    The visible graph is already version-checked. A graph edge alone never
-    grants decision priority; only the Host-selected independent reports do.
-    """
-    decisions = {ref for ref in explicit if isinstance(ref, str)}
-    graph = context.get("cognition_graph") or {}
-    associated = {node["ref"] for node in graph.get("nodes", ())
-                  if node.get("kind") == "evidence" and isinstance(node.get("ref"), str)}
-    for report in confirmed_counter_reports:
-        if (report.get("status", report.get("conclusion")) == "REFUTED"
-                and report.get("coverage") == "FULL_MECHANISM"
-                and report.get("execution_outcome") in {"COMPLETED", "PARTIAL"}):
-            decisions.update(ref for ref in report.get("material_refs", ()) if isinstance(ref, str))
-    return decisions, associated
-
-
 def _working_piece(window: dict, start: int, end: int) -> dict | None:
     if (start, end) == (window["start_byte"], window["end_byte"]):
         return window
