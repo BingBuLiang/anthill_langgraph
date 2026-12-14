@@ -5,7 +5,9 @@ from datetime import UTC, datetime
 
 import pytest
 from test_runtime_evaluation import CASE, FACT, GDA, HVA, INSPECT, WAIT, append_observation, diagnose, proposal
-from test_structural_assertions_k4 import CFG, STATE, StructuralEnvironment, SCOPING, assert_items, item, restore
+from test_structural_assertions_k4 import (
+    CFG, STATE, StructuralEnvironment, SCOPING, interface, record_nodes, restore,
+)
 
 from anthill.case.records import CaseStatus
 from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
@@ -64,10 +66,11 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
                 return [capture(store, "old", "interface eth0\n!\nend\n")]
             if n == 2:
                 pins["source"] = feedback[0]["result"]["material_ref"]
-                return [assert_items(item(pins["source"]))]
+                return [record_nodes([pins["source"]], interface())]
             if n == 3:
-                ref = feedback[0]["result"]["operations"][0]["id"]
-                return [("query_topology", {"node": ref})]
+                assert feedback[0]["result"]["status"] == "UPDATED"
+                assert feedback[0]["result"]["nodes_changed"] == 1
+                return [("query_topology", {"node": interface()["id"]})]
             if n == 4:
                 [pins["node"]] = [p for p in ctx["workbench"]["material_refs"] if p.startswith("topology:node:")]
                 assert pins["node"] in ctx["workbench"]["material_refs"]
@@ -77,9 +80,11 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
                 pins["scoping"] = ctx["inbound"][0]
                 return [capture(store, "new", "hostname EXAMPLE\n!\nend\n")]
             if n == 6:
-                return [assert_items({"retract_node": "EXAMPLE interface eth0",
-                                     "reason": "No longer in the configuration."})]
-            assert n == 7 and feedback[0]["result"]["operations"][0]["ok"], feedback
+                return [("correct_topology", {
+                    "retract_nodes": [interface()["id"]], "reason": "No longer in the configuration.",
+                })]
+            assert n == 7 and feedback[0]["result"]["status"] == "UPDATED", feedback
+            assert feedback[0]["result"]["nodes_changed"] == 1
             return [("report", {"request_id": pins["scoping"], "content": "Withdrawn."}), WAIT]
         if role == HVA:
             if n == 1:

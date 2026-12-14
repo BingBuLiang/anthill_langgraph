@@ -19,7 +19,7 @@ from anthill.evidence.capture import capture_within_projection
 from anthill.host.budget import reservation_key
 from anthill.host.history import (
     delivered_messages, delivered_requests, material_delivered, raw_span_visible, read,
-    source_only_refs, structure_changed,
+    source_only_refs,
 )
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.excerpts import EvidenceSpan
@@ -60,7 +60,10 @@ from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.reasoning.graph import EpistemicState
 from anthill.topology.query import inspect_topology, recalled_structure
-from anthill.topology.pool import Query, Changes, operation, Support
+from anthill.topology.pool import AddEdge, Query, RetractEdge, ReviseEdge
+from anthill.topology.proposals import (
+    CorrectTopology, RecordTopology, compile_correct_topology, compile_record_topology,
+)
 from anthill.topology.versions import topology_rows, topology_version
 
 
@@ -948,8 +951,8 @@ def runtime_hooks(
             return visible_feedback(fresh, feedback) or feedback
         return run, commit
 
-    def assert_structure(tx, case_id, actor, action):
-        _require_current_basis(tx, case_id, actor)
+    def apply_topology(tx, case_id, actor, action, compile_proposal):
+        _require_current_basis(tx, case_id, actor, topology_chain=True)
         case = tx.get(case_id)
         authority = material_delivered(tx, case_id, actor)
         delivered_ids = {pin.partition("@")[0] for pin in authority}
@@ -961,55 +964,109 @@ def runtime_hooks(
                                   f"structural:{uuid4().hex}", settle=True),
         )
 
-        def bind(item):
-            refs = []
-            for i, ref in enumerate(item.sources):
-                if ref == "task:question":
-                    if item.basis != "unresolved" or not (item.note or "").strip():
-                        raise ValueError("Task sources require unresolved basis and a note describing the gap")
-                else:
-                    if ref.startswith("obs:"):
-                        matches = [pin for pin in authority if pin.startswith("span:")
-                                   and (span := tx.span(case_id, pin)) and span.observation_id == ref]
-                        matches.extend(fact.evidence_id for fact in tx.evidence(case_id)
-                                       if fact.observation_id == ref
-                                       and f"{fact.evidence_id}@{evidence_pin(fact)}" in authority)
-                        if len(matches) == 1:
-                            ref = matches[0]
-                    pin = lookup(ref) if ref.partition("@")[0] in delivered_ids else None
-                    if not pin or pin not in authority:
-                        raise ValueError(f"sources[{i}] unavailable. Cite a delivered current fact or restore the exact span.")
-                    ref = pin.partition("@")[0]
-                refs.append(ref)
-            return item.model_copy(update={"sources": list(dict.fromkeys(refs))})
+        refs = []
+        for i, ref in enumerate(action.sources):
+            if ref == "task:question":
+                if action.basis != "unresolved" or not (action.note or "").strip():
+                    return {"status": "FAILED", "errors": [{
+                        "path": "basis" if action.basis != "unresolved" else "note",
+                        "code": "INVALID_TASK_SOURCE",
+                        "guidance": "Use basis unresolved and describe the specific unknown in note when citing task:question.",
+                    }]}
+            else:
+                if ref.startswith("obs:"):
+                    matches = [pin for pin in authority if pin.startswith("span:")
+                               and (span := tx.span(case_id, pin)) and span.observation_id == ref]
+                    matches.extend(fact.evidence_id for fact in tx.evidence(case_id)
+                                   if fact.observation_id == ref
+                                   and f"{fact.evidence_id}@{evidence_pin(fact)}" in authority)
+                    if len(matches) == 1:
+                        ref = matches[0]
+                pin = lookup(ref) if ref.partition("@")[0] in delivered_ids else None
+                if not pin or pin not in authority:
+                    return {"status": "FAILED", "errors": [{
+                        "path": f"sources[{i}]", "code": "SOURCE_UNAVAILABLE",
+                        "guidance": "Use a delivered material reference or restore the required observation span.",
+                    }]}
+                ref = pin.partition("@")[0]
+            refs.append(ref)
 
-        results = []
-        for index, raw in enumerate(action.operations):
+        errors, results = [], []
+        changed = {"nodes": set(), "relations": set()}
+        disclosed = False
+        for item in compile_proposal(action, sources=list(dict.fromkeys(refs))):
+            if item.error:
+                error = item.error
+                errors.append(error)
+                results.append({"ok": False, **error})
+                continue
+            op = item.operation
+            path = item.path
             try:
-                item = operation.validate_python(raw)
-                if isinstance(item, Support):
-                    item = bind(item)
-                result = graph.apply(item, visible=visible_graph(graph))
-                if result.get("code") == "NODE_TYPE_CONFLICT":
-                    result["field_path"] = f"operations[{index}].type"
-            except ValidationError as exc:
-                branches = {}
-                for error in exc.errors(include_input=False, include_url=False):
-                    branches.setdefault(error["loc"][0], []).append(error)
-                error = min(branches.values(), key=len)[0]
-                path = ".".join(map(str, error["loc"][1:])) or "operation"
-                if error["type"] == "extra_forbidden":
-                    path = "<extra>"
-                result = {"ok": False, "code": "INVALID_OPERATION", "detail": f"{path}: {error['msg']}"}
-            except ValueError as exc:
-                result = {"ok": False, "code": "INVALID_OPERATION", "detail": str(exc)}
-            results.append({"index": index, **result})
-        result = {"operations": results}
-        if structure_changed(result):
+                result = graph.apply(op, visible=visible_graph(graph))
+            except ValueError:
+                result = {"ok": False, "code": "TARGET_UNAVAILABLE"}
+            results.append({"path": path, **result})
+            if result["ok"]:
+                if result.get("changed"):
+                    group = ("relations" if isinstance(op, (AddEdge, ReviseEdge, RetractEdge))
+                             else "nodes")
+                    changed[group].add(result["id"])
+                continue
+            code = result["code"]
+            error = {"path": path, "code": code}
+            if code == "MISSING_ENDPOINT":
+                for field in ("source", "target"):
+                    endpoint = getattr(op, field)
+                    if endpoint in result["missing"]:
+                        errors.append({
+                            **error, "path": f"{path}.{field}",
+                            "detail": f"{endpoint[:160]} is not recorded or available.",
+                            "guidance": "Record the missing endpoint using supporting observations, "
+                                        "or use an existing visible node ID. Retry only the failed relation.",
+                        })
+                continue
+            if code == "NODE_TYPE_CONFLICT":
+                disclosed = True
+                error.update(path=f"{path}.type",
+                             detail=f"{result['id'][:160]} already has type {result['existing_type'][:160]}.",
+                             guidance="Reuse the existing type. Describe its role in properties, "
+                                      "or use a distinct ID for a different object.")
+            elif code == "ACTIVE_EDGES":
+                disclosed = True
+                error.update(relations=result["edges"],
+                             guidance="Review the attached relations. Explicitly retract incorrect "
+                                      "relations before retracting the node.")
+            elif code == "DUPLICATE_EDGE":
+                error["guidance"] = "Use the existing matching relation, or explicitly retract the incorrect one."
+            else:
+                if path.startswith("replace_properties") or path.startswith("retract_properties"):
+                    error["path"] = f"{path}.property"
+                error["guidance"] = "Query current topology and use an available target and property. Retry only this item."
+            errors.append(error)
+
+        nodes, relations = len(changed["nodes"]), len(changed["relations"])
+        if nodes or relations:
             tx.replace_topology(original, graph)
+        if errors:
+            status = "PARTIAL" if any(row["ok"] for row in results) else "FAILED"
         else:
-            result["status"] = "UNCHANGED" if any(row["ok"] for row in results) else "FAILED"
-        return result
+            status = "UPDATED" if nodes or relations else "UNCHANGED"
+        feedback = {"status": status, "nodes_changed": nodes, "relations_changed": relations,
+                    "_operations": results}
+        if nodes or relations:
+            feedback["_topology_transition"] = [
+                topology_version(original.model_dump(mode="json")),
+                topology_version(graph.model_dump(mode="json")),
+            ]
+        if errors:
+            feedback["errors"] = errors
+        elif status == "UNCHANGED":
+            feedback["guidance"] = ("These discoveries are already recorded. Continue investigating "
+                                    "unresolved structure or hand off when ready.")
+        if disclosed:
+            feedback["_selection_version"] = topology_version(visible_graph(graph).citation_basis())
+        return feedback
 
     def search_archive(tx, case_id, actor, selection):
         return prepare_archive_search(
@@ -1041,7 +1098,7 @@ def runtime_hooks(
         )),
         ("query_topology", _tool(
             "query_topology", Query, query_structure,
-            "Find visible structure by exact filters. No match does not prove absence.",
+            "Find previously recorded network objects and relationships using filters. No match does not prove absence.",
         )),
         ("propose_hypotheses", _tool(
             "propose_hypotheses", ProposeHypotheses, write_cognition,
@@ -1059,11 +1116,17 @@ def runtime_hooks(
             "propose_result", TerminalAction, submit_result,
             "Save one independently supported RCA, a partial diagnosis or abstention. Review coverage before finish.",
         )),
-        ("assert_structure", _tool(
-            "assert_structure", Changes, assert_structure,
-            "Record incremental structure as observations arrive. Define nodes before edges. "
-            "Cite delivered current facts or exact spans in sources. Use task:question only with "
-            "basis=unresolved and a note describing the gap. Revise whole properties or retract with reasons.",
+        ("record_topology", _tool(
+            "record_topology", RecordTopology,
+            lambda tx, case_id, actor, action: apply_topology(tx, case_id, actor, action, compile_record_topology),
+            "Record discovered network objects, their properties, and relationships using supporting observations. "
+            "Record useful discoveries incrementally. Existing objects and matching relationships are merged automatically.",
+        )),
+        ("correct_topology", _tool(
+            "correct_topology", CorrectTopology,
+            lambda tx, case_id, actor, action: apply_topology(tx, case_id, actor, action, compile_correct_topology),
+            "Correct previously recorded topology knowledge. Explicitly replace incorrect properties "
+            "or retract incorrect objects and relationships.",
         )),
         ("load_skill", _tool(
             "load_skill", SkillLoadProposal, load_skill,
@@ -1209,13 +1272,26 @@ def _source_revision(tx, case_id):
     }
 
 
-def _require_current_basis(tx, case_id, actor, *, topology=True):
+def _require_current_basis(tx, case_id, actor, *, topology=True, topology_chain=False):
     turn = tx.instances(case_id)[actor]["turn"]
     basis = tx.turn_basis(case_id, turn)
     current = _source_revision(tx, case_id)
     if not basis or basis.get("case") != current["case"]:
         raise ContractViolation("MODEL_CASE_CONTEXT_CHANGED")
-    if topology and basis.get("topology") != current["topology"]:
+    if not topology:
+        return
+    expected = basis.get("topology")
+    if topology_chain:
+        for action in tx.actions(case_id, turn):
+            if action["name"] not in {"record_topology", "correct_topology"} or action["outcome"] != "EXECUTED":
+                continue
+            transition = action.get("result", {}).get("_topology_transition")
+            if transition:
+                before, after = transition
+                if before != expected:
+                    raise ContractViolation("TOPOLOGY_CONTEXT_CHANGED")
+                expected = after
+    if expected != current["topology"]:
         raise ContractViolation("TOPOLOGY_CONTEXT_CHANGED")
 
 

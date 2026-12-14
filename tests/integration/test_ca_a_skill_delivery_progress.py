@@ -98,15 +98,15 @@ async def test_repeated_invalid_discovery_triggers_scoping_handoff_without_inven
         if turns > 1:
             [previous] = context["workbench"]["feedback"]
             assert previous["outcome"] == "EXECUTED"
-            assert previous["result"]["operations"][0]["ok"] is False
+            assert previous["result"]["status"] == "FAILED"
+            assert previous["result"]["errors"][0]["path"].startswith("nodes[0]")
         if turns <= 3:
             return [
                 (
-                    "assert_structure",
+                    "record_topology",
                     {
-                        "operations": [
-                            {"subject": {"device": "EXAMPLE"}, "basis_refs": ["span:missing"]},
-                        ]
+                        "sources": ["task:question"], "basis": "unresolved", "note": "Unknown device.",
+                        "nodes": [{"subject": {"device": "EXAMPLE"}, "basis_refs": ["span:missing"]}],
                     },
                 )
             ]
@@ -126,7 +126,7 @@ async def test_repeated_invalid_discovery_triggers_scoping_handoff_without_inven
     )
     assert result.status is CaseStatus.STOPPED
     assert turns == 4 and captures
-    assert all({"assert_structure", "read_network", "handoff"} <= menu for menu in menus[:3])
+    assert all({"record_topology", "correct_topology", "read_network", "handoff"} <= menu for menu in menus[:3])
     assert menus[3] == {"handoff"}
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 1

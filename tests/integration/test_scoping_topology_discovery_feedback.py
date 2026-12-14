@@ -37,14 +37,15 @@ async def test_topology_advice_on_actual_sdk_once_per_new_batch(
             assert notice["new_observations_since_topology_update"] == (3 if turn == 2 else 6)
             assert "otherwise continue" in notice["guidance"]
             menu = {item["function"]["name"] for item in wires[-1]["tools"]}
-            assert {"read_cli", "assert_structure", "handoff", "wait"} <= menu
+            assert {"read_cli", "record_topology", "correct_topology", "handoff", "wait"} <= menu
             prompt = wires[-1]["messages"][0]["content"]
             assert "unresolved structure distinct" in prompt
             assert ("Keep causal explanations separate from topology" in prompt
                     or "Use the Topology Pool only for network structure" in prompt)
             structure = next(t["function"] for t in wires[-1]["tools"]
-                             if t["function"]["name"] == "assert_structure")
-            assert "incremental" in structure["description"] and "task:question" in structure["description"]
+                             if t["function"]["name"] == "record_topology")
+            assert "incremental" in structure["description"] and "supporting observations" in structure["description"]
+            assert "record_topology" in notice["guidance"] and "correct_topology" in notice["guidance"]
         else:
             assert notice is None
         if turn == 1:
@@ -71,14 +72,14 @@ async def test_topology_advice_on_actual_sdk_once_per_new_batch(
 async def test_only_real_topology_delta_resets_new_observation_count(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "topology-reset.sqlite3")
     wires = []
-    uncertain = {
-        "id": DEVICES[0], "type": "device", "sources": ["task:question"],
-        "basis": "unresolved", "note": "Candidate device; connectivity is not yet confirmed.",
-    }
+    uncertain = {"id": DEVICES[0], "type": "device"}
     unsupported = {**uncertain, "op": "not_an_operation"}
 
-    def write(*ops):
-        return "assert_structure", {"operations": list(ops)}
+    def write(*nodes):
+        return "record_topology", {
+            "sources": ["task:question"], "basis": "unresolved",
+            "note": "Candidate device; connectivity is not yet confirmed.", "nodes": list(nodes),
+        }
 
     def respond(ctx):
         n = len(wires)
@@ -94,14 +95,16 @@ async def test_only_real_topology_delta_resets_new_observation_count(tmp_path, m
             return [write(unsupported, uncertain), read(COMMAND, DEVICES[2])]
         if n == 3:
             write_result, _ = feedback_from_wire(ctx, wires[-1])
-            rejected, admitted = write_result["result"]["operations"]
-            assert not rejected["ok"] and admitted["changed"]
+            result = write_result["result"]
+            assert result["status"] == "PARTIAL" and result["nodes_changed"] == 1
+            assert result["errors"][0]["path"].startswith("nodes[0]")
             return [write(uncertain, unsupported), read(COMMAND, DEVICES[2]),
                     read(COMMAND, DEVICES[5]), read("display version", DEVICES[0]), query()]
         if n == 4:
             noop, cached, failed, denied, _ = feedback_from_wire(ctx, wires[-1])
-            rows = noop["result"]["operations"]
-            assert rows[0]["ok"] and not rows[0]["changed"] and not rows[1]["ok"]
+            result = noop["result"]
+            assert result["status"] == "PARTIAL" and result["nodes_changed"] == 0
+            assert result["errors"][0]["path"].startswith("nodes[1]")
             assert cached["result"]["reused"] and cached["result"]["physical_reads"] == 0
             assert (failed["result"].get("status") != "SUCCEEDED"
                     or failed["result"].get("cli_status") == "COMMAND_ERROR")

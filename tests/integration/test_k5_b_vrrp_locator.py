@@ -69,11 +69,12 @@ async def test_vrrp_capture_remains_accessible_to_explicit_property_write(tmp_pa
             return response(("restore_evidence", {"observation_id": read_event["result"]["observation_id"]}))
         if len(turns) == 3:
             [restored] = feedback_from_wire(ctx, body)
-            return response(("assert_structure", {"operations": [{
-                "id": f"{CORE}/{INTERFACE}", "type": "interface",
+            return response(("record_topology", {
                 "sources": [restored["result"]["material_ref"]], "basis": "observed",
-                "properties": {"virtual_ip": VIP},
-            }]}))
+                "nodes": [{
+                    "id": f"{CORE}/{INTERFACE}", "type": "interface", "properties": {"virtual_ip": VIP},
+                }],
+            }))
         return response(WAIT)
 
     result, store, _ = await diagnose(tmp_path, monkeypatch, replay.environment(), scenario(), provider)

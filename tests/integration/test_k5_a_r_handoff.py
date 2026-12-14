@@ -8,9 +8,9 @@ from test_runtime_evaluation import GDA, HVA, WAIT
 from test_structural_assertions_k4 import (
     SCOPING,
     archive_raw,
-    assert_items,
     graph,
-    item,
+    interface,
+    record_nodes,
     restore,
     structural_case,
 )
@@ -36,7 +36,7 @@ async def test_committed_topology_survives_handoff_without_private_receipts(
         if cap == SCOPING and step == 2:
             [read] = ctx["workbench"]["feedback"]
             refs["raw"] = read["result"]["material_ref"]
-            return [assert_items(item(refs["raw"]))]
+            return [record_nodes([refs["raw"]], interface())]
         if cap == SCOPING and step == 3:
             [node] = graph(store).nodes.values()
             refs["node"] = node.id

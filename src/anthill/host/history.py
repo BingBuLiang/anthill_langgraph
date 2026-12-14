@@ -74,8 +74,13 @@ def delivered_requests(tx, case_id, actor):
     }
 
 
+# Old journal events remain readable; this set is never used for tool registration.
+TOPOLOGY_WRITE_EVENTS = frozenset({"record_topology", "correct_topology", "assert_structure"})
+
+
 def structure_changed(result):
-    return any(row.get("ok") and row.get("changed") for row in result.get("operations", ()))
+    rows = result.get("_operations", result.get("operations", ()))
+    return any(row.get("ok") and row.get("changed") for row in rows)
 
 
 def new_observation(result):
@@ -133,7 +138,7 @@ def scoping_handoff(journal, *, observations=()):
                         seen.add(key)
                 if ref := result.get("material_ref"):
                     seen.add(ref)
-            elif name == "assert_structure" and structure_changed(result):
+            elif name in TOPOLOGY_WRITE_EVENTS and structure_changed(result):
                 idle = 0
             elif name in {"inspect_evidence", "restore_evidence", "load_skill"}:
                 # Skill actions keep the original body even when the wire says ALREADY_VISIBLE.
@@ -166,7 +171,7 @@ def topology_discovery_feedback(journal, actor):
         result = event.get("result")
         if not isinstance(result, dict):
             continue
-        if event["name"] == "assert_structure":
+        if event["name"] in TOPOLOGY_WRITE_EVENTS:
             if structure_changed(result):
                 observed = at_last_invocation = 0
         elif (event["actor"] == actor and event["name"] in {"read_cli", "read_network"}
@@ -178,7 +183,7 @@ def topology_discovery_feedback(journal, actor):
         "kind": "TOPOLOGY_UPDATE_SUGGESTED",
         "new_observations_since_topology_update": observed,
         "guidance": "Check whether the new observations establish or revise any task-relevant "
-                    "structure. Use assert_structure for grounded changes when useful; otherwise "
+                    "structure. Use record_topology or correct_topology for grounded changes; otherwise "
                     "continue investigating or hand off when ready. Do not invent relationships.",
     }
 
@@ -304,7 +309,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                         "request", "adapter_calls", "physical_reads", "reused", "text",
                         "_archive_digest", "_archive_stamp",
                     }}
-            elif name == "assert_structure":
+            elif name in TOPOLOGY_WRITE_EVENTS:
                 fresh = structure_changed(result)
             elif name in {"search_evidence", "query_topology"}:
                 ignored = {"reused_result", "_selection_version"}
@@ -364,8 +369,10 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
         result = event.get("result")
         result = result if isinstance(result, dict) else {}
         detail = next(iter(event.get("detail") or ()), {})
-        if name == "assert_structure":
-            detail = next((row for row in result.get("operations", ()) if row.get("code")), detail)
+        if name in TOPOLOGY_WRITE_EVENTS:
+            detail = next(iter(result.get("errors", ())), next(
+                (row for row in result.get("operations", ()) if row.get("code")), detail,
+            ))
         code = event.get("reason_code") or detail.get("code") or result.get("error_code")
         notice = {"tool": name, "last_tool_call_id": call["id"], "count": counts[key],
                   "outcome": status, "status": result.get("status", status)}
@@ -391,8 +398,10 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             for field in ("field_path", "repair"):
                 if field in detail:
                     notice[field] = detail[field]
+            if "path" in detail:
+                notice["field_path"] = detail["path"]
             notice.setdefault("repair", name)
-            advice = (detail.get("next_step") or detail.get("detail") or event.get("guidance")
+            advice = (detail.get("guidance") or detail.get("next_step") or detail.get("detail") or event.get("guidance")
                       or detail.get("message"))
             if name == "finish" and (detail.get("repair") in {"Result", "reasoning"} or code in {
                 "DIAGNOSIS_BASIS_NOT_DELIVERED", "CTBENCH_ANSWER_FIELDS",

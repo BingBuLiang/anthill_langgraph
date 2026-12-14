@@ -18,6 +18,7 @@ from anthill.host.dispatch import (
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import communication_tools, native_actions, tool_arguments
 from anthill.host.history import (
+    TOPOLOGY_WRITE_EVENTS,
     HANDOFF_ATTEMPTS, SCOPING, confirm_delivery, record_reply, scoping_handoff, structure_changed,
 )
 from anthill.host.report_authority import GENERAL
@@ -32,7 +33,7 @@ def _recovery_progress(event):
     if event["outcome"] != "EXECUTED" or event.get("status") == "UNCHANGED":
         return False
     result = event.get("result")
-    if event["name"] == "assert_structure":
+    if event["name"] in TOPOLOGY_WRITE_EVENTS:
         return isinstance(result, dict) and structure_changed(result)
     if not isinstance(result, dict):
         return True

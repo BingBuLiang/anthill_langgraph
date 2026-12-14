@@ -162,8 +162,13 @@ async def test_reads_preserve_full_archives_without_populating_graph(tmp_path, m
 
 async def test_type_conflict_identifies_operation_and_repair(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "types.db")
-    node = dict(id=DEVICE, type="host", properties={"role": "host"},
-                sources=["task:question"], basis="unresolved", note="Role unconfirmed.")
+    node = dict(id=DEVICE, type="host", properties={"role": "host"})
+
+    def record(value):
+        return "record_topology", {
+            "sources": ["task:question"], "basis": "unresolved", "note": "Role unconfirmed.", "nodes": [value],
+        }
+
     turns = 0
 
     def respond(ctx):
@@ -171,25 +176,27 @@ async def test_type_conflict_identifies_operation_and_repair(tmp_path, monkeypat
         turns += 1
         if turns == 1:
             assert not ctx["workbench"]["topology"]["nodes"]
-            return [("assert_structure", {"operations": [dict(node, type="device", properties={})]})]
+            return [record(dict(node, type="device", properties={}))]
         if turns in (2, 3, 4):
-            [row] = ctx["workbench"]["feedback"][0]["result"]["operations"]
+            result = ctx["workbench"]["feedback"][0]["result"]
             if turns == 2:
-                assert row["ok"] and row["changed"]
-                return [("assert_structure", {"operations": [node]})]
+                assert result["status"] == "UPDATED" and result["nodes_changed"] == 1
+                return [record(node)]
             if turns == 3:
-                assert not row["ok"] and row["code"] == "NODE_TYPE_CONFLICT"
-                assert row["existing_type"] == "device" and row["id"] == DEVICE
-                assert row["field_path"] == "operations[0].type" and "properties" in row["detail"]
-                return [("assert_structure", {"operations": [dict(node, type=row["existing_type"])]})]
-            assert row["ok"]
+                [error] = result["errors"]
+                assert result["status"] == "FAILED" and error["code"] == "NODE_TYPE_CONFLICT"
+                assert DEVICE in error["detail"] and "device" in error["detail"]
+                assert error["path"] == "nodes[0].type" and "properties" in error["guidance"]
+                return [record(dict(node, type="device"))]
+            assert result["status"] == "UPDATED" and result["nodes_changed"] == 1
         return [WAIT]
 
     await run_captures(store, monkeypatch, respond, {DEVICE: {"ip addr": ADDRESS}}, root=GDA)
     assert turns >= 4
 
     with store.transaction(write=False) as tx:
-        assert tx.topology(CASE).nodes[DEVICE].type == "device"
+        corrected = tx.topology(CASE).nodes[DEVICE]
+        assert corrected.type == "device" and corrected.properties["role"][0].value == "host"
 
 
 async def test_inventory_neither_supports_nodes_nor_supplies_edge_endpoints(tmp_path, monkeypatch):
@@ -203,17 +210,23 @@ async def test_inventory_neither_supports_nodes_nor_supplies_edge_endpoints(tmp_
             with store.transaction(write=False) as tx:
                 [inventory] = tx.inventories(CASE)
             assert set(ctx["readable_devices"]) == inventory.devices == {DEVICE, "OTHER"}
-            return [("assert_structure", {"operations": [
-                dict(id=DEVICE, type="device", basis="observed",
-                     sources=[inventory.source_ref]),
-                dict(source=DEVICE, target="OTHER", relation="possible_link",
-                     basis="unresolved", sources=["task:question"], note="Endpoints unknown."),
-            ]})]
+            return [
+                ("record_topology", {
+                    "sources": [inventory.source_ref], "basis": "observed",
+                    "nodes": [{"id": DEVICE, "type": "device"}],
+                }),
+                ("record_topology", {
+                    "sources": ["task:question"], "basis": "unresolved", "note": "Endpoints unknown.",
+                    "relations": [{"source": DEVICE, "target": "OTHER", "relation": "possible_link"}],
+                }),
+            ]
         if calls == 2:
-            rejected, edge = ctx["workbench"]["feedback"][0]["result"]["operations"]
-            assert not rejected["ok"] and "unavailable" in rejected["detail"]
-            assert not edge["ok"] and edge["code"] == "MISSING_ENDPOINT"
-            assert set(edge["missing"]) == {DEVICE, "OTHER"}
+            rejected, edge = [row["result"] for row in ctx["workbench"]["feedback"]]
+            assert rejected["status"] == edge["status"] == "FAILED"
+            assert rejected["errors"][0]["code"] == "SOURCE_UNAVAILABLE"
+            assert {error["code"] for error in edge["errors"]} == {"MISSING_ENDPOINT"}
+            assert {error["path"] for error in edge["errors"]} == {"relations[0].source", "relations[0].target"}
+            assert all(name in str(edge["errors"]) for name in (DEVICE, "OTHER"))
         return [WAIT]
 
     _, _, reads = await run_captures(

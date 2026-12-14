@@ -9,7 +9,7 @@ from anthill.topology.versions import entity_ref, topology_version
 from test_p2_material_visibility import READ_POLICY
 from test_runtime_evaluation import GDA, HVA, WAIT, feedback_from_wire
 from test_structural_assertions_k4 import (
-    SCOPING, archive_raw, assert_items, graph, item, restore, structural_case,
+    SCOPING, archive_raw, graph, interface, record_nodes, restore, structural_case,
 )
 
 
@@ -28,25 +28,34 @@ async def test_shared_graph_across_roles(tmp_path, monkeypatch, workbench):
         wire = submitted[-1]
         tools = {t["function"]["name"]: t["function"]["parameters"] for t in wire["tools"]}
         assert {key for key in tools if "topology" in key or "structure" in key} == {
-            "query_topology", "assert_structure",
+            "query_topology", "record_topology", "correct_topology",
         }
-        schema = tools["assert_structure"]
-        assert set(schema["properties"]) == {"operations"}
-        definitions = schema["$defs"]
         support = {"sources", "basis", "note"}
-        expected = {
-            "upsert_node": [support | {"id", "type", "properties"}],
-            "add_edge": [support | {"source", "relation", "target", "properties"}],
-            "revise": [support | {"node_id", "property", "value"}, support | {"edge_id", "properties"}],
-            "retract": [{"retract_node", "property", "reason"}, {"retract_edge", "reason"}],
+        assert set(tools["record_topology"]["properties"]) == support | {"nodes", "relations"}
+        assert set(tools["correct_topology"]["properties"]) == support | {
+            "replace_properties", "replace_relation_properties", "retract_nodes",
+            "retract_properties", "retract_relations", "reason",
         }
-        shapes = [shape for group in expected.values() for shape in group]
-        for branch in schema["properties"]["operations"]["items"]["anyOf"]:
-            shape = definitions[branch["$ref"].split("/")[-1]]
-            assert shape["additionalProperties"] is False
-            fields = shape["properties"]
-            shapes.remove(set(fields))
-        assert not shapes
+        shapes = {
+            "nodes": {"id", "type", "properties"},
+            "relations": {"source", "relation", "target", "properties"},
+            "replace_properties": {"node_id", "property", "value"},
+            "replace_relation_properties": {"relation_id", "properties"},
+            "retract_properties": {"node_id", "property"},
+        }
+        for name in ("record_topology", "correct_topology"):
+            schema = tools[name]
+            assert schema["additionalProperties"] is False
+            for key, expected in shapes.items():
+                if key not in schema["properties"]:
+                    continue
+                shape = schema["properties"][key]["items"]
+                if "$ref" in shape:
+                    shape = schema["$defs"][shape["$ref"].split("/")[-1]]
+                assert shape["additionalProperties"] is False
+                assert set(shape["properties"]) == expected
+                if name == "record_topology":
+                    assert "properties" not in shape["required"]
         assert set(tools["query_topology"]["properties"]) == {"node", "address", "relation", "limit"}
         feedback = feedback_from_wire(ctx, wire)
         if cap == SCOPING:
@@ -54,13 +63,13 @@ async def test_shared_graph_across_roles(tmp_path, monkeypatch, workbench):
                 return [restore(archive_raw(store, command="display interface brief", platform="ctbench-display"))]
             if n == 2:
                 pin = state["span"] = feedback[0]["result"]["material_ref"]
-                return [assert_items(
-                    item(pin, "A", type="device", properties={"state": "initial"}),
-                    item(pin, "A/p"),
-                    {"source": "A", "relation": "new_relation", "target": "A/p",
-                     "basis": "observed", "sources": [pin]},
+                return [record_nodes(
+                    [pin], {"id": "A", "type": "device", "properties": {"state": "initial"}},
+                    interface("A/p"), relations=[{"source": "A", "relation": "new_relation", "target": "A/p"}],
                 )]
-            assert [r["id"] for r in feedback[0]["result"]["operations"]] == ["A", "A/p", "e1"]
+            result = feedback[0]["result"]
+            assert result == {"status": "UPDATED", "nodes_changed": 2, "relations_changed": 1}
+            assert set(graph(store).nodes) == {"A", "A/p"} and set(graph(store).edges) == {"e1"}
             return [("handoff", {"receiver": GDA, "content": "Inspect A."}), WAIT]
         if n == 1:
             assert state["span"] not in ctx["workbench"]["material_refs"]
@@ -70,15 +79,18 @@ async def test_shared_graph_across_roles(tmp_path, monkeypatch, workbench):
                                                   command="display interface brief", platform="ctbench-display"))]
             if n == 2:
                 assert feedback[0]["result"]["edges"][0]["id"] == "e1"
-                revision = {"node_id": "A", "property": "state",
-                            "value": "updated", "basis": "inferred"}
-                return [assert_items(
-                    {**revision, "sources": [state["span"]]},
-                    {**revision, "sources": [feedback[1]["result"]["material_ref"]]},
-                )]
-            denied, accepted = feedback[0]["result"]["operations"]
-            assert not denied["ok"] and "sources[0]" in denied["detail"]
-            assert accepted["changed"] and "old" not in accepted
+                revision = {"basis": "inferred", "replace_properties": [
+                    {"node_id": "A", "property": "state", "value": "updated"},
+                ]}
+                return [
+                    ("correct_topology", {**revision, "sources": [state["span"]]}),
+                    ("correct_topology", {**revision, "sources": [feedback[1]["result"]["material_ref"]]}),
+                ]
+            denied, accepted = [entry["result"] for entry in feedback]
+            assert denied["status"] == "FAILED"
+            [error] = denied["errors"]
+            assert (error["code"], error["path"]) == ("SOURCE_UNAVAILABLE", "sources[0]")
+            assert accepted == {"status": "UPDATED", "nodes_changed": 1, "relations_changed": 0}
             return [("report", {"request_id": ctx["inbound"][0], "content": "Updated A."}), WAIT]
         if n in (1, 3):
             return [query]

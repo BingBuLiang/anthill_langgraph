@@ -6,7 +6,9 @@ from anthill.topology.pool import UpsertNode
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 from test_runtime_evaluation import CASE, WAIT
-from test_structural_assertions_k4 import archive_raw, assert_items, graph, item, records, restore, structural_case
+from test_structural_assertions_k4 import (
+    archive_raw, graph, interface, record_nodes, records, restore, structural_case,
+)
 
 
 @pytest.mark.parametrize("changed", ["topology", "case", "evidence"])
@@ -39,13 +41,15 @@ async def test_structural_commit_never_applies_actions_bound_to_changed_context(
                     tx.replace(case.advance(case.status), expected_revision=case.revision)
                 else:
                     tx.mark_evidence_invalid(CASE, f"ev:{captured}:raw-cli", "no longer applicable")
-            return [assert_items(item(raw), item(raw, "EXAMPLE interface different"))]
+            return [record_nodes([raw], interface(), interface("EXAMPLE interface different"))]
         return [WAIT]
 
     await structural_case(store, monkeypatch, respond)
-    [record] = records(store, "assert_structure")
+    [record] = records(store, "record_topology")
     if changed == "evidence":
-        assert [item["ok"] for item in record["result"]["operations"]] == [False, False]
+        assert record["result"]["status"] == "FAILED"
+        [error] = record["result"]["errors"]
+        assert (error["path"], error["code"]) == ("sources[0]", "SOURCE_UNAVAILABLE")
     else:
         assert record["outcome"] == "REJECTED"
         assert record["reason_code"] == (
@@ -58,6 +62,7 @@ async def test_structural_commit_never_applies_actions_bound_to_changed_context(
 
 @pytest.mark.parametrize("invalid", [
     {"world": {"new_nodes": []}},
+    {"operations": [{"id": "EXAMPLE", "type": "device", "basis": "observed", "sources": ["span:none"]}]},
     {"assertions": [{"subject": "EXAMPLE", "basis_refs": ["span:unknown"], "need_create": True}]},
     {"assertions": [{"subject": "EXAMPLE", "basis_refs": ["span:unknown", "span:unknown"]}]},
     {"assertions": [{"subject": "EXAMPLE", "basis_refs": ["obs:guess"]}]},
@@ -72,9 +77,9 @@ async def test_legacy_untyped_or_undelivered_input_cannot_publish_structure(tmp_
         if sent:
             return [WAIT]
         sent = True
-        return [("assert_structure", invalid), WAIT]
+        return [("record_topology", invalid), WAIT]
 
     await structural_case(store, monkeypatch, respond)
-    [record] = records(store, "assert_structure")
+    [record] = records(store, "record_topology")
     assert record["outcome"] == "REJECTED"
     assert not graph(store).nodes and not graph(store).edges

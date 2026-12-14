@@ -222,17 +222,17 @@ async def test_progress_resets_only_on_changed_structure_or_usable_read(tmp_path
     store = SQLiteDomainStore(tmp_path / "progress.db")
     menus = []
     error = "Error: Unrecognized command found at '^' position.\n"
-    apply = ("assert_structure", {"operations": [{
-        "id": "EXAMPLE", "type": "device", "basis": "unresolved",
+    apply = ("record_topology", {
+        "nodes": [{"id": "EXAMPLE", "type": "device"}], "basis": "unresolved",
         "sources": ["task:question"], "note": "Local reachability is unknown.",
-    }]})
+    })
 
     def respond(ctx):
         turn = len(menus)
         if ctx["capability"] == GDA:
             return [WAIT]
         if turn <= 6:
-            assert "assert_structure" in menus[-1]
+            assert {"record_topology", "correct_topology"} <= menus[-1]
         if turn in (1, 2, 3):
             return [read("ip addr")]
         if turn == 4:

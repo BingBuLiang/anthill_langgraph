@@ -9,9 +9,9 @@ from test_structural_assertions_k4 import (
     SCOPING,
     StructuralEnvironment,
     archive_raw,
-    assert_items,
     graph,
-    item,
+    interface,
+    record_nodes,
     records,
     restore,
 )
@@ -57,10 +57,10 @@ async def test_local_structure_does_not_accept_remote_basis_or_uncommitted_refs(
         if n == 2:
             first, second = (e["result"]["material_ref"] for e in pack["feedback"])
             refs["local"] = first
-            return [assert_items(
-                item(first, properties={"circuit_label": "copper"}),
-                item("span:undelivered", properties={"remote_marker": "other-private-token"}),
-            )]
+            return [
+                record_nodes([first], interface(properties={"circuit_label": "copper"})),
+                record_nodes(["span:undelivered"], interface(properties={"remote_marker": "other-private-token"})),
+            ]
         cited = ["topology:uncommitted@1"] if n == 3 and forged_handoff else [refs["local"]]
         return [("handoff", {"receiver": GDA, "content": message, "references": cited}), WAIT]
 
@@ -72,9 +72,10 @@ async def test_local_structure_does_not_accept_remote_basis_or_uncommitted_refs(
         store, monkeypatch, respond, root=SCOPING, environment=env,
         allow_model_raw_output=True, host_policy=policy,
     )
-    [submission] = records(store, "assert_structure")
-    local, remote = submission["result"]["operations"]
-    assert local["ok"] and not remote["ok"]
+    local, remote = records(store, "record_topology")
+    assert local["result"]["status"] == "UPDATED"
+    assert remote["result"]["status"] == "FAILED"
+    assert remote["result"]["errors"][0]["code"] == "SOURCE_UNAVAILABLE"
     [node] = graph(store).nodes.values()
     assert node.properties["circuit_label"][0].value == "copper"
     assert node.properties["circuit_label"][0].sources == [refs["local"]]

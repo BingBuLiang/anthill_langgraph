@@ -88,21 +88,20 @@ def test_q1_frozen_dispatch(tmp_path, monkeypatch, number, column, migrate):
 @pytest.mark.parametrize("failure", [True, False])
 async def test_empty_write_does_not_renew_quiescence(tmp_path, monkeypatch, failure):
     store = SQLiteDomainStore(tmp_path / "empty.db")
-    node = dict(id="boundary", type="unknown", basis="unresolved",
-                sources=["task:question"], note="Device ownership unknown.")
+    node = {"id": "boundary", "type": "unknown"}
+    support = {"basis": "unresolved", "sources": ["task:question"], "note": "Device ownership unknown."}
     submitted = []
     def respond(ctx):
-        if len(submitted) == 2 and failure:
-            return [("assert_structure", {"operations": [{}]}), ("wait", {})]
-        return [("assert_structure", {"operations": [node]}), ("wait", {})]
+        submitted_node = {} if len(submitted) == 2 and failure else node
+        return [("record_topology", {**support, "nodes": [submitted_node]}), ("wait", {})]
 
     await diagnose(store, monkeypatch, respond, submitted=submitted)
     with store.transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
         assert len([e for e in events if e["kind"] == "quiescence"]) == 1
         assert len(submitted) == 2
-        writes = [e["result"] for e in events if e.get("name") == "assert_structure"]
-        assert writes[0]["operations"][0]["changed"]
+        writes = [e["result"] for e in events if e.get("name") == "record_topology"]
+        assert writes[0]["status"] == "UPDATED" and writes[0]["_operations"][0]["changed"]
         assert writes[1]["status"] == ("FAILED" if failure else "UNCHANGED")
 
 

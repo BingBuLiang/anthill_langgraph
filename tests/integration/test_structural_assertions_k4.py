@@ -68,12 +68,12 @@ def restore(ref):
     return "restore_evidence", {"observation_id": ref}
 
 
-def assert_items(*items):
-    return "assert_structure", {"operations": list(items)}
+def record_nodes(sources, *nodes, basis="observed", **extra):
+    return "record_topology", {"sources": sources, "basis": basis, "nodes": list(nodes), **extra}
 
 
-def item(pin, subject="EXAMPLE interface eth0", **extra):
-    return {"id": subject, "type": "interface", "sources": [pin], "basis": "observed", **extra}
+def interface(subject="EXAMPLE interface eth0", **extra):
+    return {"id": subject, "type": "interface", **extra}
 
 
 def records(store, name):
@@ -110,15 +110,27 @@ async def test_per_item_admission_preserves_real_prefix_and_actual_sdk_span(
             [read] = context["workbench"]["feedback"]
             pin = read["result"]["material_ref"]
             assert pin in context["workbench"]["material_refs"]
-            bad = item("span:forged") if forged else {"subject": "private-invalid", "basis_refs": []}
-            return [assert_items(item(pin), bad)]
+            if forged:
+                return [record_nodes([pin], interface()), record_nodes(["span:forged"], interface("other"))]
+            return [record_nodes([pin], interface(), {"subject": "private-invalid", "basis_refs": []})]
         return [WAIT]
 
     _, wires = await structural_case(store, monkeypatch, respond)
-    [submit] = records(store, "assert_structure")
-    assert submit["outcome"] == "EXECUTED"
-    accepted, rejected = submit["result"]["operations"]
-    assert accepted["ok"] and not rejected["ok"]
+    submissions = records(store, "record_topology")
+    assert all(event["outcome"] == "EXECUTED" for event in submissions)
+    assert submissions[0]["result"]["nodes_changed"] == 1
+    if forged:
+        accepted, rejected = submissions
+        assert accepted["result"]["status"] == "UPDATED"
+        assert rejected["result"]["status"] == "FAILED"
+        [error] = rejected["result"]["errors"]
+        assert (error["path"], error["code"]) == ("sources[0]", "SOURCE_UNAVAILABLE")
+    else:
+        [submit] = submissions
+        assert submit["result"]["status"] == "PARTIAL"
+        accepted, rejected = submit["result"]["_operations"]
+        assert accepted["ok"] and not rejected["ok"]
+        assert submit["result"]["errors"][0]["path"].startswith("nodes[1]")
     assert list(graph(store).nodes) == ["EXAMPLE interface eth0"]
     assert not graph(store).edges
     assert "private-invalid" not in str(wires)
@@ -131,7 +143,7 @@ async def test_structural_fault_rolls_back_same_action_not_an_earlier_native_act
     original = DomainTransaction.append_diagnosis_event
 
     def fault(self, case_id, sequence, event):
-        if (event["kind"] == "action" and event["name"] == "assert_structure"
+        if (event["kind"] == "action" and event["name"] == "record_topology"
                 and event["ordinal"] == 1):
             raise OperationalError("injected audit fault")
         return original(self, case_id, sequence, event)
@@ -144,13 +156,13 @@ async def test_structural_fault_rolls_back_same_action_not_an_earlier_native_act
         if turns == 2:
             [read] = context["workbench"]["feedback"]
             pin = read["result"]["material_ref"]
-            return [assert_items(item(pin)), assert_items(item(pin, "EXAMPLE interface eth1"))]
+            return [record_nodes([pin], interface()), record_nodes([pin], interface("EXAMPLE interface eth1"))]
         return [WAIT]
 
     monkeypatch.setattr(DomainTransaction, "append_diagnosis_event", fault)
     with pytest.raises(OperationalError, match="audit fault"):
         await structural_case(store, monkeypatch, respond)
-    [accepted] = records(store, "assert_structure")
+    [accepted] = records(store, "record_topology")
     assert accepted["ordinal"] == 0
     assert list(graph(store).nodes) == ["EXAMPLE interface eth0"]
 
@@ -203,15 +215,19 @@ async def test_invalidated_source_filters_whole_group_and_exact_delivery(tmp_pat
             return [restore(key) for key in observed]
         if n == 2:
             one, two = [row["result"]["material_ref"] for row in feedback]
-            return [assert_items(
-                item(one, "N", sources=[one, two], properties={"exclusive": "withdrawn"}),
-                item(two, "N", basis="inferred", properties={"retained": None}),
-                item("E999999", "Unknown"),
-                item("task:question", "gap", basis="unresolved", note="Not inspected"),
-                item("task:question", "wrong"),
-            )]
+            return [
+                record_nodes([one, two], interface("N", properties={"exclusive": "withdrawn"})),
+                record_nodes([two], interface("N", properties={"retained": None}), basis="inferred"),
+                record_nodes(["E999999"], interface("Unknown")),
+                record_nodes(["task:question"], interface("gap"), basis="unresolved", note="Not inspected"),
+                record_nodes(["task:question"], interface("wrong")),
+            ]
         if n == 3:
-            assert [r["ok"] for r in feedback[0]["result"]["operations"]] == [True, True, False, True, False]
+            assert [r["result"]["status"] for r in feedback] == [
+                "UPDATED", "UPDATED", "FAILED", "UPDATED", "FAILED",
+            ]
+            assert feedback[2]["result"]["errors"][0]["code"] == "SOURCE_UNAVAILABLE"
+            assert feedback[4]["result"]["errors"][0]["code"] == "INVALID_TASK_SOURCE"
             with store.transaction() as tx:
                 tx.mark_evidence_invalid(CASE, f"ev:{observed[0]}:raw-cli", "expired")
             return [("query_topology", {"node": "N"})]

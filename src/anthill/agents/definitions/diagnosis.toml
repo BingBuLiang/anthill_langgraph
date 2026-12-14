@@ -4,5 +4,5 @@ name = "General Diagnosis Agent"
 description = "Generate and refine fault hypotheses through evidence-grounded causal reasoning and progressive fault localization"
 model = "deepseek-flash"
 capabilities = ["general_diagnosis"]
-tool_tags = ["inspect_evidence", "restore_evidence", "search_evidence", "recall", "query_topology", "assert_structure", "propose_hypotheses", "revise_hypothesis", "submit_claims", "propose_result", "read_network", "read_cli", "list_commands", "load_skill"]
+tool_tags = ["inspect_evidence", "restore_evidence", "search_evidence", "recall", "query_topology", "record_topology", "correct_topology", "propose_hypotheses", "revise_hypothesis", "submit_claims", "propose_result", "read_network", "read_cli", "list_commands", "load_skill"]
 prompt_file = "diagnosis.md"

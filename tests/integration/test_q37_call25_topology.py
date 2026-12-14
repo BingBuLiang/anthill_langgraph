@@ -50,10 +50,8 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
     for batch in batches:
         for item in batch:
             func = item["function"]
-            if func["name"] in {"assert_structure", "propose_hypotheses"}:
+            if func["name"] == "propose_hypotheses":
                 data = json.loads(func["arguments"])
-                for op in data.get("operations", []):
-                    op.pop("op", None)
                 for hyp in data.get("hypotheses", []):
                     hyp.pop("ref", None)
                 func["arguments"] = json.dumps(data)
@@ -71,6 +69,18 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
     assert len(ops) == 16
     refs = {pin for op in ops for pin in op["sources"]}
     assert len(refs) == 13
+    # Preserve the archived order and per-item support. The original call, including
+    # its operation tags, stays intact; only the mock response uses today's schema.
+    translated = []
+    for i, op in enumerate(ops):
+        group = {"upsert_node": "nodes", "add_edge": "relations"}[op["op"]]
+        support = {key: op[key] for key in ("sources", "basis", "note") if key in op}
+        item = {key: value for key, value in op.items() if key not in support and key != "op"}
+        translated.append({
+            "type": "function", "id": f"{call['id']}_{i}",
+            "function": {"name": "record_topology", "arguments": json.dumps({**support, group: [item]})},
+        })
+    batches[24] = translated
     names = {name: name for name in initial["readable_devices"]}
     replies = []
     for row in rows:
@@ -179,10 +189,11 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
                     for pin in e.get("raw_spans", ())
                 }
         if n == 26:
-            [feedback] = feedback_from_wire(ctx, wires[-1])
-            results = feedback["result"]["operations"]
-            assert [r["index"] for r in results] == list(range(16))
-            assert all(r["ok"] and r["changed"] for r in results)
+            feedback = feedback_from_wire(ctx, wires[-1])
+            assert [r["ordinal"] for r in feedback] == list(range(16))
+            assert all(r["result"]["status"] == "UPDATED" for r in feedback)
+            assert all(r["result"]["nodes_changed"] == 1 for r in feedback[:8])
+            assert all(r["result"]["relations_changed"] == 1 for r in feedback[8:])
             assert len(graph["nodes"]) == len(graph["edges"]) == 8
             assert len(pins) == 16
             assert {node["id"] for node in graph["nodes"] if node["type"] == "host"} == {
@@ -270,8 +281,17 @@ async def test_q37_call25_original_operations(tmp_path, monkeypatch):
             assert node.type == op["type"]
             [support] = node.supports
             assert support.sources == op["sources"]
-        [event] = [e for e in tx.diagnosis_events(case_id) if e.get("name") == "assert_structure"]
-        assert tx.turn(case_id, event["turn"])[1]["tool_calls"] == [call]
+        events = [e for e in tx.diagnosis_events(case_id) if e.get("name") == "record_topology"]
+        assert [e["ordinal"] for e in events] == list(range(16))
+        [turn] = {e["turn"] for e in events}
+        assert tx.turn(case_id, turn)[1]["tool_calls"] == translated
+        for event, op in zip(events, ops, strict=True):
+            [row] = event["result"]["_operations"]
+            assert row["ok"] and row["changed"]
+            if op["op"] == "add_edge":
+                edge = saved.edges[row["id"]]
+                assert (edge.source, edge.relation, edge.target) == (op["source"], op["relation"], op["target"])
+                assert edge.supports[0].sources == op["sources"] and edge.supports[0].basis == op["basis"]
         [message] = formal_reports(tx, case_id)
         assert message["reviews"] == [review]
         assert {ref for b in message["claim_basis"].values() for ref in b["evidence"]} == spans

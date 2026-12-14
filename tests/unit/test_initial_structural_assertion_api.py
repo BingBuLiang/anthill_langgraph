@@ -9,7 +9,8 @@ import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.evidence.epochs import ContextEpochs
-from anthill.topology.pool import Changes, UpsertNode, operation
+from anthill.topology.pool import UpsertNode
+from anthill.topology.proposals import RecordTopology, compile_record_topology
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.executor import runtime_hooks
 from anthill.host.native_tools import native_action, native_actions, tool_arguments, tool_result
@@ -17,15 +18,15 @@ from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArc
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.network.capabilities import CapabilityRegistry
 
-OBSERVED = {"id": "example/port", "type": "interface",
-            "sources": ["span:sample"], "basis": "observed"}
+OBSERVED = {"id": "example/port", "type": "interface"}
+PROPOSAL = {"sources": ["span:sample"], "basis": "observed", "nodes": [OBSERVED]}
 
 
 def _write_tool(roles):
     tools = runtime_hooks(
         roles=roles, read_gateway=None, capabilities=CapabilityRegistry(()), epochs=ContextEpochs(),
     )["tools"]
-    return tools["assert_structure"][0]
+    return tools["record_topology"][0]
 
 
 async def test_common_native_assertion_menu_and_provider_argument_identity(monkeypatch):
@@ -33,7 +34,7 @@ async def test_common_native_assertion_menu_and_provider_argument_identity(monke
     role = roles.get("diagnosis.scoping")
     tools = [_write_tool(roles)]
     replies = []
-    raw = json.dumps({"operations": [OBSERVED]}, ensure_ascii=False, indent=2)
+    raw = json.dumps(PROPOSAL, ensure_ascii=False, indent=2)
     trace = SimpleNamespace(case_id="case:offline", append=lambda *_: None)
 
     async def receive(request):
@@ -42,8 +43,8 @@ async def test_common_native_assertion_menu_and_provider_argument_identity(monke
             "id": "completion-offline", "object": "chat.completion", "created": 1, "model": "offline",
             "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
                 "role": "assistant", "tool_calls": [{
-                    "id": "operations", "type": "function",
-                    "function": {"name": "assert_structure", "arguments": raw},
+                    "id": "record", "type": "function",
+                    "function": {"name": "record_topology", "arguments": raw},
                 }],
             }}],
         })
@@ -61,7 +62,7 @@ async def test_common_native_assertion_menu_and_provider_argument_identity(monke
         answer, finish, _, _, _ = await backend.invoke(role, {"instance_handle": actor}, tools, 1000)
         [call] = native_actions(answer, finish)
         assert call["function"]["arguments"] == raw
-        assert native_action(call, {"assert_structure"})[1] == {"operations": [OBSERVED]}
+        assert native_action(call, {"record_topology"})[1] == PROPOSAL
         assert replies[-1]["tools"] == tools
         assert replies[-1]["messages"][0] == {"role": "system", "content": role.instructions}
 
@@ -77,7 +78,7 @@ def test_private_archive_enforces_count_and_never_becomes_a_tool_message(tmp_pat
         "status": "SENSITIVE_CONTENT",
     }
     bind = {"actor": "i:fixture", "turn": "fixture-turn"}
-    raw = json.dumps({"operations": [{**OBSERVED, "reason": secret}]})
+    raw = json.dumps({**PROPOSAL, "note": secret})
     for _ in range(cap):
         result = archive.write_call(bind, "", b"{}", schema, raw, ())
         assert result["status"] == "SAVED"
@@ -89,18 +90,20 @@ def test_private_archive_enforces_count_and_never_becomes_a_tool_message(tmp_pat
 
 
 def test_actual_max_batch_respects_wire_bound_and_provider_identity():
-    raw = json.dumps({"operations": [OBSERVED] * 4}).encode()
+    raw = json.dumps({**PROPOSAL, "nodes": [OBSERVED] * 4}).encode()
     call_id = "provider-" + "r" * 5000
     proposal = {
         "id": call_id,
         "type": "function",
-        "function": {"name": "assert_structure", "arguments": raw.decode().ljust(65_536)},
+        "function": {"name": "record_topology", "arguments": raw.decode().ljust(65_536)},
     }
-    _, args = tool_arguments(proposal, {"assert_structure"})
-    parsed = Changes.model_validate(args)
-    assert all(isinstance(operation.validate_python(item), UpsertNode) for item in parsed.operations)
+    _, args = tool_arguments(proposal, {"record_topology"})
+    parsed = RecordTopology.model_validate(args)
+    compiled = compile_record_topology(parsed)
+    assert len(compiled) == 4
+    assert all(isinstance(item.operation, UpsertNode) for item in compiled)
     assert tool_result(call_id, {"status": "ok"})["tool_call_id"] == call_id
     proposal["function"]["arguments"] += " "
     with pytest.raises(ModelCallFailed) as rejected:
-        native_action(proposal, {"assert_structure"})
+        native_action(proposal, {"record_topology"})
     assert rejected.value.code == "TOOL_ARGUMENTS_TOO_LARGE"

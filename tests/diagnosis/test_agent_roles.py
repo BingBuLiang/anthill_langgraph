@@ -81,8 +81,17 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
     instructions = AgentRoleRegistry.from_package().blueprint(role_id).instructions
     for leaked_detail in HOST_LEAKS:
         assert leaked_detail not in instructions
-    assert not any(name in instructions for name in (*AgentRoleRegistry.from_package().get(role_id).tool_tags,
-                                                    "native_tool_call_id", "request_id", "target_ref"))
+    tags = set(AgentRoleRegistry.from_package().get(role_id).tool_tags)
+    assert {"query_topology", "record_topology", "correct_topology"} <= tags
+    if role_id == "diagnosis.scoping":
+        guidance = (
+            "Record useful network discoveries incrementally with record_topology. "
+            "Correct earlier knowledge with correct_topology when new observations invalidate it. "
+            "Do not wait until the entire topology is understood."
+        )
+        assert instructions.count(guidance) == 1
+        instructions = instructions.replace(guidance, "")
+    assert not any(name in instructions for name in (*tags, "native_tool_call_id", "request_id", "target_ref"))
     if role_id == "diagnosis.verifier":
         assert "After completing a REPORT, WAIT" in instructions
     scoring = "For a task with explicit scoring categories,"
@@ -107,11 +116,17 @@ def test_diagnosis_prompt_separates_grounded_locations_from_task_output() -> Non
 def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
 
-    assert "Topology Pool only for network structure, configuration facts and operational state" in instructions
-    assert "Ground each assertion in delivered evidence" in instructions
+    assert ("Topology Pool only for network structure, configuration facts and operational state" in instructions
+            or ("Keep causal explanations separate from topology" in instructions
+                and "Record the underlying configuration and state" in instructions))
+    assert ("Ground each assertion in delivered evidence" in instructions
+            or "Ground structural knowledge in available evidence and preserve its sources" in instructions)
     assert "actual forwarding" in instructions
-    assert "anomalies and candidate causal explanations through HANDOFF or REPORT" in instructions
-    assert "Remain available for later requests" in instructions
+    assert ("anomalies and candidate causal explanations through HANDOFF or REPORT" in instructions
+            or ("communicate the diagnostic significance of anomalies and possible causes as leads for diagnosis"
+                in instructions and "Hand off when GDA has a grounded starting point" in instructions))
+    assert ("Remain available for later requests" in instructions
+            or ("Answer delegated questions" in instructions and "wait when no useful work remains" in instructions))
     assert not any(f"`{name}`" in instructions for name in ("observe", "look", "explore", "structure_update"))
     assert "record_lead" not in instructions and "record_unknown" not in instructions
     for leaked_detail in (
@@ -147,7 +162,7 @@ async def test_scoping_scope_interpretation_and_investigation_have_distinct_inst
     packaged = roles.blueprint("diagnosis.scoping").instructions
     assert isinstance(proposal, TaskInterpretationProposal) and tokens == 20
     assert "flag ambiguous restrictions" in captured[0]
-    assert "assert_structure" not in captured[0]
+    assert "record_topology" not in captured[0] and "correct_topology" not in captured[0]
     assert captured[0] != packaged
 
 

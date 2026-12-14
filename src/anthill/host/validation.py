@@ -13,6 +13,7 @@ _CUSTOM_PREFIXES = (
     "verification_",
     "scoping_",
     "addressing_",
+    "topology_",
 )
 
 

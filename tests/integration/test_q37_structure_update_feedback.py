@@ -25,20 +25,32 @@ async def test_real_capture_mixed_assertions_preserve_only_independent_facts(tmp
             ])
         if n == 3:
             rib, address = [step["result"]["material_ref"] for step in feedback_from_wire(ctx, body)]
-            return response(("assert_structure", {"operations": [
-                {"id": CORE, "type": "device", "sources": [address], "basis": "observed"},
-                {"source": CORE, "relation": "route_via", "target": "OTHER",
-                 "sources": [rib], "basis": "inferred"},
-                {"id": "OTHER", "type": "device",
-                 "sources": [address, "span:forged"], "basis": "observed"},
-                {"id": CORE, "type": "device", "properties": {"route_seen": True},
-                 "sources": [rib], "basis": "observed"},
-            ]}))
+            return response(
+                ("record_topology", {
+                    "sources": [address], "basis": "observed", "nodes": [{"id": CORE, "type": "device"}],
+                }),
+                ("record_topology", {
+                    "sources": [rib], "basis": "inferred",
+                    "relations": [{"source": CORE, "relation": "route_via", "target": "OTHER"}],
+                }),
+                ("record_topology", {
+                    "sources": [address, "span:forged"], "basis": "observed",
+                    "nodes": [{"id": "OTHER", "type": "device"}],
+                }),
+                ("record_topology", {
+                    "sources": [rib], "basis": "observed",
+                    "nodes": [{"id": CORE, "type": "device", "properties": {"route_seen": True}}],
+                }),
+            )
         if n == 4:
-            [feedback] = feedback_from_wire(ctx, body)
-            independent, remote, forged, extra = feedback["result"]["operations"]
-            assert independent["ok"] and extra["ok"]
-            assert remote["missing"] == ["OTHER"] and not forged["ok"]
+            independent, remote, forged, extra = [row["result"] for row in feedback_from_wire(ctx, body)]
+            assert independent["status"] == extra["status"] == "UPDATED"
+            assert remote["status"] == forged["status"] == "FAILED"
+            [missing] = remote["errors"]
+            assert missing["path"] == "relations[0].target" and missing["code"] == "MISSING_ENDPOINT"
+            assert "OTHER" in missing["detail"]
+            [source] = forged["errors"]
+            assert source["path"] == "sources[1]" and source["code"] == "SOURCE_UNAVAILABLE"
             assert "span:forged" not in str(ctx)
         return response(WAIT)
 
