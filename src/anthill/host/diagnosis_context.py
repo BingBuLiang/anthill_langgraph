@@ -24,7 +24,21 @@ def _signature(value, field=None):
     return value
 
 
-def diagnosis_context(tx, case, actor, actions, structure, *, graph_pins):
+def result_feedback(log, actor, delivered):
+    """Find the latest owned Result and the first undelivered draft of each distinct decision."""
+    current, pending, seen = {}, [], set()
+    for row in log:
+        if row["kind"] != "result_proposed" or row["actor"] != actor:
+            continue
+        current = row
+        signature = dumps(_signature(row["proposal"]), sort_keys=True)
+        if signature not in seen and row["ref"] not in delivered:
+            pending.append(row)
+        seen.add(signature)
+    return current, pending
+
+
+def diagnosis_context(tx, case, actor, structure, *, graph_pins):
     """Return current candidate facts and one advisory per structurally distinct proposal."""
     case_id = case.case_id
     log = tx.diagnosis_events(case_id)
@@ -59,41 +73,36 @@ def diagnosis_context(tx, case, actor, actions, structure, *, graph_pins):
                     "applicable": row["ref"] in active,
                 })
 
-    recent = {row.get("result") for row in actions
-              if row["name"] == "propose_result" and row["outcome"] == "EXECUTED"}
-    seen, notices = set(), []
-    current = {}
-    for row in log:
-        if row["kind"] != "result_proposed" or row["actor"] != actor:
-            continue
-        current = row
+    current, pending = result_feedback(log, actor, delivered)
+    notices = []
+    for row in pending:
         action = row["proposal"]
-        signature = dumps(_signature(action), sort_keys=True)
-        if row["ref"] in recent - delivered and signature not in seen:
-            selected = _selected(action, candidates)
-            notices.append({
-                "result_ref": row["ref"],
-                "kind": action["kind"],
-                "selected": [
-                    {"hypothesis": pin, "anchors": [
-                        {key: value for key, value in anchor.items()
-                         if value is not None and key in {
-                             "device", "object", "entry", "expected_spec", "kind", "fault_kind",
-                             "fault_reason", "fault_port", "destination",
-                         }}
-                        for anchor in anchors
-                    ]}
-                    for pin, anchors in selected.items()
-                ],
-                "not_selected": [pin for pin in candidates if pin not in selected],
-                "guidance": (
-                    "Check for unexplained observations, unresolved causal premises, or possible "
-                    "coexisting faults. Unselected candidates may compete rather than coexist. "
-                    "If the present evidence is sufficient, you can FINISH normally. "
-                    "Otherwise investigate, verify, or preserve uncertainty."
-                ),
-            })
-        seen.add(signature)
+        selected = _selected(action, candidates)
+        notices.append({
+            "result_ref": row["ref"],
+            "kind": action["kind"],
+            "selected": [
+                {"hypothesis": pin, "anchors": [
+                    {key: value for key, value in anchor.items()
+                     if value is not None and key in {
+                         "device", "object", "entry", "expected_spec", "kind", "fault_kind",
+                         "fault_reason", "fault_port", "destination",
+                     }}
+                    for anchor in anchors
+                ]}
+                for pin, anchors in selected.items()
+            ],
+            "not_selected": [pin for pin in candidates if pin not in selected],
+            "guidance": (
+                "If the identified faults were corrected, would the expected behavior return? "
+                "Check for unexplained observations, unresolved functional dependencies, "
+                "or other candidate mechanisms. "
+                "Unselected candidates may compete rather than coexist. "
+                "If the present evidence is sufficient, you can FINISH normally. "
+                "You do not need to prove that no other faults exist. "
+                "Otherwise investigate, verify, revise the Result, or preserve uncertainty."
+            ),
+        })
 
     selected = _selected(current.get("proposal", {}), candidates)
     for pin, item in candidates.items():

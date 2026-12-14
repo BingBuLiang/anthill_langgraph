@@ -7,6 +7,7 @@ from shutil import copytree
 import sqlite3
 from time import time
 
+import httpx
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
@@ -17,9 +18,55 @@ from anthill.ctbench.output import scoring_line
 from anthill.evidence.epochs import current_epochs
 from anthill.evidence.references import ReferenceIssue
 from anthill.host.dispatch import dispatch
-from anthill.host.executor import runtime_hooks
-from anthill.host.history import record_reply, repetition_feedback
+from anthill.host.executor import runtime_hooks, validate_runtime_input
+from anthill.host.history import confirm_delivery, record_reply, repetition_feedback
+from anthill.host.native_tools import communication_tools, native_actions
+from anthill.host.session import load_context
+from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+
+
+async def _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, turn, reply):
+    """Feed the recorded action through the real model boundary on the rewound SQLite branch."""
+    def upstream(request):
+        context = loads(loads(request.content)["messages"][-1]["content"])
+        assert all(notice["result_ref"] in context["workbench"]["material_refs"]
+                   for notice in context["workbench"].get("diagnostic_coverage", ()))
+        return httpx.Response(200, json={
+            "id": "archived", "object": "chat.completion", "model": "offline", "created": 1,
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                         "message": {"role": "assistant", **reply}}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
+        })
+
+    class OfflineClient(httpx.AsyncClient):
+        def __init__(self, **kwargs):
+            super().__init__(**(kwargs | {"transport": httpx.MockTransport(upstream)}))
+
+    tools = {tag: hooks["tools"][tag] for tag in roles.get(actor).tool_tags}
+    model = OpenAIStructuredModel(
+        DiagnosisTrace(case, None), api_key="fixture-secret-not-in-archive-790c", roles=roles,
+        base_url="https://mock.invalid/v1", model="offline",
+        validate_input=lambda wire: validate_runtime_input(
+            store, case, wire, hooks["resolve"], hooks["authorize"], project=hooks["project"],
+        ),
+    )
+    with store.transaction() as tx:
+        context = load_context(tx, case, actor, roles, hooks["authorize"], hooks["resolve"], hooks["project"])
+        tx.claim_turn(case, actor, turn)
+    with monkeypatch.context() as patch:
+        patch.setattr(httpx, "AsyncClient", OfflineClient)
+        message, reason, _, confirmed, materials = await model.invoke(
+            roles.get(actor), context, communication_tools() + [tool[0] for tool in tools.values()], 8192,
+        )
+    with store.transaction() as tx:
+        assert confirm_delivery(tx, case, actor, turn, context, confirmed, materials)
+        record_reply(tx, case, actor, turn, {**message, "tool_calls": native_actions(message, reason)})
+        event = dispatch(tx, case, turn, 0, roles=roles, tools=tools,
+                         authorize=hooks["authorize"], resolve=hooks["resolve"], admit_finish=admit_finish)
+        tx.end_turn(case, turn)
+        return event
 
 
 @pytest.mark.parametrize(("change", "field"), [
@@ -43,7 +90,7 @@ def test_scoring_rejects_invalid_anchor_fields(change, field):
     assert scoring_line(ResponseAnchor(**values), output, "anchor") == "DEVICE;Vlanif120;interface IP error"
 
 
-def test_recorded_q1_proposal_and_finish(tmp_path):
+async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
     trace = os.environ.get("ANTHILL_Q1_RESULT_TRACE")
     if not trace:
         pytest.skip("Set ANTHILL_Q1_RESULT_TRACE to replay the archived Q1 case.")
@@ -108,21 +155,13 @@ def test_recorded_q1_proposal_and_finish(tmp_path):
     hooks = runtime_hooks(roles=roles, read_gateway=None, capabilities=None, epochs=epochs,
                           allow_model_raw_output=True, store=store, workbench_enabled=False)
 
-    def act(turn, name, arguments):
-        with store.transaction() as tx:
-            tx.claim_turn(case, actor, turn)
-            record_reply(tx, case, actor, turn, {"tool_calls": [
-                {"id": turn, "type": "function", "function": {"name": name, "arguments": dumps(arguments)}},
-            ]})
-            event = dispatch(
-                tx, case, turn, 0, roles=roles,
-                tools={tag: hooks["tools"][tag] for tag in roles.get(actor).tool_tags},
-                authorize=hooks["authorize"], resolve=hooks["resolve"], admit_finish=admit_finish,
-            )
-            tx.end_turn(case, turn)
-            return event
+    async def act(turn, name, arguments):
+        reply = {"tool_calls": [
+            {"id": turn, "type": "function", "function": {"name": name, "arguments": dumps(arguments)}},
+        ]}
+        return await _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, turn, reply)
 
-    bad = act("replay-q1-turn29", "propose_result", proposal)
+    bad = await act("replay-q1-turn29", "propose_result", proposal)
     assert bad["outcome"] == "REJECTED" and "result" not in bad
     assert bad["reason_code"] == "CTBENCH_ANSWER_FIELDS"
     assert bad["detail"][0]["field_path"] == "selected[0].anchors[0].fault_reason"
@@ -130,7 +169,7 @@ def test_recorded_q1_proposal_and_finish(tmp_path):
     with store.transaction(write=False) as tx:
         assert sum(e["kind"] == "result_proposed" for e in tx.diagnosis_events(case)) == initial_results
 
-    legacy = act("replay-q1-turn32", "finish", finish)
+    legacy = await act("replay-q1-turn32", "finish", finish)
     assert legacy["reason_code"] == "CTBENCH_ANSWER_FIELDS", legacy
     [detail] = legacy["detail"]
     assert detail["field_path"] == "selected[0].anchors[0].fault_reason"
@@ -140,18 +179,18 @@ def test_recorded_q1_proposal_and_finish(tmp_path):
     corrected = deepcopy(proposal)
     anchor = corrected["selected"][0]["anchors"][0]
     anchor.update(fault_reason="interface IP error")
-    missing_port = act("replay-q1-without-port", "propose_result", corrected)
+    missing_port = await act("replay-q1-without-port", "propose_result", corrected)
     assert missing_port["detail"][0]["field_path"] == "selected[0].anchors[0].fault_port"
     anchor["fault_port"] = "Vlanif120"
-    admitted = act("replay-q1-corrected-proposal", "propose_result", corrected)
+    admitted = await act("replay-q1-corrected-proposal", "propose_result", corrected)
     assert admitted["outcome"] == "EXECUTED", admitted
-    missing_evaluation = act("replay-q1-without-evaluation", "finish", {
+    missing_evaluation = await act("replay-q1-without-evaluation", "finish", {
         **finish, "references": [admitted["result"]],
     })
     assert missing_evaluation["reason_code"] == "RCA_EVALUATION_NOT_CITED_OR_DELIVERED", missing_evaluation
     with store.transaction(write=False) as tx:
         assert tx.get(case).status is CaseStatus.RUNNING
-    final = act("replay-q1-corrected-finish", "finish", {
+    final = await act("replay-q1-corrected-finish", "finish", {
         **finish, "references": [admitted["result"], *finish["references"][1:]],
     })
     assert final["outcome"] == "ACCEPTED", final
@@ -163,7 +202,7 @@ def test_recorded_q1_proposal_and_finish(tmp_path):
         assert (bound.fault_port, bound.fault_reason) == ("Vlanif120", "interface IP error")
 
 
-def test_recorded_q1_finish_cites_only_the_evaluations_adopted_by_the_result(tmp_path):
+async def test_recorded_q1_finish_cites_only_the_evaluations_adopted_by_the_result(tmp_path, monkeypatch):
     root = os.environ.get("ANTHILL_TRACE_ROOT")
     if not root:
         pytest.skip("Set ANTHILL_TRACE_ROOT to replay the archived Q1 citation mismatch.")
@@ -207,16 +246,10 @@ def test_recorded_q1_finish_cites_only_the_evaluations_adopted_by_the_result(tmp
     hooks = runtime_hooks(roles=roles, read_gateway=None, capabilities=None, epochs=epochs,
                           allow_model_raw_output=True, store=store, workbench_enabled=False)
 
-    def play(turn, reply):
-        with store.transaction() as tx:
-            tx.claim_turn(case, actor, turn)
-            record_reply(tx, case, actor, turn, loads(reply))
-            event = dispatch(tx, case, turn, 0, roles=roles, authorize=hooks["authorize"],
-                             resolve=hooks["resolve"], admit_finish=admit_finish)
-            tx.end_turn(case, turn)
-            return event
+    async def play(turn, reply):
+        return await _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, turn, loads(reply))
 
-    rejected = play(*first)
+    rejected = await play(*first)
     assert rejected["outcome"] == "REJECTED"
     assert rejected["reason_code"] == "FINISH_EVALUATION_CITATIONS_MISMATCH"
     with store.transaction(write=False) as tx:
@@ -225,7 +258,7 @@ def test_recorded_q1_finish_cites_only_the_evaluations_adopted_by_the_result(tmp
     [issue] = rejected["detail"]
     assert issue["field_path"] == "references" and result_ref in issue["message"]
     assert "finish.references" in issue["next_step"] and "selected[].evaluations" in issue["next_step"]
-    assert play(*retry)["outcome"] == "ACCEPTED"
+    assert (await play(*retry))["outcome"] == "ACCEPTED"
     with SQLiteDomainStore(replay, read_only=True).transaction(write=False) as tx:
         record = tx.get(case)
         assert record.status is CaseStatus.COMPLETED

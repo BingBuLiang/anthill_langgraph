@@ -11,6 +11,8 @@ from anthill.case.records import CaseStatus
 from anthill.host.exceptions import BudgetExceeded
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.host.budget import BudgetLedger
+from anthill.host.diagnosis_context import result_feedback
+from anthill.host.history import material_delivered
 from anthill.evidence.references import ReferenceIssue
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import native_action
@@ -121,6 +123,15 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize, resolve
     owner, limits = tx.execution(case_id)
     if owner != actor or admit_finish is None or not authorize(tx, case_id, actor, "finish", actor):
         raise ValueError("POLICY_DENIED")
+    _, pending = result_feedback(
+        tx.diagnosis_events(case_id), actor, material_delivered(tx, case_id, actor),
+    )
+    if pending:
+        raise ReferenceIssue(
+            "RESULT", "FEEDBACK_PENDING", "references", "",
+            guidance="Review the coverage feedback on the next model input before FINISH. "
+                     "Do not resubmit an unchanged Result to obtain feedback.",
+        )
     pins = _pins(tx, case_id, actor, args, resolve)
     basis = tx.changes
     result = admit_finish(tx, case_id, actor, args["content"], pins, identity)

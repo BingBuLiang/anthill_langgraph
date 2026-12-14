@@ -130,7 +130,7 @@ async def run(
             if confirmation is not None:
                 trusted = confirmation(matched, counts[matched["instance_handle"]], trusted)
             return (choice.message.model_dump(exclude_none=True), choice.finish_reason,
-                    reply.usage.total_tokens, trusted, [])
+                    reply.usage.total_tokens, trusted, matched["workbench"].get("material_refs", []))
 
         try:
             result = await asyncio.wait_for(loop.run_case(
@@ -1159,16 +1159,22 @@ async def test_missing_required_tool_fails_before_sdk_call(store):
 def terminal_setup(store):
     from anthill.case.results import admit_finish
     from anthill.case.decision import candidate_for, propose_result
+    from anthill.host.diagnosis_context import diagnosis_context
 
     def resolve(tx, case, actor, ref):
         candidate = candidate_for(tx, case, ref)
         return ref if candidate and candidate["actor"] == actor else None
 
+    def terminal_projection(tx, case, actor, turn_history):
+        view = diagnosis_context(tx, tx.get(case), actor, {}, graph_pins=set())
+        return {**project(tx, case, actor, turn_history), **view,
+                "material_refs": [item["result_ref"] for item in view.get("diagnostic_coverage", ())]}
+
     schema = {"type": "function", "function": {"name": "propose_result", "parameters": {}}}
     return {
         "roles": AgentRoleRegistry([role("origin", ("propose_result",)), role("worker")]),
         "tools": {"propose_result": (schema, propose_result)},
-        "resolve": resolve, "admit_finish": admit_finish,
+        "resolve": resolve, "admit_finish": admit_finish, "projection": terminal_projection,
     }
 
 
@@ -1190,6 +1196,7 @@ async def test_t21_finish_commit_survives_crash_before_cleanup(store, monkeypatc
         if n == 1:
             return [ask(), PROPOSE]
         proposal = ctx["workbench"]["feedback"][-1]["result"]
+        assert [row["result_ref"] for row in ctx["workbench"]["diagnostic_coverage"]] == [proposal]
         return [("finish", {"content": "Close with the stated uncertainty.", "references": [proposal]}), ask()]
 
     monkeypatch.setattr(loop, "drain_cleanup", crash)

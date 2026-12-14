@@ -350,7 +350,7 @@ def runtime_hooks(
             graph_pins = {node["version_ref"] for node in output.get("cognition", {}).get("nodes", ())
                           if node.get("kind") == "hypothesis"}
             diagnostic = diagnosis_context(
-                tx, view[0], actor, history[-1][1] if history else (), structure, graph_pins=graph_pins,
+                tx, view[0], actor, structure, graph_pins=graph_pins,
             )
             output.update(diagnostic)
             refs.update(row["version_ref"] for row in diagnostic["diagnostic_hypotheses"])
@@ -1188,7 +1188,8 @@ def runtime_hooks(
         )),
         ("propose_result", _tool(
             "propose_result", TerminalAction, propose_result,
-            "Propose a complete or partial diagnosis or abstention. This does not finish the case.",
+            "Propose a complete or partial diagnosis or abstention. This does not finish the case. "
+            "Review coverage feedback on the next model input before calling FINISH on a new decision.",
         )),
         ("assert_structure", _tool(
             "assert_structure", ScopingStructuralAssertions | DirectedRemovals, assert_structure,

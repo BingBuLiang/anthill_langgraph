@@ -8,22 +8,27 @@ from test_runtime_evaluation import (
 )
 
 from anthill.case.records import CaseStatus
+from anthill.host.history import material_delivered
+from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
 @pytest.mark.parametrize("workbench", [False, True])
-@pytest.mark.parametrize("scenario", ["single", "both", "competing", "unverified", "omitted", "same_batch", "revised", "truncated"])
-async def test_coverage_does_not_gate_finish(tmp_path, monkeypatch, workbench, scenario):
+@pytest.mark.parametrize("scenario", [
+    "single", "both", "competing", "unverified", "omitted", "same_batch",
+    "duplicate", "unacknowledged", "revised", "truncated",
+])
+async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario):
     store = SQLiteDomainStore(tmp_path / "coverage.db")
     turns = Counter()
     subjects, reviews, wires, drafts = [], [], [], []
-    verified = 1 if scenario in {"single", "unverified", "same_batch", "truncated"} else 2
-    selected_count = 2 if scenario == "both" else 1
-    candidate_count = 1 if scenario in {"single", "same_batch", "truncated"} else 2
+    verified = 1 if scenario in {"single", "unverified", "same_batch", "duplicate", "unacknowledged", "truncated"} else 2
+    selected_count = 2 if scenario in {"both", "omitted"} else 1
+    candidate_count = 1 if scenario in {"single", "same_batch", "duplicate", "unacknowledged", "truncated"} else 2
 
     def submit():
-        name, args = proposal(subjects[0], reviews[:1], second=subjects[1] if selected_count == 2 else None)
-        if selected_count == 2:
+        name, args = proposal(subjects[0], reviews[:1], second=subjects[1] if scenario == "both" else None)
+        if scenario == "both":
             args["selected"][1]["evaluations"] = reviews[1:]
             args["selected"][1]["anchors"][0] = {
                 **args["selected"][1]["anchors"][0], "object": "a different state record",
@@ -32,8 +37,20 @@ async def test_coverage_does_not_gate_finish(tmp_path, monkeypatch, workbench, s
             args["alternative_hypotheses"] = [subjects[1]]
         return name, args
 
-    def finish(ref):
-        return ("finish", {"content": "Close with the supported result.", "references": [ref, *reviews[:selected_count]]})
+    def finish(ref, count=None):
+        return ("finish", {"content": "Close with the supported result.",
+                           "references": [ref, *reviews[:count or selected_count]]})
+
+    if scenario == "unacknowledged":
+        invoke = OpenAIStructuredModel.invoke
+
+        async def omit_first_advisory_receipt(model, definition, context, tools, bound):
+            message, reason, tokens, confirmed, refs = await invoke(model, definition, context, tools, bound)
+            if context["capability"] == GDA and turns[GDA] == verified + 3:
+                refs = tuple(ref for ref in refs if not ref.startswith("result:"))
+            return message, reason, tokens, confirmed, refs
+
+        monkeypatch.setattr(OpenAIStructuredModel, "invoke", omit_first_advisory_receipt)
 
     def respond(ctx):
         actor = ctx["capability"]
@@ -74,6 +91,16 @@ async def test_coverage_does_not_gate_finish(tmp_path, monkeypatch, workbench, s
         if turn == 2:
             subjects.extend(feedback[0]["result"]["hypotheses"])
             assert len(subjects) == candidate_count
+        if scenario in {"same_batch", "unacknowledged"} and turn == verified + 4:
+            assert feedback[-1]["outcome"] == "REJECTED", feedback
+            assert feedback[-1]["reason_code"] == "RESULT_FEEDBACK_PENDING"
+            [notice] = view["diagnostic_coverage"]
+            pending = feedback[0]["result"] if scenario == "same_batch" else drafts[0]
+            assert notice["result_ref"] == pending
+            with store.transaction(write=False) as tx:
+                assert pending not in material_delivered(tx, CASE, GDA)
+                assert tx.get(CASE).status == CaseStatus.RUNNING
+            return [finish(drafts[0])]
         if scenario == "revised" and turn == verified + 4:
             [subject] = feedback[0]["result"]["hypotheses"]
             original = subjects[1]
@@ -106,13 +133,14 @@ async def test_coverage_does_not_gate_finish(tmp_path, monkeypatch, workbench, s
             drafts.append(feedback[0]["result"])
             [notice] = view["diagnostic_coverage"]
             assert notice["result_ref"] == drafts[0] and notice["kind"] == "CONCLUDE"
-            assert [row["hypothesis"] for row in notice["selected"]] == subjects[:selected_count]
+            draft_count = 2 if scenario == "both" else 1
+            assert [row["hypothesis"] for row in notice["selected"]] == subjects[:draft_count]
             assert notice["selected"][0]["anchors"][0]["device"] == "EXAMPLE"
-            assert notice["not_selected"] == subjects[selected_count:]
-            assert "can FINISH" in notice["guidance"]
+            assert notice["not_selected"] == subjects[draft_count:]
+            assert "would the expected behavior return?" in notice["guidance"]
             for i, subject in enumerate(subjects):
                 row = visible[subject]
-                assert row["in_current_result"] == (i < selected_count)
+                assert row["in_current_result"] == (i < draft_count)
                 assert row["evaluations"] == ([{
                     "ref": reviews[i], "coverage": "FULL_MECHANISM",
                     "verdict": "REFUTED" if scenario == "competing" and i else "SUPPORTED",
@@ -122,6 +150,8 @@ async def test_coverage_does_not_gate_finish(tmp_path, monkeypatch, workbench, s
                 name, args = submit()
                 args["selected"][0]["anchors"][0]["object"] = "a revised result anchor"
                 return [(name, args), finish(drafts[0])]
+            if scenario == "duplicate":
+                return [submit(), finish(drafts[0])]
             if scenario == "revised":
                 return [("revise_hypothesis", {"ref": subjects[1], "mechanism": "A materially revised mechanism."})]
             if scenario != "omitted":
@@ -145,7 +175,7 @@ async def test_coverage_does_not_gate_finish(tmp_path, monkeypatch, workbench, s
         [notice] = view["diagnostic_coverage"]
         assert [row["hypothesis"] for row in notice["selected"]] == subjects
         assert notice["not_selected"] == []
-        return [finish(drafts[0])]  # The advisory does not force the expanded result.
+        return [finish(notice["result_ref"])]
 
     def wire_reply(ctx, payload):
         if (scenario == "truncated" and ctx["capability"] == GDA
@@ -160,9 +190,13 @@ async def test_coverage_does_not_gate_finish(tmp_path, monkeypatch, workbench, s
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
         finish_rows = [row for row in log if row["kind"] == "action" and row["name"] == "finish"]
-        assert [row["outcome"] for row in finish_rows] == ["ACCEPTED"]
-        if scenario == "same_batch":
+        expected = ["REJECTED", "ACCEPTED"] if scenario in {"same_batch", "unacknowledged"} else ["ACCEPTED"]
+        assert [row["outcome"] for row in finish_rows] == expected
+        if scenario == "duplicate":
             assert turns[GDA] == verified + 3
+        if scenario in {"same_batch", "duplicate"}:
+            if scenario == "same_batch":
+                assert turns[GDA] == verified + 4
             assert [row["name"] for row in tx.actions(CASE, finish_rows[0]["turn"])] == [
                 "propose_result", "finish",
             ]
