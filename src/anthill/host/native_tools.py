@@ -329,10 +329,20 @@ def tool_result(call_id: str, result: dict) -> dict:
 
 def communication_tools() -> list[dict]:
     """Communication schemas. FINISH requires explicit Result references."""
+    def parameter(name, key):
+        if key != "references":
+            return {"type": "string"}
+        if name == "finish":
+            return {
+                "type": "array", "minItems": 1,
+                "items": {"type": "string", "pattern": "^result:.+"},
+            }
+        return {"type": "array", "items": {"type": "string"}}
+
     descriptions = {
         "finish": (
-            "After coverage feedback select one or more saved result: IDs and exactly their adopted v: evaluations. "
-            "To change basis or anchors submit propose_result again and cite the new Result."
+            "After coverage feedback select saved Result IDs only. Host rechecks evaluations. "
+            "To revise evaluations, basis or anchors, use propose_result and select the new ID."
         ),
         "request": (
             "Ask another role to investigate. In a GDA-to-HVA verification REQUEST, each exact "
@@ -352,12 +362,7 @@ def communication_tools() -> list[dict]:
                 **({"description": descriptions[name]} if name in descriptions else {}),
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        key: {"type": "array", "items": {"type": "string"}}
-                        if key == "references"
-                        else {"type": "string"}
-                        for key in fields
-                    },
+                    "properties": {key: parameter(name, key) for key in fields},
                     "required": [key for key in fields if key != "references" or name == "finish"],
                     "additionalProperties": False,
                 },

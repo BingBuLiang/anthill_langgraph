@@ -235,7 +235,7 @@ async def runtime_anchor(
                     "finish",
                     {
                         "content": "End using the configuration source and evaluation.",
-                        "references": [feedback[0]["result"], refs["evaluation"]],
+                        "references": [feedback[0]["result"]],
                     },
                 ),
                 runtime.WAIT,

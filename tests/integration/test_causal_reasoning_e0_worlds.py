@@ -215,7 +215,7 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
             ]
         if n == 5 and items[0]["outcome"] == "EXECUTED":
             return [
-                ("finish", {"content": mechanism, "references": [items[0]["result"], evaluation]})
+                ("finish", {"content": mechanism, "references": [items[0]["result"]]})
             ]
         if n == 5:
             assert items[0]["outcome"] == "REJECTED", items

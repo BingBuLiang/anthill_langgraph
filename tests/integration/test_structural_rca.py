@@ -122,7 +122,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
                 return [("request", {"receiver": SCOPING, "content": "Recheck.",
                                      "references": [pins["node"]]}), WAIT]
         if n == 5 + int(withdraw):
-            return [("finish", {"content": "Conclude.", "references": [pins["proposal"], pins["review"]]})]
+            return [("finish", {"content": "Conclude.", "references": [pins["proposal"]]})]
         return [WAIT]
 
     result, _ = await diagnose(store, monkeypatch, respond, environment=StructuralEnvironment(), submitted=sdk, workbench_enabled=False,

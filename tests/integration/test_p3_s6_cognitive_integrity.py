@@ -100,7 +100,7 @@ async def test_adverse_causal_comparison_cannot_be_hidden_by_a_supportive_evalua
                     "finish",
                     {
                         "content": "Use a defensible causal account.",
-                        "references": [feedback[0]["result"], refs["evaluation"]],
+                        "references": [feedback[0]["result"]],
                     },
                 ),
                 WAIT,

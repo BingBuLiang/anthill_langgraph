@@ -90,13 +90,12 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
                 if mode == "late_recipient_denial":
                     with store.transaction() as tx:
                         tx.mark_evidence_invalid(CASE, FACT, "Late loss of support")
-                adopted = reports[1:] if conflict else reports
                 return [
                     (
                         "finish",
                         {
                             "content": "Complete explanation.",
-                            "references": [*(item["result"] for item in feedback), *adopted],
+                            "references": [item["result"] for item in feedback],
                         },
                     )
                 ]

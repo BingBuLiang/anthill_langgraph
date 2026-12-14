@@ -24,7 +24,7 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_evaluation
     def finish(candidate):
         return "finish", {
             "content": "The result depends on the actual independent evaluation.",
-            "references": [candidate, refs["evaluation"]],
+            "references": [candidate],
         }
 
     def respond(context):
@@ -61,7 +61,7 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_evaluation
                 return [finish("result:absent"), WAIT]
             if n == 5:
                 assert feedback[0]["outcome"] == "REJECTED"
-                assert feedback[0]["reason_code"] == "REFERENCE_DENIED"
+                assert feedback[0]["reason_code"] == "FINISH_PROPOSAL_REQUIRED"
                 assert feedback[0]["detail"][0]["field_path"] == "references[0]"
                 [request] = context["outbound"]
                 assert request == refs["request"]

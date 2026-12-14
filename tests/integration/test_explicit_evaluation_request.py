@@ -65,7 +65,7 @@ async def test_same_target_reviews_bind_and_close_only_the_named_request(tmp_pat
                 ] * 2 + [WAIT]
             if n == 3:
                 # Both reports may arrive in the same invocation. Only R1's
-                # legitimately closed and delivered evaluation is cited to FINISH.
+                # delivered evaluation is adopted in the Result.
                 return [proposal(target, [refs[1]])]
             assert n == 4
             return [
@@ -73,7 +73,7 @@ async def test_same_target_reviews_bind_and_close_only_the_named_request(tmp_pat
                     "finish",
                     {
                         "content": "Conclude using the verified finding.",
-                        "references": [feedback[0]["result"], refs[1]],
+                        "references": [feedback[0]["result"]],
                     },
                 )
             ]

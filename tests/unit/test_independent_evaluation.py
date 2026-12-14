@@ -176,12 +176,13 @@ def assess(
     return ref
 
 
-def report(tx, evaluation, *, actor=HVA, request=REQUEST, confirm=True, disclose=True):
+def report(tx, evaluation, *additional, actor=HVA, request=REQUEST, confirm=True, disclose=True):
+    refs = [evaluation, *additional]
     caller, _ = tx.relations(CASE)[request]
-    validate_report(tx, CASE, actor, request, [evaluation])
+    validate_report(tx, CASE, actor, request, refs)
     identity = f"m:{request.removeprefix('r:')}"
     tx.add_message(
-        CASE, identity, "REPORT", actor, caller, "Independent judgment.", [evaluation], request
+        CASE, identity, "REPORT", actor, caller, "Independent judgment.", refs, request
     )
     tx.close_request(CASE, request, actor)
     seq = tx.record(
@@ -201,7 +202,7 @@ def report(tx, evaluation, *, actor=HVA, request=REQUEST, confirm=True, disclose
             turn="root-turn",
             actor=caller,
             confirmed=[seq],
-            references={str(seq): [evaluation] if disclose else []},
+            references={str(seq): refs if disclose else []},
         )
 
 
@@ -234,20 +235,20 @@ def single_proposal(target, refs, anchor=None):
     }
 
 
-def finish(tx, refs, *, target=TARGET, cite=True, other_refs=None, anchor=None, extra=None, topology_basis=None):
+def finish(
+    tx, refs, *, target=TARGET, other_refs=None, anchor=None, extra=None, topology_basis=None,
+):
     actions = [single_proposal(target, refs, anchor)]
     if other_refs is not None:
         actions.append(single_proposal("hyp:two@1", other_refs, anchor))
     candidates = [propose_result(tx, CASE, ROOT, item | (extra or {}), topology_basis=topology_basis)
                   for item in actions]
-    substantive_citations = [*refs, *(other_refs or ())]
-    pins = [*candidates, *(substantive_citations if cite else ())]
     return admit_finish(
         tx,
         CASE,
         ROOT,
         "The documented status explains the missing entry.",
-        pins,
+        candidates,
         ("root-turn", "finish"), topology_basis=topology_basis,
     )
 
@@ -318,19 +319,14 @@ def test_missing_or_fabricated_report_evaluation_preserves_delegation(authority)
         assert tx.relations(CASE) == {REQUEST: (ROOT, HVA)}
 
 
-@pytest.mark.parametrize(
-    "confirm,disclose,cite", [(False, True, True), (True, False, True), (True, True, False)]
-)
-def test_undelivered_withheld_or_uncited_evaluation_cannot_complete(
-    authority, confirm, disclose, cite
-):
+@pytest.mark.parametrize("confirm,disclose", [(False, True), (True, False)])
+def test_undelivered_or_withheld_evaluation_cannot_complete(authority, confirm, disclose):
     store, evidence = authority
     with store.transaction() as tx:
         ref = assess(tx, evidence)
         report(tx, ref, confirm=confirm, disclose=disclose)
-        expected = "RCA_EVALUATION_NOT_CITED_OR_DELIVERED" if cite else "FINISH_EVALUATION_CITATIONS_MISMATCH"
-        with pytest.raises(ContractViolation, match=expected):
-            finish(tx, [ref], cite=cite)
+        with pytest.raises(ContractViolation, match="RCA_EVALUATION_NOT_CITED_OR_DELIVERED"):
+            finish(tx, [ref])
 
 
 def test_t15_old_report_never_upgrades_after_mechanism_change(authority):
@@ -396,31 +392,50 @@ def test_failed_admission_keeps_other_open_requests_and_owner(authority):
         assert before == (tx.get(CASE), tx.relations(CASE), tx.instances(CASE), tx.execution(CASE))
 
 
+def test_partial_finish_preserves_adopted_evaluation_without_upgrading_it(authority):
+    store, evidence = authority
+    with store.transaction() as tx:
+        ref = assess(tx, evidence, coverage="PARTIAL")
+        report(tx, ref)
+        saved = propose_result(tx, CASE, ROOT, {
+            "kind": "PARTIAL", "summary": "A premise is supported.", "evaluations": [ref],
+            "unresolved": ["The full mechanism remains unconfirmed."],
+        })
+        result = admit_finish(tx, CASE, ROOT, "Close.", [saved], ("root-turn", "finish"))
+        assert result.proposal.decision.value == "PARTIAL"
+        assert result.proposal.evaluation_refs == (ref,)
+        assert not result.proposal.evaluations_by_hypothesis
+
+
+def test_finish_does_not_substitute_another_delivered_full_support(authority):
+    store, evidence = authority
+    with store.transaction() as tx:
+        fact = tx.evidence(CASE)[0].model_copy(update={"evidence_id": "ev:observation:review"})
+        tx.append_evidence(fact)
+        pin = f"{fact.evidence_id}@{evidence_pin(fact)}"
+        tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[pin])
+        other = assess(tx, evidence)
+        chosen = assess(tx, pin)
+        report(tx, other, chosen)
+        saved = propose_result(tx, CASE, ROOT, single_proposal(TARGET, [chosen]))
+    with store.transaction() as tx:
+        result = admit_finish(tx, CASE, ROOT, "Close.", [saved], ("root-turn", "finish"))
+        assert result.proposal.evaluation_refs == (chosen,)
+    with store.transaction() as tx:
+        tx.mark_evidence_invalid(CASE, fact.evidence_id, "Review source withdrawn.")
+    with store.transaction() as tx:
+        error = "RCA_EVALUATION_NOT_CITED_OR_DELIVERED"
+        with pytest.raises(ContractViolation, match=error) as rejected:
+            admit_finish(tx, CASE, ROOT, "Close.", [saved], ("root-turn", "finish"))
+        assert rejected.value.details["result_ref"] == saved
+        assert finish(tx, [other]).proposal.evaluation_refs == (other,)
+
+
 def test_no_aggregation_of_partial_reports(authority):
     store, evidence = authority
     with store.transaction() as tx:
         refs = [assess(tx, evidence, coverage="PARTIAL") for _ in range(2)]
-        validate_report(tx, CASE, HVA, REQUEST, refs)
-        tx.add_message(CASE, "m:both", "REPORT", HVA, ROOT, "Two partial findings.", refs, REQUEST)
-        tx.close_request(CASE, REQUEST, HVA)
-        seq = tx.record(
-            CASE,
-            kind="closed",
-            actor=HVA,
-            request_id=REQUEST,
-            outcome="REPORTED",
-            message_id="m:both",
-        )
-        tx.enqueue(CASE, ROOT, seq)
-        tx.confirm(CASE, ROOT, "root-turn", [seq])
-        tx.record(
-            CASE,
-            kind="delivery",
-            actor=ROOT,
-            turn="root-turn",
-            confirmed=[seq],
-            references={str(seq): refs},
-        )
+        report(tx, *refs)
         with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED"):
             finish(tx, refs)
 
@@ -479,11 +494,11 @@ def test_t40_multiple_mechanisms_require_independent_support_per_exact_version(a
         elif len(tx.get(CASE).task.goal.symptoms) == 2:
             a = propose_result(tx, CASE, ROOT, single_proposal(TARGET, [first]))
             with pytest.raises(ContractViolation, match="RCA_UNEXPLAINED_SYMPTOMS"):
-                admit_finish(tx, CASE, ROOT, "Close.", [a, first], ("root-turn", "finish"))
+                admit_finish(tx, CASE, ROOT, "Close.", [a], ("root-turn", "finish"))
             action = single_proposal(second_target, [second])
             action["explained_symptoms"][0]["symptom"] = "symptom-2"
             b = propose_result(tx, CASE, ROOT, action)
-            result = admit_finish(tx, CASE, ROOT, "Close.", [a, b, a, first, second], ("root-turn", "finish"))
+            result = admit_finish(tx, CASE, ROOT, "Close.", [a, b, a], ("root-turn", "finish"))
             assert result.proposal.explained_symptoms == ("symptom-1", "symptom-2")
             assert len(result.anchor_bindings) == 2
         else:
@@ -870,7 +885,7 @@ def test_relation_adoption_and_counterevidence(authority, relation):
             with pytest.raises(ContractViolation, match="RCA_CONTESTED_MECHANISM"):
                 finish(tx, [ref])
             with pytest.raises(ContractViolation, match="RCA_CONTESTED_MECHANISM") as rejected:
-                admit_finish(tx, CASE, ROOT, "Close", [saved, ref], ("root-turn", "finish"))
+                admit_finish(tx, CASE, ROOT, "Close", [saved], ("root-turn", "finish"))
             assert rejected.value.details["repair"] == "reasoning"
             assert rejected.value.details["result_ref"] == saved
         else:
@@ -1149,7 +1164,7 @@ def test_shared_claim_in_result_uses_producer_delivery(authority, delivered_to_p
         action = single_proposal(TARGET, [ref]) | {"basis": ["claim:shared@1"]}
         if delivered_to_producer:
             saved = propose_result(tx, CASE, ROOT, action)
-            result = admit_finish(tx, CASE, ROOT, "Close.", [saved, ref], ("root-turn", "finish"))
+            result = admit_finish(tx, CASE, ROOT, "Close.", [saved], ("root-turn", "finish"))
             assert fact.evidence_id in result.evidence_ids
         else:
             with pytest.raises(ContractViolation, match="CLAIM_SOURCE_NOT_DELIVERED"):

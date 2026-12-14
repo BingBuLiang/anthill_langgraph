@@ -93,7 +93,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                         "finish",
                         {
                             "content": "Closed state confirmed.",
-                            "references": [feedback[0]["result"], reference],
+                            "references": [feedback[0]["result"]],
                         },
                     )
                 ]

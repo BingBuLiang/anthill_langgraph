@@ -192,14 +192,18 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
                     "finish",
                     {
                         "content": "Finish only with a separately supported second mechanism.",
-                        "references": [*saved, *evaluations],
+                        # Ask for both Results even if one proposal failed. Selecting
+                        # the first valid Result alone would legitimately succeed.
+                        "references": saved if len(saved) == 2 else [*saved, "result:missing"],
                     },
                 ),
                 WAIT,
             ]
         if turn == 6:
             assert scenario != "full"
-            assert feedback[0]["outcome"] == "REJECTED"
+            assert feedback[0]["reason_code"] == "FINISH_PROPOSAL_REQUIRED"
+            index = 0 if scenario == "swapped" else 1
+            assert feedback[0]["detail"][0]["field_path"] == f"references[{index}]"
             assert ctx["owner"] == GDA and ctx["outbound"] == continuations
             with store.transaction(write=False) as tx:
                 assert tx.get(CASE) == preserved["case"]

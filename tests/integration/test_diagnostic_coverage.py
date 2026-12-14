@@ -34,9 +34,9 @@ async def test_diagnostic_convergence(tmp_path, monkeypatch, workbench, scenario
             args["alternative_hypotheses"] = [subjects[1]]
         return name, args
 
-    def finish(ref, count=None):
+    def finish(ref):
         return ("finish", {"content": "Close with the supported result.",
-                           "references": [*(ref if isinstance(ref, list) else [ref]), *reviews[:count or selected_count]]})
+                           "references": ref if isinstance(ref, list) else [ref]})
 
     if scenario == "unacknowledged":
         invoke = OpenAIStructuredModel.invoke

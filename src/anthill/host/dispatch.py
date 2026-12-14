@@ -107,22 +107,17 @@ def drain_cleanup(tx, case_id):
                   outcome="CANCELLED", reason_code="CASE_TERMINAL")
 
 
-def _pins(tx, case_id, actor, args, resolve, *, finish=False):
+def _pins(tx, case_id, actor, args, resolve):
     pins = []
-    for index, ref in enumerate(args.get("references", ())):
+    for ref in args.get("references", ()):
         pin = resolve(tx, case_id, actor, ref)
         if not isinstance(pin, str) or not pin:
-            if finish:
-                raise ReferenceIssue(
-                    "REFERENCE", "DENIED", f"references[{index}]", "",
-                    guidance="Correct finish.references using your saved Results and their adopted delivered evaluations.",
-                )
             raise ValueError("REFERENCE_DENIED")
         pins.append(pin)
     return pins
 
 
-def _finish(tx, case_id, actor, args, identity, admit_finish, authorize, resolve):
+def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
     """A single BEGIN IMMEDIATE snapshot covers admission and finalization."""
     owner, limits = tx.execution(case_id)
     if owner != actor or admit_finish is None or not authorize(tx, case_id, actor, "finish", actor):
@@ -134,9 +129,8 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize, resolve
             "RESULT", "FEEDBACK_PENDING", "references", "",
             guidance="Submit FINISH in a separate model turn after receiving coverage feedback for saved Results.",
         )
-    pins = _pins(tx, case_id, actor, args, resolve, finish=True)
     basis = tx.changes
-    result = admit_finish(tx, case_id, actor, args["content"], pins, identity)
+    result = admit_finish(tx, case_id, actor, args["content"], args.get("references", ()), identity)
     if tx.changes != basis or tx.execution(case_id)[0] != actor:
         raise ContractViolation("ADMISSION_CHANGED")
     if result is None:
@@ -234,7 +228,7 @@ def dispatch(
                 elif name == "finish":
                     result = _finish(
                         tx, case_id, actor, args, (turn, call["id"]),
-                        admit_finish, authorize, resolve,
+                        admit_finish, authorize,
                     )
                 else:
                     result = _send(

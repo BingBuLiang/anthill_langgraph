@@ -79,7 +79,7 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
                     return [WAIT]
                 return [("finish", {
                     "content": "Adopt both mechanisms only if the formal requirements hold.",
-                    "references": [*(row["result"] for row in feedback), *reports.values()],
+                    "references": [row["result"] for row in feedback],
                 }), WAIT]
             return [WAIT]
 

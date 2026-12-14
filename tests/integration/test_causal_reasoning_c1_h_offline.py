@@ -63,7 +63,7 @@ async def test_persistent_hva_cannot_handoff_or_erase_valid_refutation(
                     return [WAIT]
                 return [("finish", {
                     "content": "Decide on the entire mechanism.",
-                    "references": [draft["result"], refs["current"]],
+                    "references": [draft["result"]],
                 }), WAIT]
             return [WAIT]
 

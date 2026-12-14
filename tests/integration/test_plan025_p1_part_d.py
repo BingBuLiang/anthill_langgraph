@@ -107,7 +107,7 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
                     "finish",
                     {
                         "content": "Use the recorded independent result.",
-                        "references": [feedback[0]["result"], refs["evaluation"]],
+                        "references": [feedback[0]["result"]],
                     },
                 ),
                 WAIT,

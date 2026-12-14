@@ -67,7 +67,7 @@ async def test_independent_judgment_can_use_a_delivered_exact_claim_basis(tmp_pa
                     "finish",
                     {
                         "content": "Close with the actual independent judgment.",
-                        "references": [feedback[0]["result"], refs["evaluation"]],
+                        "references": [feedback[0]["result"]],
                     },
                 )
             ]

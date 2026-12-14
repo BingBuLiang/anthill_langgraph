@@ -250,20 +250,20 @@ def _combine(proposals, task):
     )
 
 
-def admit_finish(tx, case_id, actor, content, pins, identity, *, topology_basis=None):
+def admit_finish(tx, case_id, actor, content, result_ids, identity, *, topology_basis=None):
     """Revalidate each selected Result and its joint coverage on the terminal snapshot."""
     if tx.execution(case_id)[0] != actor:
         raise ContractViolation("FINISH_ROOT_REQUIRED")
     case = tx.get(case_id)
-    proposals, bindings, basis, mechanisms, refs = [], [], [], {}, []
-    for index, ref in enumerate(pins):
-        if ref.startswith("v:") or ref in refs:
+    proposals, bindings, basis, mechanisms, refs = [], [], [], {}, set()
+    for index, ref in enumerate(result_ids):
+        if ref in refs:
             continue
         candidate = candidate_for(tx, case_id, ref)
         if candidate is None or candidate["actor"] != actor:
             raise ReferenceIssue(
                 "FINISH", "PROPOSAL_REQUIRED", f"references[{index}]", "",
-                guidance="Use your own saved Result ID in finish.references.",
+                guidance="Use only your saved Result IDs in finish.references.",
             )
         try:
             action = TERMINAL_PROPOSAL.validate_python(candidate["proposal"])
@@ -274,7 +274,7 @@ def admit_finish(tx, case_id, actor, content, pins, identity, *, topology_basis=
                 details={"repair": "Result", "result_ref": ref},
             ) from error
         proposal, chosen, anchors, sources = _validate(tx, case_id, actor, action, topology_basis, ref)
-        refs.append(ref)
+        refs.add(ref)
         proposals.append(proposal)
         mechanisms.update({key: row.mechanism for key, row in chosen.items()})
         bindings.extend(anchors)
@@ -294,17 +294,11 @@ def admit_finish(tx, case_id, actor, content, pins, identity, *, topology_basis=
             guidance="Choose compatible Results or resubmit more concise text with propose_result.",
             details={"message": f"Combined {field}: {issue['msg']}"},
         ) from error
-    if {ref for ref in pins if ref.startswith("v:")} != set(proposal.evaluation_refs):
-        raise ReferenceIssue(
-            "FINISH", "EVALUATION_CITATIONS_MISMATCH", "references", "",
-            guidance="Use exactly the union of selected[].evaluations and PARTIAL evaluations in finish.references.",
-            details={"message": f"Evaluation citations do not match the selected Results {refs}."},
-        )
     versions = {source.evidence_id: source.version
                 for source in (*bindings, *(row for item in basis for row in item.sources))}
     return DiagnosisResult(
         case_id=case_id, case_revision=case.revision + 1, action_identity=identity,
-        action_digest=sha256(repr((content, tuple(pins))).encode()).hexdigest(),
+        action_digest=sha256(repr((content, tuple(result_ids))).encode()).hexdigest(),
         proposal=proposal, mechanisms=mechanisms, anchor_bindings=tuple(bindings),
         basis_bindings=index_cited_claims(basis), evidence_versions=versions,
         evidence_ids=tuple(sorted(versions)), config_epoch=current_epochs(tx, case_id).config_epoch,

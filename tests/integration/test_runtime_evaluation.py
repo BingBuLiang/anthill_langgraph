@@ -241,7 +241,6 @@ async def diagnose(
         "wrong_target",
         "undelivered",
         "cancelled",
-        "uncited",
         "invalidated",
         "partial_sum",
         "uncovered_second",
@@ -256,7 +255,7 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "causal.db")
     preflight = scenario in {
         "partial", "partial_sum", "refuted", "conflict", "undetermined", "provisional",
-        "stale", "wrong_target", "uncovered_second", "undelivered", "cancelled",
+        "stale", "wrong_target", "uncovered_second", "undelivered", "cancelled", "fabricated",
     }
     counts = Counter()
     targets, refs = [], []
@@ -342,6 +341,8 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
                         )
                     ]
                 target = targets[-1] if scenario == "wrong_target" else targets[0]
+                if scenario == "fabricated":
+                    return [proposal(target, ["v:made-up"])]
                 cited = refs[:1] if scenario == "conflict" else refs
                 return [
                     proposal(
@@ -370,17 +371,12 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
                 if scenario == "invalidated":
                     with store.transaction() as tx:
                         tx.mark_evidence_invalid(CASE, FACT, "source withdrawn")
-                cited = refs[:1] if scenario == "conflict" else refs
-                if scenario == "uncited":
-                    cited = []
-                if scenario == "fabricated":
-                    cited = ["v:made-up"]
                 return [
                     (
                         "finish",
                         {
                             "content": "Conclude from the observed state.",
-                            "references": [feedback[0]["result"], *cited],
+                            "references": [feedback[0]["result"]],
                         },
                     ),
                     WAIT,
