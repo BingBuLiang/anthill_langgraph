@@ -32,7 +32,7 @@ _PUBLIC_PERMISSION_GUIDANCE = {
         "use restore_evidence with the authorized observation_id and its byte_range or line selector."
     ),
     "RECALL_CURSOR_INVALID": "Restart recall or use the cursor returned for the same target.",
-    "RECALL_UNAVAILABLE": "Use a current authorized record. Interaction accepts your own turn ID, not a message or request ID.",
+    "RECALL_UNAVAILABLE": "Use message for your message ID or interaction for your turn ID.",
     "TOPOLOGY_CURSOR_STALE": "Restart the topology query against the current view.",
     "TOPOLOGY_DEVICE_OUTSIDE_SCOPE": "Choose a device in readable_devices.",
     "USE_READ_CLI": "For CLI reads, use read_cli with device, command, and purpose.",
@@ -145,8 +145,9 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
 
 def _send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_report):
     owner, _ = tx.execution(case_id)
+    relations = tx.relations(case_id)
     target = resolve_receiver(
-        name, args, capabilities=roles.ids(), actor=actor, relations=tx.relations(case_id),
+        name, args, capabilities=roles.ids(), actor=actor, relations=relations,
     )
     if name == "handoff" and actor != owner:
         raise ValueError("POLICY_DENIED")
@@ -174,6 +175,22 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_re
         tx.add_instance(case_id, target, fingerprint=definition.configuration_fingerprint)
     if not authorize(tx, case_id, target, "receive", actor):
         raise ValueError("POLICY_DENIED")
+    if name == "request":
+        # Compare only authorized, resolved pins. Preserve the first message's reference order.
+        pins = list(dict.fromkeys(pins))
+        bindings = set(pins)
+        for ref, parties in relations.items():
+            if parties != (actor, target):
+                continue
+            prior = tx.message(case_id, ref)
+            if prior["content"] == args["content"] and set(prior["references"]) == bindings:
+                delivered = any(
+                    e.get("message_id") == ref for _, e in tx.confirmed(case_id, target)
+                )
+                return {
+                    "request_id": ref, "request_status": "OPEN", "reused": True,
+                    "delivery_status": "DELIVERED" if delivered else "PENDING",
+                }
     if name == "handoff":
         if not authorize(tx, case_id, target, "accept_handoff", actor) or not authorize(
             tx, case_id, target, "invoke", target
@@ -189,7 +206,10 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_re
         tx.open_request(case_id, identity, actor, target)
     seq = tx.record(case_id, kind="sent", actor=actor, message_id=identity)
     tx.enqueue(case_id, target, seq)
-    return {"request_id": identity} if name == "request" else {"message_id": identity}
+    if name == "request":
+        return {"request_id": identity, "request_status": "OPEN", "reused": False,
+                "delivery_status": "PENDING"}
+    return {"message_id": identity}
 
 
 def dispatch(

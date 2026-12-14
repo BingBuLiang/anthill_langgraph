@@ -258,7 +258,7 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
         "stale", "wrong_target", "uncovered_second", "undelivered", "cancelled", "fabricated",
     }
     counts = Counter()
-    targets, refs = [], []
+    targets, refs, submitted = [], [], []
     partial = scenario in {"partial", "partial_sum"}
     verdict = (
         scenario.upper() if scenario in {"provisional", "refuted", "undetermined"} else "SUPPORTED"
@@ -355,6 +355,13 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
                 assert feedback[0]["outcome"] == "EXECUTED", feedback
                 [new_ref] = feedback[0]["result"]["hypotheses"]
                 assert new_ref != targets[0] and new_ref.endswith("@2")
+                reports = [
+                    e["message"] for m in submitted[-1]["messages"][1:-1] if m["role"] == "user"
+                    for e in json.loads(m["content"])["historical_events"]
+                    if e.get("message", {}).get("primitive") == "REPORT"
+                ]
+                assert [m["references"] for m in reports] == [refs]
+                assert ctx["workbench"]["evaluations"][0]["target_ref"] == targets[0]
                 return [proposal(new_ref, refs)]
             if scenario == "stale":
                 n -= 1
@@ -444,7 +451,7 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
             ]
         raise AssertionError(feedback)
 
-    result, wires = await diagnose(store, monkeypatch, respond)
+    result, wires = await diagnose(store, monkeypatch, respond, submitted=submitted)
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         case = tx.get(CASE)
         log = tx.diagnosis_events(CASE)

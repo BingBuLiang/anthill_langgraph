@@ -43,12 +43,16 @@ def response(*actions):
     })
 
 
-def assert_native_history(body, actor, history):
+def assert_native_history(body, actor, history, deliveries=()):
     """Match each private assistant turn and its ordered results to the completed SQLite turns."""
     system, *native, user = body["messages"]
     assert (system["role"], user["role"]) == ("system", "user")
     assert not json.loads(user["content"])["workbench"].get("native_history")
-    for reply, actions in history:
+    for index, (reply, actions) in enumerate(history):
+        if deliveries and deliveries[index]:
+            item = native.pop(0)
+            assert item["role"] == "user"
+            assert json.loads(item["content"]) == {"historical_events": deliveries[index]}
         assert reply["role"] == "assistant" and native.pop(0) == reply
         for call, action in zip(reply["tool_calls"], actions, strict=True):
             tool = native.pop(0)

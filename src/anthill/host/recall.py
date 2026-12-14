@@ -7,15 +7,23 @@ from anthill.evidence.epochs import ContextEpochs
 from anthill.contracts.errors import PermissionDenied
 from anthill.agents.inspection import RecallTarget
 from anthill.evidence.observation_records import ObservationRecord
-from anthill.host.history import material_delivered
+from anthill.host.history import material_delivered, read
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.reasoning.graph import EpistemicState
 
 
-def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None):
+def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, message=None):
     """Project current actor-readable records; never replay native history or receipts."""
     target = selection.target
     ref = target.ref
+    if target.kind == "message":
+        if message is None or message(ref) is None:
+            raise PermissionDenied("RECALL_UNAVAILABLE")
+        if selection.cursor is not None:
+            raise PermissionDenied("RECALL_CURSOR_INVALID")
+        # Persist only the locator. Project the authorized message again at wire time.
+        return {"target": target.model_dump(mode="json"), "new_knowledge": False}
+
     case = tx.get(case_id)
     history = tx.history(case_id, actor)
     rows = []
@@ -37,12 +45,17 @@ def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None):
             put("observations", observation_card(row, epochs, has_capture=False))
 
     if target.kind == "interaction":
-        batch = [item for _, actions in history for item in actions if item["turn"] == ref]
-        if batch:
-            for item in batch:
-                safe = {key: item[key] for key in ("name", "ordinal", "outcome", "reason_code")
-                        if key in item}
-                put("interactions", {"turn": ref, **safe})
+        for delivery in read(tx, case_id, actor, kinds=("delivery",)):
+            if delivery["turn"] == ref:
+                for item in delivery["received"]:
+                    if "message_id" in item and message and message(item["message_id"]):
+                        put("interactions", {"turn": ref, "message_id": item["message_id"]})
+        for _, actions in history:
+            for item in actions:
+                if item["turn"] == ref:
+                    fields = ("turn", "name", "ordinal", "outcome", "reason_code",
+                              "message_id", "request_id")
+                    put("interactions", {key: item[key] for key in fields if key in item})
     elif target.kind == "observation":
         observation(ref)
     elif target.kind == "symptom":

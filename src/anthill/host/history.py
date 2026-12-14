@@ -4,6 +4,7 @@ from hashlib import sha256
 from json import dumps, loads
 
 from anthill.communication.messages import PARAMETERS
+from anthill.contracts.errors import PermissionDenied
 
 
 def material_delivered(tx, case_id, actor):
@@ -22,6 +23,21 @@ def material_delivered(tx, case_id, actor):
 def source_only_refs(pins, received):
     """Only annotate already visible citations. This confers no authority or receipt."""
     return [pin for pin in pins if pin.startswith(("ev:", "span:")) and pin not in received]
+
+
+def visible_message(message, resolve):
+    """Narrow the supplied pins without changing the message or expanding a receipt."""
+    pins = []
+    for ref in message["references"]:
+        try:
+            if resolve(ref) == ref:
+                pins.append(ref)
+        except PermissionDenied:
+            continue
+    visible = {**message, "references": pins}
+    if len(pins) < len(message["references"]):
+        visible["references_withheld"] = True
+    return visible
 
 
 def delivered_messages(tx, case_id, actor):
@@ -197,6 +213,9 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             if offset and call["function"]["name"] not in tools:
                 continue
             key, args = identify(call)
+            if key[0] == "request" and i < len(events) and events[i].get("request_id"):
+                # The accepted ID captures exact bindings and changes on reopening.
+                key = ("request", events[i]["request_id"])
             if key in stopped or offset and key not in latest:
                 continue
             if i >= len(events) or events[i]["name"] != key[0]:
@@ -241,7 +260,12 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                 reason="The same material is already visible. No new text or observation.",
             )
         elif name == "request" and status == "ACCEPTED":
-            notice.update(reason="Equivalent REQUEST accepted again as a separate request.")
+            notice.update(reason="Equivalent REQUEST accepted again.")
+            if event.get("reused"):
+                notice.update(
+                    request_id=event["request_id"], delivery_status=event["delivery_status"],
+                    reason="Reused the open REQUEST. No new message was queued.",
+                )
         elif code or status in {"REJECTED", "FAILED"} or result.get("status") in {
             "REJECTED", "FAILED", "READ_FAILED"
         }:
@@ -322,7 +346,7 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
     notices = {item["result_ref"] for item in context["workbench"].get("diagnostic_coverage", ())}
     if any(pin.startswith("result:") and pin not in notices for pin in materials):
         return False
-    receipts = set(confirmed)
+    receipts = [e["sequence"] for e in context["events"] if e["sequence"] in confirmed]
     tx.confirm(case_id, actor, turn, receipts)
     if selected:
         references = {
@@ -330,7 +354,7 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
             if e["sequence"] in receipts and "message" in e
         }
         tx.record(case_id, kind="delivery", turn=turn, actor=actor,
-                  confirmed=sorted(receipts), references=references)
+                  confirmed=receipts, references=references)
     if materials:
         raw = _confirmed_raw_spans(tx, case_id, context["workbench"], set(materials))
         tx.record(case_id, kind="material_delivered", actor=actor, turn=turn, refs=list(materials),
@@ -345,23 +369,31 @@ def record_reply(tx, case_id, actor, turn, message):
               outcome="ACTIONS" if message.get("tool_calls") else "NO_ACTION")
 
 
-def read(tx, case_id, actor):
+def read(tx, case_id, actor, *, kinds=None):
     """Read this role's ordered execution history, not a projection or a transferable grant."""
     inbox = dict(tx.confirmed(case_id, actor))
-    for sequence, event in tx.actor_events(case_id, actor):
+    for sequence, event in tx.actor_events(case_id, actor, kinds=kinds):
         item = dict(event, sequence=sequence)
         if event["kind"] == "response":
-            _, item["message"], _ = tx.turn(case_id, event["turn"])
+            _, item["message"], item["finished"] = tx.turn(case_id, event["turn"])
         elif event["kind"] == "action":
             _, reply, _ = tx.turn(case_id, event["turn"])
             item["call"] = reply["tool_calls"][event["ordinal"]]
         elif event["kind"] == "delivery":
             received = []
             for seq in event["confirmed"]:
-                notice = inbox[seq]
+                notice = inbox.get(seq)
+                if notice is None:
+                    continue
                 if "message_id" in notice:
                     msg = tx.message(case_id, notice["message_id"])
-                    msg["references"] = event["references"][str(seq)]
+                    if msg["receiver"] != actor:
+                        continue
+                    pins = event["references"].get(str(seq), ())
+                    shown = [ref for ref in pins if ref in msg["references"]]
+                    if len(shown) < len(msg["references"]):
+                        msg["references_withheld"] = True
+                    msg["references"] = shown
                     received.append(msg)
                 else:
                     received.append(notice)

@@ -345,8 +345,10 @@ def communication_tools() -> list[dict]:
             "To revise evaluations, basis or anchors, use propose_result and select the new ID."
         ),
         "request": (
-            "Ask another role to investigate. In a GDA-to-HVA verification REQUEST, each exact "
-            "Hypothesis or Claim version in references is a separate formal evaluation target. "
+            "Ask another role to investigate. An identical open REQUEST returns its existing ID "
+            "and delivery status without resending. In a GDA-to-HVA verification REQUEST, "
+            "each exact Hypothesis or Claim version in references is a separate formal "
+            "evaluation target. "
             "Mention background-only Claims in content, not references."
         ),
         "report": (

@@ -3,9 +3,11 @@
 from hashlib import sha256
 from json import dumps
 
-from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.contracts.errors import ContractViolation
 from anthill.evidence.epochs import current_epochs
-from anthill.host.history import delivered_requests, material_delivered, repetition_feedback, source_only_refs
+from anthill.host.history import (
+    delivered_requests, material_delivered, repetition_feedback, source_only_refs, visible_message,
+)
 
 
 def load_context(tx, case_id, actor, roles, authorize, resolve, project):
@@ -23,16 +25,7 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
             message = tx.message(case_id, event["message_id"])
             if not authorize(tx, case_id, actor, "receive", message["sender"]):
                 raise ContractViolation("POLICY_DENIED")
-            refs = message["references"]
-            message["references"] = []
-            for ref in refs:
-                try:
-                    if resolve(tx, case_id, actor, ref) == ref:
-                        message["references"].append(ref)
-                except PermissionDenied:
-                    continue
-            if len(message["references"]) < len(refs):
-                message["references_withheld"] = True
+            message = visible_message(message, lambda ref: resolve(tx, case_id, actor, ref))
             events.append({"sequence": sequence, "message": message})
         else:
             events.append({"sequence": sequence, "system": event})
@@ -47,6 +40,7 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
             cap for cap in roles.ids() if authorize(tx, case_id, actor, "discover", cap)
         ],
         "owner": owner,
+        "task": task.question,
         "readable_devices": sorted(task.readable_devices),
         "excluded_fault_targets": sorted(task.excluded_fault_targets),
         "fault_attribution_note": "Attribution exclusions do not prohibit authorized comparison reads.",
@@ -64,8 +58,6 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
                 indirect = source_only_refs(message["references"], received)
                 if indirect:
                     item["source_only_refs"] = indirect
-    if actor == owner:
-        context["task"] = task.question
     if source := context["workbench"].get("source_revision"):
         snapshot = (owner, task.revision, current_epochs(tx, case_id).model_dump())
         source["execution"] = sha256(dumps(snapshot).encode()).hexdigest()

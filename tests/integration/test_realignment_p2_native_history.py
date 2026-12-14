@@ -1,6 +1,6 @@
 """Persistent per-role history across repeated native provider IDs and explicit REPORTs."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 
 from test_interaction_c0_native_wire import assert_native_history, diagnose, response
 
@@ -62,16 +62,18 @@ async def test_actual_sdk_reuse_of_provider_ids_keeps_private_history_and_unique
     result, store, wires = await diagnose(tmp_path, monkeypatch, environment, scenario, provider)
     assert len(children) == 2 and "PRIVATE_REASONING" not in str(wires)
     with store.transaction(write=False) as tx:
-        seen = Counter()
+        deliveries = defaultdict(list)
         for body, ctx in wires:
             if "capability" not in ctx:
                 continue
             actor = ctx["instance_handle"]
-            prior = tx.history(result.case_id, actor)[:seen[actor]]
-            assert len(prior) == seen[actor]
-            assert_native_history(body, actor, prior)
-            seen[actor] += 1
-        assert seen == counts
+            prior = tx.history(result.case_id, actor)[:len(deliveries[actor])]
+            assert len(prior) == len(deliveries[actor])
+            assert_native_history(body, actor, prior, deliveries[actor])
+            deliveries[actor].append([
+                {k: v for k, v in item.items() if k != "sequence"} for item in ctx["events"]
+            ])
+        assert {role: len(rows) for role, rows in deliveries.items()} == counts
         assert not tx.relations(result.case_id)
         ledger = tx.budget(result.case_id)[1]
         assert ledger.used[BudgetResource.LLM_CALL] == len(wires)

@@ -6,9 +6,10 @@ from anthill.contracts.base import StrictModel
 
 
 class RecallTarget(StrictModel):
-    kind: Literal["cognition", "observation", "structure", "symptom", "interaction"]
+    kind: Literal["cognition", "observation", "structure", "symptom", "interaction", "message"]
     ref: Annotated[str, StringConstraints(min_length=1, max_length=400)] = Field(
-        description="For interaction use your own tool turn ID. Request and message IDs are not turns."
+        description="Use message for a sent or received message_id (including REQUEST IDs), "
+        "interaction for your own turn ID."
     )
 
 

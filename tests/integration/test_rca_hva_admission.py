@@ -31,10 +31,10 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
     subjects, reports, requests = [], [], []
     counts = Counter()
 
-    def request(target):
+    def request(target, content="Inspect just this candidate."):
         return "request", {
             "receiver": HVA,
-            "content": "Inspect just this candidate.",
+            "content": content,
             "references": [target],
         }
 
@@ -70,6 +70,9 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
                 return [request(subjects[0]), WAIT]
             if n == 3:
                 assert len(reports) == 1
+                if mode == "recipient_denied":
+                    # The first REQUEST remains open after INFORM.
+                    return [request(subjects[-1], "Check the other source."), WAIT]
                 return [request(subjects[-1]), WAIT]
             if n == 4:
                 assert len(reports) == 2

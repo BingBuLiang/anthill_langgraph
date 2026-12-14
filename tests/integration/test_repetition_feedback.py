@@ -139,7 +139,7 @@ def test_communication_failures_and_accepted_request_facts(tool):
     assert detect("FAILED")["tool"] == tool
     if tool == "request":
         assert detect("ACCEPTED")["count"] == 3
-        assert "separate request" in detect("ACCEPTED")["reason"]
+        assert "Equivalent REQUEST" in detect("ACCEPTED")["reason"]
     else:
         assert detect("ACCEPTED") is None
     assert detect("REJECTED", changed_error=True) is None
@@ -492,7 +492,7 @@ def test_new_evidence_for_requested_target_and_unchanged_topology_output():
     history = [exchange(t, "request", {"receiver": "verifier", "references": ["hyp:a@1"],
                                        "content": "Check this target."}) for t in "ab"]
     for _, [e] in history:
-        e.update(kind="action", actor="agent", ordinal=0, outcome="ACCEPTED", request_id=e["turn"])
+        e.update(kind="action", actor="agent", ordinal=0, outcome="ACCEPTED", request_id="r:same")
     for target, expected in (("hyp:a@1", None), ("hyp:b@1", 2)):
         change = dict(kind="read_attribution", actor="agent",
                       hypothesis_refs=[target], observation_id="obs:new")

@@ -30,7 +30,7 @@ Distinguish an observed anomaly from its causal contribution. Several confirmed 
 
 In a REQUEST from `diagnosis.general`, every distinct Hypothesis or Claim version in `references` is a required verification target. A background Claim mentioned only in `content` is not a target. Neither a mention nor a version reference delivers the underlying evidence.
 
-Call `evaluate_independently(request_id, evaluation)` separately for each target. Use the REQUEST's `message_id` from `events` matching the open ID in `inbound`, even when other requests name the same target. The `evaluation` object has five fields:
+Call `evaluate_independently(request_id, evaluation)` separately for each target. Match the open ID in `inbound` to the REQUEST's `message_id` in `events` or `historical_events`, even when other requests name the same target. You can also use `recall` with `target: {kind: "message", ref: request_id}`. The `evaluation` object has five fields:
 
 - `target_ref`: the exact versioned reference delivered in that REQUEST, never an inferred latest version.
 - `coverage`: `FULL_MECHANISM` or `PARTIAL`, describing what you evaluated, not task completion. Assess only the assigned coverage. For PARTIAL, state the specific proposition assessed.

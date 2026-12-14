@@ -18,7 +18,8 @@ from anthill.contracts.errors import ContractViolation, DomainError, PermissionD
 from anthill.evidence.capture import capture_within_projection
 from anthill.host.budget import reservation_key
 from anthill.host.history import (
-    delivered_messages, delivered_requests, material_delivered, raw_span_visible, source_only_refs,
+    delivered_messages, delivered_requests, material_delivered, raw_span_visible, read,
+    source_only_refs, visible_message,
 )
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.excerpts import EvidenceSpan
@@ -260,18 +261,68 @@ def runtime_hooks(
                          and "allowed_commands" in detail), None)
         return None
 
+    def historical_message(tx, case_id, actor, message):
+        if message["receiver"] == actor:
+            if not authorize(tx, case_id, actor, "receive", message["sender"]):
+                return None
+        elif message["sender"] != actor:
+            return None
+
+        def pin(ref):
+            # A citation can remain visible without delivery of the underlying evidence.
+            if ref.startswith(("ev:", "span:")):
+                return material(tx, case_id, ref)
+            return resolve(tx, case_id, actor, ref)
+
+        visible = visible_message(message, pin)
+        if any(ref.startswith(("ev:", "span:")) for ref in visible["references"]):
+            received = material_delivered(tx, case_id, actor)
+            if indirect := source_only_refs(visible["references"], received):
+                visible["source_only_refs"] = indirect
+        return visible
+
+    def recalled_message(tx, case_id, actor, ref):
+        for event in read(tx, case_id, actor, kinds=("sent", "closed", "delivery")):
+            for message in event.get("received", ()):
+                if message.get("message_id") == ref:
+                    return historical_message(tx, case_id, actor, message)
+            if event.get("message_id") == ref and event["message"]["sender"] == actor:
+                return historical_message(tx, case_id, actor, event["message"])
+        return None
+
+    def message_target(event):
+        if event["name"] == "recall" and "result" in event:
+            target = event["result"]["target"]
+            if target["kind"] == "message":
+                return target["ref"]
+        return None
+
     def native_history(tx, case_id, actor, history, structure, resident):
         from anthill.host.native_tools import tool_result
 
         messages, replayed, material_refs = [], {}, set()
-        for reply, events in history:
+        actions = {(e["turn"], e["ordinal"]): e for _, batch in history for e in batch}
+        for entry in read(tx, case_id, actor, kinds=("delivery", "response")):
+            if entry["kind"] == "delivery":
+                received = []
+                for item in entry["received"]:
+                    if "message_id" not in item:
+                        received.append({"system": item})
+                    elif visible := historical_message(tx, case_id, actor, item):
+                        received.append({"message": visible})
+                if received:
+                    content = dumps({"historical_events": received}, ensure_ascii=False)
+                    messages.append({"role": "user", "content": content})
+                continue
+            if not entry["finished"]:
+                continue
+            reply = entry["message"]
             calls = reply.get("tool_calls", ())
             if not calls and not reply.get("content"):
                 continue
             messages.append(reply)
-            by_ordinal = {event["ordinal"]: event for event in events}
             for ordinal, call in enumerate(calls):
-                event = by_ordinal.get(ordinal)
+                event = actions.get((entry["turn"], ordinal))
                 if event is None:
                     value = {"status": "HISTORICAL_OUTCOME_UNAVAILABLE"}
                 else:
@@ -294,6 +345,12 @@ def runtime_hooks(
                             except DomainError:
                                 safe = False
                     value = _project_feedback(event) if safe else {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
+                    if safe and (ref := message_target(event)):
+                        msg = recalled_message(tx, case_id, actor, ref)
+                        if msg is None:
+                            value = {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
+                        else:
+                            value = {**value, "result": {**value["result"], "messages": [msg]}}
                     if safe:
                         replayed[event["turn"], ordinal] = call["id"]
                         result = value.get("result")
@@ -392,7 +449,7 @@ def runtime_hooks(
             if call_id is None:
                 output["feedback"].append(event)
                 continue
-            if not workbench_enabled or cli_denial(event):
+            if not workbench_enabled or cli_denial(event) or message_target(event):
                 entry = {key: value for key, value in event.items() if key not in {"result", "detail"}}
             else:
                 entry = dict(event)
@@ -1175,6 +1232,7 @@ def runtime_hooks(
         _charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
         return actor_recall(
             tx, case_id, actor, selection, epochs=epochs,
+            message=lambda ref: recalled_message(tx, case_id, actor, ref),
             structure=lambda ref: recalled_structure(snapshot(tx, case_id)[3], ref),
         )
 
@@ -1234,7 +1292,8 @@ def runtime_hooks(
         )),
         ("recall", _tool(
             "recall", RecallEvidenceAction, recall,
-            "Revisit an authorized record. Interaction returns action summaries by turn ID, not REQUEST contents.",
+            "Use message with a sent or received message_id (including request_id), "
+            "or interaction with your own turn ID.",
         )),
         ("search_evidence", _tool(
             "search_evidence", SearchEvidenceAction, search_archive,

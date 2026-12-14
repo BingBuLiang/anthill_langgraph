@@ -187,7 +187,7 @@ async def test_t01_t04_t05_same_worker_three_requests_one_persistent_history(sto
     async def respond(ctx, n, wire):
         if ctx["capability"] == "origin":
             if n == 1:
-                return [ask(), ask(), WAIT]
+                return [ask(), ask(content="Check a separate record."), WAIT]
             return [ask(), WAIT] if n == 2 else [WAIT]
         if n == 1:
             first, second = inbound(ctx)
@@ -520,7 +520,7 @@ async def test_t15_uncertain_wire_replays_only_unconfirmed_input(store):
 
     async def respond(ctx, n, wire):
         if ctx["capability"] == "origin":
-            return [ask(), ask(), WAIT] if n == 1 else [WAIT]
+            return [ask(), ask(content="Check a separate record."), WAIT] if n == 1 else [WAIT]
         return [WAIT] if n == 1 else [*(report(ref) for ref in ctx["inbound"]), WAIT]
 
     _, wires = await run(store, respond, confirmation=confirm)
@@ -756,7 +756,7 @@ async def test_t05_t06_t16_unconfirmed_then_duplicate_and_late_report(store):
 
     async def respond(ctx, n, wire):
         if ctx["capability"] == "origin":
-            return [ask(), ask(), WAIT] if n == 1 else [WAIT]
+            return [ask(), ask(content="Check a separate record."), WAIT] if n == 1 else [WAIT]
         if n == 1:
             completed.append(ctx["inbound"][0])
             return [report(completed[0]), WAIT]
@@ -793,7 +793,7 @@ async def test_t16_t37_failure_receipts_and_report_survive_restart(
     async def respond(ctx, n, wire):
         role_id = ctx["capability"]
         if role_id == "origin" and n == 1:
-            return [inform("review"), ask(), ask(), ask("peer"), WAIT]
+            return [inform("review"), ask(), ask(content="Check other."), ask("peer"), WAIT]
         if role_id == "review" and n == 1:
             return [ask(), WAIT]
         if role_id == "worker":
@@ -985,7 +985,7 @@ async def test_t35_only_caller_can_cancel_and_first_terminal_wins(store, report_
         actor = ctx["capability"]
         if actor == "origin":
             if n == 1:
-                return [ask(), ask(), handoff("relay")]
+                return [ask(), ask(content="Check a separate record."), handoff("relay")]
             if n == 2:
                 assert ctx["owner"] == "relay"
                 assert ctx["outbound"] == ids[int(report_first):]
@@ -1053,7 +1053,7 @@ async def test_t37_direct_failures_and_cancellations_only_then_reject_done_after
             assert len(ctx["inbound"]) == 3
             return [ask("review"), inform("worker", "Not confirmed."), WAIT]
         assert len(ctx["inbound"]) == 2
-        return [ask("peer"), ask("peer")] if n == 1 else None
+        return [ask("peer"), ask("peer", "Check a separate record.")] if n == 1 else None
 
     enqueue, cleanup = DomainTransaction.enqueue, loop.drain_cleanup
 

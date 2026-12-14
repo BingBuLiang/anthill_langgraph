@@ -711,15 +711,18 @@ class DomainTransaction:
         return row["actor"], loads(row["reply"]) if row["reply"] else None, bool(row["finished"])
 
     def history(self, case_id: str, actor: str) -> list[tuple[dict, list[dict]]]:
+        """Completed tool exchanges. Independent delivery events live in the actor journal."""
         return [(loads(r["reply"]), self.actions(case_id, r["turn"])) for r in self._db.execute(
             """SELECT turn, reply FROM model_turns WHERE case_id=? AND actor=?
                AND reply IS NOT NULL AND finished=1 ORDER BY rowid""", (case_id, actor),
         )]
 
-    def actor_events(self, case_id: str, actor: str):
+    def actor_events(self, case_id: str, actor: str, *, kinds=None):
         rows = self._db.execute(
             """SELECT sequence, payload FROM diagnosis_events WHERE case_id=?
-               AND json_extract(payload,'$.actor')=? ORDER BY sequence""", (case_id, actor),
+               AND json_extract(payload,'$.actor')=?
+               AND (? OR json_extract(payload,'$.kind') IN (SELECT value FROM json_each(?)))
+               ORDER BY sequence""", (case_id, actor, kinds is None, dumps(kinds)),
         )
         for row in rows:
             yield row["sequence"], loads(row["payload"])

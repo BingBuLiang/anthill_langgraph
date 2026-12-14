@@ -24,8 +24,11 @@ async def test_two_delegations_in_one_case_revision_use_one_history(tmp_path, mo
                     if n == 1 else [WAIT])
         if actor == HVA:
             if n == 1:
-                return [("request", {"receiver": SCOPING, "content": "Inspect the record."}),
-                        ("request", {"receiver": SCOPING, "content": "Inspect the record."}), WAIT]
+                return [
+                    ("request", {"receiver": SCOPING, "content": "Inspect the record."}),
+                    ("request", {"receiver": SCOPING, "content": "Inspect the second record."}),
+                    WAIT,
+                ]
             reports = [e for e in ctx["events"]
                        if e.get("message", {}).get("primitive") == "REPORT"]
             if ctx["outbound"] or not reports:

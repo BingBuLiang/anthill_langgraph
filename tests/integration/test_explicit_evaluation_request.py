@@ -58,11 +58,14 @@ async def test_same_target_reviews_bind_and_close_only_the_named_request(tmp_pat
                         "request",
                         {
                             "receiver": HVA,
-                            "content": "Review the exact mechanism.",
+                            "content": content,
                             "references": [target],
                         },
                     )
-                ] * 2 + [WAIT]
+                    for content in (
+                        "Review the exact mechanism.", "Check alternative explanations.",
+                    )
+                ] + [WAIT]
             if n == 3:
                 # Both reports may arrive in the same invocation. Only R1's
                 # delivered evaluation is adopted in the Result.

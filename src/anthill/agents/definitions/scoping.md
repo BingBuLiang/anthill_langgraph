@@ -28,7 +28,7 @@ When available, use the separate `list_commands` tool with one `device` to see p
 
 ## Native Context
 
-Use `readable_devices` for device visibility and `excluded_fault_targets` for attribution exclusions. The latter does not forbid authorized comparison reads, and being listed as readable does not authorize every operation or selector. The Case owner receives the main question in `task`; for a delegated question, use the relevant REQUEST in `events` and its ID in `inbound`. With Workbench off, tool results and restored text appear in standard `tool` messages. Current `workbench.feedback` entries may only index those messages by `native_tool_call_id` and give action status. Do not assume a materials list, evidence summary, or raw-window collection exists. References marked `source_only_refs` identify provenance. Obtain the authorized text before citing it directly.
+Use `readable_devices` for device visibility and `excluded_fault_targets` for attribution exclusions. The latter does not forbid authorized comparison reads, and being listed as readable does not authorize every operation or selector. All roles receive the public question in `task`. Match an open ID in `inbound` to the REQUEST in `events` or `historical_events`, or use `recall` with `target: {kind: "message", ref: request_id}`. With Workbench off, tool results and restored text appear in standard `tool` messages. Current `workbench.feedback` entries may only index those messages by `native_tool_call_id` and give action status. Do not assume a materials list, evidence summary, or raw-window collection exists. References marked `source_only_refs` identify provenance. Obtain the authorized text before citing it directly.
 
 ## Communication and Handoff
 
