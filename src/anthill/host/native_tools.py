@@ -293,12 +293,13 @@ def _communication_options(capability):
     }
 
 
-def communication_tools(*, capability=None, bindings=None) -> list[dict]:
+def communication_tools(*, capability=None, bindings=None, report_assignments=None) -> list[dict]:
     tools = []
     for name in ACTIONS:
         exposed_name = "cancel_request" if name == "cancel" else name
         schema = (FinishProposal.model_json_schema() if name == "finish"
-                  else action_schema(name, **_communication_options(capability)))
+                  else action_schema(name, report_assignments=report_assignments,
+                                     **_communication_options(capability)))
         if name == "request" and capability == GENERAL:
             schema["required"].remove("receiver")
             schema["anyOf"] = [{"required": ["receiver"]}, {
@@ -366,7 +367,13 @@ def native_action(call: dict, tools, *, capability=None, bindings=None) -> tuple
     except ValidationError as error:
         schema = (FinishProposal.model_json_schema() if name == "finish"
                   else action_schema("cancel" if name == "cancel_request" else name,
-                                     **_communication_options(capability)))
+                                     report_assignments=None, **_communication_options(capability)))
+        if name == "report" and "reviews" in arguments and "then" in schema:
+            # Use only the selected branch for allowed fields. Keep the conditional
+            # vocabulary so redaction can still point at content and references.
+            for field, allowed in schema["then"]["properties"].items():
+                if allowed is False:
+                    del schema["properties"][field]
         raise ModelCallFailed(
             "INVALID_ACTION", code="INVALID_ACTION", stage="TOOL_ARGUMENT_VALIDATION",
             detail=validation_detail(error, schema, redact_unknown=True),

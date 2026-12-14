@@ -165,8 +165,9 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         for name, direction in (("report", "inbound"), ("cancel_request", "outbound")):
             if len(context[direction]) == 1:
                 bindings[name] = context[direction][0]
+        assigned = {rid: tx.message(case_id, rid).get("targets", ()) for rid in context["inbound"]}
         if "report" in bindings:
-            targets = tx.message(case_id, bindings["report"]).get("targets", ())
+            targets = assigned[bindings["report"]]
             if len(targets) == 1 and resolve(tx, case_id, actor, targets[0]) == targets[0]:
                 bindings["target"] = targets[0]
         hidden = set()
@@ -198,7 +199,10 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
     confirmed = materials = ()
     error = None
     try:
-        menu = communication_tools(capability=context["capability"], bindings=bindings)
+        menu = communication_tools(
+            capability=context["capability"], bindings=bindings,
+            report_assignments={rid: bool(targets) for rid, targets in assigned.items()},
+        )
         if handoff:
             menu = [item for item in menu if item["function"]["name"] == "handoff"]
         else:

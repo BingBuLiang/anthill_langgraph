@@ -112,18 +112,23 @@ def _models(name: str, allow_targets: bool, allow_reviews: bool):
     return model, None
 
 
-def action_schema(name: str, *, allow_targets: bool, allow_reviews: bool) -> dict:
+def action_schema(
+    name: str, *, allow_targets: bool, allow_reviews: bool,
+    report_assignments: dict[str, bool] | None = None,
+) -> dict:
     model, formal = _models(name, allow_targets, allow_reviews)
     schema = model.model_json_schema()
-    if formal is None:
+    if formal is None or (report_assignments and not any(report_assignments.values())):
         return schema
 
     # Keep one object-shaped REPORT tool. With reviews present only the formal
     # fields are legal, including the existing bound on its request ID.
     alternative = formal.model_json_schema()
     fields = alternative["properties"]
+    fields["reviews"]["items"] = alternative.pop("$defs")[formal.Review.__name__]
+    if report_assignments and all(report_assignments.values()):
+        return alternative
     reviews = fields.pop("reviews")
-    reviews["items"] = alternative["$defs"][formal.Review.__name__]
     schema["description"] += " " + alternative["description"]
     schema["properties"]["reviews"] = reviews
     schema["if"] = {"required": ["reviews"]}
@@ -133,6 +138,10 @@ def action_schema(name: str, *, allow_targets: bool, allow_reviews: bool) -> dic
         | {key: False for key in model.model_fields if key not in formal.model_fields},
     }
     schema["else"] = {"required": schema["required"]}
+    if report_assignments:  # A genuinely mixed inbox needs both shapes, with explicit IDs.
+        fields["request_id"]["enum"] = [r for r, formal in report_assignments.items() if formal]
+        ordinary = [r for r, formal in report_assignments.items() if not formal]
+        schema["else"]["properties"] = {"request_id": {"enum": ordinary}}
     schema["required"] = [key for key in schema["required"] if key in alternative["required"]]
     return schema
 
