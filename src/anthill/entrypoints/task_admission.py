@@ -3,16 +3,15 @@
 from asyncio import timeout
 from time import time
 
+from anthill.agents.models import StructuredModel
 from anthill.agents.scoping.gaps import detect_gaps
 from anthill.agents.scoping.merge import propose_task_interpretation
+from anthill.case.records import UserTaskConstraints
 from anthill.entrypoints.input import StartDiagnosisCommand, checked_interpretation
 from anthill.entrypoints.interpretation import TaskInterpretation, TaskInterpretationDraft
-from anthill.host.budget import BudgetLedger
+from anthill.host.budget import BudgetLedger, BudgetResource
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
 from anthill.host.policy import EffectivePolicy, HostPolicy, default_read_policy, resolve_policy
-from anthill.host.resources import BudgetResource
-from anthill.host.structured import StructuredModel
-from anthill.host.task_constraints import UserTaskConstraints
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.network.environment import ConnectedNetwork
 
@@ -28,22 +27,7 @@ async def interpret_request(
     budget: BudgetLedger | None = None,
     deadline: float | None = None,
 ) -> tuple[EffectivePolicy, TaskInterpretation, list[str], tuple[str, ...]]:
-    r"""在确定性 draft 之上核定授权，必要时用 Scoping Agent 补齐调查线索。
-
-    `draft` 由调用方先算好传入：它是纯函数，必须在连接实验之前完成，
-    这样“问题本身无法解释”的失败不会以“先连了一次设备”为前提。
-
-    **为什么先核定再问 Agent**
-
-    Agent 需要知道“现在能读哪些设备”才能给出有意义的候选。
-    访问策略以确定性解析的用户约束和 Host 策略为准。
-
-    **未解析的用户限制必须澄清**
-
-    检测到未解析的限制时，候选和原文引用不足以证明每条限制均已正确处理，
-    因此必须阻断并要求澄清。其他非阻塞缺口可写入 notes 后继续。
-
-    """
+    """在确定性 draft 之上核定授权，必要时用 Scoping Agent 补齐调查线索。"""
     # 先按确定性解释核定一次策略：Agent 需要知道当前能读哪些设备。
     baseline = host_policy or default_read_policy(
         deployed_devices=session.directory.devices,

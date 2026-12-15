@@ -1,12 +1,19 @@
 """Apply independent edits to a copy of the current topology."""
 
-from anthill.topology.pool import AddEdge, RetractEdge, ReviseEdge
+from uuid import uuid4
+
+from anthill.evidence.anchors import observation_citation
+from anthill.host.budget import BudgetResource, charge, reserve_tool
+from anthill.host.history import material_delivered
+from anthill.host.policy import require_current_basis
+from anthill.topology.pool import AddEdge, Query, RetractEdge, ReviseEdge
 from anthill.topology.proposals import (
     CorrectTopology,
     RecordTopology,
     compile_correct_topology,
     compile_record_topology,
 )
+from anthill.topology.query import inspect_topology, source_lookup
 from anthill.topology.versions import topology_version
 
 
@@ -108,3 +115,43 @@ def apply_topology(original, action: RecordTopology | CorrectTopology, *, visibl
     if disclosed:
         feedback["_selection_version"] = topology_version(visible_graph(graph).citation_basis())
     return (graph if nodes or relations else None), feedback
+
+
+TOPOLOGY_WRITE_EVENTS = frozenset({"record_topology", "correct_topology", "assert_structure"})
+
+
+def structure_changed(result):
+    rows = result.get("_operations", result.get("operations", ()))
+    return any(row.get("ok") and row.get("changed") for row in rows)
+
+
+def query_structure(tx, case_id, actor, query: Query, *, snapshot):
+    selection = snapshot(tx, case_id)[1]
+    charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
+    return {**inspect_topology(selection, query),
+            "_selection_version": topology_version(selection.citation_basis())}
+
+
+def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology, *, epochs, allow_model_raw_output):
+    require_current_basis(tx, case_id, actor, topology_chain=True)
+    case = tx.get(case_id)
+    authority = material_delivered(tx, case_id, actor)
+    delivered_ids = {pin.partition("@")[0] for pin in authority}
+    original = tx.topology(case_id)
+    lookup, visible_graph = source_lookup(
+        tx, case, epochs, allow_model_raw_output,
+        lambda size: reserve_tool(tx, case_id, {BudgetResource.ARCHIVE_SCAN_BYTES: size},
+                              f"structural:{uuid4().hex}", settle=True),
+    )
+
+    def source(ref):
+        if ref.startswith("O"):
+            pin = observation_citation(tx, case_id, ref, authority, lookup)
+        else:
+            pin = lookup(ref) if ref.partition("@")[0] in delivered_ids else None
+        return pin if pin in authority else None
+
+    graph, feedback = apply_topology(original, action, visible_graph=visible_graph, source=source)
+    if graph is not None:
+        tx.replace_topology(original, graph)
+    return feedback

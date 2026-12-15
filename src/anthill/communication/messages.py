@@ -6,6 +6,10 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from anthill.contracts.base import ProposalText, StrictModel
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.contracts.references import canonical_ref
+from anthill.host.history import delivered_messages, material_delivered
+from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.result_proposals import Finish
 
 _ReportRef = Annotated[ProposalText, Field(max_length=400)]
@@ -228,3 +232,123 @@ def send_message(tx, case_id: str, actor: str, name: str, target: str, body: str
         return {"request_id": identity, "request_status": "OPEN", "reused": False,
                 "delivery_status": "PENDING"}
     return {"message_id": identity}
+
+
+def visible_message(message, resolve, *, citation=None):
+    """Narrow the supplied pins without changing the message or expanding a receipt."""
+    visible = dict(message)
+    for field in ("references", "targets"):
+        if field not in message:
+            continue
+        pins = []
+        for ref in message[field]:
+            try:
+                if resolve(ref) == ref:
+                    pins.append(ref)
+            except PermissionDenied:
+                continue
+        visible[field] = pins
+        if len(pins) < len(message[field]):
+            visible[field + "_withheld"] = True
+    if visible.get("references_withheld") or visible.get("targets_withheld"):
+        # Free text cannot be partitioned safely by citation. Withhold the affected body.
+        visible.pop("content", None)
+        visible.pop("reason", None)
+        visible["body_withheld"] = True
+    if "reviews" in message:
+        visible["reviews"] = [visible_message(item, citation or resolve) for item in message["reviews"]]
+    return visible
+
+
+def delivered_requests(tx, case_id, actor):
+    return {
+        event["message_id"] for _, event in tx.confirmed(case_id, actor)
+        if "message_id" in event and tx.message(case_id, event["message_id"])["primitive"] == "REQUEST"
+    }
+
+
+VERIFIER = "diagnosis.verifier"
+GENERAL = "diagnosis.general"
+
+
+def request_targets(tx, case_id, actor, receiver, targets):
+    """Only previously delivered, current versions may be assigned for verification."""
+    if not targets:
+        return []
+    if actor != GENERAL or receiver != VERIFIER:
+        raise ContractViolation("REQUEST_TARGET_ROLE_DENIED")
+    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    delivered = material_delivered(tx, case_id, actor)
+    for ref in targets:
+        key = canonical_ref(ref)
+        subject = state.hypothesis(key) or state.claims.get(key)
+        if not subject or ref != f"{key}@{subject.version}" or ref not in delivered:
+            raise ContractViolation("REQUEST_TARGET_UNAVAILABLE")
+    return list(dict.fromkeys(targets))
+
+
+def formal_request(tx, case_id, inbound):
+    """Use original immutable parties and versioned targets, not free text."""
+    if inbound is None:
+        return None
+    message = tx.message(case_id, inbound)
+    parties = tx.instances(case_id)
+    targets = tuple(message.get("targets", ()))
+    if (
+        message["primitive"] != "REQUEST"
+        or not targets
+        or parties[message["sender"]]["capability"] != GENERAL
+        or parties[message["receiver"]]["capability"] != VERIFIER
+    ):
+        return None
+    if not any(
+        event["kind"] == "action"
+        and event["name"] == "request"
+        and event["outcome"] == "ACCEPTED"
+        and event["actor"] == message["sender"]
+        and event.get("request_id") == inbound
+        for event in tx.diagnosis_events(case_id)
+    ):
+        raise ContractViolation("REPORT_REQUEST_PROVENANCE")
+    return message, targets
+
+
+def assigned_targets(tx, case_id, actor):
+    """Only the targets confirmed on each open request can authorize its associations."""
+    if actor != VERIFIER:
+        return set()
+    open_requests = tx.relations(case_id)
+    return {
+        pin for rid, shown in delivered_messages(tx, case_id, actor)
+        if rid in open_requests and open_requests[rid][1] == actor
+        and (request := formal_request(tx, case_id, rid))
+        for pin in request[1] if pin in shown
+    }
+
+
+def formal_reports(tx, case_id):
+    """Only an accepted reply closing its original request is authoritative."""
+    events = tx.diagnosis_events(case_id)
+    accepted = {
+        (e.get("message_id"), e.get("request_id"), e["actor"])
+        for e in events if e["kind"] == "action" and e["name"] == "report" and e["outcome"] == "ACCEPTED"
+    }
+    for e in events:
+        if e["kind"] != "closed" or e["outcome"] != "REPORTED":
+            continue
+        mid, rid, sender = e["message_id"], e["request_id"], e["actor"]
+        if (mid, rid, sender) not in accepted or sender != VERIFIER:
+            continue
+        msg = tx.message(case_id, mid, include_basis=True)
+        if "reviews" not in msg:
+            continue
+        context = formal_request(tx, case_id, rid)
+        if not context:
+            continue
+        request, targets = context
+        if (msg["primitive"] == "REPORT" and msg["request_id"] == rid
+                and msg["sender"] == sender == request["receiver"]
+                and msg["receiver"] == request["sender"] != sender
+                and len(msg["reviews"]) == len(set(targets))
+                and {r["target_ref"] for r in msg["reviews"]} == set(targets)):
+            yield msg

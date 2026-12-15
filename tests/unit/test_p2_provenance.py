@@ -11,7 +11,7 @@ from anthill.evidence.observations import (
     ObservationRecord,
     ObservationStatus,
 )
-from anthill.host.permissions import ReadPermissionPolicy
+from anthill.host.policy import ReadPermissionPolicy
 from anthill.network.adapters.fake import FakeReadGateway
 from anthill.network.cli_policy import FRR_READ_POLICY
 from anthill.network.gateway import GatekeepingReadGateway

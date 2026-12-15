@@ -7,7 +7,7 @@ from test_p2_material_visibility import READ, Replay
 from test_runtime_evaluation import WAIT
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.host.resources import BudgetResource
+from anthill.host.budget import BudgetResource
 
 ROLE = "diagnosis.scoping"
 

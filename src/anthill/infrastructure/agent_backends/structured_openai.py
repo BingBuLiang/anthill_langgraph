@@ -14,7 +14,8 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.context.capacity import MAX_INPUT_BYTES, check_wire_size, output_budget
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.exceptions import AgentBackendUnavailable, ModelCallFailed
-from anthill.host.native_tools import compact_schema, native_actions
+from anthill.host.tools import native_actions
+from anthill.host.validation import compact_schema
 from anthill.infrastructure.agent_backends.model_debug import (
     LocalModelDebugArchive,
     _invalid_constant,

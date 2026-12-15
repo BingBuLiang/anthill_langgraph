@@ -11,11 +11,11 @@ from anthill.case.records import (
     DiagnosisGoal,
     OutputSpec,
     Symptom,
+    UserTaskConstraints,
 )
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation
 from anthill.ctbench.output import _closed_reason_set, scoring_fields
-from anthill.host.task_constraints import UserTaskConstraints, _merge_cli_exclusions
 from anthill.knowledge import protocol_acronyms
 
 # 确定性解释“识别到了要求，却没能提取出对象”的说明前缀。
@@ -573,4 +573,19 @@ def _constraints(
             excluded_fault_targets=frozenset(excluded),
         ),
         NOTE_CONSTRAINT_WITHOUT_OBJECT if unresolved_cue else NOTE_AMBIGUOUS_CONSTRAINT if ambiguous else None,
+    )
+
+
+def _merge_cli_exclusions(
+    current: UserTaskConstraints, devices: Iterable[str]
+) -> UserTaskConstraints:
+    r"""把命令行排除项并入已有的 $\hat\pi_u$（两个解释结果共用）。"""
+    extra = frozenset(device.strip() for device in devices if device.strip())
+    if not extra:
+        return current
+    return UserTaskConstraints(
+        requested_devices=current.requested_devices,
+        denied_read_devices=current.denied_read_devices,
+        excluded_fault_targets=current.excluded_fault_targets | extra,
+        denied_operations=current.denied_operations,
     )

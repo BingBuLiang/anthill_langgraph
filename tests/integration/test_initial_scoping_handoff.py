@@ -5,7 +5,7 @@ import pytest
 from test_p30_nested_resource_budget import READ, SCOPE, ReadEnvironment
 from test_runtime_evaluation import CASE, WAIT, diagnose, feedback_from_wire
 
-from anthill.host.resources import BudgetResource as Budget
+from anthill.host.budget import BudgetResource as Budget
 from anthill.network.reads import READ_CLI
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore

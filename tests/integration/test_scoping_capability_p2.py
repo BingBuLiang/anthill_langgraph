@@ -2,7 +2,7 @@
 
 from test_runtime_evaluation import CASE, diagnose
 
-from anthill.host.resources import BudgetResource
+from anthill.host.budget import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 SCOPING = "diagnosis.scoping"

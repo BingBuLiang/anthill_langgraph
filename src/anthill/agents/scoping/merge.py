@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from pydantic import Field
 
 from anthill.agents.scoping.gaps import InterpretationGap
-from anthill.case.records import DiagnosisGoal, OutputSpec, Symptom
+from anthill.case.records import DiagnosisGoal, OutputSpec, Symptom, UserTaskConstraints
 from anthill.contracts.base import StrictModel
 from anthill.entrypoints.interpretation import (
     TaskInterpretation,
@@ -15,10 +15,9 @@ from anthill.entrypoints.interpretation import (
     TaskInterpretationError,
     object_hints,
 )
-from anthill.host.task_constraints import UserTaskConstraints
 
 if TYPE_CHECKING:
-    from anthill.host.structured import StructuredModel
+    from anthill.agents.models import StructuredModel
 
 
 class TaskInterpretationProposal(StrictModel):

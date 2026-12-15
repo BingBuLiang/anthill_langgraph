@@ -7,7 +7,7 @@ import pytest
 from anthill.case.records import DiagnosisGoal, TaskContract
 from anthill.contracts.errors import PermissionDenied
 from anthill.evidence.observations import InMemoryObservationStore, ObservationStatus
-from anthill.host.permissions import ReadPermissionPolicy
+from anthill.host.policy import ReadPermissionPolicy
 from anthill.network.adapters.fake import FakeReadGateway
 from anthill.network.cli_policy import FRR_READ_POLICY
 from anthill.network.errors import UnsupportedRead

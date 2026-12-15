@@ -4,6 +4,9 @@ import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass
+from typing import Protocol
+
+from pydantic import BaseModel
 
 from anthill.contracts.errors import DomainError
 
@@ -52,3 +55,16 @@ class AgentBlueprint:
         """Identify the effective role configuration, including prompt contents."""
         serialized = json.dumps(asdict(self), sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+class StructuredModel(Protocol):
+    @property
+    def token_bound(self) -> int | None: ...
+
+    async def invoke(
+        self, definition: AgentBlueprint, context: dict, tools: list[dict], bound: int,
+    ) -> tuple[dict, str, int | None, tuple[int, ...], tuple[str, ...]]: ...
+
+    async def invoke_proposal[T: BaseModel](
+        self, role: str, instructions: str, context: dict, schema: type[T], *, max_tokens: int,
+    ) -> tuple[T | None, int | None]: ...

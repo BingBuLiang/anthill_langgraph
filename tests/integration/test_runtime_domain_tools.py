@@ -10,13 +10,13 @@ import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.host.epochs import ContextEpochs
-from anthill.host.resources import BudgetResource
+from anthill.evidence.observations import ContextEpochs
+from anthill.host.budget import BudgetResource
 from anthill.network.reads import ReadRequest
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.executor import runtime_hooks, validate_runtime_input
 from anthill.host.loop import run_case
-from anthill.host.permissions import ReadPermissionPolicy
+from anthill.host.policy import ReadPermissionPolicy
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore

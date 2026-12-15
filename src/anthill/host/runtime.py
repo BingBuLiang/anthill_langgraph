@@ -3,20 +3,17 @@
 from functools import partial
 from time import time
 
-from anthill.case.records import CaseStatus
-from anthill.contracts.errors import ContractViolation
-from anthill.host import budget as resources
-from anthill.host.cognition import recover_cognition
+from anthill.case.records import CaseStatus, UserTaskConstraints
+from anthill.context.topology import topology_snapshot
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.budget import CASE_MODEL_CALL_LIMIT, BudgetResource, diagnosis_budget
 from anthill.host.dispatch import start
-from anthill.host.executor import runtime_hooks, topology_snapshot, validate_runtime_input
+from anthill.host.executor import runtime_hooks, validate_runtime_input
 from anthill.host.loop import recover_terminal, run_case
-from anthill.host.permissions import ReadPermissionPolicy
-from anthill.host.policy import default_read_policy, resolve_policy
-from anthill.host.resources import BudgetResource
+from anthill.host.policy import ReadPermissionPolicy, default_read_policy, resolve_policy
 from anthill.host.results import admit_finish
-from anthill.host.structured import CASE_MODEL_CALL_LIMIT
-from anthill.host.task_constraints import UserTaskConstraints
 from anthill.infrastructure.storage.diagnosis import persist_initial
+from anthill.reasoning.tools import recover_cognition
 
 
 async def run_diagnosis(
@@ -66,7 +63,7 @@ def execution_limits(model, seconds, inbox_capacity, quotas):
     limits = {"deadline": time() + seconds, "token_bound": bound}
     if inbox_capacity is not None:
         limits["inbox_capacity"] = inbox_capacity
-    budget = resources.diagnosis_budget(
+    budget = diagnosis_budget(
         {BudgetResource.LLM_TOKEN: None, **quotas}, model_calls=CASE_MODEL_CALL_LIMIT,
     )
     return limits, budget
@@ -89,7 +86,6 @@ def recovery_state(store, case_id, execute):
 
 
 def check_recovery(task, policy, model, limits, devices):
-    from anthill.contracts.errors import PermissionDenied
 
     try:
         current = resolve_policy(

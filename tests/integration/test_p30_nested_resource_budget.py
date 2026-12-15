@@ -6,7 +6,7 @@ import pytest
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, OfflineEnvironment, diagnose
 
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.host.resources import BudgetResource as Budget
+from anthill.host.budget import BudgetResource as Budget
 from anthill.host.exceptions import BudgetExceeded
 from anthill.contracts.errors import ContractViolation
 from anthill.host.budget import BudgetLedger

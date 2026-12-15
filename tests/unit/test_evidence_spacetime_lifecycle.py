@@ -7,7 +7,7 @@ from tests.archive_fixture import archive_case
 from pydantic import ValidationError
 
 from anthill.evidence.observations import ObservationRecord
-from anthill.host.epochs import ContextEpochs
+from anthill.evidence.observations import ContextEpochs
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 

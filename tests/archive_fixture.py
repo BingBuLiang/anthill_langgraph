@@ -8,7 +8,7 @@ from uuid import uuid4
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.contracts.errors import DomainError
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.host.epochs import ContextEpochs
+from anthill.evidence.observations import ContextEpochs
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.host.dispatch import complete_external, dispatch, start

@@ -6,7 +6,7 @@ import pytest
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose
 from test_runtime_p2a import ABSTAIN
 
-from anthill.host.resources import BudgetResource
+from anthill.host.budget import BudgetResource
 from anthill.case.records import CaseStatus
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 

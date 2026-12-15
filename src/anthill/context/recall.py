@@ -6,12 +6,12 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints
 
+from anthill.context.history import read
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import PermissionDenied
-from anthill.evidence.observations import ObservationRecord
-from anthill.host.epochs import ContextEpochs
-from anthill.host.history import material_delivered, read
-from anthill.host.permissions import ReadPermissionPolicy
+from anthill.evidence.observations import ContextEpochs, ObservationRecord
+from anthill.host.history import material_delivered
+from anthill.host.policy import ReadPermissionPolicy
 from anthill.reasoning.graph import EpistemicState
 
 
@@ -20,21 +20,6 @@ class RecallTarget(StrictModel):
     ref: Annotated[str, StringConstraints(min_length=1, max_length=400)] = Field(
         description="Use message for a sent or received message_id (including REQUEST IDs), "
         "interaction for your own turn ID."
-    )
-
-
-class RecallContext(StrictModel):
-    """Recall an authorized message, interaction, symptom, observation metadata, topology or
-    judgment. Follow next_cursor for more. Unavailable references grant no access."""
-
-    ref: Annotated[str, StringConstraints(min_length=1, max_length=400)] = Field(
-        description=(
-            "Message or request ID, own turn ID, symptom ID, observation ID or exact delivered "
-            "version of a claim, hypothesis or topology item."
-        ),
-    )
-    cursor: Annotated[str, StringConstraints(min_length=32, max_length=32)] | None = Field(
-        None, description="Use next_cursor from the previous page for the same ref.",
     )
 
 

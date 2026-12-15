@@ -11,11 +11,11 @@ import pytest
 from test_interaction_history_completion import copy_history_fixture
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.host.epochs import current_epochs
+from anthill.case.records import current_epochs
 from anthill.host.dispatch import dispatch
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import confirm_delivery, record_reply
-from anthill.host.report_authority import formal_request
+from anthill.communication.messages import formal_request
 from anthill.host.history import delivered_messages
 from anthill.context.projection import load_context
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore

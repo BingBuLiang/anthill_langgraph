@@ -5,7 +5,7 @@ from collections import Counter
 import pytest
 from test_runtime_evaluation import CASE, GDA, WAIT, OfflineEnvironment, diagnose
 
-from anthill.host.resources import BudgetResource
+from anthill.host.budget import BudgetResource
 from anthill.case.records import CaseStatus
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore

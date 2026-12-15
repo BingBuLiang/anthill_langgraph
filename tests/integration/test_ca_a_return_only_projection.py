@@ -3,7 +3,7 @@
 from collections import Counter
 from datetime import UTC, datetime
 
-from anthill.host.resources import BudgetResource
+from anthill.host.budget import BudgetResource
 from anthill.case.records import CaseStatus
 from anthill.network.reads import ReadRequest
 from anthill.evidence.observations import ObservationRecord, RawOutputRef

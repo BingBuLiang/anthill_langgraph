@@ -7,7 +7,7 @@ from test_runtime_evaluation import CASE, diagnose, feedback_from_wire
 
 from anthill.case.records import CaseStatus
 from anthill.host.policy import HostPolicy
-from anthill.host.resources import BudgetResource
+from anthill.host.budget import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.knowledge.skills import SkillRegistry
 from types import SimpleNamespace

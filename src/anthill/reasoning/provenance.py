@@ -1,10 +1,11 @@
-"""Structural ancestry only. Edge direction and meaning are preserved."""
+"""Structural ancestry and exact citation binding. Edge direction and meaning are preserved."""
 
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.references import ReferenceIssue
+from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.reasoning.records import BoundRef, Relation
 from anthill.topology.versions import topology_ref
 
@@ -86,3 +87,47 @@ def claim_ancestry(state, root, topology_version, field, reference):
     ):
         raise ReferenceIssue("CLAIM", "STALE", field, reference)
     return ancestry
+
+
+def bind_decision_basis(
+    reference: str,
+    field: str,
+    *,
+    state,
+    bind_version: Callable,
+    topology_version: Callable = lambda ref: None,
+):
+    """Resolve current exact Claim and Evidence citations."""
+    claims = ()
+    pending = [(reference, None, (), (), None)]
+    if claim := state.claims.get(canonical_ref(reference)):
+        bind_version(reference, field, claim.version, "CLAIM")
+        ancestry = claim_ancestry(state, BoundRef(ref=claim.ref, version=claim.version),
+                                  topology_version, field, reference)
+        claims = ancestry.claims
+        pending = [
+            (r.source.ref, r.source.version, (r.target,), r.citation_receipt_ids, r.producer)
+            for r in ancestry.relations
+            if r.source in ancestry.evidence
+        ]
+    if not pending:
+        raise ReferenceIssue(
+            "CLAIM", "NO_EVIDENCE_BASIS", field, reference,
+            guidance="Cite a current Claim grounded in substantive evidence.",
+        )
+    return claims, pending
+
+
+def result_hypothesis(
+    ref, path, *, state, bind_version, require_fault_targets, structure_version, structures,
+):
+    row = state.hypothesis(canonical_ref(ref))
+    if row is None:
+        raise ReferenceIssue("HYPOTHESIS", "NOT_FOUND" if ref.startswith("hyp:") else "WRONG_TYPE", path, ref)
+    bind_version(ref, path, row.version, "HYPOTHESIS")
+    require_fault_targets(row.fault_targets)
+    for dependency in structural_dependencies(state, BoundRef(ref=row.ref, version=row.version)):
+        structures.add(dependency)
+        if structure_version(dependency.ref) != dependency.version:
+            raise ContractViolation("RCA_STRUCTURE_STALE")
+    return row

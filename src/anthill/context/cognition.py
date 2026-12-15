@@ -5,12 +5,13 @@ from collections.abc import Callable, Iterable, Mapping
 from functools import cache
 
 from anthill.agents.general_diagnosis.terminal import TerminalAction
+from anthill.case.tools import result_feedback
+from anthill.communication.messages import formal_reports
 from anthill.context.observation import Source, evidence_metadata
 from anthill.context.topology import topology_overview
 from anthill.contracts.errors import ContractViolation
-from anthill.host.diagnosis_context import result_feedback
 from anthill.host.history import delivered_messages, material_delivered
-from anthill.host.report_authority import current_reports, formal_reports
+from anthill.host.report_authority import current_reports
 from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.records import BoundRef
 from anthill.topology.pool import TopologyPool

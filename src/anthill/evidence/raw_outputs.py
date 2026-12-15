@@ -1,18 +1,20 @@
 """Case-local raw bytes. Authority to use a blob comes from its committed Observation."""
 
+from __future__ import annotations
+
 import json
 import os
 import re
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.anchors import RawOutputWindow
-from anthill.evidence.search import RawSearchPage, search_page
 
 MAX_CAPTURE_BYTES = 1_048_576
 MAX_WINDOW_BYTES = 8192
@@ -331,3 +333,52 @@ class RawOutputStore:
             return frozenset()
         except OSError as exc:
             raise RawOutputError("RAW_OUTPUT_INVENTORY_FAILED") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class RawSearchPage:
+    scanned_until: int
+    next_offset: int | None
+    windows: tuple[tuple[int, RawOutputWindow], ...]
+    match_lines: tuple[int, ...] = ()
+
+
+def search_page(data: bytes, needle: bytes, start: int, end: int) -> RawSearchPage:
+    size = len(data)
+    if not needle or not 0 <= start <= end <= size:
+        raise ValueError("invalid search bounds")
+    limit = min(start + 65_536, end)
+    overlap = min(end, limit + len(needle) - 1)
+    windows = []
+    match_lines = []
+    cursor = start
+    while len(windows) < 10:
+        match = data.find(needle, cursor, overlap)
+        if match < 0 or match >= limit:
+            cursor = limit
+            break
+        left = data.rfind(b"\n", max(0, match - 64), match) + 1
+        left = max(left, match - 64)
+        right = match + len(needle)
+        newline = data.find(b"\n", right, min(size, right + 64))
+        right = newline + 1 if newline >= 0 else min(size, right + 64)
+        windows.append((match, RawOutputWindow(left, data[left:right], size)))
+        match_lines.append(data.count(b"\n", 0, match) + 1)
+        cursor = match + 1
+    scanned = min(overlap, cursor + len(needle) - 1)
+    return RawSearchPage(
+        scanned,
+        cursor if cursor < end else None,
+        tuple(windows),
+        tuple(match_lines),
+    )
+
+
+def check_archive_identity(case_id, observation):
+    if (
+        observation.case_id != case_id
+        or observation.raw_archive_status != "AVAILABLE" or observation.request is None
+        or observation.payload.get("executed_command") != observation.request.command
+        or not observation.matches_request(observation.request)
+    ):
+        raise RawOutputError("RAW_OUTPUT_UNAVAILABLE")

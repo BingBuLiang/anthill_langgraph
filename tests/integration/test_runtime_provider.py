@@ -11,7 +11,7 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.agents.scoping.merge import TaskInterpretationProposal
 from anthill.contracts.errors import PermissionDenied
 from anthill.host.exceptions import ModelCallFailed
-from anthill.host.native_tools import native_actions
+from anthill.host.tools import native_actions
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 
 KEY = "fixture-api-key-not-on-wire"

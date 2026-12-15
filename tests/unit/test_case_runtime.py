@@ -7,8 +7,8 @@ from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.budget import BudgetLedger, diagnosis_budget, reserve, settle
 from anthill.host.exceptions import BudgetExceeded
-from anthill.host.permissions import ReadPermissionPolicy
-from anthill.host.resources import BudgetResource
+from anthill.host.policy import ReadPermissionPolicy
+from anthill.host.budget import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.errors import UnsupportedRead
 from anthill.network.reads import ReadRequest
@@ -287,3 +287,19 @@ def test_unrecorded_hold_rolls_back_only_the_new_pending_read() -> None:
     assert budget.reservations == {"existing": request, "new": request}
     budget.commit("new", request)
     assert budget.used[BudgetResource.NETWORK_READ] == 1
+
+
+@pytest.mark.parametrize("command", [
+    "display current-configuration",
+    "show running-config",
+    "SHOW  RUNNING-CONFIG OSPFD",
+    "show running-config bgpd extra",
+    "show running-config *",
+])
+def test_config_reads_cannot_bypass_restricted_sections(command):
+    task = make_task(allowed_operations={"READ_CLI"}, allowed_config_sections={"bgp"},
+                     denied_config_sections={"ospf"})
+    policy = ReadPermissionPolicy.for_task(task)
+    policy.check(task, make_request().model_copy(update={"command": "show running-config bgpd"}))
+    with pytest.raises(PermissionDenied):
+        policy.check(task, make_request().model_copy(update={"command": command}))

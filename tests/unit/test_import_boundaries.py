@@ -8,13 +8,21 @@ import pytest
 
 
 @pytest.mark.parametrize("module", [
-    "anthill.host.permissions",
+    "anthill.host.policy",
     "anthill.host.executor",
     "anthill.entrypoints.application",
     "anthill.reasoning.graph",
     "anthill.context.projection",
     "anthill.topology.query",
-    "anthill.host.topology_sources",
+    "anthill.evidence.sources",
+    "anthill.evidence.tools",
+    "anthill.network.tools",
+    "anthill.communication.tools",
+    "anthill.context.tools",
+    "anthill.reasoning.tools",
+    "anthill.topology.tools",
+    "anthill.case.tools",
+    "anthill.host.tools",
 ])
 def test_independent_import(module):
     subprocess.run(

@@ -207,6 +207,7 @@ import sys
 for name in ('host','agents','case','context'):
     sys.modules['anthill.'+name]=None
 from anthill.reasoning.graph import EpistemicState
+from anthill.reasoning.provenance import bind_decision_basis
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.records import Producer
 s=EpistemicState(case_id='a')

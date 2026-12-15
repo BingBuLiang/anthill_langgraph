@@ -13,8 +13,9 @@ from test_runtime_evaluation import (
     diagnose,
 )
 
-from anthill.host.history import new_observation, scoping_handoff
-from anthill.host.resources import BudgetResource as Budget
+from anthill.network.tools import new_observation
+from anthill.host.loop import scoping_handoff
+from anthill.host.budget import BudgetResource as Budget
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 PARTIAL = ("handoff", {"receiver": GDA, "content": "The remote path remains unresolved."})

@@ -4,8 +4,8 @@ import pytest
 from test_p2_material_visibility import MARKER, READ, READ_POLICY, Replay
 from test_runtime_evaluation import CASE, WAIT, diagnose
 
-from anthill.host.evidence_access import search_locator_current
-from anthill.host.resources import BudgetResource
+from anthill.evidence.search import search_locator_current
+from anthill.host.budget import BudgetResource
 from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 

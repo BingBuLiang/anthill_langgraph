@@ -1,13 +1,28 @@
 """CLI tool parameters, command discovery and execution feedback."""
 
+from datetime import UTC, datetime
+from json import loads
+from time import time
 from typing import Annotated
+from uuid import uuid4
 
-from pydantic import Field
+from pydantic import Field, JsonValue
 
+from anthill.communication.messages import delivered_requests
 from anthill.contracts.base import StrictModel
-from anthill.contracts.errors import ContractViolation
-from anthill.evidence.observations import ObservationRecord, ObservationStatus
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.evidence.observations import (
+    InMemoryObservationStore,
+    ObservationRecord,
+    ObservationStatus,
+)
+from anthill.evidence.read_reuse import reusable_observation
+from anthill.host.budget import BudgetResource, charge, reservation_key, reserve_tool, settle_tool
+from anthill.host.policy import authorize_observation, require_current_basis
+from anthill.host.tools import tool_failure
+from anthill.network.errors import CliCommandDenied
 from anthill.network.reads import ReadRequest
+from anthill.reasoning.records import Text as HypothesisRef
 
 Text = Annotated[str, Field(min_length=1, max_length=1600, pattern=r"\S")]
 
@@ -80,3 +95,204 @@ def read_feedback(
         reused=reused,
         physical_reads=0 if reused else observation.query_dispatched,
     )
+
+
+_HypothesisRefs = Annotated[
+    tuple[HypothesisRef, ...],
+    Field(max_length=4, description="Current delivered hyp: references. For verification use assigned versions only."),
+]
+
+
+class AttributedRead(CliReadProposal):
+    """Read authorized CLI output. Failed or incomplete output cannot establish absence."""
+
+    hypothesis_refs: _HypothesisRefs = ()
+
+
+def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
+                 read_gateway, read_access, read_seconds, epochs, deliver_stdout, associate):
+    """Return the external operation and its transactional completion callback."""
+    require_current_basis(tx, case_id, actor, topology=False)
+    case = tx.get(case_id)
+    request_id = f"read:{uuid4().hex}"
+    observations = InMemoryObservationStore()
+    gateway = read_gateway(case, observations, actor)
+    _, refresh = read_access(tx, case_id, actor, gateway=gateway)
+    capability = tx.instances(case_id)[actor]["capability"]
+    if not refresh and "refresh_reason" in proposal.model_fields_set:
+        raise tool_failure("UNSUPPORTED_FIELD", "refresh_reason",
+                           "This environment is static. Omit refresh_reason and reuse its observations.")
+    if capability == "diagnosis.scoping" and "hypothesis_refs" in proposal.model_fields_set:
+        raise tool_failure("UNSUPPORTED_FIELD", "hypothesis_refs",
+                           "Scoping reads describe the network; omit hypothesis_refs.")
+    requests = delivered_requests(tx, case_id, actor) & tx.relations(case_id).keys()
+    binding = next(iter(requests)) if len(requests) == 1 else None
+    try:
+        request, _ = gateway.admit_cli_request(ReadRequest(
+            case_id=case_id, request_id=request_id, device=proposal.device,
+            command=proposal.command, task_ref=binding,
+        ))
+    except CliCommandDenied as exc:
+        if exc.code == "COMMAND_FAMILY_DENIED":
+            exc.allowed_commands = gateway.replay_commands(
+                proposal.device, case_id=case_id,
+                authorized=(proposal.device in case.task.readable_devices), permits=None,
+            ) or ()
+        raise
+    attribute = associate(tx, case_id, actor, proposal, capability, binding)
+    seconds = max(0, tx.execution(case_id)[1]["deadline"] - time())
+    if read_seconds is not None:
+        seconds = min(seconds, read_seconds)
+
+    def reusable(current):
+        task = current.get(case_id).task
+        rows = [row for row in current.observations(case_id) if authorize_observation(task, row)]
+        return reusable_observation(request, rows, epochs, datetime.now(UTC))
+
+    if not proposal.refresh_reason and (previous := reusable(tx)) is not None:
+        async def load():
+            return previous
+
+        def commit_reuse(fresh, value, error):
+            if error or value is None:
+                return {"status": error}
+            if reusable(fresh) != previous:
+                raise ContractViolation("READ_REUSE_INVALIDATED")
+            if not attribute(fresh, previous.observation_id):
+                return {"observation_id": previous.observation_id, "status": "READ_CONTEXT_CHANGED"}
+            result = read_feedback(previous, request, reused=True).model_dump(mode="json")
+            return deliver_stdout(fresh, case_id, actor, previous, result)
+
+        return load, commit_reuse
+
+    reservation = reservation_key(case_id, request_id)
+    reserve_tool(tx, case_id, {BudgetResource.NETWORK_READ: 1}, reservation)
+
+    async def run():
+        return await gateway.read(request, timeout_seconds=seconds)
+
+    def commit(fresh, value, error):
+        if value is None:
+            if gateway.was_dispatched(request_id):
+                return {"status": error, "usage_uncertain": True}
+            count, observation = 0, None
+        else:
+            if not value.matches_request(request):
+                raise ContractViolation("OBSERVATION_REQUEST_MISMATCH")
+            feedback = read_feedback(value, request)
+            count = feedback.physical_reads
+            if count is None:
+                count = feedback.adapter_calls
+            (observation,) = observations.all_for_case(case_id)
+            if observation != value:
+                raise ContractViolation("OBSERVATION_REQUEST_MISMATCH")
+        settle_tool(fresh, case_id, reservation, {BudgetResource.NETWORK_READ: count})
+        current_case = fresh.get(case_id)
+        if current_case.revision != case.revision or current_case.task != case.task:
+            fresh.record(case_id, kind="read_context_changed", actor=actor,
+                         observation_id=observation.observation_id if value is not None else None,
+                         reason_code="MODEL_CASE_CONTEXT_CHANGED")
+            return {"status": "MODEL_CASE_CONTEXT_CHANGED"}
+        if value is None or observation is None:
+            return {"status": error or "READ_FAILED"}
+        observation = fresh.register_observation(observation)
+        if error:
+            return {"status": error}
+        result = read_feedback(observation, request).model_dump(mode="json")
+        if not attribute(fresh, observation.observation_id):
+            return {"observation_id": result["observation_id"], "status": "READ_CONTEXT_CHANGED"}
+        return deliver_stdout(fresh, case_id, actor, observation, result)
+    return run, commit
+
+
+def new_observation(result):
+    """A new usable network read, independent of transport or archive success."""
+    return bool(
+        result.get("observation_id") and result.get("status") == "SUCCEEDED"
+        and result.get("cli_status") in {None, "OUTPUT_PRESENT"}
+        and not result.get("error_code") and not result.get("reused")
+        and result.get("raw_delivery") != "ALREADY_VISIBLE"
+        and (result.get("adapter_calls") if result.get("physical_reads") is None
+             else result["physical_reads"])
+    )
+
+
+def denied_cli_key(event, calls):
+    """Compare deterministic admission failures, not failed output or network facts."""
+    if (event["name"], event["outcome"], event.get("reason_code")) != (
+        "read_cli", "REJECTED", "COMMAND_FAMILY_DENIED",
+    ):
+        return None
+    try:
+        args = loads(calls[event["turn"], event["ordinal"]]["function"]["arguments"])
+        detail = event["detail"][0]
+        command = " ".join(args["command"].split())
+        return (detail["device"], command, tuple(detail["allowed_commands"]))
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+
+
+def catalog(tx, case_id, actor, device, *, read_gateway):
+    case = tx.get(case_id)
+    if device not in case.task.readable_devices:
+        raise PermissionDenied("DEVICE_OUTSIDE_SCOPE")
+    gateway = read_gateway(case, InMemoryObservationStore(), actor)
+    return list_commands(case, device, gateway)
+
+
+def commands(tx, case_id, actor, query: ListCommands, *, catalog):
+    device = query.device.upper()
+    commands = catalog(tx, case_id, actor, device)
+    charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
+    return {"device": device, "commands": commands, "coverage": "AUTHORIZED_STATIC_REPLAY_CATALOG"}
+
+
+def cli_admission_issue(
+    exc: Exception, *, requested: str | None = None,
+) -> dict[str, JsonValue] | None:
+    """Return only the command choices already admitted by the read-only gateway."""
+    if not isinstance(exc, CliCommandDenied):
+        return None
+    reason = exc.reason
+    if requested is not None and exc.allowed_commands:
+        # Only surface a wider capture when this exact device lists the base command.
+        base, pipe, _ = requested.partition("|")
+        wider = next((cmd for cmd in exc.allowed_commands
+                      if pipe and cmd.casefold() == base.strip().casefold()), None)
+        reason = (
+            f"The filtered command is unavailable on {exc.device}. The catalog lists '{wider}' "
+            "without the filter. You can locate captured text with search_observations when available."
+            if wider else f"Choose an exact command listed for {exc.device}."
+        )
+    return {
+        "stage": "HOST_ADMISSION",
+        "code": exc.code,
+        "reason": reason,
+        "device": exc.device,
+        "allowed_commands": list(exc.allowed_commands),
+    }
+
+
+def cli_rejection(error, args):
+    asked = args.get("command")
+    issue = cli_admission_issue(error, requested=asked)
+    assert issue is not None
+    available = issue["allowed_commands"]
+    guidance = "Choose a supported read-only command for this device."
+    if len(available) > 4:
+        base = (asked or "").partition("|")[0].strip().casefold()
+        first = base.split()[0] if base else ""
+        relevant = [cmd for cmd in available if cmd.casefold() == base]
+        relevant.extend(cmd for cmd in available if first and cmd.casefold().split()[0] == first
+                        and cmd not in relevant)
+        issue["allowed_commands"] = relevant[:4]
+        guidance = "Use list_commands to see the authorized catalog for this device."
+    issue["guidance"] = guidance
+    return {"outcome": "REJECTED", "reason_code": error.code, "detail": [issue],
+                "result": {"status": "REJECTED", "code": "COMMAND_NOT_SUPPORTED",
+                           "guidance": guidance}}
+
+
+PERMISSION_GUIDANCE = {
+    "DEVICE_OUTSIDE_SCOPE": "Choose a device in readable_devices and an authorized operation.",
+}

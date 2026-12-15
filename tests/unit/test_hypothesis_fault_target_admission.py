@@ -14,7 +14,7 @@ r"""L4 假设准入的归因闸门（P0-1）单元测试。
 from __future__ import annotations
 
 
-from anthill.host.dispatch import cli_admission_issue
+from anthill.network.tools import cli_admission_issue
 from anthill.case.records import DiagnosisGoal, TaskContract
 from anthill.network.errors import CliCommandDenied
 

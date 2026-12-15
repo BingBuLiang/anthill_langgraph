@@ -13,7 +13,7 @@ from anthill.evidence.observations import (
     RawOutputRef,
 )
 from anthill.evidence.raw_outputs import RawOutputError, RawOutputStore
-from anthill.host.permissions import ReadPermissionPolicy
+from anthill.host.policy import ReadPermissionPolicy
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.reads import READ_CLI, ReadRequest

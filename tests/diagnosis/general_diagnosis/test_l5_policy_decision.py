@@ -12,8 +12,9 @@ from anthill.contracts.references import ReferenceIssue
 from anthill.entrypoints.presentation import render_diagnosis_result
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.evidence.pool import register_span
-from anthill.host.decision_sources import freeze_result_sources, response_sources
-from anthill.host.epochs import ContextEpochs
+from anthill.case.result import freeze_result_sources
+from anthill.case.provenance import response_sources
+from anthill.evidence.observations import ContextEpochs
 from anthill.host.results import TERMINAL_PROPOSAL
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.reads import ReadRequest

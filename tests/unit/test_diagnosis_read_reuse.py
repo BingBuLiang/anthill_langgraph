@@ -1,7 +1,7 @@
 def test_reuse_requires_successful_recent_read(tmp_path):
     from tests.archive_fixture import archive_case
     from datetime import timedelta
-    from anthill.host.epochs import ContextEpochs
+    from anthill.evidence.observations import ContextEpochs
     from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
     from anthill.evidence.read_reuse import reusable_observation
     record, *_ = archive_case(SQLiteDomainStore(tmp_path / "reuse.db"))

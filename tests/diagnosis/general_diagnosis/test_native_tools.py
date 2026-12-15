@@ -5,7 +5,8 @@ import json
 import pytest
 
 from anthill.host.exceptions import ModelCallFailed
-from anthill.host.native_tools import communication_tools, native_action, native_actions
+from anthill.communication.tools import communication_tools
+from anthill.host.tools import native_action, native_actions
 
 
 def call(name, arguments, call_id="call-1"):

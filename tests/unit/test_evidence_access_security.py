@@ -9,9 +9,9 @@ from pydantic import ValidationError
 
 from anthill.contracts.errors import PermissionDenied
 from anthill.evidence.tools import ReadObservation, SearchObservations
-from anthill.host.decision_sources import material_delivered
+from anthill.host.history import material_delivered
 from anthill.host.executor import validate_runtime_input
-from anthill.host.resources import BudgetResource as Budget
+from anthill.host.budget import BudgetResource as Budget
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 CASE = "case:access"

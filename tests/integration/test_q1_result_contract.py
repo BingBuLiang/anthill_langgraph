@@ -24,10 +24,11 @@ from anthill.context.projection import load_context
 from anthill.contracts.references import ReferenceIssue
 from anthill.ctbench.output import scoring_line, validate_outputs
 from anthill.host.dispatch import dispatch
-from anthill.host.epochs import current_epochs
+from anthill.case.records import current_epochs
 from anthill.host.executor import runtime_hooks, validate_runtime_input
 from anthill.host.history import confirm_delivery, record_reply
-from anthill.host.native_tools import communication_tools, native_actions
+from anthill.communication.tools import communication_tools
+from anthill.host.tools import native_actions
 from anthill.host.results import TERMINAL_PROPOSAL, _result_binder, admit_finish
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.diagnosis_graph_export import load_snapshot

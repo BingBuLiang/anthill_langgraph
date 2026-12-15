@@ -5,38 +5,13 @@ from hashlib import sha256
 from json import JSONDecodeError, loads
 from math import isfinite
 from re import fullmatch
-from typing import Any
 
-from pydantic import ValidationError
+from pydantic import BaseModel, TypeAdapter
 from pydantic_core import to_json
 
-from anthill.communication.messages import ACTIONS, action_schema, validate_action
+from anthill.communication.tools import ACTION_NAMES, communication_action
 from anthill.host.exceptions import ModelCallFailed
-from anthill.host.report_authority import GENERAL, VERIFIER
-from anthill.host.validation import schema_issue, validation_detail
-
-
-def compact_schema(
-    value: object, *, named_members: bool = False,
-) -> Any:
-    """Keep descriptions, named members and constraints at every schema depth."""
-    if isinstance(value, list):
-        return [compact_schema(item) for item in value]
-    if not isinstance(value, dict):
-        return value
-    return {
-        key: (
-            item if not named_members and key in {"const", "enum"}
-            else compact_schema(
-                item,
-                named_members=not named_members and key in {
-                    "properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
-                },
-            )
-        )
-        for key, item in value.items()
-        if named_members or key not in {"title", "examples", "default"}
-    }
+from anthill.host.validation import compact_schema, schema_issue
 
 
 def tool_failure(
@@ -201,48 +176,6 @@ def tool_result(call_id: str, result: dict) -> dict:
     return {"role": "tool", "tool_call_id": call_id, "content": to_json(result).decode()}
 
 
-def _communication_options(capability):
-    return {
-        "allow_targets": capability in (None, GENERAL),
-        "allow_reviews": capability in (None, VERIFIER),
-    }
-
-
-def communication_tools(*, capability=None, bindings=None, report_assignments=None) -> list[dict]:
-    tools = []
-    for name in ACTIONS:
-        exposed_name = "cancel_request" if name == "cancel" else name
-        schema = action_schema(
-            name, report_assignments=report_assignments, **_communication_options(capability),
-        )
-        if name == "request" and capability == GENERAL:
-            schema["required"].remove("receiver")
-            schema["anyOf"] = [{"required": ["receiver"]}, {
-                "required": ["targets"], "properties": {"targets": {"minItems": 1}},
-            }]
-            schema["properties"]["receiver"]["description"] = "Recipient capability. Defaults to HVA for verification targets."
-        if bindings and exposed_name in bindings:
-            for branch in (schema, schema.get("then", {}), schema.get("else", {})):
-                if "request_id" in branch.get("required", ()):
-                    branch["required"].remove("request_id")
-            if name == "report" and "target" in bindings and "reviews" in schema["properties"]:
-                review = schema["properties"]["reviews"]["items"]
-                review["required"].remove("target_ref")
-                review["properties"]["target_ref"]["description"] = "Defaults to the sole assigned version."
-            schema["properties"]["request_id"]["description"] = "Defaults to the sole open request."
-        tools.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": exposed_name,
-                    "description": schema.pop("description"),
-                    "parameters": compact_schema(schema),
-                },
-            }
-        )
-    return tools
-
-
 def native_actions(message: dict, finish_reason: str) -> list[dict]:
     """Fail closed on an incomplete or unbindable batch before any action is applied."""
     if (
@@ -262,33 +195,23 @@ def native_actions(message: dict, finish_reason: str) -> list[dict]:
 def native_action(call: dict, tools, *, capability=None, bindings=None) -> tuple[str, dict]:
     name, arguments = tool_arguments(
         call,
-        (ACTIONS.keys() - {"cancel"}) | {"cancel_request"} | set(tools),
+        ACTION_NAMES.keys() | set(tools),
     )
-    if name not in ACTIONS and name != "cancel_request":
+    if name not in ACTION_NAMES:
         return name, arguments
-    if name == "request" and capability == GENERAL and arguments.get("targets"):
-        arguments.setdefault("receiver", VERIFIER)
-    if bindings and name in bindings:
-        arguments.setdefault("request_id", bindings[name])
-        if (name == "report" and "target" in bindings
-                and arguments["request_id"] == bindings[name]
-                and isinstance(arguments.get("reviews"), list)):
-            for review in arguments["reviews"]:
-                if isinstance(review, dict):
-                    review.setdefault("target_ref", bindings["target"])
-    primitive = "cancel" if name == "cancel_request" else name
-    options = _communication_options(capability)
-    try:
-        return name, validate_action(primitive, arguments, **options)
-    except ValidationError as error:
-        schema = action_schema(primitive, **options)
-        if name == "report" and "reviews" in arguments and "then" in schema:
-            # Use only the selected branch for allowed fields. Keep the conditional
-            # vocabulary so redaction can still point at content and references.
-            for field, allowed in schema["then"]["properties"].items():
-                if allowed is False:
-                    del schema["properties"][field]
-        raise ModelCallFailed(
-            "INVALID_ACTION", code="INVALID_ACTION", stage="TOOL_ARGUMENT_VALIDATION",
-            detail=validation_detail(error, schema, redact_unknown=True),
-        ) from None
+    return communication_action(name, arguments, capability, bindings)
+
+
+def register_tool(name: str, model: type[BaseModel], callback: Callable, *, external: bool = False) -> tuple:
+    """Build one explicit registration from the same model used to parse calls."""
+    parser = TypeAdapter(model)
+
+    def bind(tx, case_id, actor, args):
+        return callback(tx, case_id, actor, parser.validate_python(args))
+
+    schema = parser.json_schema()
+    wire = {"type": "function", "function": {
+        "name": name, "description": schema.pop("description"), "parameters": compact_schema(schema),
+    }}
+    entry = (wire, bind, "external") if external else (wire, bind)
+    return name, entry

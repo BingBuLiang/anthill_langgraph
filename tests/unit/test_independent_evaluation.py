@@ -9,10 +9,11 @@ from anthill.case.records import CaseRecord, CaseStatus, DiagnosisGoal, OutputSp
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.evidence.pool import register_span
-from anthill.host.epochs import ContextEpochs
+from anthill.evidence.observations import ContextEpochs
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import material_delivered
-from anthill.host.report_authority import formal_reports, validate_report
+from anthill.communication.messages import formal_reports
+from anthill.host.report_authority import validate_report
 from anthill.host.results import admit_finish, propose_result
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.reads import READ_CLI, STATIC_REPLAY_CONFIGURATION, ReadRequest
@@ -629,8 +630,8 @@ def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
 
 
 def test_t48_host_commit_delivery_and_replay(authority):
-    from anthill.host.cognition import commit_cognition
-    from anthill.host.decision_sources import evidence_source
+    from anthill.reasoning.tools import commit_cognition
+    from anthill.evidence.sources import evidence_source
     from anthill.infrastructure.diagnosis_graph_export import cognition_view
     from anthill.reasoning.graph import EpistemicState
     from anthill.reasoning.proposals import RecordClaims
@@ -884,7 +885,7 @@ def test_claim_refutation_requires_applicable_source_at_finish(authority):
 
 
 def test_recovery_distinguishes_invalidated_and_missing_evidence(authority):
-    from anthill.host.cognition import recover_cognition
+    from anthill.reasoning.tools import recover_cognition
 
     store, evidence = authority
     with store.transaction() as tx:

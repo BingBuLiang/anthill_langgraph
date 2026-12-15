@@ -1,9 +1,11 @@
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Literal
 
 from pydantic import Field
 
 from anthill.contracts.base import StrictModel
+from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.evidence.observations import VersionAnchor
 from anthill.evidence.pool import EvidenceSpan
 from anthill.reasoning.records import BoundRef, Text
@@ -119,3 +121,69 @@ class DiagnosisResult(StrictModel):
     def diagnostic_decision(self) -> Literal["complete", "partial", "abstain"]:
         return {DiagnosisDecision.CONCLUDE: "complete", DiagnosisDecision.PARTIAL: "partial",
                 DiagnosisDecision.ABSTAIN: "abstain"}[self.decision]
+
+
+@dataclass(frozen=True)
+class Citation:
+    reference: str
+    sources: tuple[SourceBinding, ...]
+    claims: tuple[BoundRef, ...] = ()
+
+
+def merge_source(previous, source):
+    if previous is None:
+        return source
+    return source.model_copy(update={
+        field: tuple(dict.fromkeys((*getattr(previous, field), *getattr(source, field))))
+        for field in ("citation_receipt_ids", "citation_actors", "claims")
+    })
+
+
+def freeze_result_sources(bindings: list[Citation]):
+    """Freeze each exact source once and index Claim/basis citations into it."""
+    sources: dict[str, SourceBinding] = {}
+    indexes: dict[str, ResultBasisBinding] = {}
+    for binding in bindings:
+        keys = []
+        for source in binding.sources:
+            key = source.span.span_id
+            keys.append(key)
+            sources[key] = merge_source(sources.get(key), source)
+        prior = indexes.get(binding.reference)
+        indexes[binding.reference] = ResultBasisBinding(
+            reference=binding.reference,
+            claims=tuple(dict.fromkeys((*(prior.claims if prior else ()), *binding.claims))),
+            source_refs=tuple(dict.fromkeys((*(prior.source_refs if prior else ()), *keys))),
+        )
+    for reference, index in indexes.items():
+        if reference.startswith("E"):
+            claims = tuple(dict.fromkeys(
+                pin for key in index.source_refs for pin in sources[key].claims
+            ))
+            if claims:
+                indexes[reference] = index.model_copy(update={"claims": claims})
+    return sources, tuple(indexes.values())
+
+
+def check_selection(results, task):
+    def conflict(message):
+        raise ReferenceIssue("FINISH", "INCOMPATIBLE_RESULTS", "references", "", guidance=message)
+
+    if len(results) > 1 and any(row.decision == DiagnosisDecision.ABSTAIN for row in results):
+        conflict("Select ABSTAIN alone.")
+    chosen = [canonical_ref(pin) for row in results if row.decision == DiagnosisDecision.CONCLUDE
+              for pin in row.mechanisms]
+    if len(set(chosen)) != len(chosen):
+        conflict("Select only one revision of each RCA in finish.results.")
+    selected = {canonical_ref(pin) for row in results for pin in row.mechanisms}
+    if any(canonical_ref(pin) in selected for row in results for pin in row.alternatives):
+        conflict("A selected RCA is also an alternative. Choose consistent Results.")
+    if all(row.decision == DiagnosisDecision.CONCLUDE for row in results):
+        covered = {item.symptom for row in results for item in row.contributions}
+        missing = {s.symptom_id for s in task.goal.symptoms} - covered
+        if missing:
+            raise ReferenceIssue(
+                "RCA", "UNEXPLAINED_SYMPTOMS", "references", "",
+                guidance="Investigate remaining symptoms, select another Result or save an explicit partial diagnosis.",
+                details={"unexplained_symptoms": sorted(missing)},
+            )

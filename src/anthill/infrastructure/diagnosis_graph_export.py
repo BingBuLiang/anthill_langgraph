@@ -5,8 +5,8 @@ from os import O_RDONLY, close
 from os import open as open_fd
 from pathlib import Path
 
+from anthill.communication.messages import formal_reports
 from anthill.contracts.errors import ContractViolation
-from anthill.host.report_authority import formal_reports
 from anthill.infrastructure import export_files
 from anthill.infrastructure.diagnosis_graph_svg import cognition_svg_view, render_svg
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore

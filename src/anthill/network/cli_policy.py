@@ -329,3 +329,13 @@ class FrrReadPolicy:
 
 
 FRR_READ_POLICY = FrrReadPolicy()
+
+
+def configuration_scope(command: str) -> tuple[bool, str | None]:
+    """Identify configuration reads and any single daemon section."""
+    tokens = command.casefold().split()
+    if tokens[:2] == ["show", "running-config"] and len(tokens) == 3:
+        return True, tokens[2].removesuffix("d")
+    if tokens[:2] in (["display", "current-configuration"], ["show", "running-config"]):
+        return True, None
+    return False, None

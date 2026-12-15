@@ -1,15 +1,55 @@
-"""Bind native proposals to confirmed deliveries and the active SQLite tool call."""
+"""Admit cognition writes and audit committed sources during recovery."""
 
+from hashlib import sha256
+
+from anthill.communication.messages import assigned_targets
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue, bind_delivered_version
 from anthill.host.history import delivery_receipt, material_delivered
-from anthill.host.report_authority import assigned_targets
+from anthill.host.policy import require_current_basis
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.graph import EpistemicState
-from anthill.reasoning.proposals import compile_cognition, inline_sources, proposal_field
+from anthill.reasoning.proposals import Proposal, compile_cognition, inline_sources, proposal_field
 from anthill.reasoning.records import BoundRef, Producer
 from anthill.topology.pool import Edge, content
 from anthill.topology.versions import entity_ref, topology_ref, topology_version
+
+
+def write_cognition(tx, case_id, actor, proposal: Proposal, *, snapshot, material):
+    require_current_basis(tx, case_id, actor)
+    return commit_cognition(
+        tx, case_id, actor, proposal, material=material,
+        topology_basis=lambda: snapshot(tx, case_id)[1].citation_basis(),
+    )
+
+
+def cognition_reference(error):
+    return {
+        "stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
+        "message": error.guidance[:480], **{key: error.details[key] for key in (
+            "allowed_fault_targets", "current_ref",
+        ) if key in error.details},
+    }
+
+
+def cognition_rejection(feedback):
+    errors = []
+    for issue in feedback.get("detail") or ({"field_path": "$"},):
+        field = issue.get("field_path") or "$"
+        code = issue.get("code") or feedback["reason_code"]
+        guidance = issue.get("next_step") or issue.get("message") or feedback.get("guidance") or (
+            "Review the submitted fields and retry. Nothing from this batch was recorded."
+        )
+        if field.endswith(".reason") or issue.get("error_type") == "diagnosis_relation_reason_required":
+            code, guidance = "RELATION_REASON_REQUIRED", "Explain why the finding supports or refutes the target."
+        elif code.endswith("_STALE") and field in {"ref", "revise"}:
+            code = "STALE_VERSION"
+        elif code == "COGNITION_MATERIAL_NOT_DELIVERED":
+            code = "SOURCE_UNAVAILABLE"
+        errors.append({"field": field, "code": code, "guidance": guidance, **{
+            key: issue[key] for key in ("allowed_fault_targets", "current_ref") if key in issue
+        }})
+    feedback["result"] = {"status": "REJECTED", "committed": False, "errors": errors}
 
 
 def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
@@ -120,7 +160,6 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
 
 def recover_cognition(tx, case_id):
     """Audit original references without applying today's epochs or read grants."""
-    from hashlib import sha256
 
     events = tx.diagnosis_events(case_id)
     state = EpistemicState.from_events(case_id, events)

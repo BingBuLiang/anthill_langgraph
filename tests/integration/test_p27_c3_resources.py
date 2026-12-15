@@ -6,7 +6,7 @@ import pytest
 from test_p30_nested_resource_budget import delegate
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose
 
-from anthill.host.resources import BudgetResource as Budget
+from anthill.host.budget import BudgetResource as Budget
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 

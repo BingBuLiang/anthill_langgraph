@@ -9,7 +9,7 @@ from anthill.agents.general_diagnosis.terminal import ConcludeAction, TerminalAc
 from anthill.case.records import OutputSpec
 from anthill.contracts.references import ReferenceIssue
 from anthill.ctbench.output import scoring_line
-from anthill.host.native_tools import compact_schema
+from anthill.host.validation import compact_schema
 from anthill.host.validation import validation_detail
 from anthill.reasoning.result_proposals import Finish, SaveDiagnosis, result_field
 

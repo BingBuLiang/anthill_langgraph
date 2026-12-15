@@ -13,7 +13,7 @@ from anthill.evidence.capture import configuration_capture_complete
 from anthill.evidence.coverage import complete_configuration_coverage
 from anthill.evidence.observations import ObservationStatus, RawOutputRef
 from anthill.evidence.pool import EvidenceSpan
-from anthill.host.epochs import ContextEpochs
+from anthill.evidence.observations import ContextEpochs
 from anthill.host.executor import runtime_hooks
 from anthill.host.results import TERMINAL_PROPOSAL
 from anthill.reasoning.result_proposals import SaveDiagnosis

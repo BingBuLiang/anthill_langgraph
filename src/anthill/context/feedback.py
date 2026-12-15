@@ -5,19 +5,11 @@ from json import dumps, loads
 from pydantic import ValidationError
 
 from anthill.communication.messages import ACTIONS
-from anthill.evidence.tools import (
-    OBSERVATION_READ_ACTIONS,
-    OBSERVATION_SEARCH_ACTIONS,
-    ReadObservation,
-    SearchObservations,
-)
-from anthill.host.history import (
-    CANCEL_EVENTS,
-    COGNITION_WRITE_EVENTS,
-    TOPOLOGY_WRITE_EVENTS,
-    new_observation,
-    structure_changed,
-)
+from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
+from anthill.evidence.tools import ReadObservation, SearchObservations
+from anthill.host.history import CANCEL_EVENTS, COGNITION_WRITE_EVENTS
+from anthill.network.tools import new_observation
+from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
 
 
 def topology_discovery_feedback(journal, actor):

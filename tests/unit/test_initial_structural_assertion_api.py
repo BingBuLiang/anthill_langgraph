@@ -8,12 +8,12 @@ import httpx
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.host.epochs import ContextEpochs
+from anthill.evidence.observations import ContextEpochs
 from anthill.topology.pool import UpsertNode
 from anthill.topology.proposals import RecordTopology, compile_record_topology
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.executor import runtime_hooks
-from anthill.host.native_tools import native_action, native_actions, tool_arguments, tool_result
+from anthill.host.tools import native_action, native_actions, tool_arguments, tool_result
 from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArchive
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 

@@ -13,7 +13,7 @@ from anthill.entrypoints.application import VerificationCaseApplication
 from anthill.entrypoints.input import StartDiagnosisCommand
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.history import delivered_messages
-from anthill.host.report_authority import formal_reports
+from anthill.communication.messages import formal_reports
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.reads import ReadRequest
@@ -479,7 +479,7 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
 
 
 async def test_two_claims_bind_one_confirmed_span_after_replay(tmp_path, monkeypatch):
-    from anthill.host.cognition import recover_cognition
+    from anthill.reasoning.tools import recover_cognition
 
     store = SQLiteDomainStore(tmp_path / "shared.db")
     turns = 0

@@ -7,17 +7,17 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.records import CaseRecord
 from anthill.contracts.errors import ContractViolation
 from anthill.ctbench.output import validate_outputs
+from anthill.entrypoints import task_admission
 from anthill.entrypoints.input import StartDiagnosisCommand, freeze_task
 from anthill.entrypoints.interpretation import draft_interpretation
 from anthill.entrypoints.presentation import (
     CaseRunResult,
     present_case,
 )
+from anthill.evidence.observations import ContextEpochs
 from anthill.host import budget as resources
-from anthill.host import task_admission
-from anthill.host.epochs import ContextEpochs
+from anthill.host.budget import CASE_MODEL_SECONDS
 from anthill.host.runtime import check_recovery, execution_limits, recovery_state, run_diagnosis
-from anthill.host.structured import CASE_MODEL_SECONDS
 from anthill.infrastructure.diagnosis_trace import (
     DiagnosisTrace,
     diagnosis_snapshot,

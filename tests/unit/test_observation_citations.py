@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 
-from anthill.host.observation_citations import observation_citation
+from anthill.evidence.anchors import observation_citation
 
 
 class Sources:

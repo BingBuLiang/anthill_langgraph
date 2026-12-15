@@ -143,3 +143,19 @@ class EpistemicState:
         for identity, edge in edges.items():
             self._edges.setdefault(identity, edge)
         self._calls[key] = commit
+
+
+def resolve_target(tx, case_id, ref):
+    """Match an exact existing Hypothesis/Claim snapshot. Bare references never bind."""
+    identity, mark, version = ref.rpartition("@")
+    if mark != "@" or not version.isascii() or not version.isdecimal():
+        return None
+    number = int(version)
+    if number < 1 or str(number) != version:
+        return None
+    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    if state.hypothesis_at(identity, number) is not None:
+        return ref
+    if state.claim_at(identity, number) is not None:
+        return ref
+    return None

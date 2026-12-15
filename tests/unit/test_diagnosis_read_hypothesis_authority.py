@@ -3,7 +3,7 @@
 import pytest
 
 from anthill.contracts.errors import ContractViolation
-from anthill.host.diagnosis_read import bind_read_hypotheses
+from anthill.reasoning.investigation import bind_read_hypotheses
 
 
 @pytest.mark.parametrize(

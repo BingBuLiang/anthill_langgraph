@@ -1,9 +1,9 @@
 """Real native menu contracts: no hidden role work order and no optional read authorization."""
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.host.epochs import ContextEpochs
+from anthill.evidence.observations import ContextEpochs
 from anthill.host.executor import runtime_hooks
-from anthill.host.native_tools import communication_tools
+from anthill.communication.tools import communication_tools
 
 
 

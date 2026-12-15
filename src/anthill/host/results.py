@@ -1,27 +1,25 @@
 """Host-only admission of independent saved judgments and their terminal selection."""
 
-from hashlib import sha256
-from json import dumps
+from functools import partial
 from re import fullmatch
 
 from pydantic import TypeAdapter, ValidationError
 
 from anthill.agents.general_diagnosis.terminal import TerminalAction
-from anthill.case.records import CaseStatus
-from anthill.case.result import DiagnosisDecision, DiagnosisResult, RCAResult
+from anthill.case.provenance import response_sources, result_snapshot
+from anthill.case.records import CaseStatus, current_epochs
+from anthill.case.result import (
+    Citation,
+    DiagnosisResult,
+    RCAResult,
+    check_selection,
+    merge_source,
+)
+from anthill.case.tools import reject_result
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.evidence.raw_outputs import RawOutputError
-from anthill.host.decision_sources import (
-    Citation,
-    bind_source,
-    freeze_result_sources,
-    merge_source,
-    response_sources,
-    source_is_current,
-    validation_sources,
-)
-from anthill.host.epochs import current_epochs
+from anthill.evidence.sources import bind_source, source_is_current, validation_sources
 from anthill.host.history import delivered_messages, material_delivered
 from anthill.host.report_authority import (
     current_reports,
@@ -31,7 +29,7 @@ from anthill.host.report_authority import (
     select_support,
 )
 from anthill.reasoning.graph import EpistemicState
-from anthill.reasoning.provenance import contested, structural_dependencies
+from anthill.reasoning.provenance import contested, result_hypothesis
 from anthill.reasoning.records import BoundRef
 from anthill.topology.versions import topology_ref, topology_version
 
@@ -126,18 +124,11 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
         action = select_support(action, current, delivered, received, result_ref)
         structures = set()
 
-        def hypothesis(ref, path):
-            row = state.hypothesis(canonical_ref(ref))
-            if row is None:
-                raise ReferenceIssue("HYPOTHESIS", "NOT_FOUND" if ref.startswith("hyp:") else "WRONG_TYPE", path, ref)
-            bind_version(ref, path, row.version, "HYPOTHESIS")
-            case.task.require_fault_targets(row.fault_targets)
-            for dependency in structural_dependencies(state, BoundRef(ref=row.ref, version=row.version)):
-                structures.add(dependency)
-                if structure_version(dependency.ref) != dependency.version:
-                    raise ContractViolation("RCA_STRUCTURE_STALE")
-            return row
-
+        hypothesis = partial(
+            result_hypothesis, state=state, bind_version=bind_version,
+            require_fault_targets=case.task.require_fault_targets,
+            structure_version=structure_version, structures=structures,
+        )
         field = "basis"
         locations, citations, mechanisms, reports = [], [], {}, {}
         complete = action.kind == "CONCLUDE"
@@ -214,99 +205,13 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
         except (PermissionDenied, ContractViolation) as error:
             if isinstance(error, RawOutputError) or str(error).startswith("EVIDENCE_ARCHIVE_INTEGRITY"):
                 raise
-            _reject(error, field, result_ref, action, current, delivered)
+            reject_result(error, field, result_ref, action, current, delivered, report_guidance)
 
-        sources, index = freeze_result_sources(citations)
-        proposal = action.model_dump(mode="json")
-        if complete:
-            proposal["locations"] = [row.model_dump(mode="json") for row in locations]
-        # Only the first confirmed receipt for each cited source is authoritative.
-        pins = {key: source.model_dump(mode="json")
-                for key, source in sources.items()}
-        fingerprint = sha256(dumps([
-            case_id, actor, proposal, mechanisms, pins, [item.model_dump(mode="json") for item in index],
-            sorted((pin.ref, pin.version) for pin in structures),
-            [current[ref, target] for ref, target in adopted],
-        ], sort_keys=True).encode()).hexdigest()
-        snapshot = dict(
-            topology_dependencies=tuple(sorted(structures, key=lambda pin: (pin.ref, str(pin.version)))),
-            decision=DiagnosisDecision(action.kind), mechanisms=mechanisms, reports=reports,
-            summary=action.reason if action.kind == "ABSTAIN" else action.summary,
-            locations=tuple(locations), output_selections=action.output_selections if complete else (),
-            contributions=action.explained_symptoms if complete else (),
-            alternatives=action.alternative_hypotheses if complete else (),
-            relation_refs=action.relation_refs if complete else (), basis_bindings=index,
-            limitations=action.limitations, unresolved=action.unresolved,
-            follow_up=None if complete else action.follow_up,
+        return result_snapshot(
+            case_id, actor, action, locations, mechanisms, reports, structures, citations, current, adopted,
         )
-        return proposal, fingerprint, snapshot, sources
-
 
     return bind
-
-
-def _reject(error, field, result_ref, action, current, delivered):
-    code = str(error).partition(":")[0]
-    message = str(error)
-    if isinstance(error, ReferenceIssue):
-        code, field, message = error.code, error.field, error.guidance
-    if not fullmatch(r"[A-Z][A-Z0-9]*_[A-Z0-9_]+", code):
-        code = "RESULT_ADMISSION_DENIED"
-    kind, _, problem = code.partition("_")
-    repair = "Result"
-    guidance = "Correct this Result field with save_diagnosis and select the saved Result in FINISH."
-    if code == "CLAIM_SOURCE_NOT_DELIVERED":
-        repair = "reasoning"
-        guidance = "Check the Claim grounding or submit a different lawful basis with save_diagnosis."
-    elif code == "DIAGNOSIS_BASIS_NOT_DELIVERED":
-        message = "The cited evidence was not delivered to the current GDA."
-        guidance = (
-            "Obtain authorized delivery or submit a corrected save_diagnosis with a delivered basis. "
-            "Repeating FINISH or editing finish.results alone cannot repair this Result."
-        )
-    elif code == "CTBENCH_ANSWER_FIELDS":
-        guidance = "Correct the output selection with save_diagnosis. Changing finish.note cannot change it."
-    elif result_ref is None and action.kind == "CONCLUDE" and code in {
-        "RCA_REPORT_TARGET_MISMATCH", "RCA_REPORT_NOT_CITED_OR_DELIVERED",
-        "RCA_INDEPENDENT_HVA_REPORT_REQUIRED",
-    }:
-        repair = "reasoning"
-        guidance = report_guidance(action.hypothesis, current, delivered)
-    elif code.startswith(("HYPOTHESIS_", "CLAIM_", "RCA_REPORT_", "RCA_INDEPENDENT_",
-                          "RCA_STRUCTURE_", "RCA_CONTESTED_", "RCA_DECISIVE_")):
-        repair = "reasoning"
-        guidance = (
-            "Review current versions, evidence, independent REPORTs and objections. "
-            "Resolve the indicated issue before resubmitting with save_diagnosis or select a valid Result."
-        )
-    raise ReferenceIssue(
-        kind, problem, field, "", guidance=guidance,
-        details={"message": message, "repair": repair, **({"result_ref": result_ref} if result_ref else {})},
-    )
-
-
-def _check_selection(results, task):
-    def conflict(message):
-        raise ReferenceIssue("FINISH", "INCOMPATIBLE_RESULTS", "references", "", guidance=message)
-
-    if len(results) > 1 and any(row.decision == DiagnosisDecision.ABSTAIN for row in results):
-        conflict("Select ABSTAIN alone.")
-    chosen = [canonical_ref(pin) for row in results if row.decision == DiagnosisDecision.CONCLUDE
-              for pin in row.mechanisms]
-    if len(set(chosen)) != len(chosen):
-        conflict("Select only one revision of each RCA in finish.results.")
-    selected = {canonical_ref(pin) for row in results for pin in row.mechanisms}
-    if any(canonical_ref(pin) in selected for row in results for pin in row.alternatives):
-        conflict("A selected RCA is also an alternative. Choose consistent Results.")
-    if all(row.decision == DiagnosisDecision.CONCLUDE for row in results):
-        covered = {item.symptom for row in results for item in row.contributions}
-        missing = {s.symptom_id for s in task.goal.symptoms} - covered
-        if missing:
-            raise ReferenceIssue(
-                "RCA", "UNEXPLAINED_SYMPTOMS", "references", "",
-                guidance="Investigate remaining symptoms, select another Result or save an explicit partial diagnosis.",
-                details={"unexplained_symptoms": sorted(missing)},
-            )
 
 
 def admit_finish(tx, case_id, actor, result_ids, *, topology_basis=None, check_output=None):
@@ -346,6 +251,6 @@ def admit_finish(tx, case_id, actor, result_ids, *, topology_basis=None, check_o
     if not results:
         raise ReferenceIssue("FINISH", "PROPOSAL_REQUIRED", "references", "",
                              guidance="Select at least one Result saved by save_diagnosis.")
-    _check_selection(results, case.task)
+    check_selection(results, case.task)
     return DiagnosisResult(case_id=case_id, case_revision=case.revision+1, results=tuple(results),
                            source_bindings=sources, config_epoch=current_epochs(tx, case_id).config_epoch)

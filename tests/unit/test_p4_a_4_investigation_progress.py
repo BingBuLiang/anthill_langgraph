@@ -2,7 +2,7 @@
 
 import pytest
 
-from anthill.host.resources import BudgetResource
+from anthill.host.budget import BudgetResource
 from anthill.host.exceptions import BudgetExceeded
 from anthill.host.budget import BudgetLedger
 

@@ -11,6 +11,7 @@ from pydantic import Field, StringConstraints, model_validator
 from anthill.case.result import DiagnosisResult
 from anthill.contracts.base import Ref, StrictModel
 from anthill.contracts.errors import PermissionDenied
+from anthill.evidence.observations import ContextEpochs
 
 
 class CaseStatus(StrEnum):
@@ -190,3 +191,35 @@ class CaseRecord(StrictModel):
         return self.model_copy(update={
             "status": status, "revision": self.revision + 1, "diagnosis_result": result,
         })
+
+
+def current_epochs(tx, case_id):
+    for event in reversed(tx.diagnosis_events(case_id)):
+        if event["kind"] in {"initialized", "runtime_epochs"}:
+            return ContextEpochs(
+                config_epoch=event.get("config_epoch"), state_epoch=event.get("state_epoch")
+            )
+    return ContextEpochs()
+
+
+class UserTaskConstraints(StrictModel):
+    """Operator restrictions can only narrow access. Reading and fault attribution are independent."""
+
+    requested_devices: frozenset[str] = Field(
+        frozenset(), description="Limit reads to these devices. Exclude any denied devices.",
+    )
+    denied_read_devices: frozenset[str] = Field(
+        frozenset(), description="Devices the operator prohibits reading.",
+    )
+    excluded_fault_targets: frozenset[str] = Field(
+        frozenset(), description="Devices excluded from fault attribution.",
+    )
+    denied_operations: frozenset[str] = Field(
+        frozenset(), description="Operations prohibited by the operator.",
+    )
+
+    @model_validator(mode="after")
+    def no_self_contradiction(self) -> UserTaskConstraints:
+        if self.requested_devices & self.denied_read_devices:
+            raise ValueError("requested_devices overlaps denied_read_devices")
+        return self

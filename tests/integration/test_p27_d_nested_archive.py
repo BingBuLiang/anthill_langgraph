@@ -8,7 +8,7 @@ import pytest
 from test_p30_nested_resource_budget import DEVICE, SCOPE, delegate, reported
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose, feedback_from_wire
 
-from anthill.host.resources import BudgetResource as Budget
+from anthill.host.budget import BudgetResource as Budget
 from anthill.network.reads import ReadRequest
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore

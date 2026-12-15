@@ -5,22 +5,15 @@ from json import dumps
 
 from pydantic import ValidationError
 
+from anthill.communication.messages import visible_message
 from anthill.contracts.errors import DomainError, PermissionDenied
 from anthill.evidence.anchors import verified_restore
-from anthill.evidence.tools import (
-    OBSERVATION_READ_ACTIONS,
-    OBSERVATION_SEARCH_ACTIONS,
-)
-from anthill.host.evidence_access import inspection_visible, search_locator_current
-from anthill.host.history import (
-    COGNITION_WRITE_EVENTS,
-    material_delivered,
-    read,
-    source_only_refs,
-)
-from anthill.host.session import project_message
+from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
+from anthill.evidence.search import search_locator_current
+from anthill.evidence.sources import inspection_visible, source_is_current
+from anthill.host.history import COGNITION_WRITE_EVENTS, material_delivered, source_only_refs
+from anthill.host.policy import cli_allowed
 from anthill.knowledge.tools import SkillLoadProposal
-from anthill.network.reads import READ_CLI
 from anthill.topology.versions import topology_rows, topology_version
 
 
@@ -75,7 +68,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
         return None
 
     def project_history(tx, case_id, actor, history, structure):
-        from anthill.host.native_tools import tool_result
+        from anthill.host.tools import tool_result
 
         messages, replayed, refs = [], {}, set()
         latest = {(event["turn"], event["ordinal"]) for _, batch in history[-1:] for event in batch}
@@ -124,7 +117,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         task = tx.get(case_id).task
                         device = issue["device"]
                         safe = safe and (device in task.readable_devices) and (
-                            READ_CLI in task.allowed_operations and READ_CLI not in task.denied_operations
+                            cli_allowed(task)
                         )
                         if safe and issue["allowed_commands"]:
                             try:
@@ -339,3 +332,56 @@ def _project_feedback(event):
             for row in result["operations"]
         ]
     return {**event, "result": value}
+
+
+def project_message(tx, case_id, message, pin, resolve):
+    """Apply the same disclosure check on first send, transport validation and recall."""
+    basis = {}
+    if "reviews" in message:
+        basis = tx.message(case_id, message["message_id"], include_basis=True)["claim_basis"]
+
+    def citation(ref):
+        if ref.startswith("claim:"):
+            proof = basis.get(ref)
+            if not proof or any(not source_is_current(tx, case_id, source) for source in proof["evidence"]):
+                return None
+        return resolve(tx, case_id, message["sender"], ref)
+
+    return visible_message(message, pin, citation=citation)
+
+
+def read(tx, case_id, actor, *, kinds=None):
+    """Read this role's ordered execution history, not a projection or a transferable grant."""
+    inbox = dict(tx.confirmed(case_id, actor))
+    for sequence, event in tx.actor_events(case_id, actor, kinds=kinds):
+        item = dict(event, sequence=sequence)
+        if event["kind"] == "response":
+            _, item["message"], item["finished"] = tx.turn(case_id, event["turn"])
+        elif event["kind"] == "action":
+            _, reply, _ = tx.turn(case_id, event["turn"])
+            item["call"] = reply["tool_calls"][event["ordinal"]]
+        elif event["kind"] == "delivery":
+            received = []
+            for seq in event["confirmed"]:
+                notice = inbox.get(seq)
+                if notice is None:
+                    continue
+                if "message_id" in notice:
+                    msg = tx.message(case_id, notice["message_id"])
+                    if msg["receiver"] != actor:
+                        continue
+                    pins = event["references"].get(str(seq), ())
+                    if "reviews" in msg:
+                        for review in msg["reviews"]:
+                            if review["target_ref"] not in pins:
+                                review.update(references=[], references_withheld=True, body_withheld=True)
+                                review.pop("reason", None)
+                    else:
+                        msg = visible_message(msg, lambda ref, pins=pins: ref if ref in pins else None)
+                    received.append(msg)
+                else:
+                    received.append(notice)
+            item["received"] = received
+        elif "message_id" in event:
+            item["message"] = tx.message(case_id, event["message_id"])
+        yield item

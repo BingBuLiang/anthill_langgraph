@@ -5,7 +5,7 @@ import json
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.topology.proposals import CorrectTopology, RecordTopology
 from anthill.topology.pool import Changes
-from anthill.host.native_tools import compact_schema
+from anthill.host.validation import compact_schema
 
 from test_runtime_evaluation import CASE, GDA, WAIT, diagnose
 from test_structural_assertions_k4 import (

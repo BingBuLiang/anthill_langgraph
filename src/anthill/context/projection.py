@@ -3,22 +3,22 @@
 from hashlib import sha256
 from json import dumps
 
+from anthill.case.records import current_epochs
+from anthill.communication.messages import (
+    GENERAL,
+    VERIFIER,
+    assigned_targets,
+    delivered_requests,
+    formal_request,
+)
 from anthill.context.cognition import diagnosis_context, project_knowledge
 from anthill.context.feedback import repetition_feedback, topology_discovery_feedback
+from anthill.context.history import project_message
 from anthill.context.observation import observation_index
-from anthill.contracts.errors import ContractViolation, DomainError
-from anthill.host.decision_sources import evidence_source
-from anthill.host.epochs import current_epochs
-from anthill.host.history import (
-    SCOPING,
-    delivered_requests,
-    material_delivered,
-    source_only_refs,
-    source_revision,
-)
-from anthill.host.report_authority import GENERAL, VERIFIER, assigned_targets, formal_request
-from anthill.host.session import project_message
-from anthill.reasoning.graph import EpistemicState
+from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
+from anthill.evidence.sources import evidence_source
+from anthill.host.history import SCOPING, material_delivered, source_only_refs, source_revision
+from anthill.reasoning.graph import EpistemicState, resolve_target
 
 
 def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, project) -> dict:
@@ -173,3 +173,39 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                           "stream": span.stream, "byte_range": [span.start_byte, span.end_byte]})
     output["material_refs"] = sorted(refs)
     return output
+
+
+def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, project):
+    pending = dict(tx.pending(case_id, actor))
+    for item in context["events"]:
+        if item["sequence"] not in pending:
+            raise PermissionDenied("MODEL_INPUT_CHANGED")
+        if message := item.get("message"):
+            stored = tx.message(case_id, pending[item["sequence"]]["message_id"])
+            expected = project_message(
+                tx, case_id, stored, lambda ref: resolve(tx, case_id, actor, ref), resolve,
+            )
+            if expected != message:
+                raise PermissionDenied("MODEL_INPUT_REPORT_CHANGED" if "reviews" in stored
+                                       else "MODEL_INPUT_REFERENCE_CHANGED")
+            if not authorize(tx, case_id, actor, "receive", message["sender"]):
+                raise PermissionDenied("MODEL_INPUT_POLICY_CHANGED")
+    if context["owner"] != owner or any(
+        not authorize(tx, case_id, actor, "discover", role) for role in context["capabilities"]
+    ):
+        raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
+    projection = context["projection"]
+    if project:
+        current = project(tx, case_id, actor, tx.history(case_id, actor), events=context["events"])
+        if current.pop("skill_catalog", None) != context.get("skill_catalog"):
+            raise PermissionDenied("MODEL_INPUT_SKILLS_CHANGED")
+        if current != projection:
+            raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
+    for pin in projection.get("material_refs", ()):
+        if pin.startswith("E"):
+            try:
+                evidence_source(tx, case_id, pin)
+            except DomainError as exc:
+                raise PermissionDenied("MODEL_INPUT_EVIDENCE_CHANGED") from exc
+        elif pin.startswith(("hyp:", "claim:")) and resolve_target(tx, case_id, pin) != pin:
+            raise PermissionDenied("MODEL_INPUT_TARGET_UNAVAILABLE")

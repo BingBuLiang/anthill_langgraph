@@ -6,39 +6,32 @@ from collections.abc import Collection, Iterable
 
 from pydantic import Field, model_validator
 
+from anthill.case.records import CaseRecord, TaskContract, UserTaskConstraints
 from anthill.contracts.base import StrictModel
-from anthill.contracts.errors import PermissionDenied
-from anthill.host.task_constraints import UserTaskConstraints
-from anthill.network.reads import READ_CLI
+from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
+from anthill.evidence.anchors import observation_citation
+from anthill.evidence.capture import capture_matches_request
+from anthill.evidence.observations import (
+    InMemoryObservationStore,
+    ObservationRecord,
+    OutputStream,
+    RawOutputRef,
+)
+from anthill.evidence.raw_outputs import RawOutputError, check_archive_identity
+from anthill.host.history import material_delivered, source_revision
+from anthill.network.cli_policy import configuration_scope
+from anthill.network.errors import UnsupportedRead
+from anthill.network.reads import READ_CLI, ReadRequest
+from anthill.reasoning.graph import resolve_target
+from anthill.topology.versions import topology_version
 
 
 def _normalize(devices: Iterable[str]) -> frozenset[str]:
     return frozenset(device.strip().upper() for device in devices if device.strip())
 
 
-def _normalize_operations(operations: Iterable[str]) -> frozenset[str]:
-    """操作标识只去空白，不做大小写归一：只允许实际支持的 CLI 读取。"""
-    return frozenset(operation.strip() for operation in operations if operation.strip())
-
-
 class HostPolicy(StrictModel):
-    r"""可信 Host 侧的授权基线 $\pi_{\mathrm{host}}$。
-
-    **不变量**
-
-    \[
-    R_{\mathrm{host}}\cap D^{\mathrm{host}}_{\mathrm{read}}=\varnothing,
-    \qquad
-    O_{\mathrm{host}}\cap O^{\mathrm{host}}_{\mathrm{deny}}=\varnothing.
-    \]
-
-    Attributes:
-        readable_devices: Host 允许读取的设备；仍需与部署清单求交。
-        denied_read_devices: Host 明确禁止读取的设备。
-        allowed_operations: Host 允许的只读能力；当前只支持 READ_CLI。
-        denied_operations: Host 明确禁止的操作。
-        excluded_fault_targets: Host 层面不允许作为故障归因的设备。
-    """
+    """可信 Host 侧的授权基线。"""
 
     readable_devices: frozenset[str]
     denied_read_devices: frozenset[str] = frozenset()
@@ -56,34 +49,11 @@ class HostPolicy(StrictModel):
         return self
 
 
-class EffectivePolicy(StrictModel):
-    r"""核定后的生效策略 $\pi$，可直接写入 `TaskContract`。
-
-    本对象只表示“Host 允许什么”，不表示“某个具体查询一定成功”：
-    查询还要满足参数契约、覆盖条件与当前调查范围 $\rho_t$。
-
-    Attributes:
-        readable_devices: 生效可读设备 $R$；非空。
-        denied_read_devices: 生效禁止读取设备 $D_{\mathrm{read}}$。
-        excluded_fault_targets: 生效排除故障归因设备 $E$。
-        allowed_operations: 生效允许操作 $O_{\mathrm{allow}}$；非空。
-        denied_operations: 生效禁止操作 $O_{\mathrm{deny}}$。
-    """
+class EffectivePolicy(HostPolicy):
+    """核定后的生效策略，可直接写入 `TaskContract`。"""
 
     readable_devices: frozenset[str] = Field(min_length=1)
-    denied_read_devices: frozenset[str] = frozenset()
-    excluded_fault_targets: frozenset[str] = frozenset()
     allowed_operations: frozenset[str] = Field(min_length=1)
-    denied_operations: frozenset[str] = frozenset()
-    allowed_config_sections: frozenset[str] = frozenset()
-
-    @model_validator(mode="after")
-    def no_conflict(self) -> EffectivePolicy:
-        if self.readable_devices & self.denied_read_devices:
-            raise ValueError("readable_devices overlaps denied_read_devices")
-        if self.allowed_operations & self.denied_operations:
-            raise ValueError("allowed_operations overlaps denied_operations")
-        return self
 
 
 def default_read_policy(
@@ -105,28 +75,7 @@ def resolve_policy(
     user_constraints: UserTaskConstraints,
     cli_requested_devices: Collection[str] = (),
 ) -> EffectivePolicy:
-    r"""合成生效策略。
-
-    顺序（每一步都只能收窄）：
-
-    1. 部署清单与 Host 基线求交；
-    2. CLI 请求收窄；请求了未部署设备直接拒绝；
-    3. Question 中的收窄提示求交；若与部署清单无交集则拒绝；
-    4. 扣除 Host 与用户禁止读取的设备；
-    5. 操作集合：Host 基线 ∩ READ_CLI，再扣除两侧禁止项。
-
-    Args:
-        deployed_devices: 运行时发现的可信节点清单。
-        host_policy: 可信 Host 授权基线。
-        user_constraints: 从 Question 抽取的用户限制候选 $\hat\pi_u$。
-        cli_requested_devices: 操作者在命令行点名的设备；只是收窄提示。
-
-    Returns:
-        生效策略；其 `readable_devices` 与 `allowed_operations` 均非空。
-
-    Raises:
-        PermissionDenied: 请求了未部署设备、收窄后没有可读设备，或没有可用操作。
-    """
+    """合成生效策略。"""
     deployed = _normalize(deployed_devices)
     readable = deployed & _normalize(host_policy.readable_devices)
 
@@ -159,12 +108,11 @@ def resolve_policy(
             "the task cannot start without authorized read access"
         )
 
-    allowed_operations = (
-        frozenset(host_policy.allowed_operations) & {READ_CLI}
-    ) - _normalize_operations(
-        host_policy.denied_operations
-    ) - _normalize_operations(user_constraints.denied_operations)
-    if not allowed_operations:
+    denied_operations = frozenset(
+        op.strip() for op in host_policy.denied_operations | user_constraints.denied_operations
+        if op.strip()
+    )
+    if READ_CLI not in host_policy.allowed_operations or READ_CLI in denied_operations:
         raise PermissionDenied(
             "no authorized read operation remains after policy resolution; "
             "the task cannot start without an executable read capability"
@@ -177,8 +125,239 @@ def resolve_policy(
             _normalize(host_policy.excluded_fault_targets)
             | _normalize(user_constraints.excluded_fault_targets)
         ) & deployed,
-        allowed_operations=allowed_operations,
+        allowed_operations=frozenset({READ_CLI}),
         allowed_config_sections=host_policy.allowed_config_sections,
-        denied_operations=_normalize_operations(host_policy.denied_operations)
-        | _normalize_operations(user_constraints.denied_operations),
+        denied_operations=denied_operations,
     )
+
+
+class ReadPermissionPolicy:
+    """Host grants for CLI reads, including restricted daemon configuration."""
+
+    def __init__(
+        self,
+        supported_operations: set[str],
+        denied_operations: set[str] | None = None,
+        allowed_config_sections: set[str] | None = None,
+        denied_config_sections: set[str] | None = None,
+    ) -> None:
+        """初始化只读授权策略。"""
+        self._supported = frozenset(supported_operations)
+        self._denied = frozenset(denied_operations or ())
+        self._allowed_sections = frozenset(allowed_config_sections or ())
+        self._denied_sections = frozenset(denied_config_sections or ())
+
+    @classmethod
+    def for_task(cls, task: TaskContract) -> "ReadPermissionPolicy":
+        return cls(
+            set(task.allowed_operations), set(task.denied_operations),
+            set(task.allowed_config_sections), set(task.denied_config_sections),
+        )
+
+    @property
+    def supported_operations(self) -> frozenset[str]:
+        """返回构造时冻结的只读能力集合。"""
+        return self._supported
+
+    @property
+    def denied_operations(self) -> frozenset[str]:
+        """返回构造时冻结的显式拒绝操作集合。"""
+        return self._denied
+
+    def check(self, task: TaskContract, request: ReadRequest) -> None:
+        if request.device in task.denied_read_devices:
+            raise PermissionDenied(f"device read denied: {request.device}")
+        if request.device not in task.readable_devices:
+            raise PermissionDenied(f"device not readable: {request.device}")
+        if READ_CLI in self._denied or READ_CLI in task.denied_operations:
+            raise PermissionDenied("CLI read denied")
+        if READ_CLI not in self._supported or READ_CLI not in task.allowed_operations:
+            raise UnsupportedRead(READ_CLI)
+        configuration, section = configuration_scope(request.command)
+        if not configuration:
+            return
+        denied = task.denied_config_sections | self._denied_sections
+        if "all" in denied:
+            raise PermissionDenied("configuration denied")
+        if section is None:
+            if denied:
+                raise PermissionDenied("configuration includes restricted sections")
+            return
+        if section in task.denied_config_sections:
+            raise PermissionDenied(f"config section denied by task: {section}")
+        if section not in task.allowed_config_sections:
+            raise PermissionDenied(f"config section not allowed by task: {section}")
+        if section in self._denied_sections:
+            raise PermissionDenied(f"config section denied by policy: {section}")
+        if section not in self._allowed_sections:
+            raise PermissionDenied(f"config section not allowed by policy: {section}")
+
+
+def authorize_raw_stream(
+    case: CaseRecord, current: CaseRecord, observation: ObservationRecord | None,
+    stream: OutputStream,
+) -> tuple[ObservationRecord, RawOutputRef]:
+    """Bind the committed observation to the current task before disclosing a raw stream."""
+    if case.case_id != current.case_id or current.task != case.task:
+        raise RawOutputError("RAW_OUTPUT_CASE_CONTEXT_MISMATCH")
+    if observation is None:
+        raise RawOutputError("RAW_OUTPUT_OBSERVATION_NOT_COMMITTED")
+    check_archive_identity(current.case_id, observation)
+    ReadPermissionPolicy.for_task(current.task).check(current.task, observation.request)
+    ref = next((item for item in observation.raw_output_refs if item.stream == stream), None)
+    if ref is None:
+        raise RawOutputError("RAW_OUTPUT_STREAM_UNAVAILABLE")
+    return observation, ref
+
+
+def authorize_observation(task, observation):
+    if observation.request is None or not observation.matches_request(observation.request):
+        return False
+    try:
+        ReadPermissionPolicy.for_task(task).check(task, observation.request)
+    except DomainError:
+        return False
+    return True
+
+
+def authorized_stdout(case, observation) -> bool:
+    """Check both the requested scope and the physical capture, including historical reads."""
+    return (
+        observation is not None
+        and observation.case_id == case.case_id
+        and observation.usable_stdout
+        and authorize_observation(case.task, observation)
+        and capture_matches_request(observation)
+    )
+
+
+def require_current_basis(tx, case_id, actor, *, topology=True, topology_chain=False):
+    turn = tx.instances(case_id)[actor]["turn"]
+    basis = tx.turn_basis(case_id, turn)
+    current = source_revision(tx, case_id)
+    if not basis or basis.get("case") != current["case"]:
+        raise ContractViolation("MODEL_CASE_CONTEXT_CHANGED")
+    if not topology:
+        return
+    expected = basis.get("topology")
+    if topology_chain:
+        for action in tx.actions(case_id, turn):
+            if action["name"] not in {"record_topology", "correct_topology"} or action["outcome"] != "EXECUTED":
+                continue
+            transition = action.get("result", {}).get("_topology_transition")
+            if transition:
+                before, after = transition
+                if before != expected:
+                    raise ContractViolation("TOPOLOGY_CONTEXT_CHANGED")
+                expected = after
+    if expected != current["topology"]:
+        raise ContractViolation("TOPOLOGY_CONTEXT_CHANGED")
+
+
+def resolve(tx, case_id, actor, ref, *, snapshot, material):
+    if candidate := tx.saved_result(case_id, ref):
+        return ref if candidate["actor"] == actor else None
+    if target := resolve_target(tx, case_id, ref):
+        if target in material_delivered(tx, case_id, actor):
+            return target
+        # The recipient's first wire can carry an authorized INFORM or open REQUEST.
+        # A queued reference alone does not authorize recall or onward disclosure.
+        for _, event in tx.pending(case_id, actor):
+            if "message_id" not in event:
+                continue
+            message = tx.message(case_id, event["message_id"])
+            if message["receiver"] != actor or target not in (
+                *message["references"], *message.get("targets", ()),
+            ):
+                continue
+            if message["primitive"] == "INFORM" or event["message_id"] in tx.relations(case_id):
+                return target
+        return None
+    if ref.startswith("topology:"):
+        key, _, version = ref.rpartition("@")
+        basis = snapshot(tx, case_id)[1].citation_basis().get(key)
+        if not basis or topology_version(basis) != version:
+            return None
+        pin = ref
+    else:
+        pin = material(tx, case_id, ref)
+    if pin is not None and any(
+        "message_id" in event and pin in tx.message(case_id, event["message_id"])["references"]
+        for _, event in tx.pending(case_id, actor)
+    ):
+        return pin
+    return pin if pin in material_delivered(tx, case_id, actor) else None
+
+
+def read_access(tx, case_id, actor, *, gateway=None, read_gateway, command_catalog):
+    case = tx.get(case_id)
+    if gateway is None and read_gateway:
+        gateway = read_gateway(case, InMemoryObservationStore(), actor)
+    if gateway is None:
+        return False, False
+    cli = cli_allowed(case.task) and getattr(
+        gateway, "supports_cli", callable(getattr(gateway, "admit_cli_request", None)),
+    )
+    refresh = getattr(gateway, "supports_refresh", command_catalog is None)
+    return cli, refresh
+
+
+def authorize(
+    tx, case_id, actor, op, target, *, read_access, registered, allow_model_raw_output,
+    store, command_catalog, read_gateway, material, resolve,
+):
+    if op in {"menu", "dispatch"}:
+        if target == "read_cli":
+            return read_access(tx, case_id, actor)[0]
+        if target in {"read_observation", "search_observations"}:
+            if not allow_model_raw_output or store is None:
+                if op == "dispatch":
+                    raise PermissionDenied("ARCHIVE_TEXT_DISABLED")
+                return False
+        if target != "list_commands" or op == "dispatch":
+            return True
+        task = tx.get(case_id).task
+        if not command_catalog or not read_gateway or not cli_allowed(task):
+            return False
+        gateway = read_gateway(tx.get(case_id), InMemoryObservationStore(), actor)
+        return any(gateway.replay_commands(
+            device, case_id=case_id, authorized=(device in task.readable_devices), permits=None,
+        ) for device in task.readable_devices if device in command_catalog)
+    if op in {"start", "discover", "invoke", "request", "handoff", "inform", "report", "cancel"}:
+        return target in registered
+    if op == "disclose":
+        ref = target[1]
+        if ref.startswith("E"):
+            return ref in material_delivered(tx, case_id, actor) and material(tx, case_id, ref) == ref
+        if ref.startswith("topology:"):
+            return ref in material_delivered(tx, case_id, actor) and resolve(tx, case_id, actor, ref) == ref
+        # Resolution can expose the next inbox item; disclosure needs a receipt, not a queue entry.
+        if ref.startswith(("hyp:", "claim:")):
+            return ref in material_delivered(tx, case_id, actor)
+        return False
+    if op in {"receive", "accept_handoff"}:
+        return target in tx.instances(case_id)
+    return op == "finish"
+
+
+def message_pins(tx, case_id, actor, args, resolve, *, handoff_to=None, authorize=None):
+    pins = []
+    for ref in args.get("references", ()):
+        if handoff_to is not None and ref.startswith("O"):
+            def current(pin):
+                if authorize(tx, case_id, actor, "disclose", (handoff_to, pin)):
+                    return resolve(tx, case_id, actor, pin)
+
+            pin = observation_citation(
+                tx, case_id, ref, material_delivered(tx, case_id, actor), current,
+            )
+        else:
+            pin = resolve(tx, case_id, actor, ref)
+        if not isinstance(pin, str) or not pin:
+            raise ValueError("REFERENCE_DENIED")
+        pins.append(pin)
+    return pins
+
+
+def cli_allowed(task):
+    return READ_CLI in task.allowed_operations and READ_CLI not in task.denied_operations

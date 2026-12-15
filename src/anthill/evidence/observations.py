@@ -29,11 +29,16 @@ class ObservationStatus(StrEnum):
     """目标设备或环境不支持该采集能力。"""
 
 
-class VersionAnchor(StrictModel):
-    """观测时间窗口与版本锚点。未知版本不能当作通配符。"""
+class ContextEpochs(StrictModel):
+    """调用方关注的配置和运行状态版本。"""
 
     config_epoch: str | None = None
     state_epoch: str | None = None
+
+
+class VersionAnchor(ContextEpochs):
+    """观测时间窗口与版本锚点。未知版本不能当作通配符。"""
+
     observed_at: AwareDatetime
     collection_started_at: AwareDatetime | None = None
     collection_ended_at: AwareDatetime | None = None
@@ -195,3 +200,8 @@ class InMemoryObservationStore:
             for record in self._records.values()
             if record.case_id == case_id
         )
+
+
+# Classify recorded events only. These sets are not tool registrations.
+OBSERVATION_READ_ACTIONS = frozenset({"read_observation"})
+OBSERVATION_SEARCH_ACTIONS = frozenset({"search_observations"})

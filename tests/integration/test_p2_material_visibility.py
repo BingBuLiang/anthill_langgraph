@@ -10,7 +10,7 @@ from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.host.history import material_delivered
 from anthill.host.policy import HostPolicy
-from anthill.host.resources import BudgetResource
+from anthill.host.budget import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.reads import READ_CLI
 

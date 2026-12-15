@@ -1,6 +1,7 @@
 """Safe, bounded projection of structured proposal validation errors."""
 
 import re
+from typing import Any
 
 from pydantic import JsonValue, ValidationError
 
@@ -39,112 +40,44 @@ def schema_vocabulary(schema: JsonValue) -> tuple[set[str], set[str]]:
     return names, values
 
 
-def _deref(schema: JsonValue, node: JsonValue) -> dict[str, JsonValue] | None:
-    if not isinstance(node, dict):
-        return None
-    seen: set[str] = set()
-    cur: dict[str, JsonValue] = node
-    while isinstance(ref := cur.get("$ref"), str):
-        if ref in seen or not ref.startswith("#/$defs/") or not isinstance(schema, dict):
-            break
-        seen.add(ref)
-        defs = schema.get("$defs")
-        target = defs.get(ref.removeprefix("#/$defs/")) if isinstance(defs, dict) else None
-        if not isinstance(target, dict):
-            break
-        cur = target
-    return cur
-
-
-def _unwrap_variants(schema: JsonValue, node: JsonValue) -> list[dict[str, JsonValue]]:
-    resolved = _deref(schema, node)
-    if resolved is None:
-        return []
-    variants: list[dict[str, JsonValue]] = [resolved]
-    for key in ("anyOf", "oneOf"):
-        branches = resolved.get(key)
-        if isinstance(branches, list):
-            for branch in branches:
-                item = _deref(schema, branch)
-                if item is not None and item.get("type") != "null":
-                    variants.append(item)
-    return variants
-
-
-def _schema_node_at(schema: JsonValue, loc: tuple[int | str, ...]) -> dict[str, JsonValue] | None:
+def _field_metadata(schema, loc):
+    """Follow the Pydantic location once. Keep the selected discriminated branch."""
     if not isinstance(schema, dict):
-        return None
-    node = _deref(schema, schema)
+        return (), (), None, {}
+    definitions = schema.get("$defs", {})
+
+    def variants(node):
+        if not isinstance(node, dict):
+            return
+        if "$ref" in node:
+            node = definitions.get(node["$ref"].removeprefix("#/$defs/"), {})
+        yield node
+        for option in (*node.get("anyOf", ()), *node.get("oneOf", ())):
+            if isinstance(option, dict):
+                ref = option.get("$ref")
+                yield definitions.get(ref.removeprefix("#/$defs/"), {}) if ref else option
+
+    node, branch = schema, None
+    parent = tuple(variants(node))
     for segment in loc:
-        if node is None:
-            return None
-        candidates = _unwrap_variants(schema, node)
-        next_node: dict[str, JsonValue] | None = None
-        if isinstance(segment, int):
-            for candidate in candidates:
-                if "items" in candidate:
-                    next_node = _deref(schema, candidate["items"])
-                    break
-        else:
-            for candidate in candidates:
-                disc = candidate.get("discriminator")
-                if isinstance(disc, dict) and isinstance(mapping := disc.get("mapping"), dict):
-                    if segment in mapping:
-                        next_node = _deref(schema, {"$ref": mapping[segment]})
-                        break
-                props = candidate.get("properties")
-                if isinstance(props, dict) and segment in props:
-                    next_node = _deref(schema, props[segment])
-                    break
-        node = next_node
-    return node
-
-
-def _allowed_fields(schema: JsonValue, node: dict[str, JsonValue] | None) -> tuple[str, ...]:
-    if node is None:
-        return ()
-    fields: set[str] = set()
-    for variant in _unwrap_variants(schema, node):
-        if isinstance(props := variant.get("properties"), dict):
-            fields.update(key for key in props if isinstance(key, str))
-    return tuple(sorted(fields))
-
-
-def _required_fields(schema: JsonValue, node: dict[str, JsonValue] | None) -> tuple[str, ...]:
-    if node is None:
-        return ()
-    fields: set[str] = set()
-    for variant in _unwrap_variants(schema, node):
-        if isinstance(req := variant.get("required"), list):
-            fields.update(key for key in req if isinstance(key, str))
-    return tuple(sorted(fields))
-
-
-def _discriminator_info(
-    schema: JsonValue, node: dict[str, JsonValue] | None,
-) -> tuple[str | None, tuple[str, ...]]:
-    if node is None:
-        return None, ()
-    for variant in _unwrap_variants(schema, node):
-        disc = variant.get("discriminator")
-        if isinstance(disc, dict):
-            prop = disc.get("propertyName")
-            mapping = disc.get("mapping")
-            tags = tuple(sorted(mapping.keys())) if isinstance(mapping, dict) else ()
-            return (prop if isinstance(prop, str) else None), tags
-    return None, ()
-
-
-def _union_branch_label(loc: tuple[int | str, ...], schema: JsonValue) -> str | None:
-    if not isinstance(schema, dict):
-        return None
-    for index, segment in enumerate(loc):
-        if isinstance(segment, str) and index > 0:
-            parent = _schema_node_at(schema, loc[:index])
-            _, tags = _discriminator_info(schema, parent)
-            if segment in tags:
-                return segment
-    return None
+        parent = tuple(variants(node))
+        node = {}
+        for candidate in parent:
+            disc = candidate.get("discriminator", {})
+            if isinstance(segment, int) and "items" in candidate:
+                node = candidate["items"]
+                break
+            if segment in disc.get("mapping", {}):
+                branch = branch or segment
+                node = {"$ref": disc["mapping"][segment]}
+                break
+            if segment in candidate.get("properties", {}):
+                node = candidate["properties"][segment]
+                break
+    allowed = sorted({key for obj in parent for key in obj.get("properties", {})})
+    required = sorted({key for obj in parent for key in obj.get("required", ())})
+    disc = next((obj["discriminator"] for obj in variants(node) if "discriminator" in obj), {})
+    return allowed, required, branch, disc
 
 
 def _safe_value_error_message(issue: dict, path: str) -> str:
@@ -152,8 +85,7 @@ def _safe_value_error_message(issue: dict, path: str) -> str:
     err = context.get("error")
     err_text = str(err) if err is not None else str(issue.get("msg", ""))
     # Strip Pydantic's generic "Value error, " prefix while keeping only bounded static text.
-    if err_text.startswith("Value error, "):
-        err_text = err_text.removeprefix("Value error, ")
+    err_text = err_text.removeprefix("Value error, ")
     if err_text and len(err_text) <= 180 and "\n" not in err_text:
         return f"Constraint failed at '{path or '$'}': {err_text}."
     return f"'{path or '$'}' violated a schema validation constraint; check field combinations and required values."
@@ -198,18 +130,14 @@ def validation_detail(
             field = context["field"]
             path = f"{path}.{field}" if path else str(field)
 
-        parent_loc = loc[:-1] if loc else ()
         parent_path = path.rsplit(".", 1)[0] if "." in path else "$"
-        parent_node = _schema_node_at(schema, parent_loc)
-        allowed = _allowed_fields(schema, parent_node)
-        branch_tag = _union_branch_label(loc, schema)
-
+        if error_type in {"extra_forbidden", "missing", "union_tag_invalid", "union_tag_not_found"}:
+            allowed, required, branch_tag, discriminator = _field_metadata(schema, loc)
+        constraint = error_type
         if error_type in {"union_tag_invalid", "union_tag_not_found"}:
-            union_node = _schema_node_at(schema, loc)
-            disc_prop, allowed_tags = _discriminator_info(schema, union_node)
-            if disc_prop and path == "action":
-                path = f"action.{disc_prop}"
-            elif disc_prop and not path.endswith(f".{disc_prop}"):
+            disc_prop = discriminator.get("propertyName")
+            allowed_tags = sorted(discriminator.get("mapping", {}))
+            if disc_prop and not path.endswith(f".{disc_prop}"):
                 path = f"{path}.{disc_prop}" if path else disc_prop
             raw_tag = context.get("tag")
             safe_tag = (
@@ -225,7 +153,6 @@ def validation_detail(
                 message = f"{tag_note}Allowed types: {expected}."
             else:
                 message = f"{tag_note}Use a valid discriminator value declared by the output schema."
-            constraint = error_type
         elif error_type == "extra_forbidden":
             allowed_note = (
                 f" Allowed fields on {parent_path}: {', '.join(allowed[:20])}."
@@ -237,16 +164,12 @@ def validation_detail(
                 if extra_field
                 else f"Remove undeclared fields from '{parent_path}'{branch_note}.{allowed_note}"
             )
-            constraint = error_type
         elif error_type == "missing":
             branch_note = f" for '{branch_tag}'" if branch_tag else ""
-            required = _required_fields(schema, parent_node)
             req_note = f" Required fields: {', '.join(required)}." if required else ""
             message = f"Supply missing required field '{path}'{branch_note}.{req_note}"
-            constraint = error_type
-        elif error_type == "literal_error" and isinstance(expected := context.get("expected"), str):
+        elif error_type in {"literal_error", "enum"} and isinstance(expected := context.get("expected"), str):
             message = f"Use one of the allowed values for '{path}': {expected}."
-            constraint = error_type
         elif error_type in {"greater_than_equal", "less_than_equal", "greater_than", "less_than"}:
             bound, direction = {
                 "greater_than_equal": ("ge", "at least"), "less_than_equal": ("le", "at most"),
@@ -256,21 +179,18 @@ def validation_detail(
             constraint = f"{bound}={limit}"
             message = f"Supply a number {direction} {limit}."
             field = schema.get("properties", {}).get(path, {}) if isinstance(schema, dict) else {}
-            if "minimum" in field and "maximum" in field:
+            if isinstance(field, dict) and "minimum" in field and "maximum" in field:
                 message = f"Supply a number from {field['minimum']} to {field['maximum']} inclusive."
         elif error_type in _VALUE_DETAILS or error_type.startswith(_CUSTOM_PREFIXES):
             message = issue["msg"]  # Static templates from the proposal contracts.
-            constraint = error_type
         elif error_type == "value_error":
             message = (
                 f"Check field combinations and required values at '{path or '$'}'."
                 if redact_unknown else _safe_value_error_message(issue, path)
             )
-            constraint = error_type
         elif error_type in {"string_too_long", "too_long", "string_too_short", "too_short"}:
             upper = error_type.endswith("_long")
             bound = "max_length" if upper else "min_length"
-            constraint = error_type
             message = "Use the type and constraints declared in the output schema."
             if isinstance(limit := context.get(bound), int):
                 unit = "characters" if error_type.startswith("string_") else "items"
@@ -281,7 +201,6 @@ def validation_detail(
             message = {
                 "json_invalid": "Return one syntactically valid JSON object.",
             }.get(error_type, "Use the type and constraints declared in the output schema.")
-            constraint = error_type
 
         detail = schema_issue(error_type, path[:160] or "$", message[:480])
         detail["constraint"] = constraint
@@ -335,3 +254,36 @@ def schema_issue(
         "message": message,
         "retryable": True,
     }
+
+
+def compact_schema(
+    value: object, *, named_members: bool = False,
+) -> Any:
+    """Keep descriptions, named members and constraints at every schema depth."""
+    if isinstance(value, list):
+        return [compact_schema(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        key: (
+            item if not named_members and key in {"const", "enum"}
+            else compact_schema(
+                item,
+                named_members=not named_members and key in {
+                    "properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
+                },
+            )
+        )
+        for key, item in value.items()
+        if named_members or key not in {"title", "examples", "default"}
+    }
+
+
+def rejection_result(feedback):
+    errors = [{
+        "field": row.get("field_path") or "$",
+        "code": row.get("code") or row.get("error_type") or feedback["reason_code"],
+        "guidance": row.get("next_step") or row.get("message") or feedback.get("guidance")
+        or "Use the authorized parameters and retry.",
+    } for row in (feedback.get("detail") or ({},))]
+    return {"status": "REJECTED", "errors": errors}

@@ -8,7 +8,7 @@ from test_p4_a_2_vertical_slices import RecordEnvironment
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose
 
 from anthill.host.policy import HostPolicy
-from anthill.host.resources import BudgetResource
+from anthill.host.budget import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 from anthill.network.reads import READ_CLI

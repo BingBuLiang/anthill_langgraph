@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from anthill.host.epochs import ContextEpochs
+from anthill.evidence.observations import ContextEpochs
 from anthill.network.tools import CliReadProposal
 from anthill.evidence.read_reuse import reusable_observation
 

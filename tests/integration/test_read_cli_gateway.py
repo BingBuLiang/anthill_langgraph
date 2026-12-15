@@ -9,7 +9,7 @@ import pytest
 
 from anthill.case.records import CaseRecord, DiagnosisGoal, Symptom, TaskContract
 from anthill.evidence.observations import InMemoryObservationStore, ObservationStatus
-from anthill.host.permissions import ReadPermissionPolicy
+from anthill.host.policy import ReadPermissionPolicy
 from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
 from anthill.network.cli_policy import FRR_READ_POLICY
 from anthill.network.gateway import GatekeepingReadGateway

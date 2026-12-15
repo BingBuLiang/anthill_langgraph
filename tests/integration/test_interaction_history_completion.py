@@ -15,7 +15,7 @@ from test_runtime_provider import install_transport
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.context.projection import load_context
-from anthill.host.epochs import current_epochs
+from anthill.case.records import current_epochs
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import delivered_messages
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel

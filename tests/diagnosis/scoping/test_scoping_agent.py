@@ -25,8 +25,8 @@ from anthill.case.records import TaskContract
 from anthill.entrypoints.interpretation import TaskInterpretationError, draft_interpretation
 from anthill.host.budget import BudgetLedger
 from anthill.host.policy import default_read_policy, resolve_policy
-from anthill.host.resources import BudgetResource
-from anthill.host.task_constraints import UserTaskConstraints
+from anthill.host.budget import BudgetResource
+from anthill.case.records import UserTaskConstraints
 
 _EXAMPLES = Path(__file__).resolve().parents[3] / "examples"
 _BGP_NODES = ("CLIENT", "CE", "ISP", "ORIGIN", "SERVER")
@@ -191,7 +191,7 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
 
     from anthill.contracts.errors import ContractViolation
     from anthill.entrypoints.input import StartDiagnosisCommand
-    from anthill.host.task_admission import interpret_request
+    from anthill.entrypoints.task_admission import interpret_request
 
 
     text = "Destination unreachable from CE; keep ISP untouched."
@@ -301,7 +301,7 @@ async def test_unresolved_constraints_cannot_be_cleared_by_candidates(text, quot
 
     from anthill.contracts.errors import ContractViolation
     from anthill.entrypoints.input import StartDiagnosisCommand
-    from anthill.host.task_admission import interpret_request
+    from anthill.entrypoints.task_admission import interpret_request
 
 
     draft = draft_interpretation(text)
@@ -346,7 +346,7 @@ async def test_initial_constraints_remain_separate_from_observation_authority(
     from anthill.contracts.errors import ContractViolation
     from anthill.entrypoints.input import StartDiagnosisCommand
     from anthill.host.policy import HostPolicy
-    from anthill.host.task_admission import interpret_request
+    from anthill.entrypoints.task_admission import interpret_request
 
 
     clause = {

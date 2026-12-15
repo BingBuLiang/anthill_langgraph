@@ -14,7 +14,7 @@ from anthill.contracts.errors import ContractViolation
 from anthill.ctbench.session import CTBenchReadPolicy, capture_commands
 from anthill.evidence.observations import ObservationRecord
 from anthill.evidence.raw_outputs import RawOutputStore
-from anthill.host.permissions import ReadPermissionPolicy
+from anthill.host.policy import ReadPermissionPolicy
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.reads import ReadRequest

@@ -13,9 +13,10 @@ from anthill.agents.models import AgentBlueprint
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.host import history, loop
+from anthill.context import history
+from anthill.host import loop
 from anthill.host.dispatch import dispatch
-from anthill.host.resources import BudgetResource
+from anthill.host.budget import BudgetResource
 from anthill.infrastructure.agent_trajectory import export_agent_trajectory
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 

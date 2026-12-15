@@ -3,7 +3,7 @@
 import pytest
 
 from anthill.host.exceptions import ModelCallFailed
-from anthill.host.native_tools import native_action
+from anthill.host.tools import native_action
 
 
 @pytest.mark.parametrize("raw,code", [

@@ -3,6 +3,7 @@
 from ipaddress import ip_address, ip_interface
 from urllib.parse import unquote
 
+from anthill.evidence.sources import bounded_lookup
 from anthill.topology.pool import Query, TopologyPool, content
 from anthill.topology.versions import entity_ref, topology_version
 
@@ -82,3 +83,15 @@ def recalled_structure(graph, ref):
         return {"nodes": [content(graph.nodes[name])]}
     edge = graph.edges[name]
     return {"edges": [content(edge)], "nodes": [content(graph.nodes[n]) for n in sorted({edge.source, edge.target})]}
+
+
+def source_lookup(tx, case, epochs, allow_text, reserve=None):
+    lookup = bounded_lookup(tx, case, epochs, allow_text, reserve)
+
+    def allowed(ref, basis):
+        return basis == "unresolved" if ref == "task:question" else bool(lookup(ref))
+
+    def visible(graph):
+        return select_topology(graph, allowed)
+
+    return lookup, visible

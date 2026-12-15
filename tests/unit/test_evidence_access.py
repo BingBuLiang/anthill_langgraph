@@ -5,8 +5,8 @@ from json import loads
 
 import pytest
 
-from anthill.host.decision_sources import material_delivered
-from anthill.host.resources import BudgetResource as Budget
+from anthill.host.history import material_delivered
+from anthill.host.budget import BudgetResource as Budget
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from tests.archive_fixture import archive_case
 

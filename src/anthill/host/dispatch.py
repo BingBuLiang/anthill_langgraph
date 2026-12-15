@@ -3,47 +3,35 @@
 from re import fullmatch
 from time import time
 
-from pydantic import JsonValue, ValidationError
+from pydantic import ValidationError
 
 from anthill.case.records import CaseStatus
-from anthill.communication.messages import ACTIONS, close_request, resolve_receiver, send_message
-from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
-from anthill.contracts.references import ReferenceIssue
-from anthill.host.budget import BudgetLedger
-from anthill.host.diagnosis_context import (
+from anthill.case.tools import (
     RESULT_WRITE_EVENTS,
+    diagnosis_validation,
+    finish_validation,
     result_feedback,
+    result_reference,
+    result_rejection,
     saved_result_coverage,
 )
+from anthill.communication.messages import GENERAL, close_request
+from anthill.communication.tools import ACTION_NAMES, report_reference, request_validation, send
+from anthill.context.tools import PERMISSION_GUIDANCE as CONTEXT_GUIDANCE
+from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
+from anthill.contracts.references import ReferenceIssue
+from anthill.evidence.tools import PERMISSION_GUIDANCE as EVIDENCE_GUIDANCE
+from anthill.host.budget import BudgetLedger, BudgetResource
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
-from anthill.host.history import COGNITION_WRITE_TOOLS, SCOPING, material_delivered
-from anthill.host.native_tools import native_action
-from anthill.host.observation_citations import observation_citation
-from anthill.host.report_authority import GENERAL, request_targets
-from anthill.host.resources import BudgetResource
-from anthill.host.validation import validation_detail
+from anthill.host.history import COGNITION_WRITE_TOOLS, SCOPING
+from anthill.host.tools import native_action
+from anthill.host.validation import rejection_result, validation_detail
 from anthill.network.errors import CliCommandDenied
-from anthill.reasoning.result_proposals import result_field
+from anthill.network.tools import PERMISSION_GUIDANCE as NETWORK_GUIDANCE
+from anthill.network.tools import cli_rejection
+from anthill.reasoning.tools import cognition_reference, cognition_rejection
 
-_PUBLIC_PERMISSION_GUIDANCE = {
-    "ARCHIVE_CURSOR_INVALID": "Restart the search or use the cursor returned for the same query.",
-    "ARCHIVE_SOURCE_STALE": "Obtain current authorized evidence before restoring this text.",
-    "ARCHIVE_SOURCE_UNAVAILABLE": "Use another authorized observation or obtain current evidence.",
-    "ARCHIVE_TEXT_DISABLED": "Raw archive text is unavailable; use authorized structured evidence.",
-    "DEVICE_OUTSIDE_SCOPE": "Choose a device in readable_devices and an authorized operation.",
-    "EVIDENCE_UNAVAILABLE": "Use a current evidence reference available to you.",
-    "EXCERPT_REQUIRES_AUTHORIZED_ARCHIVE": (
-        "inspect_evidence accepts an Evidence Fact reference, not a Span. For original text, "
-        "reuse the delivered Span or call read_observation with its authorized observation and range."
-    ),
-    "OBSERVATION_REQUIRES_OBSERVATION_TOOL": (
-        "Use read_observation for original output or recall_context for authorized observation metadata. "
-        "Use inspect_evidence only with an Evidence Fact reference."
-    ),
-    "RECALL_CURSOR_INVALID": "Restart recall_context or use the cursor returned for the same target.",
-    "RECALL_UNAVAILABLE": "Use a visible message, own turn or exact material reference.",
-    "USE_READ_CLI": "For CLI reads, use read_cli with device, command, and purpose.",
-}
+_PUBLIC_PERMISSION_GUIDANCE = EVIDENCE_GUIDANCE | NETWORK_GUIDANCE | CONTEXT_GUIDANCE
 
 
 def start(tx, case_id, root, roles, authorize, limits, quotas, *, budget=None):
@@ -108,33 +96,6 @@ def drain_cleanup(tx, case_id):
                   outcome="CANCELLED", reason_code="CASE_TERMINAL")
 
 
-def _pins(tx, case_id, actor, args, resolve, *, handoff_to=None, authorize=None):
-    pins = []
-    for ref in args.get("references", ()):
-        if handoff_to is not None and ref.startswith("O"):
-            def current(pin):
-                if authorize(tx, case_id, actor, "disclose", (handoff_to, pin)):
-                    return resolve(tx, case_id, actor, pin)
-
-            pin = observation_citation(
-                tx, case_id, ref, material_delivered(tx, case_id, actor), current,
-            )
-        else:
-            pin = resolve(tx, case_id, actor, ref)
-        if not isinstance(pin, str) or not pin:
-            raise ValueError("REFERENCE_DENIED")
-        pins.append(pin)
-    return pins
-
-
-def finish_result_field(tx, case_id, actor, args, error):
-    refs = args.get("references", ())
-    ref = error.details.get("result_ref") or (refs[0] if len(refs) == 1 else None)
-    saved = tx.saved_result(case_id, ref) if ref else None
-    proposal = saved["proposal"] if saved and saved["actor"] == actor else None
-    return result_field(error.field, proposal)
-
-
 def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
     """A single BEGIN IMMEDIATE snapshot covers admission and finalization."""
     owner, limits = tx.execution(case_id)
@@ -159,91 +120,6 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
     if not tx.change_status(case_id, actor, "RUNNING", "DONE"):
         raise ContractViolation("INACTIVE_TURN")
     return {}
-
-
-def _send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_report):
-    owner, _ = tx.execution(case_id)
-    relations = tx.relations(case_id)
-    primitive = "cancel" if name == "cancel_request" else name
-    target = resolve_receiver(
-        primitive, args, capabilities=roles.ids(), actor=actor, relations=relations,
-    )
-    if name == "handoff" and actor != owner:
-        raise ValueError("POLICY_DENIED")
-    if not authorize(tx, case_id, actor, primitive, target):
-        raise ValueError("POLICY_DENIED")
-    row = tx.instances(case_id).get(target)
-    if row is not None and row["status"] == "DONE":
-        raise ValueError("TARGET_UNAVAILABLE")
-    request = args.get("request_id")
-    if name == "cancel_request":
-        close_request(
-            tx, case_id, actor, request, target, outcome="CANCELLED", reason_code="CALLER_CANCELLED",
-            **({"reason": args["reason"]} if args.get("reason") else {}),
-        )
-        return {"request_id": request}
-    pins = _pins(tx, case_id, actor, args, resolve,
-                 handoff_to=target if name == "handoff" else None, authorize=authorize)
-    targets = request_targets(tx, case_id, actor, target, args.get("targets", ()))
-    if any(resolve(tx, case_id, actor, pin) != pin for pin in targets):
-        raise ValueError("REFERENCE_DENIED")
-    if not all(authorize(tx, case_id, actor, "disclose", (target, pin)) for pin in (*pins, *targets)):
-        raise ValueError("REFERENCE_DENIED")
-    body = args.get("content")
-    if name == "report":
-        if not any(event.get("message_id") == request for _, event in tx.confirmed(case_id, actor)):
-            raise ValueError("REQUEST_NOT_DELIVERED")
-        if validate_report is not None:
-            body = validate_report(tx, case_id, actor, request, args, resolve=resolve)
-            if isinstance(body, dict) and not all(
-                authorize(tx, case_id, actor, "disclose", (target, pin))
-                for review in body["reviews"] for pin in review["references"]
-            ):
-                raise ValueError("REFERENCE_DENIED")
-        elif "reviews" in args:
-            raise ValueError("POLICY_DENIED")
-
-    if row is None:
-        definition = roles.get(target)
-        tx.add_instance(case_id, target, fingerprint=definition.configuration_fingerprint)
-    if not authorize(tx, case_id, target, "receive", actor):
-        raise ValueError("POLICY_DENIED")
-    if name == "handoff":
-        if not authorize(tx, case_id, target, "accept_handoff", actor) or not authorize(
-            tx, case_id, target, "invoke", target
-        ):
-            raise ValueError("POLICY_DENIED")
-        tx.transfer_owner(case_id, actor, target)
-    return send_message(
-        tx, case_id, actor, name, target, body, pins,
-        request=request, targets=targets, relations=relations,
-    )
-
-
-def cli_admission_issue(
-    exc: Exception, *, requested: str | None = None,
-) -> dict[str, JsonValue] | None:
-    """Return only the command choices already admitted by the read-only gateway."""
-    if not isinstance(exc, CliCommandDenied):
-        return None
-    reason = exc.reason
-    if requested is not None and exc.allowed_commands:
-        # Only surface a wider capture when this exact device lists the base command.
-        base, pipe, _ = requested.partition("|")
-        wider = next((cmd for cmd in exc.allowed_commands
-                      if pipe and cmd.casefold() == base.strip().casefold()), None)
-        reason = (
-            f"The filtered command is unavailable on {exc.device}. The catalog lists '{wider}' "
-            "without the filter. You can locate captured text with search_observations when available."
-            if wider else f"Choose an exact command listed for {exc.device}."
-        )
-    return {
-        "stage": "HOST_ADMISSION",
-        "code": exc.code,
-        "reason": reason,
-        "device": exc.device,
-        "allowed_commands": list(exc.allowed_commands),
-    }
 
 
 def dispatch(
@@ -279,16 +155,14 @@ def dispatch(
             raise ContractViolation("HANDOFF_REQUIRED")
         if not authorize(tx, case_id, actor, "dispatch", name):
             raise ValueError("POLICY_DENIED")
-        bindings = None
-        if name in {"report", "cancel_request"}:
-            bindings = tx.invocation(case_id, turn).get("bindings")
+        bindings = invocation.get("bindings")
         name, args = native_action(
             call, tools, capability=instances[actor]["capability"], bindings=bindings,
         )
         if handoff_only and args["receiver"] != GENERAL:
             raise ValueError("INVALID_TARGET")
         with tx.savepoint():
-            if name in (ACTIONS.keys() | {"cancel_request"}):
+            if name in ACTION_NAMES:
                 if name == "wait":
                     result = {}
                 elif name == "finish":
@@ -297,7 +171,7 @@ def dispatch(
                         admit_finish, authorize,
                     )
                 else:
-                    result = _send(
+                    result = send(
                         tx, case_id, actor, name, args, roles, authorize, resolve,
                         validate_report,
                     )
@@ -320,14 +194,8 @@ def dispatch(
             "outcome": "REJECTED", "reason_code": "INVALID_ACTION",
             "detail": validation_detail(error, schema, redact_unknown=True),
         }
-        if (name == "save_diagnosis" and args.get("kind", "CONCLUDE") == "CONCLUDE"
-                and "locations" not in args and not any(d.get("field_path") == "locations"
-                                                         for d in feedback["detail"])):
-            feedback["detail"] = [{
-                "field_path": "locations", "error_type": "missing",
-                "message": "Provide a fault location with supporting sources.",
-                "next_step": "Add at least one fault location in locations. No Result was saved.",
-            }, *feedback["detail"]]
+        if name == "save_diagnosis":
+            diagnosis_validation(args, feedback)
     except ModelCallFailed as error:
         feedback = {"outcome": "REJECTED", "reason_code": "INVALID_ACTION"}
         if error.code in {"json_invalid", "duplicate_json_key"}:
@@ -335,39 +203,12 @@ def dispatch(
         elif error.detail:
             feedback["detail"] = error.detail
             # Keep existing repair guidance when a malformed pin fails before domain admission.
-            first = error.detail[0]
-            if name == "finish" and all(
-                str(item["field_path"]).split("[")[0] == "results"
-                and item["error_type"] in {"missing", "too_short", "string_pattern_mismatch"}
-                for item in error.detail
-            ):
-                feedback["reason_code"] = "FINISH_PROPOSAL_REQUIRED"
-                guidance = "Select at least one Result saved by save_diagnosis in finish.results."
-                feedback["detail"] = [{
-                    "code": feedback["reason_code"], "field_path": first["field_path"],
-                    "message": guidance, "next_step": guidance, "repair": "FINISH",
-                }]
-            elif (name == "request" and first["error_type"] == "string_pattern_mismatch"
-                  and str(first["field_path"]).startswith("targets[")):
-                feedback["reason_code"] = "REQUEST_TARGET_UNAVAILABLE"
+            if name == "finish":
+                finish_validation(feedback, error)
+            elif name == "request":
+                request_validation(feedback, error.detail[0])
     except CliCommandDenied as error:
-        asked = args.get("command") if name == "read_cli" else None
-        issue = cli_admission_issue(error, requested=asked)
-        assert issue is not None
-        available = issue["allowed_commands"]
-        guidance = "Choose a supported read-only command for this device."
-        if len(available) > 4:
-            base = (asked or "").partition("|")[0].strip().casefold()
-            first = base.split()[0] if base else ""
-            relevant = [cmd for cmd in available if cmd.casefold() == base]
-            relevant.extend(cmd for cmd in available if first and cmd.casefold().split()[0] == first
-                            and cmd not in relevant)
-            issue["allowed_commands"] = relevant[:4]
-            guidance = "Use list_commands to see the authorized catalog for this device."
-        issue["guidance"] = guidance
-        feedback = {"outcome": "REJECTED", "reason_code": error.code, "detail": [issue],
-                    "result": {"status": "REJECTED", "code": "COMMAND_NOT_SUPPORTED",
-                               "guidance": guidance}}
+        feedback = cli_rejection(error, args)
     except PermissionDenied as error:
         code = str(error)
         guidance = _PUBLIC_PERMISSION_GUIDANCE.get(code)
@@ -382,35 +223,18 @@ def dispatch(
             code if isinstance(code, str) and fullmatch("[A-Z][A-Z0-9_]{1,95}", code)
             else "CONTRACT_DENIED"
         )}
-        report_targets = name == "report" and code == "REPORT_REVIEWS_REQUIRED"
-        if name in COGNITION_WRITE_TOOLS and isinstance(error, ReferenceIssue):
-            feedback["detail"] = [{
-                "stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
-                "message": error.guidance[:480], **{key: error.details[key] for key in (
-                    "allowed_fault_targets", "current_ref",
-                ) if key in error.details},
-            }]
-        elif isinstance(error, ReferenceIssue) and not (name in {"save_diagnosis", "finish"} or report_targets):
-            feedback["detail"] = [{
-                "stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
-                "message": error.guidance[:480] or "Select an authorized, delivered reference.",
-            }]
-        elif isinstance(error, ReferenceIssue):
-            # Only REPORT coverage lists may carry references already delivered to this HVA.
-            feedback["detail"] = [{
-                "stage": "REFERENCE_VALIDATION", "code": feedback["reason_code"], "field_path": (finish_result_field(tx, case_id, actor, args, error) if name == "finish" else error.field)[:160],
-                "message": str(error.details.get("message", error.guidance))[:1200],
-                "next_step": error.guidance[:1200],
-                **({"repair": error.details.get("repair", "FINISH" if name == "finish" else "Result")}
-                   if not report_targets else {}),
-                **({key: error.details[key] for key in ("result_ref", "unexplained_symptoms")
-                    if key in error.details}),
-                **({key: error.details[key] for key in (
-                    "required_targets", "reviewed_targets", "missing_targets", "targets_withheld",
-                ) if key in error.details} if report_targets else {}),
-            }]
+        if isinstance(error, ReferenceIssue):
+            detail = {"stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
+                      "message": error.guidance[:480] or "Select an authorized, delivered reference."}
+            if name in COGNITION_WRITE_TOOLS:
+                detail = cognition_reference(error)
+            elif name in {"save_diagnosis", "finish"}:
+                detail = result_reference(tx, case_id, actor, name, args, error)
+            elif name == "report" and code == "REPORT_REVIEWS_REQUIRED":
+                detail = report_reference(error)
+            feedback["detail"] = [detail]
     except (DomainError, RuntimeError):
-        if name in (ACTIONS.keys() | {"cancel_request"}):
+        if name in ACTION_NAMES:
             raise
         feedback = {"outcome": "FAILED", "reason_code": "TOOL_ERROR"}
     except ValueError as error:
@@ -422,47 +246,12 @@ def dispatch(
             code = "INVALID_ACTION"
         feedback = {"outcome": "REJECTED", "reason_code": code}
     if name in {"save_diagnosis", "finish"} and feedback["outcome"] == "REJECTED":
-        errors = []
-        for issue in feedback.get("detail") or ({"field_path": "$"},):
-            item = {
-                "field": issue["field_path"], "code": issue.get("code") or feedback["reason_code"],
-                "guidance": (issue.get("message") if feedback["reason_code"] == "CTBENCH_ANSWER_FIELDS" else None)
-                or issue.get("next_step") or issue.get("message") or feedback.get("guidance")
-                or "Review the available Results and correct the input before retrying.",
-            }
-            if issue.get("result_ref"):
-                item["result"] = issue["result_ref"]
-            if issue.get("unexplained_symptoms"):
-                item["unexplained_symptoms"] = issue["unexplained_symptoms"]
-            errors.append(item)
-        feedback["result"] = {"status": "REJECTED", "errors": errors}
+        result_rejection(feedback)
     if name in {"read_cli", "cancel_request"} and feedback["outcome"] == "REJECTED":
         if "result" not in feedback:
-            errors = [{
-                "field": row.get("field_path") or "$",
-                "code": row.get("code") or row.get("error_type") or feedback["reason_code"],
-                "guidance": row.get("next_step") or row.get("message") or feedback.get("guidance")
-                or "Use the authorized parameters and retry.",
-            } for row in (feedback.get("detail") or ({},))]
-            feedback["result"] = {"status": "REJECTED", "errors": errors}
+            feedback["result"] = rejection_result(feedback)
     if name in COGNITION_WRITE_TOOLS and feedback["outcome"] == "REJECTED":
-        errors = []
-        for issue in feedback.get("detail") or ({"field_path": "$"},):
-            field = issue.get("field_path") or "$"
-            code = issue.get("code") or feedback["reason_code"]
-            guidance = issue.get("next_step") or issue.get("message") or feedback.get("guidance") or (
-                "Review the submitted fields and retry. Nothing from this batch was recorded."
-            )
-            if field.endswith(".reason") or issue.get("error_type") == "diagnosis_relation_reason_required":
-                code, guidance = "RELATION_REASON_REQUIRED", "Explain why the finding supports or refutes the target."
-            elif code.endswith("_STALE") and field in {"ref", "revise"}:
-                code = "STALE_VERSION"
-            elif code == "COGNITION_MATERIAL_NOT_DELIVERED":
-                code = "SOURCE_UNAVAILABLE"
-            errors.append({"field": field, "code": code, "guidance": guidance, **{
-                key: issue[key] for key in ("allowed_fault_targets", "current_ref") if key in issue
-            }})
-        feedback["result"] = {"status": "REJECTED", "committed": False, "errors": errors}
+        cognition_rejection(feedback)
     event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal, name=name, **feedback)
     tx.record(case_id, **event)
     return event

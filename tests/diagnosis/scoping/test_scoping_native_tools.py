@@ -1,6 +1,6 @@
 """Tool schema generation must preserve user-visible field constraints."""
 
-from anthill.host.native_tools import compact_schema
+from anthill.host.validation import compact_schema
 
 
 def test_schema_compaction_preserves_named_members_and_constraints():

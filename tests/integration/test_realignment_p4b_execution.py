@@ -6,7 +6,7 @@ from test_p2_material_visibility import MARKER, READ, READ_POLICY, Replay
 from test_runtime_evaluation import CASE, diagnose
 from test_runtime_p2a import ABSTAIN, finish
 
-from anthill.host.resources import BudgetResource as Budget
+from anthill.host.budget import BudgetResource as Budget
 from anthill.case.records import CaseStatus
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
@@ -165,7 +165,7 @@ async def test_restore_denial_does_not_publish_or_charge_raw_bytes(tmp_path, mon
     from json import dumps
 
     from anthill.evidence.pool import EvidenceSpan
-    from anthill.host.decision_sources import material_delivered
+    from anthill.host.history import material_delivered
 
     store = SQLiteDomainStore(tmp_path / "denied.db")
     replay = Replay()

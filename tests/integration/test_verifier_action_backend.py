@@ -6,11 +6,11 @@ import httpx
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.host.native_tools import communication_tools
-from anthill.host.epochs import ContextEpochs
+from anthill.communication.tools import communication_tools
+from anthill.evidence.observations import ContextEpochs
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.executor import runtime_hooks
-from anthill.host.native_tools import native_action, native_actions
+from anthill.host.tools import native_action, native_actions
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 
 
