@@ -5,7 +5,6 @@ from functools import partial
 from time import time
 
 from anthill.case.tools import submit_result
-from anthill.communication.tools import report
 from anthill.context.history import history_hooks
 from anthill.context.observation import deliver_stdout
 from anthill.context.projection import project_context, validate_projection
@@ -22,7 +21,7 @@ from anthill.evidence.tools import (
     read_observation,
 )
 from anthill.host import policy
-from anthill.host.report_authority import validate_report
+from anthill.host.report_authority import admit_report
 from anthill.host.results import propose_result
 from anthill.host.tools import register_tool as _tool
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
@@ -126,7 +125,7 @@ def runtime_hooks(
         _tool("read_cli", AttributedRead, network_read, external=True),
     ])
     return {
-        "validate_report": partial(report, snapshot=snapshot, validate_report=validate_report),
+        "validate_report": partial(admit_report, snapshot=snapshot),
         "tools": tools, "authorize": authorize, "resolve": resolve,
         "project": project, "select_tools": select_tools,
     }

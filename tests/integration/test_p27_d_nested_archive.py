@@ -6,13 +6,21 @@ from datetime import UTC, datetime
 
 import pytest
 from test_p30_nested_resource_budget import DEVICE, SCOPE, delegate, reported
-from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose, feedback_from_wire
+from test_runtime_evaluation import (
+    CANDIDATE,
+    CASE,
+    GDA,
+    HVA,
+    WAIT,
+    diagnose,
+    feedback_from_wire,
+    inconclusive,
+)
 
-from anthill.host.budget import BudgetResource as Budget
-from anthill.network.reads import ReadRequest
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
+from anthill.host.budget import BudgetResource as Budget
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-
+from anthill.network.reads import ReadRequest
 
 FIRST = "O1"
 SECOND = "O2"
@@ -57,17 +65,18 @@ async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_pa
             assert all(raw.decode() not in wire for raw in BYTES.values())
         if capability == GDA and n == 1:
             publish_archives(store)
+            return [CANDIDATE]
+        if capability == GDA and n == 2:
             return [delegate(HVA), WAIT]
         if capability == HVA:
             if n == 1:
                 return [delegate(SCOPE, FIRST), delegate(SCOPE, SECOND), WAIT]
             if reported(ctx) and not ctx["outbound"]:
-                return [("report", {"request_id": ctx["inbound"][0],
-                                    "content": "Both archival checks closed."}), WAIT]
+                return [inconclusive(ctx["inbound"][0], "Both archival checks closed."), WAIT]
         if capability == SCOPE:
             if n == 1:
                 requests.update({
-                    event["message"]["content"]: event["message"]["message_id"]
+                    event["message"]["instruction"]: event["message"]["message_id"]
                     for event in ctx["events"]
                     if event.get("message", {}).get("primitive") == "REQUEST"
                 })
@@ -85,7 +94,7 @@ async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_pa
                 raw = feedback["result"]
                 assert raw["observation_id"] == oid and wire.count(BYTES[oid].decode()) == 1
                 assert raw["text"].encode() == BYTES[oid]
-            return [("report", {"request_id": ref, "content": "Archive check closed."})
+            return [("report", {"request_id": ref, "reason": "Archive check closed."})
                     for ref in requests.values()] + [WAIT]
         return [WAIT]
 

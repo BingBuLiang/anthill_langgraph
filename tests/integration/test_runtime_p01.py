@@ -13,7 +13,7 @@ from anthill.case.records import CaseStatus
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 SCOPING = "diagnosis.scoping"
-HANDOFF = ("handoff", {"receiver": GDA, "content": "Continue the investigation."})
+HANDOFF = ("handoff", {"receiver": GDA, "references": []})
 
 
 @pytest.mark.parametrize("finish_reason", ["stop", "length", "content_filter", "function_call"])

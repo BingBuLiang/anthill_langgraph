@@ -539,34 +539,28 @@ class DomainTransaction:
         )
         _check_cas(result.rowcount, "ROOT_OWNER", actor)
 
-    def add_message(
-        self, case_id, message_id, primitive, sender, receiver, content, pins, request_id=None, *, targets=(),
-    ) -> None:
-        if primitive == "REQUEST" and targets:
-            pins = {"targets": targets, "references": pins}
-        if primitive == "REPORT" and isinstance(content, dict):
-            # The existing body and pins columns hold the reviews and their frozen sources.
-            pins = {"claim_basis": content["claim_basis"]}
-            content = dumps(content["reviews"], ensure_ascii=False)
+    def next_request_id(self, case_id):
+        # Serialized by the dispatch write transaction. Closed messages remain immutable.
+        count = self._one("SELECT count(*) AS n FROM messages WHERE case_id=? AND primitive='REQUEST'",
+                          case_id)["n"]
+        return f"Q{count + 1}"
+
+    def add_message(self, case_id, message_id, primitive, sender, receiver, payload, request_id=None):
+        body = {k: v for k, v in payload.items() if k != "claim_basis" and v is not None}
         self._db.execute(
             "INSERT INTO messages VALUES (?,?,?,?,?,?,?,?)",
-            (case_id, message_id, primitive, sender, receiver, content, dumps(pins), request_id),
+            (case_id, message_id, primitive, sender, receiver, dumps(body, ensure_ascii=False),
+             dumps(payload.get("claim_basis", {})), request_id),
         )
 
     def message(self, case_id: str, message_id: str, *, include_basis=False) -> dict:
         row = dict(self._one(
             "SELECT * FROM messages WHERE case_id=? AND message_id=?", case_id, message_id,
         ))
-        pins = loads(row.pop("pins"))
-        if row["primitive"] == "REQUEST" and isinstance(pins, dict):
-            row["targets"] = pins["targets"]
-            pins = pins["references"]
-        elif isinstance(pins, dict):
-            row["reviews"] = loads(row.pop("content"))
-            if include_basis:
-                row["claim_basis"] = pins["claim_basis"]
-            pins = []
-        row["references"] = pins
+        row.update(loads(row.pop("content")))
+        basis = row.pop("pins")
+        if include_basis:
+            row["claim_basis"] = loads(basis)
         return row
 
     def record(self, case_id: str, **event) -> int:

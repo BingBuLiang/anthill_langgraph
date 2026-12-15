@@ -3,7 +3,7 @@
 from collections import Counter
 
 import pytest
-from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose
+from test_runtime_evaluation import CANDIDATE, inconclusive, CASE, GDA, HVA, WAIT, diagnose
 
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
@@ -29,12 +29,14 @@ async def test_nested_actual_requests_return_to_their_caller_not_the_root(
         if cap == GDA:
             assert NOTE not in str(ctx)
             if counts[cap] == 1:
-                return [("request", {"receiver": HVA, "content": "Read preliminary note."}), WAIT]
+                return [CANDIDATE]
+            if counts[cap] == 2:
+                return [("request", {"receiver": HVA, "hypothesis": "H1", "instruction": "Read preliminary note."}), WAIT]
             return [WAIT]
         [request] = ctx["inbound"]
         if cap == HVA:
             if counts[cap] == 1:
-                return [("request", {"receiver": LEAF, "content": "Check a local source."}), WAIT]
+                return [("request", {"receiver": LEAF, "instruction": "Check a local source."}), WAIT]
             [found] = ctx["events"]
             if truncated:
                 assert found["system"]["outcome"] == "FAILED"
@@ -43,16 +45,15 @@ async def test_nested_actual_requests_return_to_their_caller_not_the_root(
             else:
                 assert found["message"]["sender"] == LEAF
                 assert found["message"]["receiver"] == HVA
-                assert found["message"]["content"] == NOTE
-            return [("report", {"request_id": request,
-                                "content": "No independent factual conclusion."}), WAIT]
+                assert found["message"]["reason"] == NOTE
+            return [inconclusive(request, "No independent factual conclusion."), WAIT]
         assert cap == LEAF
         if counts[cap] == 1:
             assert ctx["events"][0]["message"]["sender"] == HVA
         else:
             assert truncated and counts[cap] == 2
             assert ctx["events"][0]["system"]["reason_code"] == "OUTPUT_TRUNCATED"
-        return [("report", {"request_id": request, "content": NOTE}), WAIT]
+        return [("report", {"request_id": request, "reason": NOTE}), WAIT]
 
     _, wires = await diagnose(store, monkeypatch, respond, wire_reply=wire_reply)
     with store.transaction(write=False) as tx:

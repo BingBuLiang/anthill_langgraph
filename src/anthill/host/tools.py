@@ -5,13 +5,14 @@ from hashlib import sha256
 from json import JSONDecodeError
 from re import fullmatch
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_core import to_json
 
-from anthill.communication.tools import ACTION_NAMES, communication_action
-from anthill.contracts.base import DuplicateJSONKey, strict_json
+from anthill.communication.tools import MESSAGE_TOOLS
+from anthill.contracts.base import DuplicateJSONKey, StrictModel, strict_json
 from anthill.host.exceptions import ModelCallFailed
-from anthill.host.validation import compact_schema, schema_issue
+from anthill.host.validation import compact_schema, schema_issue, validation_detail
+from anthill.reasoning.result_proposals import Finish
 
 
 def tool_failure(
@@ -170,14 +171,36 @@ def native_actions(message: dict, finish_reason: str) -> list[dict]:
     return tool_calls(message)
 
 
-def native_action(call: dict, tools, *, capability=None, bindings=None) -> tuple[str, dict]:
-    name, arguments = tool_arguments(
-        call,
-        ACTION_NAMES.keys() | set(tools),
-    )
-    if name not in ACTION_NAMES:
+class Wait(StrictModel):
+    """Suspend this session until new input arrives. Open requests remain active."""
+
+
+ACTIONS = {**MESSAGE_TOOLS, "wait": Wait, "finish": Finish}
+
+
+def action_tools():
+    tools = []
+    for name, model in ACTIONS.items():
+        schema = model.model_json_schema()
+        tools.append({"type": "function", "function": {
+            "name": name, "description": schema.pop("description"), "parameters": compact_schema(schema),
+        }})
+    return tools
+
+
+def native_action(call: dict, tools) -> tuple[str, dict]:
+    name, arguments = tool_arguments(call, ACTIONS.keys() | set(tools))
+    if name not in ACTIONS:
         return name, arguments
-    return communication_action(name, arguments, capability, bindings)
+    model = ACTIONS[name]
+    try:
+        parsed = model.model_validate(arguments, strict=True)
+    except ValidationError as error:
+        raise ModelCallFailed(
+            "INVALID_ACTION", code="INVALID_ACTION", stage="TOOL_ARGUMENT_VALIDATION",
+            detail=validation_detail(error, model.model_json_schema(), redact_unknown=True),
+        ) from None
+    return name, parsed.internal() if isinstance(parsed, Finish) else parsed.model_dump(exclude_none=True)
 
 
 def register_tool(name: str, model: type[BaseModel], callback: Callable, *, external: bool = False) -> tuple:

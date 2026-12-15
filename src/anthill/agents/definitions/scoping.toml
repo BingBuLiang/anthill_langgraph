@@ -1,5 +1,5 @@
 id = "diagnosis.scoping"
-version = 30
+version = 31
 name = "Diagnosis Scoping Agent"
 description = "Discover and refine network context, structural relationships, and dependencies relevant to diagnosis"
 model = "deepseek-flash"

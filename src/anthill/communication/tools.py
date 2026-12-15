@@ -1,174 +1,204 @@
-from pydantic import ValidationError
+"""Atomic communication and delegation inside the Host dispatch savepoint."""
 
-from anthill.communication.messages import (
-    ACTIONS,
-    GENERAL,
-    VERIFIER,
-    action_schema,
-    close_request,
-    request_targets,
-    resolve_receiver,
-    send_message,
-    validate_action,
-)
-from anthill.host.exceptions import ModelCallFailed
-from anthill.host.policy import message_pins, require_current_basis
-from anthill.host.validation import compact_schema, validation_detail
+from secrets import token_urlsafe
+
+from pydantic import Field
+
+from anthill.communication.messages import COMMUNICATION_ACTIONS
+from anthill.contracts.base import ProposalText, StrictModel
+from anthill.contracts.errors import ContractViolation
+from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivered_messages
+from anthill.host.policy import message_pins
 
 
-def report(tx, case_id, actor, request, args, *, resolve, snapshot, validate_report):
-    if "reviews" in args:
-        require_current_basis(tx, case_id, actor, topology=False)
-    return validate_report(
-        tx, case_id, actor, request, args, resolve=resolve,
-        topology_basis=lambda: snapshot(tx, case_id)[1].citation_basis(),
+class Cancel(StrictModel):
+    """Withdraw one open outbound request."""
+
+    request_id: ProposalText = Field(description="Your open outbound request ID.")
+    reason: ProposalText | None = Field(None, description="Optional withdrawal reason.")
+
+
+MESSAGE_TOOLS = {**COMMUNICATION_ACTIONS, "cancel_request": Cancel}
+_RECIPIENTS = {"GDA": GENERAL, "HVA": VERIFIER, "Scoping": SCOPING}
+
+
+def close_request(tx, case_id, actor, request, recipient, *, outcome, **detail):
+    callee = recipient if outcome == "CANCELLED" else actor
+    tx.close_request(case_id, request, callee)
+    seq = tx.record(
+        case_id, kind="closed", actor=actor, request_id=request, outcome=outcome, **detail
     )
+    tx.enqueue(case_id, recipient, seq)
 
 
-ACTION_NAMES = {("cancel_request" if name == "cancel" else name): name for name in ACTIONS}
-
-
-def _communication_options(capability):
+def _request(tx, case_id, actor, target, args, resolve):
+    hypothesis = args.get("hypothesis")
+    if target == VERIFIER:
+        if actor != GENERAL:
+            raise ContractViolation("REQUEST_TARGET_ROLE_DENIED")
+        if not hypothesis:
+            raise ContractViolation("HYPOTHESIS_REQUIRED")
+        (hypothesis,) = message_pins(tx, case_id, actor, [hypothesis], resolve, kind="hyp")
+    elif hypothesis:
+        raise ContractViolation("UNEXPECTED_HYPOTHESIS")
+    elif not args.get("targets") and not args.get("instruction"):
+        raise ContractViolation("EXPLORATION_TARGET_REQUIRED")
+    if actor in {GENERAL, VERIFIER, SCOPING} and target not in {VERIFIER, SCOPING}:
+        raise ContractViolation("REQUEST_TARGET_ROLE_DENIED")
+    targets = message_pins(
+        tx,
+        case_id,
+        actor,
+        args.get("targets", ()),
+        resolve,
+        kind="topology" if target in {VERIFIER, SCOPING} else None,
+    )
     return {
-        "allow_targets": capability in (None, GENERAL),
-        "allow_reviews": capability in (None, VERIFIER),
+        "hypothesis": hypothesis,
+        "targets": list(dict.fromkeys(targets)),
+        "instruction": args.get("instruction"),
     }
 
 
-def communication_tools(*, capability=None, bindings=None, report_assignments=None) -> list[dict]:
-    tools = []
-    for exposed_name, name in ACTION_NAMES.items():
-        schema = action_schema(
-            name, report_assignments=report_assignments, **_communication_options(capability),
-        )
-        if name == "request" and capability == GENERAL:
-            schema["required"].remove("receiver")
-            schema["anyOf"] = [{"required": ["receiver"]}, {
-                "required": ["targets"], "properties": {"targets": {"minItems": 1}},
-            }]
-            schema["properties"]["receiver"]["description"] = "Recipient capability. Defaults to HVA for verification targets."
-        if bindings and exposed_name in bindings:
-            for branch in (schema, schema.get("then", {}), schema.get("else", {})):
-                if "request_id" in branch.get("required", ()):
-                    branch["required"].remove("request_id")
-            if name == "report" and "target" in bindings and "reviews" in schema["properties"]:
-                review = schema["properties"]["reviews"]["items"]
-                review["required"].remove("target_ref")
-                review["properties"]["target_ref"]["description"] = "Defaults to the sole assigned version."
-            schema["properties"]["request_id"]["description"] = "Defaults to the sole open request."
-        tools.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": exposed_name,
-                    "description": schema.pop("description"),
-                    "parameters": compact_schema(schema),
-                },
+def _report(tx, case_id, actor, rid, args, resolve, validate_report):
+    if rid not in dict(delivered_messages(tx, case_id, actor)):
+        raise ValueError("REQUEST_NOT_DELIVERED")
+    original = tx.message(case_id, rid)
+    if original.get("hypothesis"):
+        if validate_report is None:
+            raise ValueError("POLICY_DENIED")
+        return validate_report(tx, case_id, actor, rid, args, resolve=resolve)
+    for key in ("coverage", "verdict"):
+        if args.get(key):
+            raise ContractViolation("UNEXPECTED_" + key.upper())
+    if not args.get("references") and not args.get("reason"):
+        raise ContractViolation("REPORT_CONTENT_REQUIRED")
+    return {
+        "reason": args.get("reason"),
+        "references": message_pins(
+            tx,
+            case_id,
+            actor,
+            args.get("references", ()),
+            resolve,
+            kind="topology" if actor == SCOPING else None,
+        ),
+    }
+
+
+def _reuse(tx, case_id, actor, target, payload, relations):
+    for rid, parties in relations.items():
+        if parties != (actor, target):
+            continue
+        prior = tx.message(case_id, rid)
+        if (
+            prior.get("hypothesis") == payload["hypothesis"]
+            and prior.get("instruction") == payload["instruction"]
+            and set(prior["targets"]) == set(payload["targets"])
+        ):
+            confirmed = rid in dict(delivered_messages(tx, case_id, target))
+            return {
+                "request_id": rid,
+                "request_status": "OPEN",
+                "reused": True,
+                "delivery_status": "DELIVERED" if confirmed else "PENDING",
             }
-        )
-    return tools
 
 
-def communication_action(name, arguments, capability, bindings):
-    if name == "request" and capability == GENERAL and arguments.get("targets"):
-        arguments.setdefault("receiver", VERIFIER)
-    if bindings and name in bindings:
-        arguments.setdefault("request_id", bindings[name])
-        if (name == "report" and "target" in bindings
-                and arguments["request_id"] == bindings[name]
-                and isinstance(arguments.get("reviews"), list)):
-            for review in arguments["reviews"]:
-                if isinstance(review, dict):
-                    review.setdefault("target_ref", bindings["target"])
-    primitive = ACTION_NAMES[name]
-    options = _communication_options(capability)
-    try:
-        return name, validate_action(primitive, arguments, **options)
-    except ValidationError as error:
-        schema = action_schema(primitive, **options)
-        if name == "report" and "reviews" in arguments and "then" in schema:
-            # Use only the selected branch for allowed fields. Keep the conditional
-            # vocabulary so redaction can still point at content and references.
-            for field, allowed in schema["then"]["properties"].items():
-                if allowed is False:
-                    del schema["properties"][field]
-        raise ModelCallFailed(
-            "INVALID_ACTION", code="INVALID_ACTION", stage="TOOL_ARGUMENT_VALIDATION",
-            detail=validation_detail(error, schema, redact_unknown=True),
-        ) from None
-
-
-def send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_report):
-    owner, _ = tx.execution(case_id)
+def send(
+    tx, case_id, actor, name, args, roles, authorize, resolve, validate_report, *, forced=False
+):
     relations = tx.relations(case_id)
-    primitive = ACTION_NAMES[name]
-    target = resolve_receiver(
-        primitive, args, capabilities=roles.ids(), actor=actor, relations=relations,
-    )
-    if name == "handoff" and actor != owner:
+    rid = args.get("request_id")
+    if rid:
+        if rid not in relations:
+            raise ValueError("REQUEST_CLOSED")
+        caller, callee = relations[rid]
+        sender, target = (callee, caller) if name == "report" else (caller, callee)
+        if sender != actor:
+            raise ValueError("POLICY_DENIED")
+    else:
+        target = _RECIPIENTS.get(args["receiver"], args["receiver"])
+        if target not in roles.ids():
+            raise ValueError("INVALID_TARGET")
+        if target == actor:
+            raise ValueError("SELF_TARGET")
+    if name == "handoff" and (
+        tx.execution(case_id)[0] != actor or (actor == SCOPING and target != GENERAL)
+    ):
         raise ValueError("POLICY_DENIED")
-    if not authorize(tx, case_id, actor, primitive, target):
+    if not authorize(tx, case_id, actor, "cancel" if name == "cancel_request" else name, target):
         raise ValueError("POLICY_DENIED")
     row = tx.instances(case_id).get(target)
     if row is not None and row["status"] == "DONE":
         raise ValueError("TARGET_UNAVAILABLE")
-    request = args.get("request_id")
     if name == "cancel_request":
         close_request(
-            tx, case_id, actor, request, target, outcome="CANCELLED", reason_code="CALLER_CANCELLED",
+            tx,
+            case_id,
+            actor,
+            rid,
+            target,
+            outcome="CANCELLED",
+            reason_code="CALLER_CANCELLED",
             **({"reason": args["reason"]} if args.get("reason") else {}),
         )
-        return {"request_id": request}
-    pins = message_pins(tx, case_id, actor, args, resolve,
-                 handoff_to=target if name == "handoff" else None, authorize=authorize)
-    targets = request_targets(tx, case_id, actor, target, args.get("targets", ()))
-    if any(resolve(tx, case_id, actor, pin) != pin for pin in targets):
-        raise ValueError("REFERENCE_DENIED")
-    if not all(authorize(tx, case_id, actor, "disclose", (target, pin)) for pin in (*pins, *targets)):
-        raise ValueError("REFERENCE_DENIED")
-    body = args.get("content")
-    if name == "report":
-        if not any(event.get("message_id") == request for _, event in tx.confirmed(case_id, actor)):
-            raise ValueError("REQUEST_NOT_DELIVERED")
-        if validate_report is not None:
-            body = validate_report(tx, case_id, actor, request, args, resolve=resolve)
-            if isinstance(body, dict) and not all(
-                authorize(tx, case_id, actor, "disclose", (target, pin))
-                for review in body["reviews"] for pin in review["references"]
-            ):
-                raise ValueError("REFERENCE_DENIED")
-        elif "reviews" in args:
-            raise ValueError("POLICY_DENIED")
+        return {"request_id": rid}
 
+    if name == "request":
+        payload = _request(tx, case_id, actor, target, args, resolve)
+    elif name == "report":
+        payload = _report(tx, case_id, actor, rid, args, resolve, validate_report)
+    else:
+        refs = args.get("references", ())
+        if name == "handoff" and not refs and not forced:
+            raise ContractViolation("HANDOFF_REFERENCES_REQUIRED")
+        if name == "inform" and not refs and not args.get("note"):
+            raise ContractViolation("INFORM_CONTENT_REQUIRED")
+        payload = {
+            "references": message_pins(
+                tx,
+                case_id,
+                actor,
+                refs,
+                resolve,
+                kind="topology" if actor == SCOPING and name == "handoff" else None,
+            )
+        }
+        if args.get("note"):
+            payload["note"] = args["note"]
+
+    pins = [*payload.get("references", ()), *payload.get("targets", ())]
+    if payload.get("hypothesis") and name == "request":
+        pins.append(payload["hypothesis"])
+    if not all(authorize(tx, case_id, actor, "disclose", (target, pin)) for pin in pins):
+        raise ValueError("REFERENCE_DENIED")
     if row is None:
-        definition = roles.get(target)
-        tx.add_instance(case_id, target, fingerprint=definition.configuration_fingerprint)
+        tx.add_instance(case_id, target, fingerprint=roles.get(target).configuration_fingerprint)
     if not authorize(tx, case_id, target, "receive", actor):
         raise ValueError("POLICY_DENIED")
+    if name == "request" and (prior := _reuse(tx, case_id, actor, target, payload, relations)):
+        return prior
     if name == "handoff":
         if not authorize(tx, case_id, target, "accept_handoff", actor) or not authorize(
             tx, case_id, target, "invoke", target
         ):
             raise ValueError("POLICY_DENIED")
         tx.transfer_owner(case_id, actor, target)
-    return send_message(
-        tx, case_id, actor, name, target, body, pins,
-        request=request, targets=targets, relations=relations,
-    )
-
-
-def request_validation(feedback, first):
-    if ( first["error_type"] == "string_pattern_mismatch"
-          and str(first["field_path"]).startswith("targets[")):
-        feedback["reason_code"] = "REQUEST_TARGET_UNAVAILABLE"
-
-
-def report_reference(error):
-    return {
-        "stage": "REFERENCE_VALIDATION", "code": error.code, "field_path": error.field[:160],
-        "message": str(error.details.get("message", error.guidance))[:1200],
-        "next_step": error.guidance[:1200],
-        **{key: error.details[key] for key in (
-            "required_targets", "reviewed_targets", "missing_targets", "targets_withheld",
-        ) if key in error.details},
-    }
+    mid = tx.next_request_id(case_id) if name == "request" else "m:" + token_urlsafe(9)
+    tx.add_message(case_id, mid, name.upper(), actor, target, payload, rid)
+    if name == "report":
+        close_request(tx, case_id, actor, rid, target, outcome="REPORTED", message_id=mid)
+        return {"message_id": mid, "request_id": rid}
+    if name == "request":
+        tx.open_request(case_id, mid, actor, target)
+    seq = tx.record(case_id, kind="sent", actor=actor, message_id=mid)
+    tx.enqueue(case_id, target, seq)
+    if name == "request":
+        return {
+            "request_id": mid,
+            "request_status": "OPEN",
+            "reused": False,
+            "delivery_status": "PENDING",
+        }
+    return {"message_id": mid}

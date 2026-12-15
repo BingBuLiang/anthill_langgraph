@@ -96,7 +96,7 @@ def snapshot():
     for n in (1, 2):
         target = f"hyp:{n}@1"
         reviews[f"m:{n}", target] = {
-            "target_ref": target, "verdict": "SUPPORTED", "coverage": "FULL_MECHANISM",
+            "hypothesis": target, "verdict": "SUPPORTED", "coverage": "FULL_MECHANISM",
             "reason": "Agent assessment.", "references": ["claim:1@1"], "source_pins": (pin,),
         }
         results[f"R{n}"] = ConcludeAction.model_validate({
@@ -128,7 +128,7 @@ def test_gda_no_display_caps_no_loss_of_existing_results(snapshot):
     view = project_knowledge(GDA, **snapshot)
     assert len(view["cognition"]["nodes"]) == 72
     assert len(view["cognition"]["relations"]) == 74
-    assert [e["target_ref"] for e in view["cognition"]["evaluations"]] == ["hyp:1@1", "hyp:2@1"]
+    assert [e["hypothesis"] for e in view["cognition"]["evaluations"]] == ["hyp:1@1", "hyp:2@1"]
     assert [r["result_ref"] for r in view["results"]] == ["R1", "R2"]
     assert [r["summary"] for r in view["results"]] == ["Saved diagnosis 1.", "Saved diagnosis 2."]
     assert not view["cognition"]["unavailable_dependencies_of"]

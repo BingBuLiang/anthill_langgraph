@@ -9,7 +9,7 @@ import pytest
 from test_p2_material_visibility import READ, READ_POLICY, Replay
 from test_runtime_evaluation import CASE, GDA, WAIT, diagnose, feedback_from_wire
 
-from anthill.communication.messages import ACTIONS
+from anthill.host.tools import ACTIONS
 from anthill.context.feedback import repetition_feedback
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
@@ -124,13 +124,13 @@ async def test_real_model_input_warns_after_two_without_blocking(tmp_path, monke
         assert len(actions) == 4 and all(row["outcome"] == "EXECUTED" for row in actions)
 
 
-@pytest.mark.parametrize("tool", [*ACTIONS, "cancel_request"])
+@pytest.mark.parametrize("tool", list(ACTIONS))
 def test_communication_failures_and_accepted_request_facts(tool):
     # Old journal entries retain their exact tool name; advice uses today's SDK name.
     internal = "cancel" if tool == "cancel_request" else tool
     public = "cancel_request" if internal == "cancel" else tool
     args = {field: [] if field == "references" else "example"
-            for field in ACTIONS[internal].model_fields}
+            for field in ACTIONS[public].model_fields}
 
     def detect(outcome, *, changed_error=False):
         trials = []
@@ -327,7 +327,7 @@ async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypa
             )
         if root != GDA and n == 5:
             assert ctx["handoff"]["reason_code"] == "SCOPING_STALLED"
-            return [("handoff", {"receiver": GDA, "content": "Interface state remains unknown."})]
+            return [("handoff", {"receiver": GDA, "references": []})]
         if n <= 6:
             # The same four cache hits in a different order are still the same batch.
             return [ask(device) for device in (devices[::-1] if n == 2 else devices)]

@@ -5,7 +5,7 @@ from os import O_RDONLY, close
 from os import open as open_fd
 from pathlib import Path
 
-from anthill.communication.messages import formal_reports
+from anthill.host.history import formal_reports
 from anthill.contracts.errors import ContractViolation
 from anthill.infrastructure import export_files
 from anthill.infrastructure.diagnosis_trace import terminal_sequence

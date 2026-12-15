@@ -3,7 +3,7 @@
 from collections import Counter
 
 import pytest
-from test_runtime_evaluation import CASE, GDA, HVA, WAIT, OfflineEnvironment, diagnose
+from test_runtime_evaluation import CANDIDATE, inconclusive, CASE, GDA, HVA, WAIT, OfflineEnvironment, diagnose
 
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.host.budget import BudgetResource as Budget
@@ -39,7 +39,7 @@ class ReadEnvironment(OfflineEnvironment):
 
 
 def delegate(receiver, content="Review the records."):
-    return "request", {"receiver": receiver, "content": content}
+    return "request", {"receiver": receiver, "instruction": content, **({"hypothesis": "H1"} if receiver == HVA else {})}
 
 
 def reported(context):
@@ -61,13 +61,15 @@ async def test_nested_resources_conserve_case_reads_and_accesses(
         if capability == SCOPE:
             if turns[capability] == 1:
                 return [READ, READ]
-            return [("report", {"request_id": ctx["inbound"][0], "content": "Local review complete."}), WAIT]
+            return [("report", {"request_id": ctx["inbound"][0], "reason": "Local review complete."}), WAIT]
         if capability == HVA:
             if turns[capability] == 1:
                 return [delegate(SCOPE), WAIT]
             if reported(ctx):
-                return [("report", {"request_id": ctx["inbound"][0], "content": "Nested review closed."}), WAIT]
+                return [inconclusive(ctx["inbound"][0], "Nested review closed."), WAIT]
         elif turns[capability] == 1:
+            return [CANDIDATE]
+        elif turns[capability] == 2:
             return [delegate(HVA), WAIT]
         return [WAIT]
 
@@ -111,10 +113,10 @@ async def test_two_callers_reuse_scoping_and_all_three_spend_only_case_costs(tmp
         turns[role] += 1
         n = turns[role]
         if n == 1 or (role == SCOPE and n == 3):
-            return [READ]
+            return [READ, CANDIDATE] if role == GDA else [READ]
         if role == SCOPE:
             [ref] = ctx["inbound"]
-            return [("report", {"request_id": ref, "content": "Checked the fixture."}), WAIT]
+            return [("report", {"request_id": ref, "reason": "Checked the fixture."}), WAIT]
         if n == 2:
             return [delegate(SCOPE), WAIT]
         if role == GDA and n == 5:
@@ -124,7 +126,7 @@ async def test_two_callers_reuse_scoping_and_all_three_spend_only_case_costs(tmp
         if role == GDA:
             return [delegate(HVA), WAIT] if n == 3 else [WAIT]
         [ref] = ctx["inbound"]
-        return [("report", {"request_id": ref, "content": "No causal conclusion."}), WAIT]
+        return [inconclusive(ref, "No causal conclusion."), WAIT]
 
     result, wires = await diagnose(
         store, monkeypatch, respond, environment=env, quotas={Budget.NETWORK_READ: 4},

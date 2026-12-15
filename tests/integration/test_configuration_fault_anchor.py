@@ -101,7 +101,7 @@ async def runtime_anchor(
 
     def respond(ctx):
         for event in ctx["events"]:
-            if "reviews" in event.get("message", {}):
+            if "verdict" in event.get("message", {}):
                 refs["report"] = event["message"]["message_id"]
         capability = ctx["capability"]
         counts[capability] += 1
@@ -114,35 +114,29 @@ async def runtime_anchor(
                 if claim_coverage == "original":
                     return [request_window([0, 10]), request_window([10, len(data)])]
                 return [request_window()]
-            if claim_coverage and n == 2:
+            if n == 2:
                 refs["claim_spans"] = [row["result"]["material_ref"] for row in feedback]
                 return [("record_claims", {"claims": [{
                     "name": "omission",
                     "statement": "The observed configuration supports the stated missing property.",
                     "sources": refs["claim_spans"],
                 }]})]
-            if n == (3 if claim_coverage else 2):
+            if n == 3:
                 assert feedback[0]["outcome"] == "EXECUTED", feedback
-                if claim_coverage:
-                    [source] = feedback[0]["result"]["claims"]
-                    refs["claim"] = source
-                else:
-                    source = feedback[0]["result"]["material_ref"]
+                [source] = feedback[0]["result"]["claims"]
+                refs["claim"] = source
                 return [
                     (
                         "report",
                         {
                             "request_id": ctx["inbound"][0],
-                            "reviews": [{
-                                "target_ref": refs["hypothesis"],
-                                "coverage": "FULL_MECHANISM",
+                            "coverage": "FULL_MECHANISM",
                                 "verdict": "SUPPORTED",
                                 "references": [source],
                                 "reason": "The archived configuration supports the stated mechanism.",
-                            }],
-                        },
+                            },
                     ),
-                    *([("inform", {"receiver": runtime.GDA, "content": "Use my grounded finding.",
+                    *([("inform", {"receiver": runtime.GDA, "note": "Use my grounded finding.",
                                    "references": [source]})] if claim_coverage else []),
                     runtime.WAIT,
                 ]
@@ -175,8 +169,8 @@ async def runtime_anchor(
                     "request",
                     {
                         "receiver": runtime.HVA,
-                        "content": "Review the configuration.",
-                        "targets": [refs["hypothesis"]],
+                        "instruction": "Review the configuration.",
+                        "hypothesis": refs["hypothesis"],
                     },
                 ),
                 runtime.WAIT,
@@ -244,7 +238,7 @@ async def runtime_anchor(
         assert not outcomes and not any(e["kind"] == "result_proposed" for e in log)
     outcomes = rejected + outcomes
     assert len(wires) >= 6
-    return result, outcomes, refs.get("claim_spans", spans)
+    return result, outcomes, refs["claim_spans"] if claim_coverage else spans
 
 
 @pytest.mark.parametrize(

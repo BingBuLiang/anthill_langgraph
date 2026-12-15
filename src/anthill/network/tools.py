@@ -8,7 +8,6 @@ from uuid import uuid4
 
 from pydantic import Field, JsonValue
 
-from anthill.communication.messages import delivered_requests
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.observations import (
@@ -18,6 +17,7 @@ from anthill.evidence.observations import (
 )
 from anthill.evidence.read_reuse import reusable_observation
 from anthill.host.budget import BudgetResource, charge, reservation_key, reserve_tool, settle_tool
+from anthill.host.history import delivered_requests
 from anthill.host.policy import authorize_observation, require_current_basis
 from anthill.host.tools import tool_failure
 from anthill.network.errors import CliCommandDenied

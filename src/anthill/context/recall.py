@@ -33,7 +33,7 @@ def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, messa
         if isinstance(result := item.get("result"), dict) and "observation_id" in result
     }
     kinds = []
-    if ref.startswith(("r:", "m:")) and message and message(ref):
+    if ref.startswith(("Q", "m:")) and message and message(ref):
         kinds.append("message")
     if ref.startswith(("claim:", "hyp:")) and ref in material_delivered(tx, case_id, actor):
         kinds.append("cognition")

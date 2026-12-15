@@ -9,7 +9,6 @@ from pydantic import Field, model_validator
 from anthill.case.records import CaseRecord, TaskContract, UserTaskConstraints
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
-from anthill.evidence.anchors import observation_citation
 from anthill.evidence.capture import capture_matches_request
 from anthill.evidence.observations import (
     InMemoryObservationStore,
@@ -22,8 +21,8 @@ from anthill.host.history import material_delivered, source_revision
 from anthill.network.cli_policy import configuration_scope
 from anthill.network.errors import UnsupportedRead
 from anthill.network.reads import READ_CLI, ReadRequest
-from anthill.reasoning.graph import resolve_target
-from anthill.topology.versions import topology_version
+from anthill.reasoning.graph import EpistemicState, resolve_target
+from anthill.topology.versions import entity_ref, topology_version
 
 
 def _normalize(devices: Iterable[str]) -> frozenset[str]:
@@ -267,10 +266,10 @@ def resolve(tx, case_id, actor, ref, *, snapshot, material):
                 continue
             message = tx.message(case_id, event["message_id"])
             if message["receiver"] != actor or target not in (
-                *message["references"], *message.get("targets", ()),
+                *message.get("references", ()), message.get("hypothesis"),
             ):
                 continue
-            if message["primitive"] == "INFORM" or event["message_id"] in tx.relations(case_id):
+            if message["primitive"] in {"INFORM", "REPORT", "HANDOFF"} or event["message_id"] in tx.relations(case_id):
                 return target
         return None
     if ref.startswith("topology:"):
@@ -281,12 +280,16 @@ def resolve(tx, case_id, actor, ref, *, snapshot, material):
         pin = ref
     else:
         pin = material(tx, case_id, ref)
-    if pin is not None and any(
-        "message_id" in event and pin in tx.message(case_id, event["message_id"])["references"]
-        for _, event in tx.pending(case_id, actor)
-    ):
+    if pin is None or pin in material_delivered(tx, case_id, actor):
         return pin
-    return pin if pin in material_delivered(tx, case_id, actor) else None
+    for _, event in tx.pending(case_id, actor):
+        if "message_id" in event:
+            message = tx.message(case_id, event["message_id"])
+            if message["receiver"] == actor and pin in (
+                *message.get("references", ()), *message.get("targets", ()),
+            ):
+                return pin
+    return None
 
 
 def read_access(tx, case_id, actor, *, gateway=None, read_gateway, command_catalog):
@@ -340,22 +343,39 @@ def authorize(
     return op == "finish"
 
 
-def message_pins(tx, case_id, actor, args, resolve, *, handoff_to=None, authorize=None):
+def message_pins(tx, case_id, actor, refs, resolve, *, kind=None):
+    """Resolve only current knowledge. A short ID cannot upgrade an old receipt."""
+    if not refs:
+        return []
+    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    aliases = state.communication_ids()
+    delivered = material_delivered(tx, case_id, actor)
     pins = []
-    for ref in args.get("references", ()):
-        if handoff_to is not None and ref.startswith("O"):
-            def current(pin):
-                if authorize(tx, case_id, actor, "disclose", (handoff_to, pin)):
-                    return resolve(tx, case_id, actor, pin)
-
-            pin = observation_citation(
-                tx, case_id, ref, material_delivered(tx, case_id, actor), current,
-            )
+    for ref in refs:
+        key = aliases.get(ref, ref.rpartition("@")[0] or ref)
+        subject = state.hypothesis(key) or state.claims.get(key)
+        if subject and kind != "topology":
+            pin = f"{key}@{subject.version}"
+            if (ref not in {pin, key} and ref not in aliases) or pin not in delivered:
+                raise ContractViolation("REQUEST_TARGET_UNAVAILABLE")
+        elif kind in {"hyp", "claim"}:
+            raise ContractViolation("REQUEST_TARGET_UNAVAILABLE" if kind == "hyp" else "REPORT_EVIDENCE_DENIED")
         else:
-            pin = resolve(tx, case_id, actor, ref)
-        if not isinstance(pin, str) or not pin:
+            keys = {ref, entity_ref("node", ref), entity_ref("edge", ref)}
+            matches = [p for p in delivered if p.startswith("topology:")
+                       and (p == ref or p.rpartition("@")[0] in keys)
+                       and resolve(tx, case_id, actor, p) == p]
+            if len(matches) > 1:
+                raise ContractViolation("AMBIGUOUS_REFERENCE")
+            pin = matches[0] if matches else ref
+        if kind == "claim" and not pin.startswith("claim:"):
+            raise ContractViolation("REPORT_EVIDENCE_DENIED")
+        if kind and not pin.startswith(kind + ":"):
             raise ValueError("REFERENCE_DENIED")
-        pins.append(pin)
+        resolved = resolve(tx, case_id, actor, pin)
+        if not resolved or (kind and resolved != pin):
+            raise ValueError("REFERENCE_DENIED")
+        pins.append(resolved)
     return pins
 
 

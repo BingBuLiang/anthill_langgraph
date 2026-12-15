@@ -5,12 +5,11 @@ from collections import Counter
 import pytest
 from test_ca_a_structural_discovery import ADDRESS, run_captures
 from test_p4_a_2_vertical_slices import RecordEnvironment
-from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose
+from test_runtime_evaluation import CANDIDATE, CASE, GDA, HVA, WAIT, diagnose, inconclusive
 
-from anthill.host.policy import HostPolicy
 from anthill.host.budget import BudgetResource
+from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-
 from anthill.network.reads import READ_CLI
 from anthill.reasoning.graph import EpistemicState
 
@@ -63,6 +62,8 @@ async def test_role_adapter_and_task_intersection_reaches_the_sdk_and_adapter(
         role = ctx["capability"]
         turns[role] += 1
         n = turns[role]
+        if "handoff" in ctx:
+            return [("handoff", {"receiver": GDA, "references": []})]
         menu = sdk_menu(submitted[-1], ctx)
         assert "read_cli" in menu
         assert ("list_commands" in menu) == static
@@ -77,10 +78,12 @@ async def test_role_adapter_and_task_intersection_reaches_the_sdk_and_adapter(
         assert set(menu["read_cli"]["required"]) == {"device", "command", "purpose"}
         if role == GDA:
             if n == 1:
-                return [("request", {"receiver": HVA, "content": "Check scope only."}), WAIT]
+                return [CANDIDATE]
+            if n == 2:
+                return [("request", {"receiver": HVA, "hypothesis": "H1", "instruction": "Check scope only."}), WAIT]
             return [WAIT]
         if role == HVA:
-            return [("report", {"content": "No independent conclusion."}), WAIT]
+            return [inconclusive(ctx["inbound"][0], "No independent conclusion."), WAIT]
         assert role == SCOPE
         feedback = ctx["projection"]["feedback"]
         if n == 1:
@@ -108,7 +111,7 @@ async def test_role_adapter_and_task_intersection_reaches_the_sdk_and_adapter(
         if static:
             result = reply["result"]
             assert "ALREADY_VISIBLE" in (result.get("status"), result.get("raw_delivery"))
-        return [("handoff", {"receiver": GDA, "content": "The path remains unresolved."})]
+        return [("handoff", {"receiver": GDA, "references": []})]
 
     if static:
         result, _, reads = await run_captures(
@@ -136,14 +139,14 @@ async def test_role_adapter_and_task_intersection_reaches_the_sdk_and_adapter(
         assert tx.handoff_count(CASE) == 1 and not tx.relations(CASE)
 
 
-@pytest.mark.parametrize("mode", ["unique", "cached", "two_targets", "two_requests"])
+@pytest.mark.parametrize("mode", ["unique", "cached", "two_requests"])
 async def test_hva_read_association_never_decides_truth_and_only_the_caller_cancels(
     tmp_path, monkeypatch, mode,
 ):
     store = SQLiteDomainStore(tmp_path / "delegation.db")
     submitted, turns, targets, requests = [], Counter(), [], []
     reason = "Withdraw this investigation."
-    multiple = mode in {"two_targets", "two_requests"}
+    multiple = mode in {"two_requests"}
 
     def respond(ctx):
         role = ctx["capability"]
@@ -171,14 +174,11 @@ async def test_hva_read_association_never_decides_truth_and_only_the_caller_canc
             return [record, ("read_cli", CLI)] if mode == "cached" else [record]
         if n == 2:
             targets.extend(ctx["projection"]["feedback"][0]["result"]["hypotheses"])
-            groups = [[ref] for ref in targets] if mode == "two_requests" else [targets]
-            return [("request", {"targets": group, "content": "Review independently."})
-                    for group in groups] + [WAIT]
+            return [("request", {"receiver": HVA, "hypothesis": ref, "instruction": "Review independently."})
+                    for ref in targets] + [WAIT]
         if n == 3:
             assert set(ctx["outbound"]) == set(requests)
             assert set(menu["cancel_request"]["properties"]) == {"request_id", "reason"}
-            if len(requests) == 1:
-                return [("cancel_request", {"reason": reason}), WAIT]
             assert "request_id" in menu["cancel_request"]["required"]
             return [("cancel_request", {"request_id": rid, "reason": reason})
                     for rid in requests] + [WAIT]

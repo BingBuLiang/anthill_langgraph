@@ -1,7 +1,7 @@
 function mailCard(e){
   const receipt=past.find(a=>a.receipts?.includes(e.step))
   const request=past.find(a=>a.mail?.message_id===e.mail.request_id)
-  const summary=(e.mail.reviews||[]).map(r=>esc(r.verdict+' · '+r.coverage+' · '+r.target_ref)).join('<br>')
+  const summary=e.mail.verdict?esc([e.mail.verdict,e.mail.coverage,e.mail.hypothesis].join(' · ')):''
   return '<div class="card">'+jump(e.step)+badge(e.message[1])+' → '+badge(e.message[2])+' '+esc(e.message[0])+
     (receipt?' 已确认投递 '+jump(receipt.step):' 未见投递确认')+(request?' 关联请求 '+jump(request.step):'')+
     '<p>'+summary+'</p>'+fold('消息与引用',e.mail)+'</div>'

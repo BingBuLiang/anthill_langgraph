@@ -15,13 +15,16 @@ async def test_free_text_remains_unresolved_without_committing_topology(tmp_path
 
     def respond(ctx):
         if ctx["capability"] == SCOPING:
-            return [("handoff", {"receiver": GDA, "content": note}), WAIT]
+            if "handoff" not in ctx:
+                return [("inform", {"receiver": GDA, "note": note}), WAIT]
+            return [("handoff", {"receiver": GDA, "references": []}), WAIT]
         return [WAIT]
 
     await diagnose(store, monkeypatch, respond, root=SCOPING)
     with store.transaction(write=False) as tx:
         assert not tx.topology(CASE).edges and not tx.spans(CASE)
         assert not tx.observations(CASE)
-        [transfer] = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "sent"]
+        [notice, transfer] = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "sent"]
         saved = tx.message(CASE, transfer["message_id"])
-        assert saved["content"] == note and not saved["references"]
+        assert tx.message(CASE, notice["message_id"])["note"] == note
+        assert saved["primitive"] == "HANDOFF" and not saved["references"]

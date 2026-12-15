@@ -34,6 +34,11 @@ class EpistemicState:
     def hypothesis_refs(self):
         return tuple(sorted(self._hypotheses))
 
+    def communication_ids(self):
+        """Stable within a Case by first commit order, independent of subsequent revisions."""
+        return {f"{prefix}{i}": ref for prefix, rows in (("H", self._hypotheses), ("C", self._claims))
+                for i, ref in enumerate(rows, 1)}
+
     def hypothesis(self, ref):
         return self._hypotheses.get(ref)
 

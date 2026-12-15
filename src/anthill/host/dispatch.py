@@ -15,8 +15,7 @@ from anthill.case.tools import (
     result_rejection,
     saved_result_coverage,
 )
-from anthill.communication.messages import GENERAL, close_request
-from anthill.communication.tools import ACTION_NAMES, report_reference, request_validation, send
+from anthill.communication.tools import close_request, send
 from anthill.context.tools import PERMISSION_GUIDANCE as CONTEXT_GUIDANCE
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue
@@ -24,7 +23,7 @@ from anthill.evidence.tools import PERMISSION_GUIDANCE as EVIDENCE_GUIDANCE
 from anthill.host.budget import BudgetLedger, BudgetResource
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
 from anthill.host.history import COGNITION_WRITE_TOOLS, SCOPING
-from anthill.host.tools import native_action
+from anthill.host.tools import ACTIONS, native_action
 from anthill.host.validation import rejection_result, validation_detail
 from anthill.network.errors import CliCommandDenied
 from anthill.network.tools import PERMISSION_GUIDANCE as NETWORK_GUIDANCE
@@ -155,14 +154,9 @@ def dispatch(
             raise ContractViolation("HANDOFF_REQUIRED")
         if not authorize(tx, case_id, actor, "dispatch", name):
             raise ValueError("POLICY_DENIED")
-        bindings = invocation.get("bindings")
-        name, args = native_action(
-            call, tools, capability=instances[actor]["capability"], bindings=bindings,
-        )
-        if handoff_only and args["receiver"] != GENERAL:
-            raise ValueError("INVALID_TARGET")
+        name, args = native_action(call, tools)
         with tx.savepoint():
-            if name in ACTION_NAMES:
+            if name in ACTIONS:
                 if name == "wait":
                     result = {}
                 elif name == "finish":
@@ -173,7 +167,7 @@ def dispatch(
                 else:
                     result = send(
                         tx, case_id, actor, name, args, roles, authorize, resolve,
-                        validate_report,
+                        validate_report, forced=bool(handoff_only),
                     )
                 feedback = {"outcome": "ACCEPTED", **result}
             else:
@@ -205,8 +199,6 @@ def dispatch(
             # Keep existing repair guidance when a malformed pin fails before domain admission.
             if name == "finish":
                 finish_validation(feedback, error)
-            elif name == "request":
-                request_validation(feedback, error.detail[0])
     except CliCommandDenied as error:
         feedback = cli_rejection(error, args)
     except PermissionDenied as error:
@@ -230,11 +222,9 @@ def dispatch(
                 detail = cognition_reference(error)
             elif name in {"save_diagnosis", "finish"}:
                 detail = result_reference(tx, case_id, actor, name, args, error)
-            elif name == "report" and code == "REPORT_REVIEWS_REQUIRED":
-                detail = report_reference(error)
             feedback["detail"] = [detail]
     except (DomainError, RuntimeError):
-        if name in ACTION_NAMES:
+        if name in ACTIONS:
             raise
         feedback = {"outcome": "FAILED", "reason_code": "TOOL_ERROR"}
     except ValueError as error:

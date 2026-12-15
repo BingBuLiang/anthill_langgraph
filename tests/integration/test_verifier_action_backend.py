@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.communication.tools import communication_tools
+from anthill.host.tools import action_tools
 from anthill.evidence.observations import ContextEpochs
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.executor import runtime_hooks
@@ -135,17 +135,15 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     tools = runtime_hooks(
         roles=roles, read_gateway=None,  epochs=ContextEpochs(),
     )["tools"]
-    declaration = next(t for t in communication_tools(capability="diagnosis.verifier")
+    declaration = next(t for t in action_tools()
                        if t["function"]["name"] == "report")
     definition = roles.get("diagnosis.verifier")
     trace = Trace()
     requests = []
     proposal = {
         "request_id": "m:request",
-        "reviews": [{
-            "target_ref": "h1@1", "coverage": "PARTIAL", "verdict": status,
-            "references": ["E12"], "reason": "The local proposition is independently examined.",
-        }],
+        "coverage": "PARTIAL", "verdict": status, "references": ["C1"],
+        "reason": "The local proposition is independently examined.",
     }
 
     async def mock(request):
@@ -169,25 +167,15 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
         definition, {"instance_handle": "i:verifier"}, [declaration], 1000,
     )
     [call] = native_actions(response, finish)
-    _, parsed = native_action(call, tools, capability="diagnosis.verifier")
+    _, parsed = native_action(call, tools)
     assert parsed["request_id"] == proposal["request_id"]
-    assert parsed["reviews"][0]["verdict"] == status
+    assert parsed["verdict"] == status
     [wire] = requests
     [schema] = [item["function"]["parameters"] for item in wire["tools"]]
-    assert set(schema["properties"]) == {"request_id", "reviews", "content", "references"}
+    assert set(schema["properties"]) == {"request_id", "references", "reason", "coverage", "verdict"}
     assert schema["required"] == ["request_id"]
     assert schema["additionalProperties"] is False
-    assert schema["if"] == {"required": ["reviews"]}
-    assert set(schema["then"]["required"]) == {"request_id", "reviews"}
-    assert schema["then"]["properties"]["content"] is False
-    assert schema["then"]["properties"]["references"] is False
-    assert set(schema["else"]["required"]) == {"request_id", "content"}
-    nested = schema["properties"]["reviews"]["items"]
-    assert set(nested["properties"]) == set(nested["required"]) == {
-        "target_ref", "coverage", "verdict", "references", "reason",
-    }
-    assert nested["additionalProperties"] is False
-    assert set(nested["properties"]["verdict"]["enum"]) == {
+    assert set(schema["properties"]["verdict"]["anyOf"][0]["enum"]) == {
         "SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED",
     }
     assert "response_format" not in wire

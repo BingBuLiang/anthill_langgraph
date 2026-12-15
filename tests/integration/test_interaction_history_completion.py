@@ -10,12 +10,21 @@ from types import SimpleNamespace
 
 import pytest
 from test_interaction_c0_native_wire import response
-from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose, feedback_from_wire
+from test_runtime_evaluation import (
+    CANDIDATE,
+    CASE,
+    GDA,
+    HVA,
+    WAIT,
+    diagnose,
+    feedback_from_wire,
+    inconclusive,
+)
 from test_runtime_provider import install_transport
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.context.projection import load_context
 from anthill.case.records import current_epochs
+from anthill.context.projection import load_context
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import delivered_messages
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
@@ -63,10 +72,10 @@ async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monke
         received[actor].extend(new)
         feedback = feedback_from_wire(ctx, wires[-1])
         if actor == SCOPING:
-            return [("handoff", {"receiver": GDA, "content": "Start with the two observations."})]
+            return [("handoff", {"receiver": GDA, "references": []})]
         if actor == HVA:
             if n == 1:
-                assert [m["content"] for m in new] == ["Check A", "Note B", "Check C"]
+                assert [m.get("instruction", m.get("note")) for m in new] == ["Check A", "Note B", "Check C"]
                 assert all(m["sender"] == GDA for m in new)
                 ids["first"], ids["note"], ids["last"] = [m["message_id"] for m in new]
                 return [recall(ids["first"]), recall(ids["handoff"])]
@@ -77,7 +86,7 @@ async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monke
                 assert "Start with the two observations." not in str(wires[-1])
                 return [recall(success["turn"], "interaction")]
             assert feedback[0]["result"]["interactions"][0]["message_id"] == ids["first"]
-            return [("report", {"request_id": ref, "content": f"Reviewed {i}. Limits remain."})
+            return [inconclusive(ref, f"Reviewed {i}. Limits remain.")
                     for i, ref in enumerate(ctx["inbound"])] + [WAIT]
         if n == 1:
             ids["handoff"] = new[0]["message_id"]
@@ -85,17 +94,20 @@ async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monke
         if n == 2:
             assert [m["primitive"] for m in prior] == ["HANDOFF"]
             assert all(row["role"] != "assistant" for row in wires[-1]["messages"])
-            return [(name, {"receiver": HVA, "content": content}) for name, content in
+            return [CANDIDATE]
+        if n == 3:
+            return [(name, {"receiver": HVA, **({"note": content} if name == "inform" else {"hypothesis": "H1", "instruction": content})}) for name, content in
                     (("request", "Check A"), ("inform", "Note B"), ("request", "Check C"))] + [WAIT]
         assert not ctx["outbound"]
-        if n == 3:
+        if n == 4:
             assert [m["request_id"] for m in new] == [ids["first"], ids["last"]]
             return [recall(ids["note"]), recall(new[0]["message_id"])]
-        if n == 4:
+        if n == 5:
             assert [m["primitive"] for m in prior] == ["HANDOFF", "REPORT", "REPORT"]
             assert feedback[0]["result"]["messages"] == received[HVA][1:2]
-            assert feedback[1]["result"]["messages"] == prior[1:2]
-            assert "Limits remain." in prior[1]["content"]
+            assert feedback[1]["result"]["in_historical_events"]
+            assert prior[1]["message_id"] == feedback[1]["result"]["target"]["ref"]
+            assert "Limits remain." in prior[1]["reason"]
         return [WAIT]
 
     def truncate(ctx, payload):
@@ -236,11 +248,10 @@ async def test_receipt_limits_history_and_recall_after_authority_changes(tmp_pat
                 return [("read_observation", {"observation": oid}) for oid in ("O1","O2")]
             if n == 2:
                 pins.extend(row["result"]["material_ref"] for row in feedback)
-                request = {"receiver": HVA, "content": "Compare.", "references": pins}
-                return [("request", request), WAIT]
+                return [("inform", {"receiver": HVA, "note": "Compare.", "references": pins}), WAIT]
             return [WAIT]
-        [request] = ctx["inbound"]
         history = historical_messages(wires[-1])
+        request = (history[0] if history else ctx["events"][0]["message"])["message_id"]
         if n == 1:
             assert not history
             assert ctx["events"][0]["message"]["references"] == pins[:1]
@@ -249,7 +260,7 @@ async def test_receipt_limits_history_and_recall_after_authority_changes(tmp_pat
                 assert tx.message(CASE, request)["references"] == pins
             return [recall(request)]
         [message] = history
-        assert message["body_withheld"] and "content" not in message
+        assert message["body_withheld"] and "note" not in message
         assert message["references_withheld"]
         assert feedback[0]["result"]["messages"] == history
         if n == 2:
@@ -259,7 +270,7 @@ async def test_receipt_limits_history_and_recall_after_authority_changes(tmp_pat
             return [recall(request)]
         assert not message["references"]
         assert pins[0] not in str(wires[-1]["messages"][1:-1])
-        return [("report", {"request_id": request, "content": "Source withdrawn."}), WAIT]
+        return [WAIT]
 
     await diagnose(store, monkeypatch, respond, submitted=wires)
     assert turns[HVA] == 3

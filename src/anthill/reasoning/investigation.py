@@ -2,10 +2,9 @@
 
 from collections.abc import Callable, Collection
 
-from anthill.communication.messages import VERIFIER, assigned_targets
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue, canonical_ref
-from anthill.host.history import material_delivered
+from anthill.host.history import VERIFIER, assigned_hypotheses, material_delivered
 from anthill.reasoning.graph import EpistemicState
 
 
@@ -44,7 +43,7 @@ def bind_read_hypotheses(
 def associate_read(tx, case_id, actor, proposal, capability, binding):
     state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
     delivered = material_delivered(tx, case_id, actor)
-    assigned = assigned_targets(tx, case_id, actor)
+    assigned = assigned_hypotheses(tx, case_id, actor)
     hypotheses = {
         ref: f"{ref}@{hyp.version}" for ref in state.hypothesis_refs
         if (hyp := state.hypothesis(ref)) is not None
@@ -60,9 +59,9 @@ def associate_read(tx, case_id, actor, proposal, capability, binding):
     bound = bind_read_hypotheses(proposal.hypothesis_refs, current_refs, bind)
     bound = tuple(current_refs.get(ref, ref) for ref in bound)
     if capability == VERIFIER and not bound and binding:
-        targets = tx.message(case_id, binding).get("targets", ())
-        if len(targets) == 1 and targets[0] in current_refs.values():
-            bound = (targets[0],)  # Association only; this creates no support or verification.
+        hypothesis = tx.message(case_id, binding).get("hypothesis")
+        if hypothesis in current_refs.values():
+            bound = (hypothesis,)
 
     def attribute(fresh, observation_id):
         latest = EpistemicState.from_events(case_id, fresh.diagnosis_events(case_id))

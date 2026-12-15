@@ -1,25 +1,37 @@
 """Bind formal replies to the original request and verify their current sources."""
 
 
+from typing import get_args
+
 from anthill.case.provenance import response_sources
 from anthill.case.records import CaseStatus, current_epochs
-from anthill.communication.messages import GENERAL, VERIFIER, formal_reports, formal_request
+from anthill.communication.messages import Coverage, Verdict
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.evidence.sources import source_is_current
-from anthill.host.history import delivered_messages, material_delivered
+from anthill.host.history import (
+    GENERAL,
+    VERIFIER,
+    delivered_messages,
+    formal_reports,
+    formal_request,
+    material_delivered,
+)
+from anthill.host.policy import message_pins, require_current_basis
 from anthill.reasoning.graph import EpistemicState
 
 
 def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_basis=dict):
     if request_id not in tx.relations(case_id):
         raise ContractViolation("REPORT_REQUIRES_FORMAL_REQUEST")
-    context = formal_request(tx, case_id, request_id)
-    if context is None:
-        if "reviews" in args:
-            raise ContractViolation("REPORT_REQUIRES_FORMAL_REQUEST")
-        return args["content"]
-
+    target = formal_request(tx, case_id, request_id)
+    if not target:
+        raise ContractViolation("REPORT_REQUIRES_FORMAL_REQUEST")
+    for field in ("coverage", "verdict", "reason"):
+        if not args.get(field):
+            raise ContractViolation(field.upper() + "_REQUIRED")
+    if args["coverage"] not in get_args(Coverage) or args["verdict"] not in get_args(Verdict):
+        raise ContractViolation("INVALID_ACTION")
     delivered_material = material_delivered(tx, case_id, actor)
 
     def bind_version(ref, field, version, kind):
@@ -32,21 +44,16 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
 
     def freeze_basis(pins):
         closure = {}
-        bind = None
         epochs = current_epochs(tx, case_id)
-        if any(pin.startswith("claim:") for pin in pins):
-            basis = topology_basis() if any(e.source.ref.startswith("topology:") for e in state.relations) else {}
-            bind, _ = response_sources(
-                tx, case_id, actor, epochs, state, bind_version,
-                topology_version=lambda ref: topology_version(basis[ref]) if ref in basis else None,
-            )
+        if not pins:
+            return closure
+        basis = topology_basis() if any(e.source.ref.startswith("topology:") for e in state.relations) else {}
+        bind, _ = response_sources(
+            tx, case_id, actor, epochs, state, bind_version,
+            topology_version=lambda ref: topology_version(basis[ref]) if ref in basis else None,
+        )
         for pin in pins:
-            if not pin.startswith("claim:"):
-                if not source_is_current(tx, case_id, pin):
-                    raise ContractViolation("REPORT_EVIDENCE_DENIED")
-                continue
             try:
-                assert bind is not None
                 decision = bind(pin, "references")
                 sources = [source.span.span_id for source in decision.sources]
             except DomainError:
@@ -67,45 +74,23 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
         or tx.get(case_id).status != CaseStatus.RUNNING
     ):
         raise ContractViolation("REPORT_REQUIRES_FORMAL_REQUEST")
-    _, targets = context
-    reviews = args.get("reviews", ())
-    visible = set(dict(delivered_messages(tx, case_id, actor)).get(request_id, ()))
+    if target not in dict(delivered_messages(tx, case_id, actor)).get(request_id, ()):
+        raise ContractViolation("REPORT_REQUEST_NOT_DELIVERED")
     state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
-    judged = {}
-    for item in reviews:
-        target = item["target_ref"]
-        key = canonical_ref(target)
-        subject = state.hypothesis(key) or state.claims.get(key)
-        if target not in targets or subject is None or target != f"{key}@{subject.version}":
-            raise ContractViolation("REPORT_TARGET_MISMATCH")
-        if target not in visible:
-            raise ContractViolation("REPORT_REQUEST_NOT_DELIVERED")
-        if resolve(tx, case_id, actor, target) != target:
-            raise ContractViolation("REPORT_TARGET_MISMATCH")
-        if target in judged:
-            raise ContractViolation("REPORT_DUPLICATE_TARGET")
-        pins = [resolve(tx, case_id, actor, ref) for ref in item["references"]]
-        if (not pins and item["verdict"] in {"SUPPORTED", "REFUTED"}
-                or len(set(pins)) != len(pins) or any(pin not in delivered_material for pin in pins)):
-            raise ContractViolation("REPORT_EVIDENCE_DENIED")
-        judged[target] = {**item, "references": pins}
+    subject = state.hypothesis(canonical_ref(target))
+    if not subject or target != f"{subject.ref}@{subject.version}" or resolve(tx, case_id, actor, target) != target:
+        raise ContractViolation("REPORT_TARGET_MISMATCH")
+    pins = message_pins(tx, case_id, actor, args.get("references", ()), resolve, kind="claim")
+    if (not pins and args["verdict"] != "UNDETERMINED") or len(set(pins)) != len(pins):
+        raise ContractViolation("REPORT_EVIDENCE_DENIED")
+    return {"hypothesis": target, "references": pins, "claim_basis": freeze_basis(pins),
+            **{k: args[k] for k in ("coverage", "verdict", "reason")}}
 
-    if set(judged) != set(targets):
-        required = [target for target in dict.fromkeys(targets) if target in visible]
-        raise ReferenceIssue(
-            "REPORT", "REVIEWS_REQUIRED", "reviews", "",
-            guidance="Send one REPORT with reviews for all requested versions. Ask for clarification "
-                     "if a target was withheld. Do not include top-level content or references.",
-            details={
-                "message": "Every requested target requires its own judgment.",
-                "required_targets": required,
-                "reviewed_targets": list(judged),
-                "missing_targets": [target for target in required if target not in judged],
-                **({"targets_withheld": True} if not set(targets) <= visible else {}),
-            },
-        )
-    basis = freeze_basis(dict.fromkeys(pin for item in judged.values() for pin in item["references"]))
-    return {"reviews": list(judged.values()), "claim_basis": basis}
+
+def admit_report(tx, case_id, actor, request, args, *, resolve, snapshot):
+    require_current_basis(tx, case_id, actor, topology=False)
+    return validate_report(tx, case_id, actor, request, args, resolve=resolve,
+                           topology_basis=lambda: snapshot(tx, case_id)[1].citation_basis())
 
 
 def current_reports(
@@ -120,32 +105,21 @@ def current_reports(
         if msg["receiver"] != actor:
             continue
         closure = msg["claim_basis"]
-        for verdict in msg["reviews"]:
-            proofs = [closure.get(pin) for pin in verdict["references"] if pin.startswith("claim:")]
-            if any(
-                proof is None
-                or any(topology_version(ref) != version for ref, version in proof.get("structure", {}).items())
-                or any(
-                    (obj := state.claims.get(canonical_ref(pin))) is None
-                    or f"{obj.ref}@{obj.version}" != pin
-                    for pin in proof["claims"]
-                )
-                for proof in proofs
-            ):
-                continue
-            sources = tuple(
-                dict.fromkeys(
-                    source
-                    for pin in verdict["references"]
-                    for source in (closure[pin]["evidence"] if pin.startswith("claim:") else (pin,))
-                )
-            )
-            if any(not source_current(pin) for pin in sources):
-                continue
-            active[msg["message_id"], verdict["target_ref"]] = {
-                **verdict, "source_pins": sources,
-                "claim_pins": tuple(dict.fromkeys(pin for proof in proofs for pin in proof["claims"])),
-            }
+        proofs = [closure.get(pin) for pin in msg["references"]]
+        if any(
+            not proof or any(topology_version(ref) != v for ref, v in proof.get("structure", {}).items())
+            or any((obj := state.claims.get(canonical_ref(pin))) is None or f"{obj.ref}@{obj.version}" != pin
+                   for pin in proof["claims"])
+            for proof in proofs
+        ):
+            continue
+        sources = tuple(dict.fromkeys(ref for proof in proofs for ref in proof["evidence"]))
+        if any(not source_current(pin) for pin in sources):
+            continue
+        active[msg["message_id"], msg["hypothesis"]] = {
+            **msg, "source_pins": sources,
+            "claim_pins": tuple(dict.fromkeys(pin for proof in proofs for pin in proof["claims"])),
+        }
     return active
 
 
@@ -167,7 +141,7 @@ def require_selected_reports(target, refs, field, *, current, delivered):
             )
         candidates.append(current[ref, target])
     if any(
-        item["target_ref"] == target and item["verdict"] == "REFUTED" for item in current.values()
+        item["hypothesis"] == target and item["verdict"] == "REFUTED" for item in current.values()
     ):
         raise ContractViolation("RCA_CONTESTED_MECHANISM")
     if not candidates or not all(full_support(item) for item in candidates):
@@ -181,12 +155,12 @@ def report_guidance(target, current, delivered):
         review for (mid, pin), review in current.items()
         if pin in delivered.get(mid, ()) and canonical_ref(pin) == key
     ]
-    exact = [review for review in visible if review["target_ref"] == target]
+    exact = [review for review in visible if review["hypothesis"] == target]
     if not exact:
         if visible:
             return (
                 "The delivered REPORT concerns a different version of this hypothesis. "
-                "Request fresh HVA review of the current version; old reviews cannot transfer."
+                "Request fresh HVA review of the current version; old reports cannot transfer."
             )
         return (
             "No applicable independent HVA REPORT has been delivered for this hypothesis. "

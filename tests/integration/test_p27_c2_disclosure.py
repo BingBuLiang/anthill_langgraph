@@ -4,7 +4,7 @@ import json
 from collections import Counter
 
 import pytest
-from test_runtime_evaluation import CASE, FACT, GDA, HVA, WAIT, append_observation, diagnose
+from test_runtime_evaluation import CANDIDATE, CASE, FACT, GDA, HVA, WAIT, append_observation, diagnose
 
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 
@@ -33,16 +33,20 @@ async def test_report_ref_revalidated_for_its_actual_recipient(tmp_path, monkeyp
         counts[cap] += 1
         if cap == GDA:
             if counts[cap] == 1:
-                return [("request", {"receiver": HVA, "content": "Read the state record."}), WAIT]
+                return [CANDIDATE]
+            if counts[cap] == 2:
+                return [("request", {"receiver": HVA, "hypothesis": "H1", "instruction": "Read the state record."}), WAIT]
             return [WAIT]
         assert cap == HVA
         if counts[cap] == 1:
             append_observation(store)
             return [("read_observation", {"observation":"O1"})]
-        [pin] = [ref for ref in ctx["projection"]["material_refs"] if ref == FACT]
+        if counts[cap] == 2:
+            return [("record_claims", {"claims": [{"name": "state", "statement": "Observed state.", "sources": [FACT]}]})]
+        [pin] = ctx["projection"]["feedback"][0]["result"]["claims"]
         expected.append(pin)
         return [("report", {
-            "request_id": ctx["inbound"][0], "content": private, "references": [pin],
+            "request_id": ctx["inbound"][0], "coverage": "PARTIAL", "verdict": "PROVISIONAL", "reason": private, "references": [pin],
         }), WAIT]
 
     _, wires = await diagnose(store, monkeypatch, respond, submitted=submitted)
@@ -51,7 +55,7 @@ async def test_report_ref_revalidated_for_its_actual_recipient(tmp_path, monkeyp
     message = report["message"]
     with store.transaction(write=False) as tx:
         original = tx.message(CASE, message["message_id"])
-        assert original["references"] == expected and original["content"] == private
+        assert original["references"] == expected and original["reason"] == private
         recipient_inputs = [json.dumps(wire) for ctx, wire in zip(wires, submitted, strict=True)
                             if ctx["capability"] == GDA]
         assert any(private in wire for wire in recipient_inputs) == (not revoked)
@@ -86,7 +90,7 @@ async def test_plaintext_without_citations_does_not_bypass_recipient_policy(tmp_
     def respond(ctx):
         assert ctx["capability"] == GDA
         if len(wires) == 1:
-            return [("inform", {"receiver": HVA, "content": private}), WAIT]
+            return [("inform", {"receiver": HVA, "note": private}), WAIT]
         return [WAIT]
 
     await diagnose(store, monkeypatch, respond, submitted=wires)
@@ -117,25 +121,25 @@ async def test_revoked_body_is_absent_from_history_and_explicit_recall(tmp_path,
                 append_observation(store)
                 return [INSPECT]
             if n == 2:
-                return [("request", {"receiver": HVA, "content": private, "references": [FACT]}), WAIT]
+                return [("inform", {"receiver": HVA, "note": private, "references": [FACT]}), WAIT]
             return [WAIT]
         if n == 1:
-            [request] = ctx["inbound"]
-            assert ctx["events"][0]["message"]["content"] == private
+            request = ctx["events"][0]["message"]["message_id"]
+            assert ctx["events"][0]["message"]["note"] == private
             return [recall(request)]
         if n == 2:
-            assert historical_messages(wires[-1])[0]["content"] == private
+            assert historical_messages(wires[-1])[0]["note"] == private
             with store.transaction() as tx:
                 tx.record(CASE,kind="runtime_epochs",config_epoch="withdrawn",state_epoch="state")
             return [recall(request)]
         assert private not in json.dumps(wires[-1])
         [old] = historical_messages(wires[-1])
-        assert old["body_withheld"] and "content" not in old
+        assert old["body_withheld"] and "note" not in old
         [feedback] = feedback_from_wire(ctx, wires[-1])
         assert feedback["result"]["messages"] == [old]
-        return [("report", {"request_id": request, "content": "Source unavailable."}), WAIT]
+        return [WAIT]
 
     await diagnose(store, monkeypatch, respond, submitted=wires)
     assert turns[HVA] == 3
     with store.transaction(write=False) as tx:
-        assert tx.message(CASE, request)["content"] == private
+        assert tx.message(CASE, request)["note"] == private

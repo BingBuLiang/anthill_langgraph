@@ -34,7 +34,7 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
 
     def respond(ctx):
         for event in ctx["events"]:
-            if "reviews" in event.get("message", {}):
+            if "verdict" in event.get("message", {}):
                 refs["report"] = event["message"]["message_id"]
         cap = ctx["capability"]
         counts[cap] += 1
@@ -73,14 +73,11 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
                         "report",
                         {
                             "request_id": ctx["inbound"][0],
-                            "reviews": [{
-                                "target_ref": refs["target"],
-                                "coverage": "PARTIAL",
+                            "coverage": "PARTIAL",
                                 "verdict": "PROVISIONAL",
                                 "references": [claim],
                                 "reason": "The local state was closed; cause unproven.",
-                            }],
-                        },
+                            },
                     ),
                     WAIT,
                 ]
@@ -108,8 +105,8 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
                     "request",
                     {
                         "receiver": HVA,
-                        "content": "Check the local condition.",
-                        "targets": [refs["target"]],
+                        "instruction": "Check the local condition.",
+                        "hypothesis": refs["target"],
                     },
                 ),
                 WAIT,

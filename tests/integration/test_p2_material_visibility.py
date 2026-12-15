@@ -143,7 +143,7 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
                 return [("recall_context", {"ref": pins[1]})]
             assert feedback[0]["result"]["cognition_graph"]["nodes"][0]["statement"] == "Report available."
             assert pins[0] not in ctx["projection"]["material_refs"]
-            return [("report", {"request_id": ctx["inbound"][0], "content": "Only a claim was delivered."}), WAIT]
+            return [("inform", {"receiver": GDA, "note": "Only a claim was delivered."}), WAIT]
         assert role == GDA
         if n == 1:
             return [READ]
@@ -166,9 +166,9 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
             }]})]
         if n == 4:
             pins.append(feedback[0]["result"]["claims"][0])
-            return [("request", {"receiver": scoping, "content": "Check statement.", "references": [pins[1]]}), WAIT]
+            return [("inform", {"receiver": scoping, "note": "Check statement.", "references": [pins[1]]}), WAIT]
         if n == 5:
-            assert ctx["events"][0]["message"]["content"] == "Only a claim was delivered."
+            assert ctx["events"][0]["message"]["note"] == "Only a claim was delivered."
             return [ABSTAIN]
         return [finish(feedback)]
 
@@ -321,18 +321,24 @@ async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path
         if role == scoping:
             if n == 1:
                 return [READ]
+            if "handoff" in ctx:
+                return [("handoff", {"receiver": GDA, "references": []})]
             source.update(feedback[0]["result"])
-            return [("handoff", {
-                "receiver": GDA, "content": "Investigate the observed count.",
+            return [("inform", {
+                "receiver": GDA,
                 "references": [source["material_ref"]],
-            })]
+            }), WAIT]
         assert role == GDA
         if n == 1:
-            [event] = ctx["events"]
+            event = ctx["events"][0]
             assert event["source_only_refs"] == [source["material_ref"]]
             assert MARKER not in json.dumps(calls[-1])
-            return [draft()]
+            assert ctx["owner"] == scoping
+            return [WAIT]
         if n == 2:
+            assert ctx["owner"] == GDA
+            return [draft()]
+        if n == 3:
             [denial] = feedback
             assert denial["reason_code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED"
             assert denial["detail"][0]["field_path"] == "sources[0]"
@@ -341,10 +347,10 @@ async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path
                 assert not any(e["kind"] == "result_proposed" for e in tx.diagnosis_events(CASE))
                 assert source["material_ref"] not in material_delivered(tx, CASE, GDA)
             return [("read_observation", {"observation": source["observation_id"]})]
-        if n == 3:
+        if n == 4:
             assert MARKER in json.dumps(calls[-1])
             return [draft()]
-        assert n == 4 and feedback[0]["outcome"] == "EXECUTED"
+        assert n == 5 and feedback[0]["outcome"] == "EXECUTED"
         return [finish(feedback)]
 
     result, _ = await diagnose(

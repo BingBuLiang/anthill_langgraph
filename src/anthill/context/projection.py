@@ -4,21 +4,25 @@ from hashlib import sha256
 from json import dumps
 
 from anthill.case.records import current_epochs
-from anthill.communication.messages import (
-    GENERAL,
-    VERIFIER,
-    assigned_targets,
-    delivered_requests,
-    formal_request,
-)
 from anthill.context.cognition import diagnosis_context, project_knowledge
 from anthill.context.feedback import repetition_feedback, topology_discovery_feedback
 from anthill.context.history import project_message
 from anthill.context.observation import observation_index
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.sources import evidence_source
-from anthill.host.history import SCOPING, material_delivered, source_only_refs, source_revision
+from anthill.host.history import (
+    GENERAL,
+    SCOPING,
+    VERIFIER,
+    assigned_hypotheses,
+    delivered_requests,
+    formal_request,
+    material_delivered,
+    source_only_refs,
+    source_revision,
+)
 from anthill.reasoning.graph import EpistemicState, resolve_target
+from anthill.topology.versions import topology_version
 
 
 def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, project) -> dict:
@@ -77,10 +81,7 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
         received = material_delivered(tx, case_id, actor) | set(context["projection"].get("material_refs", ()))
         for item in events:
             if message := item.get("message"):
-                indirect = source_only_refs(message["references"], received)
-                for review in message.get("reviews", ()):
-                    indirect.extend(source_only_refs(review["references"], received))
-                indirect = list(dict.fromkeys(indirect))
+                indirect = source_only_refs(message.get("references", ()), received)
                 if indirect:
                     item["source_only_refs"] = indirect
     source = context["projection"].get("source_revision")
@@ -118,7 +119,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     output["observation_summary"] = observation_index(observations, actor=actor, verification=verification)
     delivered = material_delivered(tx, case_id, actor)
     state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
-    targets = assigned_targets(tx, case_id, actor) if verification else set()
+    targets = assigned_hypotheses(tx, case_id, actor) if verification else set()
     if verification:
         requests = tx.relations(case_id)
         for event in events:
@@ -126,11 +127,37 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             rid = message.get("message_id")
             if (rid in requests and requests[rid][1] == actor
                     and formal_request(tx, case_id, rid)):
-                targets.update(message.get("targets", ()))
+                if message.get("hypothesis"):
+                    targets.add(message["hypothesis"])
+
+    # Only project the selected objects and edges between them. The query tool
+    # continues to use the whole authorized snapshot.
+    focus = {pin for event in events if (msg := event.get("message"))
+             for pin in (*msg.get("targets", ()), *msg.get("references", ()))}
+    handoff = any(event.get("message", {}).get("primitive") == "HANDOFF" for event in events)
+    if verification:
+        targets.update(p for p in focus if p.startswith(("hyp:", "claim:")))
+    topology_pins = {f"{key}@{topology_version(row)}": row for key, row in structure.items()}
+    selected = focus & topology_pins.keys()
+    if selected:
+        nodes = {topology_pins[p]["id"] for p in selected if p.startswith("topology:node:")}
+        for p in tuple(selected):
+            if p.startswith("topology:edge:"):
+                edge = topology_pins[p]
+                nodes.update((edge["source"], edge["target"]))
+        selected.update(p for p, row in topology_pins.items() if (
+            row["id"] in nodes if p.startswith("topology:node:") else
+            row["source"] in nodes and row["target"] in nodes
+        ))
+    # Authorized Claim sources may supply locators. They never supply raw receipts.
+    source_refs = {edge.source.ref for edge in state.relations
+                   if f"{edge.target.ref}@{edge.target.version}" in focus and edge.source.ref.startswith("E")}
 
     def can_view(pin):
+        if pin.startswith("topology:") and (selected or handoff):
+            return pin in selected
         if pin.startswith("E"):
-            return pin in delivered and material(tx, case_id, pin) == pin
+            return (pin in delivered or pin in source_refs) and material(tx, case_id, pin) == pin
         if not verification:
             return True
         return pin in targets or pin in delivered or pin.startswith("rel:")
@@ -153,9 +180,19 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         evidence_index=evidence_index,
     )
     output.update(view)
+    if selected or handoff:
+        output["topology"] = {
+            "scope": "message_focus",
+            "nodes": [topology_pins[p] for p in sorted(selected) if p.startswith("topology:node:")],
+            "edges": [topology_pins[p] for p in sorted(selected) if p.startswith("topology:edge:")],
+        }
+        refs.update(selected)
     if targets - current:
         output["unavailable_targets"] = sorted(targets - current)
     graph = output.get("cognition", {})
+    aliases = {ref: name for name, ref in state.communication_ids().items()}
+    for node in graph.get("nodes", ()):
+        node["communication_id"] = aliases[node["ref"]]
     graph_pins = {node["version_ref"] for node in graph.get("nodes", ())}
     refs.update(graph_pins)
     refs.update(edge["ref"] for edge in graph.get("relations", ()))
@@ -186,7 +223,7 @@ def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, 
                 tx, case_id, stored, lambda ref: resolve(tx, case_id, actor, ref), resolve,
             )
             if expected != message:
-                raise PermissionDenied("MODEL_INPUT_REPORT_CHANGED" if "reviews" in stored
+                raise PermissionDenied("MODEL_INPUT_REPORT_CHANGED" if stored.get("verdict")
                                        else "MODEL_INPUT_REFERENCE_CHANGED")
             if not authorize(tx, case_id, actor, "receive", message["sender"]):
                 raise PermissionDenied("MODEL_INPUT_POLICY_CHANGED")

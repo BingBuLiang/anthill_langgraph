@@ -3,8 +3,11 @@
 from hashlib import sha256
 from json import loads
 
+from anthill.contracts.errors import ContractViolation
 from anthill.topology.versions import entity_ref, topology_version
 
+GENERAL = "diagnosis.general"
+VERIFIER = "diagnosis.verifier"
 SCOPING = "diagnosis.scoping"
 
 
@@ -110,9 +113,9 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
     if selected:
         references = {
             str(e["sequence"]): (
-                [r["target_ref"] for r in e["message"]["reviews"] if not r.get("body_withheld")]
-                if "reviews" in e["message"] else [
-                    *e["message"]["references"], *e["message"].get("targets", ()),
+                [] if e["message"].get("body_withheld") and e["message"]["primitive"] == "REPORT" else [
+                    *e["message"].get("references", ()), *e["message"].get("targets", ()),
+                    *([e["message"]["hypothesis"]] if e["message"].get("hypothesis") else []),
                 ]
             ) for e in context["events"]
             if e["sequence"] in receipts and "message" in e
@@ -146,3 +149,75 @@ def delivery_receipt(tx, case_id: str, actor: str, pin: str) -> str | None:
         row["turn"] for _, row in tx.actor_events(case_id, actor)
         if row["kind"] == "material_delivered" and pin in row.get("raw_spans", ())
     ), None)
+
+
+def delivered_requests(tx, case_id, actor):
+    return {
+        event["message_id"] for _, event in tx.confirmed(case_id, actor)
+        if "message_id" in event and tx.message(case_id, event["message_id"])["primitive"] == "REQUEST"
+    }
+
+
+def formal_request(tx, case_id, inbound):
+    """Use original immutable parties and a pinned hypothesis, not free text."""
+    if inbound is None:
+        return None
+    message = tx.message(case_id, inbound)
+    parties = tx.instances(case_id)
+    hypothesis = message.get("hypothesis")
+    if (
+        message["primitive"] != "REQUEST"
+        or not hypothesis
+        or parties[message["sender"]]["capability"] != GENERAL
+        or parties[message["receiver"]]["capability"] != VERIFIER
+    ):
+        return None
+    if not any(
+        event["kind"] == "action"
+        and event["name"] == "request"
+        and event["outcome"] == "ACCEPTED"
+        and event["actor"] == message["sender"]
+        and event.get("request_id") == inbound
+        for event in tx.diagnosis_events(case_id)
+    ):
+        raise ContractViolation("REPORT_REQUEST_PROVENANCE")
+    return hypothesis
+
+
+def assigned_hypotheses(tx, case_id, actor):
+    """Only confirmed open assignments authorize verifier read associations."""
+    if actor != VERIFIER:
+        return set()
+    open_requests = tx.relations(case_id)
+    return {
+        pin for rid, shown in delivered_messages(tx, case_id, actor)
+        if rid in open_requests and open_requests[rid][1] == actor
+        and (pin := formal_request(tx, case_id, rid)) in shown
+    }
+
+
+def formal_reports(tx, case_id):
+    """Only an accepted reply closing its original request is authoritative."""
+    events = tx.diagnosis_events(case_id)
+    accepted = {
+        (e.get("message_id"), e.get("request_id"), e["actor"])
+        for e in events if e["kind"] == "action" and e["name"] == "report" and e["outcome"] == "ACCEPTED"
+    }
+    for e in events:
+        if e["kind"] != "closed" or e["outcome"] != "REPORTED":
+            continue
+        mid, rid, sender = e["message_id"], e["request_id"], e["actor"]
+        if (mid, rid, sender) not in accepted or sender != VERIFIER:
+            continue
+        msg = tx.message(case_id, mid, include_basis=True)
+        if not msg.get("verdict"):
+            continue
+        context = formal_request(tx, case_id, rid)
+        if not context:
+            continue
+        request = tx.message(case_id, rid)
+        if (msg["primitive"] == "REPORT" and msg["request_id"] == rid
+                and msg["sender"] == sender == request["receiver"]
+                and msg["receiver"] == request["sender"] != sender
+                and msg["hypothesis"] == context):
+            yield msg

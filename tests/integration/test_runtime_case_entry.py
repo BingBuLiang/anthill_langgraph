@@ -71,14 +71,14 @@ def _run(monkeypatch, tmp_path, capsys, *, interruption=None, conclude=False, qu
             wires.append(context)
             counts[capability] += 1
             if capability == SCOPING:
-                if context["inbound"] or counts[SCOPING] > 1:
+                if "handoff" not in context:
                     name, args = "wait", {}
                 else:
-                    name, args = "handoff", {"receiver": GENERAL, "content": "Continue inspection."}
+                    name, args = "handoff", {"receiver": GENERAL, "references": []}
             else:
                 assert capability == GENERAL
                 if interruption in {"terminal", "cancel"} and counts[GENERAL] == 1:
-                    name, args = "request", {"receiver": SCOPING, "content": "Review the draft."}
+                    name, args = "request", {"receiver": SCOPING, "instruction": "Review the draft."}
                 elif interruption == "cancel" and counts[GENERAL] == 2:
                     [request_id] = context["outbound"]
                     name, args = "cancel_request", {"request_id": request_id}
@@ -135,7 +135,9 @@ def _run(monkeypatch, tmp_path, capsys, *, interruption=None, conclude=False, qu
                 submit = loop.dispatch
 
                 def fail_before_commit(*args, **kwargs):
-                    submit(*args, **kwargs)
+                    result = submit(*args, **kwargs)
+                    if not args[0].handoff_count(CASE):
+                        return result
                     raise RuntimeError("interrupted around handoff commit")
 
                 fault.setattr(loop, "dispatch", fail_before_commit)
@@ -148,7 +150,7 @@ def _run(monkeypatch, tmp_path, capsys, *, interruption=None, conclude=False, qu
                         e["name"] == "cancel_request" for e in self.actions(case_id, turn)
                     ):
                         raise RuntimeError("interrupted around cancel commit")
-                    if interruption == "after" or self.get(case_id).status == "ABSTAINED":
+                    if (interruption == "after" and self.handoff_count(case_id)) or self.get(case_id).status == "ABSTAINED":
                         raise RuntimeError("interrupted around handoff commit")
 
                 fault.setattr(DomainTransaction, "end_turn", fail_after_commit)
@@ -212,7 +214,7 @@ def test_only_scoping_receives_ordered_symptoms_as_task(monkeypatch, tmp_path, c
     question = symptoms + "\nRoute fault output format: fault node;destination IP;fault root cause."
     path, _, wires = _run(monkeypatch, tmp_path, capsys, question=question)
     assert [(wire["capability"], wire["task"]) for wire in wires] == [
-        (SCOPING, symptoms), (GENERAL, question), (GENERAL, question),
+        (SCOPING, symptoms), (SCOPING, symptoms), (GENERAL, question), (GENERAL, question),
     ]
     with SQLiteDomainStore(path, read_only=True).transaction(write=False) as tx:
         assert tx.get(CASE).task.question == question
@@ -223,7 +225,7 @@ def test_cli_turns_and_exports_follow_committed_root_handoff(monkeypatch, tmp_pa
     assert result["status"] == "STOPPED"
     assert result["diagnosis_result"] is None
     assert result["termination"]["reason_code"] == "GLOBAL_QUIESCENCE", result["diagnosis_trace"]
-    assert [wire["capability"] for wire in wires] == [SCOPING, GENERAL, GENERAL]
+    assert [wire["capability"] for wire in wires] == [SCOPING, SCOPING, GENERAL, GENERAL]
     with SQLiteDomainStore(path, read_only=True).transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 1
         owner, _ = tx.execution(CASE)
@@ -252,12 +254,12 @@ def test_cli_restart_recovers_single_handoff(monkeypatch, tmp_path, capsys, inte
     monkeypatch.delenv("ANTHILL_TRACE_REPLAY_ENABLED", raising=False)
     path, result, wires = _run(monkeypatch, tmp_path, capsys, interruption=interruption)
     assert (tmp_path / "trace_replay.html").is_file()
-    assert [wire["capability"] for wire in wires] == [SCOPING, GENERAL, GENERAL]
+    assert [wire["capability"] for wire in wires] == [SCOPING, SCOPING, GENERAL, GENERAL]
     assert result["checkpoint_status"] == "COMPLETE"
     assert result["termination"]["reason_code"] == "GLOBAL_QUIESCENCE"
     assert sum(event["kind"] == "runtime_epochs" for event in result["events"]) == 1
     [handoff] = [row for row in result["messages"] if row["primitive"] == "HANDOFF"]
-    assert handoff["receiver"] == wires[1]["instance_handle"]
+    assert handoff["receiver"] == wires[2]["instance_handle"]
     with SQLiteDomainStore(path, read_only=True).transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 1 and len(tx.instances(CASE)) == 2
         assert not tx.relations(CASE)
@@ -268,7 +270,7 @@ def test_cli_commits_formal_abstention_from_catalogued_candidate(monkeypatch, tm
     monkeypatch.delenv("ANTHILL_TRACE_REPLAY_ENABLED", raising=False)
     path, result, wires = _run(monkeypatch, tmp_path, capsys, conclude=True)
     assert '"decision":"abstain"' in (tmp_path / "trace_replay.html").read_text()
-    assert len(wires) == 3
+    assert len(wires) == 4
     assert result["status"] == "ABSTAINED"
     assert result["diagnostic_decision"] == "abstain"
     assert result["termination"]["kind"] == "finished"

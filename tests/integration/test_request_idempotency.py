@@ -6,16 +6,11 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from json import dumps, loads
 from pathlib import Path
-from shutil import copytree
 from threading import Barrier
 from time import time
-from types import SimpleNamespace
 
-import httpx
 import pytest
 from test_communication_runtime import allow, ask, create, role
-from test_interaction_c0_native_wire import response
-from test_interaction_history_completion import copy_history_fixture
 from test_runtime_evaluation import (
     CASE,
     GDA,
@@ -26,17 +21,11 @@ from test_runtime_evaluation import (
     diagnose,
     feedback_from_wire,
 )
-from test_runtime_provider import install_transport
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.ctbench import CTBenchCase
 from anthill.host.dispatch import dispatch, start
-from anthill.case.records import current_epochs
-from anthill.host.executor import runtime_hooks, validate_runtime_input
 from anthill.host.history import delivered_messages, material_delivered, record_reply
-from anthill.host.loop import run_case
-from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
-from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 SCP = "diagnosis.scoping"
@@ -56,7 +45,8 @@ async def test_public_question_and_same_batch_idempotency(tmp_path, monkeypatch)
     store = SQLiteDomainStore(tmp_path / "shared.db")
     turns, wires, pins = Counter(), [], []
     private = "Private handoff details."
-    request = ask(HVA, "Check the symptom.")
+    from test_runtime_evaluation import CANDIDATE
+    request = ("request", {"receiver": HVA, "hypothesis": "H1", "instruction": "Check the symptom."})
 
     def respond(ctx):
         actor = ctx["capability"]
@@ -66,20 +56,27 @@ async def test_public_question_and_same_batch_idempotency(tmp_path, monkeypatch)
         assert ctx["task"] == question
         assert not any(token in dumps(wire) for token in hidden)
         menu = {t["function"]["name"] for t in wire["tools"]}
-        assert ("finish" in menu) == (actor == GDA)
+        assert ("finish" in menu) == (actor == GDA == ctx["owner"])
         if actor == SCP:
             if n == 1:
                 append_observation(store)
                 return [INSPECT]
+            if "handoff" in ctx:
+                return [("handoff", {"receiver": GDA, "references": []})]
+            if n > 2:
+                return [WAIT]
             [result] = feedback_from_wire(ctx, wire)
             pins.append(result["result"]["material_ref"])
-            return [("handoff", {"receiver": GDA, "content": private})]
+            return [WAIT]
         if actor == HVA:
             assert ctx["owner"] == GDA and private not in dumps(wire)
             assert len(ctx["events"]) == int(n == 1) and len(ctx["inbound"]) == 1
             if n == 1:
                 return [("finish", {"note": "Attempt", "results": ["R99"]})]
             return [WAIT]
+        if n == 1:
+            return [CANDIDATE, ("inform", {"receiver": SCP, "note": private})]
+        n -= 1
         if n == 1:
             return [request] * 3
         if n == 2:
@@ -97,7 +94,7 @@ async def test_public_question_and_same_batch_idempotency(tmp_path, monkeypatch)
 
     await diagnose(store, monkeypatch, respond, root=SCP, submitted=wires,
                    question=public.question)
-    assert turns[SCP] == 2 and turns[HVA] == 2 and turns[GDA] >= 3
+    assert turns[SCP] == 4 and turns[HVA] == 2 and turns[GDA] >= 3
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
         [pin] = pins
@@ -169,63 +166,39 @@ async def test_q37_three_recorded_requests_one_delivery(tmp_path, monkeypatch):
     args = [loads(r["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
             for r in responses]
     assert args[0] == args[1] == args[2]
-    archive, replay = directory / "state.sqlite3", tmp_path / "state.sqlite3"
+    # Re-create the recorded intent with a new Case-local pin. Never relabel the old DB.
+    [pin] = args[0]["references"]
+    archive = directory / "state.sqlite3"
     with sqlite3.connect(archive.as_uri() + "?mode=ro&immutable=1", uri=True) as source:
-        with sqlite3.connect(replay) as db:
-            copy_history_fixture(source, db)
-            case, limits = db.execute("SELECT case_id,limits FROM cases").fetchone()
-            count = db.execute("SELECT count(*) FROM messages WHERE primitive='REQUEST'")
-            assert count.fetchone() == (3,)
-            cutoff, revision = db.execute("""
-                SELECT sequence,json_extract(payload,'$.basis.case') FROM diagnosis_events
-                WHERE json_extract(payload,'$.kind')='invoked' ORDER BY sequence LIMIT 1 OFFSET 50
-            """).fetchone()
-            db.execute("DELETE FROM inbox WHERE sequence>=?", (cutoff,))
-            db.execute("DELETE FROM diagnosis_events WHERE sequence>=?", (cutoff,))
-            db.execute("DELETE FROM messages WHERE primitive IN ('REQUEST','REPORT')")
-            db.execute("DELETE FROM model_turns WHERE rowid IN "
-                       "(SELECT rowid FROM model_turns ORDER BY rowid LIMIT -1 OFFSET 50)")
-            db.execute("DELETE FROM instances WHERE capability=?", (HVA,))
-            db.execute("UPDATE instances SET status='RUNNING',ready=1 WHERE capability=?", (GDA,))
-            db.execute("""
-                UPDATE cases SET revision=?,
-                    payload=json_set(payload,'$.status','RUNNING','$.revision',?), limits=?
-            """, (revision, revision, dumps(loads(limits) | {"deadline": time() + 60})))
-            # Allow only a short mocked continuation on the disposable branch.
-            db.execute("UPDATE budget_ledgers SET payload=json_set(payload,'$.limits.LLM_CALL',88)")
-    copytree(directory / "state.sqlite3.raw_outputs", tmp_path / "state.sqlite3.raw_outputs")
-    store = SQLiteDomainStore(replay)
-    roles = AgentRoleRegistry.from_package()
-    with store.transaction(write=False) as tx:
-        hooks = runtime_hooks(
-            roles=roles,  epochs=current_epochs(tx, case), store=store,
-            read_gateway=lambda *_: SimpleNamespace(replay_commands=lambda *a, **kw: ()),
-            allow_model_raw_output=True,
+        rows = source.execute(
+            "SELECT payload FROM diagnosis_events WHERE json_extract(payload,'$.kind')='cognition_committed'"
         )
-    wires = []
+        [mechanism] = [h["mechanism"] for (raw,) in rows for h in loads(raw)["payload"]["hypotheses"]
+                       if f"{h['ref']}@{h['version']}" == pin]
+    store = SQLiteDomainStore(tmp_path / "state.sqlite3")
+    turns = Counter()
+    adopted = []
 
-    async def upstream(request):
-        ctx = loads(loads(request.content)["messages"][-1]["content"])
-        wires.append(ctx)
-        n = sum(w["capability"] == GDA for w in wires)
-        if ctx["capability"] == GDA and n <= 3:
-            return httpx.Response(200, json=responses[n - 1])
-        return response(WAIT)
+    def respond(ctx):
+        actor = ctx["capability"]
+        turns[actor] += 1
+        n = turns[actor]
+        if actor == GDA and n == 1:
+            return [("record_hypotheses", {"hypotheses": [{"mechanism": mechanism}]})]
+        if actor == GDA and n <= 4:
+            if n == 2:
+                adopted.extend(ctx["projection"]["feedback"][0]["result"]["hypotheses"])
+            original = args[n - 2]
+            return [("request", {"receiver": original["receiver"], "hypothesis": adopted[0],
+                                 "instruction": original["content"]})]
+        return [WAIT]
 
-    install_transport(monkeypatch, upstream)
-    model = OpenAIStructuredModel(
-        DiagnosisTrace(case, None), api_key="offline-test-token-987654321",
-        base_url="https://mock.invalid/v1", model="offline", roles=roles,
-        validate_input=lambda ctx: validate_runtime_input(
-            store, case, ctx, hooks["resolve"], hooks["authorize"], project=hooks["project"],
-        ),
-    )
-    await run_case(store, case, root=GDA, roles=roles, invoke=model.invoke,
-                   limits={}, quotas={}, **hooks)
+    _, wires = await diagnose(store, monkeypatch, respond, question=question)
+    case = CASE
     assert all(w["task"] == question for w in wires)
     [receiver] = [w for w in wires if w["capability"] == HVA]
     [msg] = [e["message"] for e in receiver["events"]]
-    assert msg["content"] == args[0]["content"] and msg["references"] == args[0]["references"]
+    assert msg["instruction"] == args[0]["content"] and msg["hypothesis"] == adopted[0]
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(case)
         calls = [e for e in log if e["kind"] == "action" and e["name"] == "request"]

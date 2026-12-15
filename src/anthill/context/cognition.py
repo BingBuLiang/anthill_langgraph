@@ -6,11 +6,10 @@ from functools import cache
 
 from anthill.agents.general_diagnosis.terminal import TerminalAction
 from anthill.case.tools import result_feedback
-from anthill.communication.messages import formal_reports
 from anthill.context.observation import Source, evidence_metadata
 from anthill.context.topology import topology_overview
 from anthill.contracts.errors import ContractViolation
-from anthill.host.history import delivered_messages, material_delivered
+from anthill.host.history import delivered_messages, formal_reports, material_delivered
 from anthill.host.report_authority import current_reports
 from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.records import BoundRef
@@ -62,12 +61,12 @@ def project_knowledge(
     if verification and any(pin not in objects or not can_view(pin) for pin in roots):
         raise ContractViolation("REQUEST_TARGET_UNAVAILABLE")
 
-    incoming, reviews = defaultdict(list), defaultdict(list)
+    incoming, evaluations_by_target = defaultdict(list), defaultdict(list)
     for edge in state.relations:
         incoming[_pin(edge.target)].append(edge)
     for (message, target), review in sorted((evaluations or {}).items()):
-        if review["target_ref"] == target:
-            reviews[target].append((message, review))
+        if review["hypothesis"] == target:
+            evaluations_by_target[target].append((message, review))
 
     pending = deque(roots)
     nodes, evidence, relations, judgments, limited = {}, {}, [], [], set()
@@ -105,12 +104,12 @@ def project_knowledge(
                 continue
             item = edge.model_dump(mode="json", exclude={"citation_receipt_ids"})
             relations.append(dict(item, ref=edge.ref))
-        for mid, review in reviews[target]:
+        for mid, review in evaluations_by_target[target]:
             if not can_view(mid):
                 continue
             refs = {key: [pin for pin in review[key] if include(pin)]
                     for key in ("references", "source_pins")}
-            item = {key: review[key] for key in ("target_ref", "coverage", "verdict")}
+            item = {key: review[key] for key in ("hypothesis", "coverage", "verdict")}
             if any(len(refs[key]) != len(review[key]) for key in refs):
                 limited.add(target)
                 item["body_withheld"] = True
@@ -175,13 +174,12 @@ def diagnosis_context(tx, case, actor, structure, *, state, graph_pins):
         )
         for message in formal_reports(tx, case_id):
             mid = message["message_id"]
-            for item in message["reviews"]:
-                target = item["target_ref"]
-                if target in candidates and target in confirmed.get(mid, ()):
-                    candidates[target]["reports"].append({
-                        "message_id": mid, "coverage": item["coverage"], "verdict": item["verdict"],
-                        "applicable": (mid, target) in active,
-                    })
+            target = message["hypothesis"]
+            if target in candidates and target in confirmed.get(mid, ()):
+                candidates[target]["reports"].append({
+                    "message_id": mid, "coverage": message["coverage"], "verdict": message["verdict"],
+                    "applicable": (mid, target) in active,
+                })
 
     saved, pending = result_feedback(log, actor)
     current = next(reversed(saved.values()), {})

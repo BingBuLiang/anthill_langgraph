@@ -27,11 +27,11 @@ TOKEN = BudgetResource.LLM_TOKEN
 
 
 def ask(target="worker", content="Check the record.", refs=()):
-    return "request", {"receiver": target, "content": content, "references": list(refs)}
+    return "request", {"receiver": target, "instruction": content, "targets": list(refs)}
 
 
 def report(request, content="Reviewed.", refs=()):
-    return "report", {"request_id": request, "content": content, "references": list(refs)}
+    return "report", {"request_id": request, "reason": content, "references": list(refs)}
 
 
 def role(key, tool_tags=()):
@@ -163,11 +163,11 @@ def actions(log, name):
 
 
 def inform(target, content="Notice", refs=()):
-    return "inform", {"receiver": target, "content": content, "references": list(refs)}
+    return "inform", {"receiver": target, "note": content, "references": list(refs)}
 
 
 def handoff(target):
-    return "handoff", {"receiver": target, "content": "Continue the assigned work."}
+    return "handoff", {"receiver": target, "references": ["record@1"]}
 
 
 def journal_messages(tx, primitive):
@@ -238,7 +238,7 @@ async def test_handoff_without_wait_suspends_sender_until_followup_request(store
     assert len(original) == 2 and original[0]["instance_handle"] == original[1]["instance_handle"]
     [request] = messages(wires, "REQUEST")
     [answer] = messages(wires, "REPORT")
-    assert request["references"] == ["record@1"]
+    assert request["targets"] == ["record@1"]
     assert answer["request_id"] == request["message_id"] and answer["receiver"] == "worker"
 
 
@@ -296,7 +296,7 @@ async def test_t08_t11_t12_inform_wakes_same_role_without_empty_calls(store, pha
     assert len(worker) == (1 if phase == "pending" else 2)
     assert {w["instance_handle"] for w in worker} == {"worker"}
     [note] = messages(wires, "INFORM")
-    assert note["references"] == ["record@1"] and note["content"] == "Notice"
+    assert note["references"] == ["record@1"] and note["note"] == "Notice"
     with store.transaction(write=False) as tx:
         assert len(journal_messages(tx, "REQUEST")) == 1
 
@@ -484,7 +484,7 @@ async def test_output_correction_survives_restart_ahead_of_backlog(store, monkey
             assert event["system"]["reason_code"] == "OUTPUT_TRUNCATED"
             assert ctx["backlog"] == 2 and ctx["inbound"] == first
         else:
-            assert event["message"]["content"] == f"Record {n - 1}"
+            assert event["message"]["instruction"] == f"Record {n - 1}"
         return [report(ctx["inbound"][0]), WAIT]
 
     reopened = SQLiteDomainStore(store.path)
@@ -496,7 +496,7 @@ async def test_output_correction_survives_restart_ahead_of_backlog(store, monkey
         assert sum(e["kind"] == "retry" for e in tx.diagnosis_events(CASE)) == 1
         answers = journal_messages(tx, "REPORT")
         assert len(answers) == (0 if second_length else 3)
-        assert all(m["content"] == "Reviewed." for m in answers)
+        assert all(m["reason"] == "Reviewed." for m in answers)
 
 
 async def test_t04_inbox_capacity_keeps_unconfirmed_backlog_in_commit_order(store):
@@ -507,7 +507,7 @@ async def test_t04_inbox_capacity_keeps_unconfirmed_backlog_in_commit_order(stor
 
     _, wires = await run(store, respond, limits={"inbox_capacity": 1})
     requests = messages(wires, "REQUEST")
-    assert [m["content"] for m in requests] == [f"Record {i}" for i in range(4)]
+    assert [m["instruction"] for m in requests] == [f"Record {i}" for i in range(4)]
     worker = [w for w in wires if w["capability"] == "worker"]
     assert len(worker) == 4
     assert all(len(inbound(ctx)) == 1 for ctx in worker)
@@ -545,14 +545,14 @@ async def test_t25_references_keep_exact_pin_and_denied_reference_never_reaches_
                 return [ask(refs=["foreign"]), ask(refs=["record"]), WAIT]
             return [WAIT]
         [message] = [e["message"] for e in ctx["events"] if "message" in e]
-        assert not message["references"]
-        assert message["references_withheld"] is True
+        assert not message["targets"]
+        assert message["targets_withheld"] is True
         return [report(message["message_id"]), WAIT]
 
     await run(store, respond, resolve=resolve)
     with store.transaction(write=False) as tx:
         [stored] = journal_messages(tx, "REQUEST")
-        assert stored["references"] == ["record@1"]
+        assert stored["targets"] == ["record@1"]
         denied, accepted = actions(tx.diagnosis_events(CASE), "request")
         assert denied["reason_code"] == "REFERENCE_DENIED"
         assert "request_id" not in denied and "instance_handle" not in accepted
@@ -669,7 +669,7 @@ async def test_t01_t23_t38_run_queue_inherits_no_private_history_or_priority(sto
         assert [e["call"]["function"]["name"] for e in reader if e["kind"] == "action"] == [
             "report", "wait",
         ] * 3
-        assert [msg["content"] for e in reader for msg in e.get("received", ())] == [
+        assert [msg["instruction"] for e in reader for msg in e.get("received", ())] == [
             "Check 1", "Check 2", "Check 3",
         ]
         assert sum(e.get("outcome") == "NO_ACTION" for e in observer) == 3
@@ -1122,7 +1122,7 @@ async def test_t37_direct_failures_and_cancellations_only_then_reject_done_after
         assert not tx.relations(CASE) and tx.handoff_count(CASE) == 0
         assert set(tx.instances(CASE)) == set(roles.ids()) and tx.execution(CASE)[0] == "origin"
         [(_, pending)] = tx.pending(CASE, "worker")
-        assert tx.message(CASE, pending["message_id"])["content"] == "Not confirmed."
+        assert tx.message(CASE, pending["message_id"])["note"] == "Not confirmed."
         denied = [e for e in journal if e.get("outcome") == "REJECTED"]
         assert [e["name"] for e in denied] == ["request", "inform", "handoff"]
         for event in denied:

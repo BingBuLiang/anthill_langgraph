@@ -30,6 +30,7 @@ async def test_topology_tool_feedback_correction_and_handoff(tmp_path, monkeypat
         if actor == GDA:
             if n == 1:
                 assert ctx["events"][0]["message"]["primitive"] == "HANDOFF"
+                assert not projection["topology"]["nodes"]  # Forced empty selection.
                 return [("query_topology", {"node": left})]
             if n == 2:
                 delivered = [json.loads(row["content"]) for row in bodies[-1]["messages"]
@@ -64,10 +65,12 @@ async def test_topology_tool_feedback_correction_and_handoff(tmp_path, monkeypat
             assert last["errors"][0]["relations"] == ["e1"]
             return [("correct_topology", {"retract_nodes": [right], "retract_relations": ["e1"],
                                          "reason": "The fixture marks this attachment withdrawn."})]
+        if "handoff" in ctx:
+            return [("handoff", {"receiver": GDA, "references": []})]
         last, = feedback
         assert last["status"] == "UPDATED"
         assert last["nodes_changed"] == last["relations_changed"] == 1
-        return [("handoff", {"receiver": GDA, "content": "One local interface remains recorded."})]
+        return [("handoff", {"receiver": GDA, "references": []})]
 
     await diagnose(
         store, monkeypatch, respond, root=SCOPING, environment=StructuralEnvironment(),

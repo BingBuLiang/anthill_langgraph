@@ -83,16 +83,13 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
         assert leaked_detail not in instructions
     tags = set(AgentRoleRegistry.from_package().get(role_id).tool_tags)
     if role_id == "diagnosis.scoping":
-        guidance = (
-            "Record useful network discoveries incrementally with record_topology. "
-            "Correct earlier knowledge with correct_topology when new observations invalidate it. "
-            "Do not wait until the entire topology is understood."
-        )
-        assert instructions.count(guidance) == 1
-        instructions = instructions.replace(guidance, "")
+        assert instructions.count("增量记录拓扑") == 1
+        assert "新观测推翻旧认识时及时修正" in instructions
     assert not any(name in instructions for name in (*tags, "native_tool_call_id", "request_id", "target_ref"))
     if role_id == "diagnosis.verifier":
-        assert "After completing a REPORT, WAIT" in instructions
+        assert "完成报告且没有待处理工作时 WAIT" in instructions
+        assert "Claim 引用、覆盖范围、独立判断和理由" in instructions
+        assert "INFORM" in instructions and "原委托保持开放" in instructions
     scoring = "For a task with explicit scoring categories,"
     for paragraph in instructions.split("\n\n"):
         if role_id != "diagnosis.general" or not paragraph.startswith(scoring):
@@ -103,29 +100,24 @@ def test_diagnosis_prompt_separates_grounded_locations_from_task_output() -> Non
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.general").instructions
 
     assert set(FaultLocation.model_fields) == {"device", "object", "fault_kind", "references"}
-    assert "Ground every fault location" in instructions
-    assert "complete relevant coverage of one capture" in instructions
-    assert "task scoring categories" in instructions
-    assert "independent HVA assessment" in instructions
-    assert "Premise support alone" in instructions
-    assert "coexisting and interacting faults" in instructions
+    assert "每个故障位置都要有证据支撑" in instructions
+    assert "同一次采集对相关范围的完整覆盖" in instructions
+    assert "根据任务要求选择与已确认故障相匹配的故障分类" in instructions
+    assert "WAIT 等待独立 REPORT" in instructions
+    assert "局部前提得到支持，不代表完整因果机制已经成立" in instructions
+    assert "同时存在或相互作用的故障机制" in instructions
     assert "READ_DEVICE_CONFIG" not in instructions
 
 
 def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
 
-    assert ("Topology Pool only for network structure, configuration facts and operational state" in instructions
-            or ("Keep causal explanations separate from topology" in instructions
-                and "Record the underlying configuration and state" in instructions))
-    assert ("Ground each assertion in delivered evidence" in instructions
-            or "Ground structural knowledge in available evidence and preserve its sources" in instructions)
-    assert "actual forwarding" in instructions
-    assert ("anomalies and candidate causal explanations through HANDOFF or REPORT" in instructions
-            or ("communicate the diagnostic significance of anomalies and possible causes as leads for diagnosis"
-                in instructions and "Hand off when GDA has a grounded starting point" in instructions))
-    assert ("Remain available for later requests" in instructions
-            or ("Answer delegated questions" in instructions and "wait when no useful work remains" in instructions))
+    assert "不开展故障诊断，不生成 Claim 或 Hypothesis" in instructions
+    assert "依据已送达的观测增量记录拓扑并保留来源" in instructions
+    assert "结构路径不能证明实际转发" in instructions
+    assert "HANDOFF 只提交选定的相关拓扑引用" in instructions
+    assert "交接后继续接受追加探索 REQUEST" in instructions
+    assert "REPORT 返回拓扑引用" in instructions
     assert not any(f"`{name}`" in instructions for name in ("observe", "look", "explore", "structure_update"))
     assert "record_lead" not in instructions and "record_unknown" not in instructions
     for leaked_detail in (

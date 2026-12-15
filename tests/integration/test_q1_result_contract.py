@@ -27,7 +27,7 @@ from anthill.host.dispatch import dispatch
 from anthill.case.records import current_epochs
 from anthill.host.executor import runtime_hooks, validate_runtime_input
 from anthill.host.history import confirm_delivery, record_reply
-from anthill.communication.tools import communication_tools
+from anthill.host.tools import action_tools
 from anthill.host.tools import native_actions
 from anthill.host.results import TERMINAL_PROPOSAL, _result_binder, admit_finish
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
@@ -110,21 +110,21 @@ def _branch_reports(db, *, reexpress_q1=False):
                            for e in selected)
                 [original] = db.execute("SELECT pins FROM messages WHERE message_id=?", (rid,)).fetchone()
                 pins_in = loads(original)
-                targets = [pin for pin in pins_in if pin.startswith(("hyp:", "claim:"))]
-                assert set(targets) == {e["evaluation"]["target_ref"] for e in selected}
-                db.execute("UPDATE messages SET pins=? WHERE message_id=?", (
-                    dumps({"targets": targets, "references": [p for p in pins_in if p not in targets]}), rid,
+                # Only a single archived hypothesis with actual Claim sources is representable.
+                [target] = [pin for pin in pins_in if pin.startswith("hyp:")]
+                [judgment] = selected
+                item = dict(judgment["evaluation"])
+                assert item.pop("target_ref") == target
+                assert all(pin.startswith("claim:") for pin in item["references"])
+                item["hypothesis"] = target
+                item["reason"] = item.pop("content")
+                adopted[judgment["ref"]] = mid
+                db.execute("UPDATE messages SET content=?, pins='{}' WHERE message_id=?", (
+                    dumps({"hypothesis": target, "targets": []}), rid,
                 ))
-                reviews, basis = [], {}
-                for e in selected:
-                    item = dict(e["evaluation"])
-                    item["reason"] = item.pop("content")
-                    reviews.append(item)
-                    basis.update(e["claim_basis"])
-                    adopted[e["ref"]] = mid
                 db.execute("UPDATE messages SET content=?, pins=? WHERE message_id=?",
-                           (dumps(reviews), dumps({"claim_basis": basis}), mid))
-                event["references"][key] = [r["target_ref"] for r in reviews]
+                           (dumps(item), dumps(judgment["claim_basis"]), mid))
+                event["references"][key] = [target, *item["references"]]
         elif event["kind"] == "result_proposed":
             if reexpress_q1:
                 _reexpress_archived_locations(event["proposal"])
@@ -172,7 +172,7 @@ async def _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, turn, re
     with monkeypatch.context() as patch:
         patch.setattr(httpx, "AsyncClient", OfflineClient)
         message, reason, _, confirmed, materials = await model.invoke(
-            roles.get(actor), context, communication_tools() + [tool[0] for tool in tools.values()], 8192,
+            roles.get(actor), context, action_tools() + [tool[0] for tool in tools.values()], 8192,
         )
     with store.transaction() as tx:
         assert confirm_delivery(tx, case, actor, turn, context, confirmed, materials)

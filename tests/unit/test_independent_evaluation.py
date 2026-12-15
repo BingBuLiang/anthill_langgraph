@@ -12,7 +12,7 @@ from anthill.evidence.pool import register_span
 from anthill.evidence.observations import ContextEpochs
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import material_delivered
-from anthill.communication.messages import formal_reports
+from anthill.host.history import formal_reports
 from anthill.host.report_authority import validate_report
 from anthill.host.results import admit_finish, propose_result
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -97,7 +97,7 @@ def authority(tmp_path, request):
         submit_hypothesis(tx, "hyp:one", 1, "An observed state explains the missing entry.")
         tx.append_observation(source)
         assert register_span(tx, CASE, "O1", raw, 0, data).span_id == FACT
-        tx.add_message(CASE, REQUEST, "REQUEST", ROOT, HVA, "Review the mechanism.", [], targets=[TARGET])
+        tx.add_message(CASE, REQUEST, "REQUEST", ROOT, HVA, {"hypothesis": TARGET, "targets": []})
         tx.open_request(CASE, REQUEST, ROOT, HVA)
         tx.record(
             CASE,
@@ -122,6 +122,8 @@ def authority(tmp_path, request):
             references={str(seq): [TARGET]},
         )
         tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[evidence_ref], raw_spans=[FACT])
+        tx.save_reply(CASE, "hva-turn", {"tool_calls": [{"id": f"write-{FACT}"}]})
+        ground_claim(tx, FACT)
         tx.end_turn(CASE, "hva-turn")
         tx.claim_turn(CASE, ROOT, "root-turn")
         tx.record(
@@ -132,6 +134,20 @@ def authority(tmp_path, request):
             refs=[TARGET, evidence_ref], raw_spans=[FACT],
         )
     return store, evidence_ref
+
+
+def ground_claim(tx, evidence):
+    producer = Producer(role=HVA, instance_handle=HVA)
+    subject = BoundRef(ref=f"claim:source{evidence}", version=1)
+    commit = CognitionCommit(
+        case_id=CASE, producer=producer, invocation="hva-turn", tool_call_id=f"write-{evidence}",
+        request_digest=evidence, claims=(Claim(ref=subject.ref, statement=f"Observed state {evidence}.",
+                                              producer=producer, version=1),),
+        relations=(Relation(target=subject, producer=producer, relation="GROUNDS",
+                            source=BoundRef(ref=evidence, version=evidence), citation_receipt_ids=("hva-turn",)),),
+    )
+    tx.record(CASE, kind="cognition_committed", payload=commit.model_dump(mode="json"))
+    tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[subject.ref+"@1"])
 
 
 def assess(
@@ -145,17 +161,17 @@ def assess(
     request=REQUEST,
     topology_basis=dict, confirm=True, disclose=True, accepted=True,
 ):
-    args = {"reviews": [dict(
-        target_ref=target, coverage=coverage, verdict=verdict,
-        references=[] if verdict == "UNDETERMINED" else [evidence],
-        reason="The selected state supports the specifically named proposition.",
-    )]}
+    args = dict(coverage=coverage, verdict=verdict,
+                references=[] if verdict == "UNDETERMINED" else [evidence],
+                reason="The selected state supports the specifically named proposition.")
+    if evidence in {"E1", "E2"} and args["references"]:
+        args["references"] = [f"claim:source{evidence}@1"]
     body = validate_report(tx, CASE, actor, request, args,
                            resolve=lambda _, case, who, ref: ref, topology_basis=topology_basis)
     caller, _ = tx.relations(CASE)[request]
     identity = f"m:{request.removeprefix('r:')}"
     tx.add_message(
-        CASE, identity, "REPORT", actor, caller, body, [], request
+        CASE, identity, "REPORT", actor, caller, body, request
     )
     if accepted:
         tx.record(CASE, kind="action", actor=actor, name="report", outcome="ACCEPTED",
@@ -231,14 +247,13 @@ def commit_finish(tx, result):
 
 
 def test_exact_review_schema_and_directional_evidence(authority):
-    from anthill.communication.messages import validate_action
+    from anthill.communication.messages import Report
     store, _ = authority
-    review = dict(target_ref=TARGET, coverage="FULL_MECHANISM", verdict="SUPPORTED",
-                  references=[], reason="Unsubstantiated.")
-    args = dict(request_id=REQUEST, reviews=[review])
-    assert validate_action("report", args) == args
+    args = dict(request_id=REQUEST, coverage="FULL_MECHANISM", verdict="SUPPORTED",
+                references=[], reason="Unsubstantiated.")
+    assert Report.model_validate(args).model_dump() == args
     with pytest.raises(ValueError):
-        validate_action("report", dict(args, reviews=[dict(review, producer=ROOT)]))
+        Report.model_validate(dict(args, producer=ROOT))
     with store.transaction() as tx, pytest.raises(ContractViolation, match="REPORT_EVIDENCE_DENIED"):
         validate_report(tx, CASE, HVA, REQUEST, args, resolve=lambda *a: a[-1])
 
@@ -279,13 +294,12 @@ def test_missing_or_fabricated_report_preserves_delegation(authority):
     store, evidence = authority
     with store.transaction() as tx:
         for pins in ([], ["m:made-up"]):
-            with pytest.raises(ContractViolation, match="REPORT_REVIEWS_REQUIRED"):
+            with pytest.raises(ContractViolation, match="COVERAGE_REQUIRED"):
                 validate_report(tx, CASE, HVA, REQUEST, {"references":pins}, resolve=None)
         with pytest.raises(ContractViolation, match="REPORT_REQUIRES_FORMAL_REQUEST"):
             assess(tx, evidence, actor=ROOT)
-        submit_hypothesis(tx, "hyp:wrong", 1, "A different mechanism.")
-        with pytest.raises(ContractViolation, match="REPORT_TARGET_MISMATCH"):
-            assess(tx, evidence, target="hyp:wrong@1")
+        with pytest.raises(ContractViolation, match="REPORT_EVIDENCE_DENIED"):
+            assess(tx, "hyp:one@1")
         assert tx.relations(CASE) == {REQUEST: (ROOT, HVA)}
 
 
@@ -350,7 +364,7 @@ def test_failed_admission_keeps_other_open_requests_and_owner(authority):
         ref = assess(tx, evidence, coverage="PARTIAL")
         tx.add_instance(CASE, "diagnosis.scoping")
         tx.add_message(
-            CASE, "r:other", "REQUEST", ROOT, "diagnosis.scoping", "Independent task.", []
+            CASE, "r:other", "REQUEST", ROOT, "diagnosis.scoping", {"instruction": "Independent task.", "targets": []}
         )
         tx.open_request(CASE, "r:other", ROOT, "diagnosis.scoping")
         before = tx.get(CASE), tx.relations(CASE), tx.instances(CASE), tx.execution(CASE)
@@ -396,6 +410,7 @@ def test_finish_does_not_substitute_another_delivered_full_support(authority):
     with store.transaction() as tx:
         pin = independent_capture(tx)
         tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[pin],raw_spans=[pin])
+        ground_claim(tx, pin)
         other = assess(tx, evidence)
         chosen = assess(tx, pin, request=open_parallel_request(tx, target=TARGET, delivered=True))
         ambiguous = single_proposal(TARGET, [chosen])
@@ -444,7 +459,7 @@ def test_t40_multiple_mechanisms_require_independent_support_per_exact_version(a
             CASE, kind="material_delivered", actor=ROOT, turn="root-turn", refs=[second_target]
         )
         tx.add_message(
-            CASE, second_request, "REQUEST", ROOT, HVA, "Review another mechanism.", [], targets=[second_target]
+            CASE, second_request, "REQUEST", ROOT, HVA, {"hypothesis": second_target, "targets": []}
         )
         tx.open_request(CASE, second_request, ROOT, HVA)
         tx.record(
@@ -625,7 +640,7 @@ def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
             result = finish(tx, [ref])
             assert result.evidence_ids == (FACT,)
             event = tx.message(CASE, ref, include_basis=True)
-            assert event["reviews"][0]["references"] == [exact]
+            assert event["references"] == [exact]
             assert event["claim_basis"][exact] == {"claims": [exact], "evidence": [evidence]}
 
 
@@ -660,15 +675,15 @@ def test_t48_host_commit_delivery_and_replay(authority):
             write(tx, "E2")
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
-        assert len([e for e in events if e["kind"] == "cognition_committed"]) == 2
+        assert len([e for e in events if e["kind"] == "cognition_committed"]) == 3
         graph = EpistemicState.from_events(CASE, events)
-        [edge] = graph.relations
+        _, edge = graph.relations
         assert (
             edge.producer.instance_handle == ROOT
             and edge.source.version == evidence
         )
         view = cognition_view(graph, lambda ref, field: edge.source.version)
-        assert view["relations"] == [{"ref": edge.ref, **edge.model_dump(mode="json")}]
+        assert {"ref": edge.ref, **edge.model_dump(mode="json")} in view["relations"]
         assert all(node["version_ref"] == f"{node['ref']}@{node['version']}"
                    for node in view["nodes"] if node["kind"] != "evidence")
         assert {r["kind"] for r in view["nodes"]} == {"claim", "hypothesis", "evidence"}
@@ -780,7 +795,7 @@ def test_one_mechanism_two_explicit_symptoms_and_export(authority, tmp_path):
     assert exported["diagnosis_result"] == result.model_dump(mode="json")
     assert exported["verification_reports"]
     assert not list(tmp_path.glob("*.svg"))
-    assert exported["cognition_graph"]["nodes"][0]["version_ref"] == TARGET
+    assert any(n.get("version_ref") == TARGET for n in exported["cognition_graph"]["nodes"])
 
 
 @pytest.mark.parametrize("relation", ["SUPPORTS", "REFUTES"])
@@ -856,7 +871,7 @@ def test_mixed_claim_report_loses_withdrawn_topology_basis(authority):
         assert finish(tx, [ref], topology_basis=lambda _: basis).evidence_ids == (FACT,)
         basis.clear()
         assert not current_reports(tx, CASE, ROOT, state)
-        assert len(state.relations) == 2
+        assert len(state.relations) == 3
         with pytest.raises(ContractViolation, match="RCA_REPORT_NOT_CITED_OR_DELIVERED"):
             finish(tx, [ref], topology_basis=lambda _: basis)
 
@@ -893,6 +908,8 @@ def test_recovery_distinguishes_invalidated_and_missing_evidence(authority):
 
     store, evidence = authority
     with store.transaction() as tx:
+        from anthill.reasoning.graph import EpistemicState
+        commit_before = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE))
         tx.save_reply(CASE, "root-turn", {"tool_calls": [{"id": "original"}, {"id": "corrupt"}]})
         tx.end_turn(CASE, "root-turn")
         tx.claim_turn(CASE, ROOT, "turn")
@@ -905,7 +922,7 @@ def test_recovery_distinguishes_invalidated_and_missing_evidence(authority):
                                  tool_call_id="original", request_digest="fixture", relations=(edge,))
         tx.record(CASE, kind="cognition_committed", payload=commit.model_dump(mode="json"))
         tx.record(CASE, kind="runtime_epochs",config_epoch="changed",state_epoch="state")
-        assert recover_cognition(tx, CASE).relations == (edge,)
+        assert recover_cognition(tx, CASE).relations == (*commit_before.relations, edge,)
         damaged = commit.model_dump(mode="json")
         damaged["tool_call_id"] = "corrupt"
         damaged["relations"][0]["source"] = {"ref":"E999", "version":"E999"}
@@ -940,7 +957,7 @@ def test_identical_requests_never_guess_the_report_target(authority, other):
         )
         first = assess(tx, evidence)
         before = tx.diagnosis_events(CASE)
-        with pytest.raises(ContractViolation, match="REPORT_REVIEWS_REQUIRED"):
+        with pytest.raises(ContractViolation, match="COVERAGE_REQUIRED"):
             validate_report(tx, CASE, HVA, second, {"references":[first]}, resolve=None)
         assert before == tx.diagnosis_events(CASE)
         if other == "delivered":
@@ -954,7 +971,7 @@ def test_identical_requests_never_guess_the_report_target(authority, other):
         assert set(tx.relations(CASE)) == (set() if other == "delivered" else {second})
 
 
-@pytest.mark.parametrize("issue", ["closed", "different_case", "wrong_role", "inactive", "version", "superseded"])
+@pytest.mark.parametrize("issue", ["closed", "different_case", "wrong_role", "inactive", "superseded"])
 def test_invalid_request_association_has_no_domain_writes(authority, issue):
     store, evidence = authority
     with store.transaction() as tx:
@@ -968,7 +985,7 @@ def test_invalid_request_association_has_no_domain_writes(authority, issue):
             tx.add_instance(case, ROOT)
             tx.add_instance(case, HVA)
             request = "r:foreign"
-            tx.add_message(case, request, "REQUEST", ROOT, HVA, "Review the other case.", [], targets=[TARGET])
+            tx.add_message(case, request, "REQUEST", ROOT, HVA, {"hypothesis": TARGET, "targets": []})
             tx.open_request(case, request, ROOT, HVA)
         elif issue == "wrong_role":
             actor = ROOT
@@ -976,9 +993,6 @@ def test_invalid_request_association_has_no_domain_writes(authority, issue):
             assert tx.change_status(CASE, HVA, "RUNNING", "DONE")
         elif issue == "superseded":
             submit_hypothesis(tx, "hyp:one", 2, "A new explanation replaces the original.")
-            error = "REPORT_TARGET_MISMATCH"
-        else:
-            target = "hyp:one@2"
             error = "REPORT_TARGET_MISMATCH"
         before = tx.changes
         with pytest.raises(ContractViolation, match=error):
@@ -993,18 +1007,16 @@ def test_ordinary_report_cannot_adopt_another_request_report(authority):
     with store.transaction() as tx:
         ref = assess(tx, evidence)
         ordinary = open_parallel_request(tx, target=evidence, delivered=True)
-        validate_report(tx, CASE, HVA, ordinary, {"content": "Ordinary"}, resolve=None)
         before = tx.changes
         with pytest.raises(ContractViolation, match="REPORT_REQUIRES_FORMAL_REQUEST"):
-            validate_report(tx, CASE, HVA, ordinary, {"reviews": tx.message(CASE, ref)["reviews"]}, resolve=None)
+            validate_report(tx, CASE, HVA, ordinary, tx.message(CASE, ref), resolve=None)
         assert tx.changes == before and set(tx.relations(CASE)) == {ordinary}
 
 
 def open_parallel_request(tx, *, target, delivered, visible=True, delivered_by=HVA):
     request_id = "r:parallel"
-    formal = target.startswith(("hyp:", "claim:"))
-    tx.add_message(CASE, request_id, "REQUEST", ROOT, HVA, "Review one task.",
-                   [] if formal else [target], targets=[target] if formal else [])
+    tx.add_message(CASE, request_id, "REQUEST", ROOT, HVA,
+                   {"hypothesis": target if target.startswith("hyp:") else None, "targets": []})
     tx.open_request(CASE, request_id, ROOT, HVA)
     tx.record(
         CASE,

@@ -1,0 +1,242 @@
+"""Communication v2 through the native SDK, real SQLite journal and offline replay."""
+
+from collections import Counter
+
+from test_ca_a_structural_discovery import query, read, run_captures
+from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose, inconclusive
+from test_structural_assertions_k4 import SCOPING, interface, record_nodes
+
+from anthill.host.history import delivery_receipt, formal_reports
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+
+
+async def test_selected_handoff_and_independent_verification_outside_focus(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "focus.db")
+    turns = Counter()
+    command = "display interface brief"
+    captures = {
+        "A": {command: "A connects B. C is also present."},
+        "B": {command: "B connects A."},
+        "C": {command: "C port down."},
+    }
+
+    def respond(ctx):
+        actor = ctx["capability"]
+        turns[actor] += 1
+        n = turns[actor]
+        view = ctx["projection"]
+        feedback = view["feedback"]
+        if actor == SCOPING:
+            if n == 1:
+                return [read(command, "A")]
+            if n == 2:
+                source = feedback[0]["result"]["material_ref"]
+                return [
+                    record_nodes(
+                        [source],
+                        *(interface(i) for i in "ABC"),
+                        relations=[
+                            {"source": "A", "target": "B", "relation": "connected_to"},
+                        ],
+                    )
+                ]
+            if n == 3:
+                assert feedback[0]["result"]["status"] == "UPDATED", feedback
+                return [query()]
+            if n == 4:
+                assert "handoff" not in ctx
+                return [("handoff", {"receiver": "GDA", "references": ["A", "B"]})]
+            assert ctx["owner"] == GDA and ctx["inbound"] == ["Q2"]
+            return [("report", {"request_id": "Q2", "references": ["C"]}), WAIT]
+        assert ctx["owner"] == GDA
+        if n == 1:
+            assert [row["id"] for row in view["topology"]["nodes"]] == ["A", "B"]
+            assert [row["id"] for row in view["topology"]["edges"]] == ["e1"]
+        if actor == GDA:
+            if n == 1:
+                return [
+                    query(node="C"),
+                    (
+                        "record_hypotheses",
+                        {"hypotheses": [{"mechanism": "An unavailable port blocks the path."}]},
+                    ),
+                ]
+            if n == 2:
+                assert feedback[0]["result"]["nodes"][0]["id"] == "C"
+                return [
+                    ("request", {"receiver": "HVA", "hypothesis": "H1", "targets": ["A", "B"]}),
+                    WAIT,
+                ]
+            if n == 3:
+                assert ctx["events"][0]["message"]["primitive"] == "REPORT"
+                assert any(row["device"] == "C" for row in view["evidence_index"])
+                return [("request", {"receiver": "Scoping", "targets": ["C"]}), WAIT]
+            if n == 4:
+                assert ctx["events"][0]["message"]["request_id"] == "Q2"
+            return [WAIT]
+        assert actor == HVA
+        if n == 1:
+            assert view["cognition"]["nodes"][0]["communication_id"] == "H1"
+            return [read(command, "C")]
+        if n == 2:
+            return [
+                (
+                    "record_claims",
+                    {
+                        "claims": [
+                            {
+                                "name": "port",
+                                "statement": "C port is down.",
+                                "sources": [feedback[0]["result"]["material_ref"]],
+                            }
+                        ]
+                    },
+                )
+            ]
+        assert n == 3, feedback
+        return [
+            (
+                "report",
+                {
+                    "request_id": "Q1",
+                    "references": ["C1"],
+                    "coverage": "PARTIAL",
+                    "verdict": "SUPPORTED",
+                    "reason": "Observed the state, not the path.",
+                },
+            ),
+            WAIT,
+        ]
+
+    _, _, reads = await run_captures(
+        store,
+        monkeypatch,
+        respond,
+        captures,
+        root=SCOPING,
+        allow_model_raw_output=True,
+        question="A is unreachable from B.",
+    )
+    assert reads == [("A", command), ("C", command)]
+    assert turns[SCOPING] == 5 and turns[GDA] >= 4
+    with store.transaction(write=False) as tx:
+        assert not tx.relations(CASE) and tx.handoff_count(CASE) == 1
+        [report] = formal_reports(tx, CASE)
+        [claim] = report["references"]
+        [span] = report["claim_basis"][claim]["evidence"]
+        assert delivery_receipt(tx, CASE, HVA, span)
+        assert not delivery_receipt(tx, CASE, GDA, span)
+
+
+async def test_separate_requests_invalid_reports_and_inform(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "two.db")
+    turns = Counter()
+
+    def respond(ctx):
+        actor = ctx["capability"]
+        turns[actor] += 1
+        n = turns[actor]
+        if actor == GDA:
+            if n == 1:
+                return [
+                    (
+                        "record_hypotheses",
+                        {
+                            "hypotheses": [
+                                {"mechanism": "First cause."},
+                                {"mechanism": "Second cause."},
+                            ]
+                        },
+                    )
+                ]
+            if n == 2:
+                return [("request", {"receiver": HVA, "hypothesis": h}) for h in ("H1", "H2")] + [
+                    WAIT
+                ]
+            return [WAIT]
+        assert actor == HVA
+        if n == 1:
+            assert ctx["inbound"] == ["Q1", "Q2"]
+            _, reply = inconclusive("Q1", "Awaiting data.")
+            return [
+                ("report", {k: v for k, v in reply.items() if k != missing})
+                for missing in ("coverage", "verdict", "reason")
+            ] + [("inform", {"receiver": GDA, "note": "Another dependency might matter."})]
+        if n == 2:
+            assert ctx["inbound"] == ["Q1", "Q2"]
+            assert [row["reason_code"] for row in ctx["projection"]["feedback"][:3]] == [
+                "COVERAGE_REQUIRED",
+                "VERDICT_REQUIRED",
+                "REASON_REQUIRED",
+            ]
+            return [inconclusive("Q1", "No applicable observation.")]
+        assert n == 3 and ctx["inbound"] == ["Q2"]
+        return [inconclusive("Q2", "No applicable observation."), WAIT]
+
+    _, wires = await diagnose(store, monkeypatch, respond)
+    assert any(
+        e.get("message", {}).get("primitive") == "INFORM"
+        for wire in wires
+        if wire["capability"] == GDA
+        for e in wire["events"]
+    )
+    with store.transaction(write=False) as tx:
+        reports = list(formal_reports(tx, CASE))
+        assert [r["request_id"] for r in reports] == ["Q1", "Q2"]
+        assert len({r["hypothesis"] for r in reports}) == 2
+        assert not tx.relations(CASE)
+
+
+async def test_new_version_opens_another_request_and_cancel_is_local(tmp_path, monkeypatch):
+    from test_runtime_evaluation import CANDIDATE
+
+    store = SQLiteDomainStore(tmp_path / "versions.db")
+    turns = Counter()
+    original = []
+
+    def respond(ctx):
+        actor = ctx["capability"]
+        turns[actor] += 1
+        n = turns[actor]
+        request = "request", {"receiver": HVA, "hypothesis": "H1"}
+        if actor == GDA:
+            if n == 1:
+                return [CANDIDATE]
+            if n == 2:
+                original.extend(ctx["projection"]["feedback"][0]["result"]["hypotheses"])
+                return [request]
+            if n == 3:
+                assert ctx["outbound"] == ["Q1"]
+                return [
+                    (
+                        "revise_hypothesis",
+                        {
+                            "ref": original[0],
+                            "mechanism": "A different local condition.",
+                            "rationale": "A new mechanism to test.",
+                        },
+                    )
+                ]
+            if n == 4:
+                assert ctx["projection"]["feedback"][0]["outcome"] == "EXECUTED"
+                cancel = "cancel_request", {"request_id": "Q1"}
+                return [request, cancel, cancel, WAIT]
+            return [WAIT]
+        if ctx["inbound"] == ["Q1"]:
+            return [WAIT]
+        assert ctx["inbound"] == ["Q2"]
+        return [inconclusive("Q1", "Too late."), inconclusive("Q2", "No observation."), WAIT]
+
+    await diagnose(store, monkeypatch, respond)
+    with store.transaction(write=False) as tx:
+        assert tx.message(CASE, "Q1")["hypothesis"] == original[0]
+        assert tx.message(CASE, "Q2")["hypothesis"] == original[0].removesuffix("@1") + "@2"
+        log = tx.diagnosis_events(CASE)
+        assert [(e["request_id"], e["outcome"]) for e in log if e["kind"] == "closed"] == [
+            ("Q1", "CANCELLED"),
+            ("Q2", "REPORTED"),
+        ]
+        assert [e["name"] for e in log if e.get("reason_code") == "REQUEST_CLOSED"] == [
+            "cancel_request",
+            "report",
+        ]

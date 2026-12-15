@@ -3,7 +3,7 @@
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.evidence.observations import ContextEpochs
 from anthill.host.executor import runtime_hooks
-from anthill.communication.tools import communication_tools
+from anthill.host.tools import action_tools
 
 
 
@@ -17,19 +17,14 @@ def test_independent_hva_menu_reuses_four_primitive_shapes_without_identity_fiel
         epochs=ContextEpochs(),
     )
     tools = {
-        row["function"]["name"]: row["function"]["parameters"] for row in communication_tools(capability="diagnosis.verifier")
+        row["function"]["name"]: row["function"]["parameters"] for row in action_tools()
     }
     assert {"request", "report", "inform", "handoff"} <= tools.keys()
-    assert set(tools["request"]["properties"]) == {"receiver", "content", "references"}
-    assert set(tools["report"]["properties"]) == {"request_id", "content", "references", "reviews"}
+    assert set(tools["request"]["properties"]) == {"receiver", "hypothesis", "instruction", "targets"}
+    assert set(tools["report"]["properties"]) == {"request_id", "reason", "coverage", "verdict", "references"}
     assert set(tools["report"]["required"]) == {"request_id"}
     assert tools["request"]["additionalProperties"] is False
     assert tools["report"]["additionalProperties"] is False
     assert "evaluate_independently" not in verifier.tool_tags
     assert "evaluate_independently" not in hooks["tools"]
-    nested = tools["report"]["properties"]["reviews"]["items"]
-    assert nested["additionalProperties"] is False
-    assert set(nested["properties"]) == set(nested["required"]) == {
-        "target_ref", "coverage", "verdict", "references", "reason",
-    }
     assert not set(verifier.tool_tags) & {"verify", "report", "request_discovery", "conclude"}

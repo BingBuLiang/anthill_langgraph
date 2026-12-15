@@ -81,9 +81,9 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
             if n == 4:
                 [pins["node"]] = [p for p in ctx["projection"]["material_refs"] if p.startswith("topology:node:")]
                 assert pins["node"] in ctx["projection"]["material_refs"]
-                return [("report", {"request_id": pins["scoping"], "content": "Interface recorded.", "references": [pins["node"]]}), WAIT]
+                return [("report", {"request_id": pins["scoping"], "reason": "Interface recorded.", "references": [pins["node"]]}), WAIT]
             if n == 5:
-                assert ctx["events"][0]["message"]["references"] == [pins["node"]]
+                assert ctx["events"][0]["message"]["targets"] == [pins["node"]]
                 pins["scoping"] = ctx["inbound"][0]
                 return [capture(store, "new", "hostname EXAMPLE\n!\nend\n")]
             if n == 6:
@@ -92,23 +92,23 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
                 })]
             assert n == 7 and feedback[0]["result"]["status"] == "UPDATED", feedback
             assert feedback[0]["result"]["nodes_changed"] == 1
-            return [("report", {"request_id": pins["scoping"], "content": "Withdrawn."}), WAIT]
+            return [("report", {"request_id": pins["scoping"], "reason": "Withdrawn."}), WAIT]
         if role == HVA:
             if n == 1:
-                assert ctx["events"][0]["message"]["targets"] == [pins["hyp"]]
+                assert ctx["events"][0]["message"]["hypothesis"] == pins["hyp"]
                 pins["hva"] = ctx["inbound"][0]
                 return [INSPECT]
             if n == 2:
+                return [("record_claims", {"claims": [{"name":"state", "statement":"Closed.", "sources":[pins["state"]]}]})]
+            if n == 3:
                 return [("report", {
-                    "request_id": pins["hva"], "reviews": [{
-                        "target_ref": pins["hyp"], "coverage": "FULL_MECHANISM", "verdict": "SUPPORTED",
-                        "reason": "Closed state prevents the recorded operation.", "references": [pins["state"]],
-                    }],
-                }), WAIT]
+                    "request_id": pins["hva"], "coverage": "FULL_MECHANISM", "verdict": "SUPPORTED",
+                        "reason": "Closed state prevents the recorded operation.", "references": ["C1"],
+                    }), WAIT]
         assert role == GDA
         if n == 1:
             append_observation(store, epochs={"config_epoch": CFG, "state_epoch": STATE})
-            return [("request", {"receiver": SCOPING, "content": "Identify interface."}), WAIT]
+            return [("request", {"receiver": SCOPING, "instruction": "Identify interface."}), WAIT]
         if n == 2:
             assert ctx["events"][0]["message"]["references"] == [pins["node"]]
             return [("record_hypotheses", {"hypotheses": [{
@@ -118,8 +118,8 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
         if n == 3:
             pins["state"] = feedback[1]["result"]["material_ref"]
             [pins["hyp"]] = feedback[0]["result"]["hypotheses"]
-            return [("request", {"receiver": HVA, "content": "Check mechanism.",
-                                 "targets": [pins["hyp"]]}), WAIT]
+            return [("request", {"receiver": HVA, "instruction": "Check mechanism.",
+                                 "hypothesis": pins["hyp"]}), WAIT]
         if n == 4:
             pins["review"] = ctx["events"][0]["message"]["message_id"]
             name, body = proposal(pins["hyp"], [pins["review"]])
@@ -129,8 +129,8 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
             assert feedback[0]["outcome"] == "EXECUTED", feedback
             pins["proposal"] = feedback[0]["result"]
             if withdraw:
-                return [("request", {"receiver": SCOPING, "content": "Recheck.",
-                                     "references": [pins["node"]]}), WAIT]
+                return [("request", {"receiver": SCOPING, "instruction": "Recheck.",
+                                     "targets": [pins["node"]]}), WAIT]
         if n == 5 + int(withdraw):
             return [("finish", {"note": "Conclude.", "results": [pins["proposal"]]})]
         return [WAIT]

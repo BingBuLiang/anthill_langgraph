@@ -6,8 +6,6 @@ from json import dumps
 from time import time
 from uuid import uuid4
 
-from anthill.communication.messages import GENERAL, VERIFIER
-from anthill.communication.tools import communication_tools
 from anthill.context.projection import load_context
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.coverage import range_gaps
@@ -23,12 +21,14 @@ from anthill.host.dispatch import (
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
 from anthill.host.history import (
     CANCEL_EVENTS,
+    GENERAL,
     SCOPING,
+    VERIFIER,
     confirm_delivery,
     delivered_messages,
     record_reply,
 )
-from anthill.host.tools import native_actions, tool_arguments
+from anthill.host.tools import action_tools, native_actions, tool_arguments
 from anthill.network.tools import denied_cli_key, new_observation
 from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
 
@@ -199,7 +199,7 @@ def _voluntary_handoff(calls):
             _, args = tool_arguments(call, {"handoff"})
         except ModelCallFailed:
             continue  # Dispatch records the actual argument failure and its location.
-        if args.get("receiver", GENERAL) != GENERAL:
+        if args.get("receiver") not in {GENERAL, "GDA"}:
             return False
     return True
 
@@ -293,23 +293,16 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             return
         tx.claim_turn(case_id, actor, turn)
         selected = {item["sequence"] for item in context["events"]}
-        # Freeze unambiguous IDs on the model turn, before earlier calls can alter
-        # the open set. Dispatch still checks recipients, delivery and versions.
+        # Track the sole assignment for stall feedback only, never fill in tool arguments.
         bindings = {}
-        for name, direction in (("report", "inbound"), ("cancel_request", "outbound")):
-            if len(context[direction]) == 1:
-                bindings[name] = context[direction][0]
-        assigned = {rid: tx.message(case_id, rid).get("targets", ()) for rid in context["inbound"]}
-        if "report" in bindings:
-            rid = bindings["report"]
-            targets = assigned[rid]
-            if len(targets) == 1 and resolve(tx, case_id, actor, targets[0]) == targets[0]:
-                bindings["target"] = targets[0]
+        if len(context["inbound"]) == 1:
+            rid = bindings["report"] = context["inbound"][0]
+            hypothesis = tx.message(case_id, rid).get("hypothesis")
             # One ordinary, metered turn. Never choose among requests or displace new input.
-            if (actor == VERIFIER and targets
+            if (actor == VERIFIER and hypothesis
                     and not context["events"] and not context["outbound"]
-                    and set(targets).issubset(dict(delivered_messages(tx, case_id, actor)).get(rid, ()))
-                    and all(resolve(tx, case_id, actor, pin) == pin for pin in targets)
+                    and hypothesis in dict(delivered_messages(tx, case_id, actor)).get(rid, ())
+                    and resolve(tx, case_id, actor, hypothesis) == hypothesis
                     and (reason := repeated_verifier_stall(
                         tx.diagnosis_events(case_id), actor, rid, lambda: tx.history(case_id, actor),
                         execution=context["projection"].get("source_revision", {}).get("execution"),
@@ -320,7 +313,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
                 context["report_opportunity"] = {
                     "reason_code": reason,
                     "guidance": prior + (
-                        "Use report to review each target independently. PARTIAL coverage, "
+                        "Use report to assess the requested hypothesis independently. PARTIAL coverage, "
                         "counterevidence, REFUTED, PROVISIONAL and UNDETERMINED are valid. "
                         "Do not infer absence or assume SUPPORTED."
                     ),
@@ -339,8 +332,8 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             context["handoff"] = {
                 **handoff, "receiver": GENERAL,
                 "remaining_corrections": HANDOFF_ATTEMPTS - handoff["attempt"],
-                "guidance": "Use handoff now. Share the supported context and references, "
-                            "including any unresolved questions. Partial findings are welcome.",
+                "guidance": "Use handoff now. Select relevant topology references. "
+                            "If none are available, use an empty list.",
             }
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
@@ -355,10 +348,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
     confirmed = materials = ()
     error = None
     try:
-        menu = communication_tools(
-            capability=context["capability"], bindings=bindings,
-            report_assignments={rid: bool(targets) for rid, targets in assigned.items()},
-        )
+        menu = action_tools()
         if handoff:
             menu = [item for item in menu if item["function"]["name"] == "handoff"]
         else:

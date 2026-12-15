@@ -17,9 +17,8 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
 
     definition = AgentRoleRegistry.from_package().get(ROLE)
     prompt = definition.instructions
-    assert "actual forwarding" in prompt
-    assert ("Ground each assertion in delivered evidence" in prompt
-            or "Ground structural knowledge in available evidence and preserve its sources" in prompt)
+    assert "结构路径不能证明实际转发" in prompt
+    assert "依据已送达的观测增量记录拓扑并保留来源" in prompt
     assert not any(token in prompt.casefold() for token in ("q37", "core_sw", "vlanif110"))
     replay = Replay()
     turns = []
@@ -50,7 +49,7 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
                  "search_observations", "recall_context",
                  "record_topology", "correct_topology"}
         assert all(schemas[name]["description"] for name in named if name in schemas)
-        assert "No match does not prove absence" in schemas["query_topology"]["description"]
+        assert "No match does not establish absence" in " ".join(schemas["query_topology"]["description"].split())
         query = schemas["query_topology"]["parameters"]
         assert set(query["properties"]) == {"node", "address", "relation", "limit"}
         support = {"sources", "basis", "note"}
@@ -61,7 +60,7 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
         }
         assert "why it matters" in schemas["read_cli"]["parameters"]["properties"]["purpose"]["description"]
         assert set(schemas["handoff"]["parameters"]["properties"]) == {
-            "receiver", "content", "references",
+            "receiver", "references",
         }
         if len(turns) == 1:
             return response(READ, ("query_topology", {}))

@@ -4,10 +4,10 @@ from json import dumps, loads
 
 from pydantic import ValidationError
 
-from anthill.communication.messages import ACTIONS
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.tools import ReadObservation, SearchObservations
 from anthill.host.history import CANCEL_EVENTS, COGNITION_WRITE_EVENTS
+from anthill.host.tools import ACTIONS
 from anthill.network.tools import new_observation
 from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
 
@@ -225,7 +225,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             signature, fresh = outcome(event)
             if key not in latest:
                 if fresh or (
-                    key[0] in (ACTIONS.keys() | {"cancel_request"}) and key[0] != "request" and event["outcome"] == "ACCEPTED"
+                    key[0] in ACTIONS and key[0] != "request" and event["outcome"] == "ACCEPTED"
                 ):
                     stopped.add(key)
                     continue

@@ -2,10 +2,9 @@
 
 from hashlib import sha256
 
-from anthill.communication.messages import assigned_targets
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue, bind_delivered_version
-from anthill.host.history import delivery_receipt, material_delivered
+from anthill.host.history import assigned_hypotheses, delivery_receipt, material_delivered
 from anthill.host.policy import require_current_basis
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.graph import EpistemicState
@@ -60,7 +59,7 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
     delivered = material_delivered(tx, case_id, actor)
     targets = {
         root: int(version)
-        for pin in assigned_targets(tx, case_id, actor)
+        for pin in assigned_hypotheses(tx, case_id, actor)
         for root, _, version in (pin.rpartition("@"),)
         if root.startswith("hyp:") and version.isdecimal()
     }

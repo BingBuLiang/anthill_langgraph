@@ -4,7 +4,7 @@ from collections import Counter
 
 import pytest
 from test_p30_nested_resource_budget import delegate
-from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose
+from test_runtime_evaluation import CANDIDATE, inconclusive, CASE, GDA, HVA, WAIT, diagnose
 
 from anthill.host.budget import BudgetResource as Budget
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -19,11 +19,13 @@ async def test_runtime_call_count_uses_only_physical_sdk_invocations(tmp_path, m
         capability = ctx["capability"]
         turns[capability] += 1
         if capability == GDA:
-            return [delegate(HVA), WAIT] if turns[capability] == 1 else [WAIT]
+            if turns[capability] == 1:
+                return [CANDIDATE]
+            return [delegate(HVA), WAIT] if turns[capability] == 2 else [WAIT]
         if turns[capability] < 10:
-            return [("inform", {"receiver": GDA, "content": "Review not yet complete."})]
+            return [("inform", {"receiver": GDA, "note": "Review not yet complete."})]
         assert turns[capability] == 10
-        return [("report", {"request_id": ctx["inbound"][0], "content": "Records reviewed."}), WAIT]
+        return [inconclusive(ctx["inbound"][0], "Records reviewed."), WAIT]
 
     result, wires = await diagnose(
         store, monkeypatch, respond, quotas={Budget.NETWORK_READ: 0, Budget.LLM_CALL: limit},

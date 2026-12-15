@@ -5,7 +5,6 @@ from json import dumps
 
 from pydantic import ValidationError
 
-from anthill.communication.messages import visible_message
 from anthill.contracts.errors import DomainError, PermissionDenied
 from anthill.evidence.anchors import verified_restore
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
@@ -40,12 +39,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
             return resolve(tx, case_id, actor, ref)
 
         visible = project_message(tx, case_id, message, pin, resolve)
-        if "reviews" in visible:
-            received = material_delivered(tx, case_id, actor)
-            for item in visible["reviews"]:
-                if indirect := source_only_refs(item["references"], received):
-                    item["source_only_refs"] = indirect
-        if any(ref.startswith("E") for ref in visible["references"]):
+        if any(ref.startswith("E") for ref in visible.get("references", ())):
             received = material_delivered(tx, case_id, actor)
             if indirect := source_only_refs(visible["references"], received):
                 visible["source_only_refs"] = indirect
@@ -84,7 +78,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         received.append({"system": item})
                     elif visible := historical_message(tx, case_id, actor, item):
                         received.append({"message": visible})
-                        if "reviews" in visible:
+                        if visible.get("verdict"):
                             visible_reports[visible["message_id"]] = visible
                 if received:
                     content = dumps({"historical_events": received}, ensure_ascii=False)
@@ -334,20 +328,45 @@ def _project_feedback(event):
     return {**event, "result": value}
 
 
+def visible_message(message, resolve):
+    """Filter exact pins and withhold associated text when its disclosure cannot be proven."""
+    def allowed(ref):
+        try:
+            return resolve(ref) == ref
+        except PermissionDenied:
+            return False
+
+    visible = dict(message)
+    for field in ("references", "targets"):
+        if field in message:
+            visible[field] = [pin for pin in message[field] if allowed(pin)]
+            if len(visible[field]) != len(message[field]):
+                visible[field + "_withheld"] = True
+                visible["body_withheld"] = True
+    if message.get("hypothesis") and not allowed(message["hypothesis"]):
+        visible.pop("hypothesis")
+        visible["body_withheld"] = True
+    if visible.get("body_withheld"):
+        for field in ("reason", "instruction", "note", "coverage", "verdict"):
+            visible.pop(field, None)
+    return visible
+
+
 def project_message(tx, case_id, message, pin, resolve):
-    """Apply the same disclosure check on first send, transport validation and recall."""
-    basis = {}
-    if "reviews" in message:
-        basis = tx.message(case_id, message["message_id"], include_basis=True)["claim_basis"]
+    if not message.get("verdict"):
+        return visible_message(message, pin)
+    basis = tx.message(case_id, message["message_id"], include_basis=True)["claim_basis"]
 
     def citation(ref):
         if ref.startswith("claim:"):
             proof = basis.get(ref)
             if not proof or any(not source_is_current(tx, case_id, source) for source in proof["evidence"]):
                 return None
-        return resolve(tx, case_id, message["sender"], ref)
+            if resolve(tx, case_id, message["sender"], ref) != ref:
+                return None
+        return pin(ref)
 
-    return visible_message(message, pin, citation=citation)
+    return visible_message(message, citation)
 
 
 def read(tx, case_id, actor, *, kinds=None):
@@ -371,13 +390,7 @@ def read(tx, case_id, actor, *, kinds=None):
                     if msg["receiver"] != actor:
                         continue
                     pins = event["references"].get(str(seq), ())
-                    if "reviews" in msg:
-                        for review in msg["reviews"]:
-                            if review["target_ref"] not in pins:
-                                review.update(references=[], references_withheld=True, body_withheld=True)
-                                review.pop("reason", None)
-                    else:
-                        msg = visible_message(msg, lambda ref, pins=pins: ref if ref in pins else None)
+                    msg = visible_message(msg, lambda ref, pins=pins: ref if ref in pins else None)
                     received.append(msg)
                 else:
                     received.append(notice)

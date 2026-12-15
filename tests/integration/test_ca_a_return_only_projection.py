@@ -62,10 +62,12 @@ async def test_scoping_restore_remains_private_after_followup_and_handoff(tmp_pa
                 refs["span"] = action["result"]["material_ref"]
                 assert action["result"]["text"] == RAW.decode()
                 return [("query_topology", {})]
+            if "handoff" in context:
+                return [("handoff", {"receiver": GDA, "references": []})]
             assert n == 3
             assert refs["span"] in str(projection["evidence_index"])
-            return [("handoff", {
-                "receiver": GDA, "content": "One local capture is available.",
+            return [("inform", {
+                "receiver": GDA,
                 "references": [refs["span"]],
             }), WAIT]
 
@@ -73,8 +75,8 @@ async def test_scoping_restore_remains_private_after_followup_and_handoff(tmp_pa
         assert RAW.decode().strip() not in str(projection)
 
         if n == 1:
-            [event] = context["events"]
-            assert event["message"]["primitive"] == "HANDOFF"
+            event = context["events"][0]
+            assert event["message"]["primitive"] == "INFORM"
             assert event["message"]["references"] == [refs["span"]]
             assert event["message"]["sender"] == refs["producer"]
         return [WAIT]

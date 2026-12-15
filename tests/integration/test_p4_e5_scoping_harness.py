@@ -26,8 +26,8 @@ async def test_sdk_and_host_exclude_both_legacy_writes(tmp_path, monkeypatch, de
             if turns[capability] == 1:
                 return RETIRED_TOOLS
             if delegated:
-                return [("report", {"request_id": ctx["inbound"][0], "content": "The attachment remains unverified."}), WAIT]
-            return [("handoff", {"receiver": GDA, "content": "No structure was written."}), WAIT]
+                return [("report", {"request_id": ctx["inbound"][0], "reason": "The attachment remains unverified."}), WAIT]
+            return [("handoff", {"receiver": GDA, "references": []}), WAIT]
         if delegated and turns[capability] == 1:
             return [delegate(SCOPE), WAIT]
         return [WAIT]
@@ -36,11 +36,11 @@ async def test_sdk_and_host_exclude_both_legacy_writes(tmp_path, monkeypatch, de
         store, monkeypatch, respond, menus=menus, root=GDA if delegated else SCOPE,
         environment=env,
     )
-    assert menus and all({"request", "inform", "wait"} <= menu for menu in menus)
+    assert menus and all({"request", "inform", "wait"} <= menu for menu in menus if menu != {"handoff"})
     assert "handoff" in menus[0] and "report" not in menus[0]
     assert any("report" in menu and "handoff" not in menu for menu in menus) == delegated
     assert all(not {name for name, _ in RETIRED_TOOLS} & menu for menu in menus)
-    assert not env.backend.calls and turns[SCOPE] == 2
+    assert not env.backend.calls and turns[SCOPE] == (2 if delegated else 3)
     with store.transaction(write=False) as tx:
         actions = [e for e in tx.diagnosis_events(CASE)
                    if e["kind"] == "action" and e["name"] in dict(RETIRED_TOOLS)]
