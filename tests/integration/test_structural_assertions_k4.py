@@ -221,8 +221,14 @@ async def test_invalidated_source_filters_whole_group_and_exact_delivery(tmp_pat
             ]
             assert feedback[2]["result"]["errors"][0]["code"] == "SOURCE_UNAVAILABLE"
             assert feedback[4]["result"]["errors"][0]["code"] == "INVALID_TASK_SOURCE"
-            with store.transaction() as tx:
-                tx.record(CASE, kind="runtime_epochs",config_epoch="withdrawn",state_epoch="changed")
+            # Expire only the first source. An epoch change invalidates both groups.
+            from anthill.evidence import anchors
+
+            fresh = anchors.observation_fresh
+            monkeypatch.setattr(
+                anchors, "observation_fresh",
+                lambda row, now: row.observation_id != observed[0] and fresh(row, now),
+            )
             return [("query_topology", {"node": "N"})]
         if n == 4:
             [row] = feedback[0]["result"]["nodes"]

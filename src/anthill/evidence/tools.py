@@ -67,7 +67,7 @@ Line = Annotated[int, Field(strict=True, ge=1)]
 
 
 class ReadObservation(StrictModel):
-    """Read archived stdout by observation. Omit ranges for the next unseen window. Follow
+    """Read archived stdout by observation. Omit ranges for unseen text, then folded text. Follow
     continuation for truncated text. ALREADY_VISIBLE returns no new text. Reuse the delivered material_ref or specify a range to restore it."""
 
     model_config = {
@@ -229,6 +229,13 @@ def read_observation(
             (0, ref.captured_bytes),
             delivered_archive_ranges(tx, case_id, actor, observation_id, stream, ref.digest),
         )
+        if not gaps:
+            # Past delivery advances continuation but cannot prove current visibility.
+            gaps = range_gaps(
+                (0, ref.captured_bytes),
+                delivered_archive_ranges(tx, case_id, actor, observation_id, stream, ref.digest,
+                                         visible_only=True),
+            )
         if not gaps:
             charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
 

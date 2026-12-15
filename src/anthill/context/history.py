@@ -61,7 +61,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                 return target["ref"]
         return None
 
-    def project_history(tx, case_id, actor, history, structure):
+    def project_history(tx, case_id, actor, history, structure, *, pressure=False):
         from anthill.host.tools import tool_result
 
         messages, replayed, refs = [], {}, set()
@@ -70,6 +70,20 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
         visible_bodies = {}
         visible_reports = {}
         actions = {(e["turn"], e["ordinal"]): e for _, batch in history for e in batch}
+        # Keep one exact body per authorized span across turns, including restores.
+        retained = {
+            result["material_ref"]: key for key, event in actions.items()
+            if isinstance(result := event.get("result"), dict) and "text" in result
+            and result.get("material_ref") and event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}
+        }
+        if pressure:
+            # Preserve the latest reads, including repeats pointing at an older body.
+            retained = {
+                pin: retained[pin] for key in latest
+                if isinstance(result := actions[key].get("result"), dict)
+                and (pin := result.get("material_ref")) in retained
+            }
+        received_messages = []
         for entry in read(tx, case_id, actor, kinds=("delivery", "response")):
             if entry["kind"] == "delivery":
                 received = []
@@ -78,6 +92,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         received.append({"system": item})
                     elif visible := historical_message(tx, case_id, actor, item):
                         received.append({"message": visible})
+                        received_messages.append(visible)
                         if visible.get("verdict"):
                             visible_reports[visible["message_id"]] = visible
                 if received:
@@ -99,7 +114,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     key = entry["turn"], ordinal
                     raw = event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}
                     result = event.get("result")
-                    historical = raw and key not in latest and isinstance(result, dict) and "text" in result
+                    has_body = raw and isinstance(result, dict) and "text" in result
                     safe = _feedback_current(event, material, tx, case_id, structure, actor, allow_text)
                     if event["name"] == "list_commands" and "result" in event:
                         row = event["result"]
@@ -134,7 +149,9 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     if (safe and event["name"] == "inspect_evidence" and key not in latest
                             and isinstance(result, dict) and "text" in result):
                         del value["result"]["text"]
-                    if safe and historical:
+                    if safe and has_body and retained.get(result["material_ref"]) == key:
+                        refs.add(result["material_ref"])
+                    elif safe and has_body:
                         # Strip only after checking the exact archive, version and coordinates.
                         del value["result"]["text"]
                         value["result"].pop("raw_delivery", None)
@@ -194,7 +211,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                 refs.update(topology_pins[key] for key in topology_rows(result) if key in topology_pins)
             if event["name"] in COGNITION_WRITE_EVENTS and isinstance(result, dict):
                 refs.update(pin for key in ("claims", "hypotheses") for pin in result.get(key, ()))
-        return {"native_history": messages, "feedback": index}, refs
+        return {"native_history": messages, "feedback": index}, refs, received_messages
 
     return project_history, recalled_message
 

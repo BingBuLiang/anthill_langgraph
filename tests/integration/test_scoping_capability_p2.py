@@ -19,8 +19,9 @@ async def test_startup_scoping_uses_shared_case_ceiling(tmp_path, monkeypatch):
 
     _, wires = await diagnose(store, monkeypatch, respond, root=SCOPING,
                               quotas={BudgetResource.LLM_CALL: 10})
-    assert len(turns) == len(wires) == 6
-    assert [wire["handoff"]["attempt"] for wire in wires[3:]] == [1, 2, 3]
+    assert len(turns) == len(wires) == 8
+    assert [wire["stall_feedback"]["remaining_corrections"] for wire in wires[3:5]] == [2, 1]
+    assert [wire["handoff"]["attempt"] for wire in wires[5:]] == [1, 2, 3]
     with store.transaction(write=False) as tx:
         owner = tx.execution(CASE)[0]
         row = tx.instances(CASE)[owner]
@@ -28,8 +29,8 @@ async def test_startup_scoping_uses_shared_case_ceiling(tmp_path, monkeypatch):
         assert len(set(turns)) == 1
         budget = tx.budget(CASE)[1]
         assert budget.used[BudgetResource.LLM_CALL] == len(turns)
-        assert budget.available(BudgetResource.LLM_CALL) == 4
-        assert budget.used[BudgetResource.LLM_REGULAR_CALL] == 3
+        assert budget.available(BudgetResource.LLM_CALL) == 2
+        assert budget.used[BudgetResource.LLM_REGULAR_CALL] == 5
         events = tx.diagnosis_events(CASE)
         assert events[-1]["reason_code"] == "HANDOFF_ATTEMPTS_EXHAUSTED"
         assert sum(e.get("reason_code") == "HANDOFF_REQUIRED" for e in events) == 3

@@ -77,11 +77,14 @@ def test_recorded_q1_action_replays_three_times(tool):
                           ("REJECTED" if tool == "inspect_evidence" else "EXECUTED"))
             samples = [sample] * 3
     else:
-        samples = [exchange(str(i), tool, {"ref": "example"}, error="POLICY_DENIED") for i in range(3)]
+        # Only the frozen SDK archive uses the retired tool name.
+        if tool == "restore_evidence":
+            tool = "read_observation"
+        args = {"observation": "O1"} if tool == "read_observation" else {"ref": "example"}
+        samples = [exchange(str(i), tool, args, error="POLICY_DENIED") for i in range(3)]
     assert repetition_feedback(samples[:1]) is None
     message = repetition_feedback(samples)
-    expected = "read_observation" if tool == "restore_evidence" else tool
-    assert message["tool"] == expected and message["count"] == 3
+    assert message["tool"] == tool and message["count"] == 3
     assert all(rows[0]["name"] == tool for _, rows in samples)
     assert "HANDOFF" not in json.dumps(message)
 
@@ -325,7 +328,9 @@ async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypa
                 row["result"]["raw_delivery"] == "ALREADY_VISIBLE" and row["result"]["physical_reads"] == 0
                 for row in visible
             )
-        if root != GDA and n == 5:
+        if root != GDA and n in (5, 6):
+            assert ctx["stall_feedback"]["remaining_corrections"] == 7 - n
+        if root != GDA and n == 7:
             assert ctx["handoff"]["reason_code"] == "SCOPING_STALLED"
             return [("handoff", {"receiver": GDA, "references": []})]
         if n <= 6:
@@ -347,7 +352,7 @@ async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypa
         expected.append((devices[0], alternative))
         assert len(wires) >= 8
     else:
-        assert len(wires) == 7
+        assert len(wires) == 9
     assert physical == expected
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == int(root != GDA)
@@ -533,3 +538,13 @@ def test_same_permission_error_requires_same_admission_conditions():
     assert repetition_feedback(history)["count"] == 3
     history[-1][1][0]["detail"][0]["allowed_commands"] = ["second"]
     assert repetition_feedback(history) is None
+
+
+def test_invalid_legacy_fields_do_not_match_current_calls():
+    for name, current, obsolete in (
+        ("read_cli", {"device": "EXAMPLE"}, {"device": "EXAMPLE", "evidence_refs": []}),
+        ("finish", {"results": ["R1"]}, {"references": ["R1"]}),
+    ):
+        history = [exchange("a", name, obsolete, error="POLICY_DENIED"),
+                   exchange("b", name, current, error="POLICY_DENIED")]
+        assert repetition_feedback(history) is None

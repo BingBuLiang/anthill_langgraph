@@ -91,7 +91,12 @@ def cached_window(tx, case_id, actor, observation_id, ref, bounds, selectors, st
             or sha256(hit["text"].encode()).hexdigest() != span.slice_digest
         ):
             raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
-        return hit
+        # A first CLI window includes the original network execution metadata.
+        # An archive restore reuses only its verified window, never that request.
+        return {key: value for key, value in hit.items() if key.startswith("_") or key in {
+            "text", "observation_id", "stream", "start_byte", "end_byte", "material_ref",
+            "captured_bytes", "next_byte",
+        }}
     return None
 
 

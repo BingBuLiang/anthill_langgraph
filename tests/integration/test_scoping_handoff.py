@@ -37,7 +37,11 @@ def test_actual_scoping_journal_first_stalls_after_last_new_reads():
     offers = [scoping_handoff(journal[:i]) for i, e in enumerate(journal)
               if e["kind"] == "invoked"]
     assert offers[:14] == [None] * 14
-    assert offers[14] == ("SCOPING_STALLED", 1)
+    assert offers[14] is None
+    notice = {}
+    prefix = journal[:[i for i, e in enumerate(journal) if e["kind"] == "invoked"][14]]
+    assert scoping_handoff(prefix, notice=notice) is None
+    assert notice["remaining_corrections"] == 2
 
 
 async def test_identical_dynamic_refresh_does_not_reset_stall(tmp_path, monkeypatch):
@@ -47,17 +51,20 @@ async def test_identical_dynamic_refresh_does_not_reset_stall(tmp_path, monkeypa
     def respond(ctx):
         if ctx["capability"] == GDA:
             return [WAIT]
-        if len(menus) <= 4:
+        if len(menus) in (5, 6):
+            assert ctx["stall_feedback"]["remaining_corrections"] == 7 - len(menus)
+            assert {"read_cli", "record_topology", "correct_topology"} <= menus[-1]
+        if len(menus) <= 6:
             assert "read_cli" in menus[-1]
             return [READ]  # The dynamic adapter permits explicit refresh.
-        assert len(menus) == 5 and menus[-1] == {"handoff"}
+        assert len(menus) == 7 and menus[-1] == {"handoff"}
         assert ctx["handoff"]["reason_code"] == "SCOPING_STALLED"
         return [PARTIAL]
 
     await diagnose(store, monkeypatch, respond, root=SCOPE, environment=env, menus=menus)
-    assert len(env.backend.calls) == 4
+    assert len(env.backend.calls) == 6
     with store.transaction(write=False) as tx:
-        assert len(tx.observations(CASE)) == 4
+        assert len(tx.observations(CASE)) == 6
 
 
 @pytest.mark.parametrize("limit", [3, 5])

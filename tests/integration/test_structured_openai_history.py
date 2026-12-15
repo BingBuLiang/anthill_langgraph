@@ -127,3 +127,39 @@ async def test_sdk_cannot_reinsert_empty_calls_before_authority_check(monkeypatc
     with pytest.raises(ModelCallFailed, match="SDK_WIRE_CONTENT_CHANGED"):
         await model.invoke(definition, context, WAIT, 500)
     assert not validated
+
+
+@pytest.mark.parametrize("remaining", [1, 0, -1])
+async def test_long_native_history_provider_boundary(monkeypatch, remaining):
+    history = []
+    for i in range(256):
+        history.extend([
+            {"role": "assistant", "tool_calls": [{
+                "id": str(i), "type": "function",
+                "function": {"name": "wait", "arguments": "{}"},
+            }]},
+            {"role": "tool", "tool_call_id": str(i), "content": "观测" * 64},
+        ])
+    counted, sent = [], []
+
+    def count(messages, tools):
+        assert messages[1:-1] == history and tools == WAIT
+        counted.append(messages)
+        return 500 - remaining
+
+    async def receive(request):
+        sent.append(loads(request.content))
+        return completion(request)
+
+    install_transport(monkeypatch, receive)
+    model, definition = assemble(Trace(), provider_input_token_count=count)
+    context = {"projection": {"native_history": history}}
+    if remaining > 0:
+        await model.invoke(definition, context, WAIT, 500)
+        assert sent[0]["max_tokens"] == remaining
+        assert sent[0]["messages"] == counted[0]
+    else:
+        with pytest.raises(ModelCallFailed, match="LLM_INPUT_LIMIT") as failure:
+            await model.invoke(definition, context, WAIT, 500)
+        assert failure.value.stage == "BEFORE_DISPATCH" and not sent
+    assert len(counted) == 1

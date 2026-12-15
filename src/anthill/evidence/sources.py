@@ -9,7 +9,7 @@ from anthill.evidence.anchors import capture_for, stdout_source, verify_slice, v
 from anthill.evidence.raw_outputs import MAX_CAPTURE_BYTES, MAX_WINDOW_BYTES, RawOutputError
 from anthill.host.budget import BudgetResource
 from anthill.host.exceptions import BudgetExceeded
-from anthill.host.history import delivery_receipt, material_delivered
+from anthill.host.history import delivery_receipt, material_delivered, raw_span_visible
 from anthill.host.policy import authorized_stdout
 
 
@@ -48,7 +48,8 @@ def validation_sources(tx, case_id, epochs):
     return lookup, read_capture
 
 
-def delivered_archive_ranges(tx, case_id, actor, observation_id, stream, blob_digest):
+def delivered_archive_ranges(tx, case_id, actor, observation_id, stream, blob_digest, *,
+                             visible_only=False):
     return [
         (span.start_byte, span.end_byte, span.slice_digest)
         for pin in material_delivered(tx, case_id, actor)
@@ -59,6 +60,7 @@ def delivered_archive_ranges(tx, case_id, actor, observation_id, stream, blob_di
             and span.observation_id == observation_id
             and span.stream == stream
             and span.blob_digest == blob_digest
+            and (not visible_only or raw_span_visible(tx, case_id, actor, pin))
         )
     ]
 

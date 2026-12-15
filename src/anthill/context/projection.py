@@ -99,15 +99,19 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
 
 
 def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, project_history,
-                    material, skills, roles, epochs) -> dict:
+                    material, skills, roles, epochs, pressure=False) -> dict:
     """Read existing stores and return only references eligible for wire confirmation."""
     case, selection, observations = snapshot(tx, case_id)
     role = tx.instances(case_id)[actor]["capability"]
     structure = selection.citation_basis()
-    output, refs = project_history(tx, case_id, actor, history, structure)
+    output, refs, received = project_history(
+        tx, case_id, actor, history, structure, pressure=pressure,
+    )
     revision = source_revision(tx, case_id)
     execution = (tx.execution(case_id)[0], case.task.revision, current_epochs(tx, case_id).model_dump())
     revision["execution"] = sha256(dumps(execution).encode()).hexdigest()
+    if pressure:
+        revision["capacity_pressure"] = True
     output["source_revision"] = revision
     if "load_skill" in roles.get(role).tool_tags:
         output["skill_catalog"] = skills.catalog()
@@ -120,8 +124,8 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     delivered = material_delivered(tx, case_id, actor)
     state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
     targets = assigned_hypotheses(tx, case_id, actor) if verification else set()
+    requests = tx.relations(case_id)
     if verification:
-        requests = tx.relations(case_id)
         for event in events:
             message = event.get("message", {})
             rid = message.get("message_id")
@@ -134,6 +138,12 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     # continues to use the whole authorized snapshot.
     focus = {pin for event in events if (msg := event.get("message"))
              for pin in (*msg.get("targets", ()), *msg.get("references", ()))}
+    for message in received:
+        if message["primitive"] == "REQUEST":
+            if message["message_id"] in requests:
+                focus.update(message.get("targets", ()))
+        else:
+            focus.update(message.get("references", ()))
     handoff = any(event.get("message", {}).get("primitive") == "HANDOFF" for event in events)
     if verification:
         targets.update(p for p in focus if p.startswith(("hyp:", "claim:")))
@@ -152,6 +162,11 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     # Authorized Claim sources may supply locators. They never supply raw receipts.
     source_refs = {edge.source.ref for edge in state.relations
                    if f"{edge.target.ref}@{edge.target.version}" in focus and edge.source.ref.startswith("E")}
+
+    source_refs.update(pin for pin in focus if pin.startswith("E"))
+    for pin in selected:
+        for support in topology_pins[pin]["supports"]:
+            source_refs.update(ref for ref in support["sources"] if ref.startswith("E"))
 
     def can_view(pin):
         if pin.startswith("topology:") and (selected or handoff):
@@ -203,13 +218,27 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     # Additional visible spans are locators only and never grant another actor a receipt.
     index = output.setdefault("evidence_index", [])
     indexed = {item["version_ref"] for item in index}
-    for pin in sorted(delivered | refs):
+    for pin in sorted(delivered | refs | source_refs):
         if pin.startswith("E") and pin not in indexed and material(tx, case_id, pin) == pin:
             span = tx.span(case_id, pin)
             index.append({"version_ref": pin, "observation_id": span.observation_id,
                           "stream": span.stream, "byte_range": [span.start_byte, span.end_byte]})
     output["material_refs"] = sorted(refs)
     return output
+
+
+def fold_for_capacity(tx, case_id, actor, context, project):
+    """Retry only an unsent, oversized request. Preserve the original task and inbox."""
+    original = context["projection"]
+    if not project or not any(ref.startswith("E") for ref in original.get("material_refs", ())):
+        return None
+    folded = project(tx, case_id, actor, tx.history(case_id, actor),
+                     events=context["events"], pressure=True)
+    if (folded.pop("skill_catalog", None) != context.get("skill_catalog")
+            or folded["source_revision"] != {**original["source_revision"], "capacity_pressure": True}
+            or folded["material_refs"] == original["material_refs"]):
+        return None
+    return {**context, "projection": folded}
 
 
 def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, project):
@@ -233,7 +262,10 @@ def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, 
         raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
     projection = context["projection"]
     if project:
-        current = project(tx, case_id, actor, tx.history(case_id, actor), events=context["events"])
+        current = project(
+            tx, case_id, actor, tx.history(case_id, actor), events=context["events"],
+            pressure=projection.get("source_revision", {}).get("capacity_pressure", False),
+        )
         if current.pop("skill_catalog", None) != context.get("skill_catalog"):
             raise PermissionDenied("MODEL_INPUT_SKILLS_CHANGED")
         if current != projection:

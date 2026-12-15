@@ -1,5 +1,6 @@
 """Offline regression through the same journal, tool dispatcher and SQLite archive."""
 
+from anthill.context.projection import fold_for_capacity
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from tests.archive_fixture import archive_case
 
@@ -43,7 +44,11 @@ async def test_historical_inspection_is_not_a_current_grant(tmp_path):
     row = record(data=b"old config")
     await call()
     assert (await call("inspect_evidence", ref="E1"))["outcome"] == "REJECTED"
-    assert (await call("inspect_evidence", ref="E1", presented=context()))["outcome"] == "REJECTED"
+    # A locator-only wire still cannot turn an unconfirmed read into a grant.
+    with store.transaction(write=False) as tx:
+        folded = fold_for_capacity(tx, row.case_id, actor, context(), hooks["project"])
+    assert "old config" not in str(folded)
+    assert (await call("inspect_evidence", ref="E1", presented=folded))["outcome"] == "REJECTED"
     await call(byte_range=[0, 10])
     result = await call("inspect_evidence", presented=context(), ref="E1")
     assert result["result"]["status"] == "CURRENT"

@@ -93,7 +93,7 @@ async def test_exact_native_restore_replays_trace_without_repeating_visible_raw(
             case.task.require_fault_targets(["CORE_SW_02"])
 
     store = SQLiteDomainStore(tmp_path / "exact-replay.db")
-    record, call, context, actor, _ = archive_case(store)
+    record, call, context, actor, hooks = archive_case(store)
     record(data=data)
     first = (await call(**args))["result"]
     if path:
@@ -108,6 +108,13 @@ async def test_exact_native_restore_replays_trace_without_repeating_visible_raw(
     assert repeated["material_ref"] == first["material_ref"] and "text" not in repeated
     assert visible["readable_devices"] == ["CE"] and visible["excluded_fault_targets"] == []
     visible = context()
+    assert visible == context()
+    assert loads(visible["projection"]["native_history"][1]["content"])["result"]["text"] == first["text"]
+    await call("query_topology", presented=visible)
+    from anthill.context.projection import fold_for_capacity
+
+    with store.transaction(write=False) as tx:
+        visible = fold_for_capacity(tx, CASE, actor, context(), hooks["project"])
     past = loads(visible["projection"]["native_history"][1]["content"])["result"]
     assert "text" not in past and past["restore"] == {
         "observation": first["observation_id"], "byte_range": [first["start_byte"], first["end_byte"]],
@@ -119,7 +126,7 @@ async def test_exact_native_restore_replays_trace_without_repeating_visible_raw(
     with store.transaction(write=False) as tx:
         assert material_delivered(tx, CASE, actor) == {first["material_ref"]}
         ledger = tx.budget(CASE)[1]
-        assert ledger.used[Budget.EVIDENCE_ACCESS] == 3
+        assert ledger.used[Budget.EVIDENCE_ACCESS] == 4
         assert ledger.used[Budget.ARCHIVE_SCAN_BYTES] == len(data)
         assert ledger.used[Budget.MODEL_RAW_BYTES] == len(first["text"].encode())
 

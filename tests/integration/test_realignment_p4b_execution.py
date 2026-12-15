@@ -90,7 +90,7 @@ async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(
 async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkeypatch, order):
     store = SQLiteDomainStore(tmp_path / "mixed.db")
     replay = Replay()
-    menus = []
+    menus, wires = [], []
 
     def respond(ctx):
         items = ctx["projection"]["feedback"]
@@ -111,18 +111,20 @@ async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkey
             return [proposals[key] for key in order] + [REFRESH]
         if n == 4:
             by_kind = dict(zip((*order, "refresh"), items, strict=True))
-            assert by_kind["repeat"]["result"]["status"] == "ALREADY_VISIBLE"
-            assert "text" not in by_kind["repeat"]["result"]
+            restored = by_kind["repeat"]["result"]
+            assert restored["status"] == "ALREADY_VISIBLE" and "text" not in restored
             assert by_kind["cached"]["outcome"] == "EXECUTED"
             cached = by_kind["cached"]["result"]
             assert cached["reused"] and cached["physical_reads"] == 0
-            assert cached["raw_delivery"] == "ALREADY_VISIBLE"
+            assert cached["material_ref"] == restored["material_ref"]
+            assert cached["raw_delivery"] == "ALREADY_VISIBLE" and "text" not in cached
+            assert str(wires[-1]).count(MARKER) == 1
             assert by_kind["refresh"]["outcome"] == "REJECTED"
             assert by_kind["denied"]["outcome"] == "REJECTED"
             return [ABSTAIN]
         return [finish(items)]
 
-    result, _ = await recorded(store, monkeypatch, replay, respond, menus=menus)
+    result, _ = await recorded(store, monkeypatch, replay, respond, menus=menus, submitted=wires)
     assert result.status == CaseStatus.ABSTAINED and replay.reads == 1
     with store.transaction(write=False) as tx:
         assert len(tx.observations(CASE)) == 1

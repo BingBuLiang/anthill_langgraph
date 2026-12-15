@@ -1,12 +1,13 @@
-"""SCP retains authorized historical bytes across turns, never across revocation."""
+"""Scoping can restore folded bytes only while their source remains current."""
 
+import json
 
 from test_p2_material_visibility import MARKER, READ, READ_POLICY, Replay
-from test_runtime_evaluation import CASE, WAIT, diagnose
+from test_runtime_evaluation import CASE, GDA, WAIT, diagnose
 
 from anthill.host.budget import BudgetResource
+from anthill.host.history import SCOPING
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-
 
 
 async def test_scp_keeps_authorized_capture_without_recharging_and_drops_revocation(
@@ -14,37 +15,39 @@ async def test_scp_keeps_authorized_capture_without_recharging_and_drops_revocat
 ):
     store = SQLiteDomainStore(tmp_path / "scp.db")
     replay = Replay()
-    turns = []
-    saved = []
+    wires = []
 
     def respond(ctx):
-        turns.append(ctx["instance_handle"])
-        stage = len(turns)
-        working = ctx["projection"].get("evidence_working_set", ())
+        stage = len(wires)
         if stage == 1:
             return [READ]
+        wire = json.dumps(wires[-1])
         if stage == 2:
-            with store.transaction(write=False) as tx:
-                [row] = tx.observations(CASE)
-                saved.append(row)
-            return [("read_observation", {"observation": saved[0].observation_id})]
+            assert wire.count(MARKER) == 1
+            return [("query_topology", {})]
         if stage == 3:
-            assert MARKER in str(ctx)
-            return [("query_topology", {})]
+            assert wire.count(MARKER) == 1
+            assert "E1" in ctx["projection"]["material_refs"]
+            return [("read_observation", {"observation": "O1"})]
         if stage == 4:
-            assert MARKER in str(working)
+            assert wire.count(MARKER) == 1
             with store.transaction() as tx:
-                tx.record(CASE, kind="runtime_epochs",config_epoch="withdrawn",state_epoch="changed")
-            return [("query_topology", {})]
-        assert MARKER not in str(ctx)
-        assert not any(ref.startswith("span:") for ref in ctx["projection"]["material_refs"])
+                tx.record(CASE, kind="runtime_epochs", config_epoch="new", state_epoch="new")
+            return [("read_observation", {"observation": "O1"})]
+        assert MARKER not in wire
+        assert "E1" not in ctx["projection"]["material_refs"]
+        assert not ctx["projection"]["evidence_index"]
+        if stage == 5:
+            assert ctx["projection"]["feedback"][0]["reason_code"] == "ARCHIVE_SOURCE_STALE"
+        if "handoff" in ctx:
+            return [("handoff", {"receiver": GDA, "references": []})]
         return [WAIT]
 
     await diagnose(
         store, monkeypatch, respond, environment=replay.environment(), host_policy=READ_POLICY,
-         allow_model_raw_output=True,
+        allow_model_raw_output=True, submitted=wires, root=SCOPING,
     )
-    assert len(turns) >= 5 and replay.reads == 1
+    assert len(wires) >= 5 and replay.reads == 1
     with store.transaction(write=False) as tx:
         ledger = tx.budget(CASE)[1]
         assert ledger.used[BudgetResource.MODEL_RAW_BYTES] == len((MARKER + "\n").encode())

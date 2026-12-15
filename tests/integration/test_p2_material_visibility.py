@@ -82,14 +82,17 @@ async def test_archive_locator_differs_from_authorized_restored_material(
                 result = feedback["result"]
                 assert result["status"] == "ALREADY_VISIBLE" and "text" not in result
                 assert result["material_ref"] == refs[0]
-                assert MARKER not in json.dumps(calls[-1])
-                past = json.loads(calls[-1]["messages"][2]["content"])["result"]
-                return [("read_observation", past["restore"])]
+                assert json.dumps(calls[-1]).count(MARKER) == 1
+                return [("query_topology", {})]
             else:
                 assert feedback["outcome"] == "REJECTED"
                 assert feedback["reason_code"] == "ARCHIVE_TEXT_DISABLED"
                 assert MARKER not in json.dumps(calls)
         if stage == 4 and allow_raw:
+            assert MARKER not in json.dumps(calls[-1])
+            past = json.loads(calls[-1]["messages"][2]["content"])["result"]
+            return [("read_observation", past["restore"])]
+        if stage == 5 and allow_raw:
             restored = ctx["projection"]["feedback"][0]["result"]
             assert restored["material_ref"] == refs[0] and restored["text"] == MARKER + "\n"
             assert json.dumps(calls[-1]).count(MARKER) == 1
@@ -99,8 +102,10 @@ async def test_archive_locator_differs_from_authorized_restored_material(
         store, monkeypatch, respond, environment=replay.environment(),
         host_policy=READ_POLICY,
         allow_model_raw_output=allow_raw, submitted=calls,
+        provider_options={"provider_input_token_count": lambda messages, tools:
+                          8192 if len(calls) == 3 and MARKER in str(messages) else 100},
     )
-    assert len(calls) >= (4 if allow_raw else 3) and replay.reads == 1 and bool(refs) == allow_raw
+    assert len(calls) >= (5 if allow_raw else 3) and replay.reads == 1 and bool(refs) == allow_raw
     actor = wires[0]["instance_handle"]
     with store.transaction(write=False) as tx:
         assert {ref for ref in material_delivered(tx, CASE, actor) if ref.startswith("E")} == set(refs)
@@ -158,9 +163,9 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
         if n == 3:
             repeated = feedback[0]["result"]
             assert repeated["status"] == "ALREADY_VISIBLE" and "text" not in repeated
-            assert repeated["material_ref"] == pins[0] and MARKER not in json.dumps(calls[-1])
+            assert repeated["material_ref"] == pins[0] and json.dumps(calls[-1]).count(MARKER) == 1
             past = json.loads(calls[-1]["messages"][2]["content"])["result"]
-            assert past["restore"]["observation"] == past["observation_id"]
+            assert past["text"] == MARKER + "\n"
             return [("record_claims", {"claims": [{
                 "name": "c", "statement": "Report available.", "sources": pins,
             }]})]

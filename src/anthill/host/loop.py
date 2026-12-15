@@ -6,7 +6,7 @@ from json import dumps
 from time import time
 from uuid import uuid4
 
-from anthill.context.projection import load_context
+from anthill.context.projection import fold_for_capacity, load_context
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
@@ -34,9 +34,10 @@ from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
 
 HANDOFF_ATTEMPTS = 3
 STALL_ROUNDS = 3
+SCOPING_CORRECTIONS = 2
 
 
-def scoping_handoff(journal, *, observations=()):
+def scoping_handoff(journal, *, observations=(), notice=None):
     """Derive the next initial handoff attempt from committed exchanges, including on restart."""
     by_id = {obs.observation_id: obs for obs in observations}
     seen = set()
@@ -105,8 +106,17 @@ def scoping_handoff(journal, *, observations=()):
                     seen.add(ref)
     if pending:
         return pending
-    if idle >= STALL_ROUNDS:
+    if idle >= STALL_ROUNDS + SCOPING_CORRECTIONS:
         return "SCOPING_STALLED", 1
+    if idle >= STALL_ROUNDS and notice is not None:
+        notice.update(
+            reason_code="SCOPING_STALLED", idle_rounds=idle,
+            remaining_corrections=STALL_ROUNDS + SCOPING_CORRECTIONS - idle,
+            guidance="No new observations or topology changes in recent turns. "
+                     "Continue authorized exploration, record supported structure, "
+                     "or hand off with relevant topology references. Do not invent links. "
+                     "An empty list is allowed only during a required handoff.",
+        )
     return None
 
 
@@ -204,11 +214,11 @@ def _voluntary_handoff(calls):
     return True
 
 
-def _handoff_offer(tx, case_id, owner):
+def _handoff_offer(tx, case_id, owner, *, notice=None):
     if owner != SCOPING or tx.handoff_count(case_id):
         return None
     journal = tx.diagnosis_events(case_id)
-    pending = scoping_handoff(journal, observations=tx.observations(case_id))
+    pending = scoping_handoff(journal, observations=tx.observations(case_id), notice=notice)
     if pending:
         reason, attempt = pending
     else:
@@ -273,7 +283,8 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             return
         definition = roles.get(row["capability"])
         initial = actor == owner == SCOPING and not tx.handoff_count(case_id)
-        handoff = _handoff_offer(tx, case_id, owner) if initial else None
+        notice = {}
+        handoff = _handoff_offer(tx, case_id, owner, notice=notice) if initial else None
         if handoff and handoff["attempt"] > HANDOFF_ATTEMPTS:
             terminate(tx, case_id, actor, "HANDOFF_ATTEMPTS_EXHAUSTED")
             return
@@ -327,6 +338,8 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             hidden.update(("handoff", "save_diagnosis", "finish"))
         elif "save_diagnosis" not in tools:
             hidden.add("finish")
+        if notice and not handoff:
+            context["stall_feedback"] = notice
         if handoff:
             context.pop("investigation_feedback", None)
             context["handoff"] = {
@@ -355,9 +368,18 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             menu = [item for item in menu if item["function"]["name"] not in hidden]
             menu.extend(t[0] for name, t in tools.items() if name not in hidden)
         async with asyncio.timeout(limits["deadline"] - time()):
-            message, finish, tokens, confirmed, materials = await invoke(
-                definition, context, menu, limits["token_bound"],
-            )
+            try:
+                reply = await invoke(definition, context, menu, limits["token_bound"])
+            except ModelCallFailed as exc:
+                if exc.stage != "BEFORE_DISPATCH" or exc.code != "LLM_INPUT_LIMIT":
+                    raise
+                with store.transaction(write=False) as tx:
+                    folded = fold_for_capacity(tx, case_id, actor, context, project)
+                if folded is None:
+                    raise
+                context = folded
+                reply = await invoke(definition, context, menu, limits["token_bound"])
+            message, finish, tokens, confirmed, materials = reply
         calls = native_actions(message, finish)
         message = {**message, "tool_calls": calls}
     except asyncio.CancelledError:

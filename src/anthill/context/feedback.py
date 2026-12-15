@@ -101,12 +101,6 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             return "record_claims"
         if name == "propose_hypotheses":
             return "record_hypotheses"
-        if name in OBSERVATION_READ_ACTIONS:
-            return "read_observation"
-        if name in OBSERVATION_SEARCH_ACTIONS:
-            return "search_observations"
-        if name == "recall_context":
-            return "recall_context"
         return name
 
     def since(name, args, result):
@@ -144,9 +138,8 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                 args.pop("purpose", None)
                 if args.pop("refresh_reason", None):
                     args["refresh_reason"] = True
-                for key in ("hypothesis_refs", "evidence_refs"):
-                    if args.get(key) == []:
-                        args.pop(key)
+                if args.get("hypothesis_refs") == []:
+                    args.pop("hypothesis_refs")
             if name in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS:
                 try:
                     model = ReadObservation if name in OBSERVATION_READ_ACTIONS else SearchObservations
@@ -157,10 +150,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             elif name in {"recall_context", "query_topology"}:
                 args = {k: v for k, v in args.items() if v is not None}
             if name == "finish":
-                args.pop("content", None)
                 args.pop("note", None)  # FINISH selects immutable Results.
-                if "results" in args and "references" not in args:
-                    args["references"] = args.pop("results")
             if name in ACTIONS:
                 for field in ("references", "targets"):
                     if isinstance(args.get(field), list):
