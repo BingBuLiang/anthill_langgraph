@@ -3,7 +3,7 @@
 from functools import partial
 from time import time
 
-from anthill.case.records import CaseStatus, UserTaskConstraints
+from anthill.case.records import CaseRecord, CaseStatus, UserTaskConstraints
 from anthill.context.topology import topology_snapshot
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.budget import CASE_MODEL_CALL_LIMIT, BudgetResource, diagnosis_budget
@@ -12,8 +12,25 @@ from anthill.host.executor import runtime_hooks, validate_runtime_input
 from anthill.host.loop import recover_terminal, run_case
 from anthill.host.policy import ReadPermissionPolicy, default_read_policy, resolve_policy
 from anthill.host.results import admit_finish
-from anthill.infrastructure.storage.diagnosis import persist_initial
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.network.inventory import AttestedInventory
 from anthill.reasoning.tools import recover_cognition
+
+
+def persist_initial(
+    store: SQLiteDomainStore,
+    case: CaseRecord,
+    inventory: AttestedInventory,
+    events: list[dict],
+    *, initialize=None,
+) -> None:
+    with store.transaction() as tx:
+        tx.create(case)
+        tx.append_inventory(case.case_id, inventory)
+        for event in events:
+            tx.record(case.case_id, **event)
+        if initialize is not None:
+            initialize(tx)
 
 
 async def run_diagnosis(

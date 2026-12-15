@@ -1,31 +1,3 @@
-// Current Runtime writes generic topology objects and separates SAVE from FINISH.
-function runtimeTopology(){
-  const nodes=group('node'),edges=group('edge')
-  const locations=past.find(e=>e.final)?.final.results.flatMap(row=>row.locations)||[]
-  const targets=group('hyp').flatMap(c=>c.value.fault_targets)
-  const commands=cur.read?[cur.read]:(cur.attempts||[cur.tool]).filter(t=>t?.name==='read_cli').map(t=>[t.args.device,t.args.command])
-  const active=commands.map(a=>a[0])
-  const coords=new Map(nodes.map((c,i)=>[c.value.id,[i%2?370:105,45+Math.floor(i/2)*111]]))
-  const segments=edges.map(c=>{
-    const from=coords.get(c.value.source),to=coords.get(c.value.target)
-    if(!from||!to)return ''
-    return `<path data-key="${esc(c.key)}" d="M${from.join(' ')} L${to.join(' ')}" stroke="${ink(c)}" stroke-width="3" stroke-dasharray="${c.op==='remove'?'5 4':'none'}"><title>${esc(label(c))}</title></path>`
-  })
-  const boxes=nodes.map(c=>{
-    const id=c.value.id,[x,y]=coords.get(id)
-    const hit=locations.some(a=>[a.device,a.device+':'+a.object].includes(id))
-    const fill=hit?'#ffced4':targets.includes(id)?'#ffedc6':'#f3f8fa'
-    return `<g data-key="${esc(c.key)}"><title>${esc(id)}</title>
-      <rect x="${x-98}" y="${y-25}" width="196" height="50" rx="7" fill="${fill}" stroke="${ink(c)}" stroke-width="2" stroke-dasharray="${c.op==='remove'?'5 4':'none'}"/>
-      <text x="${x}" y="${y-3}" text-anchor="middle">${esc(short(id))}</text>
-      <text x="${x}" y="${y+14}" text-anchor="middle" style="fill:${active.includes(id)?colors[cur.agent]:'#61748b'}">${esc(active.includes(id)?cur.agent+' · '+c.value.type:short(c.value.type))}</text></g>`
-  })
-  return '<p><b class="add">新增</b>　<b class="edit">修订</b>　虚线撤回　浅黄假设目标　粉色最终定位</p>'+
-    commands.map(([device,cmd])=>'<p>'+badge(cur.agent)+' '+(cur.read?cur.physical?'网络读取':'无新增物理读取':'提议')+' · '+esc(device)+' '+esc(cmd)+'</p>').join('')+
-    locations.map(a=>'<p class="bad">'+esc(a.device+' · '+a.object+' · '+a.fault_kind)+'</p>').join('')+
-    (nodes.length?'<svg viewBox="0 0 476 '+Math.ceil(nodes.length/2)*111+'">'+segments.join('')+boxes.join('')+'</svg>':empty('尚无已写入的拓扑对象'))+
-    edges.map(c=>'<div>'+jump(c.step)+keyButton(c)+'</div>').join('')
-}
 function mailCard(e){
   const receipt=past.find(a=>a.receipts?.includes(e.step))
   const request=past.find(a=>a.mail?.message_id===e.mail.request_id)

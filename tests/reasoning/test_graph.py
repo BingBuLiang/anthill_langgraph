@@ -220,7 +220,7 @@ assert EpistemicState.from_events('a',[dict(kind='cognition_committed',payload=c
 
 
 def test_projection_preserves_older_counterarguments_and_separate_producers(s):
-    from anthill.infrastructure.diagnosis_graph_export import cognition_view
+    from anthill.reasoning.export import cognition_view
 
     a = write(s, 1, claims=[C], relations=[edge("E1", "local:c", "REFUTES", "observed")])
     target = a.claims[0].ref + "@1"

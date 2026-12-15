@@ -1107,7 +1107,7 @@ async def test_t37_direct_failures_and_cancellations_only_then_reject_done_after
         failures = [e for e in journal if e["kind"] == "agent_failed"]
         expected = "PROVIDER_ERROR" if crash == "after_commit" else "PROVIDER_INTERRUPTED"
         assert failures == [{"kind": "agent_failed", "actor": "worker", "reason_code": expected}]
-        trace = export_agent_trajectory(store.path.parent, CASE, journal).with_suffix(".json")
+        trace = export_agent_trajectory(store.path.parent, CASE, journal, db_path=store.path)
         [step] = [e for e in json.loads(trace.read_text())["events"] if e["kind"] == "agent_failed"]
         assert step["role"] == "worker" and expected in step["detail"]
         assert len({event["request_id"] for _, event in notices}) == 4

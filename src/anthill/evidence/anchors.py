@@ -1,13 +1,18 @@
 """Exact byte-window checks for archive reads and history replay."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
+from typing import TYPE_CHECKING
 
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
-from anthill.evidence.pool import EvidenceSpan
 from anthill.evidence.read_reuse import observation_fresh
+
+if TYPE_CHECKING:
+    from anthill.evidence.pool import EvidenceSpan
 
 
 @dataclass(frozen=True, slots=True)

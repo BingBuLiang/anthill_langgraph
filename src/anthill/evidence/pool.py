@@ -8,6 +8,7 @@ from pydantic import Field, model_validator
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.observations import OutputStream, RawOutputRef
+from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 
 
 class EvidenceSpan(StrictModel):
@@ -33,7 +34,8 @@ class EvidenceSpan(StrictModel):
 
     @model_validator(mode="after")
     def check_span(self) -> Self:
-        if self.end_byte <= self.start_byte:
+        # Each anchor represents one verifiable archive window.
+        if not 0 < self.end_byte - self.start_byte <= MAX_WINDOW_BYTES:
             raise ValueError("invalid evidence span byte range")
         return self
 
@@ -49,7 +51,7 @@ def register_span(
         or source.case_id != case_id
         or raw not in source.raw_output_refs
         or raw.stream != "stdout"
-        or not data
+        or not 0 < len(data) <= MAX_WINDOW_BYTES
         or start < 0
         or start + len(data) > raw.captured_bytes
     ):

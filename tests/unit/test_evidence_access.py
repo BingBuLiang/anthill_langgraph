@@ -191,18 +191,17 @@ async def test_search_overlap_cursor_and_actual_read_budget(tmp_path):
         assert not tx.spans(CASE) and not material_delivered(tx, CASE, actor)
 
 
-async def test_span_retention_limit_never_grants_a_new_pin(tmp_path):
+async def test_many_windows_are_durable_but_do_not_grant_delivery(tmp_path):
     store = SQLiteDomainStore(tmp_path / "capacity.db")
     record, call, _, actor, _ = archive_case(store)
     record(data=b"a" * 12)
-    for i in range(8):
-        assert (await call(byte_range=[i, i + 1]))["result"]["material_ref"].startswith("E")
-    full = (await call(byte_range=[8, 9]))["result"]
-    assert full["status"] == "SPAN_RETENTION_LIMIT" and "material_ref" not in full and "text" not in full
+    for i in range(12):
+        assert (await call(byte_range=[i, i + 1]))["result"]["material_ref"] == f"E{i+1}"
     with store.transaction(write=False) as tx:
-        assert len(tx.spans(CASE)) == 8 and not material_delivered(tx, CASE, actor)
+        assert len(tx.observation_spans(CASE, "O1")) == 12
+        assert not material_delivered(tx, CASE, actor)
         ledger = tx.budget(CASE)[1]
-        assert ledger.used[Budget.MODEL_RAW_BYTES] == 8 and not ledger.reservations
+        assert ledger.used[Budget.MODEL_RAW_BYTES] == 12 and not ledger.reservations
 
 
 async def test_implicit_read_advances_only_after_confirmed_delivery(tmp_path):
@@ -220,3 +219,28 @@ async def test_implicit_read_advances_only_after_confirmed_delivery(tmp_path):
     done = (await call(presented=context()))["result"]
     assert done["status"] == "ALL_OBSERVATION_TEXT_DELIVERED"
     assert not {"text", "material_ref", "continuation"} & done.keys()
+
+
+def test_span_storage_preserves_limits_per_window_and_case(tmp_path):
+    from anthill.contracts.errors import ContractViolation
+    from anthill.evidence.pool import register_span
+    from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
+
+    store = SQLiteDomainStore(tmp_path / "anchors.db")
+    record, *_ = archive_case(store)
+    data = b"x" * (MAX_WINDOW_BYTES * 9)
+    raw, = record(data=data).raw_output_refs
+    with store.transaction() as tx:
+        for start in range(0, len(data), MAX_WINDOW_BYTES):
+            span = register_span(tx, CASE, "O1", raw, start, data[start:start + MAX_WINDOW_BYTES])
+        assert tx.retain_span(CASE, span) == (span, False)
+        with pytest.raises(ContractViolation, match="SPAN_CONTENT_CONFLICT"):
+            tx.retain_span(CASE, span.model_copy(update={"slice_digest": "f" * 64}))
+        with pytest.raises(ContractViolation, match="EVIDENCE_SPAN_INVALID"):
+            tx.retain_span("foreign", span)
+        with pytest.raises(ContractViolation, match="EVIDENCE_SPAN_INVALID"):
+            register_span(tx, CASE, "O1", raw, 0, data[:MAX_WINDOW_BYTES + 1])
+        with pytest.raises(ContractViolation, match="EVIDENCE_SPAN_INVALID"):
+            register_span(tx, CASE, "O1", raw, len(data), b"x")
+    with store.transaction(write=False) as tx:
+        assert len(tx.observation_spans(CASE, "O1")) == 9

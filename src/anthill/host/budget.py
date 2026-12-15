@@ -254,6 +254,21 @@ class BudgetLedger:
         self.reservations.pop(key)
         self.released.add(key)
 
+    def validate_successor(self, updated: "BudgetLedger") -> None:
+        if (
+            self.limits != updated.limits
+            or any(updated.planned.get(key) != amounts for key, amounts in self.planned.items())
+            or any(updated.completed.get(key) != amounts for key, amounts in self.completed.items())
+            or not self.released <= updated.released
+        ):
+            raise ContractViolation("budget limits and existing ledger entries are immutable")
+        used = dict(self.used)
+        for key in updated.completed.keys() - self.completed.keys():
+            for resource, amount in updated.completed[key].items():
+                used[resource] = used.get(resource, 0) + amount
+        if any(used.get(resource, 0) != updated.used.get(resource, 0) for resource in BudgetResource):
+            raise ContractViolation("budget usage must match new settlements")
+
 
 ACCESS_LIMITS = {
     BudgetResource.EVIDENCE_ACCESS: None,

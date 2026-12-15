@@ -12,6 +12,7 @@ from sqlite3 import Error as SQLiteError
 from uuid import uuid4
 
 from anthill.contracts.errors import DomainError
+from anthill.entrypoints.application import recover_diagnosis_trace
 from anthill.entrypoints.input import (
     ScenarioInput,
     StartDiagnosisCommand,
@@ -20,7 +21,6 @@ from anthill.entrypoints.input import (
     scenario_gaps,
 )
 from anthill.infrastructure.agent_trajectory import export_agent_trajectory
-from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
@@ -64,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     recovery.add_argument(
         "--export-graphs", action="store_true",
-        help="Render cognition and execution graphs from the persisted terminal checkpoint",
+        help="Export cognition and execution JSON from the persisted terminal checkpoint",
     )
     resume.add_argument("--graph-dir", type=Path, help="Output directory for --export-graphs")
     return parser
@@ -131,8 +131,8 @@ def _export_graphs(args: argparse.Namespace, case_id: str) -> bool:
         with store.transaction(write=False) as tx:
             events = tx.diagnosis_events(case_id)
         errors = export_graphs(args.state_db, case_id, directory)
-        export_agent_trajectory(directory, case_id, events)
-    except OSError as exc:
+        export_agent_trajectory(directory, case_id, events, db_path=args.state_db)
+    except (OSError, DomainError) as exc:
         print(f"anthill: graph export: {exc}", file=sys.stderr)
         return False
     for name, error in errors.items():

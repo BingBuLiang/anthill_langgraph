@@ -1,0 +1,130 @@
+Anthill Infrastructure 精简与职责收敛报告 · 2026-12-16
+
+一  范围与基线
+
+开始于 feat/repair，HEAD 为 ceb3bc97，已有 Host 等未提交修改。采用独立索引为实际生产源码、
+脚本、测试及 README、run.md 建立本地快照 1ca2f10a47a5ae972f8b8cefa2d6867ef53cfdb7，
+分支 codex/infra-base-anthill-infra-1797355898325。另保存工作区状态和原始差异。
+运行期间分支更新至 624ae1f8，核对其 src、scripts、tests 与上述快照一致。
+未改写历史实验、旧数据库、历史 SVG、原始压缩包或研究档案。本轮未在当前分支提交改动。
+
+二  原 Infrastructure 全部文件裁决
+
+原文件 | 行数变化 | 裁决及保留理由、最终位置
+diagnosis_graph_svg.py | 528 → 0 | 删除布局、图例、配色、形状、标签及两套 SVG 渲染。
+diagnosis_graph_export.py | 132 → 60 | 保留只读终态加载、目录锁与 JSON 写入。删除多视图循环、双格式及无读取方 Manifest。cognition_view 归 reasoning/export.py，保留版本、关系类型、解释及引用回执。
+topology_export.py | 28 → 22 | 保留 Case 校验和正式 Pool 完整序列化。删除 SVG 及双路径返回，仅返回 JSON 路径。
+agent_trajectory.py | 90 → 50 | 删除 XML、坐标和绘图。保留真实执行事件筛选、原序号、视图序号、角色、事件、详情和时间，返回 JSON 路径。
+storage/sqlite_store.py | 877 → 836 | 保留 WAL、锁、事务、保存点、CAS、持久化与执行身份。移出预算规则，删除 Span 总量上限和重复版本查询，精简归档说明。
+storage/sqlite_schema.py | 138 → 138 | 保留 v28、主外键和唯一约束。未发现可安全删除的表、列或索引，未迁移旧库。
+storage/diagnosis.py | 21 → 0 | persist_initial 合入 host/runtime.py，Case、Inventory、初始化事件与运行状态共用同一写事务。
+agent_backends/structured_openai.py | 315 → 294 | 保留 Native Function Calling、任务解释、历史协议转换、Thinking、容量、Wire、Token、失败审计与 max_retries=0。移除调试写入和私有解析依赖。
+agent_backends/model_debug.py | 184 → 0 | 删除无生产启用方的 LocalModelDebugArchive 及专属限额、结构裁剪和参数。正式脱敏归 experiments/model_audit.py。
+diagnosis_trace.py | 161 → 168 | 保留来源身份、模型调用、终态和历史快照。与图导出共用 terminal_sequence 校验。合并观察记录、Span、保存结果和待处理请求的重复查询。呈现移到 entrypoints/application.py。
+export_files.py | 20 → 29 | 保留 UTF-8 序列化、临时文件清理与原子替换。新增三个出口共用的 export_target，拒绝状态库本身、符号链接及硬链接别名。
+
+同步移除 topology/visualization.py。trace_replay/templates 下删除两套拓扑布局、论证图和消息时序绘制及专属样式。
+保留数据索引、事件、引用、历史版本与文本回放。CLI、CTBench、README 和 .env.example 已同步。未引入绘图库。
+
+三  代码规模
+
+以物理行计，包含注释与空行。快照和临时索引的差异按 git diff --cached --no-renames --numstat 统计，纳入新增文件。
+范围                                  原有     当前     增加     删除     净变化
+Infrastructure Python（11 → 8 文件）   2494     1597       97      994      -897
+src 与 scripts 的 Python              19375    18567      267     1075      -808
+生产 Python、JS、CSS                  20320    19398      272     1194      -922
+tests 的 Python                       19522    19481      215      256       -41
+未变化的 HTML、MJS、配置与文档不计入代码表，全仓生产净变化仍为 -922。
+
+可视化删除单独可核的范围为两个专用文件 542 行、轨迹 _svg 函数体及定义 37 行、
+回放模板与样式删除 119 行，共 698 行。回放内含被改写的索引及说明，其他混合文件中的 SVG 分支未单列。
+以下迁移量按源和目标文件配对，用 SequenceMatcher(autojunk=False) 比较去首尾空白的行，
+将预算 current. 与 self. 视为同一接收者，取至少三行且有非空内容的连续块，只统计同时命中 Git 删除和新增的行。
+图序列化 29，初始化 14，预算 14，严格 JSON 19，SDK 脱敏 11，历史呈现 11，合计约 98 行。
+剔除等量迁移后估计删除或替换 1,096 行，新增或改写 174 行，净减 922 行。
+扣掉整体删除的两个绘图模块、旧 Debug 和初始化模块共 747 行，其余文件含新增文件合计净减 175 行。
+迁移时重写的部分按替换计，以上各分类有交叉，不累加。不能从文本差异精确推断纯逻辑删除量。
+
+四  正式输出与职责
+
+• cognition_graph.json 保存终态 E-C-H、原始 Relation 和版本、可定位证据、任务范围、HVA 报告与正式诊断。
+  读取时核验终态及 FINISH 摘要，拓扑引用以正式 citation_basis 版本匹配，避免丢弃有效结构来源。
+• topology_pool.json 由 CTBench --topology-show 启用，保留节点、边、属性、来源、支持、依据及撤回状态。
+• multi_agent_trace.json 是按已记录顺序筛选的执行事件。source_sequence 对应原日志，sequence 为筛选后序号。
+• CTBench 的 state.sqlite3 保存权威事务与 diagnosis_events。public_question.json 为公开输入，
+  <运行目录名>.json 包含 CaseRunResult 和 diagnosis_trace。resume --diagnosis 输出历史快照及呈现结果。
+• 启用 --archive-sdk 后 sdk/NNNN-request.json 和 sdk/NNNN-response.json 记录私有脱敏样本、原始摘要、
+  长度和请求组成或 HTTP 状态。模型事件保留请求绑定与用量。可选 trace_replay.html 保留无 SVG 的历史查询。
+• resume --export-graphs 输出认知和轨迹 JSON。旧 cognition_graph.svg、topology_pool.svg、
+  multi_agent_trace.svg 与 diagnosis_graph_exports.json 停止生成。调用方原本直接检查返回错误，
+  当前由错误映射、标准错误及 CLI 退出状态报告导出情况。失败保留上次成功的文件，读取方应核对 Case ID 与本次返回状态。
+
+五  关键边界
+
+1. 删除同一 Observation 最多八个 Span 及累计 8 × 8192 字节上限，并去掉对应反馈。实测 12 个独立窗口，
+   以及同一观测 9 个各 8192 字节的完整窗口。MAX_WINDOW_BYTES 在 evidence/raw_outputs.py。
+   Evidence Tools 限制单次读取，evidence/pool.py 对当前单窗口锚点保留同一范围约束。Context 不参与持久化配额。
+   注册核对归档和切片，事务核对 Case 内 Observation、流、摘要与范围，重复 ID 幂等，冲突拒绝。
+2. read_raw_output 和 search_raw_output 仍由 Evidence Tools 和 Search 使用。保留授权门面，
+   authorized_raw_ref 从已提交状态解析，host/policy.authorize_raw_stream 判权，Evidence 读取和搜索。
+   入库检查归档属性，消费时验证摘要。无归档根的测试装配不取得授权。orphan_raw_digests 只读，不回收文件。
+3. BudgetLedger.validate_successor 由 SQLite 在原 CAS 写事务内调用，保护额度、历史和结算。
+   保留 Case 内短 ID、指纹去重、执行身份和不可变事件。complete 复核结果所属主体，finish_digest 严格解析选择。
+4. contracts/base.strict_json 统一拒绝重复键、非法常量及溢出非有限值。Host 保留原错误反馈，
+   Backend 在任务解释与实际 SDK Wire 复用。agents/scoping/merge.py 仍调用 invoke_proposal。
+5. 无 CLI 或实际装配传入 local_debug_dir。历史脚本读取既有私有交互档案，保留历史只读用途。
+   SDK HTTP 样本与调试结构的语义不同。当前用真实交互历史、Trace 和 SDK 审计满足生产需求。
+   正式审计覆盖 API Key、Authorization、Password、Token、SNMP Community 与私钥。
+   SDK 目录 0700，文件 0600，独占创建并拒绝目录链接替换。保留 Provider 与 Context 上界，
+   未将旧结构摘要的容量上限套到正式 SDK 样本，SDK 样本需按敏感材料保管。
+6. Infrastructure 无 Presentation 导入。entrypoints/application.recover_diagnosis_trace 只读快照后呈现，
+   不重跑 Agent 或结案准入。生成失败保留已提交结果。runtime_source_identity 保留 commit、dirty、
+   package_sha256 和环境可复现性标志。
+
+六  离线验收
+
+各批测试有交集，不累加。全量使用 python -m pytest -q --tb=short。
+Batch 0  基线 1,130 通过，27 失败，21 跳过，0 收集错误。
+Batch 1  导出、E-C-H、独立评价、通信与 CTBench 共 128 通过。
+Batch 2  SQLite、原文、Span、结果和恢复共 169 通过，3 跳过，4 个既有可见性断言失败。
+Batch 3 与 4  解析、Provider、历史、Scoping、SDK 脱敏和 CTBench 联合回归 82 通过。
+Batch 5  Trace、历史、独立评价和恢复共 91 通过，4 跳过，1 个既有 Scoping 问题投影断言失败。
+Batch 6  最终专项 191 通过，含初始化异常回滚、异常 FINISH 防覆盖、SDK 目录替换、证据和导出。
+         全量 Python 1,120 通过，27 失败，21 跳过，0 收集错误。按 FAILED 节点排序比较，基线与当前差集为空。
+         node --test scripts/qoder_cn_probe.test.mjs 另有 3 通过，0 失败，0 跳过。
+         变更 Python 的 Ruff F、生产导入排序、回放 JS 的 node --check 及代码 git diff --check 通过。
+测试实例净减 10，涉及退役绘图与本地 Debug 专用测试和新增有效测试。未新增 skip 或 xfail。
+真实 Provider 请求 0，真实网络执行 0，费用 0。未进行线上诊断或浏览器交互验收。
+
+全量未全绿。失败涉及旧提示词、冻结调用与旧引用、空写入、重复操作与可见性反馈、Scoping 输入、
+SCP 驻留、结构断言及旧库回放。历史 v25 数据库仍被 v28 拒绝，需使用原版本查看。
+未为通过基线失败改变 Context 或诊断策略。相同失败集合不能证明这些路径内部完全无回归。
+以下是完整未通过节点。
+
+FAILED tests/diagnosis/test_agent_roles.py::test_role_prompt_is_methodology_not_host_contract[diagnosis.scoping]
+FAILED tests/diagnosis/test_agent_roles.py::test_role_prompt_is_methodology_not_host_contract[diagnosis.verifier]
+FAILED tests/diagnosis/test_agent_roles.py::test_diagnosis_prompt_separates_grounded_locations_from_task_output
+FAILED tests/diagnosis/test_agent_roles.py::test_scoping_prompt_requires_direct_evidence_without_q1_specific_example
+FAILED tests/integration/test_function_calling_convergence.py::test_q1_frozen_dispatch[False-77-3524]
+FAILED tests/integration/test_function_calling_convergence.py::test_q1_frozen_dispatch[False-79-3494]
+FAILED tests/integration/test_function_calling_convergence.py::test_q1_frozen_dispatch[False-80-3494]
+FAILED tests/integration/test_function_calling_convergence.py::test_q1_frozen_dispatch[True-77-3524]
+FAILED tests/integration/test_function_calling_convergence.py::test_q1_frozen_dispatch[True-79-3494]
+FAILED tests/integration/test_function_calling_convergence.py::test_q1_frozen_dispatch[True-80-3494]
+FAILED tests/integration/test_function_calling_convergence.py::test_empty_write_does_not_renew_quiescence[True]
+FAILED tests/integration/test_function_calling_convergence.py::test_empty_write_does_not_renew_quiescence[False]
+FAILED tests/integration/test_k5_b_prompt_wire.py::test_exact_scope_prompt_and_independent_action_order
+FAILED tests/integration/test_realignment_p4b_execution.py::test_observe_and_recovery_batch_keeps_tools_available[order0]
+FAILED tests/integration/test_realignment_p4b_execution.py::test_observe_and_recovery_batch_keeps_tools_available[order1]
+FAILED tests/integration/test_realignment_p4b_execution.py::test_observe_and_recovery_batch_keeps_tools_available[order2]
+FAILED tests/integration/test_realignment_p4b_execution.py::test_observe_and_recovery_batch_keeps_tools_available[order3]
+FAILED tests/integration/test_repetition_feedback.py::test_recorded_q1_action_replays_three_times[restore_evidence]
+FAILED tests/integration/test_repetition_feedback.py::test_real_model_input_warns_after_two_without_blocking
+FAILED tests/integration/test_repetition_feedback.py::test_no_progress_read_batches_in_native_model_input[diagnosis.scoping]
+FAILED tests/integration/test_repetition_feedback.py::test_no_progress_read_batches_in_native_model_input[diagnosis.general]
+FAILED tests/integration/test_runtime_case_entry.py::test_only_scoping_receives_ordered_symptoms_as_task
+FAILED tests/integration/test_scp_default_retain.py::test_scp_keeps_authorized_capture_without_recharging_and_drops_revocation
+FAILED tests/integration/test_structural_assertions_k4.py::test_invalidated_source_filters_whole_group_and_exact_delivery
+FAILED tests/integration/test_trace_replay.py::RuntimeReplayTest::test_current_complete
+FAILED tests/integration/test_trace_replay.py::RuntimeReplayTest::test_current_stopped_with_saved_candidate
+FAILED tests/integration/test_trace_replay.py::RequestArchiveTest::test_sdk_request_and_provider_usage_match_original_records

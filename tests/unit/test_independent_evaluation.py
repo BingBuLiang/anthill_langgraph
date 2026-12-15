@@ -632,7 +632,7 @@ def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
 def test_t48_host_commit_delivery_and_replay(authority):
     from anthill.reasoning.tools import commit_cognition
     from anthill.evidence.sources import evidence_source
-    from anthill.infrastructure.diagnosis_graph_export import cognition_view
+    from anthill.reasoning.export import cognition_view
     from anthill.reasoning.graph import EpistemicState
     from anthill.reasoning.proposals import RecordClaims
 
@@ -668,7 +668,9 @@ def test_t48_host_commit_delivery_and_replay(authority):
             and edge.source.version == evidence
         )
         view = cognition_view(graph, lambda ref, field: edge.source.version)
-        assert view["relations"][0]["ref"] == edge.ref
+        assert view["relations"] == [{"ref": edge.ref, **edge.model_dump(mode="json")}]
+        assert all(node["version_ref"] == f"{node['ref']}@{node['version']}"
+                   for node in view["nodes"] if node["kind"] != "evidence")
         assert {r["kind"] for r in view["nodes"]} == {"claim", "hypothesis", "evidence"}
 
 
@@ -776,6 +778,8 @@ def test_one_mechanism_two_explicit_symptoms_and_export(authority, tmp_path):
     assert export_graphs(store.path, CASE, tmp_path) == {}
     exported = json.loads((tmp_path / "cognition_graph.json").read_text())
     assert exported["diagnosis_result"] == result.model_dump(mode="json")
+    assert exported["verification_reports"]
+    assert not list(tmp_path.glob("*.svg"))
     assert exported["cognition_graph"]["nodes"][0]["version_ref"] == TARGET
 
 
@@ -1140,6 +1144,9 @@ def test_unrelated_span_does_not_change_saved_result_or_historical_export(author
 
     monkeypatch.setattr(presentation, "render_diagnosis_result", fail_render)
     rendered = application.finalize_diagnosis(store, CASE)
+    recovered = application.recover_diagnosis_trace(store, CASE)
+    assert recovered["presentation_error"] == "unrenderable"
+    assert recovered["diagnosis_result"] == result.model_dump(mode="json")
     assert rendered.presentation_error == "unrenderable"
     assert rendered.diagnosis_result == result
     with store.transaction(write=False) as tx:

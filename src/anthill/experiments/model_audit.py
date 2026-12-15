@@ -2,17 +2,27 @@
 
 import json
 import os
+import re
+import stat
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
-from anthill.infrastructure.agent_backends.model_debug import (
-    PRIVATE_KEY_BLOCK,
-    SECRET_ASSIGNMENT,
-    SECRET_KEY_FIELD,
-    SECRET_TOKEN,
+from anthill.contracts.base import strict_json
+
+SECRET_KEY_FIELD = re.compile(
+    r"^(?:(?:proxy-)?authorization|api[-_ ]?key|(?:access[-_ ]?)?token|"
+    r"secret|password|passwd|cookie|set-cookie|client[-_ ]?secret|"
+    r"private[-_ ]?key|(?:snmp[-_ ]?)?community)$", re.I,
 )
+SECRET_ASSIGNMENT = re.compile(
+    r"(?i)(?:\b(?:password|passwd|cipher|secret|community|authentication-key|"
+    r"api[-_ ]?key|(?:access[-_ ]?)?token|authorization)\b\s*(?:[:=]\s*|\s+))[^\r\n]+"
+)
+SECRET_TOKEN = re.compile(r"(?i)\b(?:sk-[a-z0-9_-]{12,}|bearer\s+[a-z0-9._~-]{12,})")
+PRIVATE_KEY_BLOCK = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----", re.S)
+
 
 def _json_bytes(value) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
@@ -56,9 +66,9 @@ class ModelSDKArchive:
             return value
         if value.lstrip().startswith(("{", "[")):
             try:
-                nested = json.loads(value)
+                nested = strict_json(value)
             except ValueError:
-                pass
+                return "<redacted>"
             else:
                 return _json_bytes(self._redact(nested)).decode()
         if self.secret:
@@ -69,7 +79,7 @@ class ModelSDKArchive:
     def _save(self, number: int, stage: str, raw: bytes, **extra) -> None:
         record = {"body_bytes": len(raw), "body_sha256": sha256(raw).hexdigest(), **extra}
         try:
-            parsed = json.loads(raw)
+            parsed = strict_json(raw)
             if stage == "request":
                 record["components"] = _request_sizes(parsed)
             record["body"] = self._redact(parsed)
@@ -83,9 +93,15 @@ class ModelSDKArchive:
         with open(self.directory / f"{number:04d}-{stage}.json", "xb", opener=self._open_private) as output:
             output.write(data + b"\n")
 
-    @staticmethod
-    def _open_private(path, flags):
-        return os.open(path, flags, 0o600)
+    def _open_private(self, path, flags):
+        directory = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            metadata = os.fstat(directory)
+            if metadata.st_uid != os.getuid() or stat.S_IMODE(metadata.st_mode) != 0o700:
+                raise OSError("Unsafe SDK audit directory")
+            return os.open(Path(path).name, flags | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        finally:
+            os.close(directory)
 
     async def on_request(self, request) -> None:
         self.count += 1

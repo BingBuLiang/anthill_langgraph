@@ -18,7 +18,7 @@ from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.evidence.pool import EvidenceSpan
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.policy import HostPolicy
-from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
+from anthill.entrypoints.application import recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 from anthill.reasoning.graph import EpistemicState

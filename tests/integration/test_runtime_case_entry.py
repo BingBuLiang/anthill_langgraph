@@ -53,7 +53,6 @@ def _run(monkeypatch, tmp_path, capsys, *, interruption=None, conclude=False, qu
         "OPENAI_API_KEY": "unused-offline-key",
         "OPENAI_BASE_URL": "https://offline.invalid/v1",
         "ANTHILL_MODEL_CONTEXT_TOKENS": "8192",
-        "ANTHILL_LOCAL_MODEL_DEBUG": "0",
     }.items():
         monkeypatch.setenv(key, value)
 
@@ -182,7 +181,7 @@ def _run(monkeypatch, tmp_path, capsys, *, interruption=None, conclude=False, qu
 def test_created_checkpoint_replays_without_provider(tmp_path, capsys):
     from anthill.case.records import CaseRecord, TaskContract
     from anthill.entrypoints.interpretation import draft_interpretation
-    from anthill.infrastructure.storage.diagnosis import persist_initial
+    from anthill.host.runtime import persist_initial
     from anthill.network.environment import deployment_inventory
 
     path = tmp_path / "state.db"
@@ -373,3 +372,27 @@ async def test_active_recovery_rechecks_execution_boundaries(tmp_path, change, c
     with store.transaction(write=False) as tx:
         assert tx.get(CASE).status == CaseStatus.RUNNING
         assert not tx.diagnosis_events(CASE)
+
+
+def test_failed_runtime_initialization_rolls_back_all_authorities(tmp_path):
+    from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+    from anthill.host.runtime import persist_initial
+    from anthill.network.environment import deployment_inventory
+
+    store = SQLiteDomainStore(tmp_path / "state.db")
+    task = TaskContract(question="why?", goal=DiagnosisGoal.single_symptom("why?"),
+                        readable_devices={"EXAMPLE"})
+    case = CaseRecord(case_id=CASE, task=task)
+    inventory = deployment_inventory(OfflineNetwork())
+
+    def fail(tx):
+        assert tx.get(CASE) == case and tx.inventories(CASE) == (inventory,)
+        assert tx.diagnosis_events(CASE)[0]["kind"] == "initialized"
+        raise RuntimeError("interrupted")
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        persist_initial(store, case, inventory, [{"kind": "initialized"}], initialize=fail)
+    with store.transaction(write=False) as tx:
+        with pytest.raises(KeyError):
+            tx.get(CASE)
+        assert not tx.inventories(CASE) and not tx.diagnosis_events(CASE)

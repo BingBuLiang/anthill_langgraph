@@ -2,7 +2,6 @@
 
 import json
 from pathlib import Path
-from xml.etree.ElementTree import parse
 
 import httpx
 import pytest
@@ -185,14 +184,23 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
         assert attempts == [{"reason_code": "WAIT", "attempt": n} for n in (1, 2, 3)]
     trajectory = json.loads((directory / "multi_agent_trace.json").read_text())
     assert trajectory["events"][-1]["kind"] == "stopped"
+    for row in trajectory["events"]:
+        original = events[row["source_sequence"] - 1]
+        assert (row["kind"], row["role"]) == (original["kind"], original.get("actor", "host"))
+    graph = json.loads((directory / "cognition_graph.json").read_text())
+    assert graph["case_id"] == case_id and graph["diagnosis_result"] is None
+    runtime = next(e["runtime"] for e in events if e["kind"] == "initialized")
+    assert len(runtime["package_sha256"]) == 64
+    assert {"commit", "dirty"} <= runtime.keys()
     assert [event["sequence"] for event in trajectory["events"]] == list(
         range(1, len(trajectory["events"]) + 1)
     )
-    assert parse(directory / "multi_agent_trace.svg").getroot() is not None
+    assert not list(directory.glob("*.svg"))
     assert (directory / "topology_pool.json").is_file()
     replay = (directory / "trace_replay.html").read_text()
     assert "trace_replay=" in output.err
     assert case_id in replay and "HANDOFF_ATTEMPTS_EXHAUSTED" in replay
+    assert "<svg" not in replay
     assert "offline-only-key" not in replay
     audit = summarize(directory)
     assert audit["case_id"] == case_id and audit["budget_stage"] == "execution"

@@ -2,14 +2,14 @@
 
 from collections.abc import Callable
 from hashlib import sha256
-from json import JSONDecodeError, loads
-from math import isfinite
+from json import JSONDecodeError
 from re import fullmatch
 
 from pydantic import BaseModel, TypeAdapter
 from pydantic_core import to_json
 
 from anthill.communication.tools import ACTION_NAMES, communication_action
+from anthill.contracts.base import DuplicateJSONKey, strict_json
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.validation import compact_schema, schema_issue
 
@@ -66,34 +66,7 @@ def tool_calls(message: dict) -> list[dict]:
     return calls
 
 
-def _unique_object(pairs: list[tuple[str, object]]) -> dict:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise tool_failure(
-            "duplicate_json_key",
-            "$",
-            "Use each argument key only once.",
-            stage="TOOL_ARGUMENT_VALIDATION",
-        )
-    return result
-
-
-def _finite_number(value: str) -> float:
-    number = float(value)
-    if not isfinite(number):
-        raise ValueError("non-finite number")
-    return number
-
-
 _MAX_ARGUMENT_BYTES = 65_536
-
-def _parse_arguments(raw: str) -> object:
-    return loads(
-        raw,
-        object_pairs_hook=_unique_object,
-        parse_constant=_finite_number,
-        parse_float=_finite_number,
-    )
 
 
 def require_exposed(names: tuple[str, ...], exposed: set[str]) -> None:
@@ -127,7 +100,12 @@ def tool_arguments(
                 stage="TOOL_ARGUMENT_VALIDATION",
             )
         try:
-            arguments = _parse_arguments(raw)
+            arguments = strict_json(raw)
+        except DuplicateJSONKey:
+            raise tool_failure(
+                "duplicate_json_key", "$", "Use each argument key only once.",
+                stage="TOOL_ARGUMENT_VALIDATION",
+            ) from None
         except JSONDecodeError as exc:
             failure = tool_failure(
                 "json_invalid", "$",

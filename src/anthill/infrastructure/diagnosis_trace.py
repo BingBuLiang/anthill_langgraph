@@ -7,9 +7,9 @@ from subprocess import DEVNULL, SubprocessError, check_output
 
 from pydantic import JsonValue
 
+from anthill.case.records import CaseStatus
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation
-from anthill.entrypoints.presentation import present_case
 from anthill.infrastructure.storage.sqlite_store import (
     DomainTransaction,
     SQLiteDomainStore,
@@ -56,7 +56,6 @@ def runtime_source_identity() -> dict[str, JsonValue]:
     }
 
 
-
 class DiagnosisTrace:
     """Provider and initialization audit; SQLite assigns committed case sequence numbers."""
 
@@ -77,12 +76,11 @@ class DiagnosisTrace:
                 tx.record(self.case_id, **event)
 
 
-def diagnosis_snapshot(tx: DomainTransaction, case_id: str) -> dict:
-    """Inspect one committed snapshot. Never resume or re-admit a result while exporting."""
-    case = tx.get(case_id)
-    events = tx.diagnosis_events(case_id)
-    terminal = next((e for e in reversed(events) if e["kind"] in {"finished", "stopped"}), None)
-    evidence = tx.spans(case_id, limit=-1)
+def terminal_sequence(tx, case, events) -> int | None:
+    """Locate the committed end of the trace and verify its native FINISH binding."""
+    sequence = next((i for i in range(len(events), 0, -1)
+                     if events[i - 1]["kind"] in {"finished", "stopped"}), None)
+    terminal = events[sequence - 1] if sequence else None
     result = case.diagnosis_result
     if result is not None and (
         terminal is None or terminal["kind"] != "finished"
@@ -90,7 +88,24 @@ def diagnosis_snapshot(tx: DomainTransaction, case_id: str) -> dict:
         or tx.finish_digest(result, (terminal["turn"], terminal["tool_call_id"])) != terminal["action_digest"]
     ):
         raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH")
-    active = tx.span_versions(case_id)
+    if terminal and result is None and (
+        terminal["kind"] == "finished" or case.status not in {CaseStatus.STOPPED, CaseStatus.FAILED}
+    ):
+        raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH")
+    return sequence
+
+
+def diagnosis_snapshot(tx: DomainTransaction, case_id: str) -> dict:
+    """Inspect one committed snapshot. Never resume or re-admit a result while exporting."""
+    case = tx.get(case_id)
+    events = tx.diagnosis_events(case_id)
+    sequence = terminal_sequence(tx, case, events)
+    terminal = events[sequence - 1] if sequence else None
+    evidence = tx.spans(case_id, limit=-1)
+    result = case.diagnosis_result
+    observations = tx.observations(case_id)
+    versions = {row.observation_id: row.version for row in observations}
+    active = {span.span_id: versions[span.observation_id] for span in evidence}
     invalid = sorted(
         ref for ref, source in result.source_bindings.items() if active.get(ref) != source.version
     ) if result else []
@@ -110,7 +125,7 @@ def diagnosis_snapshot(tx: DomainTransaction, case_id: str) -> dict:
                 for reservation, quota in budget.reservations.items()
             },
         }
-    observations = tx.observations(case_id)
+    open_requests = tx.relations(case_id)
     ids = tuple(dict.fromkeys(e["message_id"] for e in events if "message_id" in e
                              and e["kind"] in {"sent", "closed"}))
     messages = [tx.message(case_id, identity) for identity in ids]
@@ -119,43 +134,35 @@ def diagnosis_snapshot(tx: DomainTransaction, case_id: str) -> dict:
         {"turn": e["turn"], "recipient": invoked[e["turn"]], "confirmed": e["confirmed"]}
         for e in events if e["kind"] == "delivery"
     ]
-    return {
-        "case_id": case_id, "case": case.model_dump(mode="json"),
-        "execution_status": case.status.value,
-        "checkpoint_status": "COMPLETE" if terminal and not tx.relations(case_id) else "INCOMPLETE",
-        "diagnosis_result": result.model_dump(mode="json") if result else None,
-        "diagnostic_decision": result.diagnostic_decision if result else None,
-        "termination": terminal,
-        "investigation_snapshot": {
+    investigation = None
+    if terminal and not result:
+        investigation = {
             "observation_refs": [record.observation_id for record in observations],
             "evidence_refs": sorted(active),
-            **({"saved_results": [{
-                "result_ref": row["ref"], "kind": row["proposal"]["kind"],
-                "status": "SAVED_NOT_ADMITTED",
-                "summary": row["proposal"].get("summary") or row["proposal"].get("reason"),
-            } for row in events if row["kind"] == "result_proposed"]}
-              if any(row["kind"] == "result_proposed" for row in events) else {}),
-        } if terminal and not result else None,
+        }
+        saved = [{
+            "result_ref": row["ref"], "kind": row["proposal"]["kind"],
+            "status": "SAVED_NOT_ADMITTED",
+            "summary": row["proposal"].get("summary") or row["proposal"].get("reason"),
+        } for row in events if row["kind"] == "result_proposed"]
+        if saved:
+            investigation["saved_results"] = saved
+    case_data = case.model_dump(mode="json")
+    return {
+        "case_id": case_id, "case": case_data,
+        "execution_status": case.status.value,
+        "checkpoint_status": "COMPLETE" if terminal and not open_requests else "INCOMPLETE",
+        "diagnosis_result": case_data["diagnosis_result"],
+        "diagnostic_decision": result.diagnostic_decision if result else None,
+        "termination": terminal,
+        "investigation_snapshot": investigation,
         "result_applicability": (
             "INVALIDATED" if invalid else "HISTORICAL_NETWORK_STATE_UNCHECKED"
         ) if result else None,
         "invalid_result_refs": invalid,
         "budgets": budgets, "events": list(events), "messages": messages,
         "deliveries": deliveries,
-        "open_requests": tx.relations(case_id),
+        "open_requests": open_requests,
         "observations": [record.model_dump(mode="json") for record in observations],
         "evidence": [record.model_dump(mode="json") for record in evidence],
     }
-
-
-def recover_diagnosis_trace(store: SQLiteDomainStore, case_id: str) -> dict:
-    with store.transaction(write=False) as tx:
-        try:
-            snapshot = diagnosis_snapshot(tx, case_id)
-        except KeyError as exc:
-            raise ContractViolation("DIAGNOSIS_CHECKPOINT_NOT_FOUND") from exc
-        case = tx.get(case_id)
-    snapshot["rendered_answer"], error = present_case(case, snapshot["termination"])
-    if error:
-        snapshot["presentation_error"] = error
-    return snapshot

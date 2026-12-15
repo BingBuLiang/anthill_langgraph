@@ -3,7 +3,6 @@
 from collections.abc import Callable
 from hashlib import sha256
 from json import dumps, loads
-from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
 
@@ -12,15 +11,11 @@ from pydantic import BaseModel, ValidationError
 from anthill.agents.models import AgentBlueprint
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.context.capacity import MAX_INPUT_BYTES, check_wire_size, output_budget
+from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.exceptions import AgentBackendUnavailable, ModelCallFailed
 from anthill.host.tools import native_actions
 from anthill.host.validation import compact_schema
-from anthill.infrastructure.agent_backends.model_debug import (
-    LocalModelDebugArchive,
-    _invalid_constant,
-    _unique_object,
-)
 
 MAX_OUTPUT_TOKENS = 6000
 THINKING_MAX_OUTPUT_TOKENS = 16000
@@ -106,7 +101,7 @@ class OpenAIStructuredModel:
     def __init__(
         self, trace: ModelTrace, *, api_key: str | None, base_url: str | None,
         model: str | None, roles: AgentRoleRegistry, deepseek_thinking: bool = True,
-        local_debug_dir: Path | None = None, context_limit_tokens: int | None = None,
+        context_limit_tokens: int | None = None,
         max_input_bytes: int | None = None,
         provider_input_token_count: Callable[[list[dict], list[dict]], int] | None = None,
         validate_input: Callable[[dict], None] | None = None,
@@ -125,9 +120,6 @@ class OpenAIStructuredModel:
         self._context_limit = context_limit_tokens
         self._count_input = provider_input_token_count
         self.validate_input = validate_input
-        self._debug = None if local_debug_dir is None else LocalModelDebugArchive(
-            local_debug_dir, trace.case_id, api_key,
-        )
 
     @property
     def token_bound(self) -> int | None:
@@ -176,10 +168,7 @@ class OpenAIStructuredModel:
                 or calls[0].type != "function" or calls[0].function.name != name):
             return None, tokens
         try:
-            values = loads(
-                calls[0].function.arguments, object_pairs_hook=_unique_object,
-                parse_constant=_invalid_constant,
-            )
+            values = strict_json(calls[0].function.arguments)
             proposal = schema.model_validate(values)
         except (ValidationError, ValueError, RecursionError):
             return None, tokens
@@ -227,10 +216,7 @@ class OpenAIStructuredModel:
         async def check_wire(request):
             nonlocal submitted
             try:
-                actual = loads(
-                    request.content, object_pairs_hook=_unique_object,
-                    parse_constant=_invalid_constant,
-                )
+                actual = strict_json(request.content)
             except (ValueError, RecursionError, TypeError):
                 raise _unsent("SDK_WIRE_CONTENT_CHANGED") from None
             if not isinstance(actual, dict) or any(actual.get(k) != v for k, v in expected.items()):
@@ -238,7 +224,7 @@ class OpenAIStructuredModel:
             check_wire_size(request.content, self._input_limit)
             if self._api_key.encode() in request.content:
                 raise _unsent("MODEL_WIRE_CONTAINS_CREDENTIAL")
-            wire_context = loads(actual["messages"][-1]["content"])
+            wire_context = strict_json(actual["messages"][-1]["content"])
             if self.validate_input is not None and wire_context.get("instance_handle"):
                 try:
                     if history:
@@ -304,12 +290,5 @@ class OpenAIStructuredModel:
         ]
         if acknowledged:
             audit["acknowledged_feedback"] = acknowledged
-        if self._debug is not None:
-            audit["local_debug"] = self._debug.write_call(
-                binding, instructions, messages[-1]["content"].encode(), dumps(tools),
-                choice.message.model_dump_json(
-                    include={"role", "tool_calls"}, exclude_none=True,
-                ), (),
-            )
         self._trace.append("provider_response", audit)
         return choice, tokens, submitted

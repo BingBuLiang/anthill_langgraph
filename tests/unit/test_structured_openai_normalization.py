@@ -9,6 +9,7 @@ from anthill.host.tools import native_action
 @pytest.mark.parametrize("raw,code", [
     ('{"args":1,"args":1}', "duplicate_json_key"),
     ('{"nested":[{"x":1,"x":3}]}', "duplicate_json_key"),
+    ('{"args":{"value":1e999}}', "json_invalid"),
     ('{"args":{"value":NaN}}', "json_invalid"),
     ('{"args":{"value":Infinity}}', "json_invalid"),
     ('{"args":{}} {"action":{}}', "json_invalid"),

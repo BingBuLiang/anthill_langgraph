@@ -24,17 +24,17 @@ from pydantic import JsonValue, TypeAdapter
 
 from anthill.case.records import CaseRecord, CaseStatus
 from anthill.case.result import DiagnosisDecision
+from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.anchors import RawOutputWindow
+from anthill.evidence.anchors import RawOutputWindow, capture_for
 from anthill.evidence.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.evidence.pool import EvidenceSpan
 from anthill.evidence.raw_outputs import (
-    MAX_WINDOW_BYTES,
     RawOutputError,
     RawOutputStore,
     RawSearchPage,
 )
-from anthill.host.budget import BudgetLedger, BudgetResource
+from anthill.host.budget import BudgetLedger
 from anthill.host.policy import authorize_raw_stream
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA, SCHEMA_VERSION
 from anthill.network.inventory import AttestedInventory
@@ -277,7 +277,7 @@ class DomainTransaction:
             raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH")
         call = matches[0]
         try:
-            selected = loads(call["function"]["arguments"])["results"]
+            selected = strict_json(call["function"]["arguments"])["results"]
             unique = list(dict.fromkeys(selected))
         except (ValueError, TypeError, KeyError) as error:
             raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH") from error
@@ -296,7 +296,8 @@ class DomainTransaction:
         }[result.decision]
         if (current.status is not CaseStatus.RUNNING or self.execution(case_id)[0] != actor
                 or result.case_id != case_id or result.case_revision != current.revision + 1
-                or any(not self.saved_result(case_id, item.result_id) for item in result.results)):
+                or any((self.saved_result(case_id, item.result_id) or {}).get("actor") != actor
+                       for item in result.results)):
             raise ContractViolation("INVALID_FORMAL_CONCLUSION_COMMIT")
         if self.instances(case_id)[actor]["turn"] != identity[0]:
             raise ContractViolation("DECISION_AUDIT_MISMATCH")
@@ -351,10 +352,6 @@ class DomainTransaction:
         ).fetchone()[0]
         return f"E{number}"
 
-    def span_versions(self, case_id: str) -> dict:
-        versions = {row.observation_id: row.version for row in self.observations(case_id)}
-        return {s.span_id: versions[s.observation_id] for s in self.spans(case_id, limit=-1)}
-
     def observations(self, case_id: str) -> tuple[ObservationRecord, ...]:
         rows = self._db.execute(
             "SELECT payload FROM observations WHERE case_id = ? ORDER BY rowid", (case_id,)
@@ -394,19 +391,15 @@ class DomainTransaction:
         return tuple(EvidenceSpan.model_validate_json(row["payload"]) for row in rows)
 
     def retain_span(self, case_id: str, span: EvidenceSpan) -> tuple[EvidenceSpan, bool]:
-        if span.end_byte - span.start_byte > MAX_WINDOW_BYTES:
-            raise ContractViolation("SPAN_RETENTION_LIMIT")
         existing = self.span(case_id, span.span_id)
         if existing is not None:
             if existing != span:
                 raise ContractViolation("SPAN_CONTENT_CONFLICT")
             return existing, False
-        prior = self.observation_spans(case_id, span.observation_id)
-        if len(prior) >= 8 or (
-            sum(row.end_byte - row.start_byte for row in prior)
-            + span.end_byte - span.start_byte > 8 * MAX_WINDOW_BYTES
-        ):
-            raise ContractViolation("SPAN_RETENTION_LIMIT")
+        source = self.observation(case_id, span.observation_id)
+        if source is None or source.case_id != case_id:
+            raise ContractViolation("EVIDENCE_SPAN_INVALID")
+        capture_for(source, span)
         self._db.execute(
             "INSERT INTO evidence_spans VALUES (?, ?, ?, ?)",
             (case_id, span.span_id, span.observation_id, span.model_dump_json()),
@@ -429,26 +422,8 @@ class DomainTransaction:
             raise ContractViolation(f"conflicting observation ID: {record.observation_id}")
 
     def _require_archive_available(self, record: ObservationRecord) -> None:
-        r"""拒绝"声明已归档、实际没有归档"的观测写入（SDO-P0.4 / 审计 R-07）。
-
-        `raw_archive_status="AVAILABLE"` 是一个**内容寻址声明**：它承诺
-        `raw_output_refs` 里的每个 `digest` 都能被 `RawOutputStore` 打开。该声明
-        原先没有任何入库期校验，于是任何能调用 `append_observation()` 的代码
-        都能写一条指向不存在摘要的记录，污染直到下游读盘才暴露。
-
-        本方法把"声明与事实"的核对提前到写入点，且**只做廉价核对**：存在性 +
-        大小 + 文件属性（由 `RawOutputStore.assert_archived()` 完成），**不重算
-        摘要**——重算会把整份回显在事务提交期再读一遍。摘要一致性属于消费期
-        责任，由 `RawOutputStore._verified()` 在真正读取时重算。
-
-        **这不是写入权限**：它只证明"这条记录指向的归档此刻确实存在"，不证明
-        "写这条记录的调用者有权写"。可信生产者身份仍由装配点与
-        `ReadPermissionPolicy` 决​定（审计 R-07：摘要/内容寻址/能力 ID 都不能
-        代替写权限）。
-
-        Note:
-            `_raw_for` 为 `None`（未绑定归档根的事务，常见于纯内存/单元测试装配）
-            时跳过核对：此时没有归档根可核对，不是"通过"，而是"不适用"。
+        """Check available blob attributes only when an archive root is bound.
+        Reads verify digests separately. Existence grants no access.
         """
         if record.raw_archive_status != "AVAILABLE" or self._raw_for is None:
             return
@@ -790,7 +765,7 @@ class DomainTransaction:
         payload = _budget_payload(budget)
         if current == budget:
             return
-        _check_budget_successor(current, budget)
+        current.validate_successor(budget)
         result = self._db.execute(
             """UPDATE budget_ledgers SET revision = revision + 1, payload = ?
                WHERE case_id = ? AND revision = ?""",
@@ -849,22 +824,6 @@ def _enable_wal(db: Connection) -> None:
 def _budget_payload(budget: BudgetLedger) -> str:
     # Re-run the domain ledger's validation before serializing its mutable dictionaries.
     return _BUDGET.dump_json(replace(budget)).decode()
-
-
-def _check_budget_successor(current: BudgetLedger, updated: BudgetLedger) -> None:
-    if (
-        current.limits != updated.limits
-        or any(updated.planned.get(key) != amounts for key, amounts in current.planned.items())
-        or any(updated.completed.get(key) != amounts for key, amounts in current.completed.items())
-        or not current.released <= updated.released
-    ):
-        raise ContractViolation("budget limits and existing ledger entries are immutable")
-    used = dict(current.used)
-    for key in updated.completed.keys() - current.completed.keys():
-        for resource, amount in updated.completed[key].items():
-            used[resource] = used.get(resource, 0) + amount
-    if any(used.get(resource, 0) != updated.used.get(resource, 0) for resource in BudgetResource):
-        raise ContractViolation("budget usage must match new settlements")
 
 
 def _next_revision(revision: int, expected: int) -> None:

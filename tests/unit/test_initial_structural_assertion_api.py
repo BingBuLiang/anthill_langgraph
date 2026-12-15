@@ -1,7 +1,6 @@
 """Native structural assertion grammar and offline private recording safeguards."""
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -14,7 +13,6 @@ from anthill.topology.proposals import RecordTopology, compile_record_topology
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.executor import runtime_hooks
 from anthill.host.tools import native_action, native_actions, tool_arguments, tool_result
-from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArchive
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 
 
@@ -65,28 +63,6 @@ async def test_common_native_assertion_menu_and_provider_argument_identity(monke
         assert native_action(call, {"record_topology"})[1] == PROPOSAL
         assert replies[-1]["tools"] == tools
         assert replies[-1]["messages"][0] == {"role": "system", "content": role.instructions}
-
-
-@pytest.mark.parametrize("cap", [96, 216])
-def test_private_archive_enforces_count_and_never_becomes_a_tool_message(tmp_path, cap):
-    root = tmp_path / "private"
-    secret = "fixture-archive-private-key"
-    archive = LocalModelDebugArchive(root, "case:offline", secret, max_records=cap)
-    tool = _write_tool(AgentRoleRegistry.from_package())["function"]
-    schema = json.dumps(tool["parameters"])
-    assert archive.write_call({"actor": secret}, "", b"{}", schema, None, ()) == {
-        "status": "SENSITIVE_CONTENT",
-    }
-    bind = {"actor": "i:fixture", "turn": "fixture-turn"}
-    raw = json.dumps({**PROPOSAL, "note": secret})
-    for _ in range(cap):
-        result = archive.write_call(bind, "", b"{}", schema, raw, ())
-        assert result["status"] == "SAVED"
-        path = root / Path(result["ref"])
-        saved = json.loads(path.read_bytes())
-        assert not saved["replayable"] and "tool_call_id" not in saved
-        assert secret not in json.dumps(saved)
-    assert archive.write_call(bind, "", b"{}", schema, raw, ()) == {"status": "RUN_LIMIT"}
 
 
 def test_actual_max_batch_respects_wire_bound_and_provider_identity():

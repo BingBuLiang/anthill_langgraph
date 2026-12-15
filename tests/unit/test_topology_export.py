@@ -1,28 +1,82 @@
-"""SVG display preserves reported endpoints and isolated objects."""
+"""Offline operator exports preserve the stored pool and the SQLite file."""
 
-from xml.etree.ElementTree import fromstring
+import json
 
+import pytest
+
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.contracts.errors import ContractViolation
+from anthill.infrastructure.agent_trajectory import export_agent_trajectory
+from anthill.infrastructure.diagnosis_graph_export import export_graphs
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.topology_export import export_topology
 from anthill.topology.pool import AddEdge, UpsertNode
-from anthill.infrastructure.diagnosis_graph_svg import render_topology_svg
-from anthill.topology.pool import TopologyPool
-from anthill.topology.visualization import topology_svg_view
+
+CASE = "case:topology"
 
 
-def test_svg_keeps_original_report_and_isolated_objects():
-    pool = TopologyPool(case_id="case:topology")
-    common = dict(sources=["obs:fixture"], basis="observed")
-    for key in ("A", "B", "C"):
-        pool.apply(UpsertNode(id=key, type="service", **common))
-    pool.apply(AddEdge(source="A", relation="depends", target="B", **common))
-    before = pool.model_dump(mode="json")
-    svg = render_topology_svg(topology_svg_view(pool))
-    assert svg == render_topology_svg(topology_svg_view(pool))
-    text = list(fromstring(svg).itertext())
-    assert "depends" in text
-    assert pool.model_dump(mode="json") == before
-    assert "Objects without a recorded relation" in text and "service" in text
+@pytest.fixture
+def store(tmp_path):
+    store = SQLiteDomainStore(tmp_path / "state.sqlite3")
+    task = TaskContract(question="why?", goal=DiagnosisGoal.single_symptom("why?"),
+                        readable_devices=frozenset({"A"}))
+    with store.transaction() as tx:
+        tx.create(CaseRecord(case_id=CASE, task=task))
+    return store
 
 
-def test_svg_empty_pool():
-    view = topology_svg_view(TopologyPool(case_id="case:empty"))
-    assert "No topology objects were committed" in render_topology_svg(view)
+def test_preserves_full_pool_and_isolated_objects(store, tmp_path):
+    with store.transaction() as tx:
+        before = tx.topology(CASE)
+        pool = before.model_copy(deep=True)
+        common = dict(sources=["obs:fixture"], basis="observed")
+        for key in ("A", "B", "C"):
+            pool.apply(UpsertNode(id=key, type="service", **common))
+        pool.apply(AddEdge(source="A", relation="depends", target="B", **common))
+        tx.replace_topology(before, pool)
+    path = export_topology(store.path, CASE, tmp_path)
+    assert path.name == "topology_pool.json"
+    assert json.loads(path.read_text()) == pool.model_dump(mode="json")
+    with store.transaction(write=False) as tx:
+        assert tx.topology(CASE) == pool
+    assert not list(tmp_path.glob("*.svg"))
+
+
+def test_empty_pool_and_missing_terminal(store, tmp_path):
+    path = export_topology(store.path, CASE, tmp_path)
+    assert json.loads(path.read_text())["nodes"] == {}
+    assert "TERMINAL_CHECKPOINT_NOT_FOUND" in export_graphs(store.path, CASE, tmp_path)["cognition"]
+    with store.transaction(write=False) as tx:
+        assert tx.get(CASE).revision == 0
+
+
+@pytest.mark.parametrize("name", ["cognition_graph", "topology_pool", "multi_agent_trace"])
+def test_no_export_can_replace_state_db(tmp_path, name):
+    db = tmp_path / (name + ".json")
+    store = SQLiteDomainStore(db)
+    with store.transaction() as tx:
+        task = TaskContract(question="why?", goal=DiagnosisGoal.single_symptom("why?"),
+                            readable_devices=frozenset({"A"}))
+        tx.create(CaseRecord(case_id=CASE, task=task))
+    with pytest.raises(ContractViolation, match="EXPORT_TARGET_IS_STATE_DB"):
+        if name == "multi_agent_trace":
+            export_agent_trajectory(tmp_path, CASE, (), db_path=db)
+        elif name == "topology_pool":
+            export_topology(db, CASE, tmp_path)
+        else:
+            export_graphs(db, CASE, tmp_path)
+    with store.transaction(write=False) as tx:
+        assert tx.get(CASE).case_id == CASE
+
+
+def test_unbound_finish_cannot_overwrite_prior_export(store, tmp_path):
+    path = tmp_path / "cognition_graph.json"
+    previous = '{"case_id":"prior"}'
+    path.write_text(previous)
+    with store.transaction() as tx:
+        tx.record(CASE, kind="finished", outcome="COMPLETED")
+    errors = export_graphs(store.path, CASE, tmp_path)
+    assert "DIAGNOSIS_RESPONSE_AUDIT_MISMATCH" in errors["cognition"]
+    assert path.read_text() == previous
+    with store.transaction(write=False) as tx:
+        assert tx.get(CASE).revision == 0

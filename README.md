@@ -5,13 +5,13 @@ anthill 从故障症状出发，确定调查范围，通过只读查询收集证
 
 ## 导出本次运行的 Topology Pool
 
-默认不导出。运行时加 `--topology-show`，程序返回时从 SQLite 读取该 Case 的已提交拓扑，保存 `topology_pool.json` 和 `topology_pool.svg`。CTBench 输出到本次运行目录。命令会在标准错误中打印两个文件的路径，标准输出格式不变。
+默认不导出。运行时加 `--topology-show`，程序返回时从 SQLite 读取该 Case 的已提交拓扑，保存 `topology_pool.json`。CTBench 输出到本次运行目录。命令会在标准错误中打印文件的路径，标准输出格式不变。
 
 ```bash
 .venv/bin/python -u scripts/run_ctbench.py --question 37 --topology-show
 ```
 
-JSON 保留结构、属性和来源引用，不包含原始命令回显。SVG 用虚线区分报送端点，单独显示已有的身份绑定；图中的边不代表经验证的实际转发路径。文件可能包含设备名、接口、地址等网络信息，请按内部材料保存。
+JSON 保留结构、属性和来源引用，不包含原始命令回显。拓扑中的边不代表经验证的实际转发路径。文件可能包含设备名、接口、地址等网络信息，请按内部材料保存。
 
 ## 目录和职责
 
@@ -76,7 +76,7 @@ uv run anthill resume --state-db <数据库路径> --case-id <Case编号> --diag
 uv run anthill resume --state-db <数据库路径> --case-id <Case编号> --export-graphs
 ```
 
-预览只处理场景输入，恢复和导出只读取已有 SQLite 记录。CTBench 诊断使用 `scripts/run_ctbench.py`。
+预览只处理场景输入，恢复和导出只读取已有 SQLite 记录。`--export-graphs` 输出 `cognition_graph.json` 与 `multi_agent_trace.json`，供外部分析工具使用。CTBench 诊断使用 `scripts/run_ctbench.py`。
 
 ### Case 初始化与 Scoping 调查
 

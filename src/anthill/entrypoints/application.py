@@ -21,9 +21,9 @@ from anthill.host.runtime import check_recovery, execution_limits, recovery_stat
 from anthill.infrastructure.diagnosis_trace import (
     DiagnosisTrace,
     diagnosis_snapshot,
-    recover_diagnosis_trace,
     runtime_source_identity,
 )
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.environment import deployment_inventory
 
 
@@ -131,6 +131,19 @@ class VerificationCaseApplication:
             allow_model_raw_output=self._allow_raw,
         )
         return await to_thread(recover_diagnosis_trace, store, case_id)
+
+
+def recover_diagnosis_trace(store: SQLiteDomainStore, case_id: str) -> dict:
+    with store.transaction(write=False) as tx:
+        try:
+            snapshot = diagnosis_snapshot(tx, case_id)
+        except KeyError as exc:
+            raise ContractViolation("DIAGNOSIS_CHECKPOINT_NOT_FOUND") from exc
+        case = tx.get(case_id)
+    snapshot["rendered_answer"], error = present_case(case, snapshot["termination"])
+    if error:
+        snapshot["presentation_error"] = error
+    return snapshot
 
 
 def finalize_diagnosis(store, case_id: str) -> CaseRunResult:

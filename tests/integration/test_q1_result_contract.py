@@ -32,7 +32,8 @@ from anthill.host.tools import native_actions
 from anthill.host.results import TERMINAL_PROPOSAL, _result_binder, admit_finish
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.diagnosis_graph_export import load_snapshot
-from anthill.infrastructure.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
+from anthill.entrypoints.application import recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.reasoning.result_proposals import SaveDiagnosis
 

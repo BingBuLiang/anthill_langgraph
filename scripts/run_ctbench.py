@@ -171,7 +171,7 @@ async def _diagnose(
 def _export_diagnosis_graphs(db_path: Path, case_id: str, directory: Path) -> None:
     try:
         errors = export_graphs(db_path, case_id, directory)
-    except OSError as exc:
+    except (DomainError, OSError) as exc:
         print(f"ctbench: diagnosis graphs: {exc}", file=sys.stderr)
         return
     for view, error in errors.items():
@@ -179,16 +179,16 @@ def _export_diagnosis_graphs(db_path: Path, case_id: str, directory: Path) -> No
 
 
 def _export_trajectory(
-    directory: Path, case_id: str, diagnosis_events: tuple[dict[str, JsonValue], ...],
+    db_path: Path, directory: Path, case_id: str, diagnosis_events: tuple[dict[str, JsonValue], ...],
 ) -> None:
     try:
-        svg = export_agent_trajectory(
-            directory, case_id, diagnosis_events,
+        path = export_agent_trajectory(
+            directory, case_id, diagnosis_events, db_path=db_path,
         )
-    except OSError as exc:
+    except (DomainError, OSError) as exc:
         print(f"ctbench: agent trajectory: {exc}", file=sys.stderr)
         return
-    print(f"agent_trajectory={svg.resolve()}", file=sys.stderr, flush=True)
+    print(f"agent_trajectory={path.resolve()}", file=sys.stderr, flush=True)
 
 
 async def run(
@@ -223,12 +223,12 @@ async def run(
         print(answer, flush=True)
     diagnosis_events = result.diagnosis_trace
     _export_diagnosis_graphs(db_path, result.case_id, directory)
-    _export_trajectory(directory, result.case_id, diagnosis_events)
+    _export_trajectory(db_path, directory, result.case_id, diagnosis_events)
     export_replay(config, db_path, result.case_id, directory, sdk_root=directory)
     if getattr(args, "topology_show", False):
         try:
-            for artifact in export_topology(db_path, result.case_id, directory):
-                print(f"topology_pool_{artifact.suffix[1:]}={artifact.resolve()}", file=sys.stderr)
+            artifact = export_topology(db_path, result.case_id, directory)
+            print(f"topology_pool_json={artifact.resolve()}", file=sys.stderr)
         except (DomainError, OSError, SQLiteError, ValueError) as exc:
             print(f"ctbench: topology export: {exc}", file=sys.stderr)
             return 2
@@ -244,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dotenv", type=Path, default=root / ".env")
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--topology-show", action=argparse.BooleanOptionalAction,
-                        help="Export the committed Topology Pool as JSON and SVG in the run directory")
+                        help="Export the committed Topology Pool as JSON in the run directory")
     parser.add_argument("--archive-sdk", action=argparse.BooleanOptionalAction,
                         help="Keep private, redacted SDK HTTP samples in the fresh run directory")
     parser.add_argument("--no-case-call-limit", action="store_true",

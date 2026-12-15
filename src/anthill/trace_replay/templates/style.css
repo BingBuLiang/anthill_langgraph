@@ -38,12 +38,6 @@ pre{padding:12px;background:#f2f6fa;border-radius:6px;max-height:50vh;overflow:a
 dialog{width:min(950px,94vw);color:inherit;max-height:90vh;padding:24px}dialog::backdrop{background:#11284088}
 #close{float:right;position:sticky;top:0;z-index:2}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(286px,100%),1fr));gap:10px}
-.device{border:1px solid var(--line);border-radius:10px;padding:9px;min-width:0}
-.device h3{margin:0 0 4px}
-svg{display:block;width:100%}svg text{font:11px ui-monospace,monospace;fill:#243b55}
-svg [data-key],svg [data-step]{cursor:pointer}svg g:hover rect{fill:#dcf6f3}svg path:hover{stroke-width:5}
 table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid var(--line);padding:7px;text-align:left}
 @media(max-width:1100px){main{grid-template-columns:205px 1fr;height:auto}aside:first-child,article{height:72vh}#inspector{grid-column:1/-1}}
 @media(max-width:700px){header,#controls{flex-wrap:wrap;padding:8px;gap:5px}main{display:flex;flex-direction:column;padding:5px}aside:first-child{height:200px}article{height:auto}#view{max-height:75vh}header code{display:none}}
-.device svg{max-width:400px;margin:auto}
-#view>svg{max-width:760px;margin:auto}

@@ -142,12 +142,7 @@ def retain_window(tx, case, proposal, value, ref, selectors, stamp) -> dict:
     except ContractViolation as exc:
         if str(exc) == "SPAN_CONTENT_CONFLICT":
             return {"status": "FAILED", "reason_code": "SPAN_CONTENT_CONFLICT"}
-        if str(exc) != "SPAN_RETENTION_LIMIT":
-            raise
-        return {
-            "status": "SPAN_RETENTION_LIMIT",
-            "guidance": "Use an already delivered span or another observation.",
-        }
+        raise
     feedback["material_ref"] = span.span_id
     feedback.update(
         captured_bytes=ref.captured_bytes,
