@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Anthill · 诊断回放</title>
+<style>{{style.css}}
+{{context.css}}</style>
+<header><strong>⬡　ANTHILL</strong><span>诊断轨迹回放</span><code id="caseName"></code><i></i>
+<button id="contextToggle">上下文检查</button><button id="question">故障原题</button><button id="stats">全程分析 ↗</button></header>
+<section id="controls">
+<button id="prev" title="上一步">◀</button><button id="play">▶ 播放</button><button id="next" title="下一步">▶</button>
+<select id="speed" aria-label="倍速"><option>0.5×</option><option selected>1×</option><option>2×</option><option>5×</option><option>10×</option></select>
+<input type="range" min="1" id="seek" aria-label="回放步骤"><input type="number" min="1" id="step" aria-label="跳到步骤"><span id="total"></span>
+</section>
+<main>
+<aside><div class="filters"><select id="agent" aria-label="角色"><option value="">全部角色</option><option>Scoping</option><option>GDA</option><option>HVA</option><option>Host</option></select>
+<select id="filter" aria-label="事件类型"><option>关键事件</option><option>全部事件</option><option>模型调用</option><option>工具调用</option><option>网络读取</option><option>通信</option><option>知识变更</option><option>异常与拒绝</option></select></div>
+<div id="list"></div></aside>
+<article><div id="summary"></div><nav id="tabs"></nav><div id="view"></div></article>
+<aside id="inspector"></aside>
+<section id="contextPane" hidden></section>
+</main>
+<dialog><button id="close">关闭 ×</button><div id="detail"></div></dialog>
+<script type="application/json" id="data">{{data}}</script>
+<script>{{runtime.js}}
+{{graphs.js}}
+{{analysis.js}}
+{{context-data.js}}
+{{context.js}}
+{{replay.js}}</script></html>

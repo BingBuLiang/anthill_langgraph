@@ -34,6 +34,7 @@ from anthill.ctbench import CTBenchCase, CTBenchClient
 from anthill.experiments.model_audit import archive_sdk_http
 from anthill.experiments.cost_guard import guard_case_model_cost
 from anthill.ctbench.session import CTBenchEnvironment
+from anthill.entrypoints.replay import export_replay
 from anthill.entrypoints.pipeline import (
     config_enabled,
     deepseek_thinking_enabled,
@@ -242,6 +243,7 @@ async def run(
     diagnosis_events = result.diagnosis_trace
     _export_diagnosis_graphs(db_path, result.case_id, directory)
     _export_trajectory(directory, result.case_id, diagnosis_events)
+    export_replay(config, db_path, result.case_id, directory, sdk_root=directory)
     if getattr(args, "topology_show", False):
         try:
             for artifact in export_topology(db_path, result.case_id, directory):

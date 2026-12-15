@@ -40,6 +40,7 @@ from anthill.entrypoints.input import (
     scenario_gaps,
 )
 from anthill.entrypoints.pipeline import diagnosis_enabled, load_pipeline_config
+from anthill.entrypoints.replay import export_replay
 from anthill.host.structured import CASE_MODEL_CALL_LIMIT
 from anthill.infrastructure.agent_trajectory import export_agent_trajectory
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
@@ -200,7 +201,8 @@ async def _diagnose(args: argparse.Namespace) -> int:
         print(_preview(command, draft, scenario_gaps(scenario, draft)))
         return 0
 
-    if not diagnosis_enabled(load_pipeline_config(args.dotenv)):
+    config = load_pipeline_config(args.dotenv)
+    if not diagnosis_enabled(config):
         print("Anthill diagnosis is disabled.")
         return 0
 
@@ -215,6 +217,10 @@ async def _diagnose(args: argparse.Namespace) -> int:
         for event in outcome.diagnosis_trace
     )):
         await asyncio.to_thread(_export_graphs, args, outcome.case_id)
+        await asyncio.to_thread(
+            export_replay, config, args.state_db, outcome.case_id,
+            args.graph_dir or args.state_db.parent,
+        )
     print(outcome.model_dump_json(indent=2))
     if args.topology_show:
         for artifact in await asyncio.to_thread(
@@ -258,6 +264,11 @@ async def _resume(args: argparse.Namespace) -> int:
         else:
             app = VerificationCaseApplication(environment=None, domain_store=store)
         snapshot = await app.recover_diagnosis(args.case_id)
+        if snapshot.get("termination"):
+            await asyncio.to_thread(
+                export_replay, load_pipeline_config(args.dotenv), args.state_db,
+                args.case_id, args.graph_dir or args.state_db.parent,
+            )
     else:
         snapshot = await asyncio.to_thread(recover_diagnosis_trace, store, args.case_id)
     print(json.dumps(snapshot, ensure_ascii=False, indent=2))

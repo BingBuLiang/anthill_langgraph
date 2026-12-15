@@ -177,6 +177,7 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
 
 def test_cli_initializes_without_provider_and_replays_locally(monkeypatch, tmp_path, capsys):
     path, result, wires = _run(monkeypatch, tmp_path, capsys, live=False)
+    assert not (tmp_path / "trace_replay.html").exists()
     assert result["status"] == "CREATED" and not wires
     with SQLiteDomainStore(path, read_only=True).transaction(write=False) as tx:
         assert tx.execution(CASE) == (None, None)
@@ -223,7 +224,9 @@ def test_cli_turns_and_exports_follow_committed_root_handoff(monkeypatch, tmp_pa
 
 @pytest.mark.parametrize("interruption", ["before", "after"])
 def test_cli_restart_recovers_single_handoff(monkeypatch, tmp_path, capsys, interruption):
+    monkeypatch.delenv("ANTHILL_TRACE_REPLAY_ENABLED", raising=False)
     path, result, wires = _run(monkeypatch, tmp_path, capsys, interruption=interruption)
+    assert (tmp_path / "trace_replay.html").is_file()
     assert [wire["capability"] for wire in wires] == [SCOPING, GENERAL, GENERAL]
     assert result["checkpoint_status"] == "COMPLETE"
     assert result["termination"]["reason_code"] == "GLOBAL_QUIESCENCE"
@@ -237,7 +240,9 @@ def test_cli_restart_recovers_single_handoff(monkeypatch, tmp_path, capsys, inte
 
 
 def test_cli_commits_formal_abstention_from_catalogued_candidate(monkeypatch, tmp_path, capsys):
+    monkeypatch.delenv("ANTHILL_TRACE_REPLAY_ENABLED", raising=False)
     path, result, wires = _run(monkeypatch, tmp_path, capsys, conclude=True)
+    assert '"decision":"abstain"' in (tmp_path / "trace_replay.html").read_text()
     assert len(wires) == 3
     assert result["status"] == "ABSTAINED"
     assert result["diagnostic_decision"] == "abstain"
@@ -285,3 +290,17 @@ def test_t35_cli_recovers_cancel_and_replays_single_system_receipt(monkeypatch, 
     trace = json.loads((tmp_path / "multi_agent_trace.json").read_text())
     [step] = [row for row in trace["events"] if row["kind"] == "closed"]
     assert step["source_sequence"] == seq and "CALLER_CANCELLED" in step["detail"]
+
+
+def test_disabled_replay_skips_export(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("ANTHILL_TRACE_REPLAY_ENABLED", "false")
+    _run(monkeypatch, tmp_path, capsys)
+    assert not (tmp_path / "trace_replay.html").exists()
+    assert (tmp_path / "cognition_graph.json").is_file()
+
+
+def test_failed_replay_keeps_terminal_result(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("ANTHILL_TRACE_REPLAY_ENABLED", "true")
+    (tmp_path / "trace_replay.html").mkdir()
+    _, result, _ = _run(monkeypatch, tmp_path, capsys, conclude=True)
+    assert result["diagnostic_decision"] == "abstain"

@@ -83,6 +83,7 @@ def test_runner_honors_diagnosis_dotenv(tmp_path, monkeypatch, diagnose):
 
 @pytest.mark.parametrize("workbench", [None, "true"])
 def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch, capsys, workbench):
+    monkeypatch.delenv("ANTHILL_TRACE_REPLAY_ENABLED", raising=False)
     case_number = 2
     capture = tmp_path / str(case_number) / "EXAMPLE"
     capture.mkdir(parents=True)
@@ -188,6 +189,10 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
     )
     assert parse(directory / "multi_agent_trace.svg").getroot() is not None
     assert (directory / "topology_pool.json").is_file()
+    replay = (directory / "trace_replay.html").read_text()
+    assert "trace_replay=" in output.err
+    assert case_id in replay and "HANDOFF_ATTEMPTS_EXHAUSTED" in replay
+    assert "offline-only-key" not in replay
     audit = summarize(directory)
     assert audit["case_id"] == case_id and audit["budget_stage"] == "execution"
     assert audit["stop"]["reason_code"] == "HANDOFF_ATTEMPTS_EXHAUSTED"
