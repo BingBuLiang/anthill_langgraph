@@ -6,9 +6,8 @@ from uuid import uuid4
 from pydantic import AwareDatetime, Field
 
 from anthill.contracts.base import StrictModel
-from anthill.evidence.status import ObservationStatus
+from anthill.evidence.observations import ObservationRecord, ObservationStatus
 from anthill.network.reads import ReadRequest
-from anthill.evidence.observation_records import ObservationRecord
 
 
 class FakeResponse(StrictModel):

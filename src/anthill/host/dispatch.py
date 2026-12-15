@@ -5,25 +5,27 @@ from time import time
 
 from pydantic import ValidationError
 
-from anthill.communication.messages import ACTIONS, close_request, resolve_receiver, send_message
-from anthill.case.records import CaseStatus
-from anthill.host.exceptions import BudgetExceeded
-from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
-from anthill.host.budget import BudgetLedger
-from anthill.host.diagnosis_context import RESULT_WRITE_EVENTS, result_feedback, saved_result_coverage
 from anthill.case.decision import candidate_for
-from anthill.reasoning.result_proposals import result_field
-from anthill.evidence.references import ReferenceIssue
-from anthill.host.exceptions import ModelCallFailed
-from anthill.host.native_tools import native_action
+from anthill.case.records import CaseStatus
+from anthill.communication.messages import ACTIONS, close_request, resolve_receiver, send_message
+from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
+from anthill.contracts.references import ReferenceIssue
+from anthill.host.budget import BudgetLedger
+from anthill.host.diagnosis_context import (
+    RESULT_WRITE_EVENTS,
+    result_feedback,
+    saved_result_coverage,
+)
+from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
 from anthill.host.history import COGNITION_WRITE_TOOLS, SCOPING, material_delivered
+from anthill.host.native_tools import native_action
 from anthill.host.observation_citations import observation_citation
 from anthill.host.report_authority import GENERAL, request_targets
 from anthill.host.resources import BudgetResource
 from anthill.host.validation import validation_detail
 from anthill.network.cli_policy import cli_admission_issue
 from anthill.network.errors import CliCommandDenied
-
+from anthill.reasoning.result_proposals import result_field
 
 _PUBLIC_PERMISSION_GUIDANCE = {
     "ARCHIVE_CURSOR_INVALID": "Restart the search or use the cursor returned for the same query.",
@@ -111,7 +113,7 @@ def drain_cleanup(tx, case_id):
 def _pins(tx, case_id, actor, args, resolve, *, handoff_to=None, authorize=None):
     pins = []
     for ref in args.get("references", ()):
-        if handoff_to is not None and ref.startswith("obs:"):
+        if handoff_to is not None and ref.startswith("O"):
             def current(pin):
                 if authorize(tx, case_id, actor, "disclose", (handoff_to, pin)):
                     return resolve(tx, case_id, actor, pin)

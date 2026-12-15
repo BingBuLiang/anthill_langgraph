@@ -1,4 +1,4 @@
-"""Workbench schema compaction must preserve user-visible field constraints."""
+"""Tool schema generation must preserve user-visible field constraints."""
 
 from anthill.host.native_tools import compact_schema
 

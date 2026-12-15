@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.references import ReferenceIssue
+from anthill.contracts.references import ReferenceIssue
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.proposals import (
@@ -20,7 +20,7 @@ from anthill.reasoning.records import BoundRef, Producer
 
 GDA = Producer(role="diagnosis.general", instance_handle="g")
 LINK = {"target": "hyp:h@1", "reason": "A required condition is absent."}
-MATERIAL = {"ev:1": "epoch", "span:1": "span:1"}
+MATERIAL = {"E1": "E1", "E3": "E3"}
 
 
 def _stage(state, call, data):
@@ -36,7 +36,7 @@ def _stage(state, call, data):
     return stage_cognition(
         state, data, producer=GDA, tool_call=("turn", call), allowed_targets={"r", "s"},
         resolve_material=material, bind_version=bind,
-        citation_receipts=lambda ref, _: ("receipt:1",) if ref == "span:1" else (),
+        citation_receipts=lambda ref, _: ("receipt:1",) if ref == "E3" else (),
     )
 
 
@@ -66,8 +66,8 @@ def test_minimal_calls_and_conditional_fields():
     {"claims": [{"statement": "x", "producer": "other"}]},
     {"claims": [{"statement": "x", "refutes": [{"target": "hyp:y"}]}]},
     {"claims": [{"statement": "x", "supports": [{**LINK, "reason": "   "}]}]},
-    {"relations": [{"source": "ev:1", "target": "hyp:y", "relation": "SUPPORTS"}]},
-    {"relations": [{"source": "ev:1", "target": "hyp:y", "relation": "CONFIRMS"}]},
+    {"relations": [{"source": "E1", "target": "hyp:y", "relation": "SUPPORTS"}]},
+    {"relations": [{"source": "E1", "target": "hyp:y", "relation": "CONFIRMS"}]},
 ])
 def test_invalid_input_rejected_before_staging(body):
     with pytest.raises(ValidationError):
@@ -79,7 +79,7 @@ def test_existing_batch_limits_apply_after_expanding_directions():
     assert len(compile_cognition(RecordClaims.model_validate(body))["relations"]) == 16
     with pytest.raises(ValidationError, match="at most 16"):
         RecordClaims.model_validate({
-            **body, "relations": [{"source": "ev:1", "target": "hyp:y", "relation": "GROUNDS"}]
+            **body, "relations": [{"source": "E1", "target": "hyp:y", "relation": "GROUNDS"}]
         })
 
 
@@ -89,7 +89,7 @@ def test_compiled_fields_preserve_original_relation_and_device_indices():
             {"statement": "A", "name": "a", "supports": [LINK]},
             {"statement": "B", "revise": "claim:b@1", "refutes": [LINK, LINK]},
         ],
-        "relations": [{"source": "ev:1", "target": "local:a", "relation": "GROUNDS"}],
+        "relations": [{"source": "E1", "target": "local:a", "relation": "GROUNDS"}],
     })
     data = compile_cognition(proposal)
     assert inline_sources(proposal) == {1: 0, 2: 1, 3: 1}
@@ -131,12 +131,12 @@ def test_implicit_alias_cannot_be_guessed_or_capture_an_explicit_name():
 
 @pytest.mark.parametrize(("second", "path"), [
     ({"name": "a"}, "claims[1].name"),
-    ({"sources": ["ev:1", "ev:bad"]}, "claims[1].sources[1]"),
+    ({"sources": ["E1", "ev:bad"]}, "claims[1].sources[1]"),
     ({"refutes": [LINK]}, "claims[1].refutes[0].target"),
 ])
 def test_bad_batch_is_atomic_and_can_be_corrected(second, path):
     state = EpistemicState(case_id="case")
-    first = {"statement": "one", "name": "a", "sources": ["ev:1"]}
+    first = {"statement": "one", "name": "a", "sources": ["E1"]}
     proposal = RecordClaims.model_validate({"claims": [first, {"statement": "two", **second}]})
     with pytest.raises(ReferenceIssue) as exc:
         _stage(state, "bad", compile_cognition(proposal))
@@ -165,14 +165,14 @@ def test_new_calls_match_internal_commits_history_and_exact_provenance():
     assert len(actual.hypothesis_refs) == 2
     h, other = a.ref + "@1", b.ref + "@1"
     findings = RecordClaims.model_validate({"claims": [
-        {"statement": "A", "name": "a", "sources": ["span:1"]},
+        {"statement": "A", "name": "a", "sources": ["E3"]},
         {"statement": "B", "name": "b", "sources": ["local:a"],
          "supports": [{"target": h, "reason": "filter present"}],
          "refutes": [{"target": other, "reason": "link is up"}]},
     ]})
     c, d = compare("3", findings, {
         "claims": [
-            {"statement": "A", "ref": "local:a", "basis_refs": ["span:1"]},
+            {"statement": "A", "ref": "local:a", "basis_refs": ["E3"]},
             {"statement": "B", "ref": "local:b", "basis_refs": ["local:a"]},
         ],
         "relations": [
@@ -180,7 +180,7 @@ def test_new_calls_match_internal_commits_history_and_exact_provenance():
             dict(source_ref="local:b", target_ref=other, relation="REFUTES", reason="link is up"),
         ],
     }).claims
-    sources = ["ev:1", d.ref + "@1"]
+    sources = ["E1", d.ref + "@1"]
     same = compare("4", ReviseHypothesis.model_validate({"ref": h, "sources": sources}),
                    {"hypotheses": [{"ref": h, "basis_refs": sources}]})
     assert same.hypotheses == (a,)

@@ -14,11 +14,10 @@ from __future__ import annotations
 
 import pytest
 
-from anthill.evidence.status import (
+from anthill.network.capabilities import (
     CoverageCompleteness,
-    EvidenceOrigin,
-    EvidenceReadStatus,
-    NegativeProofStatus,
+    ParseStatus,
+    DomainClosure,
 )
 from anthill.contracts.errors import ContractViolation
 from anthill.network.reads import ReadRequest, ReadScope
@@ -33,7 +32,7 @@ _CASE = "case:peers"
 
 
 def capability(
-    negative_proof: NegativeProofStatus = NegativeProofStatus.UNKNOWN,
+    negative_proof: DomainClosure = DomainClosure.UNKNOWN,
 ) -> BgpPeerStatusCapability:
     return BgpPeerStatusCapability(
         parser_version="frr/1",
@@ -128,14 +127,13 @@ def test_request_for_another_operation_is_rejected() -> None:
 def test_peer_listing_becomes_a_state_bearing_fact() -> None:
     result = capability().interpret_payload(request(), payload())
 
-    assert result.status is EvidenceReadStatus.ACQUIRED
+    assert result.status is ParseStatus.ACQUIRED
     assert result.coverage is not None
     assert result.coverage.domain == BgpPeerScope(
         device="CE", vrf="default", afi_safi="ipv4"
     ).domain
     draft = result.evidence[0]
     assert draft is not None
-    assert draft.origin is EvidenceOrigin.OBSERVED_STATE
     assert draft.subject_key == result.coverage.domain
     assert draft.fact["peer_count"] == 2
     assert draft.fact["peers"] == [
@@ -155,7 +153,7 @@ def test_partial_listing_is_evidence_but_not_a_complete_inventory() -> None:
         ),
     )
 
-    assert result.status is EvidenceReadStatus.INCOMPLETE
+    assert result.status is ParseStatus.INCOMPLETE
     assert result.evidence is not None
 
 
@@ -166,31 +164,31 @@ def test_empty_listing_with_unknown_coverage_does_not_prove_absence() -> None:
     )
 
     # 没有邻居表 + 覆盖未知：只能说“没枚举完”，不能说“没有邻居”。
-    assert result.status is EvidenceReadStatus.INCOMPLETE
+    assert result.status is ParseStatus.INCOMPLETE
     assert result.evidence == ()
     assert result.coverage is not None
     assert result.coverage.completeness is CoverageCompleteness.UNKNOWN
 
 
 def test_empty_listing_with_closed_world_complete_coverage_is_a_negative_fact() -> None:
-    result = capability(NegativeProofStatus.CLOSED_WORLD).interpret_payload(
+    result = capability(DomainClosure.CLOSED_WORLD).interpret_payload(
         request(), payload(peers=[], total_peers=0, displayed_peers=0)
     )
 
-    assert result.status is EvidenceReadStatus.ACQUIRED
+    assert result.status is ParseStatus.ACQUIRED
     assert result.evidence != ()
     assert result.evidence[0].fact["peer_count"] == 0
     assert result.evidence[0].fact["peers"] == []
 
 
 def test_closed_world_alone_cannot_turn_partial_coverage_into_absence() -> None:
-    result = capability(NegativeProofStatus.CLOSED_WORLD).interpret_payload(
+    result = capability(DomainClosure.CLOSED_WORLD).interpret_payload(
         request(),
         payload(peers=[], total_peers=2, displayed_peers=0, completeness="PARTIAL"),
     )
 
     # 闭域声明是必要条件，不是充分条件：覆盖不完整时仍然不能证明不存在。
-    assert result.status is EvidenceReadStatus.INCOMPLETE
+    assert result.status is ParseStatus.INCOMPLETE
     assert result.evidence == ()
 
 
@@ -206,7 +204,7 @@ def test_complete_peer_listing_requires_consistent_counts_and_unique_peers(
     overrides: dict,
 ) -> None:
     with pytest.raises(ContractViolation, match="invalid BGP peer response"):
-        capability(NegativeProofStatus.CLOSED_WORLD).interpret_payload(
+        capability(DomainClosure.CLOSED_WORLD).interpret_payload(
             request(), payload(**overrides)
         )
 

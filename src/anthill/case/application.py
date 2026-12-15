@@ -14,9 +14,9 @@ from anthill.contracts.errors import ContractViolation
 from anthill.entrypoints.input import freeze_task
 from anthill.entrypoints.interpretation import draft_interpretation
 from anthill.entrypoints.presentation import render_task_initialization
-from anthill.evidence.epochs import ContextEpochs
 from anthill.host import budget as resources
 from anthill.host import task_admission
+from anthill.host.epochs import ContextEpochs
 from anthill.host.loop import recover_terminal
 from anthill.host.resources import BudgetResource
 from anthill.host.scope import initialize_scope
@@ -27,7 +27,7 @@ from anthill.infrastructure.diagnosis_trace import (
     runtime_source_identity,
 )
 from anthill.infrastructure.storage.diagnosis import persist_initial
-from anthill.network.capabilities import containerlab_capabilities
+from anthill.network.capabilities import frr_capabilities
 from anthill.network.inventory import attested_inventory
 from anthill.network.raw_outputs import RawOutputStore
 from anthill.network.reads import READ_CLI
@@ -56,7 +56,7 @@ class VerificationCaseApplication:
     ):
         self._environment = environment
         self._host_policy = host_policy
-        self._capabilities = containerlab_capabilities() if capabilities is None else capabilities
+        self._capabilities = frr_capabilities() if capabilities is None else capabilities
         self._quotas = dict(quotas)
         self._store = domain_store
         self._model_factory = model_factory

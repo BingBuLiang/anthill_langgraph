@@ -18,10 +18,10 @@ from __future__ import annotations
 
 import pytest
 
-from anthill.evidence.status import EvidenceReadStatus, NegativeProofStatus
+from anthill.network.capabilities import ParseStatus, DomainClosure
 from anthill.contracts.errors import ContractViolation
 from anthill.network.reads import ReadRequest, ReadScope
-from anthill.network.capabilities import containerlab_capabilities
+from anthill.network.capabilities import frr_capabilities
 from anthill.network.frr import (
     READ_LLDP_NEIGHBORS,
     READ_VRRP_STATUS,
@@ -78,7 +78,7 @@ def test_compile_rejects_arguments_for_device_level_reads(operation) -> None:
     ],
 )
 def test_device_level_scope_domain(operation, expected_domain) -> None:
-    capability = containerlab_capabilities().get(operation)
+    capability = frr_capabilities().get(operation)
     scope = capability.requested_scope(_request(operation))
 
     assert scope.domain == expected_domain
@@ -86,29 +86,29 @@ def test_device_level_scope_domain(operation, expected_domain) -> None:
 
 
 def test_lldp_capability_empty_adjacencies_are_incomplete_not_acquired() -> None:
-    capability = containerlab_capabilities().get(READ_LLDP_NEIGHBORS)
+    capability = frr_capabilities().get(READ_LLDP_NEIGHBORS)
     request = _request(READ_LLDP_NEIGHBORS)
 
     result = capability.interpret_payload(
         request, {"device": "CE", "adjacencies": [], "completeness": "COMPLETE"}
     )
 
-    assert result.status is EvidenceReadStatus.INCOMPLETE
+    assert result.status is ParseStatus.INCOMPLETE
 
 
 def test_vrrp_capability_empty_instances_are_incomplete_not_acquired() -> None:
-    capability = containerlab_capabilities().get(READ_VRRP_STATUS)
+    capability = frr_capabilities().get(READ_VRRP_STATUS)
     request = _request(READ_VRRP_STATUS)
 
     result = capability.interpret_payload(
         request, {"device": "CE", "instances": [], "completeness": "COMPLETE"}
     )
 
-    assert result.status is EvidenceReadStatus.INCOMPLETE
+    assert result.status is ParseStatus.INCOMPLETE
 
 
 def test_lldp_capability_acquires_non_empty_adjacencies() -> None:
-    capability = containerlab_capabilities().get(READ_LLDP_NEIGHBORS)
+    capability = frr_capabilities().get(READ_LLDP_NEIGHBORS)
     result = capability.interpret_payload(
         _request(READ_LLDP_NEIGHBORS),
         {
@@ -125,12 +125,12 @@ def test_lldp_capability_acquires_non_empty_adjacencies() -> None:
         },
     )
 
-    assert result.status is EvidenceReadStatus.ACQUIRED
+    assert result.status is ParseStatus.ACQUIRED
     assert result.evidence[0].fact["adjacency_count"] == 1
 
 
 def test_vrrp_capability_acquires_non_empty_instances() -> None:
-    capability = containerlab_capabilities().get(READ_VRRP_STATUS)
+    capability = frr_capabilities().get(READ_VRRP_STATUS)
     result = capability.interpret_payload(
         _request(READ_VRRP_STATUS),
         {
@@ -150,12 +150,12 @@ def test_vrrp_capability_acquires_non_empty_instances() -> None:
         },
     )
 
-    assert result.status is EvidenceReadStatus.ACQUIRED
+    assert result.status is ParseStatus.ACQUIRED
     assert result.evidence[0].fact["instance_count"] == 1
 
 
 def test_capability_rejects_payload_for_a_different_device() -> None:
-    capability = containerlab_capabilities().get(READ_VRRP_STATUS)
+    capability = frr_capabilities().get(READ_VRRP_STATUS)
     request = _request(READ_VRRP_STATUS)
 
     with pytest.raises(ContractViolation, match="not the requested"):
@@ -167,10 +167,10 @@ def test_capability_rejects_payload_for_a_different_device() -> None:
 def test_lldp_and_vrrp_are_open_world_for_negative_proof() -> None:
     # 空表绝不能自动成为“没有链路 / 没有 VRRP”；与 BGP 闭域能力的区分有测试守护。
     assert (
-        containerlab_capabilities().get(READ_LLDP_NEIGHBORS).negative_proof
-        is NegativeProofStatus.OPEN_WORLD
+        frr_capabilities().get(READ_LLDP_NEIGHBORS).negative_proof
+        is DomainClosure.OPEN_WORLD
     )
     assert (
-        containerlab_capabilities().get(READ_VRRP_STATUS).negative_proof
-        is NegativeProofStatus.OPEN_WORLD
+        frr_capabilities().get(READ_VRRP_STATUS).negative_proof
+        is DomainClosure.OPEN_WORLD
     )

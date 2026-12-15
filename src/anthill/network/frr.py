@@ -7,12 +7,12 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from typing import Final
 
+from anthill.contracts.errors import ContractViolation
+from anthill.network.errors import UnsupportedCapability
 from anthill.network.read_types import (
     ConfigSection,
     PrefixQuerySemantics,
 )
-from anthill.contracts.errors import ContractViolation
-from anthill.network.errors import UnsupportedCapability
 from anthill.network.reads import (
     ReadRequest,
     ReadScope,
@@ -39,17 +39,17 @@ SUPPORTED_OPERATIONS: Final = frozenset(
 )
 
 # Version identifiers for previously recorded structured evidence.
-PARSER_VERSION: Final = "containerlab-frr-v3"
+PARSER_VERSION: Final = "frr-v3"
 SEMANTIC_MODEL_VERSION: Final = "bgp-route-v4"
-IP_ROUTE_PARSER_VERSION: Final = "containerlab-frr-iproute-v1"
+IP_ROUTE_PARSER_VERSION: Final = "frr-iproute-v1"
 IP_ROUTE_SEMANTIC_MODEL_VERSION: Final = "ip-route-v1"
 PEER_SEMANTIC_MODEL_VERSION: Final = "bgp-peer-v1"
 PEER_SESSION_SEMANTIC_MODEL_VERSION: Final = "bgp-peer-session-v1"
-CONFIG_PARSER_VERSION: Final = "containerlab-frr-config-v1"
+CONFIG_PARSER_VERSION: Final = "frr-config-v1"
 CONFIG_SEMANTIC_MODEL_VERSION: Final = "frr-config-v1"
-LLDP_PARSER_VERSION: Final = "containerlab-frr-lldp-v1"
+LLDP_PARSER_VERSION: Final = "frr-lldp-v1"
 LLDP_SEMANTIC_MODEL_VERSION: Final = "lldp-adjacency-v1"
-VRRP_PARSER_VERSION: Final = "containerlab-frr-vrrp-v1"
+VRRP_PARSER_VERSION: Final = "frr-vrrp-v1"
 VRRP_SEMANTIC_MODEL_VERSION: Final = "vrrp-instance-v1"
 
 _DEFAULT_VRF: Final = "default"
@@ -160,7 +160,7 @@ def compile_read(request: ReadRequest) -> FrrCommand:
         request: 已通过权限与能力校验的只读请求。
 
     Returns:
-        可直接交给 `DockerExecTransport.exec_read_only` 的命令。
+        只读查询命令。
 
     Raises:
         UnsupportedCapability: 操作未注册，或作用域超出当前模板（非 Loc-RIB 表）。
@@ -229,7 +229,7 @@ def compile_read(request: ReadRequest) -> FrrCommand:
     if request.operation == READ_IP_ROUTE:
         return _compile_ip_route(request, vrf, scope)
 
-    raise UnsupportedCapability(f"{request.operation} has no Containerlab FRR template")
+    raise UnsupportedCapability(f"{request.operation} has no FRR template")
 
 
 def _compile_bgp_route(

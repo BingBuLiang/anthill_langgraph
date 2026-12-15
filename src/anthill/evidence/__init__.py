@@ -1,1 +1,1 @@
-"""Evidence ledger, lineage, and coverage reasoning (L2)."""
+"""Immutable observations, exact spans and verified archive access."""

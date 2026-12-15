@@ -4,14 +4,13 @@ from collections import Counter
 from datetime import UTC, datetime
 
 import pytest
-from test_runtime_evaluation import CASE, FACT, GDA, HVA, INSPECT, WAIT, append_observation, diagnose, proposal
+from test_runtime_evaluation import CASE, GDA, HVA, INSPECT, WAIT, append_observation, diagnose, proposal
 from test_structural_assertions_k4 import (
     CFG, STATE, StructuralEnvironment, SCOPING, interface, record_nodes, restore,
 )
 
 from anthill.case.records import CaseStatus
-from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
-from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.policy import HostPolicy
 from anthill.host.history import delivered_messages
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -27,7 +26,7 @@ def capture(store, name, text):
     data = text.encode()
     digest = store.raw_outputs(CASE).put(data)
     with store.transaction() as tx:
-        tx.append_observation(ObservationRecord(
+        row = tx.register_observation(ObservationRecord(
             observation_id=oid, request_id=name, case_id=CASE, device=request.device,
             operation=request.operation, request=request, status="SUCCEEDED",
             collected_at=now, raw_archive_status="AVAILABLE",
@@ -36,14 +35,7 @@ def capture(store, name, text):
             raw_output_refs=(RawOutputRef(stream="stdout", digest=digest,
                                            captured_bytes=len(data), capture_complete=True),),
         ))
-        tx.append_evidence(EvidenceRecord(
-            case_id=CASE, evidence_id=f"ev:{oid}:raw-cli", observation_id=oid, subject_key=oid,
-            origin="OBSERVED_STATE", fact={"kind": "raw_cli", "archive_digest": digest},
-            coverage=Coverage(domain="config", completeness="COMPLETE", negative_proof="OPEN_WORLD"),
-            version=VersionAnchor(observed_at=now, config_epoch=CFG, state_epoch=STATE),
-            parser_version="fixture",
-        ))
-    return restore(oid)
+    return restore(row.observation_id)
 
 
 @pytest.mark.parametrize("withdraw", [False, True])
@@ -59,7 +51,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
         counts[role] += 1
         n = counts[role]
         feedback = feedback_from_wire(ctx, sdk[-1])
-        assert "cognition" not in ctx["workbench"]
+        assert "workbench" not in ctx
         if role == SCOPING:
             if n == 1:
                 pins["scoping"] = ctx["inbound"][0]
@@ -72,8 +64,8 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
                 assert feedback[0]["result"]["nodes_changed"] == 1
                 return [("query_topology", {"node": interface()["id"]})]
             if n == 4:
-                [pins["node"]] = [p for p in ctx["workbench"]["material_refs"] if p.startswith("topology:node:")]
-                assert pins["node"] in ctx["workbench"]["material_refs"]
+                [pins["node"]] = [p for p in ctx["projection"]["material_refs"] if p.startswith("topology:node:")]
+                assert pins["node"] in ctx["projection"]["material_refs"]
                 return [("report", {"request_id": pins["scoping"], "content": "Interface recorded.", "references": [pins["node"]]}), WAIT]
             if n == 5:
                 assert ctx["events"][0]["message"]["references"] == [pins["node"]]
@@ -95,7 +87,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
                 return [("report", {
                     "request_id": pins["hva"], "reviews": [{
                         "target_ref": pins["hyp"], "coverage": "FULL_MECHANISM", "verdict": "SUPPORTED",
-                        "reason": "Closed state prevents the recorded operation.", "references": [FACT],
+                        "reason": "Closed state prevents the recorded operation.", "references": [pins["state"]],
                     }],
                 }), WAIT]
         assert role == GDA
@@ -109,12 +101,15 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
                 "rationale": "Check state.", "fault_targets": ["EXAMPLE"], "sources": [pins["node"]],
             }]}), INSPECT]
         if n == 3:
+            pins["state"] = feedback[1]["result"]["material_ref"]
             [pins["hyp"]] = feedback[0]["result"]["hypotheses"]
             return [("request", {"receiver": HVA, "content": "Check mechanism.",
                                  "targets": [pins["hyp"]]}), WAIT]
         if n == 4:
             pins["review"] = ctx["events"][0]["message"]["message_id"]
-            return [proposal(pins["hyp"], [pins["review"]])]
+            name, body = proposal(pins["hyp"], [pins["review"]])
+            body["sources"] = body["locations"][0]["sources"] = [pins["state"]]
+            return [(name, body)]
         if n == 5:
             assert feedback[0]["outcome"] == "EXECUTED", feedback
             pins["proposal"] = feedback[0]["result"]
@@ -125,7 +120,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
             return [("finish", {"note": "Conclude.", "results": [pins["proposal"]]})]
         return [WAIT]
 
-    result, _ = await diagnose(store, monkeypatch, respond, environment=StructuralEnvironment(), submitted=sdk, workbench_enabled=False,
+    result, _ = await diagnose(store, monkeypatch, respond, environment=StructuralEnvironment(), submitted=sdk,
                                allow_model_raw_output=True, host_policy=HostPolicy(
         readable_devices={"EXAMPLE"}, allowed_operations={"READ_CLI", "READ_LLDP_NEIGHBORS"},
         allowed_config_sections={"all"},
@@ -146,5 +141,5 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
             assert result.status == CaseStatus.STOPPED and result.diagnosis_result is None
         else:
             assert finish["outcome"] == "ACCEPTED" and result.status == CaseStatus.COMPLETED
-            assert result.diagnosis_result.evidence_ids == (FACT,)
+            assert result.diagnosis_result.evidence_ids == (pins["state"],)
             assert result.diagnosis_result.proposal.report_refs == (pins["review"],)

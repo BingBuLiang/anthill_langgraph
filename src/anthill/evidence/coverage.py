@@ -1,30 +1,16 @@
-"""Evidence coverage and absence proof semantics (L2 Observation & Evidence).
+"""Byte coverage of one capture, independent of its diagnostic interpretation."""
 
-This module implements coverage-based reasoning rules, determining whether an
-observation's coverage is sufficient to prove negative claims (absence of entities).
-"""
+from collections.abc import Callable, Collection
+from hashlib import sha256
 
-from collections.abc import Callable, Collection, Mapping
-
-from anthill.evidence.capture import configuration_capture, configuration_capture_complete
-from anthill.evidence.excerpts import EvidenceSpan
-from anthill.evidence.observation_records import ObservationRecord
-from anthill.evidence.status import EvidenceOrigin, ObservationStatus
-from anthill.evidence.records import EvidenceRecord
-
-
-def observed_absence_domain(record: EvidenceRecord) -> str | None:
-    """Return the closed domain of an explicit negative field observation."""
-    domain = record.coverage.domain
-    if (record.origin is EvidenceOrigin.OBSERVED_STATE
-            and record.fact.get("present") is False
-            and record.coverage.can_prove_absence(domain)):
-        return domain
-    return None
+from anthill.evidence.observations import ObservationRecord, ObservationStatus
+from anthill.evidence.pool import EvidenceSpan
+from anthill.network.capture import configuration_capture, configuration_capture_complete
 
 
 def range_gaps(
-    bounds: tuple[int, int], spans: list[tuple[int, int, str]],
+    bounds: tuple[int, int],
+    spans: list[tuple[int, int, str]],
 ) -> list[tuple[int, int]]:
     cursor, end = bounds
     missing = []
@@ -40,7 +26,6 @@ def range_gaps(
     return missing
 
 
-
 def complete_configuration_coverage(
     source: ObservationRecord,
     windows: Collection[EvidenceSpan],
@@ -54,11 +39,17 @@ def complete_configuration_coverage(
     """
     scope = configuration_capture(source)
     if (
-        scope is None or scope[0] is not None
-        or not config_epoch or source.payload.get("config_epoch") != config_epoch
+        scope is None
+        or scope[0] is not None
+        or not config_epoch
+        or source.payload.get("config_epoch") != config_epoch
         or source.raw_archive_status != "AVAILABLE"
         or source.status is not ObservationStatus.SUCCEEDED
-        or source.truncated or source.error_code
+        or source.truncated
+        or source.payload.get("query_warning")
+        or source.error_code
+        or source.exit_code not in (None, 0)
+        or source.payload.get("cli_status") in {"COMMAND_ERROR", "EMPTY_OUTPUT"}
     ):
         return False
     stdout = [ref for ref in source.raw_output_refs if ref.stream == "stdout"]
@@ -70,37 +61,17 @@ def complete_configuration_coverage(
     intervals = [
         (span.start_byte, span.end_byte, span.slice_digest)
         for span in windows
-        if span.observation_id == source.observation_id and span.stream == "stdout"
-        and span.blob_digest == blob.digest and span.end_byte <= blob.captured_bytes
+        if span.observation_id == source.observation_id
+        and span.stream == "stdout"
+        and span.blob_digest == blob.digest
+        and span.end_byte <= blob.captured_bytes
     ]
-    return not range_gaps((0, blob.captured_bytes), intervals) and configuration_capture_complete(
-        read_capture(blob.digest, blob.captured_bytes), scope[1],
+    if range_gaps((0, blob.captured_bytes), intervals):
+        return False
+    data = read_capture(blob.digest, blob.captured_bytes)
+    return (
+        len(data) == blob.captured_bytes
+        and sha256(data).hexdigest() == blob.digest
+        and all(sha256(data[start:end]).hexdigest() == digest for start, end, digest in intervals)
+        and configuration_capture_complete(data, scope[1])
     )
-
-
-def unread_handoffs(
-    locators: Mapping[tuple[str, int, int | None], str], *, coverage: Callable[..., dict | None],
-) -> dict[tuple[str, int, int | None], str]:
-    """Intersect each handoff with the authorized receiver's unconfirmed bytes.
-
-    A proposed request or an outstanding transport reservation is not a receipt.
-    Do not donate the sender's coverage, or expand a caller's exact byte range.
-    """
-    unread = {}
-    checked = {}
-    for locator, digest in locators.items():
-        observation, start, end = locator
-        key = observation, digest
-        if key not in checked:
-            checked[key] = coverage(observation, expected_digest=digest)
-        if (source := checked[key]) is None:
-            continue
-        stop = source["captured_bytes"] if end is None else end
-        if not 0 <= start < stop <= source["captured_bytes"]:
-            continue
-        for left, right in source["unread_ranges"]:
-            lower, upper = max(left, start), min(right, stop)
-            if lower < upper:
-                gap = locator if (lower, upper) == (start, stop) else (observation, lower, upper)
-                unread[gap] = digest
-    return unread

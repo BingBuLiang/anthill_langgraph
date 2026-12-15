@@ -11,13 +11,12 @@ from ipaddress import ip_address, ip_network
 from math import isfinite
 from re import fullmatch
 
-from anthill.evidence.status import ObservationStatus
-from anthill.network.read_types import PrefixQuerySemantics
 from anthill.contracts.errors import ContractViolation
-from anthill.network.reads import ReadRequest, bgp_route_selection
-from anthill.evidence.observation_records import ObservationRecord
+from anthill.evidence.observations import ObservationRecord, ObservationStatus
 from anthill.network.capabilities import BgpRouteCapability, BgpRouteResponse, BgpRouteScope
 from anthill.network.frr import compile_read
+from anthill.network.read_types import PrefixQuerySemantics
+from anthill.network.reads import ReadRequest, bgp_route_selection
 
 PEER_PROJECTION_VERSION = "frr-peer-exact-v1"
 LOC_RIB_PROJECTION_VERSION = "frr-loc-rib-exact-v1"
@@ -214,7 +213,7 @@ def _read_route_capture(
         reject()
     try:
         command = compile_read(request)
-        capability = BgpRouteCapability(parser_version="containerlab-frr-v3", semantic_model_version="bgp-route-v4")
+        capability = BgpRouteCapability(parser_version="frr-v3", semantic_model_version="bgp-route-v4")
         scope = capability.requested_scope(request)
     except (ValueError, KeyError, TypeError):
         reject()

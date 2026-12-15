@@ -1,23 +1,4 @@
-r"""Q11（T06-H）：Capability → Request → Observation → Evidence 的来源一致性。
-
-**为什么不加运行期断言**
-
-四条链环各有自己的约束来源：
-
-```text
-CapabilityRegistry 以 capability.operation 为唯一键
-        ↓ get(request.operation)
-ObservationRecord.matches_request() 核对 operation
-        ↓
-ObservationInterpreter 写入 EvidenceRecord.capability
-```
-
-在当前“以 operation 为键、无别名注册”的设计里
-$\operatorname{op}(c)=\operatorname{op}(req)=\operatorname{op}(obs)$ 由结构保证，
-再写一条 `assert` 只是同义反复；而且 `python -O` 会移除断言，它也不能充当安全
-边界。因此这里用测试钉住结构约束本身，等真的引入 operation alias 时再回来
-审视这组契约（届时 provenance 必须记录“实际执行语义”，不能靠字符串相等）。
-"""
+"""Network parsers match their registered operation and original request."""
 
 from __future__ import annotations
 
@@ -31,22 +12,13 @@ import pytest
 from anthill.contracts.base import StrictModel
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.evidence.status import (
-    CoverageCompleteness,
-    EvidenceOrigin,
-    EvidenceReadStatus,
-    NegativeProofStatus,
-    ObservationStatus,
-)
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.errors import ObservationProcessingError
-from anthill.evidence.records import Coverage, EvidenceRecord
 from anthill.network.reads import ReadRequest, ReadScope
-from anthill.evidence.interpreter import ObservationInterpreter
-from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.evidence.observation_records import ObservationRecord
+from anthill.evidence.observations import ObservationRecord
 from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
+from anthill.network.capabilities import DomainClosure, ParseStatus, CoverageCompleteness, Coverage
+from anthill.evidence.observations import ObservationStatus
 from anthill.network.capabilities import (
     CapabilityEvidenceDraft,
     CapabilityReadResult,
@@ -91,11 +63,11 @@ class _EchoCapability:
     ) -> CapabilityReadResult:
         self.seen_operations.append(request.operation)
         return CapabilityReadResult(
-            status=EvidenceReadStatus.ACQUIRED,
+            status=ParseStatus.ACQUIRED,
             coverage=Coverage(
                 domain=f"{request.device}/echo",
                 completeness=CoverageCompleteness.COMPLETE,
-                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+                negative_proof=DomainClosure.CLOSED_WORLD,
             ),
             evidence=(CapabilityEvidenceDraft(
                 subject_key=json.dumps(["DEVICE", request.device]),
@@ -103,11 +75,10 @@ class _EchoCapability:
                 coverage=Coverage(
                     domain=f"{request.device}/echo",
                     completeness=CoverageCompleteness.COMPLETE,
-                    negative_proof=NegativeProofStatus.CLOSED_WORLD,
+                    negative_proof=DomainClosure.CLOSED_WORLD,
                 ),
                 config_epoch="cfg-1",
                 state_epoch="state-1",
-                origin=EvidenceOrigin.OBSERVED_STATE,
             ),),
         )
 
@@ -141,7 +112,7 @@ def _case() -> CaseRecord:
 
 def _pipeline(
     capability: _EchoCapability | None = None,
-) -> tuple[GatekeepingReadGateway, InMemoryObservationStore, ObservationInterpreter]:
+) -> tuple[GatekeepingReadGateway, InMemoryObservationStore, CapabilityRegistry]:
     registry = CapabilityRegistry([capability or _EchoCapability()])
     observations = InMemoryObservationStore()
     adapter = FakeReadGateway({("CE", _OPERATION): FakeResponse(payload={"value": "ok"})})
@@ -150,7 +121,7 @@ def _pipeline(
         # 显式的测试策略（生产装配传任务契约白名单，见 SDO-P0.4 / R-10）。
         permissions=ReadPermissionPolicy(set(registry.operations)),
     )
-    return gateway, observations, ObservationInterpreter(registry)
+    return gateway, observations, registry
 
 
 def test_capability_registry_rejects_duplicate_operation() -> None:
@@ -165,25 +136,21 @@ def test_capability_registry_rejects_empty_operation() -> None:
         CapabilityRegistry([_NamelessCapability()])
 
 
-async def test_interpreter_uses_the_registered_request_operation() -> None:
+async def test_registry_uses_the_registered_request_operation() -> None:
     r"""解释器按**请求的** operation 取能力，而不是按观测或猜测。"""
     capability = _EchoCapability()
-    gateway, _, interpreter = _pipeline(capability)
+    gateway, _, registry = _pipeline(capability)
     request = _request()
 
     observation = await gateway.read(request)
-    result = interpreter.interpret_result(request, observation)
-
+    result = registry.get(request.operation).interpret_payload(request, observation.payload)
+    assert result.evidence
     assert capability.seen_operations == [_OPERATION, _OPERATION]
-    (record,) = result.records
-    assert record.capability == request.operation
 
 
 def test_observation_operation_must_match_request() -> None:
     r"""`matches_request()` 把 operation 纳入一致性：错位观测进不了可信证据。"""
     capability = _EchoCapability()
-    registry = CapabilityRegistry([capability])
-    interpreter = ObservationInterpreter(registry)
     request = _request()
     foreign = ObservationRecord(
         observation_id="obs:foreign",
@@ -197,49 +164,4 @@ def test_observation_operation_must_match_request() -> None:
     )
 
     assert not foreign.matches_request(request)
-    with pytest.raises(ObservationProcessingError, match="request mismatch"):
-        interpreter.interpret_result(request, foreign)
-    # 错位观测没有被解释，能力也就没有被调用。
     assert capability.seen_operations == []
-
-
-async def test_new_gateway_evidence_carries_capability_provenance() -> None:
-    r"""新证据必须带能力指纹，且与观测、请求三者一致。"""
-    gateway, _, interpreter = _pipeline()
-    request = _request()
-
-    observation = await gateway.read(request)
-    result = interpreter.interpret_result(request, observation)
-
-    (record,) = result.records
-    assert observation.operation == request.operation
-    assert record.capability == observation.operation == _OPERATION
-    assert record.parser_version == "echo/1"
-
-
-def test_legacy_evidence_without_capability_is_still_loadable() -> None:
-    r"""指纹字段引入前的记录没有 `capability`：照样能读，只是不展示事实摘要。"""
-    legacy = EvidenceRecord(
-        evidence_id="ev:legacy",
-        observation_id="obs:legacy",
-        case_id=_CASE,
-        subject_key=json.dumps(["DEVICE", "CE"]),
-        fact={"value": "ok"},
-        coverage=Coverage(
-            domain="CE/echo",
-            completeness=CoverageCompleteness.COMPLETE,
-            negative_proof=NegativeProofStatus.OPEN_WORLD,
-        ),
-        version={"config_epoch": "cfg-1", "state_epoch": "state-1", "observed_at": _TIME},
-        origin=EvidenceOrigin.OBSERVED_STATE,
-        parser_version="echo/0",
-    )
-
-    assert legacy.capability is None
-    # 旧记录序列化后再读入仍然合法：缺省值不是“任意能力”，而是“没有指纹”。
-    restored = EvidenceRecord.model_validate(legacy.model_dump())
-    assert restored == legacy
-
-    ledger = InMemoryEvidenceLedger()
-    ledger.append_once(restored)
-    assert ledger.active_for_case(_CASE) == (restored,)

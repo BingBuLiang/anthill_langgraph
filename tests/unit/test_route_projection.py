@@ -6,11 +6,11 @@ import pytest
 
 from anthill.contracts.errors import ContractViolation
 from anthill.network.reads import ReadRequest, ReadScope
-from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.network.capabilities import BgpRouteCapability
 from anthill.network.frr import compile_read
 from anthill.network.route_projection import project_bgp_route, project_peer_route
-from fixtures.route_evidence import (
+from tests.fixtures.route_evidence import (
     ACCEPTED_Q_RAW, ADVERTISED_RAW, LOC_RIB_RAW, RECEIVED_RAW,
     RECEIVED_LIST_VARIANT_RAW, SOFT_RECONFIG_WARNING_RAW, BAD_PEER_WARNING_RAW,
 )
@@ -47,7 +47,7 @@ def test_projection_only_exact_prefix(table, key, row):
     assert "totalPrefixCounter" not in str(result)
     assert result["completeness"] == "COMPLETE"
     assert result["config_epoch"] == "c1"
-    capability = BgpRouteCapability(parser_version="containerlab-frr-v3", semantic_model_version="bgp-route-v4")
+    capability = BgpRouteCapability(parser_version="frr-v3", semantic_model_version="bgp-route-v4")
     assert capability.interpret_payload(request, result).evidence[0].fact["present"] is True
 
 

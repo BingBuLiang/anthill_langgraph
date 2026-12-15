@@ -7,26 +7,13 @@ import pytest
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.contracts.base import StrictModel
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.evidence.status import (
-    CoverageCompleteness,
-    EvidenceOrigin,
-    EvidenceReadStatus,
-    NegativeProofStatus,
-    ObservationStatus,
-)
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.errors import ObservationProcessingError
-from anthill.evidence.records import Coverage, EvaluationContext
 from anthill.network.reads import ReadRequest, ReadScope
-from anthill.evidence.applicability import (
-    EvidenceApplicability,
-    assess_applicability,
-)
-from anthill.evidence.interpreter import ObservationInterpreter
-from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.evidence.observation_records import ObservationRecord
+from anthill.evidence.observations import ObservationRecord
 from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
+from anthill.network.capabilities import DomainClosure, ParseStatus, CoverageCompleteness, Coverage
+from anthill.evidence.observations import ObservationStatus
 from anthill.network.capabilities import (
     READ_BGP_ROUTE,
     BgpRouteCapability,
@@ -74,9 +61,9 @@ def route_payload(
 
 
 def pipeline(
-    fixture: FakeResponse, negative_proof: NegativeProofStatus = NegativeProofStatus.CLOSED_WORLD
+    fixture: FakeResponse, negative_proof: DomainClosure = DomainClosure.CLOSED_WORLD
 ) -> tuple[
-    GatekeepingReadGateway, FakeReadGateway, InMemoryObservationStore, ObservationInterpreter
+    GatekeepingReadGateway, FakeReadGateway, InMemoryObservationStore, CapabilityRegistry
 ]:
     adapter = FakeReadGateway({("CE", READ_BGP_ROUTE): fixture})
     capabilities = CapabilityRegistry(
@@ -102,53 +89,56 @@ def pipeline(
         # 显式的测试策略：本用例只注册一个能力，宽口径由测试自己声明。
         permissions=ReadPermissionPolicy(set(capabilities.operations)),
     )
-    return gateway, adapter, observations, ObservationInterpreter(capabilities)
+    return gateway, adapter, observations, capabilities
 
 
 async def test_truncated_observation_cannot_supply_complete_coverage() -> None:
-    gateway, _, _, interpreter = pipeline(FakeResponse(payload=route_payload()))
+    gateway, _, _, registry = pipeline(FakeResponse(payload=route_payload()))
     request = route_request()
     observation = (await gateway.read(request)).model_copy(update={"truncated": True})
 
-    with pytest.raises(ObservationProcessingError, match="cannot have complete coverage"):
-        interpreter.interpret_result(request, observation)
+    assert observation.truncated and not observation.usable_stdout
 
 
 @pytest.mark.parametrize(
     ("payload", "negative_proof", "expected"),
     [
-        ({}, NegativeProofStatus.CLOSED_WORLD, None),
+        ({}, DomainClosure.CLOSED_WORLD, None),
         (
             route_payload(completeness=CoverageCompleteness.PARTIAL),
-            NegativeProofStatus.CLOSED_WORLD,
+            DomainClosure.CLOSED_WORLD,
             None,
         ),
-        (route_payload(), NegativeProofStatus.UNKNOWN, None),
-        (route_payload(), NegativeProofStatus.OPEN_WORLD, None),
-        (route_payload(), NegativeProofStatus.CLOSED_WORLD, False),
+        (route_payload(), DomainClosure.UNKNOWN, None),
+        (route_payload(), DomainClosure.OPEN_WORLD, None),
+        (route_payload(), DomainClosure.CLOSED_WORLD, False),
         (
             route_payload(present=True, completeness=CoverageCompleteness.PARTIAL),
-            NegativeProofStatus.UNKNOWN,
+            DomainClosure.UNKNOWN,
             True,
         ),
     ],
 )
 async def test_success_coverage_controls_absence(payload, negative_proof, expected) -> None:
-    gateway, _, observations, interpreter = pipeline(FakeResponse(payload=payload), negative_proof)
+    gateway, _, observations, registry = pipeline(FakeResponse(payload=payload), negative_proof)
     request = route_request()
     observation = await gateway.read(request)
 
     assert observations.get(observation.observation_id) == observation
     assert observation.status is ObservationStatus.SUCCEEDED
-    result = interpreter.interpret_result(request, observation)
+    if not payload:
+        with pytest.raises(ContractViolation):
+            registry.get(request.operation).interpret_payload(request, observation.payload)
+        return
+    result = registry.get(request.operation).interpret_payload(request,observation.payload)
     if expected is None:
-        assert result.records == ()
-        assert result.status is EvidenceReadStatus.INCOMPLETE
+        assert result.evidence == ()
+        assert result.status is ParseStatus.INCOMPLETE
     else:
-        (record,) = result.records
+        (record,) = result.evidence
         assert result.coverage == record.coverage
         assert result.status is (
-            EvidenceReadStatus.ACQUIRED if expected is False else EvidenceReadStatus.INCOMPLETE
+            ParseStatus.ACQUIRED if expected is False else ParseStatus.INCOMPLETE
         )
         assert record.fact == {
         "prefix": "192.0.2.0/24", "present": expected,
@@ -165,28 +155,27 @@ async def test_response_outside_requested_scope_is_rejected(dimension, value) ->
     payload["scope"][dimension] = value
     if dimension == "afi_safi":
         payload["scope"]["prefix"] = "2001:db8::/32"
-    gateway, _, observations, interpreter = pipeline(FakeResponse(payload=payload))
+    gateway, _, observations, registry = pipeline(FakeResponse(payload=payload))
     request = route_request()
     observation = await gateway.read(request)
 
-    with pytest.raises(ObservationProcessingError, match="route response|route scope|query semantics"):
-        interpreter.interpret(request, observation)
+    with pytest.raises(ContractViolation, match="route response|route scope|query semantics"):
+        registry.get(request.operation).interpret_payload(request,observation.payload)
     assert observations.get(observation.observation_id) == observation
 
 
 @pytest.mark.parametrize("status", [ObservationStatus.SUCCEEDED, ObservationStatus.FAILED])
 async def test_error_output_is_archived_without_route_evidence(status) -> None:
     payload = {"raw": "Error"}
-    gateway, _, observations, interpreter = pipeline(FakeResponse(status=status, payload=payload))
+    gateway, _, observations, registry = pipeline(FakeResponse(status=status, payload=payload))
     request = route_request()
     observation = await gateway.read(request)
 
     if status is ObservationStatus.SUCCEEDED:
-        with pytest.raises(ObservationProcessingError) as exc_info:
-            interpreter.interpret(request, observation)
-        assert exc_info.value.observation_id == observation.observation_id
+        with pytest.raises(ContractViolation):
+            registry.get(request.operation).interpret_payload(request,observation.payload)
     else:
-        assert interpreter.interpret(request, observation) == ()
+        assert not observation.usable_stdout
     assert observations.get(observation.observation_id) == observation
     assert observation.payload == payload
 
@@ -203,7 +192,7 @@ async def test_error_output_is_archived_without_route_evidence(status) -> None:
     ],
 )
 async def test_gatekeeping_blocks_and_records_invalid_reads(updates, status, code) -> None:
-    gateway, adapter, observations, interpreter = pipeline(FakeResponse(payload=route_payload()))
+    gateway, adapter, observations, registry = pipeline(FakeResponse(payload=route_payload()))
     request = route_request(**updates)
     observation = await gateway.read(request)
 
@@ -211,11 +200,11 @@ async def test_gatekeeping_blocks_and_records_invalid_reads(updates, status, cod
     assert observation.status is status
     assert observation.error_code == code
     assert observations.get(observation.observation_id) == observation
-    assert interpreter.interpret(request, observation) == ()
+    assert not observation.usable_stdout
 
 
 async def test_gateway_archives_adapter_timeout(monkeypatch) -> None:
-    gateway, adapter, observations, interpreter = pipeline(FakeResponse())
+    gateway, adapter, observations, registry = pipeline(FakeResponse())
 
     async def timeout(request: ReadRequest) -> None:
         raise TimeoutError
@@ -226,79 +215,7 @@ async def test_gateway_archives_adapter_timeout(monkeypatch) -> None:
 
     assert observation.status is ObservationStatus.TIMED_OUT
     assert observations.get(observation.observation_id) == observation
-    assert interpreter.interpret(request, observation) == ()
-
-
-async def test_ledger_snapshots_records_and_preserves_lineage_and_validity_events() -> None:
-    gateway, _, observations, interpreter = pipeline(FakeResponse(payload=route_payload()))
-    request = route_request()
-    observation = await gateway.read(request)
-    (record,) = interpreter.interpret(request, observation)
-    second_span = record.model_copy(update={"evidence_id": "another-span"}, deep=True)
-    ledger = InMemoryEvidenceLedger()
-    ledger.append_once(record)
-    ledger.append_once(record.model_copy(deep=True))
-    ledger.append_once(second_span)
-
-    assert source_observation_ids(ledger.find(record.case_id, record.subject_key)) == {
-        observation.observation_id
-    }
-    observation.payload["scope"]["vrf"] = "changed"
-    archived = observations.get(observation.observation_id)
-    assert archived is not None
-    assert archived.payload["scope"]["vrf"] == "default"
-
-    stored = ledger.get(record.evidence_id)
-    assert stored is not None
-    stored.fact["present"] = True
-    assert ledger.get(record.evidence_id) == record
-    record.fact["present"] = True
-    with pytest.raises(ContractViolation, match="conflicting evidence ID"):
-        ledger.append_once(record)
-
-    event = ledger.mark_invalid(record.evidence_id, "epoch changed")
-    assert ledger.invalidations(record.evidence_id) == (event,)
-    assert ledger.get(record.evidence_id) is not None
-    assert ledger.find(record.case_id, record.subject_key) == (second_span,)
-    assert len(ledger.find(record.case_id, record.subject_key, include_invalid=True)) == 2
-
-
-async def test_epoch_scope_and_time_control_evidence_reuse() -> None:
-    gateway, _, _, interpreter = pipeline(
-        FakeResponse(payload=route_payload(present=True), collected_at=TIME)
-    )
-    request = route_request()
-    (record,) = interpreter.interpret(request, await gateway.read(request))
-    context = EvaluationContext(config_epoch="C1", state_epoch="S1", semantic_model_version="bgp-1")
-    target = {"case_id": record.case_id, "subject_key": record.subject_key}
-
-    assert assess_applicability(record, context, **target) is EvidenceApplicability.APPLICABLE
-    for field, wrong_version in (
-        ("config_epoch", "C2"),
-        ("state_epoch", "S2"),
-        ("semantic_model_version", "bgp-2"),
-    ):
-        other = context.model_copy(update={field: wrong_version})
-        assert assess_applicability(record, other, **target) is EvidenceApplicability.NOT_APPLICABLE
-
-    for field in ("config_epoch", "state_epoch"):
-        unknown = context.model_copy(update={field: None})
-        assert assess_applicability(record, unknown, **target) is EvidenceApplicability.UNKNOWN
-        unknown_record = record.model_copy(
-            update={"version": record.version.model_copy(update={field: None})}
-        )
-        assert (
-            assess_applicability(unknown_record, context, **target) is EvidenceApplicability.UNKNOWN
-        )
-
-    assert (
-        assess_applicability(record, context, case_id=record.case_id, subject_key="other-vrf")
-        is EvidenceApplicability.NOT_APPLICABLE
-    )
-
-    later_version = record.version.model_copy(update={"state_epoch": "S2"})
-    later = record.model_copy(update={"version": later_version, "fact": {"present": False}})
-    assert assess_applicability(later, context, **target) is EvidenceApplicability.NOT_APPLICABLE
+    assert not observation.usable_stdout
 
 
 async def test_fake_supports_multiple_reads_with_distinct_observation_lineage() -> None:
@@ -307,7 +224,7 @@ async def test_fake_supports_multiple_reads_with_distinct_observation_lineage() 
             BgpRouteCapability(
                 parser_version="fake-1",
                 semantic_model_version="bgp-1",
-                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+                negative_proof=DomainClosure.CLOSED_WORLD,
             )
         ]
     )
@@ -339,7 +256,7 @@ async def test_fake_supports_multiple_reads_with_distinct_observation_lineage() 
         adapter, case=case, capabilities=capabilities, observations=observations,
         permissions=ReadPermissionPolicy(set(capabilities.operations)),
     )
-    interpreter = ObservationInterpreter(capabilities)
+    registry = capabilities
 
     initial_observation = await gateway.read(target)
     later_observation = await gateway.read(retry)
@@ -357,13 +274,13 @@ async def test_fake_supports_multiple_reads_with_distinct_observation_lineage() 
     for observation in (initial_observation, later_observation, repeat_observation):
         assert observations.get(observation.observation_id) == observation
 
-    (initial,) = interpreter.interpret(target, initial_observation)
-    (later,) = interpreter.interpret(retry, later_observation)
+    (initial,) = registry.get(target.operation).interpret_payload(target,initial_observation.payload).evidence
+    (later,) = registry.get(retry.operation).interpret_payload(retry,later_observation.payload).evidence
     assert initial.fact["present"] is True
     assert later.fact["present"] is False
-    assert initial.version.observed_at < later.version.observed_at
-    assert initial.version.state_epoch != later.version.state_epoch
-    assert initial.observation_id != later.observation_id
+    assert initial_observation.version.observed_at < later_observation.version.observed_at
+    assert initial_observation.version.state_epoch != later_observation.version.state_epoch
+    assert initial_observation.observation_id != later_observation.observation_id
 
 
 @pytest.mark.parametrize(
@@ -376,12 +293,12 @@ async def test_fake_supports_multiple_reads_with_distinct_observation_lineage() 
 )
 async def test_route_response_contract_rejects_non_selected_payloads(updates) -> None:
     payload = route_payload(present=True) | updates
-    gateway, _, _, interpreter = pipeline(FakeResponse(payload=payload))
+    gateway, _, _, registry = pipeline(FakeResponse(payload=payload))
     request = route_request()
     observation = await gateway.read(request)
 
-    with pytest.raises(ObservationProcessingError, match="route response|selected"):
-        interpreter.interpret(request, observation)
+    with pytest.raises(ContractViolation, match="route response|selected"):
+        registry.get(request.operation).interpret_payload(request,observation.payload)
 
 
 class _StaticResponse(StrictModel):
@@ -413,10 +330,10 @@ class _StaticCapability:
         coverage = Coverage(
             domain="static:1",
             completeness=CoverageCompleteness.COMPLETE,
-            negative_proof=NegativeProofStatus.CLOSED_WORLD,
+            negative_proof=DomainClosure.CLOSED_WORLD,
         )
         return CapabilityReadResult(
-            status=EvidenceReadStatus.ACQUIRED,
+            status=ParseStatus.ACQUIRED,
             coverage=coverage,
             evidence=(
                 CapabilityEvidenceDraft(
@@ -425,12 +342,11 @@ class _StaticCapability:
                     coverage=coverage,
                     config_epoch=body.epoch,
                     state_epoch=body.epoch,
-                    origin=EvidenceOrigin.OBSERVED_STATE,
                 ),
             ),
         )
 
-def test_interpreter_uses_capability_result_schema_and_semantics() -> None:
+def test_registry_uses_capability_result_schema_and_semantics() -> None:
     capabilities = CapabilityRegistry([_StaticCapability()])
     request = ReadRequest(
         request_id="static-1",
@@ -450,12 +366,9 @@ def test_interpreter_uses_capability_result_schema_and_semantics() -> None:
         request=request,
     )
 
-    result = ObservationInterpreter(capabilities).interpret_result(request, observation)
+    result = capabilities.get(request.operation).interpret_payload(request,observation.payload)
 
-    (record,) = result.records
+    (record,) = result.evidence
     assert record.fact == {"value": 7}
     assert record.coverage.domain == "static:1"
-    assert record.origin is EvidenceOrigin.OBSERVED_STATE
-    assert record.parser_version == "static-1"
-    assert record.semantic_model_version is None
-    assert record.evidence_id == "ev:obs:static-1:static-value"
+    assert capabilities.get(request.operation).parser_version == "static-1"

@@ -4,9 +4,9 @@ import asyncio
 from time import time
 from uuid import uuid4
 
-from anthill.host.resources import BudgetResource
-from anthill.host.exceptions import BudgetExceeded
+from anthill.context.projection import load_context
 from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.evidence.tools import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.host.budget import reserve, settle
 from anthill.host.dispatch import (
     complete_external,
@@ -15,16 +15,23 @@ from anthill.host.dispatch import (
     start,
     terminate,
 )
-from anthill.host.exceptions import ModelCallFailed
-from anthill.host.native_tools import communication_tools, native_actions, tool_arguments
+from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
 from anthill.host.history import (
-    CANCEL_EVENTS, STRUCTURED_READ_EVENTS, TOPOLOGY_WRITE_EVENTS,
-    HANDOFF_ATTEMPTS, SCOPING, confirm_delivery, delivered_messages, record_reply,
-    repeated_verifier_stall, scoping_handoff, structure_changed,
+    CANCEL_EVENTS,
+    HANDOFF_ATTEMPTS,
+    SCOPING,
+    STRUCTURED_READ_EVENTS,
+    TOPOLOGY_WRITE_EVENTS,
+    confirm_delivery,
+    delivered_messages,
+    record_reply,
+    repeated_verifier_stall,
+    scoping_handoff,
+    structure_changed,
 )
+from anthill.host.native_tools import communication_tools, native_actions, tool_arguments
 from anthill.host.report_authority import GENERAL, VERIFIER
-from anthill.evidence.proposals import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
-from anthill.context.projection import load_context
+from anthill.host.resources import BudgetResource
 
 
 def _recovery_progress(event):

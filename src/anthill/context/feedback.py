@@ -5,16 +5,12 @@ from json import dumps, loads
 from pydantic import ValidationError
 
 from anthill.communication.messages import ACTIONS
-from anthill.evidence.proposals import (
-    CONTEXT_RECALL_ACTIONS,
+from anthill.evidence.tools import (
     OBSERVATION_READ_ACTIONS,
     OBSERVATION_SEARCH_ACTIONS,
     ReadObservation,
     SearchObservations,
-    compile_read_observation,
-    compile_search_observations,
 )
-from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
 from anthill.host.history import (
     CANCEL_EVENTS,
     COGNITION_WRITE_EVENTS,
@@ -120,7 +116,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             return "read_observation"
         if name in OBSERVATION_SEARCH_ACTIONS:
             return "search_observations"
-        if name in CONTEXT_RECALL_ACTIONS:
+        if name == "recall_context":
             return "recall_context"
         return name
 
@@ -164,16 +160,12 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                         args.pop(key)
             if name in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS:
                 try:
-                    if name in OBSERVATION_READ_ACTIONS:
-                        internal = (compile_read_observation(ReadObservation.model_validate(args))
-                                    if name == "read_observation" else ReadEvidenceAction.model_validate(args))
-                    else:
-                        internal = (compile_search_observations(SearchObservations.model_validate(args))
-                                    if name == "search_observations" else SearchEvidenceAction.model_validate(args))
+                    model = ReadObservation if name in OBSERVATION_READ_ACTIONS else SearchObservations
+                    internal = model.model_validate(args)
                     args = internal.model_dump(mode="json", exclude_none=True)
                 except ValidationError:
                     pass  # Preserve the rejected payload's identity without treating it as executable.
-            elif name in CONTEXT_RECALL_ACTIONS | {"query_topology"}:
+            elif name in {"recall_context", "query_topology"}:
                 args = {k: v for k, v in args.items() if v is not None}
             if name == "finish":
                 args.pop("content", None)

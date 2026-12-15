@@ -93,7 +93,6 @@ temp/
 
 # Anthill local state
 /.anthill/
-configs/containerlab/**/clab-*/
 .build/
 
 .workbuddy

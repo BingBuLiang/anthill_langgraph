@@ -15,8 +15,8 @@ from test_runtime_evaluation import (
 )
 
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.evidence.excerpts import EvidenceSpan
-from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.evidence.pool import EvidenceSpan
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -39,7 +39,7 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
         cap = ctx["capability"]
         counts[cap] += 1
         n = counts[cap]
-        feedback = ctx["workbench"]["feedback"]
+        feedback = ctx["projection"]["feedback"]
         if cap == HVA:
             if n == 1:
                 return [INSPECT]
@@ -173,7 +173,7 @@ async def test_invalid_candidate_target_or_source_does_not_commit(tmp_path, monk
             tx.append_observation(
                 ObservationRecord(
                     case_id=foreign_case,
-                    observation_id="obs:foreign",
+                    observation_id="O99",
                     request_id="fixture",
                     device="EXAMPLE",
                     operation="READ_CLI",
@@ -193,22 +193,20 @@ async def test_invalid_candidate_target_or_source_does_not_commit(tmp_path, monk
             tx.retain_span(
                 foreign_case,
                 EvidenceSpan(
-                    span_id="span:foreign",
-                    observation_id="obs:foreign",
+                    span_id="E99",
+                    observation_id="O99",
                     stream="stdout",
                     start_byte=0,
                     end_byte=len(payload),
                     blob_digest=digest,
                     slice_digest=digest,
-                    retained_by="i:other-case",
-                    receipt_id="opaque",
                 ),
             )
 
     def respond(ctx):
         nonlocal n
         n += 1
-        feedback = ctx["workbench"]["feedback"]
+        feedback = ctx["projection"]["feedback"]
         if n == 1:
             item = {
                 "mechanism": "An unknown cause.",
@@ -219,13 +217,13 @@ async def test_invalid_candidate_target_or_source_does_not_commit(tmp_path, monk
                 item["fault_targets"] = ["FOREIGN"]
             elif invalid == "archive-locator":
                 append_observation(store)
-                item["sources"] = ["sample"]
+                item["sources"] = ["O1"]
             elif invalid == "foreign-span":
-                item["sources"] = ["span:foreign"]
+                item["sources"] = ["E99"]
             return [("record_hypotheses", {"hypotheses": [item]})]
         if n == 2:
             assert feedback[0]["outcome"] == "REJECTED", feedback
-            assert not any(n["kind"]=="hypothesis" for n in ctx["workbench"]["cognition"]["nodes"])
+            assert not any(n["kind"]=="hypothesis" for n in ctx["projection"]["cognition"]["nodes"])
             return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "No authorized candidate."})]
         return [("finish", {"note": "No candidate.", "results": [feedback[0]["result"]]})]
 
@@ -245,7 +243,7 @@ async def test_invalid_candidate_target_or_source_does_not_commit(tmp_path, monk
     with store.transaction(write=False) as tx:
         assert not any(e["kind"] == "cognition_committed" for e in tx.diagnosis_events(CASE))
         if invalid == "foreign-span":
-            assert tx.span(foreign_case, "span:foreign") is not None
-            assert tx.span(CASE, "span:foreign") is None
+            assert tx.span(foreign_case, "E99") is not None
+            assert tx.span(CASE, "E99") is None
         if invalid == "archive-locator":
-            assert tx.observation(CASE, "sample") is not None
+            assert tx.observation(CASE, "O1") is not None

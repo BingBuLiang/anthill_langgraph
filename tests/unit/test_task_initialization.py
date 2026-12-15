@@ -1,4 +1,4 @@
-"""Interpretation, Task safety and static Workbench initialization."""
+"""Interpretation, Task safety and static task initialization."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from anthill.entrypoints.interpretation import (
 )
 from anthill.host.policy import (
     HostPolicy,
-    default_lab_host_policy,
+    default_read_policy,
     resolve_policy,
 )
 from anthill.host.scope import initialize_scope
@@ -50,7 +50,7 @@ def build_task(
     policy = resolve_policy(
         deployed_devices=deployed_devices,
         host_policy=host_policy
-        or default_lab_host_policy(
+        or default_read_policy(
             deployed_devices=deployed_devices, registered_operations=operations
         ),
         user_constraints=interpretation.requested_constraints,
@@ -292,7 +292,7 @@ def test_policy_narrows_with_cli_and_user_limits_only() -> None:
 
     policy = resolve_policy(
         deployed_devices={"CORE_SW_01", "CORE_SW_02", "AGG_SW_01"},
-        host_policy=default_lab_host_policy(
+        host_policy=default_read_policy(
             deployed_devices={"CORE_SW_01", "CORE_SW_02", "AGG_SW_01"},
             registered_operations=_OPERATIONS,
         ),
@@ -311,7 +311,7 @@ def test_policy_refuses_devices_outside_the_deployed_lab() -> None:
     with pytest.raises(PermissionDenied, match="not deployed in this lab"):
         resolve_policy(
             deployed_devices={"CE"},
-            host_policy=default_lab_host_policy(
+            host_policy=default_read_policy(
                 deployed_devices={"CE"}, registered_operations=_OPERATIONS
             ),
             user_constraints=interpretation.requested_constraints,
@@ -325,7 +325,7 @@ def test_policy_refuses_a_question_that_restricts_to_unknown_devices() -> None:
     with pytest.raises(PermissionDenied, match="outside this lab"):
         resolve_policy(
             deployed_devices={"CE"},
-            host_policy=default_lab_host_policy(
+            host_policy=default_read_policy(
                 deployed_devices={"CE"}, registered_operations=_OPERATIONS
             ),
             user_constraints=interpretation.requested_constraints,

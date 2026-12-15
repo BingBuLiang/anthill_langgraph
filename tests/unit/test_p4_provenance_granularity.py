@@ -27,16 +27,12 @@ from datetime import UTC, datetime
 
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.evidence.status import (
-    CoverageCompleteness,
-    NegativeProofStatus,
-    ObservationStatus,
-)
 from anthill.network.reads import ReadRequest, ReadScope
-from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.evidence.observation_records import ObservationRecord
+from anthill.evidence.observations import ObservationRecord
 from anthill.network.adapters.fake import FakeReadGateway
+from anthill.network.capabilities import DomainClosure, CoverageCompleteness
+from anthill.evidence.observations import ObservationStatus
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
 from anthill.network.gateway import GatekeepingReadGateway
 
@@ -107,7 +103,7 @@ def _registry() -> CapabilityRegistry:
             BgpRouteCapability(
                 parser_version="fake-1",
                 semantic_model_version="bgp-1",
-                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+                negative_proof=DomainClosure.CLOSED_WORLD,
             )
         ]
     )
@@ -261,7 +257,7 @@ async def test_adapter_executed_failure_still_binds_executor() -> None:
 # --------------------------------------------------------------------------- #
 # § 任务维度：观测 → 证据
 # --------------------------------------------------------------------------- #
-async def test_task_ref_flows_observation_to_evidence() -> None:
+async def test_task_ref_survives_observation_roundtrip() -> None:
     """任务维度按 观测 → 证据 原样继承，与 initiator/executor 一起保留。"""
     gateway = _gateway(
         FakeReadGateway({("CE", READ_BGP_ROUTE): route_payload(present=True)}),
@@ -270,18 +266,13 @@ async def test_task_ref_flows_observation_to_evidence() -> None:
 
     request = route_request(task_ref="goal:g3")
     observation = await gateway.read(request)
-    (record,) = ObservationInterpreter(_registry()).interpret_result(request, observation).records
-
-    assert observation.task_ref == "goal:g3"
+    record = ObservationRecord.model_validate_json(observation.model_dump_json())
     assert record.task_ref == "goal:g3"
-    assert record.initiator == observation.initiator == "host:unit"
+    assert record.initiator == "host:unit"
     assert record.executor == "FakeReadGateway"
     assert record.observation_id == observation.observation_id
 
 
-# --------------------------------------------------------------------------- #
-# § 历史兼容：无 task_ref 的旧记录反序列化为 None
-# --------------------------------------------------------------------------- #
 def test_legacy_records_default_task_ref_none() -> None:
     """字段引入前的历史记录不重算：`task_ref` 保持 `None`。"""
     observation = ObservationRecord(

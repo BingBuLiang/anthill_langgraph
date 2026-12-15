@@ -5,7 +5,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from anthill.evidence.proposals import ReadObservation, SearchObservations
+from anthill.evidence.tools import ReadObservation, SearchObservations
 from anthill.host.validation import validation_detail
 from anthill.topology.pool import Query
 
@@ -13,7 +13,7 @@ from anthill.topology.pool import Query
 def test_af1_registered_archive_schemas_and_precise_errors():
     schema = ReadObservation.model_json_schema()
     assert "operation" not in schema["properties"]
-    request = {"observation": "obs:1",
+    request = {"observation": "O1",
                "byte_range": [0, 800]}
     with pytest.raises(ValidationError) as exc:
         ReadObservation.model_validate({**request, "lines": [1, 1]})
@@ -32,7 +32,7 @@ def test_af1_registered_archive_schemas_and_precise_errors():
     assert "receipt_id" not in json.dumps(detail)
 
     for model, payload in (
-        (SearchObservations, {"observations": ["obs:1"], "query": "fixture"}),
+        (SearchObservations, {"observations": ["O1"], "query": "fixture"}),
         (ReadObservation, request),
     ):
         model.model_validate(payload)
@@ -47,7 +47,7 @@ def test_af1_registered_archive_schemas_and_precise_errors():
                 model.model_validate(payload)
     for payload in (
         {"operation": "inspect", "ref": "span:1"},
-        {"operation": "inspect", "ref": "ev:1"},
+        {"operation": "inspect", "ref": "E1"},
         {"operation": "list_observations"},
         {"operation": "select_structure"},
         {"operation": "get_cognition_graph"},

@@ -23,7 +23,7 @@ async def test_recorded_response_is_replayed_only_for_its_committed_finish_actio
     store = SQLiteDomainStore(db)
 
     def respond(context):
-        feedback = context["workbench"]["feedback"]
+        feedback = context["projection"]["feedback"]
         if not feedback:
             return [("save_diagnosis", {
                 "kind": "ABSTAIN", "reason": "The observed records do not establish a cause.",
@@ -67,7 +67,7 @@ async def test_recorded_response_is_replayed_only_for_its_committed_finish_actio
         assert checkpoint["result_applicability"] == "HISTORICAL_NETWORK_STATE_UNCHECKED"
 
 
-@pytest.mark.parametrize("version", [13, 17, 19, 21])
+@pytest.mark.parametrize("version", [13, 17, 19, 21, 25])
 @pytest.mark.parametrize("execute", [False, True])
 def test_legacy_recorded_database_cannot_be_projected_or_resumed_by_current_cli(
     tmp_path, capsys, version, execute,
@@ -79,7 +79,7 @@ def test_legacy_recorded_database_cannot_be_projected_or_resumed_by_current_cli(
         connection.execute(f"PRAGMA user_version={version}")
 
     original = db.read_bytes()
-    mode = "--execute" if execute else "--diagnosis"
+    mode = "--export-graphs" if execute else "--diagnosis"
     args = ["resume", mode, "--state-db", str(db), "--case-id", CASE]
     assert main(args) == 2
     output = capsys.readouterr()

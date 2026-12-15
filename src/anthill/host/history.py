@@ -5,7 +5,7 @@ from json import dumps, loads
 
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.coverage import range_gaps
-from anthill.evidence.proposals import (
+from anthill.evidence.tools import (
     OBSERVATION_READ_ACTIONS,
     OBSERVATION_SEARCH_ACTIONS,
 )
@@ -23,6 +23,7 @@ def material_delivered(tx, case_id, actor):
         for event in tx.diagnosis_events(case_id)
         if event["kind"] == "material_delivered" and event["actor"] == actor
         for ref in event["refs"]
+        if not ref.startswith("E") or ref in event.get("raw_spans", ())
     } | {
         pin for _, pins in delivered_messages(tx, case_id, actor) for pin in pins
         if pin.startswith(("claim:", "hyp:", "topology:"))
@@ -31,7 +32,7 @@ def material_delivered(tx, case_id, actor):
 
 def source_only_refs(pins, received):
     """Only annotate already visible citations. This confers no authority or receipt."""
-    return [pin for pin in pins if pin.startswith(("ev:", "span:")) and pin not in received]
+    return [pin for pin in pins if pin.startswith("E") and pin not in received]
 
 
 def visible_message(message, resolve, *, citation=None):
@@ -98,7 +99,6 @@ def new_observation(result):
     """A new usable network read, independent of transport or archive success."""
     return bool(
         result.get("observation_id") and result.get("status") == "SUCCEEDED"
-        and result.get("evidence_status") in {"ACQUIRED", "INCOMPLETE"}
         and result.get("cli_status") in {None, "OUTPUT_PRESENT"}
         and not result.get("error_code") and not result.get("reused")
         and result.get("raw_delivery") != "ALREADY_VISIBLE"
@@ -277,7 +277,7 @@ def _confirmed_material(tx, case_id, projection, materials):
         if not isinstance(result, dict) or not isinstance(text := result.get("text"), str):
             continue
         pin = result.get("material_ref") or result.get("evidence_ref")
-        if pin not in materials or pin in spans or not pin.startswith("span:"):
+        if pin not in materials or pin in spans or not pin.startswith("E"):
             continue
         span = tx.span(case_id, pin)
         if span and sha256(text.encode()).hexdigest() == span.slice_digest:
@@ -400,3 +400,11 @@ def require_current_basis(tx, case_id, actor, *, topology=True, topology_chain=F
                 expected = after
     if expected != current["topology"]:
         raise ContractViolation("TOPOLOGY_CONTEXT_CHANGED")
+
+
+def delivery_receipt(tx, case_id: str, actor: str, pin: str) -> str | None:
+    """The first confirmed raw delivery is stable for all subsequent uses by this actor."""
+    return next((
+        row["turn"] for _, row in tx.actor_events(case_id, actor)
+        if row["kind"] == "material_delivered" and pin in row.get("raw_spans", ())
+    ), None)

@@ -15,8 +15,7 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from test_runtime_evaluation import CASE, GDA, WAIT, diagnose, feedback_from_wire
 
 
-@pytest.mark.parametrize("workbench", [False, True])
-async def test_archived_anchor_wire_is_not_accepted_as_a_location(tmp_path, monkeypatch, workbench):
+async def test_archived_anchor_wire_is_not_accepted_as_a_location(tmp_path, monkeypatch):
     trace = os.environ.get("ANTHILL_Q37_ANCHOR_TRACE")
     if not trace:
         pytest.skip("Set ANTHILL_Q37_ANCHOR_TRACE to replay the archived Q37 proposal.")
@@ -60,7 +59,7 @@ async def test_archived_anchor_wire_is_not_accepted_as_a_location(tmp_path, monk
             assert "selected[0].anchors[0].entry" not in paths
         return [WAIT]
 
-    await diagnose(store, monkeypatch, respond, submitted=wires, workbench_enabled=workbench)
+    await diagnose(store, monkeypatch, respond, submitted=wires)
     assert len(wires) >= 2
     with SQLiteDomainStore(tmp_path / "state.sqlite3", read_only=True).transaction(write=False) as tx:
         reply, [action] = tx.history(CASE, GDA)[0]
@@ -73,11 +72,11 @@ async def test_archived_anchor_wire_is_not_accepted_as_a_location(tmp_path, monk
 def test_location_feedback_names_the_invalid_field_without_configuration_rules():
     location = {
         "device": "EXAMPLE", "object": "global but not a configuration command",
-        "fault_kind": "MISSING", "references": ["span:example"],
+        "fault_kind": "MISSING", "references": ["E1"],
     }
     deposit = {
         "kind": "CONCLUDE", "summary": "Check the selected location.",
-        "basis": ["span:example"], "explained_symptoms": [
+        "basis": ["E1"], "explained_symptoms": [
             {"symptom": "symptom-1", "explanation": "State change."},
         ],
         "hypothesis": "hyp:target@1", "reports": ["m:independent"], "locations": [location],
@@ -92,7 +91,7 @@ def test_location_feedback_names_the_invalid_field_without_configuration_rules()
     assert TERMINAL_PROPOSAL.validate_python(deposit).kind == "CONCLUDE"
     location["references"] = []
     assert set(feedback()) == {"locations[0].references"}
-    location["references"] = ["span:example"]
+    location["references"] = ["E1"]
     location["fault_kind"] = "unsupported"
     assert set(feedback()) == {"locations[0].fault_kind"}
     location["fault_kind"] = "MISSING"

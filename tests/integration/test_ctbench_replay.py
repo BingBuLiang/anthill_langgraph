@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from anthill.evidence.status import ObservationStatus
+from anthill.evidence.observations import ObservationStatus
 from anthill.contracts.errors import PermissionDenied
 from anthill.network.reads import READ_CLI, STATIC_REPLAY_CONFIGURATION, ReadRequest
 from anthill.ctbench.client import CTBenchClient, HTTPReply
@@ -119,13 +119,11 @@ async def test_config_replay_preserves_http_capture_and_validates_identity(tmp_p
     assert observation.payload["source"] == "CTBENCH_STATIC_REPLAY"
     assert observation.payload["http_body_sha256"]
     if mismatched:
-        assert observation.normalization_status == "UNSUPPORTED"
         assert not vrp_facts(observation)
         assert observation.status == ObservationStatus.FAILED
         assert "command_family" not in observation.payload
         assert not observation.raw_output_refs
     else:
-        assert observation.normalization_status == "UNSUPPORTED"
         assert observation.status == ObservationStatus.SUCCEEDED
         assert observation.payload["command_family"] == STATIC_REPLAY_CONFIGURATION
         [stdout] = observation.raw_output_refs

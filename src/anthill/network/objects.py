@@ -7,11 +7,11 @@ from typing import Annotated, Literal
 
 from pydantic import BeforeValidator, Field, IPvAnyAddress, ValidationError, model_validator
 
-from anthill.network.addressing import RoutePrefix
 from anthill.contracts.base import StrictModel
+from anthill.contracts.errors import ContractViolation
+from anthill.network.addressing import RoutePrefix
 from anthill.network.object_ref import ObjectRef
 from anthill.network.read_types import ObjectType
-from anthill.contracts.errors import ContractViolation
 
 type IPFamily = Literal["ipv4", "ipv6"]
 
@@ -441,7 +441,7 @@ class BgpPeerIdentity(ObjectIdentity):
     def domain(self) -> str:
         r"""单 Peer 会话的证据域标识（与 `BgpPeerSessionScope.domain` 逐字节一致）。
 
-        与能力层共用同一段顺序与紧凑编码，使 `EvidenceRecord.subject_key`、
+        与能力层共用同一段顺序与紧凑编码，使 查询结果的
         `Coverage.domain` 与 Claim 身份可以精确对齐；任何一处改动都必须同步另一处
         （有测试守护两边的相等关系）。
         """

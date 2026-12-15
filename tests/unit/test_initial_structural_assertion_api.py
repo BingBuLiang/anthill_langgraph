@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.evidence.epochs import ContextEpochs
+from anthill.host.epochs import ContextEpochs
 from anthill.topology.pool import UpsertNode
 from anthill.topology.proposals import RecordTopology, compile_record_topology
 from anthill.host.exceptions import ModelCallFailed

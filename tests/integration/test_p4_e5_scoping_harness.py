@@ -3,7 +3,7 @@
 from collections import Counter
 
 import pytest
-from test_p30_nested_resource_budget import READ, SCOPE, ReadEnvironment, delegate
+from test_p30_nested_resource_budget import SCOPE, ReadEnvironment, delegate
 from test_runtime_evaluation import CASE, GDA, WAIT, diagnose
 
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -48,35 +48,3 @@ async def test_sdk_and_host_exclude_both_legacy_writes(tmp_path, monkeypatch, de
         assert all(e["outcome"] == "REJECTED" and e["reason_code"] == "INVALID_ACTION"
                    for e in actions)
         assert not tx.topology(CASE).edges
-
-
-async def test_confirmed_structured_material_supports_handoff_without_raw(tmp_path, monkeypatch):
-    store = SQLiteDomainStore(tmp_path / "state.db")
-    env = ReadEnvironment()
-    calls = Counter()
-    pin = None
-
-    def respond(ctx):
-        nonlocal pin
-        capability = ctx["capability"]
-        calls[capability] += 1
-        if capability == SCOPE:
-            if calls[capability] == 1:
-                return [READ]
-            pin = next(item["version_ref"] for item in ctx["workbench"]["evidence_summary"]
-                       if "version_ref" in item)
-            return [("handoff", {
-                "receiver": GDA, "content": "One local adjacency was observed.",
-                "references": [pin],
-            }), WAIT]
-        if calls[capability] == 1:
-            assert ctx["events"][0]["message"]["references"] == [pin]
-        return [WAIT]
-
-    await diagnose(store, monkeypatch, respond, root=SCOPE, environment=env)
-    assert len(env.backend.calls) == 1 and pin is not None
-    with store.transaction(write=False) as tx:
-        assert not tx.spans(CASE)
-        assert tx.handoff_count(CASE) == 1
-        assert any(pin in e.get("refs", ()) for e in tx.diagnosis_events(CASE)
-                   if e["kind"] == "material_delivered")

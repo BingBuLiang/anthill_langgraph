@@ -66,7 +66,7 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
         if len(turns) == 1:
             return response(READ, ("query_topology", {}))
         if len(turns) == 2:
-            batch = ctx["workbench"]["feedback"]
+            batch = ctx["projection"]["feedback"]
             assert [row["name"] for row in batch] == ["read_cli", "query_topology"]
             assert [row["ordinal"] for row in batch] == [0, 1]
             assert all(json.loads(row["content"])["outcome"] == "EXECUTED" for row in results)

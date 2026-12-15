@@ -2,7 +2,7 @@
 
 import pytest
 import test_runtime_evaluation as runtime
-from test_configuration_fault_anchor import RAW, runtime_anchor
+from test_configuration_fault_anchor import runtime_anchor
 
 from anthill.case.records import CaseStatus
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -11,9 +11,9 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 @pytest.mark.parametrize(
     ("alter", "reason"),
     [
-        ({"sources": ["span:foreign-case"]}, "DIAGNOSIS_BASIS_NOT_DELIVERED"),
-        ({"sources": ["span:receipt-foreign-case"]}, "DIAGNOSIS_BASIS_NOT_DELIVERED"),
-        ({"sources": ["span:undelivered"]}, "DIAGNOSIS_BASIS_NOT_DELIVERED"),
+        ({"sources": ["E990"]}, "DIAGNOSIS_BASIS_NOT_DELIVERED"),
+        ({"sources": ["E991"]}, "DIAGNOSIS_BASIS_NOT_DELIVERED"),
+        ({"sources": ["E992"]}, "DIAGNOSIS_BASIS_NOT_DELIVERED"),
         ({"device": "OTHER"}, "FAULT_LOCATION_DEVICE_MISMATCH"),
         (
             {
@@ -35,7 +35,7 @@ async def test_claimed_anchor_identity_does_not_authorize_its_source(
     assert result.status == CaseStatus.STOPPED and result.diagnosis_result is None
 
 
-@pytest.mark.parametrize("transition", ["invalidated", "epoch", "superseded"])
+@pytest.mark.parametrize("transition", ["unknown", "epoch", "state"])
 async def test_authority_change_between_proposal_and_finish(tmp_path, monkeypatch, transition):
     store = SQLiteDomainStore(tmp_path / "authority.db")
 
@@ -44,13 +44,11 @@ async def test_authority_change_between_proposal_and_finish(tmp_path, monkeypatc
         if transition == "epoch":
             tx.record(runtime.CASE, kind="runtime_epochs", config_epoch="updated", state_epoch=None)
         else:
-            tx.mark_evidence_invalid(runtime.CASE, RAW, transition)
+            tx.record(runtime.CASE, kind="runtime_epochs", config_epoch="cfg", state_epoch="updated" if transition=="state" else None)
         assert tx.get(runtime.CASE).revision == revision
 
     result, [finish], _ = await runtime_anchor(store, monkeypatch, transition=update)
-    assert finish["reason_code"] == (
-        "EVIDENCE_STALE" if transition == "epoch" else "EVIDENCE_NOT_FOUND"
-    )
+    assert finish["reason_code"] == "EVIDENCE_VERSION_MISMATCH"
     assert result.diagnosis_result is None
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         assert tx.get(runtime.CASE).status == CaseStatus.STOPPED

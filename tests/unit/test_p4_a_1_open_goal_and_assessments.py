@@ -1,10 +1,10 @@
 """Real native menu contracts: no hidden role work order and no optional read authorization."""
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.evidence.epochs import ContextEpochs
+from anthill.host.epochs import ContextEpochs
 from anthill.host.executor import runtime_hooks
 from anthill.host.native_tools import communication_tools
-from anthill.network.capabilities import containerlab_capabilities
+from anthill.network.capabilities import frr_capabilities
 
 
 def test_independent_hva_menu_reuses_four_primitive_shapes_without_identity_fields():
@@ -13,7 +13,7 @@ def test_independent_hva_menu_reuses_four_primitive_shapes_without_identity_fiel
     hooks = runtime_hooks(
         roles=roles,
         read_gateway=None,
-        capabilities=containerlab_capabilities(),
+        capabilities=frr_capabilities(),
         epochs=ContextEpochs(),
     )
     tools = {

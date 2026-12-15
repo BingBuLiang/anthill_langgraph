@@ -3,16 +3,16 @@ from typing import Annotated, Literal
 from pydantic import Field, ValidationError, WrapValidator, model_validator
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
-from anthill.contracts.base import StrictModel
 from anthill.case.result_contract import (
     FaultLocation,
     HypothesisRef,
     SymptomContribution,
     TaskOutputSelection,
 )
+from anthill.contracts.base import StrictModel
 from anthill.reasoning.records import Text
 
-DirectBasisRef = Annotated[Text, Field(pattern="^(E[1-9][0-9]*$|ev:|span:|claim:)")]
+DirectBasisRef = Annotated[Text, Field(pattern="^(E[1-9][0-9]*$|claim:)")]
 ReportRef = Annotated[Text, Field(pattern="^m:")]
 
 

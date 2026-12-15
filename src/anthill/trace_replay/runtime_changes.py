@@ -25,7 +25,7 @@ def transition(pool, event, result, delivered, spans):
     proposal = model.model_validate(event["tool"]["args"])
     sources = []
     for ref in proposal.sources:
-        if ref.startswith("obs:"):
+        if ref.startswith("O"):
             (ref,) = [s for s in delivered if s in spans and spans[s].observation_id == ref]
         sources.append(ref.partition("@")[0])
     graph = pool.model_copy(deep=True)
@@ -42,7 +42,7 @@ def transition(pool, event, result, delivered, spans):
     return graph
 
 
-def project(case_id, events, observations, evidence, spans, notes):
+def project(case_id, events, observations, spans, notes):
     state = {}
     graph = TopologyPool(case_id=case_id)
     delivered = defaultdict(set)
@@ -92,8 +92,6 @@ def project(case_id, events, observations, evidence, spans, notes):
                 ]
                 if not result.get("reused"):
                     put("obs", oid, obs)
-                    for row in evidence[oid]:
-                        put("ev", row["evidence_id"], row)
         if raw["kind"] == "material_delivered":
             delivered[actor].update(raw.get("raw_spans", []))
             for ref in raw.get("raw_spans", []):

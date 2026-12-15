@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 26
 """Pre-cutover stores require their original Anthill version."""
 
 SCHEMA = """
@@ -11,12 +11,6 @@ SCHEMA = """
         owner TEXT,
         limits TEXT,
         FOREIGN KEY(case_id, owner) REFERENCES instances(case_id, capability)
-    );
-    CREATE TABLE material_names (
-        case_id TEXT NOT NULL REFERENCES cases(case_id),
-        ordinal INTEGER NOT NULL CHECK (ordinal > 0),
-        material_ref TEXT NOT NULL,
-        PRIMARY KEY (case_id, ordinal), UNIQUE (case_id, material_ref)
     );
     CREATE TABLE instances (
         case_id TEXT NOT NULL REFERENCES cases(case_id),
@@ -80,21 +74,9 @@ SCHEMA = """
         payload TEXT NOT NULL,
         PRIMARY KEY (case_id, observation_id)
     );
-    CREATE TABLE evidence (
-        case_id TEXT NOT NULL,
-        evidence_id TEXT NOT NULL,
-        observation_id TEXT NOT NULL,
-        payload TEXT NOT NULL,
-        PRIMARY KEY (case_id, evidence_id),
-        FOREIGN KEY (case_id, observation_id) REFERENCES observations(case_id, observation_id)
+    CREATE UNIQUE INDEX observation_source ON observations(
+        case_id, json_extract(payload, '$.acquisition_id')
     );
-    CREATE TABLE evidence_invalidations (
-        case_id TEXT NOT NULL,
-        evidence_id TEXT NOT NULL,
-        payload TEXT NOT NULL,
-        FOREIGN KEY (case_id, evidence_id) REFERENCES evidence(case_id, evidence_id)
-    );
-    CREATE INDEX invalidations_by_evidence ON evidence_invalidations(case_id, evidence_id);
     CREATE TABLE budget_ledgers (
         case_id TEXT PRIMARY KEY NOT NULL REFERENCES cases(case_id),
         revision INTEGER NOT NULL CHECK (revision >= 0),
@@ -129,6 +111,10 @@ SCHEMA = """
         FOREIGN KEY (case_id, observation_id) REFERENCES observations(case_id, observation_id)
     );
     CREATE INDEX evidence_spans_source ON evidence_spans (case_id, observation_id);
+    CREATE UNIQUE INDEX span_coordinates ON evidence_spans (
+        case_id, observation_id, json_extract(payload, '$.stream'),
+        json_extract(payload, '$.start_byte'), json_extract(payload, '$.end_byte')
+    );
     CREATE TABLE topology_nodes (
         case_id TEXT NOT NULL REFERENCES cases(case_id),
         node_id TEXT NOT NULL,

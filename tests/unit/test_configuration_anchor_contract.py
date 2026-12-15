@@ -10,17 +10,17 @@ from pydantic import ValidationError
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.decision import TERMINAL_PROPOSAL
 from anthill.case.result_contract import FaultLocation
-from anthill.evidence.capture import configuration_capture_complete
+from anthill.network.capture import configuration_capture_complete
 from anthill.evidence.coverage import complete_configuration_coverage
-from anthill.evidence.epochs import ContextEpochs
-from anthill.evidence.excerpts import EvidenceSpan
-from anthill.evidence.observation_records import RawOutputRef
-from anthill.evidence.status import ObservationStatus
+from anthill.host.epochs import ContextEpochs
+from anthill.evidence.pool import EvidenceSpan
+from anthill.evidence.observations import RawOutputRef
+from anthill.evidence.observations import ObservationStatus
 from anthill.host.executor import runtime_hooks
-from anthill.network.capabilities import containerlab_capabilities
+from anthill.network.capabilities import frr_capabilities
 from anthill.reasoning.result_proposals import SaveDiagnosis
 
-MISSING = {"fault_kind": "MISSING", "object": "设备缺少所需策略", "references": ["span:configured"]}
+MISSING = {"fault_kind": "MISSING", "object": "设备缺少所需策略", "references": ["E1"]}
 
 
 @pytest.mark.parametrize(
@@ -28,10 +28,10 @@ MISSING = {"fault_kind": "MISSING", "object": "设备缺少所需策略", "refer
     (
         ({}, True),
         ({"device": "EDGE"}, True),
-        ({"fault_kind": "OPERATIONAL", "references": ["ev:state"]}, True),
+        ({"fault_kind": "OPERATIONAL", "references": ["E3"]}, True),
         ({"object": "custom policy / 嵌套规则", "references": ["claim:edge@1"]}, True),
         ({"fault_kind": "INCORRECT", "references": ["E1"]}, True),
-        ({"fault_kind": "EXTRANEOUS", "references": ["claim:edge@12", "span:archive"]}, True),
+        ({"fault_kind": "EXTRANEOUS", "references": ["claim:edge@12", "E2"]}, True),
         ({"references": ["claim:edge"]}, False),
         ({"references": ["result:unknown"]}, False),
         ({"references": []}, False),
@@ -48,7 +48,7 @@ MISSING = {"fault_kind": "MISSING", "object": "设备缺少所需策略", "refer
 def test_native_location_schema_only_exposes_generic_fields(change, accepted):
     jsonschema = pytest.importorskip("jsonschema")
     tool = runtime_hooks(
-        roles=AgentRoleRegistry.from_package(), read_gateway=None, capabilities=containerlab_capabilities(),
+        roles=AgentRoleRegistry.from_package(), read_gateway=None, capabilities=frr_capabilities(),
         epochs=ContextEpochs(),
     )["tools"]["save_diagnosis"][0]["function"]
     schema = tool["parameters"]
@@ -116,26 +116,26 @@ def test_complete_range_verifies_a_single_observation_and_never_reads_an_ineligi
         truncated=defect == "truncated",
     )
     source = SimpleNamespace(
-        observation_id="obs:current", request=request, matches_request=lambda req: req is request,
+        observation_id="O1", request=request, matches_request=lambda req: req is request,
         operation="READ_DEVICE_CONFIG", payload={
             "command": "show running-config bgp" if defect == "restricted-view" else "show running-config",
             "config_epoch": "old" if defect == "stale" else "now",
         },
         status=ObservationStatus.FAILED if defect == "failure" else ObservationStatus.SUCCEEDED,
-        truncated=defect == "truncated", error_code=None,
+        truncated=defect == "truncated", error_code=None,exit_code=0,
         raw_archive_status="UNAVAILABLE" if defect == "unavailable" else "AVAILABLE",
         raw_output_refs=(raw,),
     )
     def span(start, stop, oid, blob):
         return EvidenceSpan(
-            span_id=f"span:{start}", observation_id=oid, stream="stdout", start_byte=start,
+            span_id=f"E{start+1}", observation_id=oid, stream="stdout", start_byte=start,
             end_byte=stop, blob_digest=blob, slice_digest=sha256(data[start:stop]).hexdigest(),
-            retained_by="i:recipient", receipt_id="fixture-receipt",
+
         )
     first = span(0, 4, source.observation_id, digest)
     last = span(
         5 if defect == "gap" else 4, len(data),
-        "obs:other" if defect == "different-capture" else source.observation_id,
+        "O2" if defect == "different-capture" else source.observation_id,
         "1" * 64 if defect == "different-digest" else digest,
     )
     read_capture = Mock(return_value=data)

@@ -6,19 +6,17 @@ from time import time
 from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 from anthill.agents.scoping.merge import propose_task_interpretation
 from anthill.case.commands import StartDiagnosisCommand
-from anthill.host.resources import BudgetResource
-from anthill.host.exceptions import BudgetExceeded
 from anthill.entrypoints.input import checked_interpretation
 from anthill.entrypoints.interpretation import TaskInterpretation, TaskInterpretationDraft
 from anthill.host.budget import BudgetLedger
-from anthill.host.exceptions import ModelCallFailed
-from anthill.host.policy import EffectivePolicy, HostPolicy, default_lab_host_policy, resolve_policy
+from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
+from anthill.host.policy import EffectivePolicy, HostPolicy, default_read_policy, resolve_policy
+from anthill.host.resources import BudgetResource
 from anthill.host.structured import StructuredModel
 from anthill.host.task_constraints import UserTaskConstraints
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.network.capabilities import CapabilityRegistry
-from anthill.network.environment import ConnectedNetwork, ContainerlabSession
-from anthill.network.frr import READ_DEVICE_CONFIG
+from anthill.network.environment import ConnectedNetwork
 
 
 async def interpret_request(
@@ -50,14 +48,9 @@ async def interpret_request(
 
     """
     # 先按确定性解释核定一次策略：Agent 需要知道当前能读哪些设备。
-    # The owner-operated FRR lab authorizes a daemon slice, never the full configuration.
-    baseline = host_policy or default_lab_host_policy(
+    baseline = host_policy or default_read_policy(
         deployed_devices=session.topology.devices,
         registered_operations=capabilities.operations,
-        config_sections=(
-            frozenset({"bgp"}) if isinstance(session, ContainerlabSession)
-            and READ_DEVICE_CONFIG in capabilities.operations else frozenset()
-        ),
     )
 
     def authorize(constraints: UserTaskConstraints) -> EffectivePolicy:

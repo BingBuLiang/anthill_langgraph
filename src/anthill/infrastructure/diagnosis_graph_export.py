@@ -6,7 +6,6 @@ from os import open as open_fd
 from pathlib import Path
 
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.references import evidence_pin
 from anthill.host.report_authority import formal_reports
 from anthill.infrastructure import export_files
 from anthill.infrastructure.diagnosis_graph_svg import cognition_svg_view, render_svg
@@ -57,24 +56,10 @@ def load_snapshot(db_path: Path, case_id: str) -> dict:
         if terminal is None:
             raise ContractViolation("DIAGNOSIS_TERMINAL_CHECKPOINT_NOT_FOUND")
         state = EpistemicState.from_events(case_id, events[:terminal])
-        records = {row.evidence_id: row for row in tx.evidence(case_id)}
-        graph = cognition_view(
-            state, lambda ref, _: evidence_pin(records[ref]) if ref in records else (
-                ref if ref.startswith("span:") and tx.span(case_id,ref) else None),
-        )
+        spans = {row.span_id: row for row in tx.spans(case_id, limit=-1)}
+        graph = cognition_view(state, lambda ref, _: ref if ref in spans else None)
         requested = {node["ref"] for node in graph["nodes"] if node["kind"] == "evidence"}
-        locators = {
-            ref: {
-                "observation_id": record.observation_id,
-                "config_path": (record.source_span.model_dump(mode="json")
-                                if record.source_span else None),
-            }
-            for ref, record in records.items() if ref in requested
-        }
-        locators.update({
-            row.span_id: row.model_dump(mode="json")
-            for row in tx.spans(case_id, limit=-1) if row.span_id in requested
-        })
+        locators = {ref: row.model_dump(mode="json") for ref, row in spans.items() if ref in requested}
         verification_reports = list(formal_reports(tx, case_id))
     result = case.diagnosis_result
     return {

@@ -1,1 +1,0 @@
-{"scenario_id":"p06-ospf","task":{"question":"R1 has separate routed links to R2 and R3 and should learn the two remote loopbacks via OSPF. From R1, R2's directly connected address 192.0.2.2 and R3's loopback 10.10.3.1 are reachable, but R2's loopback 10.10.2.1 is unreachable. Diagnose the fault."}}

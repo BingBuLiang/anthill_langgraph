@@ -4,7 +4,7 @@ from hashlib import sha256
 import pytest
 from pydantic import ValidationError
 
-from anthill.evidence.observation_records import RawOutputRef
+from anthill.evidence.observations import RawOutputRef
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputError, RawOutputStore
 
 
@@ -95,9 +95,9 @@ def test_committed_case_authority_and_legacy_observations(tmp_path) -> None:
 
     from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
     from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-    from anthill.evidence.status import ObservationStatus
+    from anthill.evidence.observations import ObservationStatus
     from anthill.network.reads import ReadRequest
-    from anthill.evidence.observation_records import ObservationRecord
+    from anthill.evidence.observations import ObservationRecord
 
     task = TaskContract(
         question="Where is the route?", goal=DiagnosisGoal.single_symptom("route missing"),

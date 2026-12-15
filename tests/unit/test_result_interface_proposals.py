@@ -8,12 +8,12 @@ from pydantic import TypeAdapter, ValidationError
 from anthill.agents.general_diagnosis.terminal import ConcludeAction, TerminalAction
 from anthill.case.records import OutputSpec
 from anthill.ctbench.output import scoring_line
-from anthill.evidence.references import ReferenceIssue
+from anthill.contracts.references import ReferenceIssue
 from anthill.host.native_tools import compact_schema
 from anthill.host.validation import validation_detail
 from anthill.reasoning.result_proposals import Finish, SaveDiagnosis, result_field
 
-_LOCATION = {"object": "route", "fault_kind": "MISSING", "sources": ["span:a"]}
+_LOCATION = {"object": "route", "fault_kind": "MISSING", "sources": ["E1"]}
 _RCA = {
     "hypothesis": "hyp:a@2",
     "summary": "No route.",
@@ -58,7 +58,7 @@ def test_single_rca_preserves_unbound_device_and_report_and_all_optional_grounds
             "kind": "CONCLUDE",
             "hypothesis": "hyp:a@2",
             "summary": "No route.",
-            "locations": [{"object": "route", "fault_kind": "MISSING", "references": ["span:a"]}],
+            "locations": [{"object": "route", "fault_kind": "MISSING", "references": ["E1"]}],
             "explained_symptoms": [
                 {"symptom": "S1", "explanation": "The next hop cannot be reached."}
             ],
@@ -95,7 +95,7 @@ def test_multi_location_rows_and_existing_score_format_are_unchanged():
                 "device": "R3",
                 "object": "port",
                 "fault_kind": "INCORRECT",
-                "sources": ["ev:b"],
+                "sources": ["E2"],
                 "outputs": rows[2:],
             },
         ],
@@ -114,19 +114,19 @@ def test_multi_location_rows_and_existing_score_format_are_unchanged():
                     "device": "R1",
                     "object": "route",
                     "fault_kind": "MISSING",
-                    "references": ["span:a"],
+                    "references": ["E1"],
                 },
                 {
                     "device": "R2",
                     "object": "route",
                     "fault_kind": "MISSING",
-                    "references": ["span:a"],
+                    "references": ["E1"],
                 },
                 {
                     "device": "R3",
                     "object": "port",
                     "fault_kind": "INCORRECT",
-                    "references": ["ev:b"],
+                    "references": ["E2"],
                 },
             ],
             "output_selections": [
@@ -180,8 +180,8 @@ def test_ctbench_rejects_invalid_row_at_the_submitted_location(row, key):
 def test_partial_and_abstain_preserve_existing_semantics():
     extra = {"limitations": ["Limited scope."], "follow_up": "Collect another sample."}
     partial = {**_PARTIAL, **extra, "hypotheses": ["hyp:a@2"], "reports": {"hyp:a@2": ["m:3"]}}
-    actual = SaveDiagnosis.model_validate({**partial, "sources": ["span:a"]}).terminal()
-    assert actual == _TERMINAL.validate_python({**partial, "basis": ["span:a"]})
+    actual = SaveDiagnosis.model_validate({**partial, "sources": ["E1"]}).terminal()
+    assert actual == _TERMINAL.validate_python({**partial, "basis": ["E1"]})
     abstain = {**_ABSTAIN, **extra, "unresolved": ["Routing state."]}
     assert SaveDiagnosis.model_validate(abstain).terminal() == _TERMINAL.validate_python(abstain)
 

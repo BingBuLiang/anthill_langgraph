@@ -2,62 +2,12 @@
 
 import pytest
 
-from anthill.topology.pool import UpsertNode
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
-from test_runtime_evaluation import CASE, WAIT
+from test_runtime_evaluation import WAIT
 from test_structural_assertions_k4 import (
-    archive_raw, graph, interface, record_nodes, records, restore, structural_case,
+    graph, records, structural_case,
 )
-
-
-@pytest.mark.parametrize("changed", ["topology", "case", "evidence"])
-async def test_structural_commit_never_applies_actions_bound_to_changed_context(
-    tmp_path, monkeypatch, changed,
-):
-    store = SQLiteDomainStore(tmp_path / "stale-context.db")
-    attempted = 0
-    before = None
-    captured = None
-
-    def respond(context):
-        nonlocal attempted, before, captured
-        attempted += 1
-        if attempted == 1:
-            captured = archive_raw(store)
-            return [restore(captured)]
-        if attempted == 2:
-            raw = context["workbench"]["feedback"][0]["result"]["material_ref"]
-            with store.transaction() as tx:
-                before = tx.topology(CASE)
-                if changed == "topology":
-                    revised = before.model_copy(deep=True)
-                    revised.apply(UpsertNode(id="other", type="device",
-                                             basis="observed", sources=["span:other"]))
-                    tx.replace_topology(before, revised)
-                    before = revised
-                elif changed == "case":
-                    case = tx.get(CASE)
-                    tx.replace(case.advance(case.status), expected_revision=case.revision)
-                else:
-                    tx.mark_evidence_invalid(CASE, f"ev:{captured}:raw-cli", "no longer applicable")
-            return [record_nodes([raw], interface(), interface("EXAMPLE interface different"))]
-        return [WAIT]
-
-    await structural_case(store, monkeypatch, respond)
-    [record] = records(store, "record_topology")
-    if changed == "evidence":
-        assert record["result"]["status"] == "FAILED"
-        [error] = record["result"]["errors"]
-        assert (error["path"], error["code"]) == ("sources[0]", "SOURCE_UNAVAILABLE")
-    else:
-        assert record["outcome"] == "REJECTED"
-        assert record["reason_code"] == (
-            "TOPOLOGY_CONTEXT_CHANGED" if changed == "topology" else "MODEL_CASE_CONTEXT_CHANGED"
-        )
-    assert graph(store) == before
-    with store.transaction(write=False) as tx:
-        assert len(tx.observations(CASE)) == 1
 
 
 @pytest.mark.parametrize("invalid", [

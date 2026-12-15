@@ -22,11 +22,12 @@ from anthill.case.result_contract import FaultLocation, TaskOutputSelection
 from anthill.case.decision import TERMINAL_PROPOSAL
 from anthill.case.results import _validate, admit_finish, source_identity
 from anthill.ctbench.output import scoring_line
-from anthill.evidence.epochs import current_epochs
-from anthill.evidence.references import ReferenceIssue
+from anthill.host.epochs import current_epochs
+from anthill.contracts.references import ReferenceIssue
 from anthill.host.dispatch import dispatch
 from anthill.host.executor import runtime_hooks, validate_runtime_input
-from anthill.host.history import confirm_delivery, record_reply, repetition_feedback
+from anthill.host.history import confirm_delivery, record_reply
+from anthill.context.feedback import repetition_feedback
 from anthill.host.native_tools import communication_tools, native_actions
 from anthill.context.projection import load_context
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
@@ -193,7 +194,7 @@ def test_scoring_rejects_invalid_explicit_output_fields(change, field):
                         fault_reasons_by_locator={"fault-port": ("interface IP error",),
                                                   "destination-IP": ("blackhole route",)})
     location = FaultLocation(device="DEVICE", object="interface Vlanif120", fault_kind="INCORRECT",
-                             references=("span:example",))
+                             references=("E1",))
     values = dict(location_index=0, fault_port="Vlanif120", fault_reason="interface IP error")
     path = "output_selections[0]"
     with pytest.raises(ReferenceIssue) as rejected:

@@ -1,10 +1,9 @@
 import pytest
 from pydantic import ValidationError
 
-from anthill.evidence.epochs import ContextEpochs
+from anthill.host.epochs import ContextEpochs
 from anthill.network.tools import DiagnosisReadProposal
-from anthill.network.reads import ReadRequest
-from anthill.evidence.read_reuse import diagnosis_read_key
+from anthill.network.read_reuse import reusable_observation
 
 READ = {
     "device": "CE",
@@ -26,18 +25,15 @@ def test_action_schema_separates_read_and_lifecycle() -> None:
             DiagnosisReadProposal.model_validate(READ | {field: "forged"})
 
 
-def test_read_deduplication_is_query_and_version_bound() -> None:
-    request = ReadRequest(
-        case_id="case:p0a", request_id="read-1", device="CE", operation="READ_DEVICE_CONFIG",
-        args={"section": "bgp"},
-    )
-    first = ContextEpochs(config_epoch="C1", state_epoch="S1")
-    assert diagnosis_read_key(request, first) == diagnosis_read_key(
-        request.model_copy(update={"request_id": "read-2"}), first,
-    )
-    assert diagnosis_read_key(request, first) != diagnosis_read_key(
-        request.model_copy(update={"args": {"section": "all"}}), first,
-    )
-    assert diagnosis_read_key(request, first) != diagnosis_read_key(
-        request, ContextEpochs(config_epoch="C2", state_epoch="S1"),
-    )
+def test_read_deduplication_is_query_and_version_bound(tmp_path):
+    from tests.archive_fixture import archive_case
+    from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+    record, *_ = archive_case(SQLiteDomainStore(tmp_path / "query.db"))
+    row = record()
+    first = ContextEpochs(config_epoch="cfg", state_epoch="state")
+    def reuse(req, epochs=first):
+        return reusable_observation(req,[row],epochs,row.collected_at)
+    assert reuse(row.request.model_copy(update={"request_id":"retry"})) == row
+    assert not reuse(row.request.model_copy(update={"args":{"section":"all"}}))
+    assert not reuse(row.request, ContextEpochs(config_epoch="new",state_epoch="state"))
+    assert not reuse(row.request, ContextEpochs(config_epoch="cfg"))

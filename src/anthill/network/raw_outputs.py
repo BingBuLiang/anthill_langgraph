@@ -7,13 +7,13 @@ import sqlite3
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.observation_records import RawOutputRef
+from anthill.evidence.anchors import RawOutputWindow
+from anthill.evidence.search import RawSearchPage, search_page
 
 MAX_CAPTURE_BYTES = 1_048_576
 MAX_WINDOW_BYTES = 8192
@@ -22,34 +22,6 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 class RawOutputError(ContractViolation):
     """Unavailable, corrupt or otherwise unsafe raw material."""
-
-
-@dataclass(frozen=True, slots=True)
-class RawOutputWindow:
-    start_byte: int
-    data: bytes
-    scanned_bytes: int
-    start_line: int | None = None
-    observation_id: str | None = None
-    ref: RawOutputRef | None = None
-    selection_end_byte: int | None = None
-    next_window_end_byte: int | None = None
-
-    @property
-    def end_byte(self) -> int:
-        return self.start_byte + len(self.data)
-
-    @property
-    def text(self) -> str:
-        return self.data.decode("utf-8", errors="replace")
-
-
-@dataclass(frozen=True, slots=True)
-class RawSearchPage:
-    scanned_until: int
-    next_offset: int | None
-    windows: tuple[tuple[int, RawOutputWindow], ...]
-    match_lines: tuple[int, ...] = ()
 
 
 @contextmanager
@@ -380,28 +352,8 @@ class RawOutputStore:
         if not 0 <= start <= end <= size or not 0 < len(needle) <= 256:
             raise RawOutputError("RAW_OUTPUT_INVALID_SEARCH")
         data = self._verified(digest, size, account)
-        limit = min(start + 65_536, end)
-        overlap = min(end, limit + len(needle) - 1)
-        windows = []
-        match_lines = []
-        cursor = start
-        while len(windows) < 10:
-            match = data.find(needle, cursor, overlap)
-            if match < 0 or match >= limit:
-                cursor = limit
-                break
-            left = data.rfind(b"\n", max(0, match - 64), match) + 1
-            left = max(left, match - 64)
-            right = match + len(needle)
-            newline = data.find(b"\n", right, min(size, right + 64))
-            right = newline + 1 if newline >= 0 else min(size, right + 64)
-            windows.append((match, RawOutputWindow(left, data[left:right], size)))
-            match_lines.append(data.count(b"\n", 0, match) + 1)
-            cursor = match + 1
-        scanned = min(overlap, cursor + len(needle) - 1)
-        return RawSearchPage(
-            scanned, cursor if cursor < end else None, tuple(windows), tuple(match_lines),
-        )
+
+        return search_page(data, needle, start, end)
 
     def digests(self) -> frozenset[str]:
         """Read-only inventory for orphan auditing. Ignores staging files."""

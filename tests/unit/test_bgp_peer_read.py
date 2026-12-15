@@ -17,16 +17,14 @@ import json
 
 import pytest
 
-from anthill.evidence.status import (
+from anthill.network.capabilities import (
     CoverageCompleteness,
-    EvidenceOrigin,
-    EvidenceReadStatus,
-    NegativeProofStatus,
-    ObservationStatus,
+    ParseStatus,
+    DomainClosure,
 )
+from anthill.evidence.observations import ObservationStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.network.reads import ReadRequest, ReadScope
-from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
 from anthill.network.capabilities import (
     READ_BGP_PEER,
@@ -35,7 +33,7 @@ from anthill.network.capabilities import (
     BgpPeerScope,
     BgpPeerSessionScope,
     CapabilityRegistry,
-    containerlab_capabilities,
+    frr_capabilities,
 )
 from anthill.network.frr import (
     compile_read,
@@ -198,7 +196,7 @@ def test_capability_is_a_verification_read_not_a_discovery_tool() -> None:
     assert declared.required_parameters == ("peer",)
     # 必须先知道 Peer 才能读：允许它参与发现会让规划层以为可以靠它枚举邻居。
     # 单对象读取不能证明对象不存在，这一条不接受配置。
-    assert declared.negative_proof is NegativeProofStatus.OPEN_WORLD
+    assert declared.negative_proof is DomainClosure.OPEN_WORLD
     assert declared.response_model.__name__ == "BgpPeerDetailResponse"
 
 
@@ -217,13 +215,12 @@ def test_session_domain_is_not_the_neighbour_listing_domain() -> None:
 def test_established_peer_becomes_one_observed_session_fact() -> None:
     result = capability().interpret_payload(request(), detail_payload())
 
-    assert result.status is EvidenceReadStatus.ACQUIRED
+    assert result.status is ParseStatus.ACQUIRED
     assert result.coverage is not None
     assert result.coverage.completeness is CoverageCompleteness.COMPLETE
-    assert result.coverage.negative_proof is NegativeProofStatus.OPEN_WORLD
+    assert result.coverage.negative_proof is DomainClosure.OPEN_WORLD
     draft = result.evidence[0]
     assert draft is not None
-    assert draft.origin is EvidenceOrigin.OBSERVED_STATE
     assert draft.fact == {
         "peer": PEER,
         "session_state": "Established",
@@ -238,19 +235,19 @@ def test_partial_detail_is_a_witness_but_not_a_complete_observation() -> None:
         request(), detail_payload(completeness="PARTIAL")
     )
 
-    assert result.status is EvidenceReadStatus.INCOMPLETE
+    assert result.status is ParseStatus.INCOMPLETE
     assert result.evidence != ()
     assert result.evidence[0].fact["session_state"] == "Established"
     assert result.coverage is not None
     # 截断不能变成“Peer 不存在”的证明：闭域声明固定为 OPEN_WORLD。
-    assert not result.coverage.can_prove_absence(result.coverage.domain)
+    assert not result.coverage.covers_closed_domain(result.coverage.domain)
 
 
 def test_deleted_peer_does_not_become_a_state_fact() -> None:
     result = capability().interpret_payload(request(), detail_payload(bgp_state="Deleted"))
 
     # Deleted 是观测域的短暂标记，不是 FSM 状态；宁可 INCOMPLETE，也不写成状态。
-    assert result.status is EvidenceReadStatus.INCOMPLETE
+    assert result.status is ParseStatus.INCOMPLETE
     assert result.evidence == ()
     assert result.coverage is not None
 
@@ -293,20 +290,15 @@ async def test_observation_becomes_evidence_in_the_session_domain() -> None:
     read = request()
 
     observation = await gateway.read(read)
-    result = ObservationInterpreter(catalog).interpret_result(read, observation)
+    result = catalog.get(read.operation).interpret_payload(read, observation.payload)
 
     assert observation.status is ObservationStatus.SUCCEEDED
-    assert result.status is EvidenceReadStatus.ACQUIRED
-    (record,) = result.records
+    assert result.status is ParseStatus.ACQUIRED
+    (record,) = result.evidence
     assert record.subject_key == BgpPeerSessionScope(
         device="CE", vrf="default", afi_safi="ipv4", peer=PEER
     ).domain
     assert record.fact["session_state"] == "Established"
-    assert record.origin is EvidenceOrigin.OBSERVED_STATE
-    # 能力指纹必须绑定：否则下游无法找回同一个能力解释这份 fact。
-    assert record.capability == READ_BGP_PEER
-    assert record.parser_version == "frr/1"
-    assert record.semantic_model_version == "bgp-peer-session/1"
 
 
 async def test_deleted_state_produces_no_evidence_record() -> None:
@@ -317,14 +309,14 @@ async def test_deleted_state_produces_no_evidence_record() -> None:
     read = request()
 
     observation = await gateway.read(read)
-    result = ObservationInterpreter(catalog).interpret_result(read, observation)
+    result = catalog.get(read.operation).interpret_payload(read, observation.payload)
 
-    assert result.status is EvidenceReadStatus.INCOMPLETE
-    assert result.records == ()
+    assert result.status is ParseStatus.INCOMPLETE
+    assert result.evidence == ()
 
 
 def test_installed_capabilities_expose_both_peer_operations() -> None:
-    operations = containerlab_capabilities().operations
+    operations = frr_capabilities().operations
 
     assert READ_BGP_PEER in operations
     assert READ_BGP_PEER_STATUS in operations

@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime
 
-from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.network.frr import compile_read
 
 
@@ -28,6 +28,6 @@ def archived_config(archive, request, data=SAMPLE_CONFIG, *, collected_at=None, 
         observation_id=f"obs:{request.request_id}", request_id=request.request_id,
         case_id=request.case_id, device=request.device, operation=request.operation,
         status="SUCCEEDED", collected_at=collected_at or datetime.now(UTC), payload=payload,
-        request=request, normalization_status="NOT_ATTEMPTED", raw_archive_status="AVAILABLE",
+        request=request, raw_archive_status="AVAILABLE",
         raw_output_refs=(ref,),
     ).model_copy(update=updates)

@@ -2,16 +2,14 @@
 
 from anthill.case.records import CaseStatus
 from anthill.contracts.errors import ContractViolation, DomainError
-from anthill.evidence.references import evidence_pin
+from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.host.decision_sources import (
     current_epochs,
-    evidence_source,
     response_sources,
     source_is_current,
 )
 from anthill.host.history import delivered_messages, material_delivered
 from anthill.reasoning.graph import EpistemicState
-from anthill.evidence.references import ReferenceIssue, canonical_ref
 
 VERIFIER = "diagnosis.verifier"
 GENERAL = "diagnosis.general"
@@ -125,13 +123,7 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
             try:
                 assert bind is not None
                 decision = bind(pin, "references")
-                sources = []
-                for source in decision.sources:
-                    if source.span is not None:
-                        sources.append(source.span.span_id)
-                    else:
-                        row, _, _ = evidence_source(tx, case_id, source.evidence_id, epochs=epochs)
-                        sources.append(f"{row.evidence_id}@{evidence_pin(row)}")
+                sources = [source.span.span_id for source in decision.sources]
             except DomainError:
                 raise ContractViolation("REPORT_EVIDENCE_DENIED") from None
             ref, version = pin.rsplit("@", 1)

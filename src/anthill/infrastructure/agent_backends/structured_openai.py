@@ -197,9 +197,13 @@ class OpenAIStructuredModel:
         ):
             raise _unsent("COST_BOUND_UNAVAILABLE")
         history, omitted = _wire_history(context.get("projection", {}).get("native_history", ()))
-        if history:
+        # The Host checks this revision at dispatch. It is not Agent-visible material.
+        revision = context.get("projection", {}).get("source_revision")
+        if history or revision is not None:
             current = dict(context["projection"])
-            current.pop("native_history")
+            current.pop("source_revision", None)
+            if history:
+                current.pop("native_history")
             context = {**context, "projection": current}
         messages = [
             {"role": "system", "content": instructions},
@@ -243,6 +247,8 @@ class OpenAIStructuredModel:
                         for index in omitted:
                             replay[index] = {**replay[index], "tool_calls": []}
                         wire_context["projection"]["native_history"] = replay
+                    if revision is not None:
+                        wire_context["projection"]["source_revision"] = revision
                     self.validate_input(wire_context)
                 except (ContractViolation, PermissionDenied):
                     raise _unsent("MODEL_WIRE_AUTHORITY_CHANGED") from None

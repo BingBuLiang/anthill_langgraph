@@ -10,7 +10,12 @@ import pytest
 from anthill.entrypoints import cli
 from anthill.host import loop
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
-from anthill.network.environment import LabEnvironment
+import asyncio
+from anthill.case.application import VerificationCaseApplication
+from anthill.case.commands import StartDiagnosisCommand
+from anthill.entrypoints.replay import export_replay
+from anthill.entrypoints.pipeline import load_pipeline_config
+from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 
 CASE = "case:offline-entry"
 SCOPING = "diagnosis.scoping"
@@ -24,6 +29,9 @@ class OfflineNetwork:
     inventory_source_ref = "inventory:offline"
     snapshot = SimpleNamespace(config_epoch="fixture:config", state_epoch="fixture:state")
 
+    async def connect(self):
+        return self
+
     def with_raw_outputs(self, outputs):
         return self
 
@@ -33,7 +41,7 @@ class OfflineNetwork:
 
 def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclude=False, question=None):
     dotenv = tmp_path / ".env"
-    dotenv.write_text("ANTHILL_CONTAINERLAB_NAME=documents\n")
+    dotenv.write_text("")
     state = tmp_path / "state.db"
     scenario = tmp_path / "case.json"
     scenario.write_text(json.dumps({
@@ -41,9 +49,6 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
         "task": {"id": 1, "question": question or "Destination 192.0.2.10 is unreachable from EXAMPLE."},
     }))
     for key, value in {
-        "ANTHILL_NETWORK_MODE": "containerlab",
-        "ANTHILL_DOCKER_ENDPOINT": "unix:///unused-offline.sock",
-        "ANTHILL_CONTAINERLAB_NAME": "documents",
         "ANTHILL_DIAGNOSE": "1",
         "OPENAI_API_KEY": "unused-offline-key",
         "OPENAI_BASE_URL": "https://offline.invalid/v1",
@@ -52,8 +57,7 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
     }.items():
         monkeypatch.setenv(key, value)
 
-    async def connect(self):
-        return OfflineNetwork()
+
 
     wires = []
     counts = Counter()
@@ -118,12 +122,14 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
             kwargs["transport"] = httpx.MockTransport(mock)
             super().__init__(*args, **kwargs)
 
-    monkeypatch.setattr(LabEnvironment, "connect", connect)
     monkeypatch.setattr(httpx, "AsyncClient", MockClient)
-    args = ["diagnose", "--execute", "--input", str(scenario), "--state-db", str(state),
-            "--dotenv", str(dotenv), "--case-id", CASE]
-    if live:
-        args.append("--live-agents")
+    def model(trace,roles):
+        return OpenAIStructuredModel(trace,api_key="unused-offline-key",base_url="https://offline.invalid/v1",
+                                      model=None,roles=roles,context_limit_tokens=8192)
+    def app():
+        return VerificationCaseApplication(environment=OfflineNetwork(),domain_store=SQLiteDomainStore(state),
+                                           model_factory=model if live else None,allow_model_raw_output=live)
+    command = StartDiagnosisCommand(case_id=CASE,scenario_id="offline-entry",question=json.loads(scenario.read_text())["task"]["question"])
     if interruption:
         with monkeypatch.context() as fault:
             if interruption == "before":
@@ -148,7 +154,7 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
 
                 fault.setattr(DomainTransaction, "end_turn", fail_after_commit)
             with pytest.raises(RuntimeError, match="interrupted around (handoff|cancel) commit"):
-                cli.main(args)
+                asyncio.run(app().start(command))
         with SQLiteDomainStore(state, read_only=True).transaction(write=False) as tx:
             assert tx.handoff_count(CASE) == int(interruption != "before")
             expected = "ABSTAINED" if interruption == "terminal" else "RUNNING"
@@ -162,17 +168,16 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
         if interruption == "terminal":
             def forbidden(*args, **kwargs):
                 pytest.fail("Terminal cleanup must not instantiate any live backend")
-            monkeypatch.setattr(LabEnvironment, "from_env", forbidden)
+            monkeypatch.setattr(OfflineNetwork, "connect", forbidden)
             monkeypatch.delenv("OPENAI_API_KEY")
-        code = cli.main([
-            "resume", "--execute", "--state-db", str(state), "--case-id", CASE,
-            "--dotenv", str(dotenv),
-        ])
+        result = asyncio.run(app().recover_diagnosis(CASE))
     else:
-        code = cli.main(args)
-    output = capsys.readouterr()
-    assert code == 0, output.err
-    return state, json.loads(output.out), wires
+        result = asyncio.run(app().start(command)).model_dump(mode="json")
+    if live:
+        assert cli.main(["resume","--export-graphs","--state-db",str(state),"--case-id",CASE]) == 0
+        export_replay(load_pipeline_config(dotenv),state,CASE,tmp_path)
+    capsys.readouterr()
+    return state,result,wires
 
 
 def test_cli_initializes_without_provider_and_replays_locally(monkeypatch, tmp_path, capsys):

@@ -28,9 +28,7 @@ O_{\mathrm{allow}}=(O_{\mathrm{host}}\cap O_{\mathrm{registered}})
 d\in D_{\mathrm{deployed}}\ \not\Rightarrow\ \operatorname{CanRead}(d,K).
 \]
 
-部署清单只回答“这个节点存在”，授权必须由 Host 策略显式给出。本仓库的
-`default_lab_host_policy` 把“个人 Containerlab 实验节点全部只读”写成一个
-**显式的系统假设**；它不是通用规则，生产环境必须替换成真实的授权来源。
+部署清单标识节点。回放环境可以使用默认只读权限，其他环境应显式指定 HostPolicy。
 
 **为什么用户限制只能收窄**
 
@@ -44,9 +42,9 @@ from collections.abc import Collection, Iterable
 
 from pydantic import Field, model_validator
 
-from anthill.host.task_constraints import UserTaskConstraints
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import PermissionDenied
+from anthill.host.task_constraints import UserTaskConstraints
 from anthill.network.reads import READ_CLI
 
 
@@ -124,23 +122,11 @@ class EffectivePolicy(StrictModel):
         return self
 
 
-def default_lab_host_policy(
+def default_read_policy(
     *, deployed_devices: Collection[str], registered_operations: Collection[str],
     config_sections: frozenset[str] = frozenset(),
 ) -> HostPolicy:
-    r"""个人 Containerlab 实验环境的默认 Host 策略。
-
-    **这是系统假设，不是通用规则**
-
-    \[
-    R_{\mathrm{host}}=D_{\mathrm{deployed}},
-    \qquad
-    O_{\mathrm{host}}=O_{\mathrm{registered}}.
-    \]
-
-    只有“本仓库由操作者自己部署、Host 就是环境所有者”时才成立。
-    生产环境必须由真实授权系统提供 `HostPolicy`，不能复用本函数。
-    """
+    """Read-only defaults for a caller-provided inventory, with no configuration grant by default."""
     return HostPolicy(
         readable_devices=_normalize(deployed_devices),
         allowed_operations=frozenset(registered_operations),

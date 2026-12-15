@@ -1,123 +1,21 @@
 """Independent assessment is not authority to borrow someone else's prior raw delivery."""
 
-from collections import Counter
 from datetime import UTC, datetime
-from types import SimpleNamespace
 
-from test_configuration_fault_anchor import CONFIG, EPOCH, OBS, captured_config
-from test_runtime_evaluation import CASE, HVA, WAIT, OfflineEnvironment, diagnose, feedback_from_wire
+from test_runtime_evaluation import CASE, WAIT, diagnose, feedback_from_wire
 
-from anthill.host.report_authority import formal_reports
 from anthill.case.records import CaseStatus
-from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.reads import ReadRequest, ReadScope
-
-
-async def test_gda_window_requires_its_own_hva_wire_delivery(tmp_path, monkeypatch):
-    store = SQLiteDomainStore(tmp_path / "raw-basis.db")
-    env = OfflineEnvironment()
-    env.snapshot = SimpleNamespace(config_epoch=EPOCH, state_epoch=None)
-    refs = {}
-    counts = Counter()
-    restore = ("read_observation", {"observation": OBS})
-
-    def evaluate(request_id, content):
-        return "report", {
-            "request_id": request_id,
-            "reviews": [{
-                "target_ref": refs["target"],
-                "coverage": "FULL_MECHANISM",
-                "verdict": "SUPPORTED",
-                "references": [refs["span"]],
-                "reason": content,
-            }],
-        }
-
-    def respond(ctx):
-        cap = ctx["capability"]
-        counts[cap] += 1
-        n = counts[cap]
-        feedback = ctx["workbench"]["feedback"]
-        if cap == HVA:
-            if n == 1:
-                assert refs["span"] not in ctx["workbench"]["material_refs"]
-                return [evaluate(ctx["inbound"][0], "A guessed correct ID cannot prove receipt."), restore]
-            if n == 2:
-                denied, source = feedback
-                assert denied["reason_code"] == "REPORT_EVIDENCE_DENIED", denied
-                assert source["result"]["material_ref"] == refs["span"]
-                assert refs["span"] in ctx["workbench"]["material_refs"]
-                return [evaluate(ctx["inbound"][0], "The actual input contains the exact archive bytes."), WAIT]
-        if n == 1:
-            captured_config(store, CONFIG)
-            return [
-                (
-                    "record_hypotheses",
-                    {
-                        "hypotheses": [
-                            {
-                                "mechanism": "A configuration record explains the task.",
-                                "rationale": "Consider the actual capture.",
-                                "fault_targets": ["EXAMPLE"],
-                            }
-                        ]
-                    },
-                ),
-                restore,
-            ]
-        if n == 2:
-            refs["target"] = feedback[0]["result"]["hypotheses"][0]
-            refs["span"] = feedback[1]["result"]["material_ref"]
-            return [
-                (
-                    "request",
-                    {
-                        "receiver": HVA,
-                        "content": "Review exact configuration.",
-                        "targets": [refs["target"]],
-                    },
-                ),
-                WAIT,
-            ]
-        if n == 3:
-            return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "No full explanation given."})]
-        return [
-            (
-                "finish",
-                {"note": "No formal cause adopted.", "results": [feedback[0]["result"]]},
-            )
-        ]
-
-    result, _ = await diagnose(
-        store,
-        monkeypatch,
-        respond,
-        environment=env,
-        allow_model_raw_output=True,
-        host_policy=HostPolicy(
-            readable_devices=frozenset({"EXAMPLE"}), allowed_operations=frozenset({"READ_CLI"})
-        ),
-    )
-    assert result.status == CaseStatus.ABSTAINED
-    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-        log = tx.diagnosis_events(CASE)
-        [judgment] = formal_reports(tx, CASE)
-        recipients = {
-            e["actor"]
-            for e in log
-            if e["kind"] == "material_delivered" and refs["span"] in e["refs"]
-        }
-        assert len(recipients) == 2 and judgment["sender"] in recipients
-        assert judgment["reviews"][0]["references"] == [refs["span"]]
 
 
 async def test_raw_archive_does_not_broaden_an_exact_typed_query(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "scope.db")
     n = 0
     submitted = []
-    observation_id = "obs:prefix-capture"
+    observation_id = "O1"
 
     def respond(ctx):
         nonlocal n

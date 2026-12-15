@@ -4,15 +4,14 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from anthill.contracts.base import StrictModel
-from anthill.evidence.excerpts import EvidenceSpan
-from anthill.evidence.records import ConfigPath, VersionAnchor
-from anthill.evidence.status import EvidenceOrigin
+from anthill.evidence.observations import VersionAnchor
+from anthill.evidence.pool import EvidenceSpan
 from anthill.reasoning.records import BoundRef, Text
 
 HypothesisRef = Annotated[Text, Field(json_schema_extra={"pattern": "^hyp:"})]
 FaultKind = Literal["MISSING", "INCORRECT", "EXTRANEOUS", "OPERATIONAL"]
 DiagnosisRef = Annotated[
-    Text, Field(pattern=r"^(?:E[1-9][0-9]*$|ev:.+|span:.+|claim:.+@[1-9][0-9]*$)")
+    Text, Field(pattern=r"^(?:E[1-9][0-9]*$|claim:.+@[1-9][0-9]*$)")
 ]
 
 
@@ -55,14 +54,9 @@ class SourceBinding(StrictModel):
 
     evidence_id: str
     observation_id: str
-    subject_key: str
-    origin: EvidenceOrigin
     operation: str
     version: VersionAnchor
-    config_path: ConfigPath | None = None
-    source_config_digest: str | None = None
-    stdout_digest: str | None = None
-    span: EvidenceSpan | None = None
+    span: EvidenceSpan
     citation_receipt_ids: tuple[str, ...] = ()
     citation_actors: tuple[str, ...] = ()
     claims: tuple[BoundRef, ...] = ()

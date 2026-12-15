@@ -11,17 +11,14 @@ import pytest
 import test_runtime_evaluation as runtime
 
 from anthill.case.records import CaseStatus
-from anthill.evidence.status import EvidenceOrigin
-from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
 from anthill.network.reads import ReadRequest
-from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.policy import HostPolicy
 from anthill.host.history import delivered_messages
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 EPOCH = "fixture:config"
-OBS = "fixture-config"
-RAW = f"ev:{OBS}:raw-cli"
+OBS = "O1"
 CONFIG = b"vlan 10\ninterface EXAMPLE1\n description archive-label\n!\nend\n"
 
 
@@ -59,25 +56,10 @@ def captured_config(store, data, *, command="show running-config", complete=True
                 payload={
                     "source": "CTBENCH_STATIC_REPLAY",
                     "executed_command": command,
-                    "config_epoch": EPOCH,
+                    "config_epoch": EPOCH, "state_epoch": "state",
                     **(metadata or {}),
                 },
                 truncated=complete is False,
-            )
-        )
-        tx.append_evidence(
-            EvidenceRecord(
-                case_id=case,
-                observation_id=OBS,
-                evidence_id=RAW,
-                subject_key="config/capture",
-                origin=EvidenceOrigin.EXPLICIT_CONFIG,
-                fact={"kind": "raw_cli"},
-                coverage=Coverage(
-                    domain="fixture/archive", completeness="COMPLETE", negative_proof="OPEN_WORLD"
-                ),
-                version=VersionAnchor(config_epoch=EPOCH, observed_at=now),
-                parser_version="fixture",
             )
         )
 
@@ -101,11 +83,11 @@ async def runtime_anchor(
     app_class = runtime.VerificationCaseApplication
 
     def app(**kwargs):
-        kwargs["environment"].snapshot = SimpleNamespace(config_epoch=EPOCH, state_epoch=None)
+        kwargs["environment"].snapshot = SimpleNamespace(config_epoch=EPOCH, state_epoch="state")
         kwargs["host_policy"] = HostPolicy(
             readable_devices=frozenset({"EXAMPLE"}), allowed_operations=frozenset({"READ_CLI"})
         )
-        return app_class(**kwargs, allow_model_raw_output=True)
+        return app_class(**kwargs)
 
     monkeypatch.setattr(runtime, "VerificationCaseApplication", app)
     counts = Counter()
@@ -125,7 +107,7 @@ async def runtime_anchor(
         capability = ctx["capability"]
         counts[capability] += 1
         n = counts[capability]
-        feedback = ctx["workbench"]["feedback"]
+        feedback = ctx["projection"]["feedback"]
         if capability == runtime.HVA:
             if n == 1:
                 if claim_coverage == "split":
@@ -348,7 +330,7 @@ async def runtime_anchor(
             {
                 "fault_kind": "INCORRECT",
                 "object": "a source not in the evidence",
-                "sources": ["span:never-seen"],
+                "sources": ["E999"],
             },
             "show running-config",
             True,
@@ -397,7 +379,7 @@ async def runtime_anchor(
         ),
         (
             CONFIG,
-            {"sources": ["ev:another-case:raw-cli"]},
+            {"sources": ["E888"]},
             "show running-config",
             True,
             None,
@@ -432,7 +414,7 @@ async def test_native_configuration_anchor(
         assert location.object == alter.get("object", "device configuration")
         assert location.device == "EXAMPLE"
         assert set(spans) <= set(saved.source_bindings)
-        assert saved.source_bindings[spans[0]].stdout_digest == sha256(data).hexdigest()
+        assert saved.source_bindings[spans[0]].span.blob_digest == sha256(data).hexdigest()
         assert sum(source.span.span_id == spans[0] for source in saved.source_bindings.values()) == 1
 
 
@@ -521,7 +503,7 @@ async def test_claim_location_uses_original_reader_without_grafting_cross_reader
         index = next(slot for slot in saved.basis_bindings if slot.reference == claim)
         assert set(index.source_refs) == set(spans)
         assert all(saved.source_bindings[span].citation_receipt_ids for span in spans)
-        assert not any(pin.startswith("span:") for pin in gda_pins)
+        assert not any(pin.startswith("E") for pin in gda_pins)
 
 
 async def test_two_locations_freeze_one_shared_source(tmp_path, monkeypatch):

@@ -14,7 +14,7 @@ from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose, feedback_fro
 from test_runtime_provider import install_transport
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.evidence.epochs import current_epochs
+from anthill.host.epochs import current_epochs
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import delivered_messages
 from anthill.context.projection import load_context
@@ -233,7 +233,7 @@ async def test_receipt_limits_history_and_recall_after_authority_changes(tmp_pat
             if n == 1:
                 for fact in (FACT, other):
                     append_observation(store, fact)
-                return [("inspect_evidence", {"ref": fact}) for fact in (FACT, other)]
+                return [("read_observation", {"observation": oid}) for oid in ("O1","O2")]
             if n == 2:
                 pins.extend(row["result"]["material_ref"] for row in feedback)
                 request = {"receiver": HVA, "content": "Compare.", "references": pins}
@@ -255,7 +255,7 @@ async def test_receipt_limits_history_and_recall_after_authority_changes(tmp_pat
         if n == 2:
             assert message["references"] == message["source_only_refs"] == pins[:1]
             with store.transaction() as tx:
-                tx.mark_evidence_invalid(CASE, FACT, "Withdrawn.")
+                tx.record(CASE, kind="runtime_epochs",config_epoch="withdrawn",state_epoch="changed")
             return [recall(request)]
         assert not message["references"]
         assert pins[0] not in str(wires[-1]["messages"][1:-1])

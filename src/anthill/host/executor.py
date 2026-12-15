@@ -13,33 +13,29 @@ from anthill.case.results import propose_result
 from anthill.context.history import history_hooks
 from anthill.context.projection import project_context
 from anthill.contracts.errors import DomainError, PermissionDenied
-from anthill.evidence.ledger import InMemoryEvidenceLedger
+from anthill.contracts.references import ReferenceIssue
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.evidence.proposals import (
+from anthill.evidence.tools import (
     InspectEvidenceAction,
     ReadObservation,
-    RecallEvidenceAction,
     SearchObservations,
 )
-from anthill.evidence.references import ReferenceIssue, evidence_pin
-from anthill.evidence.tools import cli_stdout, inspect, prepare_archive_search, read_observation
+from anthill.host.archive_read import inspect, read_observation
+from anthill.host.archive_search import prepare_archive_search
 from anthill.host.cognition import commit_cognition
 from anthill.host.decision_sources import evidence_source
-from anthill.host.diagnosis_read import prepare_read
+from anthill.host.diagnosis_read import deliver_stdout, prepare_read
 from anthill.host.evidence_access import (
     authorize_observation,
-    delivered_archive_ranges,
-    search_locator_current,
 )
 from anthill.host.history import (
     delivered_messages,
     material_delivered,
-    raw_span_visible,
     require_current_basis,
 )
 from anthill.host.native_tools import compact_schema
 from anthill.host.observation_citations import observation_citation
-from anthill.host.permissions import ReadPermissionPolicy
+from anthill.host.recall import RecallContext, actor_recall
 from anthill.host.report_authority import (
     resolve_target,
     validate_report,
@@ -96,19 +92,14 @@ def _charge(tx, case_id, resource):
 
 
 def topology_snapshot(tx, case_id, epochs, allow_model_raw_output):
-    ledger = InMemoryEvidenceLedger()
     case = tx.get(case_id)
     observations = tuple(
         row for row in tx.observations(case_id) if authorize_observation(case.task, row)
     )
-    visible = {row.observation_id for row in observations}
-    for row in tx.evidence(case_id):
-        if row.observation_id in visible:
-            ledger.append_once(row)
     topology = tx.topology(case_id)
     _, visible_graph = source_lookup(tx, case, epochs, allow_model_raw_output)
     selection = visible_graph(topology)
-    return case, ledger, topology, selection, observations
+    return case, selection, observations
 
 
 def runtime_hooks(
@@ -120,13 +111,13 @@ def runtime_hooks(
     skills = skill_registry or DEFAULT_SKILL_REGISTRY
 
     def material(tx, case_id, ref):
-        if ref.startswith("span:") and not allow_model_raw_output:
+        if ref.startswith("E") and not allow_model_raw_output:
             return None
         try:
-            row, _, span = evidence_source(tx, case_id, ref, epochs=epochs)
+            _, span = evidence_source(tx, case_id, ref, epochs=epochs)
         except (DomainError, KeyError):
             return None
-        return span.span_id if span else f"{row.evidence_id}@{evidence_pin(row)}"
+        return span.span_id
 
     def resolve(tx, case_id, actor, ref):
         if candidate := candidate_for(tx, case_id, ref):
@@ -149,7 +140,7 @@ def runtime_hooks(
             return None
         if ref.startswith("topology:"):
             key, _, version = ref.rpartition("@")
-            basis = snapshot(tx, case_id)[3].citation_basis().get(key)
+            basis = snapshot(tx, case_id)[1].citation_basis().get(key)
             if not basis or topology_version(basis) != version:
                 return None
             pin = ref
@@ -223,7 +214,7 @@ def runtime_hooks(
             return target in registered
         if op == "disclose":
             ref = target[1]
-            if ref.startswith(("ev:", "span:")):
+            if ref.startswith("E"):
                 return ref in material_delivered(tx, case_id, actor) and material(tx, case_id, ref) == ref
             if ref.startswith("topology:"):
                 return ref in material_delivered(tx, case_id, actor) and resolve(tx, case_id, actor, ref) == ref
@@ -249,6 +240,7 @@ def runtime_hooks(
 
     project_history, recalled_message = history_hooks(
         authorize=authorize, resolve=resolve, material=material, catalog=catalog,
+        allow_text=allow_model_raw_output,
     )
     project = partial(
         project_context, snapshot=snapshot, project_history=project_history,
@@ -259,7 +251,7 @@ def runtime_hooks(
         try:
             return propose_result(
                 tx, case_id, actor, action.terminal(),
-                topology_basis=lambda _: snapshot(tx, case_id)[3].citation_basis(),
+                topology_basis=lambda _: snapshot(tx, case_id)[1].citation_basis(),
             )
         except ReferenceIssue as error:
             error.field = result_field(error.field, action)
@@ -269,7 +261,7 @@ def runtime_hooks(
         require_current_basis(tx, case_id, actor)
         return commit_cognition(
             tx, case_id, actor, proposal, material=material,
-            topology_basis=lambda: snapshot(tx, case_id)[3].citation_basis(),
+            topology_basis=lambda: snapshot(tx, case_id)[1].citation_basis(),
         )
 
     def report(tx, case_id, actor, request, args, *, resolve):
@@ -277,7 +269,7 @@ def runtime_hooks(
             require_current_basis(tx, case_id, actor, topology=False)
         return validate_report(
             tx, case_id, actor, request, args, resolve=resolve,
-            topology_basis=lambda: snapshot(tx, case_id)[3].citation_basis(),
+            topology_basis=lambda: snapshot(tx, case_id)[1].citation_basis(),
         )
 
     def commands(tx, case_id, actor, query: ListCommands):
@@ -287,7 +279,7 @@ def runtime_hooks(
         return {"device": device, "commands": commands, "coverage": "AUTHORIZED_STATIC_REPLAY_CATALOG"}
 
     def query_structure(tx, case_id, actor, query: Query):
-        selection = snapshot(tx, case_id)[3]
+        selection = snapshot(tx, case_id)[1]
         _charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
         return {**inspect_topology(selection, query),
                 "_selection_version": topology_version(selection.citation_basis())}
@@ -305,7 +297,7 @@ def runtime_hooks(
         )
 
         def source(ref):
-            if ref.startswith("obs:"):
+            if ref.startswith("O"):
                 pin = observation_citation(tx, case_id, ref, authority, lookup)
             else:
                 pin = lookup(ref) if ref.partition("@")[0] in delivered_ids else None
@@ -316,10 +308,9 @@ def runtime_hooks(
             tx.replace_topology(original, graph)
         return feedback
 
-    def recall(tx, case_id, actor, selection: RecallEvidenceAction):
-        from anthill.host.recall import actor_recall
+    def recall(tx, case_id, actor, selection: RecallContext):
         _charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
-        graph = snapshot(tx, case_id)[3] if selection.ref.startswith("topology:") else None
+        graph = snapshot(tx, case_id)[1] if selection.ref.startswith("topology:") else None
         result = actor_recall(
             tx, case_id, actor, selection, epochs=epochs,
             message=lambda ref: recalled_message(tx, case_id, actor, ref),
@@ -331,18 +322,16 @@ def runtime_hooks(
 
     archive = dict(
         store=store, epochs=epochs, allow_model_raw_output=allow_model_raw_output,
-        authorize_observation=authorize_observation, delivered_ranges=delivered_archive_ranges,
-        raw_span_visible=raw_span_visible,
     )
     network_read = partial(
         prepare_read, read_gateway=read_gateway, read_access=read_access, resolve=resolve,
-        read_seconds=read_seconds, snapshot=snapshot, epochs=epochs, capabilities=capabilities,
+        read_seconds=read_seconds, epochs=epochs,
         reserve=_reserve,
-        cli_stdout=partial(cli_stdout, material=material, **archive),
+        deliver_stdout=partial(deliver_stdout, material=material, **archive),
     )
     tools = dict([
         _tool("inspect_evidence", InspectEvidenceAction, partial(
-            inspect, material=material, evidence_source=evidence_source, epochs=epochs, charge=_charge,
+            inspect, material=material, allow_text=allow_model_raw_output, charge=_charge,
         )),
         _tool("list_commands", ListCommands, commands),
         _tool("query_topology", Query, query_structure),
@@ -356,11 +345,10 @@ def runtime_hooks(
             load_skill, skills=skills, read_gateway=read_gateway,
         )),
         _tool("read_network_state", DiagnosisReadProposal, network_read, external=True),
-        _tool("recall_context", RecallEvidenceAction, recall),
+        _tool("recall_context", RecallContext, recall),
         _tool("search_observations", SearchObservations, partial(
             prepare_archive_search, store=store, allow_text=allow_model_raw_output, epochs=epochs,
-            reserve=_reserve, check=lambda task, req: ReadPermissionPolicy.for_task(task).check(task, req),
-            search_locator_current=search_locator_current,
+            reserve=_reserve,
         ), external=True),
         _tool("read_observation", ReadObservation, partial(
             read_observation, reserve=_reserve, charge=_charge, **archive,
@@ -407,7 +395,7 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
             if current != projection:
                 raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
         for pin in projection.get("material_refs", ()):
-            if pin.startswith(("ev:", "span:")):
+            if pin.startswith("E"):
                 try:
                     evidence_source(tx, case_id, pin)
                 except DomainError as exc:

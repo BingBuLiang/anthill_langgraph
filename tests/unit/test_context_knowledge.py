@@ -9,16 +9,9 @@ from anthill.agents.general_diagnosis.terminal import ConcludeAction
 from anthill.topology.query import select_topology
 from anthill.context.cognition import project_knowledge
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.excerpts import EvidenceSpan
-from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
-from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
-from anthill.evidence.references import evidence_pin
-from anthill.evidence.status import (
-    CoverageCompleteness,
-    EvidenceOrigin,
-    NegativeProofStatus,
-    ObservationStatus,
-)
+from anthill.evidence.pool import EvidenceSpan
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
+from anthill.evidence.observations import ObservationStatus
 from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.records import (
     BoundRef,
@@ -39,8 +32,9 @@ NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def source(key, *, raw=False):
+    number = {"negative":1,"one":2,"two":3,"wrong":4}[key]
     obs = ObservationRecord(
-        case_id=CASE, observation_id=f"obs:{key}", request_id=key,
+        case_id=CASE, observation_id=f"O{number}", request_id=key,
         device="fixture", operation="READ_CLI" if raw else "LOOKUP",
         status=ObservationStatus.SUCCEEDED, collected_at=NOW,
         payload={"output": "PRIVATE RAW BODY"},
@@ -48,26 +42,11 @@ def source(key, *, raw=False):
         raw_output_refs=(RawOutputRef(stream="stdout", digest="a" * 64,
                                       captured_bytes=100, capture_complete=True),),
     )
-    record = EvidenceRecord(
-        case_id=CASE, observation_id=obs.observation_id, evidence_id=f"ev:{key}",
-        subject_key="table/record", origin=EvidenceOrigin.OBSERVED_STATE, parser_version="fixture",
-        fact={"kind": "raw_cli"} if raw else {"present": False},
-        version=VersionAnchor(observed_at=NOW, state_epoch="before"),
-        coverage=Coverage(
-            domain="table/record",
-            completeness=CoverageCompleteness.PARTIAL if raw else CoverageCompleteness.COMPLETE,
-            negative_proof=(NegativeProofStatus.OPEN_WORLD if raw
-                            else NegativeProofStatus.CLOSED_WORLD),
-        ),
-    )
-    if not raw:
-        return record, obs, None
     span = EvidenceSpan(
-        span_id=f"span:{key}", observation_id=obs.observation_id, stream="stdout",
+        span_id=f"E{number}", observation_id=obs.observation_id, stream="stdout",
         start_byte=6, end_byte=12, blob_digest="a" * 64, slice_digest="b" * 64,
-        retained_by="private-reader", receipt_id="private-receipt",
     )
-    return record, obs, span
+    return obs, span
 
 
 def link(src, dst, relation: RelationKind = "GROUNDS", version: str | int = 1):
@@ -97,9 +76,8 @@ def snapshot():
                        sources=["span:known"]))
     topo = "topology:edge:e1"
     fact = source("negative")
-    version = evidence_pin(fact[0])
-    pin = f"ev:negative@{version}"
-    sources = {pin: fact, "span:one": source("one", raw=True), "span:two": source("two", raw=True)}
+    pin = version = "E1"
+    sources = {pin: fact, "E2": source("one", raw=True), "E3": source("two", raw=True)}
     state = EpistemicState(case_id=CASE)
     commit(state, "create",
            hypotheses=[Hypothesis(ref=f"hyp:{n}", version=1, mechanism=f"Candidate {n}",
@@ -110,9 +88,9 @@ def snapshot():
            relations=[
                link("claim:1", "hyp:1", "SUPPORTS"), link("claim:2", "hyp:1", "REFUTES"),
                link("claim:1", "hyp:2"), link("claim:3", "claim:1"), link("claim:1", "claim:3"),
-               link("ev:negative", "claim:3", version=version),
-               link("span:one", "claim:2", version="span:one"),
-               link("span:two", "claim:4", version="span:two"),
+               link("E1", "claim:3", version=version),
+               link("E2", "claim:2", version="E2"),
+               link("E3", "claim:4", version="E3"),
                link(topo, "claim:2", version=topology_version(pool.citation_basis()[topo])),
            ])
     reviews, results = {}, {}
@@ -169,19 +147,19 @@ def test_hva_exact_closure_keeps_conflicts_cycles_but_not_other_uses(snapshot):
     assert len(graph["relations"]) == 7
     assert {"SUPPORTS", "REFUTES", "GROUNDS"} == {e["relation"] for e in graph["relations"]}
     assert [e["message_id"] for e in graph["evaluations"]] == ["m:1"]
-    assert {r["observation_id"] for r in view["evidence_index"]} == {"obs:negative", "obs:one"}
-    assert "hyp:2" not in json.dumps(view) and "span:two" not in json.dumps(view)
+    assert {r["observation_id"] for r in view["evidence_index"]} == {"O1", "O2"}
+    assert "hyp:2" not in json.dumps(view) and "E3" not in json.dumps(view)
 
 
 def test_restricted_basis_no_disclosure_or_claim_of_closure(snapshot):
-    snapshot["can_view"] = lambda pin: not pin.startswith(("span:one", "claim:3", "ev:negative"))
+    snapshot["can_view"] = lambda pin: not pin.startswith(("E2", "claim:3", "E1"))
     snapshot["evidence_index"] = lambda _: pytest.fail("No authorized basis left to access")
     view = project_knowledge(HVA, targets=["hyp:1@1"], **snapshot)
     graph = view["cognition"]
     assert graph["unavailable_dependencies_of"] == ["claim:1@1", "claim:2@1", "hyp:1@1"]
     assert graph["evaluations"][0]["body_withheld"]
     assert not view["evidence_index"]
-    assert not any(s in json.dumps(view) for s in ("span:one", "claim:3", "ev:negative",
+    assert not any(s in json.dumps(view) for s in ("E2", "claim:3", "E1",
                                                   "Agent assessment."))
 
 
@@ -204,17 +182,10 @@ def test_reprojection_drops_old_reports_and_inapplicable_results(snapshot):
 
 def test_negative_scope_and_span_index_do_not_duplicate_or_infer_body(snapshot):
     view = project_knowledge(GDA, **snapshot)
-    absent, one, two = view["evidence_index"]
-    assert absent["present"] is False and absent["operation"] == "LOOKUP"
-    assert absent["coverage"] == {"domain": "table/record", "completeness": "COMPLETE",
-                                  "negative_proof": "CLOSED_WORLD"}
-    assert absent["version"]["state_epoch"] == "before"
-    for index in (one, two):
-        assert index["coverage"]["negative_proof"] == "OPEN_WORLD"
-        assert (index["span"]["start_byte"], index["span"]["end_byte"]) == (6, 12)
-        assert index["capture"]["captured_bytes"] == 100 and "present" not in index
-    assert one["observation_id"] != two["observation_id"]
-    assert one["span"]["slice_digest"] == two["span"]["slice_digest"]
+    assert len(view["evidence_index"]) == 3
+    for index in view["evidence_index"]:
+        assert index["byte_range"] == [6, 12] and "present" not in index
+        assert "slice_digest" not in index and "fact" not in index
     assert not any(t in json.dumps(view) for t in ("PRIVATE RAW BODY", "private-reader",
                                                   "private-receipt"))
 
@@ -233,19 +204,15 @@ def test_assignment_recheck_does_not_reuse_previous_grants_or_reviews(snapshot):
     snapshot["can_view"] = lambda pin: pin not in {"hyp:1@1", "m:1", "m:2"}
     current = project_knowledge(HVA, targets=["hyp:2@1"], **snapshot)
     assert old["cognition"]["evaluations"] and not current["cognition"]["evaluations"]
-    assert "hyp:1@1" not in json.dumps(current) and "span:one" not in json.dumps(current)
+    assert "hyp:1@1" not in json.dumps(current) and "E2" not in json.dumps(current)
     with pytest.raises(ContractViolation, match="REQUEST_TARGET_UNAVAILABLE"):
         project_knowledge(HVA, targets=["hyp:1@1"], **snapshot)
 
 
 def test_evidence_revision_cannot_silently_rebind_an_old_edge(snapshot):
     lookup = snapshot["evidence_index"]
-    record, obs, span = source("negative")
-    updated = record.model_copy(update={"version": VersionAnchor(observed_at=NOW,
-                                                                  state_epoch="after")})
-    snapshot["evidence_index"] = lambda p: ((updated, obs, span) if p.startswith("ev:")
-                                             else lookup(p))
+    snapshot["evidence_index"] = lambda p: source("wrong") if p == "E1" else lookup(p)
     view = project_knowledge(GDA, **snapshot)
     assert "claim:3@1" in view["cognition"]["unavailable_dependencies_of"]
-    assert not any(row["evidence_id"] == "ev:negative" for row in view["evidence_index"])
-    assert not any(r["source"]["ref"] == "ev:negative" for r in view["cognition"]["relations"])
+    assert not any(row["version_ref"] == "E1" for row in view["evidence_index"])
+    assert not any(r["source"]["ref"] == "E1" for r in view["cognition"]["relations"])

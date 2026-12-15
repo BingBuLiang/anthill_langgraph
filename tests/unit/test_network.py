@@ -1,6 +1,6 @@
 import pytest
 
-from anthill.evidence.status import ObservationStatus
+from anthill.evidence.observations import ObservationStatus
 from anthill.network.reads import ReadRequest, ReadScope
 from anthill.network.adapters.fake import FakeReadGateway
 from anthill.network.gateway import ReadGateway

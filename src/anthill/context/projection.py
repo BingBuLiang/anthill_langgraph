@@ -5,10 +5,10 @@ from json import dumps
 
 from anthill.context.cognition import diagnosis_context, project_knowledge
 from anthill.context.feedback import repetition_feedback, topology_discovery_feedback
-from anthill.context.observation import evidence_catalog, observation_index
+from anthill.context.observation import observation_index
 from anthill.contracts.errors import ContractViolation, DomainError
-from anthill.evidence.epochs import current_epochs
 from anthill.host.decision_sources import evidence_source
+from anthill.host.epochs import current_epochs
 from anthill.host.history import (
     SCOPING,
     delivered_requests,
@@ -94,7 +94,7 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
 def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, project_history,
                     material, skills, roles, epochs) -> dict:
     """Read existing stores and return only references eligible for wire confirmation."""
-    case, ledger, _, selection, observations = snapshot(tx, case_id)
+    case, selection, observations = snapshot(tx, case_id)
     role = tx.instances(case_id)[actor]["capability"]
     structure = selection.citation_basis()
     output, refs = project_history(tx, case_id, actor, history, structure)
@@ -123,7 +123,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                 targets.update(message.get("targets", ()))
 
     def can_view(pin):
-        if pin.startswith("span:"):
+        if pin.startswith("E"):
             return pin in delivered and material(tx, case_id, pin) == pin
         if not verification:
             return True
@@ -157,9 +157,13 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         diagnostic = diagnosis_context(tx, case, actor, structure, state=state, graph_pins=graph_pins)
         output.update(diagnostic)
         refs.update(row["result_ref"] for row in diagnostic.get("diagnostic_coverage", ()))
-    output["evidence_index"] = evidence_catalog(
-        ledger.active_for_case(case_id), output["observation_summary"], output.get("evidence_index", ()),
-        lambda ref: material(tx, case_id, ref),
-    )
+    # Additional visible spans are locators only and never grant another actor a receipt.
+    index = output.setdefault("evidence_index", [])
+    indexed = {item["version_ref"] for item in index}
+    for pin in sorted(delivered | refs):
+        if pin.startswith("E") and pin not in indexed and material(tx, case_id, pin) == pin:
+            span = tx.span(case_id, pin)
+            index.append({"version_ref": pin, "observation_id": span.observation_id,
+                          "stream": span.stream, "byte_range": [span.start_byte, span.end_byte]})
     output["material_refs"] = sorted(refs)
     return output

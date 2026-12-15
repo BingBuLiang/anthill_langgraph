@@ -1,32 +1,7 @@
 """Host reuse of exact reads and unique AFI binding from a prefix."""
 
-from anthill.evidence.read_reuse import reusable_read_feedback
 from anthill.network.selectors import bind_unique_afi, unique_afi_from_prefix
-from anthill.evidence.feedback import ReadFeedback
-from anthill.evidence.status import EvidenceReadStatus, ObservationStatus
 from anthill.network.reads import ReadRequest, ReadScope
-
-
-def _feedback(**updates: object) -> ReadFeedback:
-    request = ReadRequest(
-        request_id="req",
-        case_id="case",
-        device="CE",
-        operation="READ_BGP_ROUTE",
-        scope=ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib"),
-        args={"prefix": "192.0.2.0/24"},
-    )
-    payload = {
-        "request": request,
-        "observation_id": "obs-1",
-        "status": ObservationStatus.SUCCEEDED,
-        "evidence_status": EvidenceReadStatus.ACQUIRED,
-        "truncated": False,
-        "adapter_calls": 1,
-        "physical_reads": 1,
-    }
-    payload.update(updates)
-    return ReadFeedback.model_validate(payload)
 
 
 def test_unique_afi_from_prefix_is_deterministic() -> None:
@@ -63,13 +38,17 @@ def test_bind_unique_afi_does_not_overwrite_declared_family() -> None:
     assert bind_unique_afi(request).scope.afi_safi == "ipv4"
 
 
-def test_reusable_read_feedback_requires_success_and_no_refresh() -> None:
-    cached = _feedback()
-    assert reusable_read_feedback(cached, refresh_reason=None) is cached
-    assert reusable_read_feedback(cached, refresh_reason="Need a later sample") is None
-    assert reusable_read_feedback(
-        _feedback(status=ObservationStatus.TIMED_OUT), refresh_reason=None,
-    ) is None
-    assert reusable_read_feedback(
-        _feedback(evidence_status=EvidenceReadStatus.UNSUPPORTED), refresh_reason=None,
-    ) is None
+
+def test_reuse_requires_successful_recent_read(tmp_path):
+    from tests.archive_fixture import archive_case
+    from datetime import timedelta
+    from anthill.host.epochs import ContextEpochs
+    from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+    from anthill.network.read_reuse import reusable_observation
+    record, *_ = archive_case(SQLiteDomainStore(tmp_path / "reuse.db"))
+    row = record()
+    epochs = ContextEpochs(config_epoch="cfg", state_epoch="state")
+    assert reusable_observation(row.request,[row],epochs,row.collected_at) == row
+    assert not reusable_observation(row.request,[row],epochs,row.collected_at + timedelta(hours=1))
+    for updates in ({"truncated":True},{"status":"FAILED"},{"exit_code":1},{"raw_archive_status":"FAILED"}):
+        assert not reusable_observation(row.request,[row.model_copy(update=updates)],epochs,row.collected_at)

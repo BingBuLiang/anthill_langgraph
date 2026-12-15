@@ -7,7 +7,7 @@ import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.native_tools import communication_tools
-from anthill.evidence.epochs import ContextEpochs
+from anthill.host.epochs import ContextEpochs
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.executor import runtime_hooks
 from anthill.host.native_tools import native_action, native_actions
@@ -42,7 +42,7 @@ async def test_structured_model_thinking_request(monkeypatch, role, base_url, th
         return completion(request)
 
     install_transport(monkeypatch, mock)
-    context = {"instance_handle": "i:fixture", "events": [], "workbench": {}}
+    context = {"instance_handle": "i:fixture", "events": [], "projection": {}}
     body, finish, _, _, _ = await model.invoke(roles.get(role), context, WAIT, 32768)
     [wire] = requests
     assert body["tool_calls"][0]["function"]["name"] == "wait"

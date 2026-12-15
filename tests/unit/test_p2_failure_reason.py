@@ -4,21 +4,16 @@ from datetime import UTC, datetime
 
 import pytest
 
-from anthill.evidence.status import (
-    EvidenceReadStatus,
-    NegativeProofStatus,
-    ObservationStatus,
-)
-from anthill.evidence.records import EvaluationContext
 from anthill.network.reads import ReadRequest, ReadScope
-from anthill.evidence.interpreter import ObservationInterpreter
-from anthill.evidence.observation_records import ObservationRecord
+from anthill.evidence.observations import ObservationRecord
+from anthill.network.capabilities import DomainClosure
+from anthill.evidence.observations import ObservationStatus
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
 
 NOW = datetime(2026, 11, 22, tzinfo=UTC)
 PREFIX = "10.10.10.0/24"
 READ_SCOPE = ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib")
-CONTEXT = EvaluationContext(config_epoch="C1", state_epoch="S1", semantic_model_version="route-v1")
+from anthill.network.tools import read_feedback
 
 
 # --------------------------------------------------------------------------- #
@@ -32,7 +27,7 @@ def _registry() -> CapabilityRegistry:
             BgpRouteCapability(
                 parser_version="parser",
                 semantic_model_version="route-v1",
-                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+                negative_proof=DomainClosure.CLOSED_WORLD,
             )
         ]
     )
@@ -69,26 +64,26 @@ def _failing_observation(
 
 
 @pytest.mark.parametrize(
-    ("status", "error_code", "expected_read_status"),
+    ("status", "error_code"),
     [
-        (ObservationStatus.FAILED, "OUTPUT_TRUNCATED", EvidenceReadStatus.ERROR),
-        (ObservationStatus.TIMED_OUT, "TIMEOUT", EvidenceReadStatus.ERROR),
-        (ObservationStatus.PERMISSION_DENIED, "PERMISSION_DENIED", EvidenceReadStatus.BLOCKED),
-        (ObservationStatus.UNSUPPORTED, "OPERATION_UNSUPPORTED", EvidenceReadStatus.UNSUPPORTED),
+        (ObservationStatus.FAILED, "OUTPUT_TRUNCATED"),
+        (ObservationStatus.TIMED_OUT, "TIMEOUT"),
+        (ObservationStatus.PERMISSION_DENIED, "PERMISSION_DENIED"),
+        (ObservationStatus.UNSUPPORTED, "OPERATION_UNSUPPORTED"),
     ],
 )
-def test_error_code_rises_into_interpretation_result(
-    status, error_code, expected_read_status
+def test_error_code_in_network_feedback(
+    status, error_code
 ) -> None:
     """取证的物理失败带着原始 error_code 上浮，不折叠成“没细节的取证状态”。"""
     request = _request()
     observation = _failing_observation(status=status, error_code=error_code)
 
-    result = ObservationInterpreter(_registry()).interpret_result(request, observation)
+    result = read_feedback(observation,request)
 
-    assert result.status is expected_read_status
+    assert result.status is status
     assert result.error_code == error_code
-    assert result.records == ()
+    assert not observation.usable_stdout
 
 
 def test_succeeded_observation_has_no_error_code_and_parses() -> None:
@@ -109,7 +104,7 @@ def test_succeeded_observation_has_no_error_code_and_parses() -> None:
         }
     )
 
-    result = ObservationInterpreter(_registry()).interpret_result(request, observation)
+    result = read_feedback(observation,request)
 
     assert result.error_code is None
-    assert result.records != ()
+    assert _registry().get(request.operation).interpret_payload(request,observation.payload).evidence

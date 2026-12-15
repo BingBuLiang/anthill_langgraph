@@ -1,8 +1,8 @@
 from anthill.case.records import CaseRecord, TaskContract
-from anthill.evidence.observation_records import ObservationRecord, OutputStream, RawOutputRef
-from anthill.network.raw_outputs import RawOutputError
 from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.evidence.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.network.errors import UnsupportedCapability
+from anthill.network.raw_outputs import RawOutputError
 from anthill.network.reads import READ_CLI, ReadRequest
 
 

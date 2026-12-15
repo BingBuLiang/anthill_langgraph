@@ -8,21 +8,26 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
-from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.records import CaseRecord
-from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import PermissionDenied
-from anthill.network.reads import READ_CLI, STATIC_REPLAY_CONFIGURATION, ReadRequest
-from anthill.evidence.observation_records import ArchiveStatus, ObservationRecord, RawOutputRef
 from anthill.ctbench.client import CTBenchClient
-from anthill.evidence.observations import InMemoryObservationStore
+from anthill.evidence.observations import (
+    ArchiveStatus,
+    InMemoryObservationStore,
+    ObservationRecord,
+    ObservationStatus,
+    RawOutputRef,
+)
+from anthill.host.permissions import ReadPermissionPolicy
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
+from anthill.network.environment import NetworkSnapshot
 from anthill.network.errors import cli_output_status
-from anthill.network.containerlab import LabSnapshot
 from anthill.network.output_session import OutputSession
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
-from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT, PLATFORM, parse_vrp_topology
+from anthill.network.reads import READ_CLI, STATIC_REPLAY_CONFIGURATION, ReadRequest
+from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
+from anthill.network.vrp_topology import PLATFORM, parse_vrp_topology
 
 CONFIG_CAPTURE = "display current-configuration"
 LINUX_READS = ("ip addr", "ip route", "ip neigh show dev eth0")
@@ -109,7 +114,7 @@ class CTBenchSession:
     client: CTBenchClient
     topology: CTBenchTopology
     api_devices: dict[str, str]
-    snapshot: LabSnapshot
+    snapshot: NetworkSnapshot
     question_number: int
     command_catalog: dict[str, tuple[str, ...]]
     raw_outputs: RawOutputStore | None = None
@@ -252,8 +257,6 @@ class CTBenchSession:
             payload=payload, error_code=error, collected_at=datetime.now(UTC),
             truncated=reply.truncated, query_dispatched=True, raw_output_refs=refs,
             raw_archive_status=archive_status, raw_archive_error=archive_error,
-            normalization_status="READY" if VRP_TOPOLOGY_FACT in payload else "UNSUPPORTED",
-            normalization_error=None if VRP_TOPOLOGY_FACT in payload else "RAW_CLI_UNPARSED",
         )
 
 
@@ -322,6 +325,6 @@ class CTBenchEnvironment:
             self.client, CTBenchTopology(
                 f"ctbench-q{number}", frozenset(names),
                 {name: {READ_CLI: "SUPPORTED"} for name in self.command_catalog},
-            ), names, LabSnapshot(source, source), number, self.command_catalog,
+            ), names, NetworkSnapshot(source, source), number, self.command_catalog,
             replay_platforms=self.replay_platforms,
         )

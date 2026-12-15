@@ -9,20 +9,23 @@ from secrets import token_urlsafe
 from pydantic import ValidationError
 
 from anthill.case.decision import TERMINAL_PROPOSAL, candidate_for, evaluate_response
-from anthill.case.decision_basis import freeze_result_sources
+from anthill.case.decision_basis import bind_source, freeze_result_sources
 from anthill.case.diagnosis import DiagnosisResult
 from anthill.case.result_contract import (
-    DiagnosisBasisBinding, DiagnosisDecision, DiagnosisDecisionProposal, SymptomExplanation,
+    DiagnosisBasisBinding,
+    DiagnosisDecision,
+    DiagnosisDecisionProposal,
+    SymptomExplanation,
 )
 from anthill.contracts.errors import ContractViolation, DomainError
+from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.ctbench.output import scoring_line
-from anthill.evidence.decision_basis import bind_source, evidence_version
-from anthill.evidence.references import ReferenceIssue, canonical_ref, evidence_pin
-from anthill.evidence.epochs import current_epochs
 from anthill.host.decision_sources import response_sources, source_is_current, validation_sources
+from anthill.host.epochs import current_epochs
 from anthill.host.history import delivered_messages, material_delivered
 from anthill.host.report_authority import (
-    current_reports, full_support,
+    current_reports,
+    full_support,
     require_selected_reports,
 )
 from anthill.reasoning.graph import EpistemicState
@@ -58,10 +61,7 @@ def source_identity(bindings):
     if not sources:
         return None
     source_ids = {
-        key: source.model_dump(mode="json", include={
-            "evidence_id", "observation_id", "origin", "version", "stdout_digest",
-            "source_config_digest", "config_path", "span",
-        }, exclude={"span": {"retained_by", "receipt_id"}})
+        key: source.model_dump(mode="json", exclude={"citation_receipt_ids"})
         for key, source in sources.items()
     }
     refs = {entry.reference: entry.model_dump(mode="json") for entry in index}
@@ -150,7 +150,10 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None, *, va
                 ),
             )
         action = action.model_copy(update={"reports": tuple(matches)})
-    stamped_evidence = evidence_version(epochs, tx.evidence(case_id))
+    stamped_evidence = "sha256:" + sha256(dumps((
+        epochs.model_dump(mode="json"),
+        [(span.span_id, span.slice_digest) for span in tx.spans(case_id, limit=-1)],
+    ), sort_keys=True).encode()).hexdigest()
 
     bind_version = _version_binder(received)
 
@@ -176,13 +179,13 @@ def _validate(tx, case_id, actor, action, topology_basis, result_ref=None, *, va
     def material(ref):
         if topology_ref(ref):
             return structure_version(ref)
-        if not ref.startswith(("ev:", "span:")):
+        if not ref.startswith("E"):
             return None
         try:
-            record, _, span = lookup(ref)
+            _, span = lookup(ref)
         except DomainError:
             return None
-        return span.span_id if span else evidence_pin(record)
+        return span.span_id
 
     def require_reports(target, refs, field):
         ref, version = target.rsplit("@", 1)

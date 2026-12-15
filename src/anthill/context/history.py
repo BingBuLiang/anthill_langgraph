@@ -6,13 +6,12 @@ from json import dumps
 from pydantic import ValidationError
 
 from anthill.contracts.errors import DomainError, PermissionDenied
-from anthill.evidence.proposals import (
-    CONTEXT_RECALL_ACTIONS,
+from anthill.evidence.anchors import verified_restore
+from anthill.evidence.tools import (
     OBSERVATION_READ_ACTIONS,
     OBSERVATION_SEARCH_ACTIONS,
 )
-from anthill.evidence.tools import verified_restore
-from anthill.host.evidence_access import search_locator_current
+from anthill.host.evidence_access import inspection_visible, search_locator_current
 from anthill.host.history import (
     COGNITION_WRITE_EVENTS,
     STRUCTURED_READ_EVENTS,
@@ -26,7 +25,7 @@ from anthill.network.reads import READ_CLI
 from anthill.topology.versions import topology_rows, topology_version
 
 
-def history_hooks(*, authorize, resolve, material, catalog):
+def history_hooks(*, authorize, resolve, material, catalog, allow_text):
     """Bind message recall and history rendering to the same disclosure rules."""
     def cli_denial(event):
         if event["name"] == "read_cli":
@@ -44,7 +43,7 @@ def history_hooks(*, authorize, resolve, material, catalog):
 
         def pin(ref):
             # A citation can remain visible without delivery of the underlying evidence.
-            if ref.startswith(("ev:", "span:")):
+            if ref.startswith("E"):
                 return material(tx, case_id, ref)
             return resolve(tx, case_id, actor, ref)
 
@@ -54,7 +53,7 @@ def history_hooks(*, authorize, resolve, material, catalog):
             for item in visible["reviews"]:
                 if indirect := source_only_refs(item["references"], received):
                     item["source_only_refs"] = indirect
-        if any(ref.startswith(("ev:", "span:")) for ref in visible["references"]):
+        if any(ref.startswith("E") for ref in visible["references"]):
             received = material_delivered(tx, case_id, actor)
             if indirect := source_only_refs(visible["references"], received):
                 visible["source_only_refs"] = indirect
@@ -70,7 +69,7 @@ def history_hooks(*, authorize, resolve, material, catalog):
         return None
 
     def message_target(event):
-        if event["name"] in CONTEXT_RECALL_ACTIONS and "result" in event:
+        if event["name"] == "recall_context" and "result" in event:
             target = event["result"]["target"]
             if target["kind"] == "message":
                 return target["ref"]
@@ -112,10 +111,10 @@ def history_hooks(*, authorize, resolve, material, catalog):
                     value = {"status": "HISTORICAL_OUTCOME_UNAVAILABLE"}
                 else:
                     key = entry["turn"], ordinal
-                    raw = event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}
+                    raw = event["name"] in OBSERVATION_READ_ACTIONS | STRUCTURED_READ_EVENTS | {"read_cli"}
                     result = event.get("result")
                     historical = raw and key not in latest and isinstance(result, dict) and "text" in result
-                    safe = _feedback_current(event, material, tx, case_id, structure)
+                    safe = _feedback_current(event, material, tx, case_id, structure, actor, allow_text)
                     if event["name"] == "list_commands" and "result" in event:
                         row = event["result"]
                         try:
@@ -146,6 +145,9 @@ def history_hooks(*, authorize, resolve, material, catalog):
                             value = {**value, "result": {**value["result"], "in_historical_events": True}}
                         else:
                             value = {**value, "result": {**value["result"], "messages": [msg]}}
+                    if (safe and event["name"] == "inspect_evidence" and key not in latest
+                            and isinstance(result, dict) and "text" in result):
+                        del value["result"]["text"]
                     if safe and historical:
                         # Strip only after checking the exact archive, version and coordinates.
                         del value["result"]["text"]
@@ -166,9 +168,9 @@ def history_hooks(*, authorize, resolve, material, catalog):
             for row in events:
                 if cli_denial(row) and (row["turn"], row["ordinal"]) not in replayed:
                     continue  # Its historical command catalog is no longer authorized.
-                if _feedback_current(row, material, tx, case_id, structure):
+                if _feedback_current(row, material, tx, case_id, structure, actor, allow_text):
                     feedback.append(_project_feedback(row))
-                elif row["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}:
+                elif row["name"] in OBSERVATION_READ_ACTIONS | STRUCTURED_READ_EVENTS | {"read_cli"}:
                     feedback.append({**row, "result": {"status": "ARCHIVE_SOURCE_UNAVAILABLE",
                         "guidance": "The previous result cannot be safely delivered; obtain current evidence."}})
         for event in feedback:
@@ -202,10 +204,6 @@ def history_hooks(*, authorize, resolve, material, catalog):
             result = event.get("result")
             if isinstance(result, dict) and "material_ref" in result:
                 refs.add(result["material_ref"])
-            if event["name"] in STRUCTURED_READ_EVENTS and isinstance(result, dict):
-                for ref in result.get("evidence_refs", ()):
-                    if pin := material(tx, case_id, ref):
-                        refs.add(pin)
             if event["name"] == "query_topology" and isinstance(result, dict):
                 refs.update(topology_pins[key] for key in topology_rows(result) if key in topology_pins)
             if event["name"] in COGNITION_WRITE_EVENTS and isinstance(result, dict):
@@ -215,10 +213,14 @@ def history_hooks(*, authorize, resolve, material, catalog):
     return project_history, recalled_message
 
 
-def _feedback_current(event, material, tx, case_id, structure):
+def _feedback_current(event, material, tx, case_id, structure, actor, allow_text):
     result = event.get("result")
     if not isinstance(result, dict):
         return True
+    if event["name"] == "inspect_evidence":
+        if result.get("status") == "HISTORICAL_ONLY":
+            return inspection_visible(tx, case_id, actor, result, allow_text)
+        return material(tx, case_id, result["evidence_id"]) == result["evidence_id"]
     if event["name"] == "query_topology" or "_selection_version" in result:
         return result.get("_selection_version") == topology_version(structure)
     if event["name"] == "assert_structure":
@@ -235,7 +237,7 @@ def _feedback_current(event, material, tx, case_id, structure):
                         return False
     if event["name"] in OBSERVATION_SEARCH_ACTIONS:
         return search_locator_current(tx, case_id, result)
-    if event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"} and "text" in result:
+    if event["name"] in OBSERVATION_READ_ACTIONS | STRUCTURED_READ_EVENTS | {"read_cli"} and "text" in result:
         return verified_restore(tx, case_id, result, material) is not None
     if pin := result.get("material_ref"):
         return material(tx, case_id, pin) == pin

@@ -2,15 +2,40 @@
 
 from hashlib import sha256
 from json import dumps
+from typing import Annotated, Literal
 
-from anthill.evidence.epochs import ContextEpochs
-from anthill.evidence.proposals import CONTEXT_RECALL_ACTIONS
+from pydantic import Field, StringConstraints
+
+from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import PermissionDenied
-from anthill.evidence.proposals import RecallTarget
-from anthill.evidence.observation_records import ObservationRecord
+from anthill.evidence.observations import ObservationRecord
+from anthill.host.epochs import ContextEpochs
 from anthill.host.history import material_delivered, read
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.reasoning.graph import EpistemicState
+
+
+class RecallTarget(StrictModel):
+    kind: Literal["cognition", "observation", "structure", "symptom", "interaction", "message"]
+    ref: Annotated[str, StringConstraints(min_length=1, max_length=400)] = Field(
+        description="Use message for a sent or received message_id (including REQUEST IDs), "
+        "interaction for your own turn ID."
+    )
+
+
+class RecallContext(StrictModel):
+    """Recall an authorized message, interaction, symptom, observation metadata, topology or
+    judgment. Follow next_cursor for more. Unavailable references grant no access."""
+
+    ref: Annotated[str, StringConstraints(min_length=1, max_length=400)] = Field(
+        description=(
+            "Message or request ID, own turn ID, symptom ID, observation ID or exact delivered "
+            "version of a claim, hypothesis or topology item."
+        ),
+    )
+    cursor: Annotated[str, StringConstraints(min_length=32, max_length=32)] | None = Field(
+        None, description="Use next_cursor from the previous page for the same ref.",
+    )
 
 
 def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, message=None):
@@ -54,8 +79,6 @@ def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, messa
         if row is None or row.request is None or not row.matches_request(row.request):
             return
         ReadPermissionPolicy.for_task(case.task).check(case.task, row.request)
-        if tx.invalidations(case_id, f"ev:{oid}:raw-cli"):
-            return
         if oid in observations:
             put("observations", observation_card(row, epochs, has_capture=False))
 
@@ -107,7 +130,7 @@ def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, messa
     if selection.cursor is not None:
         issued = any(isinstance(result := item.get("result"), dict)
                      and result.get("next_cursor") == selection.cursor
-                     for _, batch in history for item in batch if item["name"] in CONTEXT_RECALL_ACTIONS)
+                     for _, batch in history for item in batch if item["name"] == "recall_context")
         if issued:
             offset = next((i for i in range(1, len(rows)) if cursor(i) == selection.cursor), 0)
         if not offset:
@@ -125,9 +148,7 @@ def observation_card(row: ObservationRecord, epochs: ContextEpochs, *, has_captu
         "operation": row.operation, "status": row.status.value,
         **({"cli_status": row.payload["cli_status"]} if "cli_status" in row.payload else {}),
         "collected_at": row.collected_at.isoformat() if row.collected_at else None,
-        "epoch_match": "CURRENT" if all(
-            row.payload.get(key) == value for key, value in epochs.model_dump().items()
-        ) else "HISTORICAL",
+        "epoch_match": "CURRENT" if row.matches_epochs(epochs) else "HISTORICAL_OR_UNKNOWN",
         **({"capture_ref": ref, "restore_with": "read_observation"}
            if has_capture
            else {}),

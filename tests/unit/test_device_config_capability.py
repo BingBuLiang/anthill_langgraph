@@ -10,7 +10,7 @@ from anthill.network.reads import ReadRequest, ReadScope
 from anthill.network.capabilities import (
     READ_DEVICE_CONFIG,
     DeviceConfigCapability,
-    containerlab_capabilities,
+    frr_capabilities,
 )
 from anthill.network.frr import (
     FrrCommand,
@@ -169,7 +169,7 @@ def test_permission_policy_denies_explicitly_denied_section() -> None:
 
 
 def test_registered_device_config_validates_reads_without_a_result_parser() -> None:
-    registry = containerlab_capabilities()
+    registry = frr_capabilities()
     assert READ_DEVICE_CONFIG in registry.operations
     capability = registry.get(READ_DEVICE_CONFIG)
     assert isinstance(capability, DeviceConfigCapability)

@@ -1,9 +1,9 @@
 """Bind native proposals to confirmed deliveries and the active SQLite tool call."""
 
 from anthill.contracts.errors import ContractViolation
-from anthill.host.decision_sources import material_delivered
+from anthill.contracts.references import ReferenceIssue, bind_delivered_version
+from anthill.host.history import delivery_receipt, material_delivered
 from anthill.host.report_authority import assigned_targets
-from anthill.evidence.references import ReferenceIssue, bind_delivered_version
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.proposals import compile_cognition, inline_sources, proposal_field
@@ -42,7 +42,7 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
             raise
 
     def bound(ref, field):
-        actual = tx.material_index(case_id).get(ref, ref)
+        actual = ref
         key = actual.rsplit("@", 1)[0]
         if topology_ref(key):
             basis = topology_basis().get(key)
@@ -64,10 +64,11 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
         return BoundRef(ref=key, version=pin.rsplit("@", 1)[-1])
 
     def receipts(ref, field):
-        if ref.startswith("span:"):
-            span = tx.span(case_id, ref)
-            if span and span.receipt_id:
-                return (span.receipt_id,)
+        if ref.startswith("E"):
+            receipt = delivery_receipt(tx, case_id, actor, ref)
+            if not receipt:
+                raise ContractViolation("INVALID_CITATION_RECEIPT")
+            return (receipt,)
         return ()
 
     turn = tx.instances(case_id)[actor]["turn"]
@@ -120,11 +121,9 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
 def recover_cognition(tx, case_id):
     """Audit original references without applying today's epochs or read grants."""
     from hashlib import sha256
-    from anthill.evidence.references import evidence_pin
 
     events = tx.diagnosis_events(case_id)
     state = EpistemicState.from_events(case_id, events)
-    records = {r.evidence_id: r for r in tx.evidence(case_id, include_invalid=True)}
     parties = tx.instances(case_id)
     for event in events:
         if event["kind"] != "cognition_committed":
@@ -145,23 +144,19 @@ def recover_cognition(tx, case_id):
         ref, version = edge.source.ref, edge.source.version
         if ref.startswith("claim:"):
             continue
-        pin = ref if ref.startswith("span:") else f"{ref}@{version}"
+        pin = ref if ref.startswith("E") else f"{ref}@{version}"
         if pin not in material_delivered(tx, case_id, edge.producer.instance_handle):
             raise ContractViolation("COGNITION_MATERIAL_NOT_DELIVERED")
         if topology_ref(ref):
             entity = tx.topology_at(case_id, pin)
             valid = (entity and entity_ref("edge" if isinstance(entity, Edge) else "node", entity.id) == ref
                      and topology_version(content(entity)) == version)
-        elif ref.startswith("ev:"):
-            record = records.get(ref)
-            valid = (record and record.case_id == case_id and evidence_pin(record) == version
-                     and tx.observation(case_id, record.observation_id))
         else:
             span = tx.span(case_id, ref)
             row = tx.observation(case_id, span.observation_id) if span else None
             raw = next((r for r in row.raw_output_refs if r.stream == "stdout"
                         and r.digest == span.blob_digest), None) if row else None
-            valid = (raw and ref == version and span.receipt_id in edge.citation_receipt_ids
+            valid = (raw and ref == version and delivery_receipt(tx, case_id, edge.producer.instance_handle, ref) in edge.citation_receipt_ids
                      and span.end_byte <= raw.captured_bytes)
             if valid:
                 window = tx.raw_outputs(case_id).read_range(

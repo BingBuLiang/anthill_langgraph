@@ -9,15 +9,13 @@ from test_p30_nested_resource_budget import DEVICE, SCOPE, delegate, reported
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose, feedback_from_wire
 
 from anthill.host.resources import BudgetResource as Budget
-from anthill.evidence.status import EvidenceOrigin
-from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
 from anthill.network.reads import ReadRequest
-from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.frr import READ_LLDP_NEIGHBORS
 
-FIRST = "blue-ledger"
-SECOND = "amber-ledger"
+FIRST = "O1"
+SECOND = "O2"
 BYTES = {
     FIRST: ("indigo private transcript: " + "first source line. " * 22).encode(),
     SECOND: b"copper private transcript: short line.",
@@ -34,23 +32,14 @@ def publish_archives(store):
             tx.append_observation(ObservationRecord(
                 case_id=CASE, observation_id=identity, request_id=identity, device=DEVICE,
                 operation=request.operation, status="SUCCEEDED", request=request,
-                collected_at=now, raw_archive_status="AVAILABLE",
+                collected_at=now, payload={"config_epoch":"cfg","state_epoch":"state"},raw_archive_status="AVAILABLE",
                 raw_output_refs=(RawOutputRef(stream="stdout", digest=raw.put(content),
                                               captured_bytes=len(content)),),
-            ))
-            tx.append_evidence(EvidenceRecord(
-                case_id=CASE, observation_id=identity, evidence_id=f"ev:{identity}:raw-cli",
-                subject_key=f"{DEVICE}/{identity}", fact={"kind": "archived-fixture"},
-                coverage=Coverage(domain="fixture", completeness="COMPLETE",
-                                  negative_proof="CLOSED_WORLD"),
-                version=VersionAnchor(observed_at=now), origin=EvidenceOrigin.OBSERVED_STATE,
-                parser_version="raw-cli-v1",
             ))
 
 
 @pytest.mark.parametrize("limited", [True, False])
-@pytest.mark.parametrize("workbench", [True, False])
-async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_path, monkeypatch, limited, workbench):
+async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_path, monkeypatch, limited):
     store = SQLiteDomainStore(tmp_path / "archives.db")
     turns = Counter()
     requests = {}
@@ -95,13 +84,7 @@ async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_pa
                     continue
                 raw = feedback["result"]
                 assert raw["observation_id"] == oid and wire.count(BYTES[oid].decode()) == 1
-                if workbench:
-                    assert raw["text_in_workbench"] and "text" not in raw
-                    [window] = [w for w in ctx["workbench"]["evidence_working_set"]
-                                if w["evidence_ref"] == raw["material_ref"]]
-                    assert window["text"].encode() == BYTES[oid]
-                else:
-                    assert raw["text"].encode() == BYTES[oid]
+                assert raw["text"].encode() == BYTES[oid]
             return [("report", {"request_id": ref, "content": "Archive check closed."})
                     for ref in requests.values()] + [WAIT]
         return [WAIT]
@@ -109,7 +92,7 @@ async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_pa
     raw = sum(len(BYTES[name]) for name in accepted)
     result, wires = await diagnose(
         store, monkeypatch, respond, allow_model_raw_output=True,
-        workbench_enabled=workbench, submitted=submitted,
+        submitted=submitted,
         quotas={Budget.MODEL_RAW_BYTES: raw},
     )
     assert result.termination["reason_code"] == "GLOBAL_QUIESCENCE"
@@ -123,7 +106,9 @@ async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_pa
         assert not ledger.reservations
         spans = tx.spans(CASE)
         assert {span.observation_id for span in spans} == set(accepted)
-        assert {span.retained_by for span in spans} == {actors[SCOPE]}
+        from anthill.host.history import delivery_receipt
+        for span in spans:
+            assert {a for a in actors.values() if delivery_receipt(tx, CASE,a,span.span_id)} == {actors[SCOPE]}
         closed = {row["request_id"] for row in tx.diagnosis_events(CASE)
                   if row["kind"] == "closed" and row["outcome"] == "REPORTED"}
         assert len(closed) == 3 and set(requests.values()) < closed

@@ -9,15 +9,15 @@ from anthill.case.result_contract import (
 )
 from anthill.ctbench.output import scoring_line
 from anthill.entrypoints.presentation import render_diagnosis_result
-from anthill.evidence.records import VersionAnchor
-from anthill.evidence.references import ReferenceIssue
+from anthill.evidence.observations import VersionAnchor
+from anthill.contracts.references import ReferenceIssue
 
 
 def fixture_result(selections=()):
     locations = (
         FaultLocation(device="edge-b", object="policy attached to Transit 北", fault_kind="INCORRECT",
-                      references=("ev:1",)),
-        FaultLocation(object="related evidence locus", fault_kind="OPERATIONAL", references=("ev:2",)),
+                      references=("E1",)),
+        FaultLocation(object="related evidence locus", fault_kind="OPERATIONAL", references=("E2",)),
     )
     return DiagnosisResult(
         case_id="case:test", case_revision=1,
@@ -27,8 +27,8 @@ def fixture_result(selections=()):
             locations_by_target={"H": (0, 1)},
         ),
         mechanisms={"H": "filtering"},
-        evidence_ids=("ev:1", "ev:2"), config_epoch="epoch:1",
-        evidence_versions={"ev:1": VersionAnchor(
+        evidence_ids=("E1", "E2"), config_epoch="epoch:1",
+        evidence_versions={"E1": VersionAnchor(
             config_epoch="epoch:1", observed_at="2026-01-01T00:00:00Z",
         )},
     )
@@ -70,14 +70,14 @@ def test_non_benchmark_output_uses_explicit_values_only():
     assert render_diagnosis_result(result, spec(closed=False)) == "edge-b;192.0.2.9;export-policy"
     missing = fixture_result((TaskOutputSelection(location_index=0, fault_reason="export-policy"),))
     text = render_diagnosis_result(missing, spec(closed=False))
-    assert "edge-b / policy attached to Transit 北" in text and "Evidence IDs: ev:1, ev:2" in text
+    assert "edge-b / policy attached to Transit 北" in text and "Evidence IDs: E1, E2" in text
     assert "edge-b;" not in text
 
 
 @pytest.mark.parametrize("device", [None, "bad device", "bad;device"])
 def test_benchmark_location_requires_a_usable_explicit_or_resolved_device(device):
     location = FaultLocation(device=device, object="not a command", fault_kind="MISSING",
-                             references=("ev:1",))
+                             references=("E1",))
     row = TaskOutputSelection(location_index=0, destination="203.0.113.7", fault_reason="export-policy")
     with pytest.raises(ReferenceIssue, match="CTBENCH_ANSWER_FIELDS") as rejected:
         scoring_line(location, row, spec(), "output_selections[0]")
@@ -89,7 +89,7 @@ def test_human_display_keeps_multiple_locations_and_references_without_task_choi
     assert "Mechanism H (locations 1, 2): filtering" in text
     assert "Location 1 [INCORRECT]: edge-b / policy attached to Transit 北" in text
     assert "Location 2 [OPERATIONAL]: related evidence locus" in text
-    assert "References: ev:1" in text and "References: ev:2" in text
+    assert "References: E1" in text and "References: E2" in text
 
 
 def test_benchmark_does_not_manufacture_rows_when_no_selection_was_committed():

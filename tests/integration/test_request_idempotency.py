@@ -30,7 +30,7 @@ from test_runtime_provider import install_transport
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.ctbench import CTBenchCase
-from anthill.evidence.epochs import current_epochs
+from anthill.host.epochs import current_epochs
 from anthill.host.dispatch import dispatch, start
 from anthill.host.executor import runtime_hooks, validate_runtime_input
 from anthill.host.history import delivered_messages, material_delivered, record_reply

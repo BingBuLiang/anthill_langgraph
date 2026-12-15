@@ -1,12 +1,10 @@
 """SCP retains authorized historical bytes across turns, never across revocation."""
 
-from datetime import UTC, datetime
 
 from test_p2_material_visibility import MARKER, READ, READ_POLICY, Replay
 from test_runtime_evaluation import CASE, WAIT, diagnose
 
 from anthill.host.resources import BudgetResource
-from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.capabilities import CapabilityRegistry
 
@@ -22,7 +20,7 @@ async def test_scp_keeps_authorized_capture_without_recharging_and_drops_revocat
     def respond(ctx):
         turns.append(ctx["instance_handle"])
         stage = len(turns)
-        working = ctx["workbench"].get("evidence_working_set", ())
+        working = ctx["projection"].get("evidence_working_set", ())
         if stage == 1:
             return [READ]
         if stage == 2:
@@ -36,15 +34,10 @@ async def test_scp_keeps_authorized_capture_without_recharging_and_drops_revocat
         if stage == 4:
             assert MARKER in str(working)
             with store.transaction() as tx:
-                tx.append_invalidation(CASE, EvidenceInvalidation(
-                    evidence_id=f"ev:{saved[0].observation_id}:raw-cli",
-                    kind=InvalidationKind.RELIABILITY,
-                    reason="The underlying capture is now withdrawn.",
-                    recorded_at=datetime.now(UTC),
-                ))
+                tx.record(CASE, kind="runtime_epochs",config_epoch="withdrawn",state_epoch="changed")
             return [("query_topology", {})]
         assert MARKER not in str(ctx)
-        assert not any(ref.startswith("span:") for ref in ctx["workbench"]["material_refs"])
+        assert not any(ref.startswith("span:") for ref in ctx["projection"]["material_refs"])
         return [WAIT]
 
     await diagnose(

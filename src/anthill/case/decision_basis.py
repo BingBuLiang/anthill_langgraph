@@ -7,11 +7,9 @@ from anthill.case.result_contract import (
     ResultBasisBinding,
     SourceBinding,
 )
-from anthill.evidence.references import ReferenceIssue
+from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.reasoning.provenance import trace
-from anthill.evidence.references import canonical_ref
 from anthill.reasoning.records import BoundRef
-from anthill.topology.versions import topology_version as version_pin
 
 
 def bind_decision_basis(
@@ -90,7 +88,7 @@ def freeze_result_sources(bindings: list[DiagnosisBasisBinding]):
     for binding in bindings:
         keys = []
         for source in binding.sources:
-            key = source.span.span_id if source.span else f"{source.evidence_id}@{version_pin(source.version.model_dump(mode="json"))}"
+            key = source.span.span_id
             keys.append(key)
             if previous := sources.get(key):
                 source = source.model_copy(update={
@@ -105,10 +103,18 @@ def freeze_result_sources(bindings: list[DiagnosisBasisBinding]):
             source_refs=tuple(dict.fromkeys((*(prior.source_refs if prior else ()), *keys))),
         )
     for reference, index in indexes.items():
-        if reference.startswith(("span:", "ev:", "E")):
+        if reference.startswith("E"):
             claims = tuple(dict.fromkeys(
                 pin for key in index.source_refs for pin in sources[key].claims
             ))
             if claims:
                 indexes[reference] = index.model_copy(update={"claims": claims})
     return sources, tuple(indexes.values())
+
+
+def bind_source(source, span) -> SourceBinding:
+    """Freeze the original collection window and the exact immutable coordinates."""
+    return SourceBinding(
+        evidence_id=span.span_id, observation_id=source.observation_id,
+        operation=source.operation, version=source.version, span=span,
+    )

@@ -10,7 +10,7 @@ from test_q1_result_contract import _archived_save_args
 from test_runtime_evaluation import CASE, diagnose
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.evidence.epochs import current_epochs
+from anthill.host.epochs import current_epochs
 from anthill.host.dispatch import dispatch
 from anthill.host.executor import runtime_hooks
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore

@@ -2,12 +2,10 @@
 
 from collections import Counter
 import json
-from datetime import UTC, datetime
 
 import pytest
 from test_runtime_evaluation import CASE, FACT, GDA, HVA, WAIT, append_observation, diagnose
 
-from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 
 
@@ -26,11 +24,7 @@ async def test_report_ref_revalidated_for_its_actual_recipient(tmp_path, monkeyp
         item = next(e for seq, e in tx.pending(case_id, actor) if seq == sequence)
         message = tx.message(case_id, item["message_id"]) if "message_id" in item else {}
         if message.get("primitive") == "REPORT":
-            tx.append_invalidation(case_id, EvidenceInvalidation(
-                evidence_id=FACT, kind=InvalidationKind.RELIABILITY,
-                reason="Offline source revoked after REPORT submission.",
-                recorded_at=datetime.now(UTC),
-            ))
+            tx.record(case_id, kind="runtime_epochs",config_epoch="withdrawn",state_epoch="changed")
 
     monkeypatch.setattr(DomainTransaction, "enqueue", after_enqueue)
 
@@ -44,8 +38,8 @@ async def test_report_ref_revalidated_for_its_actual_recipient(tmp_path, monkeyp
         assert cap == HVA
         if counts[cap] == 1:
             append_observation(store)
-            return [("inspect_evidence", {"ref": FACT})]
-        [pin] = [ref for ref in ctx["workbench"]["material_refs"] if ref.startswith(FACT + "@")]
+            return [("read_observation", {"observation":"O1"})]
+        [pin] = [ref for ref in ctx["projection"]["material_refs"] if ref == FACT]
         expected.append(pin)
         return [("report", {
             "request_id": ctx["inbound"][0], "content": private, "references": [pin],
@@ -104,8 +98,7 @@ async def test_plaintext_without_citations_does_not_bypass_recipient_policy(tmp_
         assert not tx.relations(CASE)
 
 
-@pytest.mark.parametrize("workbench", [False, True])
-async def test_revoked_body_is_absent_from_history_and_explicit_recall(tmp_path, monkeypatch, workbench):
+async def test_revoked_body_is_absent_from_history_and_explicit_recall(tmp_path, monkeypatch):
     from test_interaction_history_completion import historical_messages, recall
     from test_runtime_evaluation import INSPECT, feedback_from_wire
 
@@ -133,7 +126,7 @@ async def test_revoked_body_is_absent_from_history_and_explicit_recall(tmp_path,
         if n == 2:
             assert historical_messages(wires[-1])[0]["content"] == private
             with store.transaction() as tx:
-                tx.mark_evidence_invalid(CASE, FACT, "The cited source is withdrawn.")
+                tx.record(CASE,kind="runtime_epochs",config_epoch="withdrawn",state_epoch="state")
             return [recall(request)]
         assert private not in json.dumps(wires[-1])
         [old] = historical_messages(wires[-1])
@@ -142,7 +135,7 @@ async def test_revoked_body_is_absent_from_history_and_explicit_recall(tmp_path,
         assert feedback["result"]["messages"] == [old]
         return [("report", {"request_id": request, "content": "Source unavailable."}), WAIT]
 
-    await diagnose(store, monkeypatch, respond, submitted=wires, workbench_enabled=workbench)
+    await diagnose(store, monkeypatch, respond, submitted=wires)
     assert turns[HVA] == 3
     with store.transaction(write=False) as tx:
         assert tx.message(CASE, request)["content"] == private

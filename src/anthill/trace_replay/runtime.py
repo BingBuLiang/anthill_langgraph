@@ -1,7 +1,7 @@
 """Project current Runtime journals into replay steps without launching a Case."""
 
 import json
-from collections import Counter, defaultdict
+from collections import Counter
 
 from anthill.entrypoints.presentation import render_diagnosis_result
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -129,11 +129,8 @@ def build_runtime(db_path, case_id, *, sdk_root=None):
                 except (OSError, RawOutputError, UnicodeError):
                     notes.append(f"{obs.observation_id} {ref.stream} 原文缺失或校验失败")
             observations[obs.observation_id] = row
-        evidence = defaultdict(list)
-        for record in tx.evidence(case_id):
-            evidence[record.observation_id].append(record.model_dump(mode="json"))
         spans = {s.span_id: s for s in tx.spans(case_id, limit=-1)}
-        project(case_id, events, observations, evidence, spans, notes)
+        project(case_id, events, observations, spans, notes)
         terminal = next(e for e in reversed(events) if e["kind"] in ("finished", "stopped"))
         if case.diagnosis_result:
             result = case.diagnosis_result
@@ -143,8 +140,6 @@ def build_runtime(db_path, case_id, *, sdk_root=None):
                 terminal["answer"] = render_diagnosis_result(result, case.task.output_spec)
             except (ValueError, TypeError):
                 notes.append("最终结果未能呈现，详见原始提交")
-        if tx.case_invalidations(case_id):
-            notes.append("存在证据失效记录，时间线只展示创建历史，不判定当前适用性。")
     missing = sum(e["kind"] == "provider_request" and "request" not in e for e in events)
     if missing:
         notes.append(f"{missing} 次请求无可核对的 SDK 正文，保留请求元数据和持久化模型回复。")

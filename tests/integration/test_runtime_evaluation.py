@@ -12,9 +12,7 @@ from anthill.host.report_authority import formal_reports
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.commands import StartDiagnosisCommand
 from anthill.case.records import CaseStatus
-from anthill.evidence.observation_records import ObservationRecord
-from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
-from anthill.evidence.status import EvidenceOrigin
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.history import delivered_messages
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -23,9 +21,9 @@ from anthill.network.reads import ReadRequest
 CASE = "case:independent"
 GDA = "diagnosis.general"
 HVA = "diagnosis.verifier"
-FACT = "ev:sample:state"
+FACT = "E1"
 WAIT = ("wait", {})
-INSPECT = ("inspect_evidence", {"ref": FACT})
+INSPECT = ("read_observation", {"observation": "O1"})
 
 
 class OfflineEnvironment:
@@ -35,7 +33,7 @@ class OfflineEnvironment:
         device_capabilities={},
     )
     inventory_source_ref = "inventory:offline"
-    snapshot = None
+    snapshot = SimpleNamespace(config_epoch="cfg", state_epoch="state")
 
     async def connect(self):
         return self
@@ -52,8 +50,10 @@ def append_observation(store, fact=FACT, *, epochs=None):
     now = datetime.now(UTC)
     with store.transaction() as tx:
         operations = tx.get(CASE).task.allowed_operations
-        operation = sorted(op for op in operations if op != "READ_CLI" and "CONFIG" not in op)[0]
-        sample = fact.split(":")[1]
+        operation = sorted(op for op in operations if op != "READ_CLI" and "CONFIG" not in op and op not in {"READ_BGP_ROUTE", "READ_BGP_PEER"})[0]
+        sample = "O" + str(len(tx.observations(CASE)) + 1)
+        data = b"sample state closed"
+        digest = store.raw_outputs(CASE).put(data)
         request = ReadRequest(
             request_id=f"source:{sample}", case_id=CASE, device="EXAMPLE", operation=operation
         )
@@ -66,24 +66,12 @@ def append_observation(store, fact=FACT, *, epochs=None):
             request=request,
             status="SUCCEEDED",
             collected_at=now,
-            payload=epochs or {},
+            payload=epochs or {"config_epoch": "cfg", "state_epoch": "state"},
+            raw_archive_status="AVAILABLE",
+            raw_output_refs=(RawOutputRef(stream="stdout", digest=digest, captured_bytes=len(data),
+                                         capture_complete=True),),
         )
         tx.append_observation(source)
-        tx.append_evidence(
-            EvidenceRecord(
-                evidence_id=fact,
-                observation_id=sample,
-                case_id=CASE,
-                subject_key="EXAMPLE/status",
-                fact={"kind": "sample-status", "open": False},
-                coverage=Coverage(
-                    domain="EXAMPLE/state", completeness="COMPLETE", negative_proof="CLOSED_WORLD"
-                ),
-                version=VersionAnchor(observed_at=now, **(epochs or {})),
-                origin=EvidenceOrigin.OBSERVED_STATE,
-                parser_version="fixture",
-            )
-        )
 
 
 def proposal(target, refs, *, second=None):
@@ -115,17 +103,6 @@ def feedback_from_wire(context, wire):
         {**row, **native[row["native_tool_call_id"]]} if "native_tool_call_id" in row else row
         for row in context["projection"]["feedback"]
     ]
-
-
-def visible_text_from_wire(context, wire, material_ref):
-    """Find exact delivered text in the wire, never in the backend or archive."""
-    candidates = []
-    candidates.extend(json.loads(row["content"]).get("result") for row in wire["messages"] if row["role"] == "tool")
-    texts = {row["text"] for row in candidates if isinstance(row, dict)
-             and (row.get("material_ref") or row.get("evidence_ref")) == material_ref
-             and isinstance(row.get("text"), str)}
-    assert len(texts) == 1, f"expected one version of text for {material_ref}, found {len(texts)}"
-    return texts.pop()
 
 
 async def diagnose(
@@ -204,6 +181,7 @@ async def diagnose(
             super().__init__(*args, **{**kwargs, "transport": httpx.MockTransport(upstream)})
 
     monkeypatch.setattr(httpx, "AsyncClient", LocalClient)
+    options.setdefault("allow_model_raw_output", True)
     app = VerificationCaseApplication(
         environment=environment or OfflineEnvironment(),
         domain_store=store,
@@ -394,7 +372,7 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                 assert feedback[0]["outcome"] == "EXECUTED", feedback
                 if scenario == "invalidated":
                     with store.transaction() as tx:
-                        tx.mark_evidence_invalid(CASE, FACT, "source withdrawn")
+                        tx.record(CASE, kind="runtime_epochs", config_epoch="next", state_epoch="state")
                 return [
                     (
                         "finish",
@@ -494,5 +472,39 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
             assert case.status == CaseStatus.COMPLETED
             assert case.diagnosis_result.proposal.report_refs == tuple(refs)
             assert case.diagnosis_result.evidence_ids == (FACT,)
+            if scenario=="full":
+                deliveries = {e["actor"]:e["turn"] for e in log if FACT in e.get("raw_spans",())}
+                assert len(deliveries) == len(set(deliveries.values())) == 2
+                assert [s.span_id for s in tx.spans(CASE)] == [FACT]
         else:
             assert case.status == CaseStatus.STOPPED and case.diagnosis_result is None
+
+
+async def test_two_claims_bind_one_confirmed_span_after_replay(tmp_path, monkeypatch):
+    from anthill.host.cognition import recover_cognition
+
+    store = SQLiteDomainStore(tmp_path / "shared.db")
+    turns = 0
+
+    def respond(ctx):
+        nonlocal turns
+        turns += 1
+        if turns == 1:
+            append_observation(store)
+            return [INSPECT]
+        if turns == 2:
+            return [("record_claims", {"claims": [
+                {"name":"a","statement":"The sample shows closed state.","sources":["E1"]},
+                {"name":"b","statement":"The sample identifies a state field.","sources":["E1"]},
+            ]})]
+        return [WAIT]
+
+    _, wires = await diagnose(store,monkeypatch,respond)
+    assert all("source_revision" not in wire["projection"] for wire in wires)
+    assert "blob_digest" not in json.dumps(wires) and "receipt_id" not in json.dumps(wires)
+    with SQLiteDomainStore(store.path,read_only=True).transaction(write=False) as tx:
+        graph = recover_cognition(tx,CASE)
+        assert len(graph.claims) == 2
+        assert {edge.target.ref for edge in graph.relations if edge.source.ref == "E1"} == set(graph.claims)
+        assert len({edge.citation_receipt_ids for edge in graph.relations}) == 1
+        assert [s.span_id for s in tx.spans(CASE)] == ["E1"]

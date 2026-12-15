@@ -19,7 +19,7 @@ from anthill.topology.versions import topology_version
 
 def _pin(binding: BoundRef) -> str:
     # Spans already identify a single immutable version.
-    if binding.ref.startswith("span:") and binding.version == binding.ref:
+    if binding.ref.startswith("E") and binding.version == binding.ref:
         return binding.ref
     return f"{binding.ref}@{binding.version}"
 
@@ -80,7 +80,7 @@ def project_knowledge(
         if pin in objects:
             pending.append(pin)
             return True
-        if pin.startswith(("ev:", "span:")):
+        if pin.startswith("E"):
             source = evidence_index(pin)
             if source and (index := evidence_metadata(state.case_id, pin, source)):
                 evidence[pin] = index

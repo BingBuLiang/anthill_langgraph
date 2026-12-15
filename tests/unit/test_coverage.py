@@ -1,7 +1,7 @@
 import pytest
 
-from anthill.evidence.status import CoverageCompleteness, NegativeProofStatus
-from anthill.evidence.records import Coverage
+from anthill.network.capabilities import CoverageCompleteness, DomainClosure
+from anthill.network.capabilities import Coverage
 
 
 @pytest.mark.parametrize(
@@ -11,7 +11,7 @@ from anthill.evidence.records import Coverage
             Coverage(
                 domain="CE/default/ipv4/loc_rib/exact-prefix",
                 completeness=CoverageCompleteness.COMPLETE,
-                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+                negative_proof=DomainClosure.CLOSED_WORLD,
             ),
             "CE/default/ipv4/loc_rib/exact-prefix",
             True,
@@ -21,7 +21,7 @@ from anthill.evidence.records import Coverage
             Coverage(
                 domain="CE/default/ipv4/loc_rib/exact-prefix",
                 completeness=CoverageCompleteness.COMPLETE,
-                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+                negative_proof=DomainClosure.CLOSED_WORLD,
             ),
             "PE/default/ipv4/loc_rib/exact-prefix",
             False,
@@ -31,7 +31,7 @@ from anthill.evidence.records import Coverage
             Coverage(
                 domain="CE/default/ipv4/loc_rib/exact-prefix",
                 completeness=CoverageCompleteness.PARTIAL,
-                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+                negative_proof=DomainClosure.CLOSED_WORLD,
             ),
             "CE/default/ipv4/loc_rib/exact-prefix",
             False,
@@ -41,7 +41,7 @@ from anthill.evidence.records import Coverage
             Coverage(
                 domain="CE/default/ipv4/loc_rib/exact-prefix",
                 completeness=CoverageCompleteness.COMPLETE,
-                negative_proof=NegativeProofStatus.OPEN_WORLD,
+                negative_proof=DomainClosure.OPEN_WORLD,
             ),
             "CE/default/ipv4/loc_rib/exact-prefix",
             False,
@@ -51,16 +51,16 @@ from anthill.evidence.records import Coverage
             Coverage(
                 domain="CE/default/ipv4/loc_rib/exact-prefix",
                 completeness=CoverageCompleteness.UNKNOWN,
-                negative_proof=NegativeProofStatus.UNKNOWN,
+                negative_proof=DomainClosure.UNKNOWN,
             ),
             "CE/default/ipv4/loc_rib/exact-prefix",
             False,
         ),
     ],
 )
-def test_can_prove_absence(
+def test_covers_closed_domain(
     coverage: Coverage,
     requested_domain: str,
     expected: bool,
 ) -> None:
-    assert coverage.can_prove_absence(requested_domain) is expected
+    assert coverage.covers_closed_domain(requested_domain) is expected

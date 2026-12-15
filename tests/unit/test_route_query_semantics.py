@@ -6,7 +6,7 @@ from ipaddress import IPv4Network
 
 import pytest
 
-from anthill.evidence.status import NegativeProofStatus
+from anthill.network.capabilities import DomainClosure
 from anthill.network.read_types import PrefixQuerySemantics
 from anthill.network.reads import ReadRequest, ReadScope
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability
@@ -120,7 +120,7 @@ def _route_capability() -> BgpRouteCapability:
     return BgpRouteCapability(
         parser_version="parser-1",
         semantic_model_version="bgp-1",
-        negative_proof=NegativeProofStatus.CLOSED_WORLD,
+        negative_proof=DomainClosure.CLOSED_WORLD,
     )
 
 
@@ -171,8 +171,8 @@ def test_exact_empty_result_does_not_cover_a_covering_prefix_query():
 
     exact = coverage(PrefixQuerySemantics.EXACT_PREFIX)
     covering = coverage(PrefixQuerySemantics.COVERING_PREFIXES)
-    assert exact.can_prove_absence(exact.domain)
-    assert not exact.can_prove_absence(covering.domain)
+    assert exact.covers_closed_domain(exact.domain)
+    assert not exact.covers_closed_domain(covering.domain)
 
 
 def test_exact_route_observation_matches_the_assignment_selector() -> None:

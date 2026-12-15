@@ -3,6 +3,7 @@
 
 import json
 from collections.abc import Iterable, Mapping
+from enum import StrEnum
 from typing import Any, ClassVar, Literal, Protocol
 
 from pydantic import (
@@ -13,20 +14,11 @@ from pydantic import (
     model_validator,
 )
 
-from anthill.network.addressing import RoutePrefix
 from anthill.contracts.base import StrictModel
-from anthill.evidence.status import (
-    CoverageCompleteness,
-    EvidenceOrigin,
-    EvidenceReadStatus,
-    NegativeProofStatus,
-)
-from anthill.network.read_types import BgpPeerState, PrefixQuerySemantics
 from anthill.contracts.errors import ContractViolation
-from anthill.network.errors import UnsupportedCapability
-from anthill.evidence.records import ConfigPath, Coverage
-from anthill.network.reads import ReadRequest, bgp_route_selection
 from anthill.knowledge import validate_protocol_vocabulary
+from anthill.network.addressing import RoutePrefix
+from anthill.network.errors import UnsupportedCapability
 from anthill.network.frr import (
     _PER_PEER_SEMANTICS,
     IP_ROUTE_PARSER_VERSION,
@@ -46,6 +38,8 @@ from anthill.network.frr import (
     VRRP_SEMANTIC_MODEL_VERSION,
     compile_read,
 )
+from anthill.network.read_types import BgpPeerState, PrefixQuerySemantics
+from anthill.network.reads import ReadRequest, bgp_route_selection
 
 #: 能力声明里属于“功能域”而不是网络协议域的取值。
 #: 协议域词汇表由 `anthill.knowledge` 的协议词汇查询提供；
@@ -59,57 +53,85 @@ READ_BGP_PEER_STATUS = "READ_BGP_PEER_STATUS"
 READ_BGP_PEER = "READ_BGP_PEER"
 
 
+class ParseStatus(StrEnum):
+    """面向目标的取证结果状态。"""
+
+    ACQUIRED = "ACQUIRED"
+    """证据已完整获取，能充分满足该目标的取证要求。"""
+
+    INCOMPLETE = "INCOMPLETE"
+    """证据读取不完整（工具成功也可能 INCOMPLETE，如发生截断或信息缺失）。"""
+
+    BLOCKED = "BLOCKED"
+    """取证动作被依赖条件、门禁或策略阻断。"""
+
+    UNSUPPORTED = "UNSUPPORTED"
+    """当前目标或协议不支持所需取证项。"""
+
+    UNKNOWN = "UNKNOWN"
+    """取证结果状态未知。"""
+
+    ERROR = "ERROR"
+    """取证过程解析或处理发生错误。"""
+
+
+class CoverageCompleteness(StrEnum):
+    """对象域或查询的覆盖完整度。"""
+
+    COMPLETE = "COMPLETE"
+    """完全覆盖（指定范围内所有相关对象均已完整扫描/采集）。"""
+
+    PARTIAL = "PARTIAL"
+    """部分覆盖（局部结果可作为正向见证，负向推导要求闭域完全覆盖）。"""
+
+    UNKNOWN = "UNKNOWN"
+    """覆盖完整度未知。"""
+
+
+class DomainClosure(StrEnum):
+    """否定推导能力状态。"""
+
+    CLOSED_WORLD = "CLOSED_WORLD"
+    """闭域假定生效（在该域内“未观察到”即可严格推导为“不存在”）。"""
+
+    OPEN_WORLD = "OPEN_WORLD"
+    """开域假定（信息不完全，“未观察到”绝不能直接推导为“不存在”）。"""
+
+    UNKNOWN = "UNKNOWN"
+    """否定推导上下文或语义未知（完整度和闭域语义不是一个字段）。"""
+
+
+class Coverage(StrictModel):
+    """观测覆盖范围与负向证明条件。仅完整覆盖的闭世界查询可在对应范围内支持缺失判断。"""
+
+    domain: str = Field(min_length=1)  # e.g. CE/default/ipv4/loc_rib/exact-prefix
+    completeness: CoverageCompleteness
+    negative_proof: DomainClosure
+
+    def covers_closed_domain(self, requested_domain: str) -> bool:
+        """判断当前 Coverage 声明能否证明指定域内对象不存在。"""
+        return (
+            self.domain == requested_domain
+            and self.completeness is CoverageCompleteness.COMPLETE
+            and self.negative_proof is DomainClosure.CLOSED_WORLD
+        )
+
+
 class CapabilityEvidenceDraft(StrictModel):
-    r"""能力解释结果中可提升为 `EvidenceRecord` 的结构化事实草稿。
+    """Local parser output. Never registered as a source or a citation."""
 
-    能力负责回答“这次观测的内容意味着什么”，但不应直接生成
-    `EvidenceRecord`：证据身份、来源观测、Case、采集时间与解析器版本仍由
-    L2 解释器统一绑定，避免能力重复或绕过审计字段。
-
-    Attributes:
-        subject_key: 该事实所描述的主体域键，必须与 Claim/覆盖率域可对齐。
-        fact: 能力规范化后的结构化事实；键和值域由能力契约定义。
-        coverage: 该事实对应的 Coverage 声明。
-        config_epoch: 观测时的配置版本标签；`None` 表示未知。
-        state_epoch: 观测时的运行状态版本标签；`None` 表示未知。
-        origin: 事实来源（运行状态、显式配置等）。
-        source_span: Step 2 配置证据的来源片段定位；非配置证据与历史记录为
-            `None`，此时证据身份回退到历史公式 `ev:{obs}:{kind}`。
-        source_config_digest: 配置内容的规范化正文摘要（`sha256:<64hex>`）；
-            `None` 表示不是配置片段，不是通配。
-    """
 
     subject_key: str = Field(min_length=1)
     fact: dict[str, Any] = Field(default_factory=dict)
     coverage: Coverage
     config_epoch: str | None = Field(default=None, min_length=1)
     state_epoch: str | None = Field(default=None, min_length=1)
-    origin: EvidenceOrigin
-    source_span: ConfigPath | None = None
-    source_config_digest: str | None = Field(
-        default=None, pattern=r"^sha256:[0-9a-f]{64}$"
-    )
 
 
 class CapabilityReadResult(StrictModel):
-    r"""能力对一次成功观测载荷的完整解释结果。
+    """Structured Network parser output, independent of observation storage."""
 
-    与 `EvidenceReadStatus` 对齐：即使载荷解析成功，也可能因为覆盖不完整或
-    无法建立闭域缺失证明而返回 `INCOMPLETE`。此时 `evidence` 可以为空，
-    但 `coverage` 仍应尽量保留，供上层决定是否继续取证。
-
-    Step 2 / 2-c：一次配置观测通过语义切片可以派生出**多条**事实草稿
-    （BGP 邻居、邻居↔策略绑定、route-map 条目、prefix-list），它们共享同一次
-    观测与同一配置摘要，但各自携带精确的 `source_span`。`evidence` 因此是
-    **有序元组**；解释器为每条草稿绑定独立、稳定的 `evidence_id`。
-
-    Attributes:
-        status: 面向本次目标读取的取证状态。
-        coverage: 本次观测的覆盖声明；解析失败或未产生覆盖时可为 `None`。
-        evidence: 可提升为 `EvidenceRecord` 的事实草稿元组；无法形成确定事实时为空。
-    """
-
-    status: EvidenceReadStatus
+    status: ParseStatus
     coverage: Coverage | None = None
     evidence: tuple[CapabilityEvidenceDraft, ...] = ()
 
@@ -134,14 +156,14 @@ class ReadCapability(Protocol):
     - $\nu_p$ 是解析器版本，$\nu_m$ 是语义模型版本。
 
     具体实现可以携带更多字段，但通用 Runtime 只依赖上述最小面。
-    这样新增协议能力时，不需要修改 `ObservationInterpreter` 的分支。
+    协议解析只产生网络查询结果，不向证据池写入记录。
 
     **不变量**
 
     1. **操作标识非空且唯一**：$o\in\Sigma^{+}$，同一 `CapabilityRegistry`
        内不得出现重复操作标识。
     2. **校验不等于执行**：`validate_request` 只检查契约，不发起 I/O，
-       不产生 `ObservationRecord` 或 `EvidenceRecord`。
+       不产生 `ObservationRecord` 或 `EvidenceSpan`。
     3. **结果 Schema 与查询语义由能力拥有**：`response_model` 声明结果形状，
        `interpret_payload` 负责把已校验载荷解释为事实草稿、Coverage 与
        取证状态；解释器不再硬编码协议分支。
@@ -612,7 +634,7 @@ class BgpRouteCapability(StrictModel):
        以及查询语义可靠；能力字段本身不能替代运行时覆盖检查。
     4. **能力不执行查询**：本类只描述请求/结果 Schema 与适配器承诺；
        `interpret_payload` 只产生事实草稿，不写 Ledger，也不生成
-       `ObservationRecord` 或 `EvidenceRecord`。
+       `ObservationRecord` 或 `EvidenceSpan`。
     5. 入向前视图的成员关系使用 `any`，不表达优选、策略执行或安装状态。
        其他视图沿用原有的 `selected` 契约。
 
@@ -647,7 +669,7 @@ class BgpRouteCapability(StrictModel):
     parser_version: str = Field(min_length=1)
     semantic_model_version: str = Field(min_length=1)
     # UNKNOWN 是保守默认值：未声明闭域能力时，空结果不能解释为“不存在”。
-    negative_proof: NegativeProofStatus = NegativeProofStatus.UNKNOWN
+    negative_proof: DomainClosure = DomainClosure.UNKNOWN
 
     def requested_scope(self, request: ReadRequest) -> BgpRouteScope:
         r"""从原始读取请求中提取并校验规范化的 `BgpRouteScope`。
@@ -708,7 +730,7 @@ class BgpRouteCapability(StrictModel):
            请求所声明查询语义的相对关系（精确相等 / 覆盖 / 更具体 / 整表）；
         3. 结果的选路语义与路径标记必须符合当前视图；
         4. 有路由 = 正向存在见证；无路由只有在
-           `coverage.can_prove_absence(scope.domain)` 成立时才形成负向事实；
+           `coverage.covers_closed_domain(scope.domain)` 成立时才形成负向事实；
         5. 覆盖不完整时，即使工具执行成功，也返回 `INCOMPLETE`，不伪造缺失；
         6. 语义进入 `scope.domain` 与事实的 `Coverage`：不同语义的空结果
            落在不同域，永远不能互相顶替。
@@ -755,14 +777,14 @@ class BgpRouteCapability(StrictModel):
             negative_proof=self.negative_proof,
         )
         present = bool(body.routes)
-        if not present and not coverage.can_prove_absence(scope.domain):
+        if not present and not coverage.covers_closed_domain(scope.domain):
             # 空结果 + 覆盖不足/开域：只能说明“未完成取证”，不能形成不存在事实。
-            return CapabilityReadResult(status=EvidenceReadStatus.INCOMPLETE, coverage=coverage)
+            return CapabilityReadResult(status=ParseStatus.INCOMPLETE, coverage=coverage)
 
         status = (
-            EvidenceReadStatus.ACQUIRED
+            ParseStatus.ACQUIRED
             if coverage.completeness is CoverageCompleteness.COMPLETE
-            else EvidenceReadStatus.INCOMPLETE
+            else ParseStatus.INCOMPLETE
         )
         return CapabilityReadResult(
             status=status,
@@ -778,7 +800,6 @@ class BgpRouteCapability(StrictModel):
                 coverage=coverage,
                 config_epoch=body.config_epoch,
                 state_epoch=body.state_epoch,
-                origin=EvidenceOrigin.OBSERVED_STATE,
             ),
             ),
         )
@@ -936,7 +957,7 @@ class IpRouteCapability(StrictModel):
     parser_version: str = Field(min_length=1)
     semantic_model_version: str = Field(min_length=1)
     # 精确前缀查询空结果在 zebra / ip route 上权威，闭域负向证明成立（EXACT 语义下）。
-    negative_proof: NegativeProofStatus = NegativeProofStatus.UNKNOWN
+    negative_proof: DomainClosure = DomainClosure.UNKNOWN
 
     def requested_scope(self, request: ReadRequest) -> IpRouteScope:
         r"""从原始读取请求提取并校验规范化的 `IpRouteScope`。"""
@@ -990,14 +1011,14 @@ class IpRouteCapability(StrictModel):
         # 成员判定（EXACT 解析层已只剩 0/1 条，成员判定与之等价且更稳健）。
         observed = {str(route.prefix) for route in body.routes}
         present = str(scope.prefix) in observed
-        if not present and not coverage.can_prove_absence(scope.domain):
+        if not present and not coverage.covers_closed_domain(scope.domain):
             # 空结果 + 覆盖不足/开域：只能说明"未完成取证"，不能形成不存在事实。
-            return CapabilityReadResult(status=EvidenceReadStatus.INCOMPLETE, coverage=coverage)
+            return CapabilityReadResult(status=ParseStatus.INCOMPLETE, coverage=coverage)
 
         status = (
-            EvidenceReadStatus.ACQUIRED
+            ParseStatus.ACQUIRED
             if coverage.completeness is CoverageCompleteness.COMPLETE
-            else EvidenceReadStatus.INCOMPLETE
+            else ParseStatus.INCOMPLETE
         )
         return CapabilityReadResult(
             status=status,
@@ -1011,7 +1032,6 @@ class IpRouteCapability(StrictModel):
                 coverage=coverage,
                 config_epoch=body.config_epoch,
                 state_epoch=body.state_epoch,
-                origin=EvidenceOrigin.OBSERVED_STATE,
             ),
             ),
         )
@@ -1091,7 +1111,7 @@ class BgpPeerResponse(StrictModel):
     3. **计数与集合一致**：`total_peers` / `displayed_peers` 与 `peers` 长度不一致时
        只能声明 `PARTIAL`，不能声明 `COMPLETE`；
     4. **空集合不等于无邻居**：能否把空结果解释为“没有邻居”，要同时看覆盖完整度与
-       能力的闭域声明（`can_prove_absence`），不能只看 `peers == []`。
+       能力的闭域声明（`covers_closed_domain`），不能只看 `peers == []`。
 
     Attributes:
         vrf: 回显确认的 VRF 名。
@@ -1296,7 +1316,7 @@ class BgpPeerStatusCapability(StrictModel):
         parser_version: 适配器回显解析器版本 $\nu_p$，必须非空。
         semantic_model_version: 该能力关联的网络语义模型版本 $\nu_m$，必须非空。
         negative_proof: 空邻居表能否解释为“没有邻居”的闭域声明；默认 `UNKNOWN`
-            是保守选择，实际判定仍由 `can_prove_absence` 逐次复核。
+            是保守选择，实际判定仍由 `covers_closed_domain` 逐次复核。
     """
 
     operation: ClassVar[str] = READ_BGP_PEER_STATUS
@@ -1308,7 +1328,7 @@ class BgpPeerStatusCapability(StrictModel):
     required_parameters: ClassVar[tuple[str, ...]] = ()
     parser_version: str = Field(min_length=1)
     semantic_model_version: str = Field(min_length=1)
-    negative_proof: NegativeProofStatus = NegativeProofStatus.UNKNOWN
+    negative_proof: DomainClosure = DomainClosure.UNKNOWN
 
     def requested_scope(self, request: ReadRequest) -> BgpPeerScope:
         r"""从原始请求提取并校验邻居视图的规范化作用域。
@@ -1352,7 +1372,7 @@ class BgpPeerStatusCapability(StrictModel):
         1. 先校验请求作用域，再用 `BgpPeerResponse` 校验结果形状；
         2. 回显的 VRF 与 AFI/SAFI 必须与请求一致，否则结果越界；
         3. 有邻居 = 正向事实；空邻居表只有在
-           `coverage.can_prove_absence(scope.domain)` 成立时才形成负向事实；
+           `coverage.covers_closed_domain(scope.domain)` 成立时才形成负向事实；
         4. 覆盖不完整时即使执行成功也返回 `INCOMPLETE`——`PARTIAL` 的邻居列表可以
            作为“这些邻居存在”的见证，但不能作为“只有这些邻居”的结论。
 
@@ -1383,16 +1403,16 @@ class BgpPeerStatusCapability(StrictModel):
             completeness=body.completeness,
             negative_proof=self.negative_proof,
         )
-        if not body.peers and not coverage.can_prove_absence(scope.domain):
+        if not body.peers and not coverage.covers_closed_domain(scope.domain):
             # 空邻居表 + 覆盖不足/开域：只能说明“未完成枚举”，不能形成“没有邻居”。
             return CapabilityReadResult(
-                status=EvidenceReadStatus.INCOMPLETE, coverage=coverage
+                status=ParseStatus.INCOMPLETE, coverage=coverage
             )
 
         status = (
-            EvidenceReadStatus.ACQUIRED
+            ParseStatus.ACQUIRED
             if coverage.completeness is CoverageCompleteness.COMPLETE
-            else EvidenceReadStatus.INCOMPLETE
+            else ParseStatus.INCOMPLETE
         )
         return CapabilityReadResult(
             status=status,
@@ -1415,7 +1435,6 @@ class BgpPeerStatusCapability(StrictModel):
                 coverage=coverage,
                 config_epoch=body.config_epoch,
                 state_epoch=body.state_epoch,
-                origin=EvidenceOrigin.OBSERVED_STATE,
             ),
             ),
         )
@@ -1480,7 +1499,7 @@ class BgpPeerReadCapability(StrictModel):
     #: 不是“忘了填”：允许它参与发现会让规划层以为可以靠它枚举邻居。
     required_parameters: ClassVar[tuple[str, ...]] = ("peer",)
     #: 单对象读取不能证明对象不存在；这是能力语义，不是可调开关。
-    negative_proof: ClassVar[NegativeProofStatus] = NegativeProofStatus.OPEN_WORLD
+    negative_proof: ClassVar[DomainClosure] = DomainClosure.OPEN_WORLD
     parser_version: str = Field(min_length=1)
     semantic_model_version: str = Field(min_length=1)
 
@@ -1552,12 +1571,12 @@ class BgpPeerReadCapability(StrictModel):
         if body.bgp_state.value not in _ASSERTABLE_PEER_STATES:
             # 观测到了状态，但它不属于断言属性域：保留 Coverage 供上层判断缺口，
             # 不造一条“状态 = Deleted”的事实。
-            return CapabilityReadResult(status=EvidenceReadStatus.INCOMPLETE, coverage=coverage)
+            return CapabilityReadResult(status=ParseStatus.INCOMPLETE, coverage=coverage)
 
         status = (
-            EvidenceReadStatus.ACQUIRED
+            ParseStatus.ACQUIRED
             if coverage.completeness is CoverageCompleteness.COMPLETE
-            else EvidenceReadStatus.INCOMPLETE
+            else ParseStatus.INCOMPLETE
         )
         return CapabilityReadResult(
             status=status,
@@ -1575,7 +1594,6 @@ class BgpPeerReadCapability(StrictModel):
                 coverage=coverage,
                 config_epoch=body.config_epoch,
                 state_epoch=body.state_epoch,
-                origin=EvidenceOrigin.OBSERVED_STATE,
             ),
             ),
         )
@@ -1626,7 +1644,7 @@ class LldpNeighborsResponse(StrictModel):
     1. `adjacencies` 是 LLDP **报告**到的邻接，不是物理链路清单：LLDP 静默、
        未收到 TLV、邻居未启用 LLDP 都会让一条真实链路不出现在这里；
     2. 空 `adjacencies` ≠ 无链路：能否证明“没有链路”由 Coverage 与
-       `can_prove_absence` 决定，而本能力的 `negative_proof` 是 `OPEN_WORLD`，
+       `covers_closed_domain` 决定，而本能力的 `negative_proof` 是 `OPEN_WORLD`，
        因此空邻接表永远不能构成负向证明；
     3. 镜像不支持 `show lldp neighbor json` 时该命令根本不会成功（传输层按
        ``COMMAND_FAILED`` 显式失败），不会走到这里伪造空表。
@@ -1667,7 +1685,7 @@ class LldpNeighborsCapability(StrictModel):
     required_parameters: ClassVar[tuple[str, ...]] = ()
     parser_version: str = Field(min_length=1)
     semantic_model_version: str = Field(min_length=1)
-    negative_proof: NegativeProofStatus = NegativeProofStatus.OPEN_WORLD
+    negative_proof: DomainClosure = DomainClosure.OPEN_WORLD
 
     def requested_scope(self, request: ReadRequest) -> LldpNeighborsScope:
         if request.operation != self.operation:
@@ -1699,12 +1717,12 @@ class LldpNeighborsCapability(StrictModel):
         if not body.adjacencies:
             # LLDP 空表永远不能构成“无链路”的负向证明（开域）。
             return CapabilityReadResult(
-                status=EvidenceReadStatus.INCOMPLETE, coverage=coverage
+                status=ParseStatus.INCOMPLETE, coverage=coverage
             )
         status = (
-            EvidenceReadStatus.ACQUIRED
+            ParseStatus.ACQUIRED
             if coverage.completeness is CoverageCompleteness.COMPLETE
-            else EvidenceReadStatus.INCOMPLETE
+            else ParseStatus.INCOMPLETE
         )
         return CapabilityReadResult(
             status=status,
@@ -1726,7 +1744,6 @@ class LldpNeighborsCapability(StrictModel):
                 coverage=coverage,
                 config_epoch=payload.get("config_epoch"),
                 state_epoch=payload.get("state_epoch"),
-                origin=EvidenceOrigin.OBSERVED_STATE,
             ),
             ),
         )
@@ -1784,7 +1801,7 @@ class VrrpStatusResponse(StrictModel):
        running”），由传输层按 ``COMMAND_FAILED`` 显式失败——那**不是**
        “没有 VRRP 实例”；
     2. 空 `instances` 只出现在命令确实成功且 vrrpd 确实在运行时；能否据此证明
-       “该设备无 VRRP 实例”由 `can_prove_absence` 决定，而本能力固定
+       “该设备无 VRRP 实例”由 `covers_closed_domain` 决定，而本能力固定
        `negative_proof = OPEN_WORLD`，因此不做负向证明；
     3. `v4` / `v6` 块缺失表示该实例不承载那个地址族，不是“地址族状态未知”。
     """
@@ -1820,7 +1837,7 @@ class VrrpStatusCapability(StrictModel):
     required_parameters: ClassVar[tuple[str, ...]] = ()
     parser_version: str = Field(min_length=1)
     semantic_model_version: str = Field(min_length=1)
-    negative_proof: NegativeProofStatus = NegativeProofStatus.OPEN_WORLD
+    negative_proof: DomainClosure = DomainClosure.OPEN_WORLD
 
     def requested_scope(self, request: ReadRequest) -> VrrpStatusScope:
         if request.operation != self.operation:
@@ -1852,12 +1869,12 @@ class VrrpStatusCapability(StrictModel):
         if not body.instances:
             # 空实例表 + 开域：不能形成“没有 VRRP 实例”。
             return CapabilityReadResult(
-                status=EvidenceReadStatus.INCOMPLETE, coverage=coverage
+                status=ParseStatus.INCOMPLETE, coverage=coverage
             )
         status = (
-            EvidenceReadStatus.ACQUIRED
+            ParseStatus.ACQUIRED
             if coverage.completeness is CoverageCompleteness.COMPLETE
-            else EvidenceReadStatus.INCOMPLETE
+            else ParseStatus.INCOMPLETE
         )
         return CapabilityReadResult(
             status=status,
@@ -1886,7 +1903,6 @@ class VrrpStatusCapability(StrictModel):
                 coverage=coverage,
                 config_epoch=payload.get("config_epoch"),
                 state_epoch=payload.get("state_epoch"),
-                origin=EvidenceOrigin.OBSERVED_STATE,
             ),
             ),
         )
@@ -1894,7 +1910,7 @@ class VrrpStatusCapability(StrictModel):
     def validate_request(self, request: ReadRequest) -> None:
         self.requested_scope(request)
 
-def containerlab_capabilities() -> CapabilityRegistry:
+def frr_capabilities() -> CapabilityRegistry:
     r"""当前装配的只读能力；没有注册能力时不能核定出有效策略。
 
     七项状态/配置能力：
@@ -1917,17 +1933,17 @@ def containerlab_capabilities() -> CapabilityRegistry:
             BgpRouteCapability(
                 parser_version=PARSER_VERSION,
                 semantic_model_version=SEMANTIC_MODEL_VERSION,
-                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+                negative_proof=DomainClosure.CLOSED_WORLD,
             ),
             IpRouteCapability(
                 parser_version=IP_ROUTE_PARSER_VERSION,
                 semantic_model_version=IP_ROUTE_SEMANTIC_MODEL_VERSION,
-                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+                negative_proof=DomainClosure.CLOSED_WORLD,
             ),
             BgpPeerStatusCapability(
                 parser_version=PARSER_VERSION,
                 semantic_model_version=PEER_SEMANTIC_MODEL_VERSION,
-                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+                negative_proof=DomainClosure.CLOSED_WORLD,
             ),
             BgpPeerReadCapability(
                 parser_version=PARSER_VERSION,

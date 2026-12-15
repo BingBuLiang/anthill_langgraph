@@ -9,7 +9,7 @@ from anthill.case.result_contract import (
     SourceBinding,
 )
 from anthill.contracts.base import StrictModel
-from anthill.evidence.records import VersionAnchor
+from anthill.evidence.observations import VersionAnchor
 
 
 class DiagnosisResult(StrictModel):

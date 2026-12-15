@@ -1,1 +1,0 @@
-{"scenario_id":"p06-installation","task":{"question":"R1, R2 and R3 are connected in that order and use BGP. From R3, 10.10.1.1 behind R1 is unreachable, while the adjacent R2 address 192.0.2.5 is reachable. Diagnose why R3 cannot reach the destination."}}

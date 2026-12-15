@@ -6,9 +6,8 @@ from re import fullmatch
 from uuid import NAMESPACE_URL, uuid5
 
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.references import ReferenceIssue
+from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.reasoning.graph import EpistemicState
-from anthill.evidence.references import canonical_ref
 from anthill.reasoning.records import (
     BoundRef,
     Claim,

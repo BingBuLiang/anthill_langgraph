@@ -1,7 +1,6 @@
 """Transaction admission regressions; Mock SDK/Case wire checks live in the integration suite."""
 
 from datetime import UTC, datetime
-from hashlib import sha256
 
 import pytest
 
@@ -9,13 +8,9 @@ from anthill.case.records import CaseRecord, CaseStatus, DiagnosisGoal, TaskCont
 from anthill.case.results import admit_finish, propose_result
 from anthill.contracts.errors import ContractViolation
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.evidence.epochs import ContextEpochs
-from anthill.evidence.excerpts import EvidenceSpan
-from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
-from anthill.evidence.receipts import Receipt, retained_span_id
-from anthill.evidence.records import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
-from anthill.evidence.references import evidence_pin
-from anthill.evidence.status import EvidenceOrigin
+from anthill.host.epochs import ContextEpochs
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
+from anthill.evidence.pool import register_span
 from anthill.host.report_authority import formal_reports, validate_report
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import material_delivered
@@ -35,7 +30,7 @@ ROOT = "diagnosis.general"
 HVA = "diagnosis.verifier"
 REQUEST = "r:one"
 TARGET = "hyp:one@1"
-FACT = "ev:observation:state"
+FACT = "E1"
 EPOCH = "config:fixture"
 
 
@@ -77,7 +72,7 @@ def authority(tmp_path, request):
     now = datetime.now(UTC)
     read = ReadRequest(request_id="read", case_id=CASE, device="EXAMPLE", operation="READ_STATUS")
     source = ObservationRecord(
-        observation_id="observation",
+        observation_id="O1",
         request_id="read",
         case_id=CASE,
         device="EXAMPLE",
@@ -86,30 +81,22 @@ def authority(tmp_path, request):
         request=read,
         collected_at=now,
     )
-    evidence = EvidenceRecord(
-        evidence_id=FACT,
-        observation_id="observation",
-        case_id=CASE,
-        subject_key="EXAMPLE/status",
-        fact={"kind": "test-state", "open": False},
-        coverage=Coverage(
-            domain="EXAMPLE/state", completeness="COMPLETE", negative_proof="CLOSED_WORLD"
-        ),
-        version=VersionAnchor(observed_at=now, config_epoch=EPOCH),
-        origin=EvidenceOrigin.OBSERVED_STATE,
-        parser_version="fixture",
-    )
-    evidence_ref = f"{FACT}@{evidence_pin(evidence)}"
+    evidence_ref = FACT
+    data = b"observed state"
+    raw = RawOutputRef(stream="stdout",digest=store.raw_outputs(CASE).put(data),
+                        captured_bytes=len(data),capture_complete=True)
+    source = source.model_copy(update={"raw_archive_status":"AVAILABLE","raw_output_refs":(raw,),
+                               "payload":{"state_epoch":"state","config_epoch":EPOCH}})
     with store.transaction() as tx:
         tx.create(new)
-        tx.record(CASE, kind="initialized", config_epoch=EPOCH)
+        tx.record(CASE, kind="initialized", state_epoch="state", config_epoch=EPOCH)
         tx.replace(new.advance(CaseStatus.RUNNING), 0)
         tx.add_instance(CASE, ROOT)
         tx.add_instance(CASE, HVA)
         tx.initialize_execution(CASE, ROOT, {})
         submit_hypothesis(tx, "hyp:one", 1, "An observed state explains the missing entry.")
         tx.append_observation(source)
-        tx.append_evidence(evidence)
+        assert register_span(tx, CASE, "O1", raw, 0, data).span_id == FACT
         tx.add_message(CASE, REQUEST, "REQUEST", ROOT, HVA, "Review the mechanism.", [], targets=[TARGET])
         tx.open_request(CASE, REQUEST, ROOT, HVA)
         tx.record(
@@ -134,7 +121,7 @@ def authority(tmp_path, request):
             confirmed=[seq],
             references={str(seq): [TARGET]},
         )
-        tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[evidence_ref])
+        tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[evidence_ref], raw_spans=[FACT])
         tx.end_turn(CASE, "hva-turn")
         tx.claim_turn(CASE, ROOT, "root-turn")
         tx.record(
@@ -142,7 +129,7 @@ def authority(tmp_path, request):
             kind="material_delivered",
             actor=ROOT,
             turn="root-turn",
-            refs=[TARGET, evidence_ref],
+            refs=[TARGET, evidence_ref], raw_spans=[FACT],
         )
     return store, evidence_ref
 
@@ -331,10 +318,10 @@ def test_inapplicable_evidence_cannot_be_bypassed_by_delivery(authority, invalid
     with store.transaction() as tx:
         ref = assess(tx, evidence)
         if invalidate:
-            tx.mark_evidence_invalid(CASE, FACT, "Replaced source.")
+            tx.record(CASE, kind="runtime_epochs",config_epoch=EPOCH,state_epoch="changed")
         else:
             tx.record(CASE, kind="runtime_epochs", config_epoch="new-epoch")
-        with pytest.raises(ContractViolation, match="EVIDENCE_NOT_FOUND|EVIDENCE_STALE"):
+        with pytest.raises(ContractViolation, match="EVIDENCE_NOT_FOUND|EVIDENCE_STALE|EVIDENCE_VERSION_MISMATCH"):
             finish(tx, [ref])
 
 
@@ -378,13 +365,29 @@ def test_partial_finish_preserves_adopted_report_without_upgrading_it(authority)
         assert result.proposal.reports_by_target == {TARGET: (ref,)}
 
 
+def damage_independent_capture(store,tx):
+    archive = store.path.parent
+    digest = tx.observation(CASE, "O2").raw_output_refs[0].digest
+    path, = archive.rglob(digest)
+    path.write_bytes(b"corrupt")
+
+
+def independent_capture(tx):
+    source = tx.observation(CASE, "O1")
+    data = b"independent state"
+    raw = RawOutputRef(stream="stdout",digest=tx.raw_outputs(CASE).put(data),
+                        captured_bytes=len(data),capture_complete=True)
+    request = source.request.model_copy(update={"request_id":"independent"})
+    tx.append_observation(source.model_copy(update={"observation_id":"O2","request":request,
+        "request_id":"independent","raw_output_refs":(raw,)}))
+    return register_span(tx, CASE, "O2", raw, 0, data).span_id
+
+
 def test_finish_does_not_substitute_another_delivered_full_support(authority):
     store, evidence = authority
     with store.transaction() as tx:
-        fact = tx.evidence(CASE)[0].model_copy(update={"evidence_id": "ev:observation:review"})
-        tx.append_evidence(fact)
-        pin = f"{fact.evidence_id}@{evidence_pin(fact)}"
-        tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[pin])
+        pin = independent_capture(tx)
+        tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[pin],raw_spans=[pin])
         other = assess(tx, evidence)
         chosen = assess(tx, pin, request=open_parallel_request(tx, target=TARGET, delivered=True))
         ambiguous = single_proposal(TARGET, [chosen])
@@ -396,7 +399,7 @@ def test_finish_does_not_substitute_another_delivered_full_support(authority):
         result = admit_finish(tx, CASE, ROOT, "Close.", [saved], ("root-turn", "finish"))
         assert result.proposal.report_refs == (chosen,)
     with store.transaction() as tx:
-        tx.mark_evidence_invalid(CASE, fact.evidence_id, "Review source withdrawn.")
+        damage_independent_capture(store,tx)
     with store.transaction() as tx:
         error = "RCA_REPORT_NOT_CITED_OR_DELIVERED"
         with pytest.raises(ContractViolation, match=error) as rejected:
@@ -522,56 +525,24 @@ def test_t39_config_locations_freeze_only_valid_sources(authority, mode, error):
         args={"command": command},
     )
     source = ObservationRecord(
-        observation_id="cfg", request_id="config", case_id=CASE, device="EXAMPLE",
+        observation_id="O2", request_id="config", case_id=CASE, device="EXAMPLE",
         operation=READ_CLI, status="SUCCEEDED", request=request, collected_at=now,
         raw_archive_status="AVAILABLE", raw_output_refs=(raw,),
-        payload={"config_epoch": EPOCH, "source": "CTBENCH_STATIC_REPLAY",
+        payload={"config_epoch": EPOCH, "state_epoch":"state", "source": "CTBENCH_STATIC_REPLAY",
                  "command_family": STATIC_REPLAY_CONFIGURATION, "executed_command": command},
     )
-    coverage = Coverage(domain="EXAMPLE/config", completeness="UNKNOWN", negative_proof="OPEN_WORLD")
-    record = EvidenceRecord(
-        evidence_id="ev:cfg:raw-cli", observation_id=source.observation_id, case_id=CASE,
-        subject_key="EXAMPLE/raw-config", fact={"kind": "raw_cli"}, coverage=coverage,
-        version=VersionAnchor(observed_at=now, config_epoch=EPOCH),
-        origin=EvidenceOrigin.OBSERVED_STATE, capability=READ_CLI, parser_version="fixture",
-    )
-    # Existing derived evidence is still usable as a historical basis and keeps its identity.
-    historical = record.model_copy(update={
-        "evidence_id": "ev:cfg:entry", "subject_key": "EXAMPLE/label",
-        "fact": {"kind": "config_entry", "label": "archive-label"},
-        "origin": EvidenceOrigin.EXPLICIT_CONFIG,
-        "source_config_digest": "sha256:" + "f" * 64,
-        "source_span": ConfigPath(
-            blocks=("interface EXAMPLE", "description archive-label"),
-            section="interfaces", view="config", line_start=2, line_end=2,
-            raw_line_start=2, raw_line_end=2,
-        ),
-    })
     with store.transaction() as tx:
         tx.append_observation(source)
-        tx.append_evidence(record)
-        tx.append_evidence(historical)
-
         def retain(index):
             start = len(b"".join(raw_lines[:index]))
             end = start + len(raw_lines[index])
-            receipt = Receipt(
-                case_id=CASE, observation_id=source.observation_id, stream="stdout",
-                start=start, end=end, blob_digest=digest, slice_digest=sha256(data[start:end]).hexdigest(),
-                raw_ref=raw, epoch_match="MATCH", epochs=(EPOCH, None), task_revision=tx.get(CASE).revision,
-            )
-            span, _ = tx.retain_span(CASE, EvidenceSpan(
-                span_id=retained_span_id(receipt), observation_id=source.observation_id, stream="stdout",
-                start_byte=start, end_byte=end, blob_digest=digest, slice_digest=receipt.slice_digest,
-                retained_by=ROOT, receipt_id=f"fixture:{index}",
-            ))
-            return span
+            return register_span(tx,CASE,"O2",raw,start,data[start:end])
 
         first, second = retain(1), retain(3)
         delivered = [first.span_id, second.span_id] if mode != "undelivered" else [second.span_id]
         tx.record(
             CASE, kind="material_delivered", actor=ROOT, turn="root-turn",
-            refs=[*delivered, f"{historical.evidence_id}@{evidence_pin(historical)}"],
+            refs=delivered,
             raw_spans=delivered,
         )
         ref = assess(tx, evidence)
@@ -586,20 +557,14 @@ def test_t39_config_locations_freeze_only_valid_sources(authority, mode, error):
         else:
             other = location | {"object": "A second location", "references": [second.span_id]}
             result = finish(tx, [ref], location=[location, other],
-                            extra={"basis": [FACT, historical.evidence_id]})
+                            extra={"basis": [FACT, first.span_id]})
             assert [item.object for item in result.proposal.locations] == [location["object"], other["object"]]
             assert result.proposal.locations_by_target == {"hyp:one": (0, 1)}
             tx.complete(CASE, ROOT, result, ("root-turn", "finish"))
             assert tx.get(CASE).diagnosis_result == result
             binding = result.source_bindings[first.span_id]
             assert binding.span == first and result.source_bindings[second.span_id].span == second
-            assert binding.stdout_digest == digest and binding.source_config_digest is None
-            [old_binding] = [
-                source for source in result.source_bindings.values()
-                if source.evidence_id == historical.evidence_id
-            ]
-            assert old_binding.source_config_digest == historical.source_config_digest
-            assert old_binding.config_path == historical.source_span
+            assert binding.span.blob_digest == digest
             assert result.config_epoch == EPOCH
 
 
@@ -611,7 +576,7 @@ def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
     with store.transaction() as tx:
         producer = Producer(role="diagnosis.verifier", instance_handle=HVA)
         subject = BoundRef(ref="claim:basis", version=1)
-        fact, _, stamp = evidence.partition("@")
+        fact = stamp = evidence
         commit = CognitionCommit(
             case_id=CASE,
             producer=producer,
@@ -626,7 +591,7 @@ def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
                     target=subject,
                     producer=producer,
                     relation="GROUNDS",
-                    source=BoundRef(ref=fact, version=stamp),
+                    source=BoundRef(ref=fact, version=stamp), citation_receipt_ids=("hva-turn",),
                 ),
             ),
         )
@@ -667,8 +632,7 @@ def test_t48_host_commit_delivery_and_replay(authority):
     store, evidence = authority
 
     def material(tx, case_id, ref):
-        row, _, _ = evidence_source(tx, case_id, ref)
-        return f"{row.evidence_id}@{evidence_pin(row)}"
+        return evidence_source(tx, case_id, ref)[1].span_id
 
     def write(tx, source):
         action = RecordClaims.model_validate(
@@ -682,9 +646,11 @@ def test_t48_host_commit_delivery_and_replay(authority):
             write(tx, FACT + "@old")
         with pytest.raises(ContractViolation):
             write(tx, "ev:foreign")
+        pin = independent_capture(tx)
+        tx.record(CASE,kind="material_delivered",actor=ROOT,turn="root-turn",refs=[pin],raw_spans=[pin])
         assert write(tx, FACT) == write(tx, FACT)
         with pytest.raises(ContractViolation, match="COGNITION_CALL_CONFLICT"):
-            write(tx, evidence)
+            write(tx, "E2")
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
         assert len([e for e in events if e["kind"] == "cognition_committed"]) == 2
@@ -692,7 +658,7 @@ def test_t48_host_commit_delivery_and_replay(authority):
         [edge] = graph.relations
         assert (
             edge.producer.instance_handle == ROOT
-            and edge.source.version == evidence.partition("@")[2]
+            and edge.source.version == evidence
         )
         view = cognition_view(graph, lambda ref, field: edge.source.version)
         assert view["relations"][0]["ref"] == edge.ref
@@ -713,7 +679,7 @@ def test_t46_delivered_claim_with_only_refuting_material_cannot_supply_support(a
             claims=(Claim(ref=subject.ref, version=1, statement="Open.", producer=actor),),
             relations=(
                 Relation(
-                    source=BoundRef(ref=FACT, version=evidence.split("@")[1]),
+                    source=BoundRef(ref=FACT, version=evidence), citation_receipt_ids=("root-turn",),
                     target=subject,
                     relation="REFUTES",
                     reason="Closed.",
@@ -736,17 +702,13 @@ def test_shared_claim_checks_original_delivery_without_granting_source_access(
 
     store, evidence = authority
     with store.transaction() as tx:
-        fact = tx.evidence(CASE)[0].model_copy(
-            update={"evidence_id": "ev:observation:extra", "subject_key": "extra"}
-        )
-        tx.append_evidence(fact)
-        pin = f"{fact.evidence_id}@{evidence_pin(fact)}"
+        pin = independent_capture(tx)
         if producer_received:
-            tx.record(CASE, kind="material_delivered", actor=ROOT, turn="root-turn", refs=[pin])
+            tx.record(CASE, kind="material_delivered", actor=ROOT, turn="root-turn", refs=[pin],raw_spans=[pin])
         producer = Producer(role="diagnosis.general", instance_handle=ROOT)
         claim = Claim(ref="claim:shared", statement="Closed.", version=1, producer=producer)
         edge = Relation(
-            source=BoundRef(ref=fact.evidence_id, version=evidence_pin(fact)),
+            source=BoundRef(ref=pin, version=pin), citation_receipt_ids=("root-turn",),
             target=BoundRef(ref=claim.ref, version=1),
             relation="GROUNDS",
             producer=producer,
@@ -766,7 +728,7 @@ def test_shared_claim_checks_original_delivery_without_granting_source_access(
         )
         if producer_received:
             ref = assess(tx, "claim:shared@1")
-            assert fact.evidence_id in finish(tx, [ref]).evidence_ids
+            assert pin in finish(tx, [ref]).evidence_ids
         else:
             with pytest.raises(ContractViolation, match="REPORT_EVIDENCE_DENIED"):
                 assess(tx, "claim:shared@1")
@@ -819,7 +781,7 @@ def test_relation_adoption_and_counterevidence(authority, relation):
             saved = propose_result(tx, CASE, ROOT, single_proposal(TARGET, [ref]))
         producer = Producer(role="diagnosis.general", instance_handle=ROOT)
         edge = Relation(
-            source=BoundRef(ref=FACT, version=evidence_pin(tx.evidence(CASE)[0])),
+            source=BoundRef(ref=FACT, version=FACT), citation_receipt_ids=("root-turn",),
             target=BoundRef(ref="hyp:one", version=1),
             relation=relation,
             reason="Observed state.",
@@ -865,13 +827,13 @@ def test_mixed_claim_report_loses_withdrawn_topology_basis(authority):
     with store.transaction() as tx:
         producer = Producer(role="diagnosis.verifier", instance_handle=HVA)
         subject = BoundRef(ref="claim:mixed", version=1)
-        fact, stamp = evidence.split("@")
+        fact = stamp = evidence
         basis = {"topology:node:port": {"device": "EXAMPLE"}}
         structure = BoundRef(ref="topology:node:port", version=topology_version(basis["topology:node:port"]))
         commit = CognitionCommit(
             case_id=CASE, producer=producer, invocation="hva-turn", tool_call_id="mixed",
             request_digest="mixed", claims=(Claim(ref=subject.ref, statement="Mixed", producer=producer, version=1),),
-            relations=tuple(Relation(target=subject, producer=producer, relation="GROUNDS", source=source)
+            relations=tuple(Relation(target=subject, producer=producer, relation="GROUNDS", source=source, citation_receipt_ids=("hva-turn",) if source.ref==FACT else ())
                             for source in (BoundRef(ref=fact, version=stamp), structure)),
         )
         tx.record(CASE, kind="cognition_committed", payload=commit.model_dump(mode="json"))
@@ -892,21 +854,18 @@ def test_claim_refutation_requires_applicable_source_at_finish(authority):
     store, evidence = authority
     with store.transaction() as tx:
         support = assess(tx, evidence)
-        other = tx.evidence(CASE)[0].model_copy(update={
-            "evidence_id": "ev:counter", "subject_key": "opposing finding", "fact": {"open": True},
-        })
-        tx.append_evidence(other)
+        pin = independent_capture(tx)
         producer = Producer(role="diagnosis.general", instance_handle=ROOT)
         subject = BoundRef(ref="claim:counter", version=1)
-        source = BoundRef(ref=other.evidence_id, version=evidence_pin(other))
+        source = BoundRef(ref=pin, version=pin)
         tx.record(CASE, kind="material_delivered", actor=ROOT, turn="root-turn",
-                  refs=[f"{source.ref}@{source.version}"])
+                  refs=[pin],raw_spans=[pin])
         commit = CognitionCommit(
             case_id=CASE, producer=producer, invocation="root-turn", tool_call_id="counter",
             request_digest="counter",
             claims=(Claim(ref=subject.ref, statement="Counterexample", version=1, producer=producer),),
             relations=(
-                Relation(source=source, target=subject, relation="GROUNDS", producer=producer),
+                Relation(source=source, citation_receipt_ids=("root-turn",), target=subject, relation="GROUNDS", producer=producer),
                 Relation(source=subject, target=BoundRef(ref="hyp:one", version=1),
                          relation="REFUTES", reason="Opposing state", producer=producer),
             ),
@@ -914,7 +873,7 @@ def test_claim_refutation_requires_applicable_source_at_finish(authority):
         tx.record(CASE, kind="cognition_committed", payload=commit.model_dump(mode="json"))
         with pytest.raises(ContractViolation, match="RCA_CONTESTED_MECHANISM"):
             finish(tx, [support])
-        tx.mark_evidence_invalid(CASE, other.evidence_id, "Withdrawn counter observation")
+        damage_independent_capture(store,tx)
         assert finish(tx, [support]).evidence_ids == (FACT,)
 
 
@@ -929,18 +888,18 @@ def test_recovery_distinguishes_invalidated_and_missing_evidence(authority):
         tx.save_reply(CASE, "turn", {"tool_calls": [{"id": "commit-1-hyp:one"}]})
         tx.end_turn(CASE, "turn")
         producer = Producer(role="diagnosis.general", instance_handle=ROOT)
-        edge = Relation(source=BoundRef(ref=FACT, version=evidence.split("@")[1]),
+        edge = Relation(source=BoundRef(ref=FACT, version=evidence), citation_receipt_ids=("root-turn",),
                         target=BoundRef(ref="hyp:one", version=1), relation="GROUNDS", producer=producer)
         commit = CognitionCommit(case_id=CASE, producer=producer, invocation="root-turn",
                                  tool_call_id="original", request_digest="fixture", relations=(edge,))
         tx.record(CASE, kind="cognition_committed", payload=commit.model_dump(mode="json"))
-        tx.mark_evidence_invalid(CASE, FACT, "Historical")
+        tx.record(CASE, kind="runtime_epochs",config_epoch="changed",state_epoch="state")
         assert recover_cognition(tx, CASE).relations == (edge,)
         damaged = commit.model_dump(mode="json")
         damaged["tool_call_id"] = "corrupt"
-        damaged["relations"][0]["source"]["ref"] = "ev:missing"
+        damaged["relations"][0]["source"] = {"ref":"E999", "version":"E999"}
         tx.record(CASE, kind="material_delivered", actor=ROOT, turn="root-turn",
-                  refs=[f"ev:missing@{edge.source.version}"])
+                  refs=["E999"],raw_spans=["E999"])
         tx.record(CASE, kind="cognition_committed", payload=damaged)
         with pytest.raises(ContractViolation, match="COGNITION_SOURCE_CORRUPT"):
             recover_cognition(tx, CASE)
@@ -1099,14 +1058,12 @@ def test_shared_claim_in_result_uses_producer_delivery(authority, delivered_to_p
     store, evidence = authority
     with store.transaction() as tx:
         ref = assess(tx, evidence)
-        fact = tx.evidence(CASE)[0].model_copy(update={"evidence_id": "ev:observation:private"})
-        tx.append_evidence(fact)
-        pin = f"{fact.evidence_id}@{evidence_pin(fact)}"
+        pin = independent_capture(tx)
         if delivered_to_producer:
-            tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[pin])
+            tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[pin],raw_spans=[pin])
         producer = Producer(role=HVA, instance_handle=HVA)
         claim = Claim(ref="claim:shared", statement="Independent observation.", version=1, producer=producer)
-        edge = Relation(source=BoundRef(ref=fact.evidence_id, version=evidence_pin(fact)),
+        edge = Relation(source=BoundRef(ref=pin, version=pin), citation_receipt_ids=("hva-turn",),
                         target=BoundRef(ref=claim.ref, version=1), relation="GROUNDS", producer=producer)
         commit = CognitionCommit(case_id=CASE, producer=producer, invocation="hva-turn",
                                  tool_call_id="shared", request_digest="shared", claims=(claim,), relations=(edge,))
@@ -1116,7 +1073,7 @@ def test_shared_claim_in_result_uses_producer_delivery(authority, delivered_to_p
         if delivered_to_producer:
             saved = propose_result(tx, CASE, ROOT, action)
             result = admit_finish(tx, CASE, ROOT, "Close.", [saved], ("root-turn", "finish"))
-            assert fact.evidence_id in result.evidence_ids
+            assert pin in result.evidence_ids
         else:
             with pytest.raises(ContractViolation, match="CLAIM_SOURCE_NOT_DELIVERED"):
                 propose_result(tx, CASE, ROOT, action)

@@ -4,7 +4,7 @@ from hashlib import sha256
 from json import loads
 
 import pytest
-from archive_fixture import archive_case
+from tests.archive_fixture import archive_case
 
 from anthill.host.decision_sources import material_delivered
 from anthill.host.resources import BudgetResource as Budget
@@ -129,16 +129,16 @@ async def test_same_blob_different_observations_and_cases_are_independent(tmp_pa
     pins = set()
     for case_id in (CASE, "case:second"):
         record, call, _, actor, hooks = archive_case(store, case_id)
-        for oid in ("obs:one", "obs:two"):
+        for oid in ("O1", "O2"):
             record(oid=oid)
             event = await call(observation=oid)
             pin = event["result"]["material_ref"]
-            assert pin not in pins
-            pins.add(pin)
+            assert (case_id, pin) not in pins
+            pins.add((case_id, pin))
         with store.transaction(write=False) as tx:
             assert tx.budget(case_id)[1].used[Budget.MODEL_RAW_BYTES] == 32
             assert len(tx.spans(case_id)) == 2
-            assert all(hooks["resolve"](tx, case_id, actor, ref) is None for ref in pins)
+            assert all(hooks["resolve"](tx, case_id, actor, ref) is None for case, ref in pins if case == case_id)
 
 
 async def test_utf8_boundaries_retry_and_incomplete_coverage(tmp_path):
@@ -169,8 +169,8 @@ async def test_search_overlap_cursor_and_actual_read_budget(tmp_path):
     result = (await call("search_observations", query="aaa"))["result"]
     cursor = result["next_cursor"]
     assert cursor and "text" not in result and "material_ref" not in result
-    record(oid="obs:another", data=b"a" * 17)
-    for args in ({"query": "aa"}, {"query": "aaa", "observations": ["obs:another"]}):
+    record(oid="O2", data=b"a" * 17)
+    for args in ({"query": "aa"}, {"query": "aaa", "observations": ["O2"]}):
         rejected = await call("search_observations", cursor=cursor, **args)
         assert rejected["outcome"] == "REJECTED" and rejected["reason_code"] == "ARCHIVE_CURSOR_INVALID"
     extra = await call("search_observations", query="aaa", cursor=cursor, byte_range=[0, 12])
@@ -183,7 +183,7 @@ async def test_search_overlap_cursor_and_actual_read_budget(tmp_path):
     with store.transaction() as tx:
         assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 34
         assert not material_delivered(tx, CASE, actor)
-        tx.mark_evidence_invalid(CASE, "ev:obs:1:raw-cli", "withdrawn")
+        tx.record(CASE, kind="runtime_epochs", config_epoch="new", state_epoch="state")
     stale = await call("search_observations", query="aaa", cursor=cursor)
     assert stale["outcome"] == "REJECTED" and stale["reason_code"] == "ARCHIVE_SOURCE_STALE"
     with store.transaction(write=False) as tx:
@@ -196,7 +196,7 @@ async def test_span_retention_limit_never_grants_a_new_pin(tmp_path):
     record, call, _, actor, _ = archive_case(store)
     record(data=b"a" * 12)
     for i in range(8):
-        assert (await call(byte_range=[i, i + 1]))["result"]["material_ref"].startswith("span:")
+        assert (await call(byte_range=[i, i + 1]))["result"]["material_ref"].startswith("E")
     full = (await call(byte_range=[8, 9]))["result"]
     assert full["status"] == "SPAN_RETENTION_LIMIT" and "material_ref" not in full and "text" not in full
     with store.transaction(write=False) as tx:
@@ -212,7 +212,7 @@ async def test_implicit_read_advances_only_after_confirmed_delivery(tmp_path):
     first = (await call())["result"]
     assert (first["start_byte"], first["end_byte"]) == (0, 8192)
     assert (await call())["result"]["material_ref"] == first["material_ref"]
-    assert first["continuation"] == {"observation": "obs:1"}
+    assert first["continuation"] == {"observation": "O1"}
     second = (await call(presented=context(), **first["continuation"]))["result"]
     assert second["start_byte"] == first["end_byte"]
     assert second["text"] == "remaining"

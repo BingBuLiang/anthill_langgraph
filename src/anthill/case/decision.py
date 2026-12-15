@@ -10,11 +10,14 @@ from anthill.agents.general_diagnosis.terminal import (
     PartialAction,
     TerminalAction,
 )
-from anthill.case.result_contract import DiagnosisDecision, DiagnosisDecisionProposal, SymptomExplanation
+from anthill.case.result_contract import (
+    DiagnosisDecision,
+    DiagnosisDecisionProposal,
+    SymptomExplanation,
+)
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.evidence.references import ReferenceIssue
+from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.network.raw_outputs import RawOutputError
-from anthill.evidence.references import canonical_ref
 from anthill.reasoning.records import BoundRef
 
 

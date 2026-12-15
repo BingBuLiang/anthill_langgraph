@@ -12,7 +12,6 @@ r"""能力透明投影（P0-3）测试。
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 
 import pytest
 
@@ -20,17 +19,13 @@ from anthill.host.budget import BudgetLedger
 from anthill.entrypoints.presentation import render_task_initialization
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.network.object_ref import ObjectRef
-from anthill.evidence.epochs import ContextEpochs
-from anthill.evidence.status import CoverageCompleteness, EvidenceOrigin, NegativeProofStatus
+from anthill.host.epochs import ContextEpochs
 from anthill.host.resources import BudgetResource
 from anthill.network.read_types import ObjectType
-from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
 from anthill.host.scopes import InvestigationScope
-from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import (
     READ_BGP_PEER_STATUS,
     READ_BGP_ROUTE,
-    BgpPeerScope,
     BgpPeerStatusCapability,
     BgpRouteCapability,
     CapabilityRegistry,
@@ -45,30 +40,6 @@ def _device(name: str) -> ObjectRef:
     return ObjectRef(object_type=ObjectType.DEVICE, identity={"device": name})
 
 
-def _evidence(evidence_id: str, device: str) -> EvidenceRecord:
-    subject = BgpPeerScope(device=device, vrf="default", afi_safi="ipv4").domain
-    return EvidenceRecord(
-        evidence_id=evidence_id,
-        observation_id=f"observation:{evidence_id}",
-        case_id=_CASE,
-        subject_key=subject,
-        fact={"peer_count": 1, "peers": [], "raw_output": "transcript"},
-        coverage=Coverage(
-            domain=subject,
-            completeness=CoverageCompleteness.PARTIAL,
-            negative_proof=NegativeProofStatus.UNKNOWN,
-        ),
-        version=VersionAnchor(
-            config_epoch="config:2",
-            state_epoch="state:2",
-            observed_at=datetime(2026, 11, 21, tzinfo=UTC),
-        ),
-        origin=EvidenceOrigin.OBSERVED_STATE,
-        capability=READ_BGP_PEER_STATUS,
-        parser_version="frr/test",
-    )
-
-
 def _peer_graph(ref):
     from anthill.topology.pool import UpsertNode, AddEdge
     graph = TopologyPool(case_id=_CASE)
@@ -81,10 +52,7 @@ def _peer_graph(ref):
 
 @pytest.fixture
 def transparency_materials():
-    record = _evidence("ev:peer", "CE")
-    ledger = InMemoryEvidenceLedger()
-    ledger.append_once(record)
-    view = _peer_graph(record.evidence_id)
+    view = _peer_graph("E1")
     case = CaseRecord(
         case_id=_CASE,
         task=TaskContract(
@@ -114,7 +82,7 @@ def transparency_materials():
         case=case,
         scope=scope,
         network_view=view, relation_projection=view,
-        ledger=ledger,
+
         capabilities=capabilities,
         budget=budget,
         budget_stage="INITIALIZATION",

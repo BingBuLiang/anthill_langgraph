@@ -8,15 +8,14 @@ from uuid import uuid4
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.contracts.errors import DomainError
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.evidence.epochs import ContextEpochs
-from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
-from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
+from anthill.host.epochs import ContextEpochs
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.host.dispatch import complete_external, dispatch, start
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import confirm_delivery, record_reply
 from anthill.context.projection import load_context
-from anthill.network.capabilities import containerlab_capabilities
+from anthill.network.capabilities import frr_capabilities
 from anthill.network.reads import ReadRequest
 
 
@@ -29,14 +28,15 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None,
     roles = AgentRoleRegistry.from_package()
     hooks = runtime_hooks(roles=roles, read_gateway=None, store=store, allow_model_raw_output=allow,
                           epochs=epochs or ContextEpochs(config_epoch="cfg", state_epoch="state"),
-                          capabilities=containerlab_capabilities())
+                          capabilities=frr_capabilities())
     with store.transaction() as tx:
         if not existing:
             tx.create(case)
+        tx.record(case_id, kind="runtime_epochs", **(epochs or ContextEpochs(config_epoch="cfg", state_epoch="state")).model_dump())
         actor = start(tx, case_id, "diagnosis.general", roles, hooks["authorize"],
                       {"deadline": time() + 120, "token_bound": 1000}, dict(ACCESS_LIMITS) | (quotas or {}))
 
-    def record(oid="obs:1", data=b"alpha beta gamma", *, stderr=None, truncated=False, device="CE",
+    def record(oid="O1", data=b"alpha beta gamma", *, stderr=None, truncated=False, device="CE",
                epoch="cfg", command="show running-config bgp", committed=True):
         archive = store.raw_outputs(case_id)
         refs = [RawOutputRef(stream="stdout", digest=archive.put(data), captured_bytes=len(data),
@@ -55,21 +55,14 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None,
         if committed:
             with store.transaction() as tx:
                 tx.append_observation(row)
-                tx.append_evidence(EvidenceRecord(
-                    case_id=case_id, observation_id=oid, evidence_id=f"ev:{oid}:raw-cli",
-                    subject_key=oid, fact={"kind": "raw_cli", "archive_digest": refs[0].digest},
-                    coverage=Coverage(domain="bgp", completeness="PARTIAL", negative_proof="OPEN_WORLD"),
-                    origin="OBSERVED_STATE", parser_version="fixture",
-                    version=VersionAnchor(observed_at=row.collected_at, config_epoch=epoch, state_epoch="state"),
-                ))
         return row
 
     async def call(name="read_observation", *, pause=None, presented=None, **args):
         turn = uuid4().hex
         if name == "read_observation":
-            args.setdefault("observation", "obs:1")
-        else:
-            args.setdefault("observations", ["obs:1"])
+            args.setdefault("observation", "O1")
+        elif name == "search_observations":
+            args.setdefault("observations", ["O1"])
         with store.transaction() as tx:
             tx.claim_turn(case_id, actor, turn)
             if presented is not None:

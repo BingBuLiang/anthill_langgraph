@@ -66,7 +66,7 @@ async def test_archive_locator_differs_from_authorized_restored_material(
             if allow_raw:
                 assert first["raw_delivery"] == "ATTACHED"
                 pin = first["material_ref"]
-                assert pin.startswith("span:") and pin in ctx["projection"]["material_refs"]
+                assert pin.startswith("E") and pin in ctx["projection"]["material_refs"]
                 refs.append(pin)
             else:
                 assert "material_ref" not in first
@@ -83,11 +83,17 @@ async def test_archive_locator_differs_from_authorized_restored_material(
                 result = feedback["result"]
                 assert result["status"] == "ALREADY_VISIBLE" and "text" not in result
                 assert result["material_ref"] == refs[0]
-                assert json.dumps(calls[-1]).count(MARKER) == 1
+                assert MARKER not in json.dumps(calls[-1])
+                past = json.loads(calls[-1]["messages"][2]["content"])["result"]
+                return [("read_observation", past["restore"])]
             else:
                 assert feedback["outcome"] == "REJECTED"
                 assert feedback["reason_code"] == "ARCHIVE_TEXT_DISABLED"
                 assert MARKER not in json.dumps(calls)
+        if stage == 4 and allow_raw:
+            restored = ctx["projection"]["feedback"][0]["result"]
+            assert restored["material_ref"] == refs[0] and restored["text"] == MARKER + "\n"
+            assert json.dumps(calls[-1]).count(MARKER) == 1
         return [WAIT]
 
     _, wires = await diagnose(
@@ -95,10 +101,10 @@ async def test_archive_locator_differs_from_authorized_restored_material(
         host_policy=READ_POLICY, capabilities=CapabilityRegistry(()),
         allow_model_raw_output=allow_raw, submitted=calls,
     )
-    assert len(calls) >= 3 and replay.reads == 1 and bool(refs) == allow_raw
+    assert len(calls) >= (4 if allow_raw else 3) and replay.reads == 1 and bool(refs) == allow_raw
     actor = wires[0]["instance_handle"]
     with store.transaction(write=False) as tx:
-        assert {ref for ref in material_delivered(tx, CASE, actor) if ref.startswith("span:")} == set(refs)
+        assert {ref for ref in material_delivered(tx, CASE, actor) if ref.startswith("E")} == set(refs)
         assert [span.span_id for span in tx.spans(CASE)] == refs
         ledger = tx.budget(CASE)[1]
         assert ledger.used[BudgetResource.NETWORK_READ] == 1 and not ledger.reservations
@@ -285,7 +291,7 @@ async def test_interface_only_catalog_limits_read_and_restore(tmp_path, monkeypa
     with store.transaction(write=False) as tx:
         [obs] = tx.observations(CASE)
         assert obs.request.args["command"] == scoped
-        assert outside not in str(tx.evidence(CASE, include_invalid=True))
+        assert outside not in str(tx.spans(CASE,limit=-1))
 
 
 async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path, monkeypatch):

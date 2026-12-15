@@ -24,13 +24,13 @@ def exchange(turn, name, arguments, *, result=None, error=None):
 
 
 def test_restore_starts_new_series_without_repeating_text():
-    old = exchange("a", "read_observation", {"observation": "obs:x", "lines": None, "byte_range": [0, 13]},
-                   result={"text": "resident text", "material_ref": "span:x", "start_byte": 0, "end_byte": 13})
-    visible = exchange("b", "read_observation", {"observation": "obs:x", "byte_range": [0, 13]},
-                       result={"status": "ALREADY_VISIBLE", "material_ref": "span:x",
+    old = exchange("a", "read_observation", {"observation": "O1", "lines": None, "byte_range": [0, 13]},
+                   result={"text": "resident text", "material_ref": "E1", "start_byte": 0, "end_byte": 13})
+    visible = exchange("b", "read_observation", {"observation": "O1", "byte_range": [0, 13]},
+                       result={"status": "ALREADY_VISIBLE", "material_ref": "E1",
                                "start_byte": 0, "end_byte": 13})
     assert repetition_feedback([old, visible])["count"] == 2
-    history = [old, visible, exchange("d", "read_observation", {"observation": "obs:y"},
+    history = [old, visible, exchange("d", "read_observation", {"observation": "O2"},
                                       error="POLICY_DENIED"), visible]
     feedback = repetition_feedback(history)
     assert feedback["count"] == 3 and feedback["status"] == "ALREADY_VISIBLE"

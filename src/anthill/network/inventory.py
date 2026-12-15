@@ -2,7 +2,7 @@ r"""Host 侧的实验设备目录：一份带来源的设备级材料。
 
 **它是什么**
 
-接入已部署实验时，Host 从运行时发现（Containerlab 节点标签）固定下来的设备清单。
+接入已部署实验时，Host 从运行时发现固定下来的设备清单。
 它携带一个稳定来源引用 `source_ref`，因此“CE 是不是这台设备”这类**对象身份**问题
 可以只靠它回答，而不必先生成一条网络关系：
 
@@ -66,7 +66,7 @@ class AttestedInventory(StrictModel):
     **不变量**
 
     1. **来源可追溯**：`source_ref` 非空，且是产生清单的那份工件标识
-       （例如 `inventory:clab:<lab>`），不是自由文本描述；
+       （例如 `inventory:network:<lab>`），不是自由文本描述；
     2. **设备标识规范化**：设备名非空、已大写，与 `ReadRequest.device` 的命名习惯一致；
     3. **非空**：空清单不是“没有设备”的证明，只是一次失败发现，不允许构造。
 
@@ -118,7 +118,7 @@ def attested_inventory(
     Args:
         lab_name: 实验名（拓扑 YAML 顶层 `name`）。
         devices: 已发现的节点名，大小写不限。
-        source_ref: 来源引用；省略时用 `inventory:clab:<lab>`。
+        source_ref: 来源引用；省略时用 `inventory:network:<lab>`。
         config_epoch: 该清单对应的部署标识；省略表示未对齐版本。
         device_capabilities: 可选的设备级能力适用性映射。
 
@@ -135,7 +135,7 @@ def attested_inventory(
                 op: DeviceCapabilityApplicability(val) for op, val in ops.items()
             }
     return AttestedInventory(
-        source_ref=source_ref or f"inventory:clab:{lab_name}",
+        source_ref=source_ref or f"inventory:network:{lab_name}",
         lab_name=lab_name,
         config_epoch=config_epoch,
         devices=frozenset(device.strip().upper() for device in devices),

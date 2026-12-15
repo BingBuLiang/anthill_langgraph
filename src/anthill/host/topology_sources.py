@@ -4,12 +4,11 @@ from functools import cache
 from hashlib import sha256
 
 from anthill.contracts.errors import DomainError
-from anthill.evidence.references import evidence_pin
 from anthill.host.decision_sources import evidence_source
-from anthill.host.resources import BudgetResource
 from anthill.host.exceptions import BudgetExceeded
-from anthill.topology.query import select_topology
+from anthill.host.resources import BudgetResource
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES, MAX_WINDOW_BYTES, RawOutputError
+from anthill.topology.query import select_topology
 
 
 def source_lookup(tx, case, epochs, allow_text, reserve=None):
@@ -20,14 +19,10 @@ def source_lookup(tx, case, epochs, allow_text, reserve=None):
     @cache
     def lookup(ref):
         nonlocal remaining
-        if not ref.startswith(("ev:", "span:")) or ref.startswith("span:") and not allow_text:
+        if not ref.startswith("E") or not allow_text:
             return None
         try:
-            evidence, row, span = evidence_source(tx, case_id, ref, epochs=epochs, verify_archive=False)
-            if not span:
-                if evidence.fact.get("stdout_digest") or evidence.fact.get("archive_digest"):
-                    return None
-                return f"{evidence.evidence_id}@{evidence_pin(evidence)}"
+            row, span = evidence_source(tx, case_id, ref, epochs=epochs, verify_archive=False)
             if span.end_byte - span.start_byte > MAX_WINDOW_BYTES:
                 return None
             raw = next(r for r in row.raw_output_refs if r.stream == span.stream)

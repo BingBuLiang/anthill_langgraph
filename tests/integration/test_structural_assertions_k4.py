@@ -7,9 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
 from anthill.network.reads import ReadRequest
-from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 
 from test_runtime_evaluation import CASE, GDA, WAIT, OfflineEnvironment, diagnose
@@ -52,15 +51,7 @@ def archive_raw(
                 stream="stdout", digest=digest, captured_bytes=len(blob), capture_complete=True,
             ),),
         )
-        tx.append_observation(obs)
-        tx.append_evidence(EvidenceRecord(
-            case_id=CASE, evidence_id=f"ev:{obs.observation_id}:raw-cli",
-            observation_id=obs.observation_id, subject_key="sample-archive", origin="OBSERVED_STATE",
-            fact={"kind": "raw_cli", "archive_digest": digest},
-            coverage=Coverage(domain="fixture", completeness="PARTIAL", negative_proof="OPEN_WORLD"),
-            version=VersionAnchor(observed_at=now, config_epoch=CFG, state_epoch=STATE),
-            parser_version="fixture",
-        ))
+        obs = tx.register_observation(obs)
     return obs.observation_id
 
 
@@ -107,9 +98,9 @@ async def test_per_item_admission_preserves_real_prefix_and_actual_sdk_span(
         if turns == 1:
             return [restore(archive_raw(store))]
         if turns == 2:
-            [read] = context["workbench"]["feedback"]
+            [read] = context["projection"]["feedback"]
             pin = read["result"]["material_ref"]
-            assert pin in context["workbench"]["material_refs"]
+            assert pin in context["projection"]["material_refs"]
             if forged:
                 return [record_nodes([pin], interface()), record_nodes(["span:forged"], interface("other"))]
             return [record_nodes([pin], interface(), {"subject": "private-invalid", "basis_refs": []})]
@@ -154,7 +145,7 @@ async def test_structural_fault_rolls_back_same_action_not_an_earlier_native_act
         if turns == 1:
             return [restore(archive_raw(store, text="Local interface eth0 and interface eth1.\n"))]
         if turns == 2:
-            [read] = context["workbench"]["feedback"]
+            [read] = context["projection"]["feedback"]
             pin = read["result"]["material_ref"]
             return [record_nodes([pin], interface()), record_nodes([pin], interface("EXAMPLE interface eth1"))]
         return [WAIT]
@@ -180,14 +171,14 @@ async def test_handoff_transfers_task_not_sender_capture_receipts(tmp_path, monk
         if actor == SCOPING and n == 1:
             return [restore(archive_raw(store))]
         if actor == SCOPING and n == 2:
-            [read] = context["workbench"]["feedback"]
+            [read] = context["projection"]["feedback"]
             pin = read["result"]["material_ref"]
             return [("handoff", {"receiver": GDA, "content": "Continue using lawful material.",
                                   "references": [pin]}), WAIT]
         if actor == GDA and n == 1:
             assert context["events"][0]["message"]["references"] == [pin]
-            assert pin not in context["workbench"]["material_refs"]
-            assert not context["workbench"]["feedback"]
+            assert pin not in context["projection"]["material_refs"]
+            assert not context["projection"]["feedback"]
             return [("record_claims", {"claims": [{
                 "name": "guess", "statement": "The fixture claims a link.",
                 "sources": [pin],
@@ -229,14 +220,14 @@ async def test_invalidated_source_filters_whole_group_and_exact_delivery(tmp_pat
             assert feedback[2]["result"]["errors"][0]["code"] == "SOURCE_UNAVAILABLE"
             assert feedback[4]["result"]["errors"][0]["code"] == "INVALID_TASK_SOURCE"
             with store.transaction() as tx:
-                tx.mark_evidence_invalid(CASE, f"ev:{observed[0]}:raw-cli", "expired")
+                tx.record(CASE, kind="runtime_epochs",config_epoch="withdrawn",state_epoch="changed")
             return [("query_topology", {"node": "N"})]
         if n == 4:
             [row] = feedback[0]["result"]["nodes"]
             assert list(row["properties"]) == ["retained"]
             assert row["properties"]["retained"][0]["value"] is None
             assert [group["basis"] for group in row["supports"]] == ["inferred"]
-            snapshots.extend(p for p in ctx["workbench"]["material_refs"] if p.startswith("topology:node:N@"))
+            snapshots.extend(p for p in ctx["projection"]["material_refs"] if p.startswith("topology:node:N@"))
         return [WAIT]
 
     await structural_case(store, monkeypatch, respond, submitted=submitted)

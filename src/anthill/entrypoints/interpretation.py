@@ -65,8 +65,7 @@ from collections.abc import Iterable
 from pydantic import Field
 
 from anthill.agents.scoping.symptoms import _ACCESS_PATH_FAILURE, classify_symptom_type
-from anthill.contracts.base import StrictModel
-from anthill.host.task_constraints import UserTaskConstraints, _merge_cli_exclusions
+from anthill.case.errors import TaskInterpretationError
 from anthill.case.records import (
     DiagnosisGoal,
     OutputSpec,
@@ -74,8 +73,9 @@ from anthill.case.records import (
     ReportedContextKind,
     ReportedSymptom,
 )
-from anthill.case.errors import TaskInterpretationError
+from anthill.contracts.base import StrictModel
 from anthill.ctbench.output import _closed_reason_set, scoring_fields
+from anthill.host.task_constraints import UserTaskConstraints, _merge_cli_exclusions
 from anthill.knowledge import protocol_acronyms, protocol_knowledge_for_text
 
 # 确定性解释“识别到了要求，却没能提取出对象”的说明前缀。
@@ -335,7 +335,7 @@ _TOPOLOGY_CUES = re.compile(
     re.IGNORECASE,
 )
 _ENVIRONMENT_CUES = re.compile(
-    r"\b(?:linux host|containerlab|virtual machine|platform|environment)\b"
+    r"\b(?:linux host|virtual machine|platform|environment)\b"
     r"|运行环境|操作系统",
     re.IGNORECASE,
 )

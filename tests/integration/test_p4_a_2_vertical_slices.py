@@ -20,6 +20,8 @@ class RecordEnvironment(OfflineEnvironment):
         self.adapter = FakeReadGateway(
             {
                 ("EXAMPLE", READ_LLDP_NEIGHBORS): {
+                    "config_epoch": self.snapshot.config_epoch,
+                    "state_epoch": self.snapshot.state_epoch,
                     "device": "EXAMPLE",
                     "completeness": "COMPLETE",
                     "adjacencies": [
@@ -71,10 +73,10 @@ async def test_denied_or_exhausted_read_does_not_fabricate_evidence(
         if counts[GDA] == 1:
             return [read(role=operation)]
         if counts[GDA] == 2:
-            [item] = ctx["workbench"]["feedback"]
+            [item] = ctx["projection"]["feedback"]
             assert item["reason_code"] == error, item
             return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "No source was acquired."})]
-        [item] = ctx["workbench"]["feedback"]
+        [item] = ctx["projection"]["feedback"]
         return [("finish", {"note": "No evidence.", "results": [item["result"]]})]
 
     result, _ = await diagnose(
@@ -91,7 +93,7 @@ async def test_denied_or_exhausted_read_does_not_fabricate_evidence(
     )
     assert result.status == CaseStatus.ABSTAINED and not env.adapter.calls
     with store.transaction(write=False) as tx:
-        assert not tx.observations(CASE) and not tx.evidence(CASE)
+        assert not tx.observations(CASE) and not tx.spans(CASE)
         assert not tx.budget(CASE)[1].used.get(BudgetResource.NETWORK_READ)
 
 

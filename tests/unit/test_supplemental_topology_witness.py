@@ -14,7 +14,7 @@ from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.case.records import TaskContract
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.observation_records import ObservationRecord
+from anthill.evidence.observations import ObservationRecord
 from anthill.ctbench.session import CTBenchReadPolicy, capture_commands
 from anthill.network.raw_outputs import RawOutputStore
 
@@ -50,7 +50,7 @@ def test_supplemental_ospf_witness_uses_real_same_actor_receipts_and_static_byte
         observations = {
             observation.observation_id: observation
             for (payload,) in db.execute("SELECT payload FROM observations WHERE case_id = ?", (case_id,))
-            for observation in (ObservationRecord.model_validate_json(payload),)
+            for observation in (ObservationRecord.model_validate({k:v for k,v in json.loads(payload).items() if k not in {"normalization_status","normalization_error"}}),)
         }
         invalidated = {ref for (ref,) in db.execute(
             "SELECT evidence_id FROM evidence_invalidations WHERE case_id = ?", (case_id,),
@@ -67,14 +67,14 @@ def test_supplemental_ospf_witness_uses_real_same_actor_receipts_and_static_byte
     def events(kind):
         return [row["payload"] for row in trace if row["kind"] == kind]
 
-    def workbench(round_number):
+    def archived_windows(round_number):
         wire = json.loads((run / "sdk" / f"{round_number:04}-request.json").read_text())["body"]["messages"]
         assert wire[0]["content"].startswith("# General Diagnosis Agent")
         return json.loads(wire[-1]["content"])["evidence_working_set"]
 
     actors, epochs, windows = set(), set(), []
     for identity, turn, device, command, start, end in relevant:
-        [wire] = [row for row in workbench(turn) if row["receipt_id"] == identity]
+        [wire] = [row for row in archived_windows(turn) if row["receipt_id"] == identity]
         [delivered] = [row for row in events("evidence_window_delivered") if row["receipt_id"] == identity]
         assert delivered["substantive"] and delivered["epoch_match"] == "MATCH" and delivered["stream"] == "stdout"
         assert (delivered["start_byte"], delivered["end_byte"]) == (start, end)
@@ -109,7 +109,7 @@ def test_supplemental_ospf_witness_uses_real_same_actor_receipts_and_static_byte
 
     assert len(actors) == len(epochs) == 1
     assert next(iter(actors)).startswith("diagnosis.general:")
-    assert relevant[0][0] not in {row["receipt_id"] for row in workbench(17)}
+    assert relevant[0][0] not in {row["receipt_id"] for row in archived_windows(17)}
     assert all(token in windows[0] for token in (
         b"interface 10.1.200.2 (Vlanif201)", b"Router ID: 10.1.254.3", b"10.1.200.1", b"State    : Full",
     ))

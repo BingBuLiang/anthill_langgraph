@@ -4,8 +4,8 @@ import pytest
 
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.network.reads import ReadRequest, ReadScope
-from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
-from anthill.evidence.capture import capture_is_exact, capture_within_projection
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
+from anthill.network.capture import capture_is_exact, capture_within_projection
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 

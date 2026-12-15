@@ -5,17 +5,14 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from anthill.evidence.proposals import (
+from anthill.evidence.tools import (
     ReadObservation,
     SearchObservations,
-    compile_read_observation,
-    compile_search_observations,
 )
-from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
 from anthill.host.validation import validation_detail
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputError, RawOutputStore
 
-OBS = "obs:sample"
+OBS = "O1"
 
 
 def test_public_selectors_preserve_internal_search_and_implicit_read():
@@ -27,19 +24,11 @@ def test_public_selectors_preserve_internal_search_and_implicit_read():
     assert read["required"] == ["observation"]
     assert search["additionalProperties"] is read["additionalProperties"] is False
 
-    ids = (OBS, "obs:z", "obs:b", "a" * 128)
+    ids = (OBS, "O2", "O3", "O4")
     query = "网" * 85 + " "
     request = SearchObservations(observations=ids, query=query, cursor="c" * 80)
-    assert compile_search_observations(request) == SearchEvidenceAction(
-        observation_ids=ids, query=query, cursor=request.cursor
-    )
-    assert compile_read_observation(ReadObservation(observation=OBS)) == ReadEvidenceAction(
-        observation_id=OBS
-    )
-    # The private range search remains available only below the public tool.
-    assert SearchEvidenceAction(
-        observation_ids=ids, query=query, byte_range=(0, 5)
-    ).byte_range == (0, 5)
+    assert request.observations == ids and request.query == query
+    assert ReadObservation(observation=OBS).byte_range is None
 
 
 @pytest.mark.parametrize("changes", [
@@ -76,19 +65,15 @@ def test_literal_location_and_inclusive_line_windows_use_original_bytes(tmp_path
     store = RawOutputStore(tmp_path / "archive", "case:observations")
     data = "header\r\n端口 .*\r\nup\nlast".encode()
     digest = store.put(data)
-    search = compile_search_observations(SearchObservations(observations=(OBS,), query=".*"))
+    search = SearchObservations(observations=(OBS,), query=".*")
     page = store.search(digest, len(data), search.query.encode(), 0, len(data))
     assert page.match_lines == (2,)
     [line] = page.match_lines
     for last, expected in [
         (line, "端口 .*\r\n"), (3, "端口 .*\r\nup\n"), (4, "端口 .*\r\nup\nlast"),
     ]:
-        request = compile_read_observation(ReadObservation(
-            observation=search.observation_ids[0], lines=(line, last)
-        ))
-        assert request.line == line
-        window = store.read_lines(digest, len(data), line,
-                                  before=request.before, after=request.after)
+        request = ReadObservation(observation=search.observations[0], lines=(line, last))
+        window = store.read_lines(digest, len(data), **request.line_selector())
         assert window.start_byte == len(b"header\r\n")
         assert window.data == data[window.start_byte:window.end_byte] == expected.encode()
 
@@ -99,16 +84,14 @@ def test_long_line_begins_at_requested_anchor_then_resumes_at_exact_byte(tmp_pat
     data = b"first\n" + long_line + b"\n" + b"next\n" * 120
     digest = store.put(data)
     proposal = ReadObservation(observation=OBS, lines=(2, 122))
-    selection = compile_read_observation(proposal)
-    assert proposal.lines == (2, 122)  # Host still has the original requested end.
-    assert selection.line == 2 and selection.before == 0 and selection.after == 100
-    first = store.read_lines(digest, len(data), selection.line,
-                             before=selection.before, after=selection.after)
+    assert proposal.lines == (2, 122)
+    assert proposal.line_selector() == {"line": 2, "before": 0, "after": 100}
+    first = store.read_lines(digest, len(data), **proposal.line_selector())
     assert first.start_byte == len(b"first\n") and len(first.data) == MAX_WINDOW_BYTES
-    second = compile_read_observation(ReadObservation(
+    second = ReadObservation(
         observation=OBS, byte_range=(first.end_byte, first.end_byte + MAX_WINDOW_BYTES)
-    ))
-    assert second.byte_range and second.line is None
+    )
+    assert second.byte_range and second.lines is None
     tail = store.read_range(digest, len(data), *second.byte_range)
     assert first.data + tail.data == long_line
     with pytest.raises(RawOutputError, match="RAW_OUTPUT_INVALID_RANGE"):

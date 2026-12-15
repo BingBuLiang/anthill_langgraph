@@ -10,11 +10,10 @@ import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.evidence.epochs import ContextEpochs
+from anthill.host.epochs import ContextEpochs
 from anthill.host.resources import BudgetResource
-from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
 from anthill.network.reads import ReadRequest
-from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.executor import runtime_hooks, validate_runtime_input
 from anthill.host.loop import run_case
 from anthill.host.permissions import ReadPermissionPolicy
@@ -22,7 +21,7 @@ from anthill.infrastructure.agent_backends.structured_openai import OpenAIStruct
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.adapters.fake import FakeReadGateway
-from anthill.network.capabilities import containerlab_capabilities
+from anthill.network.capabilities import frr_capabilities
 from anthill.network.frr import READ_LLDP_NEIGHBORS
 from anthill.network.gateway import GatekeepingReadGateway
 
@@ -30,7 +29,7 @@ ROOT = "diagnosis.general"
 CASE = "case:inert"
 
 
-async def test_production_read_commits_authorized_evidence_and_actual_delivery(monkeypatch, tmp_path):
+async def test_structured_read_without_raw_output_registers_only_observation(monkeypatch, tmp_path):
     store = SQLiteDomainStore(tmp_path / "state.db")
     epochs = ContextEpochs(config_epoch="cfg1", state_epoch="state1")
     case = CaseRecord(
@@ -58,7 +57,7 @@ async def test_production_read_commits_authorized_evidence_and_actual_delivery(m
         },
     })
     roles = AgentRoleRegistry.from_package()
-    capabilities = containerlab_capabilities()
+    capabilities = frr_capabilities()
 
     def gateway(current, observations, actor):
         return GatekeepingReadGateway(
@@ -108,10 +107,10 @@ async def test_production_read_commits_authorized_evidence_and_actual_delivery(m
     assert [request.device for request in fake.calls] == ["EXAMPLE"]
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         [observation] = tx.observations(CASE)
-        [evidence] = tx.evidence(CASE)
+        assert not tx.spans(CASE)
         owner, _ = tx.execution(CASE)
         assert observation.initiator == owner
-        assert evidence.observation_id == observation.observation_id
+        assert observation.observation_id == "O1"
         assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1
         events = tx.diagnosis_events(CASE)
         reads = [event for event in events if event["kind"] == "action"
@@ -119,10 +118,7 @@ async def test_production_read_commits_authorized_evidence_and_actual_delivery(m
         assert [event["outcome"] for event in reads] == ["REJECTED", "EXECUTED"]
         assert reads[0]["reason_code"] == "POLICY_DENIED"
         assert reads[1]["result"]["observation_id"] == observation.observation_id
-        shown = {row["version_ref"] for row in evidence_wire if row.get("version_ref")}
-        assert len(shown) == 1
-        assert shown <= {ref for event in events if event["kind"] == "material_delivered"
-                         and event["actor"] == owner for ref in event["refs"]}
+        assert not evidence_wire
 
 
 def _production_mock(monkeypatch, mock, store, roles, hooks):
@@ -167,10 +163,10 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
         operation="READ_DEVICE_CONFIG", args={"section": "bgp"},
     )
     observation = ObservationRecord(
-        case_id=CASE, request_id=obs_request.request_id, observation_id="obs:example-read",
+        case_id=CASE, request_id=obs_request.request_id, observation_id="O1",
         device=obs_request.device, operation=obs_request.operation, request=obs_request,
         collected_at=datetime.now(UTC), status="SUCCEEDED", raw_archive_status="AVAILABLE",
-        payload={"command": "show running-config bgp"},
+        payload={"command": "show running-config bgp", "config_epoch": "cfg", "state_epoch": "state"},
         raw_output_refs=(RawOutputRef(
             stream="stdout", digest=digest, capture_complete=True, captured_bytes=len(data),
         ),),
@@ -178,18 +174,11 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
     with store.transaction() as tx:
         tx.create(case)
         tx.append_observation(observation)
-        tx.append_evidence(EvidenceRecord(
-            evidence_id=f"ev:{observation.observation_id}:raw-cli", case_id=CASE,
-            observation_id=observation.observation_id, subject_key="archive fixture",
-            origin="EXPLICIT_CONFIG", fact={"kind": "raw_cli", "archive_digest": digest},
-            coverage=Coverage(domain="fixture", completeness="PARTIAL", negative_proof="OPEN_WORLD"),
-            version=VersionAnchor(observed_at=observation.collected_at),
-            parser_version="fixture",
-        ))
+        tx.record(CASE, kind="runtime_epochs", config_epoch="cfg", state_epoch="state")
     roles = AgentRoleRegistry.from_package()
     hooks = runtime_hooks(
-        roles=roles, read_gateway=None, capabilities=containerlab_capabilities(),
-        epochs=ContextEpochs(), store=store, allow_model_raw_output=allow_raw,
+        roles=roles, read_gateway=None, capabilities=frr_capabilities(),
+        epochs=ContextEpochs(config_epoch="cfg", state_epoch="state"), store=store, allow_model_raw_output=allow_raw,
     )
     wires = []
 
@@ -230,7 +219,7 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
             raw = restore["result"]
             assert raw["text"] == data.decode()
             pin = raw["material_ref"]
-            assert tx.span(CASE, pin).retained_by == restore["actor"]
+            assert tx.span(CASE, pin).observation_id == observation.observation_id
             context = json.loads(wires[1]["messages"][-1]["content"])
             assert pin in context["projection"]["material_refs"]
             assert receipt["result"]["material_ref"] == pin

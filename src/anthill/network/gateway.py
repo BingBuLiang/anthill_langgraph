@@ -6,9 +6,11 @@ from uuid import uuid4
 
 from anthill.case.records import CaseRecord
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.evidence.observation_records import ObservationRecord
-from anthill.evidence.observations import InMemoryObservationStore
-from anthill.evidence.status import ObservationStatus
+from anthill.evidence.observations import (
+    InMemoryObservationStore,
+    ObservationRecord,
+    ObservationStatus,
+)
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
 from anthill.network.errors import CliCommandDenied, UnsupportedCapability
@@ -44,7 +46,7 @@ class ReadGateway(Protocol):
 
     3. **可追溯性与完整原始记录**：
        返回的 `ObservationRecord` 必须包含完整原始回显，
-       供后续提取 `EvidenceRecord` 与 `EvidenceSpan`。
+       供后续提取 `EvidenceSpan`。
     """
 
     async def read(self, request: ReadRequest) -> ObservationRecord:
@@ -295,7 +297,7 @@ class GatekeepingReadGateway:
         self._capabilities.get(request.operation).validate_request(request)
 
     def was_dispatched(self, request_id: str) -> bool:
-        """Distinguish Containerlab transport dispatch from adapter preflight."""
+        """Distinguish network transport dispatch from adapter preflight."""
         return request_id == getattr(
             self._adapter, "last_dispatched_request_id", self._last_adapter_request_id,
         )
@@ -403,6 +405,5 @@ class GatekeepingReadGateway:
             collected_at=datetime.now(UTC),
             error_code=error_code,
             raw_archive_status="UNAVAILABLE",
-            normalization_status="NOT_ATTEMPTED",
             request=request,
         )

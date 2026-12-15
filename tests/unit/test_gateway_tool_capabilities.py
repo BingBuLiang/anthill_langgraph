@@ -5,7 +5,7 @@ import pytest
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.evidence.status import ObservationStatus
+from anthill.evidence.observations import ObservationStatus
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.network.adapters.fake import FakeReadGateway
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry

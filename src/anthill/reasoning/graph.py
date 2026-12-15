@@ -126,7 +126,7 @@ class EpistemicState:
                     or not src.version
                     or "@" in src.ref
                     or not (
-                        src.ref.startswith(("ev:", "span:"))
+                        src.ref.startswith("E") and src.ref[1:].isdigit() and src.version == src.ref
                         or topology_ref(src.ref)
                         and edge.relation == "GROUNDS"
                     )

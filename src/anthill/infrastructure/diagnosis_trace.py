@@ -10,7 +10,6 @@ from pydantic import JsonValue
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation
 from anthill.entrypoints.presentation import render_diagnosis_result, render_diagnosis_stop
-from anthill.evidence.material_names import CaseReferences
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 
 
@@ -61,7 +60,6 @@ class DiagnosisTrace:
     def __init__(self, case_id: str, store: SQLiteDomainStore | None) -> None:
         self.case_id = case_id
         self.store = store
-        self.material_refs = CaseReferences(case_id, store)
         self.events: list[dict[str, JsonValue]] = []
 
     def record(self, kind: str, model: StrictModel) -> None:
@@ -81,7 +79,7 @@ def diagnosis_snapshot(tx: DomainTransaction, case_id: str) -> dict:
     case = tx.get(case_id)
     events = tx.diagnosis_events(case_id)
     terminal = next((e for e in reversed(events) if e["kind"] in {"finished", "stopped"}), None)
-    evidence = tx.evidence(case_id, include_invalid=True)
+    evidence = tx.spans(case_id, limit=-1)
     result = case.diagnosis_result
     if result is not None and (
         terminal is None or terminal["kind"] != "finished"
@@ -90,7 +88,7 @@ def diagnosis_snapshot(tx: DomainTransaction, case_id: str) -> dict:
         or result.action_digest != terminal["action_digest"]
     ):
         raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH")
-    active = {record.evidence_id: record.version for record in tx.evidence(case_id)}
+    active = tx.span_versions(case_id)
     invalid = sorted(
         ref for ref, version in result.evidence_versions.items() if active.get(ref) != version
     ) if result else []
@@ -145,10 +143,6 @@ def diagnosis_snapshot(tx: DomainTransaction, case_id: str) -> dict:
         "open_requests": tx.relations(case_id),
         "observations": [record.model_dump(mode="json") for record in observations],
         "evidence": [record.model_dump(mode="json") for record in evidence],
-        "evidence_invalidations": [
-            event.model_dump(mode="json")
-            for record in evidence for event in tx.invalidations(case_id, record.evidence_id)
-        ],
     }
 
 

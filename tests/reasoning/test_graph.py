@@ -17,7 +17,7 @@ from anthill.reasoning.records import BoundRef, CognitionCommit, Producer
 G = Producer(role="diagnosis.general", instance_handle="g")
 V = Producer(role="diagnosis.verifier", instance_handle="v")
 T = "topology:node:r"
-M = {"ev:1": "a", "ev:2": "b", T: "t"}
+M = {"E1": "E1", "E2": "E2", T: "t"}
 C = {"ref": "local:c", "statement": "port down"}
 H = {"ref": "local:h", "mechanism": "filter", "fault_targets": ["r", "s"]}
 
@@ -56,7 +56,7 @@ def s():
 
 
 def test_t01_to_t07_and_t24(s):
-    edges = [edge("ev:1", "local:h", k, "observed") for k in ("GROUNDS", "SUPPORTS", "REFUTES")]
+    edges = [edge("E1", "local:h", k, "observed") for k in ("GROUNDS", "SUPPORTS", "REFUTES")]
     a = write(s, 1, hypotheses=[H], claims=[C], relations=edges + [edges[0]])
     c, h = a.claims[0], a.hypotheses[0]
     assert (c.statement, c.version, c.producer) == ("port down", 1, G)
@@ -66,8 +66,8 @@ def test_t01_to_t07_and_t24(s):
     assert {r.relation for r in s.relations} == {"GROUNDS", "SUPPORTS", "REFUTES"}
     for kind in ("SUPPORTS", "REFUTES"):
         with pytest.raises((ContractViolation, ValidationError)):
-            write(s, 2, relations=[edge("ev:1", h.ref + "@1", kind)])
-    write(s, 3, relations=[edge("ev:1", c.ref + "@1", "REFUTES", "observed")])
+            write(s, 2, relations=[edge("E1", h.ref + "@1", kind)])
+    write(s, 3, relations=[edge("E1", c.ref + "@1", "REFUTES", "observed")])
     proof = trace(s, BoundRef(ref=c.ref, version=1), material=M.get)
     assert [r.relation for r in proof.relations] == ["REFUTES"]
 
@@ -94,7 +94,7 @@ def test_t08_to_t14(s):
             s,
             n,
             hypotheses=[
-                dict(ref=h + "@3", mechanism="new", rationale="detail", basis_refs=["ev:1"])
+                dict(ref=h + "@3", mechanism="new", rationale="detail", basis_refs=["E1"])
             ],
         )
     assert s.explanation(h, 3) == "detail" and s.explanation(h, 2) is None
@@ -107,7 +107,7 @@ def test_t08_to_t14(s):
         trace(s, BoundRef(ref=h, version=1), material=M.get)
 
 
-@pytest.mark.parametrize("ref", ["ev:unknown", "ev:withheld", "ev:1@old", "ev:foreign"])
+@pytest.mark.parametrize("ref", ["ev:unknown", "ev:withheld", "E1@old", "ev:foreign"])
 def test_t16_to_t18(s, ref):
     with pytest.raises(ContractViolation):
         write(s, 1, claims=[dict(C, basis_refs=[ref])])
@@ -128,10 +128,10 @@ def test_t19_to_t23(s):
     assert not trace(s, root, material=M.get).evidence
     with pytest.raises(ContractViolation):
         write(s, 2, relations=[edge(T, root.ref + "@1", "SUPPORTS", "structure")])
-    write(s, 3, relations=[edge("ev:1", a.claims[0].ref + "@1")])
+    write(s, 3, relations=[edge("E1", a.claims[0].ref + "@1")])
     proof = trace(s, root, material=M.get)
     assert len(proof.claims) == 2 and len(proof.relations) == 5
-    assert proof.evidence == (BoundRef(ref="ev:1", version="a"),)
+    assert proof.evidence == (BoundRef(ref="E1", version="E1"),)
     assert all(r.producer == G for r in proof.relations)
     assert any(r.citation_receipt_ids == ("receipt:1",) for r in proof.relations)
 
@@ -139,14 +139,14 @@ def test_t19_to_t23(s):
 def test_t25_to_t29(s):
     rows = [dict(C, ref=f"local:c{i}") for i in range(3)]
     with pytest.raises(ContractViolation):
-        write(s, 1, claims=rows, relations=[edge("ev:1", "local:missing")])
+        write(s, 1, claims=rows, relations=[edge("E1", "local:missing")])
     assert not s.claims
-    a = write(s, 2, claims=rows, relations=[edge("ev:1", "local:c0", "REFUTES", "observed")])
+    a = write(s, 2, claims=rows, relations=[edge("E1", "local:c0", "REFUTES", "observed")])
     assert len(s.claims) == 3
     pin = a.claims[0].ref + "@1"
     with pytest.raises(ContractViolation):
         write(s, 3, V, claims=[dict(ref=pin, statement="edited")])
-    write(s, 4, V, relations=[edge("ev:1", pin, "REFUTES", "observed")])
+    write(s, 4, V, relations=[edge("E1", pin, "REFUTES", "observed")])
     assert {r.producer for r in s.relations} == {V, G}
     for data in (dict(claims=[C]), dict(hypotheses=[H])):
         with pytest.raises(ContractViolation):
@@ -157,8 +157,8 @@ def test_t30_to_t38(s, tmp_path):
     data = dict(
         hypotheses=[H, dict(H, ref="local:j", mechanism="second")],
         relations=[
-            edge("ev:1", "local:h", "REFUTES", "negative"),
-            edge("ev:1", "local:j", "SUPPORTS", "positive"),
+            edge("E1", "local:h", "REFUTES", "negative"),
+            edge("E1", "local:j", "SUPPORTS", "positive"),
         ],
     )
     a = write(s, 1, **data)
@@ -204,7 +204,7 @@ def test_t41_t42_t47():
             "-c",
             """
 import sys
-for name in ('host','agents','case','workbench'):
+for name in ('host','agents','case','context'):
     sys.modules['anthill.'+name]=None
 from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.cognition import stage_cognition
@@ -221,15 +221,15 @@ assert EpistemicState.from_events('a',[dict(kind='cognition_committed',payload=c
 def test_projection_preserves_older_counterarguments_and_separate_producers(s):
     from anthill.infrastructure.diagnosis_graph_export import cognition_view
 
-    a = write(s, 1, claims=[C], relations=[edge("ev:1", "local:c", "REFUTES", "observed")])
+    a = write(s, 1, claims=[C], relations=[edge("E1", "local:c", "REFUTES", "observed")])
     target = a.claims[0].ref + "@1"
-    write(s, 2, V, relations=[edge("ev:1", target, "REFUTES", "observed")])
+    write(s, 2, V, relations=[edge("E1", target, "REFUTES", "observed")])
     for i in range(3, 55):
         write(
             s,
             i,
             claims=[dict(C, statement=f"new {i}")],
-            relations=[edge("ev:2", target, "SUPPORTS", f"reason {i}")],
+            relations=[edge("E2", target, "SUPPORTS", f"reason {i}")],
         )
     view = cognition_view(s, lambda ref, _: M.get(ref))
     assert len(view["relations"]) == len(s.relations) == 54
@@ -260,5 +260,5 @@ def test_schema_and_ownership_rejection_is_atomic(s):
     with pytest.raises(ContractViolation):
         write(s, 2, claims=[C | {"version": 8}])
     with pytest.raises(ContractViolation):
-        write(s, 3, relations=[edge("ev:1", a.claims[0].ref + "@1") | {"producer": G.model_dump()}])
+        write(s, 3, relations=[edge("E1", a.claims[0].ref + "@1") | {"producer": G.model_dump()}])
     assert not s.relations and len(s.claims) == 1

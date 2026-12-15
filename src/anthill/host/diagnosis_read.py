@@ -5,26 +5,37 @@ from datetime import UTC, datetime
 from time import time
 from uuid import uuid4
 
-from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.evidence.interpreter import ObservationInterpreter
-from anthill.evidence.observations import InMemoryObservationStore
-from anthill.evidence.read_reuse import diagnosis_read_key, reusable_observation
-from anthill.evidence.references import ReferenceIssue, canonical_ref
+from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
+from anthill.contracts.references import ReferenceIssue, canonical_ref
+from anthill.evidence.anchors import substantive_text, verified_restore
+from anthill.evidence.coverage import range_gaps
+from anthill.evidence.observations import InMemoryObservationStore, ObservationRecord
+from anthill.evidence.pool import register_span
+from anthill.evidence.tools import OBSERVATION_READ_ACTIONS
 from anthill.host.budget import reservation_key
+from anthill.host.epochs import current_epochs
+from anthill.host.evidence_access import (
+    authorize_observation,
+    authorized_stdout,
+    delivered_archive_ranges,
+)
 from anthill.host.history import (
     delivered_requests,
     material_delivered,
+    raw_span_visible,
+    require_current_basis,
 )
 from anthill.host.native_tools import tool_failure
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.host.read_coordinator import commit_observation
 from anthill.host.report_authority import (
     VERIFIER,
     assigned_targets,
 )
 from anthill.host.resources import BudgetResource
-from anthill.host.history import require_current_basis
-from anthill.network.tools import CliReadProposal, DiagnosisReadProposal, admit_read, execute_read
+from anthill.network.raw_outputs import MAX_WINDOW_BYTES
+from anthill.network.read_reuse import reusable_observation
+from anthill.network.reads import READ_CLI
+from anthill.network.tools import CliReadProposal, DiagnosisReadProposal, admit_read, read_feedback
 from anthill.reasoning.graph import EpistemicState
 
 
@@ -100,8 +111,7 @@ def _associate(tx, case_id, actor, proposal, capability, binding):
 
 
 def prepare_read(tx, case_id, actor, proposal: CliReadProposal | DiagnosisReadProposal, *,
-                 read_gateway, read_access, resolve, read_seconds, snapshot, epochs,
-                 capabilities, reserve, cli_stdout):
+                 read_gateway, read_access, resolve, read_seconds, epochs, reserve, deliver_stdout):
     """Return the external operation and its transactional completion callback."""
     require_current_basis(tx, case_id, actor, topology=False)
     case = tx.get(case_id)
@@ -129,30 +139,24 @@ def prepare_read(tx, case_id, actor, proposal: CliReadProposal | DiagnosisReadPr
     if read_seconds is not None:
         seconds = min(seconds, read_seconds)
 
-    def reusable(current, feedback=None):
-        _, ledger, _, _, observations = snapshot(current, case_id)
-        return reusable_observation(
-            diagnosis_read_key(request, epochs), feedback, case_id=case_id, epochs=epochs,
-            observations=observations, ledger=ledger, evaluated_at=datetime.now(UTC),
-        )
+    def reusable(current):
+        task = current.get(case_id).task
+        rows = [row for row in current.observations(case_id) if authorize_observation(task, row)]
+        return reusable_observation(request, rows, epochs, datetime.now(UTC))
 
-    if not proposal.refresh_reason and (reused := reusable(tx)) is not None:
-        previous, _ = reused
-
+    if not proposal.refresh_reason and (previous := reusable(tx)) is not None:
         async def load():
             return previous
 
         def commit_reuse(fresh, value, error):
             if error or value is None:
                 return {"status": error}
-            if reusable(fresh, value) is None:
+            if reusable(fresh) != previous:
                 raise ContractViolation("READ_REUSE_INVALIDATED")
-            result = value.model_copy(update={
-                "request": request, "adapter_calls": 0, "physical_reads": 0, "reused": True,
-            }).model_dump(mode="json")
-            if not attribute(fresh, value.observation_id):
-                return {"observation_id": value.observation_id, "status": "READ_CONTEXT_CHANGED"}
-            return cli_stdout(fresh, case_id, actor, fresh.observation(case_id, value.observation_id), result)
+            if not attribute(fresh, previous.observation_id):
+                return {"observation_id": previous.observation_id, "status": "READ_CONTEXT_CHANGED"}
+            result = read_feedback(previous, request, reused=True).model_dump(mode="json")
+            return deliver_stdout(fresh, case_id, actor, previous, result)
 
         return load, commit_reuse
 
@@ -160,7 +164,7 @@ def prepare_read(tx, case_id, actor, proposal: CliReadProposal | DiagnosisReadPr
     reserve(tx, case_id, {BudgetResource.NETWORK_READ: 1}, reservation)
 
     async def run():
-        return await execute_read(gateway, request, ObservationInterpreter(capabilities), remaining_seconds=seconds)
+        return await gateway.read(request, timeout_seconds=seconds)
 
     def commit(fresh, value, error):
         if value is None:
@@ -168,11 +172,15 @@ def prepare_read(tx, case_id, actor, proposal: CliReadProposal | DiagnosisReadPr
                 return {"status": error, "usage_uncertain": True}
             count, observation = 0, None
         else:
-            feedback = value[0]
+            if not value.matches_request(request):
+                raise ContractViolation("OBSERVATION_REQUEST_MISMATCH")
+            feedback = read_feedback(value, request)
             count = feedback.physical_reads
             if count is None:
                 count = feedback.adapter_calls
             (observation,) = observations.all_for_case(case_id)
+            if observation != value:
+                raise ContractViolation("OBSERVATION_REQUEST_MISMATCH")
         revision, ledger = fresh.budget(case_id)
         ledger.commit(reservation, {BudgetResource.NETWORK_READ: count})
         fresh.replace_budget(case_id, ledger, expected_revision=revision)
@@ -184,12 +192,138 @@ def prepare_read(tx, case_id, actor, proposal: CliReadProposal | DiagnosisReadPr
             return {"status": "MODEL_CASE_CONTEXT_CHANGED"}
         if value is None or observation is None:
             return {"status": error or "READ_FAILED"}
-        feedback, result = value
-        commit_observation(fresh, observation, result)
+        observation = fresh.register_observation(observation)
         if error:
             return {"status": error}
-        result = feedback.model_dump(mode="json")
-        if not attribute(fresh, feedback.observation_id):
+        result = read_feedback(observation, request).model_dump(mode="json")
+        if not attribute(fresh, observation.observation_id):
             return {"observation_id": result["observation_id"], "status": "READ_CONTEXT_CHANGED"}
-        return cli_stdout(fresh, case_id, actor, observation, result)
+        return deliver_stdout(fresh, case_id, actor, observation, result)
     return run, commit
+
+
+def deliver_stdout(
+    tx,
+    case_id,
+    actor,
+    observation: ObservationRecord,
+    result: dict,
+    *,
+    allow_model_raw_output,
+    store,
+    epochs,
+    material,
+) -> dict:
+    """Publish an authorized first stdout window using the existing span contract."""
+    if observation.operation != READ_CLI and not observation.raw_output_refs:
+        return result
+    if cli_status := observation.payload.get("cli_status"):
+        result = {**result, "cli_status": cli_status}
+    if not allow_model_raw_output or store is None:
+        return result
+    result = {key: value for key, value in result.items() if key != "archived_stdout"}
+    case = tx.get(case_id)
+    oid = observation.observation_id
+    raw = next((item for item in observation.raw_output_refs if item.stream == "stdout"), None)
+
+    def unavailable(code):
+        return {**result, "raw_delivery": code}
+
+    if (
+        not authorized_stdout(case, observation)
+        or not observation.matches_epochs(epochs)
+        or not observation.matches_epochs(current_epochs(tx, case_id))
+        or raw is None
+    ):
+        return unavailable("ARCHIVE_SOURCE_UNAVAILABLE")
+    end = min(raw.captured_bytes, MAX_WINDOW_BYTES)
+    # Reuse verified prior windows without charging new raw bytes or rereading the archive.
+    for _, events in reversed(tx.history(case_id, actor)):
+        for event in reversed(events):
+            old = event.get("result")
+            if (
+                event["name"] not in OBSERVATION_READ_ACTIONS | {"read_cli"}
+                or not isinstance(old, dict)
+                or old.get("observation_id") != oid
+                or old.get("start_byte") != 0
+                or old.get("end_byte") != end
+                or not old.get("material_ref")
+            ):
+                continue
+            if "text" in old and verified_restore(tx, case_id, old, material) is not None:
+                visible = raw_span_visible(tx, case_id, actor, old["material_ref"])
+                fields = ("stream", "start_byte", "end_byte", "material_ref")
+                if not visible:
+                    fields += ("text", "_archive_digest", "_archive_stamp")
+                return {
+                    **result,
+                    **{key: old[key] for key in fields},
+                    "raw_delivery": "ALREADY_VISIBLE" if visible else "ATTACHED",
+                    "captured_bytes": raw.captured_bytes,
+                    "next_byte": end if end < raw.captured_bytes else None,
+                }
+    revision, budget = tx.budget(case_id)
+    prior = delivered_archive_ranges(tx, case_id, actor, oid, "stdout", raw.digest)
+    required = sum(b - a for a, b in range_gaps((0, end), prior))
+    if (
+        budget.available(BudgetResource.ARCHIVE_SCAN_BYTES) < raw.captured_bytes
+        or budget.available(BudgetResource.MODEL_RAW_BYTES) < required
+    ):
+        return unavailable("ARCHIVE_DELIVERY_BUDGET")
+    archive = store.raw_outputs(case_id)
+    scanned = 0
+
+    def account(count):
+        nonlocal scanned
+        scanned += count
+
+    lease = f"read-stdout:{actor}:{uuid4().hex}"
+    quotas = {BudgetResource.ARCHIVE_SCAN_BYTES: raw.captured_bytes}
+    if required:
+        quotas[BudgetResource.MODEL_RAW_BYTES] = required
+    budget.reserve(lease, quotas)
+    delivered = 0
+    try:
+        stamp = archive.archive_stamp(raw.digest, raw.captured_bytes)
+        data = archive.read_range(raw.digest, raw.captured_bytes, 0, end, account=account).data
+        if archive.archive_stamp(raw.digest, raw.captured_bytes) != stamp:
+            return unavailable("ARCHIVE_SOURCE_UNAVAILABLE")
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if end < raw.captured_bytes and exc.reason == "unexpected end of data":
+                data = data[: exc.start]
+                text = data.decode("utf-8")
+                end = len(data)
+            else:
+                return unavailable("ARCHIVE_INVALID_UTF8_RANGE")
+        if not substantive_text(text):
+            return unavailable("ARCHIVE_NO_SUBSTANTIVE_TEXT")
+        span = register_span(tx, case_id, oid, raw, 0, data)
+        if material(tx, case_id, span.span_id) != span.span_id:
+            return unavailable("ARCHIVE_SOURCE_UNAVAILABLE")
+        delivered = sum(b - a for a, b in range_gaps((0, end), prior))
+        return {
+            **result,
+            "text": text,
+            "stream": "stdout",
+            "start_byte": 0,
+            "end_byte": end,
+            "material_ref": span.span_id,
+            "_archive_digest": raw.digest,
+            "_archive_stamp": list(stamp),
+            "raw_delivery": "ATTACHED",
+            "captured_bytes": raw.captured_bytes,
+            "next_byte": end if end < raw.captured_bytes else None,
+        }
+    except DomainError:
+        return unavailable("ARCHIVE_DELIVERY_UNAVAILABLE")
+    finally:
+        budget.commit(
+            lease,
+            {
+                BudgetResource.ARCHIVE_SCAN_BYTES: scanned,
+                **({BudgetResource.MODEL_RAW_BYTES: delivered} if delivered else {}),
+            },
+        )
+        tx.replace_budget(case_id, budget, expected_revision=revision)

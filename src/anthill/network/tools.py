@@ -6,12 +6,8 @@ from pydantic import Field, JsonValue
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.evidence.errors import ObservationProcessingError
-from anthill.evidence.feedback import ReadFeedback
-from anthill.evidence.interpreter import InterpretationResult, ObservationInterpreter
-from anthill.evidence.status import EvidenceReadStatus
+from anthill.evidence.observations import ObservationRecord, ObservationStatus
 from anthill.network.errors import CliCommandDenied
-from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.reads import READ_CLI, ReadRequest, ReadScope
 from anthill.network.selectors import bind_unique_afi
 from anthill.reasoning.records import Text
@@ -122,32 +118,29 @@ def admit_read(case, request_id: str, proposal: CliReadProposal | DiagnosisReadP
     return request
 
 
-async def execute_read(
-    gateway: GatekeepingReadGateway, request: ReadRequest, interpreter: ObservationInterpreter,
-    *, remaining_seconds: float | None,
-) -> tuple[ReadFeedback, InterpretationResult]:
-    """Bind interpreted feedback and physical read counts to the admitted request."""
-    observation = await gateway.read(request, timeout_seconds=remaining_seconds)
-    try:
-        result = interpreter.interpret_result(request, observation)
-    except ObservationProcessingError:
-        result = InterpretationResult(
-            status=EvidenceReadStatus.ERROR, error_code="OBSERVATION_PROCESSING_ERROR",
-        )
-    adapter_calls = int(observation.executor is not None)
+class ReadFeedback(StrictModel):
+    """Execution feedback for one read, including cached observations."""
+
+    request: ReadRequest
+    observation_id: str
+    status: ObservationStatus
+    error_code: str | None = None
+    capture_scope: dict[str, str | None] | None = None
+    truncated: bool
+    adapter_calls: int = Field(ge=0, le=1)
+    physical_reads: int | None = Field(default=None, ge=0, le=1)
+    reused: bool = False
+
+
+def read_feedback(observation: ObservationRecord, request: ReadRequest, *, reused=False) -> ReadFeedback:
+    payload = observation.payload
+    command = payload.get("cli_status")
+    error = observation.error_code or observation.raw_archive_error or payload.get("query_warning")
+    if not error and command in {"COMMAND_ERROR", "EMPTY_OUTPUT"}:
+        error = command
     return ReadFeedback(
-        request=request,
-        observation_id=observation.observation_id,
-        status=observation.status,
-        truncated=observation.truncated,
-        evidence_status=result.status,
-        coverage=result.coverage,
-        evidence_refs=tuple(row.evidence_id for row in result.records),
-        error_code=result.error_code,
-        capture_scope=observation.payload.get("capture_scope"),
-        adapter_calls=adapter_calls,
-        physical_reads=(
-            int(observation.query_dispatched)
-            if observation.query_dispatched is not None else None if adapter_calls else 0
-        ),
-    ), result
+        request=request, observation_id=observation.observation_id, status=observation.status,
+        truncated=observation.truncated, error_code=error, capture_scope=payload.get("capture_scope"),
+        adapter_calls=int(not reused and observation.executor is not None), reused=reused,
+        physical_reads=0 if reused else observation.query_dispatched,
+    )

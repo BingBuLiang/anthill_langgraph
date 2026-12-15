@@ -10,49 +10,36 @@ from anthill.host.policy import HostPolicy
 from anthill.host.resources import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.knowledge.skills import SkillRegistry
-from anthill.network.environment import LabEnvironment
+from types import SimpleNamespace
+from test_runtime_evaluation import OfflineEnvironment
+from anthill.network.gateway import GatekeepingReadGateway
+from anthill.network.cli_policy import DEFAULT_CLI_SAFETY_POLICY
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
+from datetime import UTC, datetime
 from anthill.network.reads import READ_CLI
 
-LAB = "sdo-p2-e2e"
-ENDPOINT = "unix:///var/run/docker.sock"
-CONTAINER_ID = "e" * 64
 OSPF_EXSTART_OUTPUT = json.dumps(
     {"neighbors": {"10.0.0.2": [{"nbrState": "ExStart/-", "ifaceName": "eth0"}]}}
 )
 
 
-def _fake_frr_docker(tmp_path: Path) -> Path:
-    script = tmp_path / "fake_docker_p2.py"
-    script.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, sys\n"
-        f"OUT = {OSPF_EXSTART_OUTPUT!r}\n"
-        "args = sys.argv[1:]\n"
-        "if '--host' in args:\n"
-        "    idx = args.index('--host')\n"
-        "    args = args[idx+2:]\n"
-        "cmd = args[0]\n"
-        "if cmd == 'info':\n"
-        "    print(json.dumps('eng-p2'))\n"
-        "    sys.exit(0)\n"
-        "if cmd == 'ps':\n"
-        f"    for n in ['ce', 'isp']:\n"
-        f"        print(json.dumps([f'clab-{LAB}-' + n, {LAB!r}, n]))\n"
-        "    sys.exit(0)\n"
-        "if cmd == 'inspect':\n"
-        "    cname = args[-1]\n"
-        "    node = cname.split('-')[-1]\n"
-        f"    print(json.dumps([{CONTAINER_ID!r}, '/' + cname, "
-        f"'frrouting/frr:8.4', 'running', {LAB!r}, node]))\n"
-        "    sys.exit(0)\n"
-        "if cmd == 'exec':\n"
-        "    sys.stdout.write(OUT)\n"
-        "    sys.exit(0)\n"
-        "sys.exit(1)\n",
-        encoding="utf-8",
-    )
-    script.chmod(0o755)
-    return script
+class OfflineOspf(OfflineEnvironment):
+    topology = SimpleNamespace(lab_name="offline",devices=frozenset({"CE","ISP"}),device_capabilities={})
+
+    def with_raw_outputs(self,outputs):
+        self.outputs = outputs
+        return self
+
+    def gateway(self,**kwargs):
+        return GatekeepingReadGateway(self,cli_policy=DEFAULT_CLI_SAFETY_POLICY,device_platforms={"CE":"frr"},**kwargs)
+
+    async def read(self,request):
+        data = OSPF_EXSTART_OUTPUT.encode()
+        raw = RawOutputRef(stream="stdout",digest=self.outputs.put(data),captured_bytes=len(data),capture_complete=True)
+        return ObservationRecord(case_id=request.case_id,request_id=request.request_id,observation_id="fixture",
+            device=request.device,operation=request.operation,request=request,status="SUCCEEDED",query_dispatched=True,
+            collected_at=datetime.now(UTC),raw_archive_status="AVAILABLE",raw_output_refs=(raw,),
+            payload={"config_epoch":"cfg","state_epoch":"state","executed_command":request.args["command"],"cli_status":"OUTPUT_PRESENT"})
 
 
 async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path, monkeypatch):
@@ -60,12 +47,7 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
     submitted = []
     saved = {}
     store = SQLiteDomainStore(tmp_path / "case.db")
-    environment = LabEnvironment(
-        lab_name=LAB,
-        docker_endpoint=ENDPOINT,
-        engine_id="eng-p2",
-        docker_cli=str(_fake_frr_docker(tmp_path)),
-    )
+    environment = OfflineOspf()
 
     def respond(ctx):
         nonlocal turn
@@ -105,7 +87,7 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
             ]
         if turn == 5:
             assert feedback[0]["result"]["physical_reads"] == 1
-            assert saved["skill"] not in ctx["workbench"]["material_refs"]
+            assert saved["skill"] not in ctx["projection"]["material_refs"]
             return [
                 (
                     "record_hypotheses",
@@ -158,10 +140,10 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
         ]
         assert [e["result"]["skill_id"] for e in loads] == ["diagnostic.ospf"] * 2
         [observation] = tx.observations(CASE)
-        [evidence] = tx.evidence(CASE)
+        [evidence] = tx.spans(CASE)
         assert observation.operation == READ_CLI
         assert evidence.observation_id == observation.observation_id
-        assert evidence.fact["kind"] == "raw_cli"
+        assert evidence.span_id == "E1"
         assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1
 
 

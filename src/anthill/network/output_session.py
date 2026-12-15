@@ -6,13 +6,12 @@ from time import monotonic
 
 from pydantic import ValidationError
 
-from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.evidence.observations import ObservationRecord, ObservationStatus
 from anthill.network.errors import UnsupportedCapability
-from anthill.network.reads import ReadRequest
-from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
+from anthill.network.reads import ReadRequest
 
 
 class OutputSession(GatekeepingReadGateway):

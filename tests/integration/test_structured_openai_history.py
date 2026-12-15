@@ -33,7 +33,7 @@ async def test_archived_stop_replays_as_text_and_allows_result_and_finish(tmp_pa
             return []  # The captured SDK choice replaces this response.
         if len(wires) == 2:
             return [ABSTAIN]
-        return [finish(context["workbench"]["feedback"])]
+        return [finish(context["projection"]["feedback"])]
 
     def replay_stop(context, payload):
         if len(wires) == 1:
@@ -46,7 +46,7 @@ async def test_archived_stop_replays_as_text_and_allows_result_and_finish(tmp_pa
     for wire in (continued, final):
         history = wire["messages"][1:-1]
         assert history[0] == STOP_CHOICE["message"]
-        assert "native_history" not in loads(wire["messages"][-1]["content"])["workbench"]
+        assert "native_history" not in loads(wire["messages"][-1]["content"])["projection"]
     call, tool = final["messages"][-3:-1]
     assert call["tool_calls"][0]["function"]["name"] == "save_diagnosis"
     assert tool["role"] == "tool" and tool["tool_call_id"] == call["tool_calls"][0]["id"]
@@ -65,7 +65,7 @@ async def test_omission_only_changes_the_wire_copy_and_token_count_input(monkeyp
         {"role": "tool", "tool_call_id": "a", "content": "first"},
         {"role": "tool", "tool_call_id": "b", "content": "second"},
     ]
-    context = {"instance_handle": "reader", "workbench": {"native_history": history}}
+    context = {"instance_handle": "reader", "projection": {"native_history": history}}
     original = deepcopy(context)
     counted, validated, sent = [], [], []
 
@@ -106,7 +106,7 @@ async def test_invalid_history_fails_before_dispatch(monkeypatch, message):
     trace = Trace()
     model, definition = assemble(trace)
     with pytest.raises(ModelCallFailed, match="INVALID_NATIVE_HISTORY") as failure:
-        await model.invoke(definition, {"workbench": {"native_history": [message]}}, WAIT, 500)
+        await model.invoke(definition, {"projection": {"native_history": [message]}}, WAIT, 500)
     assert failure.value.stage == "BEFORE_DISPATCH"
     assert not trace.events
 
@@ -121,7 +121,7 @@ async def test_sdk_cannot_reinsert_empty_calls_before_authority_check(monkeypatc
         pytest.fail("altered history reached the transport")
 
     install_transport(monkeypatch, reject, alter=alter)
-    context = {"instance_handle": "reader", "workbench": {"native_history": [deepcopy(REPLAY)]}}
+    context = {"instance_handle": "reader", "projection": {"native_history": [deepcopy(REPLAY)]}}
     validated = []
     model, definition = assemble(Trace(), validate_input=validated.append)
     with pytest.raises(ModelCallFailed, match="SDK_WIRE_CONTENT_CHANGED"):

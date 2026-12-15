@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
 from fcntl import LOCK_EX, LOCK_NB, flock
 from hashlib import sha256
 from json import dumps, loads
@@ -23,25 +22,22 @@ from time import monotonic, sleep
 
 from pydantic import JsonValue, TypeAdapter
 
-from anthill.case.records import CaseRecord
-from anthill.host.resources import BudgetResource
-from anthill.case.records import CaseStatus
+from anthill.case.records import CaseRecord, CaseStatus
 from anthill.case.result_contract import DiagnosisDecision
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.records import EvidenceRecord
-from anthill.evidence.excerpts import EvidenceSpan
-from anthill.evidence.observation_records import ObservationRecord, OutputStream, RawOutputRef
-from anthill.evidence.ledger import EvidenceInvalidation
+from anthill.evidence.anchors import RawOutputWindow
+from anthill.evidence.observations import ObservationRecord, OutputStream, RawOutputRef
+from anthill.evidence.pool import EvidenceSpan
+from anthill.evidence.search import RawSearchPage
 from anthill.host.budget import BudgetLedger
 from anthill.host.permissions import authorize_raw_stream
+from anthill.host.resources import BudgetResource
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA, SCHEMA_VERSION
 from anthill.network.inventory import AttestedInventory
 from anthill.network.raw_outputs import (
     MAX_WINDOW_BYTES,
     RawOutputError,
     RawOutputStore,
-    RawOutputWindow,
-    RawSearchPage,
 )
 from anthill.topology.pool import Edge, Node, TopologyPool, canonical
 
@@ -262,7 +258,7 @@ class DomainTransaction:
         if (result.action_identity != identity or not result.action_digest
                 or self.instances(case_id)[actor]["turn"] != identity[0]):
             raise ContractViolation("DECISION_AUDIT_MISMATCH")
-        versions = {item.evidence_id: item.version for item in self.evidence(case_id)}
+        versions = self.span_versions(case_id)
         if any(versions.get(ref) != version for ref, version in result.evidence_versions.items()):
             raise ContractViolation("DECISION_EVIDENCE_CHANGED")
         completed = current.advance(expected_status, result=result)
@@ -281,32 +277,38 @@ class DomainTransaction:
         )
         _check_cas(result.rowcount, "CASE", case.case_id)
 
-    def material_index(self, case_id: str) -> dict[str, str]:
-        return {f'E{row["ordinal"]}': row["material_ref"] for row in self._db.execute(
-            "SELECT ordinal, material_ref FROM material_names WHERE case_id = ?", (case_id,),
-        )}
+    def register_observation(self, record: ObservationRecord) -> ObservationRecord:
+        """Keep the adapter identity for retry detection. Never recycle case-local IDs."""
+        case_id = record.case_id
+        acquisition = record.observation_id
+        old = self._db.execute(
+            "SELECT payload FROM observations WHERE case_id=? AND json_extract(payload,'$.acquisition_id')=?",
+            (case_id, acquisition),
+        ).fetchone()
+        if old:
+            prior = ObservationRecord.model_validate_json(old["payload"])
+            if prior != record.model_copy(update={
+                "acquisition_id": acquisition, "observation_id": prior.observation_id,
+            }):
+                raise ContractViolation("OBSERVATION_ID_CONFLICT")
+            return prior
+        number = self._db.execute(
+            "SELECT coalesce(max(CAST(substr(observation_id,2) AS INTEGER)),0)+1 FROM observations WHERE case_id=?", (case_id,),
+        ).fetchone()[0]
+        stored = record.model_copy(update={"acquisition_id": acquisition, "observation_id": f"O{number}"})
+        self.append_observation(stored)
+        return stored
 
-    def material_names(self, case_id: str, refs: list[str]) -> dict[str, str]:
-        """Allocate immutable presentation names in the caller's immediate transaction."""
-        names = {ref: name for name, ref in self.material_index(case_id).items()}
-        ordinal = max((int(name[1:]) for name in names.values()), default=0)
-        for ref in refs:
-            if ref not in names:
-                ordinal += 1
-                self._db.execute("INSERT INTO material_names VALUES (?, ?, ?)", (case_id, ordinal, ref))
-                names[ref] = f"E{ordinal}"
-        return names
+    def next_span_id(self, case_id: str) -> str:
+        # Rows are append-only and BEGIN IMMEDIATE serializes writers.
+        number = self._db.execute(
+            "SELECT coalesce(max(CAST(substr(span_id,2) AS INTEGER)),0)+1 FROM evidence_spans WHERE case_id=?", (case_id,),
+        ).fetchone()[0]
+        return f"E{number}"
 
-    def material_watermarks(self, case_id: str) -> tuple[int, ...]:
-        """Identify appends to the existing immutable material and invalidation tables."""
-        return tuple(self._db.execute(
-            """SELECT
-                 (SELECT coalesce(max(rowid), 0) FROM observations WHERE case_id = :case),
-                 (SELECT coalesce(max(rowid), 0) FROM evidence WHERE case_id = :case),
-                 (SELECT coalesce(max(rowid), 0) FROM evidence_invalidations WHERE case_id = :case),
-                 (SELECT coalesce(max(rowid), 0) FROM evidence_spans WHERE case_id = :case)""",
-            {"case": case_id},
-        ).fetchone())
+    def span_versions(self, case_id: str) -> dict:
+        versions = {row.observation_id: row.version for row in self.observations(case_id)}
+        return {s.span_id: versions[s.observation_id] for s in self.spans(case_id, limit=-1)}
 
     def observations(self, case_id: str) -> tuple[ObservationRecord, ...]:
         rows = self._db.execute(
@@ -322,7 +324,7 @@ class DomainTransaction:
         return ObservationRecord.model_validate_json(row["payload"]) if row else None
 
     def span(
-        self, case_id: str, span_id: str, *, include_delivered: bool = False,
+        self, case_id: str, span_id: str,
     ) -> EvidenceSpan | None:
         row = self._db.execute(
             "SELECT payload FROM evidence_spans WHERE case_id = ? AND span_id = ?",
@@ -330,26 +332,14 @@ class DomainTransaction:
         ).fetchone()
         if row is not None:
             return EvidenceSpan.model_validate_json(row["payload"])
-        if not include_delivered:
-            return None
-        delivery = self._db.execute(
-            """SELECT json_extract(payload, '$.payload') AS content
-            FROM diagnosis_events
-            WHERE case_id = ?
-              AND json_extract(payload, '$.kind') = 'evidence_window_delivered'
-              AND json_extract(payload, '$.payload.evidence_ref') = ?
-            ORDER BY sequence DESC LIMIT 1""",
-            (case_id, span_id),
-        ).fetchone()
-        if delivery is None:
-            return None
-        entry = loads(delivery["content"])
-        return EvidenceSpan(
-            span_id=span_id, observation_id=entry["observation_id"], stream=entry["stream"],
-            start_byte=entry["start_byte"], end_byte=entry["end_byte"],
-            blob_digest=entry["blob_digest"], slice_digest=entry["slice_digest"],
-            retained_by=entry["actor"], receipt_id=entry["receipt_id"],
+        return None
+
+    def observation_spans(self, case_id: str, observation_id: str) -> tuple[EvidenceSpan, ...]:
+        rows = self._db.execute(
+            "SELECT payload FROM evidence_spans WHERE case_id = ? AND observation_id = ?",
+            (case_id, observation_id),
         )
+        return tuple(EvidenceSpan.model_validate_json(row["payload"]) for row in rows)
 
     def spans(self, case_id: str, *, limit: int = 12) -> tuple[EvidenceSpan, ...]:
         rows = self._db.execute(
@@ -363,15 +353,10 @@ class DomainTransaction:
             raise ContractViolation("SPAN_RETENTION_LIMIT")
         existing = self.span(case_id, span.span_id)
         if existing is not None:
-            provenance = {"retained_by", "receipt_id"}
-            if existing.model_dump(exclude=provenance) != span.model_dump(exclude=provenance):
-                raise ContractViolation(f"conflicting span ID: {span.span_id}")
+            if existing != span:
+                raise ContractViolation("SPAN_CONTENT_CONFLICT")
             return existing, False
-        rows = self._db.execute(
-            "SELECT payload FROM evidence_spans WHERE case_id = ? AND observation_id = ?",
-            (case_id, span.observation_id),
-        )
-        prior = [EvidenceSpan.model_validate_json(row["payload"]) for row in rows]
+        prior = self.observation_spans(case_id, span.observation_id)
         if len(prior) >= 8 or (
             sum(row.end_byte - row.start_byte for row in prior)
             + span.end_byte - span.start_byte > 8 * MAX_WINDOW_BYTES
@@ -431,71 +416,6 @@ class DomainTransaction:
                     f"observation {record.observation_id} declares archived stream "
                     f"{ref.stream!r} but archive is not available: {exc}"
                 ) from exc
-
-    def evidence(
-        self, case_id: str, *, include_invalid: bool = False
-    ) -> tuple[EvidenceRecord, ...]:
-        rows = self._db.execute(
-            """SELECT e.payload FROM evidence e WHERE e.case_id = ? AND
-               (? OR NOT EXISTS (
-                   SELECT 1 FROM evidence_invalidations i
-                   WHERE i.case_id = e.case_id AND i.evidence_id = e.evidence_id
-               )) ORDER BY e.rowid""",
-            (case_id, include_invalid),
-        )
-        return tuple(EvidenceRecord.model_validate_json(row["payload"]) for row in rows)
-
-    def append_evidence(self, record: EvidenceRecord) -> None:
-        self._db.execute(
-            "INSERT INTO evidence VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
-            (record.case_id, record.evidence_id, record.observation_id, record.model_dump_json()),
-        )
-        row = self._one(
-            "SELECT payload FROM evidence WHERE case_id = ? AND evidence_id = ?",
-            record.case_id,
-            record.evidence_id,
-        )
-        if EvidenceRecord.model_validate_json(row["payload"]) != record:
-            raise ContractViolation(f"conflicting evidence ID: {record.evidence_id}")
-
-    def mark_evidence_invalid(
-        self, case_id: str, evidence_id: str, reason: str
-    ) -> EvidenceInvalidation:
-        self._one(
-            "SELECT 1 FROM evidence WHERE case_id = ? AND evidence_id = ?", case_id, evidence_id
-        )
-        event = EvidenceInvalidation(
-            evidence_id=evidence_id, reason=reason, recorded_at=datetime.now(UTC)
-        )
-        self.append_invalidation(case_id, event)
-        return event
-
-    def append_invalidation(self, case_id: str, event: EvidenceInvalidation) -> None:
-        payload = event.model_dump_json()
-        self._db.execute(
-            """INSERT INTO evidence_invalidations SELECT ?, ?, ?
-               WHERE NOT EXISTS (
-                   SELECT 1 FROM evidence_invalidations
-                   WHERE case_id = ? AND evidence_id = ? AND payload = ?
-               )""",
-            (case_id, event.evidence_id, payload, case_id, event.evidence_id, payload),
-        )
-
-    def invalidations(self, case_id: str, evidence_id: str) -> tuple[EvidenceInvalidation, ...]:
-        rows = self._db.execute(
-            """SELECT payload FROM evidence_invalidations
-               WHERE case_id = ? AND evidence_id = ? ORDER BY rowid""",
-            (case_id, evidence_id),
-        )
-        return tuple(EvidenceInvalidation.model_validate_json(row["payload"]) for row in rows)
-
-    def case_invalidations(self, case_id: str) -> tuple[EvidenceInvalidation, ...]:
-        rows = self._db.execute(
-            "SELECT payload FROM evidence_invalidations WHERE case_id = ? ORDER BY rowid",
-            (case_id,),
-        )
-        return tuple(EvidenceInvalidation.model_validate_json(row["payload"]) for row in rows)
-
 
     def append_diagnosis_event(
         self, case_id: str, sequence: int, event: dict[str, JsonValue]

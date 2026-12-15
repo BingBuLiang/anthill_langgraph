@@ -1,23 +1,21 @@
 """Positive local topology facts from a bounded, already admitted VRP stdout."""
+import re
 from collections.abc import Iterator, Sequence
 from hashlib import sha256
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_interface
 from itertools import pairwise
-import re
 from typing import Literal
 
 from pydantic import JsonValue, ValidationError
 
 from anthill.contracts.base import StrictModel
-from anthill.network.object_ref import ObjectRef
-from anthill.evidence.status import EvidenceOrigin
-from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.records import EvidenceRecord
-from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
-from anthill.network.reads import READ_CLI
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.network.capabilities import VrrpInstanceEntry
+from anthill.network.object_ref import ObjectRef
 from anthill.network.objects import validate_object
+from anthill.network.read_types import ObjectType
+from anthill.network.reads import READ_CLI
 
 PLATFORM = "huawei-vrp-ctbench"
 FACT = "vrp_cli_topology"
@@ -227,7 +225,6 @@ def vrp_stdout(observation: ObservationRecord) -> RawOutputRef | None:
         or observation.operation != READ_CLI or observation.payload.get("platform") != PLATFORM
         or observation.payload.get("executed_command") != request.args.get("command")
         or observation.status != "SUCCEEDED" or observation.truncated
-        or observation.normalization_status != "READY"
         or observation.raw_archive_status != "AVAILABLE"
     ):
         return None
@@ -262,28 +259,8 @@ def vrp_facts(observation: ObservationRecord) -> dict[str, VrpFact]:
             not fact.configured and fact.object.identity.get("device") == observation.device
             and fact.ranges and all(0 <= start < end <= raw.captured_bytes for start, end in fact.ranges)
         ):
-            facts[f"ev:{observation.observation_id}:vrp:{vrp_fact_digest(fact)}"] = fact
+            facts[vrp_fact_digest(fact)] = fact
     return facts
-
-
-def vrp_evidence_fact(
-    evidence: EvidenceRecord, observation: ObservationRecord, facts: dict[str, VrpFact],
-) -> VrpFact | None:
-    fact = facts.get(evidence.evidence_id)
-    if (
-        fact is None or evidence.case_id != observation.case_id
-        or evidence.observation_id != observation.observation_id or evidence.capability != READ_CLI
-        or evidence.parser_version != PARSER_VERSION or evidence.semantic_model_version != SEMANTIC_VERSION
-        or evidence.fact.get("kind") != FACT
-        or evidence.origin != EvidenceOrigin.OBSERVED_STATE
-    ):
-        return None
-    raw = vrp_stdout(observation)
-    if raw and evidence.fact == {
-        **fact.model_dump(mode="json"), "kind": FACT, "stdout_digest": raw.digest,
-    }:
-        return fact
-    return None
 
 
 def scoped_vrrp_runtime(

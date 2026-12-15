@@ -7,7 +7,7 @@ from ipaddress import ip_address
 from typing import TYPE_CHECKING
 
 from anthill.case.records import OutputSpec
-from anthill.evidence.references import ReferenceIssue
+from anthill.contracts.references import ReferenceIssue
 
 if TYPE_CHECKING:
     from anthill.case.result_contract import FaultLocation, TaskOutputSelection

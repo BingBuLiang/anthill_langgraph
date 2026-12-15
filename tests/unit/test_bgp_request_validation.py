@@ -1,11 +1,11 @@
 import pytest
 
-from anthill.evidence.epochs import ContextEpochs
+from anthill.host.epochs import ContextEpochs
 from anthill.contracts.errors import ContractViolation
 from anthill.network.reads import ReadRequest, ReadScope
 from anthill.network.capabilities import (
     READ_BGP_ROUTE,
-    containerlab_capabilities,
+    frr_capabilities,
 )
 
 _CASE = "case:pack"
@@ -23,7 +23,7 @@ _EPOCHS = ContextEpochs(config_epoch="config:2", state_epoch="state:2")
 def test_bgp_request_validation_rejects_illegal_view_combinations(
     table, peer, semantics, valid
 ) -> None:
-    capability = containerlab_capabilities().get(READ_BGP_ROUTE)
+    capability = frr_capabilities().get(READ_BGP_ROUTE)
     args = {"prefix": "192.0.2.0/24", "semantics": semantics}
     if peer is not None:
         args["peer"] = peer

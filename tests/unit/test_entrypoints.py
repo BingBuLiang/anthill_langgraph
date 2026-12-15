@@ -1,8 +1,4 @@
-r"""入口层单元测试：不需要 Docker、不需要模型、不需要 LangGraph 运行。
-
-覆盖：`doctor`、预览模式、输入校验、设备去重、提案文件解析，以及
-``--execute`` 在配置缺失时的显式失败。
-"""
+"""Offline scenario preview and input validation."""
 
 from __future__ import annotations
 
@@ -11,17 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from anthill.entrypoints.bootstrap import build_application
 from anthill.entrypoints.cli import main
-from anthill.network.containerlab import LabConfigurationError
-
-_ENV_KEYS = (
-    "ANTHILL_NETWORK_MODE",
-    "ANTHILL_CONTAINERLAB_NAME",
-    "ANTHILL_DOCKER_ENDPOINT",
-    "ANTHILL_DOCKER_ENGINE_ID",
-    "ANTHILL_DOCKER_CLI",
-)
 
 
 def scenario_file(tmp_path: Path, **task) -> Path:
@@ -44,11 +30,11 @@ def test_doctor_reports_python_and_packages(capsys) -> None:
 
 def test_pipeline_options_run_without_subcommand(tmp_path, capsys, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("ANTHILL_DIAGNOSE", raising=False)
-    (tmp_path / ".env").write_text("ANTHILL_DIAGNOSE=false\n")
     scenario = scenario_file(tmp_path, question="Destination unreachable")
-    assert main(["--execute", "--live-agents", "--input", str(scenario)]) == 0
-    assert "diagnosis is disabled" in capsys.readouterr().out
+    assert main(["--input",str(scenario)]) == 0
+    assert json.loads(capsys.readouterr().out)["mode"] == "PREVIEW_ONLY"
+    with pytest.raises(SystemExit):
+        main(["--input",str(scenario),"--execute"])
 
 
 def test_preview_prints_command_without_lab(tmp_path, capsys, monkeypatch) -> None:
@@ -112,28 +98,3 @@ def test_retired_plan_flag_is_rejected_before_database_open(tmp_path):
         ])
     assert rejected.value.code == 2
     assert not state_db.exists()
-
-
-def test_bootstrap_requires_deployed_lab_configuration(tmp_path, monkeypatch) -> None:
-    for key in _ENV_KEYS:
-        monkeypatch.delenv(key, raising=False)
-    missing = tmp_path / "missing.env"
-
-    with pytest.raises(LabConfigurationError, match="missing"):
-        build_application(dotenv_path=missing)
-
-
-def test_bootstrap_builds_application_from_dotenv(tmp_path, monkeypatch) -> None:
-    for key in _ENV_KEYS:
-        monkeypatch.delenv(key, raising=False)
-    path = tmp_path / ".env"
-    path.write_text(
-        "ANTHILL_NETWORK_MODE=containerlab\n"
-        "ANTHILL_CONTAINERLAB_NAME=ebgp-evidence-p0\n"
-        "ANTHILL_DOCKER_ENDPOINT=unix:///Users/someone/.colima/default/docker.sock\n",
-        encoding="utf-8",
-    )
-
-    app = build_application(dotenv_path=path)
-
-    assert hasattr(app, "start")

@@ -2,24 +2,21 @@
 
 from collections import Counter
 from datetime import UTC, datetime
-from types import SimpleNamespace
 
 from anthill.host.resources import BudgetResource
 from anthill.case.records import CaseStatus
 from anthill.network.reads import ReadRequest
-from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
-from anthill.evidence.interpreter import ObservationInterpreter
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.frr import READ_LLDP_NEIGHBORS
 
-from test_runtime_evaluation import CASE, GDA, WAIT, OfflineEnvironment, diagnose
+from test_runtime_evaluation import CASE, GDA, WAIT, diagnose
 
 SCOPING = "diagnosis.scoping"
 EPOCHS = {"config_epoch": "fixture:config", "state_epoch": "fixture:state"}
 RAW = b"Folder A is closed. This capture does not establish the incident cause.\n"
-OBS = "obs:fixture"
+OBS = "O1"
 
 
 def store_capture(store):
@@ -29,7 +26,6 @@ def store_capture(store):
         observation_id=OBS, request_id=request.request_id, case_id=CASE, device=request.device,
         operation=request.operation, request=request, collected_at=datetime.now(UTC),
         status="SUCCEEDED", raw_archive_status="AVAILABLE", payload=EPOCHS,
-        normalization_status="NOT_ATTEMPTED",
         raw_output_refs=(RawOutputRef(
             stream="stdout", digest=store.raw_outputs(CASE).put(RAW),
             captured_bytes=len(RAW), capture_complete=True,
@@ -37,9 +33,10 @@ def store_capture(store):
     )
     with store.transaction() as tx:
         tx.append_observation(record)
-        for row in ObservationInterpreter(CapabilityRegistry(())).interpret(request, record):
-            tx.append_evidence(row)
 
+
+from types import SimpleNamespace
+from test_runtime_evaluation import OfflineEnvironment
 
 class CapturesEnvironment(OfflineEnvironment):
     snapshot = SimpleNamespace(**EPOCHS)
@@ -54,29 +51,27 @@ async def test_scoping_restore_remains_private_after_followup_and_handoff(tmp_pa
         role = context["capability"]
         turns[role] += 1
         n = turns[role]
-        workbench = context["workbench"]
+        projection = context["projection"]
         if role == SCOPING:
             if n == 1:
                 store_capture(store)
                 refs["producer"] = context["instance_handle"]
                 return [("read_observation", {"observation": OBS})]
             if n == 2:
-                [action] = workbench["feedback"]
+                [action] = projection["feedback"]
                 refs["span"] = action["result"]["material_ref"]
-                assert any(window["text"] == RAW.decode()
-                           for window in workbench["evidence_working_set"])
+                assert action["result"]["text"] == RAW.decode()
                 return [("query_topology", {})]
             assert n == 3
-            assert any(window["text"] == RAW.decode() and window["evidence_ref"] == refs["span"]
-                       for window in workbench["evidence_working_set"])
+            assert refs["span"] in str(projection["evidence_index"])
             return [("handoff", {
                 "receiver": GDA, "content": "One local capture is available.",
                 "references": [refs["span"]],
             }), WAIT]
 
         assert role == GDA
-        assert RAW.decode().strip() not in str(workbench)
-        assert not workbench.get("evidence_working_set")
+        assert RAW.decode().strip() not in str(projection)
+
         if n == 1:
             [event] = context["events"]
             assert event["message"]["primitive"] == "HANDOFF"
@@ -85,9 +80,10 @@ async def test_scoping_restore_remains_private_after_followup_and_handoff(tmp_pa
         return [WAIT]
 
     menus = []
+    submitted = []
     result, _ = await diagnose(
         store, monkeypatch, respond, root=SCOPING, environment=CapturesEnvironment(),
-        allow_model_raw_output=True, menus=menus,
+        allow_model_raw_output=True, menus=menus,submitted=submitted,
         host_policy=HostPolicy(readable_devices=frozenset({"EXAMPLE"}),
                                allowed_operations=frozenset({READ_LLDP_NEIGHBORS})),
     )
@@ -95,7 +91,8 @@ async def test_scoping_restore_remains_private_after_followup_and_handoff(tmp_pa
     assert all({"read_observation", "query_topology", "handoff"} <= menu for menu in menus[:3])
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 1
-        assert tx.span(CASE, refs["span"]).retained_by == refs["producer"]
+        from anthill.host.history import delivery_receipt
+        assert delivery_receipt(tx, CASE, refs["producer"],refs["span"])
         ledger = tx.budget(CASE)[1]
         assert ledger.used[BudgetResource.MODEL_RAW_BYTES] == len(RAW)
         assert ledger.used[BudgetResource.EVIDENCE_ACCESS] >= 2

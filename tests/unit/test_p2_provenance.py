@@ -3,7 +3,7 @@ r"""P2-2：观测来源（Provenance 发起者/操作者）由可信网关绑定
 **为什么不能拿 Agent 填的值当来源**
 
 `ReadRequest.initiator` 是请求方（规划器/L4）的自我声明，**不可信**。真正会落档
-`ObservationRecord.initiator` / `EvidenceRecord.initiator` 的是**可信网关在其构造点
+`ObservationRecord.initiator` 的是**可信网关在其构造点
 绑定**的 Host/Runtime 身份；`executor` 是实际执行回显的适配器身份。网关归档前会
 覆盖请求或适配器携带的任何同名值，因此智能体无法伪造“是谁发起的读”。
 
@@ -22,16 +22,12 @@ import pytest
 
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.evidence.status import (
-    CoverageCompleteness,
-    NegativeProofStatus,
-    ObservationStatus,
-)
 from anthill.network.reads import ReadRequest, ReadScope
-from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.evidence.observation_records import ObservationRecord
+from anthill.evidence.observations import ObservationRecord
 from anthill.network.adapters.fake import FakeReadGateway
+from anthill.network.capabilities import DomainClosure, CoverageCompleteness
+from anthill.evidence.observations import ObservationStatus
 from anthill.network.capabilities import (
     READ_BGP_ROUTE,
     BgpRouteCapability,
@@ -92,7 +88,7 @@ class _ForgingAdapter:
 class _NamedAdapter(_ForgingAdapter):
     @property
     def identity(self) -> str:
-        return "containerlab:test-lab"
+        return "fixture:network"
 
 
 def _registry() -> CapabilityRegistry:
@@ -101,7 +97,7 @@ def _registry() -> CapabilityRegistry:
             BgpRouteCapability(
                 parser_version="fake-1",
                 semantic_model_version="bgp-1",
-                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+                negative_proof=DomainClosure.CLOSED_WORLD,
             )
         ]
     )
@@ -148,7 +144,7 @@ async def test_gateway_binds_executor_from_adapter_identity() -> None:
     observation = await gateway.read(route_request())
 
     assert observation.initiator == "host:unit"
-    assert observation.executor == "containerlab:test-lab"
+    assert observation.executor == "fixture:network"
 
 
 async def test_unknown_initiator_is_marked_none_not_guessed() -> None:
@@ -178,22 +174,17 @@ async def test_failure_observations_also_get_trusted_provenance() -> None:
 
 
 @pytest.mark.parametrize("initiator", ("host:discovery", "diagnosis.general", "host:verifier"))
-async def test_interpreter_propagates_provenance_into_evidence(initiator: str) -> None:
-    """`EvidenceRecord` 不发明来源，而是原样继承来源观测里已绑定的可信值。"""
+async def test_parser_does_not_replace_gateway_provenance(initiator: str) -> None:
+    """解析不覆盖网关绑定的来源。"""
     adapter = FakeReadGateway({("CE", READ_BGP_ROUTE): route_payload(present=True)})
     gateway = _gateway(adapter, initiator=initiator)
 
     observation = await gateway.read(route_request())
-    (record,) = ObservationInterpreter(_registry()).interpret_result(
-        route_request(), observation
-    ).records
-
-    assert record.initiator == initiator
-    assert record.fact["present"] is True
-    assert record.coverage.completeness.value == "COMPLETE"
-    assert record.executor == "FakeReadGateway"
-    # 同一次观测派生的多条证据共享同一来源（1:1 时至少继承过来）。
-    assert record.observation_id == observation.observation_id
+    (entry,) = _registry().get(READ_BGP_ROUTE).interpret_payload(route_request(),observation.payload).evidence
+    assert entry.fact["present"] is True
+    assert entry.coverage.completeness.value == "COMPLETE"
+    assert observation.initiator == initiator
+    assert observation.executor == "FakeReadGateway"
 
 
 def test_legacy_records_without_provenance_are_allowed_and_unknown() -> None:
