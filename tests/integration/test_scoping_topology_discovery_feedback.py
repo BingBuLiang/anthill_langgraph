@@ -43,7 +43,9 @@ async def test_topology_advice_on_actual_sdk_once_per_new_batch(
             assert "不开展故障诊断" in prompt
             structure = next(t["function"] for t in wires[-1]["tools"]
                              if t["function"]["name"] == "record_topology")
-            assert "Merge" in structure["description"] and "PARTIAL" in structure["description"]
+            description = " ".join(structure["description"].split())
+            assert "merged automatically" in description and "incrementally" in description
+            assert "PARTIAL keeps valid items" in description
             assert "sources" in structure["parameters"]["required"]
             assert "unresolved" in structure["parameters"]["properties"]["basis"]["description"]
             assert "record_topology" in notice["guidance"] and "correct_topology" in notice["guidance"]

@@ -103,6 +103,14 @@ _HypothesisRefs = Annotated[
 ]
 
 
+STATIC_CLI_DESCRIPTION = (
+    "Read a static CLI capture from the authorized replay catalog. Repeating the same device and "
+    "command returns the same captured state, not a newer network state. Use read_observation to "
+    "retrieve previously captured material when needed. Failed or incomplete output "
+    "cannot establish absence."
+)
+
+
 class AttributedRead(CliReadProposal):
     """Read authorized CLI output. Failed or incomplete output cannot establish absence."""
 

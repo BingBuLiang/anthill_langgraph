@@ -13,6 +13,7 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 async def test_selected_handoff_and_independent_verification_outside_focus(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "focus.db")
     turns = Counter()
+    submitted = []
     command = "display interface brief"
     captures = {
         "A": {command: "A connects B. C is also present."},
@@ -108,16 +109,40 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
             WAIT,
         ]
 
-    _, _, reads = await run_captures(
+    _, contexts, reads = await run_captures(
         store,
         monkeypatch,
         respond,
         captures,
         root=SCOPING,
+        submitted=submitted,
         allow_model_raw_output=True,
         question="A is unreachable from B.",
     )
     assert reads == [("A", command), ("C", command)]
+    menus = {}
+    for ctx, body in zip(contexts, submitted, strict=True):
+        if ctx["capability"] not in menus:
+            menus[ctx["capability"]] = {t["function"]["name"]: t["function"] for t in body["tools"]}
+    for menu in menus.values():
+        cli = menu["read_cli"]["description"]
+        assert "same captured state" in cli and "read_observation" in cli
+    general = menus[GDA]
+    assert "working explanation" in general["record_hypotheses"]["description"]
+    assert "before the complete fault" in general["record_claims"]["description"]
+    assert "when new findings change" in general["revise_hypothesis"]["description"]
+    assert "other possible faults" in general["save_diagnosis"]["description"]
+    assert "independent judgment open" in general["request"]["description"]
+    for name in ("request", "save_diagnosis"):
+        ref = general[name]["parameters"]["properties"]["hypothesis"]["description"]
+        assert "record_hypotheses" in ref and "revise_hypothesis" in ref
+        assert "Do not construct" in ref
+    report = menus[HVA]["report"]["parameters"]["properties"]
+    for key in ("coverage", "verdict", "reason"):
+        assert "Required for HVA" in report[key]["description"]
+    for key in ("coverage", "verdict"):
+        assert all(value in report[key]["description"] for value in report[key]["anyOf"][0]["enum"])
+    assert "unless the verdict is UNDETERMINED" in report["references"]["description"]
     assert turns[SCOPING] == 5 and turns[GDA] >= 4
     with store.transaction(write=False) as tx:
         assert not tx.relations(CASE) and tx.handoff_count(CASE) == 1

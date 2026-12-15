@@ -47,6 +47,7 @@ def test_actual_scoping_journal_first_stalls_after_last_new_reads():
 async def test_identical_dynamic_refresh_does_not_reset_stall(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "identical.db")
     env, menus = ReadEnvironment(), []
+    submitted = []
 
     def respond(ctx):
         if ctx["capability"] == GDA:
@@ -61,7 +62,12 @@ async def test_identical_dynamic_refresh_does_not_reset_stall(tmp_path, monkeypa
         assert ctx["handoff"]["reason_code"] == "SCOPING_STALLED"
         return [PARTIAL]
 
-    await diagnose(store, monkeypatch, respond, root=SCOPE, environment=env, menus=menus)
+    await diagnose(
+        store, monkeypatch, respond, root=SCOPE, environment=env, menus=menus, submitted=submitted,
+    )
+    cli = next(t["function"] for t in submitted[0]["tools"] if t["function"]["name"] == "read_cli")
+    assert "refresh_reason" in cli["parameters"]["properties"]
+    assert "static CLI capture" not in cli["description"]
     assert len(env.backend.calls) == 6
     with store.transaction(write=False) as tx:
         assert len(tx.observations(CASE)) == 6

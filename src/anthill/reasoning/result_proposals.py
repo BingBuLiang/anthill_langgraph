@@ -62,9 +62,12 @@ _REPORT_MAP = TypeAdapter(_ReportMap)
 
 
 class SaveDiagnosis(StrictModel):
-    """Save one diagnosis and receive a Result ID for finish. CONCLUDE requires independent
+    """Save an established diagnosis or a partial diagnostic result without ending the
+    investigation. A concluded fault mechanism must reference an existing hypothesis and
+    the required independent verification. Saved results may be retained while investigating
+    other possible faults. Use finish to finalize the diagnosis. CONCLUDE requires independent
     full support. Use PARTIAL for unresolved findings or ABSTAIN when no diagnosis is
-    justified. Rejection saves no result."""
+    justified. Success returns a Result ID. Rejection saves no result."""
 
     model_config = {
         "json_schema_extra": {
@@ -82,7 +85,9 @@ class SaveDiagnosis(StrictModel):
         "CONCLUDE", description="Defaults to CONCLUDE."
     )
     hypothesis: _OptionalHypothesis = Field(
-        None, description="Current delivered hyp: version for CONCLUDE.",
+        None, description="For CONCLUDE, use the current delivered hypothesis version returned by "
+        "record_hypotheses or revise_hypothesis. Do not construct a reference from a mechanism "
+        "description.",
     )
     summary: _OptionalText = Field(
         None, description="Causal explanation for CONCLUDE or supported findings for PARTIAL.",

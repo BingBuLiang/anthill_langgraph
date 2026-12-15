@@ -68,8 +68,11 @@ class RelationProposal(StrictModel):
 
 
 class RecordClaims(StrictModel):
-    """Record grounded claims or relations in one batch. RECORDED or UNCHANGED returns
-    references. Correct rejected items before resubmitting the batch."""
+    """Record grounded diagnostic findings as they emerge, together with their supporting
+    or refuting relationships. A finding may be recorded before the complete fault
+    mechanism is established. Use evidence references to ground claims and relate them
+    to existing claims or hypotheses. RECORDED or UNCHANGED returns references.
+    Correct rejected items before resubmitting the batch."""
 
     claims: tuple[ClaimProposal, ...] = Field(
         default=(), max_length=8,
@@ -106,8 +109,10 @@ class HypothesisProposal(StrictModel):
 
 
 class RecordHypotheses(StrictModel):
-    """Record candidate fault mechanisms for investigation. Returns versioned references on
-    success. A rejected batch saves nothing."""
+    """Record plausible, testable fault mechanisms for further investigation. A hypothesis
+    is a working explanation, not a final diagnosis, and may contain unresolved conditions.
+    Use the returned references for subsequent investigation, revision, and independent
+    verification. A rejected batch saves nothing."""
 
     hypotheses: tuple[HypothesisProposal, ...] = Field(
         min_length=1, max_length=8,
@@ -116,8 +121,10 @@ class RecordHypotheses(StrictModel):
 
 
 class ReviseHypothesis(StrictModel):
-    """Revise one current hypothesis. Omit unchanged fields. Use the returned version for
-    subsequent references."""
+    """Revise an existing hypothesis when new findings change its mechanism, scope, or
+    supporting grounds. Use an existing hypothesis reference and preserve the continuity
+    of the investigation. Omit unchanged fields. Use the returned version for subsequent
+    references."""
 
     ref: Ref = Field(pattern=r"^hyp:", description="Current hypothesis to edit.")
     mechanism: Text | SkipJsonSchema[None] = Field(

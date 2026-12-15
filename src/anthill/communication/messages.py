@@ -12,27 +12,56 @@ Verdict = Literal["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
 
 
 class Request(StrictModel):
-    """Delegate one hypothesis to HVA or additional exploration to Scoping without waiting."""
+    """Request additional exploration from Scoping or independent verification from HVA
+    without blocking further investigation. For HVA, reference one existing hypothesis
+    using its returned versioned reference. Leave the independent judgment open."""
 
     receiver: Text = Field(description="Recipient role ID.")
-    hypothesis: Text | None = Field(None, description="One hypothesis for HVA verification.")
+    hypothesis: Text | None = Field(
+        None, description="An existing hypothesis reference returned by record_hypotheses or "
+        "revise_hypothesis. Required when requesting HVA verification. Do not construct a "
+        "reference from a mechanism description. Omit for Scoping.",
+    )
     targets: list[Text] = Field(
         default_factory=list, description="Topology focus, never access restrictions."
     )
-    instruction: Text | None = Field(None, description="Question or investigation purpose.")
+    instruction: Text | None = Field(
+        None,
+        description="Question or purpose. For Scoping, supply targets or instruction.",
+    )
 
 
 class Report(StrictModel):
-    """Answer one delivered open request. HVA supplies coverage, verdict and independent reasoning."""
+    """Report the outcome of an assigned investigation or independent verification. For HVA,
+    evaluate the requested hypothesis independently, distinguish the extent of the evaluated
+    mechanism from the verdict, and provide supporting references and reasoning as required.
+    Preserve unresolved conditions rather than forcing a definitive judgment."""
 
     request_id: Text = Field(description="Delivered open request ID.")
     references: list[Text] = Field(
-        default_factory=list, description="HVA Claims or Scoping topology objects."
+        default_factory=list,
+        description="For HVA, cite distinct, delivered, current Claim references. "
+        "At least one is required unless the verdict is UNDETERMINED. For Scoping, supply "
+        "topology references or a reason.",
     )
-    coverage: Coverage | None = Field(None, description="Extent of the mechanism evaluated by HVA.")
-    verdict: Verdict | None = Field(None, description="Independent HVA judgment.")
+    coverage: Coverage | None = Field(
+        None,
+        description="Required for HVA. Omit for Scoping. Scope of assessment, not confidence. "
+        "FULL_MECHANISM means the entire requested mechanism was assessed. PARTIAL means "
+        "only some premises or causal links were assessed.",
+    )
+    verdict: Verdict | None = Field(
+        None,
+        description="Required for HVA. Omit for Scoping. Judge the assessed scope independently. "
+        "SUPPORTED means sufficient support. REFUTED means contradicted by evidence. "
+        "PROVISIONAL means directional support with material gaps. UNDETERMINED means "
+        "no reliable directional judgment.",
+    )
     reason: Text | None = Field(
-        None, description="Reasoning, counterevidence and material limitations."
+        None,
+        description="Required for HVA. Explain the judgment, counterevidence, material limitations "
+        "and unresolved causal conditions. Required for Scoping "
+        "when no topology references are supplied.",
     )
 
 

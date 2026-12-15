@@ -27,6 +27,7 @@ from anthill.host.tools import register_tool as _tool
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
 from anthill.knowledge.tools import SkillLoadProposal, load_skill
 from anthill.network.tools import (
+    STATIC_CLI_DESCRIPTION,
     AttributedRead,
     ListCommands,
     commands,
@@ -72,6 +73,8 @@ def runtime_hooks(
         wire = deepcopy(wire)
         fields = wire["function"]["parameters"]["properties"]
         if not refresh:
+            if command_catalog is not None:
+                wire["function"]["description"] = STATIC_CLI_DESCRIPTION
             fields.pop("refresh_reason", None)
         if tx.instances(case_id)[actor]["capability"] == "diagnosis.scoping":
             fields.pop("hypothesis_refs", None)

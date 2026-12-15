@@ -75,8 +75,12 @@ _SOURCES = (
 
 # Defer only the array elements: one malformed item must not discard its valid siblings.
 class RecordTopology(StrictModel):
-    """Merge discovered nodes and relations using shared sources. UPDATED or UNCHANGED accepts
-    the batch. PARTIAL keeps valid items, so retry only failed items. FAILED accepts none."""
+    """Record discovered network objects and structural relationships using supporting
+    observations. Record useful structural discoveries incrementally without waiting for
+    a complete topology. Distinguish observed facts from inferred relationships. Existing
+    objects and matching relationships are merged automatically. UPDATED or UNCHANGED
+    accepts the batch. PARTIAL keeps valid items, so retry only failed items. FAILED
+    accepts none."""
 
     sources: list[Text] = Field(
         min_length=1, description=_SOURCES,
