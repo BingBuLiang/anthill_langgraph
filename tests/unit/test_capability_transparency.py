@@ -1,6 +1,3 @@
-from anthill.case.records import DiagnosisGoal, TaskContract
-from anthill.entrypoints.presentation import render_task_initialization
-from anthill.host.scopes import InvestigationScope
 from anthill.topology.pool import TopologyPool
 
 _CASE = "case:transparency"
@@ -18,16 +15,10 @@ def _peer_graph(ref):
 
 
 def test_only_observed_relations_are_presented():
-    task = TaskContract(
-        question="Check neighbors",
-        goal=DiagnosisGoal.single_symptom("Adjacency lost"),
-        readable_devices={"CE"},
-        allowed_operations={"READ_CLI"},
-    )
-    scope = InvestigationScope(
-        scope_id="scope", case_id=_CASE, revision=1, observation_targets={"CE"}
-    )
-    rendered = render_task_initialization(task=task, scope=scope, network_context=_peer_graph("E1"))
-    observed = next(line for line in rendered.splitlines() if "observed relation-types:" in line)
-    assert "peer" in observed and "VRRP" not in observed
-    assert "observed relation-types:" not in render_task_initialization(task=task, scope=scope)
+    from anthill.context.topology import topology_overview
+
+    graph = _peer_graph("E1")
+    visible, _ = topology_overview(graph, lambda pin: True, False)
+    assert [row["relation"] for row in visible["edges"]] == ["peer"]
+    hidden, _ = topology_overview(graph, lambda pin: False, False)
+    assert not hidden["edges"] and not hidden["nodes"]

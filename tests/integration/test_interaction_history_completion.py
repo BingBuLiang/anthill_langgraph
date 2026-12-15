@@ -14,10 +14,10 @@ from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose, feedback_fro
 from test_runtime_provider import install_transport
 
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.context.projection import load_context
 from anthill.host.epochs import current_epochs
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import delivered_messages
-from anthill.context.projection import load_context
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -203,7 +203,7 @@ async def test_q37_sdk_history(tmp_path, monkeypatch, turn, sources):
 async def test_receipt_limits_history_and_recall_after_authority_changes(tmp_path, monkeypatch):
     from test_runtime_evaluation import FACT, append_observation
 
-    from anthill.case import lifecycle
+    from anthill.host import runtime
     from anthill.host.history import material_delivered
 
     store = SQLiteDomainStore(tmp_path / "partial.db")
@@ -222,7 +222,7 @@ async def test_receipt_limits_history_and_recall_after_authority_changes(tmp_pat
         hooks["resolve"] = policy
         return hooks
 
-    monkeypatch.setattr(lifecycle, "runtime_hooks", narrow)
+    monkeypatch.setattr(runtime, "runtime_hooks", narrow)
 
     def respond(ctx):
         actor = ctx["capability"]

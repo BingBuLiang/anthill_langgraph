@@ -23,7 +23,7 @@ from time import monotonic, sleep
 from pydantic import JsonValue, TypeAdapter
 
 from anthill.case.records import CaseRecord, CaseStatus
-from anthill.case.result_contract import DiagnosisDecision
+from anthill.case.result import DiagnosisDecision
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.anchors import RawOutputWindow
 from anthill.evidence.observations import ObservationRecord, OutputStream, RawOutputRef
@@ -243,6 +243,50 @@ class DomainTransaction:
             raise ContractViolation("FORMAL_CONCLUSION_REQUIRES_ATOMIC_COMMIT")
         self._replace_case(case, expected_revision, current)
 
+    def saved_result(self, case_id, ref):
+        row = self._db.execute(
+            """SELECT payload FROM diagnosis_events WHERE case_id=?
+               AND json_extract(payload,'$.kind')='result_proposed'
+               AND json_extract(payload,'$.ref')=?""", (case_id, ref),
+        ).fetchone()
+        return loads(row["payload"]) if row else None
+
+    def save_result(self, case_id, actor, proposal, fingerprint):
+        # BEGIN IMMEDIATE serializes allocation. Result events are append-only.
+        row = self._db.execute(
+            """SELECT payload FROM diagnosis_events WHERE case_id=?
+               AND json_extract(payload,'$.kind')='result_proposed'
+               AND json_extract(payload,'$.fingerprint')=?""", (case_id, fingerprint),
+        ).fetchone()
+        if row:
+            return loads(row["payload"])["ref"]
+        number = self._one(
+            """SELECT count(*)+1 AS n FROM diagnosis_events WHERE case_id=?
+               AND json_extract(payload,'$.kind')='result_proposed'""", case_id,
+        )["n"]
+        ref = f"R{number}"
+        self.record(case_id, kind="result_proposed", ref=ref, actor=actor,
+                    proposal=proposal, fingerprint=fingerprint)
+        return ref
+
+    def finish_digest(self, result, identity):
+        """Bind the immutable selection to the exact recorded native call, including its note."""
+        actor, reply, _ = self.turn(result.case_id, identity[0])
+        matches = [item for item in (reply or {}).get("tool_calls", ())
+                   if item["id"] == identity[1] and item["function"]["name"] == "finish"]
+        if len(matches) != 1:
+            raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH")
+        call = matches[0]
+        try:
+            selected = loads(call["function"]["arguments"])["results"]
+            unique = list(dict.fromkeys(selected))
+        except (ValueError, TypeError, KeyError) as error:
+            raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH") from error
+        if not isinstance(selected, list) or unique != [row.result_id for row in result.results]:
+            raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH")
+        data = [actor, identity, call, result.model_dump(mode="json")]
+        return sha256(dumps(data, sort_keys=True).encode()).hexdigest()
+
     def complete(self, case_id: str, actor: str, result, identity: tuple[str, str]) -> None:
         """Commit the single domain result with its execution audit, never an independent copy."""
         current = self.get(case_id)
@@ -250,21 +294,23 @@ class DomainTransaction:
             DiagnosisDecision.CONCLUDE: CaseStatus.COMPLETED,
             DiagnosisDecision.PARTIAL: CaseStatus.COMPLETED,
             DiagnosisDecision.ABSTAIN: CaseStatus.ABSTAINED,
-        }[result.proposal.decision]
+        }[result.decision]
         if (current.status is not CaseStatus.RUNNING or self.execution(case_id)[0] != actor
                 or result.case_id != case_id or result.case_revision != current.revision + 1
-                or result.proposal.case_revision != current.revision):
+                or any(not self.saved_result(case_id, item.result_id) for item in result.results)):
             raise ContractViolation("INVALID_FORMAL_CONCLUSION_COMMIT")
-        if (result.action_identity != identity or not result.action_digest
-                or self.instances(case_id)[actor]["turn"] != identity[0]):
+        if self.instances(case_id)[actor]["turn"] != identity[0]:
             raise ContractViolation("DECISION_AUDIT_MISMATCH")
-        versions = self.span_versions(case_id)
-        if any(versions.get(ref) != version for ref, version in result.evidence_versions.items()):
-            raise ContractViolation("DECISION_EVIDENCE_CHANGED")
+        for ref, source in result.source_bindings.items():
+            observation = self.observation(case_id, source.span.observation_id)
+            if (self.span(case_id, ref) != source.span or observation is None
+                    or observation.version != source.version):
+                raise ContractViolation("DECISION_EVIDENCE_CHANGED")
+        digest = self.finish_digest(result, identity)
         completed = current.advance(expected_status, result=result)
         self._replace_case(completed, current.revision, current)
         self.record(case_id, kind="finished", outcome=expected_status.value, actor=actor,
-                    turn=identity[0], tool_call_id=identity[1], action_digest=result.action_digest)
+                    turn=identity[0], tool_call_id=identity[1], action_digest=digest)
 
     def _replace_case(
         self, case: CaseRecord, expected_revision: int, current: CaseRecord

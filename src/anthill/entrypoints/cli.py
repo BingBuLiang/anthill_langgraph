@@ -11,10 +11,10 @@ from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from uuid import uuid4
 
-from anthill.case.commands import StartDiagnosisCommand
 from anthill.contracts.errors import DomainError
 from anthill.entrypoints.input import (
     ScenarioInput,
+    StartDiagnosisCommand,
     interpret_scenario,
     read_scenario,
     scenario_gaps,
@@ -51,15 +51,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Device that may be read but must not be blamed as a fault target",
     )
     diagnose.add_argument(
-        "--protocol-domain",
-        action="append",
-        default=[],
-        help=(
-            "Protocol domain the operator wants investigated first (e.g. bgp); this is "
-            "a direction, not authorization or evidence, and still goes through scope review"
-        ),
-    )
-    diagnose.add_argument(
         "--case-id",
         default=None,
         help="Case ID for a new diagnosis",
@@ -94,11 +85,9 @@ def _command_from_args(args: argparse.Namespace, scenario: ScenarioInput) -> Sta
     r"""把命令行参数与场景 JSON 合并成启动请求。"""
     return StartDiagnosisCommand(
         case_id=args.case_id or f"case:{uuid4().hex}",
-        scenario_id=scenario.scenario_id,
         question=scenario.task.question,
         requested_read_devices=set(args.requested_read_devices),
         excluded_fault_targets=set(args.exclude_fault_target),
-        protocol_domains=frozenset(args.protocol_domain),
     )
 
 

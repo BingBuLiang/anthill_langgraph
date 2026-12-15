@@ -1,155 +1,51 @@
-r"""把已提交的结构化结果渲染为可读文本（Presenter）。
+"""Present committed diagnostic snapshots without changing Case state."""
 
-入口只负责展示：本模块不调用模型、不读取设备、不修改任何记录。
 
-两类渲染：
+from pydantic import Field, JsonValue, computed_field
 
-- `render_task_initialization`：$K^{\mathrm{core}}$、$\rho_0$ 与 $\widehat T_0$
-  的摘要，用于“只完成初始化、还没跑诊断”的结果；
-- `render_verification_report`：一次 L3/L4 验证报告的摘要。
-
-两者都不产生诊断结论。$\omega$ 只在这里生效：内部记录保持完整语义，
-展示层按用户要求的格式投影；若当前没有可投影的 `DiagnosisResult`，
-就如实说明，而不是编造一行看起来合规的答案。
-
-网络关系视图与报告上下文分开渲染：每条关系都带来源与版本，
-并明确说明“视图里没有某条关系”不等于“网络中不存在”。
-"""
-
-from collections.abc import Sequence
-
-from anthill.case.diagnosis import DiagnosisResult
-from anthill.case.records import CaseStatus, OutputSpec, TaskContract
+from anthill.case.records import CaseStatus, OutputSpec
+from anthill.case.result import DiagnosisResult
+from anthill.contracts.base import StrictModel
+from anthill.contracts.errors import ContractViolation
 from anthill.ctbench.output import scoring_line
-from anthill.host.scopes import InvestigationScope
-from anthill.topology.pool import TopologyPool
-
-_INIT_NOTE = (
-    "note: 本次只完成任务解释、策略核定与初始范围初始化。"
-    "General Diagnosis（L4）尚未装配，因此没有提交任何候选假设或诊断结论。"
-)
 
 
-def render_task_initialization(
-    *,
-    task: TaskContract,
-    scope: InvestigationScope,
-    notes: Sequence[str] = (),
-    network_context: TopologyPool | None = None,
-) -> str:
-    r"""渲染任务初始化结果：$g,\pi,\omega,\eta$ 与 $\rho_0$。
+class CaseRunResult(StrictModel):
+    """已提交的 Case 状态与结果。呈现错误不改变权威诊断记录。"""
 
-    Args:
-        task: 已冻结的核心契约。
-        scope: 初始调查范围。
-        notes: 任务解释阶段的说明，供人工复核。
-        network_context: 局部网络关系视图 $\widehat T_0$；给出时展示已知关系。
+    case_id: str = Field(min_length=1)
+    status: CaseStatus
+    diagnosis_ref: str | None = None
+    rendered_answer: str | None = None
+    diagnosis_result: DiagnosisResult | None = None
+    presentation_error: str | None = None
+    termination: dict[str, JsonValue] | None = None
+    investigation_snapshot: dict[str, JsonValue] | None = None
+    diagnosis_trace: tuple[dict[str, JsonValue], ...] = ()
 
-
-    Returns:
-        多行纯文本摘要；不包含任何被解释成事实的报告内容。
-    """
-    lines = [
-        f"task contract: {scope.case_id} / revision {task.revision}",
-        f"goal: {task.goal.objective} @ {task.goal.target_granularity}",
-        "symptoms:",
-    ]
-    for symptom in task.goal.symptoms:
-        lines.append(
-            f"- {symptom.symptom_id} [{symptom.symptom_type.value}]: {symptom.description}"
-        )
-        if symptom.object_hints:
-            lines.append("  hints: " + ", ".join(symptom.object_hints))
-
-    lines.extend(
-        [
-            "policy:",
-            "  readable: " + _join(task.readable_devices),
-            "  denied-read: " + _join(task.denied_read_devices),
-            "  excluded-fault-targets: " + _join(task.excluded_fault_targets),
-            "  allowed-operations: " + _join(task.allowed_operations),
-            "  denied-operations: " + _join(task.denied_operations),
-        ]
-    )
-    lines.append("output spec: " + _output_spec_line(task.output_spec))
-
-    if task.reported_context:
-        lines.append("reported context (unverified, user-reported):")
-        lines.extend(
-            f"- {item.kind.value}: {item.statement}" for item in task.reported_context
-        )
-    else:
-        lines.append("reported context: (none)")
-
-    if network_context is not None:
-        observed = sorted({edge.relation for edge in network_context.edges.values() if not edge.retracted})
-        lines.append("observed relation-types: " + (_join(observed) or "(none yet)"))
-        lines.append("Unobserved relations may still exist.")
-
-    lines.extend(
-        [
-            f"scope: {scope.scope_id} / rev {scope.revision} / contract-rev "
-            f"{scope.task_contract_revision}",
-            f"  readiness: {scope.readiness.value}",
-        ]
-    )
-    if scope.readiness_detail:
-        lines.append(f"  readiness-detail: {scope.readiness_detail}")
-    lines.extend(
-        [
-            "  observation: " + _join(scope.observation_targets),
-            "  fault-search: " + _join(scope.fault_search_targets),
-            "  protocol-domains: " + _join(scope.protocol_domains),
-            "  frontier: " + _join(scope.frontier_targets),
-            f"  rationale: {scope.rationale}",
-        ]
-    )
-    for note in notes:
-        lines.append(f"note: {note}")
-    lines.append(_INIT_NOTE)
-    return "\n".join(lines)
-
-
-def _output_spec_line(spec: OutputSpec | None) -> str:
-    if spec is None:
-        return "(none; use the default diagnosis report format)"
-    parts = [
-        f"format={spec.format}",
-        f"fields={spec.delimiter.join(spec.fields) if spec.delimiter else ','.join(spec.fields)}",
-    ]
-    if spec.alternate_field_sets:
-        parts.append(
-            "alternate="
-            + " | ".join(
-                spec.delimiter.join(field_set) if spec.delimiter else ",".join(field_set)
-                for field_set in spec.alternate_field_sets
-            )
-        )
-    if spec.allowed_fault_reasons:
-        parts.append("reasons=" + ",".join(spec.allowed_fault_reasons))
-    if spec.one_fault_per_line:
-        parts.append("one_fault_per_line")
-    if spec.formatting_constraints:
-        parts.append("constraints=" + ",".join(spec.formatting_constraints))
-    return " ".join(parts)
-
-
-def _join(values: frozenset[str] | Sequence[str]) -> str:
-    ordered = sorted(values)
-    return ", ".join(ordered) if ordered else "(none)"
+    @computed_field
+    @property
+    def diagnostic_decision(self) -> str | None:
+        return self.diagnosis_result.diagnostic_decision if self.diagnosis_result else None
 
 
 def render_diagnosis_result(result: DiagnosisResult, output: OutputSpec | None) -> str:
     """Project only what was committed; never infer or choose task output fields."""
-    proposal = result.proposal
-    if result.diagnostic_decision != "complete":
+    return "\n".join(_render_saved(row, result, output) for row in result.results)
+
+
+def _render_saved(proposal, result, output):
+
+    if proposal.decision != "CONCLUDE":
         return "\n".join((
             proposal.summary or "",
             *(f"Unresolved: {item}" for item in proposal.unresolved),
             *(f"Limitation: {item}" for item in proposal.limitations),
             *((f"Follow-up: {proposal.follow_up}",) if proposal.follow_up else ()),
         ))
-    if output is not None and output.fault_reasons_by_locator:
+    if result.diagnostic_decision != "complete":
+        output = None
+    if output is not None and output.adapter_options:
         if not proposal.output_selections:
             raise ValueError("The committed Result has no CTBench output selections.")
         return "\n".join(
@@ -182,16 +78,17 @@ def render_diagnosis_result(result: DiagnosisResult, output: OutputSpec | None) 
             return "\n".join(lines)
 
     lines = [proposal.summary] if proposal.summary else []
-    for hypothesis, mechanism in result.mechanisms.items():
-        numbers = ", ".join(str(index + 1) for index in proposal.locations_by_target.get(hypothesis, ()))
+    for hypothesis, mechanism in proposal.mechanisms.items():
+        numbers = ", ".join(str(index + 1) for index in range(len(proposal.locations)))
         lines.append(f"Mechanism {hypothesis}" + (f" (locations {numbers})" if numbers else "")
                      + f": {mechanism}")
     for index, location in enumerate(proposal.locations, 1):
         place = f"{location.device} / {location.object}" if location.device else location.object
         lines.append(f"Location {index} [{location.fault_kind}]: {place}")
         lines.append(f"  References: {', '.join(location.references)}")
+    cited = sorted({ref for binding in proposal.basis_bindings for ref in binding.source_refs})
     lines.extend((
-        f"Evidence IDs: {', '.join(result.evidence_ids) or '(none)'}",
+        f"Evidence IDs: {', '.join(cited) or '(none)'}",
         f"Config Epoch: {result.config_epoch or '(none)'}",
     ))
     return "\n".join(lines)
@@ -199,3 +96,14 @@ def render_diagnosis_result(result: DiagnosisResult, output: OutputSpec | None) 
 
 def render_diagnosis_stop(status: CaseStatus, reason: str) -> str:
     return f"{status.value}: {reason}"
+
+
+def present_case(case, terminal):
+    if case.diagnosis_result:
+        try:
+            return render_diagnosis_result(case.diagnosis_result, case.task.output_spec), None
+        except (ValueError, TypeError, ContractViolation, IndexError) as error:
+            return None, str(error)
+    if terminal:
+        return render_diagnosis_stop(case.status, terminal["reason_code"]), None
+    return None, None

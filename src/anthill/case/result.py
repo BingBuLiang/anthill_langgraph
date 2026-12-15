@@ -52,22 +52,12 @@ class TaskOutputSelection(StrictModel):
 class SourceBinding(StrictModel):
     """Authenticated source identity used by the Result's location, basis, or reports."""
 
-    evidence_id: str
-    observation_id: str
     operation: str
     version: VersionAnchor
     span: EvidenceSpan
     citation_receipt_ids: tuple[str, ...] = ()
     citation_actors: tuple[str, ...] = ()
     claims: tuple[BoundRef, ...] = ()
-
-
-class DiagnosisBasisBinding(StrictModel):
-    """Resolved provenance during admission, before unique sources are frozen."""
-
-    reference: str
-    claims: tuple[BoundRef, ...] = ()
-    sources: tuple[SourceBinding, ...]
 
 
 class ResultBasisBinding(StrictModel):
@@ -83,33 +73,49 @@ class SymptomContribution(StrictModel):
     explanation: Text
 
 
-class SymptomExplanation(SymptomContribution):
-    hypotheses: tuple[HypothesisRef, ...] = Field(
-        min_length=1,
-        max_length=16,
-        description="Selected exact mechanism versions explaining this symptom.",
-    )
+ResultID = Annotated[str, Field(pattern=r"^R[1-9][0-9]*$")]
 
 
-class DiagnosisDecisionProposal(StrictModel):
-    """A version-bound diagnosis proposal for Case result admission."""
+class RCAResult(StrictModel):
+    """One saved judgment. Mechanisms and reports use exact target@version keys."""
 
+    result_id: ResultID
     decision: DiagnosisDecision
-    case_revision: int = Field(ge=0)
-    evidence_version: Text
-    selected_hypotheses: tuple[Text, ...] = ()
-    report_refs: tuple[Text, ...] = ()
+    summary: Text
+    mechanisms: dict[str, str] = Field(default_factory=dict)
+    reports: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     locations: tuple[FaultLocation, ...] = ()
     output_selections: tuple[TaskOutputSelection, ...] = ()
-    locations_by_target: dict[str, tuple[int, ...]] = {}
-    explained_symptoms: tuple[Text, ...] = ()
-    relation_refs: tuple[Text, ...] = ()
-    alternative_hypotheses: tuple[BoundRef, ...] = ()
-    follow_up: Text | None = None
-    summary: Text | None = None
-    basis: tuple[Text, ...] = ()
-    unresolved: tuple[Text, ...] = ()
+    contributions: tuple[SymptomContribution, ...] = ()
+    alternatives: tuple[str, ...] = ()
+    topology_dependencies: tuple[BoundRef, ...] = ()
+    relation_refs: tuple[str, ...] = ()
+    basis_bindings: tuple[ResultBasisBinding, ...] = ()
     limitations: tuple[Text, ...] = ()
-    symptom_explanations: tuple[SymptomExplanation, ...] = ()
-    hypothesis_bindings: tuple[BoundRef, ...] = ()
-    reports_by_target: dict[str, tuple[str, ...]] = {}
+    unresolved: tuple[Text, ...] = ()
+    follow_up: Text | None = None
+
+
+class DiagnosisResult(StrictModel):
+    """An ordered selection with one immutable archive binding per cited span."""
+
+    case_id: str
+    case_revision: int = Field(ge=1)
+    results: tuple[RCAResult, ...] = Field(min_length=1)
+    source_bindings: dict[str, SourceBinding] = Field(default_factory=dict)
+    config_epoch: str | None = None
+
+    @property
+    def evidence_ids(self) -> tuple[str, ...]:
+        return tuple(sorted(self.source_bindings))
+
+    @property
+    def decision(self) -> DiagnosisDecision:
+        if any(row.decision == DiagnosisDecision.PARTIAL for row in self.results):
+            return DiagnosisDecision.PARTIAL
+        return self.results[0].decision
+
+    @property
+    def diagnostic_decision(self) -> Literal["complete", "partial", "abstain"]:
+        return {DiagnosisDecision.CONCLUDE: "complete", DiagnosisDecision.PARTIAL: "partial",
+                DiagnosisDecision.ABSTAIN: "abstain"}[self.decision]

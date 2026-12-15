@@ -1,0 +1,109 @@
+"""Assemble the existing Host execution interfaces for this Case."""
+
+from functools import partial
+from time import time
+
+from anthill.case.records import CaseStatus
+from anthill.contracts.errors import ContractViolation
+from anthill.host import budget as resources
+from anthill.host.cognition import recover_cognition
+from anthill.host.dispatch import start
+from anthill.host.executor import runtime_hooks, topology_snapshot, validate_runtime_input
+from anthill.host.loop import recover_terminal, run_case
+from anthill.host.permissions import ReadPermissionPolicy
+from anthill.host.policy import default_read_policy, resolve_policy
+from anthill.host.resources import BudgetResource
+from anthill.host.results import admit_finish
+from anthill.host.structured import CASE_MODEL_CALL_LIMIT
+from anthill.host.task_constraints import UserTaskConstraints
+from anthill.infrastructure.storage.diagnosis import persist_initial
+
+
+async def run_diagnosis(
+    store, case_id, *, check_output, network, epochs, roles, model, root, limits, quotas,
+    trace, read_seconds, budget=None, recover=False, allow_model_raw_output=False, initial=None,
+):
+    hooks = runtime_hooks(check_output=check_output,
+        command_catalog=getattr(network, "command_catalog", None),
+        store=store, roles=roles, epochs=epochs,
+        read_seconds=read_seconds,
+        allow_model_raw_output=allow_model_raw_output,
+        read_gateway=lambda active_case, observations, initiator: network.gateway(
+            case_id=active_case.case_id, observations=observations,
+            authorize=partial(ReadPermissionPolicy.for_task(active_case.task).check, active_case.task),
+            initiator=initiator,
+        ),
+    )
+    model.validate_input = lambda wire: validate_runtime_input(
+        store, case_id, wire, hooks["resolve"], hooks["authorize"], project=hooks["project"],
+    )
+    if initial is not None:
+        persist_initial(
+            store, *initial, initialize=lambda tx: start(
+                tx, case_id, root, roles, hooks["authorize"], limits, quotas, budget=budget,
+            ),
+        )
+        trace.store = store
+        trace.events.clear()
+    return await run_case(
+        store, case_id, root=root, roles=roles, invoke=model.invoke, limits=limits, quotas=quotas,
+        budget=budget, recover=recover,
+        admit_finish=partial(admit_finish, check_output=check_output, topology_basis=lambda tx: topology_snapshot(
+            tx, case_id, epochs, allow_model_raw_output,
+        )[1].citation_basis()),
+        recover_context=(
+            (lambda tx, case: tx.record(case, kind="runtime_epochs", **epochs.model_dump()))
+            if recover else None
+        ),
+        **hooks,
+    )
+
+
+def execution_limits(model, seconds, inbox_capacity, quotas):
+    bound = getattr(model, "token_bound", None)
+    if type(bound) is not int or bound <= 0:
+        raise ContractViolation("COST_BOUND_UNAVAILABLE")
+    limits = {"deadline": time() + seconds, "token_bound": bound}
+    if inbox_capacity is not None:
+        limits["inbox_capacity"] = inbox_capacity
+    budget = resources.diagnosis_budget(
+        {BudgetResource.LLM_TOKEN: None, **quotas}, model_calls=CASE_MODEL_CALL_LIMIT,
+    )
+    return limits, budget
+
+
+def recovery_state(store, case_id, execute):
+    """Terminal cleanup needs neither a Provider nor an attached network."""
+    with store.transaction(write=False) as tx:
+        recover_cognition(tx, case_id)
+        if not execute:
+            return None
+        owner, limits = tx.execution(case_id)
+        if owner is None:
+            raise ContractViolation("CASE_EXECUTION_NOT_INITIALIZED")
+        case = tx.get(case_id)
+        if case.status == CaseStatus.RUNNING:
+            return case.task, tuple(tx.inventories(case_id)), limits
+    recover_terminal(store, case_id)
+    return None
+
+
+def check_recovery(task, policy, model, limits, devices):
+    from anthill.contracts.errors import PermissionDenied
+
+    try:
+        current = resolve_policy(
+            deployed_devices=devices,
+            host_policy=policy or default_read_policy(deployed_devices=devices),
+            user_constraints=UserTaskConstraints(),
+        )
+    except PermissionDenied as exc:
+        raise ContractViolation("RECOVERY_POLICY_CHANGED") from exc
+    if (not task.readable_devices <= current.readable_devices
+            or not task.allowed_operations <= current.allowed_operations
+            or not task.allowed_config_sections <= current.allowed_config_sections
+            or not current.excluded_fault_targets <= task.excluded_fault_targets):
+        raise ContractViolation("RECOVERY_POLICY_CHANGED")
+    bound = getattr(model, "token_bound", None)
+    if type(bound) is not int or not 0 < bound <= limits["token_bound"]:
+        raise ContractViolation("RECOVERY_PROVIDER_BOUND_CHANGED")

@@ -40,7 +40,7 @@ def load_skill(tx, case_id, actor, request: SkillLoadProposal, *, skills, read_g
     case = tx.get(case_id)
     gateway = read_gateway(case, InMemoryObservationStore(), actor) if read_gateway else None
     platforms = [platform for device, platform in getattr(gateway, "device_platforms", {}).items()
-                 if case.task.can_read(device) and platform]
+                 if (device in case.task.readable_devices) and platform]
     versions = getattr(gateway, "platform_versions", None)
     if request.skill_id is not None:
         return skills.load(

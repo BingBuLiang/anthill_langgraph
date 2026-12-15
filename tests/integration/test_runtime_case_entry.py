@@ -1,5 +1,6 @@
 """Run the real CLI, provider serialization and on-disk Case Runtime using MockTransport."""
 
+import asyncio
 import json
 from collections import Counter
 from types import SimpleNamespace
@@ -8,14 +9,13 @@ import httpx
 import pytest
 
 from anthill.entrypoints import cli
-from anthill.host import loop
-from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
-import asyncio
-from anthill.case.application import VerificationCaseApplication
-from anthill.case.commands import StartDiagnosisCommand
-from anthill.entrypoints.replay import export_replay
+from anthill.entrypoints.application import VerificationCaseApplication
+from anthill.entrypoints.input import StartDiagnosisCommand
 from anthill.entrypoints.pipeline import load_pipeline_config
+from anthill.entrypoints.replay import export_replay
+from anthill.host import loop
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 
 CASE = "case:offline-entry"
 SCOPING = "diagnosis.scoping"
@@ -39,7 +39,7 @@ class OfflineNetwork:
         return None  # No executable reads in this communication-only environment.
 
 
-def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclude=False, question=None):
+def _run(monkeypatch, tmp_path, capsys, *, interruption=None, conclude=False, question=None):
     dotenv = tmp_path / ".env"
     dotenv.write_text("")
     state = tmp_path / "state.db"
@@ -128,8 +128,8 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
                                       model=None,roles=roles,context_limit_tokens=8192)
     def app():
         return VerificationCaseApplication(environment=OfflineNetwork(),domain_store=SQLiteDomainStore(state),
-                                           model_factory=model if live else None,allow_model_raw_output=live)
-    command = StartDiagnosisCommand(case_id=CASE,scenario_id="offline-entry",question=json.loads(scenario.read_text())["task"]["question"])
+                                           model_factory=model,allow_model_raw_output=True)
+    command = StartDiagnosisCommand(case_id=CASE,question=json.loads(scenario.read_text())["task"]["question"])
     if interruption:
         with monkeypatch.context() as fault:
             if interruption == "before":
@@ -173,21 +173,28 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
         result = asyncio.run(app().recover_diagnosis(CASE))
     else:
         result = asyncio.run(app().start(command)).model_dump(mode="json")
-    if live:
-        assert cli.main(["resume","--export-graphs","--state-db",str(state),"--case-id",CASE]) == 0
-        export_replay(load_pipeline_config(dotenv),state,CASE,tmp_path)
+    assert cli.main(["resume","--export-graphs","--state-db",str(state),"--case-id",CASE]) == 0
+    export_replay(load_pipeline_config(dotenv),state,CASE,tmp_path)
     capsys.readouterr()
     return state,result,wires
 
 
-def test_cli_initializes_without_provider_and_replays_locally(monkeypatch, tmp_path, capsys):
-    path, result, wires = _run(monkeypatch, tmp_path, capsys, live=False)
-    assert not (tmp_path / "trace_replay.html").exists()
-    assert result["status"] == "CREATED" and not wires
+def test_created_checkpoint_replays_without_provider(tmp_path, capsys):
+    from anthill.case.records import CaseRecord, TaskContract
+    from anthill.entrypoints.interpretation import draft_interpretation
+    from anthill.infrastructure.storage.diagnosis import persist_initial
+    from anthill.network.environment import deployment_inventory
+
+    path = tmp_path / "state.db"
+    question = "Destination 192.0.2.10 is unreachable from EXAMPLE."
+    task = TaskContract(question=question, goal=draft_interpretation(question).require_goal().goal,
+                        readable_devices={"EXAMPLE"}, allowed_operations={"READ_CLI"})
+    persist_initial(SQLiteDomainStore(path), CaseRecord(case_id=CASE, task=task),
+                    deployment_inventory(OfflineNetwork()), [{"kind": "initialized"}])
     with SQLiteDomainStore(path, read_only=True).transaction(write=False) as tx:
         assert tx.execution(CASE) == (None, None)
         case = tx.get(CASE)
-        assert case.case_id == CASE
+        assert case.case_id == CASE and case.status == "CREATED"
         assert case.task.readable_devices == {"EXAMPLE"}
         assert case.task.question == "Destination 192.0.2.10 is unreachable from EXAMPLE."
         assert tx.inventories(CASE)[0].source_ref == "inventory:offline"
@@ -323,3 +330,46 @@ def test_failed_replay_keeps_terminal_result(monkeypatch, tmp_path, capsys):
     (tmp_path / "trace_replay.html").mkdir()
     _, result, _ = _run(monkeypatch, tmp_path, capsys, conclude=True)
     assert result["diagnostic_decision"] == "abstain"
+
+
+@pytest.mark.parametrize(("change", "code"), [
+    ("deployment", "RECOVERY_DEPLOYMENT_CHANGED"),
+    ("policy", "RECOVERY_POLICY_CHANGED"),
+    ("exclusion", "RECOVERY_POLICY_CHANGED"),
+    ("provider", "RECOVERY_PROVIDER_BOUND_CHANGED"),
+])
+async def test_active_recovery_rechecks_execution_boundaries(tmp_path, change, code):
+    from anthill.case.records import CaseRecord, TaskContract
+    from anthill.contracts.errors import ContractViolation
+    from anthill.entrypoints.interpretation import draft_interpretation
+    from anthill.host.policy import HostPolicy
+    from anthill.network.environment import deployment_inventory
+
+    network = OfflineNetwork()
+    store = SQLiteDomainStore(tmp_path / "recovery.db")
+    text = "Destination is unreachable from EXAMPLE."
+    task = TaskContract(question=text, goal=draft_interpretation(text).require_goal().goal,
+                        readable_devices={"EXAMPLE"}, allowed_operations={"READ_CLI"})
+    case = CaseRecord(case_id=CASE, task=task)
+    from anthill.case.records import CaseStatus
+
+    with store.transaction() as tx:
+        tx.create(case)
+        tx.append_inventory(CASE, deployment_inventory(network))
+        tx.replace(case.advance(CaseStatus.RUNNING), 0)
+        tx.add_instance(CASE, SCOPING)
+        tx.initialize_execution(CASE, SCOPING, {"token_bound": 64})
+    if change == "deployment":
+        network.inventory_source_ref = "inventory:replacement"
+    policy = HostPolicy(readable_devices=set() if change == "policy" else {"EXAMPLE"},
+                        allowed_operations={"READ_CLI"},
+                        excluded_fault_targets={"example"} if change == "exclusion" else set())
+    app = VerificationCaseApplication(
+        environment=network, domain_store=store, host_policy=policy,
+        model_factory=lambda *_: SimpleNamespace(token_bound=65 if change == "provider" else 64),
+    )
+    with pytest.raises(ContractViolation, match=code):
+        await app.recover_diagnosis(CASE)
+    with store.transaction(write=False) as tx:
+        assert tx.get(CASE).status == CaseStatus.RUNNING
+        assert not tx.diagnosis_events(CASE)

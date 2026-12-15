@@ -2,20 +2,16 @@
 
 from __future__ import annotations
 
-
 from anthill.case.records import (
     DiagnosisGoal,
-    ReportedSymptom,
-    SymptomType,
+    Symptom,
     TaskContract,
 )
-from anthill.entrypoints.interpretation import infer_protocol_domains
 from anthill.knowledge import (
     protocol_acronyms,
     protocol_knowledge_for_text,
     validate_protocol_vocabulary,
 )
-
 
 #: 旧 `interpretation._PROTOCOL_ACRONYMS` 的完整取值；知识模型必须覆盖它。
 _LEGACY_ACRONYMS = {
@@ -59,11 +55,10 @@ def _task(description: str, *, hints: tuple[str, ...] = ("CE",)) -> TaskContract
         question=description,
         goal=DiagnosisGoal(
             symptoms=(
-                ReportedSymptom(
+                Symptom(
                     symptom_id="symptom-1",
                     description=description,
                     object_hints=hints,
-                    symptom_type=SymptomType.REACHABILITY_FAILURE,
                 ),
             )
         ),
@@ -119,12 +114,6 @@ def test_matching_preserves_word_boundary_semantics() -> None:
     assert "vlan" in protocol_knowledge_for_text("Vlanif120 is down")
     # 大小写不敏感。
     assert protocol_knowledge_for_text("the BGP session flapped") == frozenset({"bgp"})
-
-
-def test_keywords_are_consumed_by_interpretation() -> None:
-    task = _task("Destination 10.9.9.9 is unreachable from CE.")
-    goal = task.goal
-    assert infer_protocol_domains(goal=goal, reported_context=()) == frozenset()
 
 
 def test_acronym_vocabulary_is_complete() -> None:

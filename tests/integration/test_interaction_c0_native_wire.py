@@ -9,13 +9,12 @@ import json
 import httpx
 from test_runtime_provider import install_transport
 
-from anthill.case.application import VerificationCaseApplication
-from anthill.case.commands import StartDiagnosisCommand
-from anthill.network.reads import READ_CLI
+from anthill.entrypoints.application import VerificationCaseApplication
+from anthill.entrypoints.input import StartDiagnosisCommand
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-
+from anthill.network.reads import READ_CLI
 
 
 def response(*actions):
@@ -66,8 +65,7 @@ async def diagnose(tmp_path, monkeypatch, environment, scenario, mock):
         domain_store=store, model_factory=factory, allow_model_raw_output=True,
     )
     result = await app.start(StartDiagnosisCommand(
-        case_id="case:offline-capture", scenario_id=scenario.scenario_id,
-        question=scenario.question, requested_read_devices=devices,
+        case_id="case:offline-capture", question=scenario.question, requested_read_devices=devices,
     ))
     if errors:
         raise errors[0]

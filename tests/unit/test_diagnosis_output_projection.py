@@ -2,15 +2,21 @@
 
 import pytest
 
-from anthill.case.diagnosis import DiagnosisResult
 from anthill.case.records import OutputSpec
-from anthill.case.result_contract import (
-    DiagnosisDecision, DiagnosisDecisionProposal, FaultLocation, TaskOutputSelection,
+from anthill.case.result import (
+    DiagnosisDecision,
+    DiagnosisResult,
+    FaultLocation,
+    RCAResult,
+    ResultBasisBinding,
+    SourceBinding,
+    TaskOutputSelection,
 )
+from anthill.contracts.references import ReferenceIssue
 from anthill.ctbench.output import scoring_line
 from anthill.entrypoints.presentation import render_diagnosis_result
 from anthill.evidence.observations import VersionAnchor
-from anthill.contracts.references import ReferenceIssue
+from anthill.evidence.pool import EvidenceSpan
 
 
 def fixture_result(selections=()):
@@ -21,16 +27,17 @@ def fixture_result(selections=()):
     )
     return DiagnosisResult(
         case_id="case:test", case_revision=1,
-        proposal=DiagnosisDecisionProposal(
-            decision=DiagnosisDecision.CONCLUDE, case_revision=0,
-            evidence_version="v1", locations=locations, output_selections=selections,
-            locations_by_target={"H": (0, 1)},
-        ),
-        mechanisms={"H": "filtering"},
-        evidence_ids=("E1", "E2"), config_epoch="epoch:1",
-        evidence_versions={"E1": VersionAnchor(
-            config_epoch="epoch:1", observed_at="2026-01-01T00:00:00Z",
-        )},
+        results=(RCAResult(result_id="R1", decision=DiagnosisDecision.CONCLUDE,
+                           summary="Filtering", locations=locations, basis_bindings=tuple(
+                               ResultBasisBinding(reference=ref, source_refs=(ref,)) for ref in ("E1", "E2")),
+                           output_selections=selections, mechanisms={"H": "filtering"}),),
+        config_epoch="epoch:1",
+        source_bindings={ref: SourceBinding(
+            operation="READ_CLI", version=VersionAnchor(
+                config_epoch="epoch:1", observed_at="2026-01-01T00:00:00Z"),
+            span=EvidenceSpan(span_id=ref, observation_id="O1", stream="stdout",
+                start_byte=i, end_byte=i+1, blob_digest="a"*64, slice_digest="b"*64))
+            for i, ref in enumerate(("E1", "E2"))},
     )
 
 
@@ -41,7 +48,7 @@ def spec(*, closed=True):
         alternate_field_sets=(("fault-node", "fault-port", "fault-reason"),),
         one_fault_per_line=True,
         allowed_fault_reasons=("export-policy", "interface IP error"),
-        fault_reasons_by_locator=({
+        adapter_options=({
             "destination-IP": ("export-policy",), "fault-port": ("interface IP error",),
         } if closed else {}),
     )
@@ -95,3 +102,22 @@ def test_human_display_keeps_multiple_locations_and_references_without_task_choi
 def test_benchmark_does_not_manufacture_rows_when_no_selection_was_committed():
     with pytest.raises(ValueError, match="no CTBench output selections"):
         render_diagnosis_result(fixture_result(), spec())
+
+
+def test_two_results_keep_local_output_indexes_and_distinct_devices():
+    first = fixture_result((TaskOutputSelection(
+        location_index=0, destination="203.0.113.7", fault_reason="export-policy",
+    ),))
+    row, = first.results
+    second = row.model_copy(update={
+        "result_id": "R2", "mechanisms": {"hyp:second@1": "Interface address mismatch"},
+        "locations": (row.locations[0].model_copy(update={"device": "edge-c"}),),
+        "output_selections": (TaskOutputSelection(
+            location_index=0, fault_port="GE0/2", fault_reason="interface IP error",
+        ),),
+    })
+    result = first.model_copy(update={"results": (row, second)})
+    assert render_diagnosis_result(result, spec()).splitlines() == [
+        "edge-b;203.0.113.7;export-policy", "edge-c;GE0/2;interface IP error",
+    ]
+    assert [item.output_selections[0].location_index for item in result.results] == [0, 0]

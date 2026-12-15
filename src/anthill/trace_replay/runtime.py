@@ -3,7 +3,7 @@
 import json
 from collections import Counter
 
-from anthill.entrypoints.presentation import render_diagnosis_result
+from anthill.entrypoints.presentation import present_case
 from anthill.evidence.raw_outputs import RawOutputError
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
@@ -136,9 +136,8 @@ def build_runtime(db_path, case_id, *, sdk_root=None):
             result = case.diagnosis_result
             terminal["final"] = result.model_dump(mode="json")
             terminal["decision"] = result.diagnostic_decision
-            try:
-                terminal["answer"] = render_diagnosis_result(result, case.task.output_spec)
-            except (ValueError, TypeError):
+            terminal["answer"], error = present_case(case, terminal)
+            if error:
                 notes.append("最终结果未能呈现，详见原始提交")
     missing = sum(e["kind"] == "provider_request" and "request" not in e for e in events)
     if missing:

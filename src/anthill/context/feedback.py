@@ -132,7 +132,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                 pending.extend(value.values())
             elif isinstance(value, (list, tuple)):
                 pending.extend(value)
-            elif isinstance(value, str) and ":" in value:
+            elif isinstance(value, str) and (":" in value or value in dependencies or value in changed):
                 ref = value.partition("@")[0]
                 if ref not in seen:
                     seen.add(ref)

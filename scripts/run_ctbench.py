@@ -17,18 +17,20 @@ from uuid import uuid4
 from pydantic import JsonValue
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.application import VerificationCaseApplication
-from anthill.case.commands import CaseRunResult, StartDiagnosisCommand
-from anthill.case.records import CaseStatus, DiagnosisGoal, OutputSpec, TaskContract
+from anthill.case.records import CaseStatus, DiagnosisGoal, TaskContract
 from anthill.contracts.errors import DomainError
 from anthill.ctbench import CTBenchCase, CTBenchClient
+from anthill.ctbench.output import benchmark_output
 from anthill.ctbench.session import CTBenchEnvironment
+from anthill.entrypoints.application import VerificationCaseApplication
+from anthill.entrypoints.input import StartDiagnosisCommand
 from anthill.entrypoints.pipeline import (
     config_enabled,
     deepseek_thinking_enabled,
     diagnosis_enabled,
     load_pipeline_config,
 )
+from anthill.entrypoints.presentation import CaseRunResult
 from anthill.entrypoints.replay import export_replay
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.evidence.raw_outputs import RawOutputStore
@@ -83,31 +85,6 @@ def _configure_case(args: argparse.Namespace, config: dict[str, str | None]) -> 
 def _replay_guidance() -> str:
     """Describe static replay and the evidence boundary without using laboratory identifiers."""
     return "\n" + REPLAY_GUIDANCE
-
-
-def _reason_labels(question: str, family: str) -> dict[str, str]:
-    section = re.search(
-        rf"^{family} fault output format:[^\n]*?Fault root causes include: (.*?)\. If multiple",
-        question, flags=re.MULTILINE,
-    )
-    if section is None:
-        raise ValueError(
-            f"CTBench question is missing the public {family.lower()} fault categories"
-        )
-    labels = [item.strip(" ;") for item in re.split(r"\(\d+\)", section[1]) if item.strip(" ;")]
-    return {label.casefold(): label for label in labels}
-
-
-def _ctbench_output_spec(question: str) -> OutputSpec:
-    return OutputSpec(
-        format="LINE_RECORDS", delimiter=";", one_fault_per_line=True,
-        fields=("fault-node", "destination-IP", "fault-reason"),
-        alternate_field_sets=(("fault-node", "fault-port", "fault-reason"),),
-        fault_reasons_by_locator={
-            "destination-IP": tuple(_reason_labels(question, "Route").values()),
-            "fault-port": tuple(_reason_labels(question, "Port").values()),
-        },
-    )
 
 
 def _replay_environment(args: argparse.Namespace, case: CTBenchCase) -> CTBenchEnvironment:
@@ -188,9 +165,9 @@ async def _diagnose(
         case_timeout_seconds=case_timeout_seconds,
     )
     return await app.start(StartDiagnosisCommand(
-        case_id=case_prefix + uuid4().hex, scenario_id=case.scenario_id, question=case.question,
+        case_id=case_prefix + uuid4().hex, question=case.question,
         requested_read_devices=set(readable_devices),
-        output_spec=_ctbench_output_spec(case.question),
+        output_spec=benchmark_output(case.question),
     ))
 
 

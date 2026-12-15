@@ -51,3 +51,18 @@ class ConnectedNetwork(Protocol):
 
 class DiagnosisEnvironment(Protocol):
     async def connect(self) -> ConnectedNetwork: ...
+
+
+def deployment_inventory(network: ConnectedNetwork, previous=None):
+    from anthill.network.inventory import attested_inventory
+
+    inventory = attested_inventory(
+        lab_name=network.directory.lab_name, devices=network.directory.devices,
+        source_ref=network.inventory_source_ref,
+        config_epoch=network.snapshot.config_epoch if network.snapshot else None,
+    )
+
+    if previous is not None and inventory not in previous:
+        from anthill.contracts.errors import ContractViolation
+        raise ContractViolation("RECOVERY_DEPLOYMENT_CHANGED")
+    return inventory

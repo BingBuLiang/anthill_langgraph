@@ -10,7 +10,7 @@ import pytest
 @pytest.mark.parametrize("module", [
     "anthill.host.permissions",
     "anthill.host.executor",
-    "anthill.case.application",
+    "anthill.entrypoints.application",
     "anthill.reasoning.graph",
     "anthill.context.projection",
     "anthill.topology.query",

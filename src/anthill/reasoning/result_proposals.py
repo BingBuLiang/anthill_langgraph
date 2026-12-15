@@ -1,4 +1,4 @@
-"""Agent diagnosis inputs. Case admission still owns all binding and verification."""
+"""Agent diagnosis inputs. Host admission owns all binding and verification."""
 
 from re import fullmatch
 from typing import Annotated, Literal, Self
@@ -15,7 +15,7 @@ from anthill.agents.general_diagnosis.terminal import (
     ReportRef,
     TerminalAction,
 )
-from anthill.case.result_contract import DiagnosisRef, FaultKind, HypothesisRef
+from anthill.case.result import DiagnosisRef, FaultKind, HypothesisRef, ResultID
 from anthill.contracts.base import ProposalText, StrictModel
 from anthill.reasoning.records import Text
 
@@ -204,7 +204,7 @@ class Finish(StrictModel):
         }
     }
 
-    results: list[Annotated[str, Field(pattern=r"^result:.+")]] = Field(
+    results: list[ResultID] = Field(
         min_length=1, description="Saved Result IDs to include."
     )
     note: ProposalText = Field(

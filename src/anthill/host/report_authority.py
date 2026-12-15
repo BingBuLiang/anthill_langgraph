@@ -217,7 +217,8 @@ def current_reports(
     """Keep every applicable reply, including counterevidence pending delivery."""
     active = {}
     if source_current is None:
-        source_current = lambda pin: source_is_current(tx, case_id, pin)
+        def source_current(pin):
+            return source_is_current(tx, case_id, pin)
     for msg in formal_reports(tx, case_id):
         if msg["receiver"] != actor:
             continue
@@ -244,7 +245,10 @@ def current_reports(
             )
             if any(not source_current(pin) for pin in sources):
                 continue
-            active[msg["message_id"], verdict["target_ref"]] = {**verdict, "source_pins": sources}
+            active[msg["message_id"], verdict["target_ref"]] = {
+                **verdict, "source_pins": sources,
+                "claim_pins": tuple(dict.fromkeys(pin for proof in proofs for pin in proof["claims"])),
+            }
     return active
 
 
@@ -271,3 +275,63 @@ def require_selected_reports(target, refs, field, *, current, delivered):
         raise ContractViolation("RCA_CONTESTED_MECHANISM")
     if not candidates or not all(full_support(item) for item in candidates):
         raise ContractViolation("RCA_INDEPENDENT_HVA_REPORT_REQUIRED")
+
+
+def report_guidance(target, current, delivered):
+    """Explain a failed save using only applicable sources and disclosed HVA judgments."""
+    key = canonical_ref(target)
+    visible = [
+        review for (mid, pin), review in current.items()
+        if pin in delivered.get(mid, ()) and canonical_ref(pin) == key
+    ]
+    exact = [review for review in visible if review["target_ref"] == target]
+    if not exact:
+        if visible:
+            return (
+                "The delivered REPORT concerns a different version of this hypothesis. "
+                "Request fresh HVA review of the current version; old reviews cannot transfer."
+            )
+        return (
+            "No applicable independent HVA REPORT has been delivered for this hypothesis. "
+            "Request verification of its exact version and wait for the REPORT. "
+            "A HANDOFF is not a REPORT."
+        )
+    if all(review["coverage"] == "PARTIAL" and review["verdict"] != "REFUTED" for review in exact):
+        return (
+            "The delivered REPORT coverage for this version is only PARTIAL. "
+            "Investigate gaps and request reassessment, or save a grounded PARTIAL diagnosis "
+            "with unresolved issues. CONCLUDE requires FULL_MECHANISM support."
+        )
+    return "Select a delivered FULL_MECHANISM, SUPPORTED REPORT for this version or reassess."
+
+
+def select_support(action, current, delivered, received, result_ref):
+    if action.kind == "CONCLUDE" and not action.reports:
+        # Only a new proposal may resolve an omitted selection. FINISH never reselects.
+        matches = [
+            mid for (mid, target), review in current.items()
+            if target == action.hypothesis and target in delivered.get(mid, ())
+            and full_support(review)
+        ]
+        if result_ref is not None or len(matches) != 1:
+            raise ReferenceIssue(
+                "RCA", "INDEPENDENT_HVA_REPORT_REQUIRED", "reports", "",
+                guidance=(
+                    report_guidance(action.hypothesis, current, delivered)
+                    if result_ref is None and action.hypothesis in received
+                    else "Select delivered full support for this exact mechanism."
+                ),
+            )
+        action = action.model_copy(update={"reports": tuple(matches)})
+    return action
+
+
+def delivered_review(state, current, delivered, ref, target):
+    """Resolve an adopted judgment for either a complete or a partial finding."""
+    if target not in delivered.get(ref, ()) or (ref, target) not in current:
+        raise ContractViolation("RCA_REPORT_NOT_CITED_OR_DELIVERED")
+    key = canonical_ref(target)
+    subject = state.hypothesis(key) or state.claims.get(key)
+    if subject is None or target != f"{key}@{subject.version}":
+        raise ContractViolation("RCA_REPORT_TARGET_MISMATCH")
+    return current[ref, target]

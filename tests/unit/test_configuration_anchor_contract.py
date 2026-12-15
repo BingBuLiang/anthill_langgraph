@@ -8,16 +8,14 @@ import pytest
 from pydantic import ValidationError
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.decision import TERMINAL_PROPOSAL
-from anthill.case.result_contract import FaultLocation
+from anthill.case.result import FaultLocation
 from anthill.evidence.capture import configuration_capture_complete
 from anthill.evidence.coverage import complete_configuration_coverage
-from anthill.host.epochs import ContextEpochs
+from anthill.evidence.observations import ObservationStatus, RawOutputRef
 from anthill.evidence.pool import EvidenceSpan
-from anthill.evidence.observations import RawOutputRef
-from anthill.evidence.observations import ObservationStatus
+from anthill.host.epochs import ContextEpochs
 from anthill.host.executor import runtime_hooks
-
+from anthill.host.results import TERMINAL_PROPOSAL
 from anthill.reasoning.result_proposals import SaveDiagnosis
 
 MISSING = {"fault_kind": "MISSING", "object": "设备缺少所需策略", "references": ["E1"]}

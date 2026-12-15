@@ -4,6 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from anthill.contracts.errors import ContractViolation
+from anthill.contracts.references import ReferenceIssue
 from anthill.reasoning.records import BoundRef, Relation
 from anthill.topology.versions import topology_ref
 
@@ -54,3 +55,34 @@ def trace(state, root: BoundRef, *, material=None, historical=False, include_ref
             elif not topology_ref(row.source.ref):
                 evidence[row.source] = None
     return Trace(tuple(claims), tuple(evidence), tuple(edges))
+
+
+def contested(state, target, material):
+    """Retain current objections unless their sole historical grounding was withdrawn."""
+    for edge in state.relations:
+        if edge.relation != "REFUTES" or f"{edge.target.ref}@{edge.target.version}" != target:
+            continue
+        source = state.claims.get(edge.source.ref)
+        if (source.version if source else material(edge.source.ref)) != edge.source.version:
+            continue
+        if source:
+            historical = trace(state, edge.source, historical=True, include_refutations=False)
+            live = trace(state, edge.source, material=material, include_refutations=False)
+            # A withdrawn sole basis no longer contests. Preserve independent live
+            # objections, including ungrounded objections and hidden REPORTs.
+            if historical.evidence and not live.evidence:
+                continue
+        return True
+
+    return False
+
+
+def claim_ancestry(state, root, topology_version, field, reference):
+    """A revised ancestor or a changed topology pin invalidates this citation."""
+    ancestry = trace(state, root, historical=True, include_refutations=False)
+    if any(state.claims[pin.ref].version != pin.version for pin in ancestry.claims) or any(
+        topology_ref(edge.source.ref) and topology_version(edge.source.ref) != edge.source.version
+        for edge in ancestry.relations
+    ):
+        raise ReferenceIssue("CLAIM", "STALE", field, reference)
+    return ancestry

@@ -6,12 +6,10 @@ from datetime import UTC, datetime
 import pytest
 
 from anthill.agents.general_diagnosis.terminal import ConcludeAction
-from anthill.topology.query import select_topology
 from anthill.context.cognition import project_knowledge
 from anthill.contracts.errors import ContractViolation
+from anthill.evidence.observations import ObservationRecord, ObservationStatus, RawOutputRef
 from anthill.evidence.pool import EvidenceSpan
-from anthill.evidence.observations import ObservationRecord, RawOutputRef
-from anthill.evidence.observations import ObservationStatus
 from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.records import (
     BoundRef,
@@ -23,6 +21,7 @@ from anthill.reasoning.records import (
     RelationKind,
 )
 from anthill.topology.pool import AddEdge, TopologyPool, UpsertNode
+from anthill.topology.query import select_topology
 from anthill.topology.versions import topology_version
 
 CASE = "case:view"
@@ -100,7 +99,7 @@ def snapshot():
             "target_ref": target, "verdict": "SUPPORTED", "coverage": "FULL_MECHANISM",
             "reason": "Agent assessment.", "references": ["claim:1@1"], "source_pins": (pin,),
         }
-        results[f"result:{n}"] = ConcludeAction.model_validate({
+        results[f"R{n}"] = ConcludeAction.model_validate({
             "summary": f"Saved diagnosis {n}.", "hypothesis": target, "reports": [f"m:{n}"],
             "locations": [{"device": "fixture", "object": "record", "fault_kind": "OPERATIONAL",
                            "references": ["claim:1@1"]}],
@@ -130,7 +129,7 @@ def test_gda_no_display_caps_no_loss_of_existing_results(snapshot):
     assert len(view["cognition"]["nodes"]) == 72
     assert len(view["cognition"]["relations"]) == 74
     assert [e["target_ref"] for e in view["cognition"]["evaluations"]] == ["hyp:1@1", "hyp:2@1"]
-    assert [r["result_ref"] for r in view["results"]] == ["result:1", "result:2"]
+    assert [r["result_ref"] for r in view["results"]] == ["R1", "R2"]
     assert [r["summary"] for r in view["results"]] == ["Saved diagnosis 1.", "Saved diagnosis 2."]
     assert not view["cognition"]["unavailable_dependencies_of"]
     assert json.dumps(view) == json.dumps(project_knowledge(GDA, **snapshot))
@@ -168,7 +167,7 @@ def test_reprojection_drops_old_reports_and_inapplicable_results(snapshot):
     commit(snapshot["state"], "revise", hypotheses=[
         Hypothesis(ref="hyp:1", version=2, mechanism="Updated mechanism.", producer=OWNER),
     ])
-    snapshot["can_view"] = lambda pin: pin != "result:2"
+    snapshot["can_view"] = lambda pin: pin != "R2"
     after = project_knowledge(GDA, **snapshot)
     assert "Candidate 1" not in json.dumps(after) and "Updated mechanism." in json.dumps(after)
     assert [r["message_id"] for r in after["cognition"]["evaluations"]] == ["m:2"]

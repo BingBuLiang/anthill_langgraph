@@ -303,7 +303,7 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
     ):
         return False
     notices = {item["result_ref"] for item in context["projection"].get("diagnostic_coverage", ())}
-    if any(pin.startswith("result:") and pin not in notices for pin in materials):
+    if any((pin.startswith("R") and pin[1:].isdigit()) and pin not in notices for pin in materials):
         return False
     receipts = [e["sequence"] for e in context["events"] if e["sequence"] in confirmed]
     tx.confirm(case_id, actor, turn, receipts)

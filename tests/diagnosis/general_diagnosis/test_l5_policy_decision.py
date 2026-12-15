@@ -6,22 +6,19 @@ import pytest
 from pydantic import ValidationError
 
 from anthill.case.records import CaseRecord, DiagnosisGoal, OutputSpec, TaskContract
-from anthill.reasoning.records import Hypothesis, Producer, CognitionCommit
-from anthill.host.epochs import ContextEpochs
-from anthill.case.diagnosis import DiagnosisResult
-from anthill.case.result_contract import FaultLocation
-from anthill.case.decision_basis import freeze_result_sources
-from anthill.evidence.pool import register_span
-from anthill.network.reads import ReadRequest
-from anthill.evidence.observations import ObservationRecord, RawOutputRef
-from anthill.ctbench.output import scoring_line
+from anthill.case.result import DiagnosisResult, FaultLocation, RCAResult
+from anthill.contracts.errors import ContractViolation
+from anthill.contracts.references import ReferenceIssue
 from anthill.entrypoints.presentation import render_diagnosis_result
-
-from anthill.host.decision_sources import response_sources
+from anthill.evidence.observations import ObservationRecord, RawOutputRef
+from anthill.evidence.pool import register_span
+from anthill.host.decision_sources import freeze_result_sources, response_sources
+from anthill.host.epochs import ContextEpochs
+from anthill.host.results import TERMINAL_PROPOSAL
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-
-from anthill.case.decision import TERMINAL_PROPOSAL, evaluate_response
+from anthill.network.reads import ReadRequest
 from anthill.reasoning.graph import EpistemicState
+from anthill.reasoning.records import CognitionCommit, Hypothesis, Producer
 
 DEVICE = "edge-a"
 PREFIX = "198.51.100.0/24"
@@ -144,49 +141,28 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
     }
 
     def admit(action):
-        # Actual independent report and receipt are tested separately through SDK.
+        # Exercise real receipt, location, snapshot and presentation logic in isolation.
+        decision = TERMINAL_PROPOSAL.validate_python(action)
         with store.transaction(write=False) as tx:
+            bind, locate = response_sources(tx, case.case_id, actor, EPOCHS, state, lambda *_: None)
+            located, bounds = locate(decision.locations[0], "locations[0]")
+            sources, index = freeze_result_sources([*(bind(ref, "basis") for ref in decision.basis), *bounds])
+            row = RCAResult(result_id="R1", decision=decision.kind, summary=decision.summary,
+                locations=(located,), output_selections=decision.output_selections,
+                mechanisms={decision.hypothesis: state.hypothesis("hyp:test").mechanism},
+                basis_bindings=index)
+            return DiagnosisResult(case_id=case.case_id, case_revision=1, results=(row,),
+                                   source_bindings=sources, config_epoch=EPOCHS.config_epoch)
 
-            def assemble(proposal, chosen, basis):
-                sources, index = freeze_result_sources(basis)
-                versions = {row.evidence_id: row.version for row in sources.values()}
-                return DiagnosisResult(
-                    case_id=case.case_id,
-                    case_revision=case.revision + 1,
-                    proposal=proposal,
-                    mechanisms={ref: item.mechanism for ref, item in chosen.items()},
-                    source_bindings=sources,
-                    basis_bindings=index,
-                    evidence_versions=versions,
-                    evidence_ids=tuple(versions),
-                    config_epoch=EPOCHS.config_epoch,
-                )
-
-            return evaluate_response(
-                TERMINAL_PROPOSAL.validate_python(action),
-                case=case,
-                state=state,
-                evidence_version="policy",
-                bind_version=lambda ref, *_: ref.rsplit("@", 1)[0],
-                sources=lambda: response_sources(
-                    tx, case.case_id, actor, EPOCHS, state, lambda *_: None
-                ),
-                require_reports=lambda *_: None,
-                bind_report=lambda *_: None,
-                check_output=scoring_line,
-                assemble=assemble,
-            )
-
-    result, issue = admit(payload)
-    assert issue is None
+    result = admit(payload)
     first = spans["E1"]
     assert result.source_bindings[first.span_id].span == first
-    assert result.source_bindings["E1"].observation_id == "O1"
+    assert result.source_bindings["E1"].span.observation_id == "O1"
     expected_basis = {"E1", *({"E4"} if history == "processed" else set())}
     assert set(result.evidence_ids) == expected_basis | {"E1"}
     assert result.config_epoch == EPOCHS.config_epoch
     assert render_diagnosis_result(result, case.task.output_spec) == f"{DEVICE};{DESTINATION};import-policy"
-    assert result.proposal.locations[0].references == (first.span_id,)
+    assert result.results[0].locations[0].references == (first.span_id,)
     with pytest.raises(ValidationError) as duplicate:
         admit(payload | {"selected": [payload, payload]})
     assert duplicate.value.errors()[0]["loc"] == ("selected",)
@@ -194,24 +170,22 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
     second = spans["E2"]
     different_source = location.model_copy(update={"references": (second.span_id,)})
     selected = payload | {"locations": [different_source.model_dump()]}
-    rebound, issue = admit(selected)
-    assert issue is None
-    assert rebound.proposal.locations[0].references == (second.span_id,)
+    rebound = admit(selected)
+    assert rebound.results[0].locations[0].references == (second.span_id,)
     assert set(rebound.evidence_ids) == expected_basis | {"E2"}
-    assert rebound.source_bindings[second.span_id].observation_id == second.observation_id
+    assert rebound.source_bindings[second.span_id].span.observation_id == second.observation_id
     assert rebound.source_bindings[second.span_id].span == second
     assert rebound.source_bindings[second.span_id].span.blob_digest != result.source_bindings[first.span_id].span.blob_digest
 
-    _, missing = admit(selected | {"locations": [different_source.model_dump() | {"references": ["E999"]}]})
-    assert missing["code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED"
-    _, issue = admit(selected | {"locations": [location.model_dump() | {"device": "unrelated"}]})
-    assert any(row["code"] == "FAULT_LOCATION_DEVICE_MISMATCH" for row in issue["errors"])
-
+    with pytest.raises(ReferenceIssue, match="DIAGNOSIS_BASIS_NOT_DELIVERED"):
+        admit(selected | {"locations": [different_source.model_dump() | {"references": ["E999"]}]})
+    with pytest.raises(ReferenceIssue, match="FAULT_LOCATION_DEVICE_MISMATCH"):
+        admit(selected | {"locations": [location.model_dump() | {"device": "unrelated"}]})
 
     with store.transaction() as tx:
         tx.record(case.case_id, kind="runtime_epochs",config_epoch="new",state_epoch=EPOCHS.state_epoch)
-    _, invalid = admit(selected)
-    assert invalid["code"] == "EVIDENCE_VERSION_MISMATCH"
+    with pytest.raises(ContractViolation, match="EVIDENCE_VERSION_MISMATCH"):
+        admit(selected)
 
 
 def test_conclude_cannot_delegate_or_omit_causal_basis() -> None:

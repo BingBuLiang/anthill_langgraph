@@ -3,10 +3,9 @@
 from asyncio import timeout
 from time import time
 
-from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
+from anthill.agents.scoping.gaps import detect_gaps
 from anthill.agents.scoping.merge import propose_task_interpretation
-from anthill.case.commands import StartDiagnosisCommand
-from anthill.entrypoints.input import checked_interpretation
+from anthill.entrypoints.input import StartDiagnosisCommand, checked_interpretation
 from anthill.entrypoints.interpretation import TaskInterpretation, TaskInterpretationDraft
 from anthill.host.budget import BudgetLedger
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
@@ -66,8 +65,6 @@ async def interpret_request(
     )
 
     model_error = None
-    # An unknown protocol is a question for investigation, not incomplete user intent.
-    gaps = tuple(gap for gap in gaps if gap is not InterpretationGap.NO_PROTOCOL_DOMAIN)
     proposal = None
     if model is not None and gaps:
         call = "task-interpretation"

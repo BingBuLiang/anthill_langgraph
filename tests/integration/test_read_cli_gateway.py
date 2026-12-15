@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from anthill.case.records import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
+from anthill.case.records import CaseRecord, DiagnosisGoal, Symptom, TaskContract
 from anthill.evidence.observations import InMemoryObservationStore, ObservationStatus
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
@@ -29,7 +29,7 @@ def _make_case(
             question="Check OSPF neighbor on CE",
             goal=DiagnosisGoal(
                 symptoms=(
-                    ReportedSymptom(symptom_id="sym-1", description="OSPF adjacency down on CE"),
+                    Symptom(symptom_id="sym-1", description="OSPF adjacency down on CE"),
                 )
             ),
             readable_devices=readable_devices,

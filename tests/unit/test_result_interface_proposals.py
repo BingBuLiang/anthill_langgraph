@@ -7,8 +7,8 @@ from pydantic import TypeAdapter, ValidationError
 
 from anthill.agents.general_diagnosis.terminal import ConcludeAction, TerminalAction
 from anthill.case.records import OutputSpec
-from anthill.ctbench.output import scoring_line
 from anthill.contracts.references import ReferenceIssue
+from anthill.ctbench.output import scoring_line
 from anthill.host.native_tools import compact_schema
 from anthill.host.validation import validation_detail
 from anthill.reasoning.result_proposals import Finish, SaveDiagnosis, result_field
@@ -74,7 +74,7 @@ _SPEC = OutputSpec(
     format="LINE_RECORDS",
     fields=("fault-node", "destination-IP", "fault-reason"),
     alternate_field_sets=(("fault-node", "fault-port", "fault-reason"),),
-    fault_reasons_by_locator={"destination-IP": ("route",), "fault-port": ("port",)},
+    adapter_options={"destination-IP": ("route",), "fault-port": ("port",)},
 )
 
 
@@ -250,7 +250,7 @@ def test_missing_or_invalid_branch_requirements_are_rejected(payload):
 
 
 def test_finish_maps_only_explicit_selections_and_never_infers_a_result():
-    selected = ["result:b", "result:a"]
+    selected = ["R2", "R1"]
     assert Finish.model_validate({"results": selected}).internal() == {
         "references": selected,
         "content": "Finish with the selected Results.",

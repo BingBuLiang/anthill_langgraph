@@ -4,15 +4,30 @@ from collections import Counter
 from datetime import UTC, datetime
 
 import pytest
-from test_runtime_evaluation import CASE, GDA, HVA, INSPECT, WAIT, append_observation, diagnose, proposal
+from test_runtime_evaluation import (
+    CASE,
+    GDA,
+    HVA,
+    INSPECT,
+    WAIT,
+    append_observation,
+    diagnose,
+    proposal,
+)
 from test_structural_assertions_k4 import (
-    CFG, STATE, StructuralEnvironment, SCOPING, interface, record_nodes, restore,
+    CFG,
+    SCOPING,
+    STATE,
+    StructuralEnvironment,
+    interface,
+    record_nodes,
+    restore,
 )
 
 from anthill.case.records import CaseStatus
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
-from anthill.host.policy import HostPolicy
 from anthill.host.history import delivered_messages
+from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.reads import ReadRequest
 from anthill.reasoning.graph import EpistemicState
@@ -142,4 +157,4 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
         else:
             assert finish["outcome"] == "ACCEPTED" and result.status == CaseStatus.COMPLETED
             assert result.diagnosis_result.evidence_ids == (pins["state"],)
-            assert result.diagnosis_result.proposal.report_refs == (pins["review"],)
+            assert tuple(ref for row in result.diagnosis_result.results for refs in row.reports.values() for ref in refs) == (pins["review"],)

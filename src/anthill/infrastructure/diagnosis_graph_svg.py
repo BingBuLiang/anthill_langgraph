@@ -511,9 +511,9 @@ def cognition_svg_view(snapshot: dict) -> dict:
         for index, item in enumerate(graph["relations"])
         if item["source"]["ref"] in visible and item["target"]["ref"] in visible
     ]
-    proposal = (snapshot.get("diagnosis_result") or {}).get("proposal", {})
+    results = (snapshot.get("diagnosis_result") or {}).get("results", ())
     limitations = [
-        {"kind": "unresolved_condition", "text": item} for item in proposal.get("unresolved", ())
+        {"kind": "unresolved_condition", "text": item} for result in results for item in result.get("unresolved", ())
     ]
     for relation in graph["relations"]:
         if relation["source"]["ref"] not in visible:

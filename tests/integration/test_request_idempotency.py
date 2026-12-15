@@ -13,9 +13,9 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from test_interaction_history_completion import copy_history_fixture
 from test_communication_runtime import allow, ask, create, role
 from test_interaction_c0_native_wire import response
+from test_interaction_history_completion import copy_history_fixture
 from test_runtime_evaluation import (
     CASE,
     GDA,
@@ -30,8 +30,8 @@ from test_runtime_provider import install_transport
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.ctbench import CTBenchCase
-from anthill.host.epochs import current_epochs
 from anthill.host.dispatch import dispatch, start
+from anthill.host.epochs import current_epochs
 from anthill.host.executor import runtime_hooks, validate_runtime_input
 from anthill.host.history import delivered_messages, material_delivered, record_reply
 from anthill.host.loop import run_case
@@ -78,7 +78,7 @@ async def test_public_question_and_same_batch_idempotency(tmp_path, monkeypatch)
             assert ctx["owner"] == GDA and private not in dumps(wire)
             assert len(ctx["events"]) == int(n == 1) and len(ctx["inbound"]) == 1
             if n == 1:
-                return [("finish", {"note": "Attempt", "results": ["result:x"]})]
+                return [("finish", {"note": "Attempt", "results": ["R99"]})]
             return [WAIT]
         if n == 1:
             return [request] * 3

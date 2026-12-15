@@ -1157,14 +1157,12 @@ async def test_missing_required_tool_fails_before_sdk_call(store):
 
 
 def terminal_setup(store):
-    from anthill.case.results import admit_finish
-    from anthill.case.decision import candidate_for
-    from anthill.case.results import propose_result
     from anthill.context.cognition import diagnosis_context
+    from anthill.host.results import admit_finish, propose_result
     from anthill.reasoning.graph import EpistemicState
 
     def resolve(tx, case, actor, ref):
-        candidate = candidate_for(tx, case, ref)
+        candidate = tx.saved_result(case, ref)
         return ref if candidate and candidate["actor"] == actor else None
 
     def terminal_projection(tx, case, actor, turn_history, *, events):
@@ -1219,7 +1217,7 @@ async def test_t21_finish_commit_survives_crash_before_cleanup(store, monkeypatc
     assert len([e for e in log if e["kind"] == "finished"]) == 1 and after == ledger
     assert [e["outcome"] for e in log if e["kind"] == "closed"] == ["CANCELLED"]
     with store.transaction(write=False) as tx:
-        assert tx.get(CASE).diagnosis_result.action_digest == end["action_digest"]
+        assert tx.finish_digest(tx.get(CASE).diagnosis_result, (end["turn"], end["tool_call_id"])) == end["action_digest"]
 
 
 @pytest.mark.parametrize("explicit_wait", [True, False])

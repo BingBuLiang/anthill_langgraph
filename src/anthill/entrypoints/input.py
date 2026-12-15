@@ -8,9 +8,8 @@ from pydantic import Field, field_validator
 
 from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 from anthill.agents.scoping.merge import TaskInterpretationProposal, merge_interpretation
+from anthill.case.records import OutputSpec, TaskContract
 from anthill.contracts.base import StrictModel
-from anthill.case.records import TaskContract
-from anthill.case.commands import StartDiagnosisCommand
 from anthill.contracts.errors import ContractViolation
 from anthill.entrypoints.interpretation import (
     TaskInterpretation,
@@ -19,6 +18,16 @@ from anthill.entrypoints.interpretation import (
     extract_seeds,
 )
 from anthill.host.policy import EffectivePolicy
+
+
+class StartDiagnosisCommand(StrictModel):
+    """启动新 Case 的原始请求。指定读取设备只能收窄 Host 授权，排除故障目标仍可允许对照读取。"""
+
+    case_id: str = Field(min_length=1)
+    question: str = Field(min_length=1)
+    requested_read_devices: set[str] = Field(default_factory=set)
+    excluded_fault_targets: set[str] = Field(default_factory=set)
+    output_spec: OutputSpec | None = None
 
 
 class ScenarioTaskInput(StrictModel):
@@ -70,18 +79,7 @@ def read_scenario(path: Path) -> ScenarioInput:
 
 
 def interpret_scenario(scenario: ScenarioInput) -> TaskInterpretationDraft:
-    r"""把场景里的 Question 交给确定性解释器，得到结构化候选。
-
-    这只是“入口 → 解释”的适配，而且只做规则能覆盖的部分：返回的
-    $\hat g,\hat\pi_u,\hat\omega,\hat\eta$ 还没有经过 Host 核定，也没有经过
-    Scoping Agent 补齐。缺口由 `scenario_gaps()` 报告。
-
-    Args:
-        scenario: 已校验的场景输入。
-
-    Returns:
-        可能不完整的解释结果；`goal` 可以为 `None`。
-    """
+    """Interpret the original scenario question before Host admission."""
     return draft_interpretation(scenario.task.question)
 
 
@@ -181,11 +179,7 @@ def freeze_task(
     policy: EffectivePolicy,
     seed_hints: tuple[str, ...],
 ) -> TaskContract:
-    r"""把解释结果与核定后的策略冻结成 `TaskContract`（$g,\pi,\omega,\eta$ 一次写全）。
-
-    `scope_seeds` 在这里从 Goal 与已报告上下文中抽取，只作为任务线索；
-    它不读取任何预设 Claim Plan，否则初始范围会被“要验证什么”反向决定。
-    """
+    """Freeze the effective grant separately from unverified task hints."""
     return TaskContract(
         question=command.question,
         goal=interpretation.goal,
@@ -196,10 +190,8 @@ def freeze_task(
         denied_operations=policy.denied_operations,
         allowed_config_sections=policy.allowed_config_sections,
         output_spec=command.output_spec or interpretation.output_spec,
-        reported_context=interpretation.reported_context,
-        protocol_domains=command.protocol_domains,
         scope_seeds=tuple(dict.fromkeys((
-            *extract_seeds(goal=interpretation.goal, reported_context=interpretation.reported_context),
+            *extract_seeds(goal=interpretation.goal, question=command.question),
             *seed_hints,
         ))),
     )

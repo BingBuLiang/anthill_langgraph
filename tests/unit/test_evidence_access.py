@@ -4,11 +4,11 @@ from hashlib import sha256
 from json import loads
 
 import pytest
-from tests.archive_fixture import archive_case
 
 from anthill.host.decision_sources import material_delivered
 from anthill.host.resources import BudgetResource as Budget
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from tests.archive_fixture import archive_case
 
 CASE = "case:access"
 
@@ -88,7 +88,7 @@ async def test_exact_native_restore_replays_trace_without_repeating_visible_raw(
             if row.get("name") == "restore_evidence" and row.get("result", {}).get("observation_id") == oid
             and "text" in row["result"]
         ][-1]
-        assert case.task.can_read("CORE_SW_02")
+        assert ("CORE_SW_02" in case.task.readable_devices)
         with pytest.raises(PermissionDenied, match="EXCLUDED_FAULT_TARGET"):
             case.task.require_fault_targets(["CORE_SW_02"])
 

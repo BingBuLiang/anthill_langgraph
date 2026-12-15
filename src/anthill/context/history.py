@@ -123,7 +123,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     if issue := cli_denial(event):
                         task = tx.get(case_id).task
                         device = issue["device"]
-                        safe = safe and task.can_read(device) and (
+                        safe = safe and (device in task.readable_devices) and (
                             READ_CLI in task.allowed_operations and READ_CLI not in task.denied_operations
                         )
                         if safe and issue["allowed_commands"]:

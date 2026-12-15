@@ -152,7 +152,7 @@ def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
         if exc.code == "COMMAND_FAMILY_DENIED":
             exc.allowed_commands = gateway.replay_commands(
                 proposal.device, case_id=case_id,
-                authorized=case.task.can_read(proposal.device), permits=None,
+                authorized=(proposal.device in case.task.readable_devices), permits=None,
             ) or ()
         raise
     attribute = _associate(tx, case_id, actor, proposal, capability, binding)

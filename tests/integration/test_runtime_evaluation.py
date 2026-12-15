@@ -8,12 +8,12 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from anthill.host.report_authority import formal_reports
-from anthill.case.application import VerificationCaseApplication
-from anthill.case.commands import StartDiagnosisCommand
 from anthill.case.records import CaseStatus
+from anthill.entrypoints.application import VerificationCaseApplication
+from anthill.entrypoints.input import StartDiagnosisCommand
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.history import delivered_messages
+from anthill.host.report_authority import formal_reports
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.reads import ReadRequest
@@ -200,7 +200,6 @@ async def diagnose(
         result = await app.start(
             StartDiagnosisCommand(
                 case_id=case_id,
-                scenario_id="offline",
                 question=question,
                 output_spec=output_spec,
             )
@@ -469,7 +468,7 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
             assert [e.get("reason_code") for e in actions if e["name"] == "report"] == ["REQUEST_CLOSED"] * 2
         if scenario in {"full", "missing"}:
             assert case.status == CaseStatus.COMPLETED
-            assert case.diagnosis_result.proposal.report_refs == tuple(refs)
+            assert tuple(ref for row in case.diagnosis_result.results for refs in row.reports.values() for ref in refs) == tuple(refs)
             assert case.diagnosis_result.evidence_ids == (FACT,)
             if scenario=="full":
                 deliveries = {e["actor"]:e["turn"] for e in log if FACT in e.get("raw_spans",())}

@@ -2,8 +2,8 @@
 
 import json
 import os
-from pathlib import Path
 import sqlite3
+from pathlib import Path
 
 import pytest
 from test_p2_material_visibility import READ, READ_POLICY, Replay
@@ -12,7 +12,6 @@ from test_runtime_evaluation import CASE, GDA, WAIT, diagnose, feedback_from_wir
 from anthill.communication.messages import ACTIONS
 from anthill.context.feedback import repetition_feedback
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-
 
 
 def exchange(turn, name, arguments, *, result=None, error=None):
@@ -468,11 +467,11 @@ async def test_interleaving_on_actual_sdk_wire(tmp_path, monkeypatch):
 def test_only_referenced_changes_break_series_including_indirect_result_sources(field):
     actor = "diagnosis.general"
     code = "DIAGNOSIS_BASIS_NOT_DELIVERED"
-    history = [exchange(turn, "finish", {field: ["result:x"]}, error=code)
+    history = [exchange(turn, "finish", {field: ["R99"]}, error=code)
                for turn in "abc"]
     actions = [dict(row, kind="action", actor=actor, ordinal=0) for _, [row] in history]
-    saved = dict(kind="result_proposed", actor=actor, ref="result:x",
-                 proposal={"basis": ["span:p"], "selected": [{"hypothesis": "hyp:a@1"}]})
+    saved = dict(kind="result_proposed", actor=actor, ref="R99",
+                 proposal={"basis": ["E1"], "hypothesis": "hyp:a@1"})
 
     def detect(*changes):
         log = [saved, actions[0], actions[1], *changes, actions[2]]
@@ -482,14 +481,14 @@ def test_only_referenced_changes_break_series_including_indirect_result_sources(
         return dict(kind="cognition_committed", payload={"hypotheses": [{"ref": ref, "version": 2}],
                                                        "claims": [], "relations": []})
 
-    delivery = dict(kind="material_delivered", actor=actor, refs=["span:p"])
-    assert detect(revision("hyp:b"), delivery | {"refs": ["span:q"]})["count"] == 3
+    delivery = dict(kind="material_delivered", actor=actor, refs=["E1"])
+    assert detect(revision("hyp:b"), delivery | {"refs": ["E2"]})["count"] == 3
     assert detect(delivery | {"actor": "diagnosis.verifier"})["count"] == 3
     assert detect(revision("hyp:a")) is None
     assert detect(delivery) is None
-    assert detect(saved | {"ref": "result:new"}) is None
+    assert detect(saved | {"ref": "R100"}) is None
     assert detect(dict(kind="invoked", actor=actor, basis={"execution": "changed-policy"})) is None
-    corrected = exchange("d", "finish", {field: ["result:new"]}, error=code)
+    corrected = exchange("d", "finish", {field: ["R100"]}, error=code)
     assert repetition_feedback([*history, corrected]) is None
 
 

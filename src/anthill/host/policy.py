@@ -17,7 +17,7 @@ def _normalize(devices: Iterable[str]) -> frozenset[str]:
 
 
 def _normalize_operations(operations: Iterable[str]) -> frozenset[str]:
-    """操作标识只去空白，不做大小写归一：它必须与能力注册表的键逐字一致。"""
+    """操作标识只去空白，不做大小写归一：只允许实际支持的 CLI 读取。"""
     return frozenset(operation.strip() for operation in operations if operation.strip())
 
 

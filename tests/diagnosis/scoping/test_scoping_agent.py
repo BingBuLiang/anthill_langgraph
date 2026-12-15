@@ -18,18 +18,14 @@ from pydantic import ValidationError
 
 from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 from anthill.agents.scoping.merge import (
-    SymptomTypeAssignment,
     TaskInterpretationProposal,
     merge_interpretation,
 )
-from anthill.case.records import SymptomDescription, SymptomType, TaskContract
-from anthill.host.resources import BudgetResource
-from anthill.case.errors import TaskInterpretationError
-from anthill.host.scopes import ScopeReadiness
-from anthill.entrypoints.interpretation import draft_interpretation
+from anthill.case.records import TaskContract
+from anthill.entrypoints.interpretation import TaskInterpretationError, draft_interpretation
 from anthill.host.budget import BudgetLedger
 from anthill.host.policy import default_read_policy, resolve_policy
-from anthill.host.scope import initialize_scope
+from anthill.host.resources import BudgetResource
 from anthill.host.task_constraints import UserTaskConstraints
 
 _EXAMPLES = Path(__file__).resolve().parents[3] / "examples"
@@ -69,7 +65,6 @@ def build_task(
         allowed_operations=policy.allowed_operations,
         denied_operations=policy.denied_operations,
         output_spec=draft.output_spec,
-        reported_context=draft.reported_context,
     )
 
 
@@ -86,28 +81,16 @@ def test_the_vrrp_example_needs_no_agent_because_the_rules_suffice() -> None:
     )
 
 
-def test_a_missing_protocol_is_an_advisory_gap_not_a_failed_initialization() -> None:
+def test_a_missing_protocol_does_not_require_interpretation() -> None:
     # BGP 示例全文没有出现协议名：`route-advertisement` 等只是 ω 的故障类别。
     bgp = draft_interpretation(question("ebgp_evidence_p0_f1"))
 
     gaps = detect_gaps(bgp, known_devices=_BGP_NODES, readable_devices=("CE",))
 
-    assert gaps == (InterpretationGap.NO_PROTOCOL_DOMAIN,)
-    # 协议未知不是阻塞条件：对象已知就可以继续，由 General Diagnosis 识别协议。
-    assert gaps[0].blocking is False
+    assert not gaps
 
-    scope = initialize_scope(
-        task=build_task(
-            question("ebgp_evidence_p0_f1"),
-            nodes=_BGP_NODES,
-            readable=frozenset({"CE"}),
-        ),
-        case_id="case:bgp",
-        known_topology=_BGP_NODES,
-    )
-    assert scope.observation_targets == frozenset({"CE"})
-    assert scope.protocol_domains == frozenset()
-    assert scope.readiness is ScopeReadiness.READY
+    task = build_task(question("ebgp_evidence_p0_f1"), nodes=_BGP_NODES, readable=frozenset({"CE"}))
+    assert task.readable_devices == {"CE"}
 
 
 def test_a_format_only_question_is_a_blocking_gap() -> None:
@@ -148,9 +131,7 @@ def test_a_constraint_without_an_object_is_reported() -> None:
 def test_agent_can_supply_the_missing_goal() -> None:
     draft = draft_interpretation("Output format: fault-node;fault-reason.")
     proposal = TaskInterpretationProposal(
-        symptoms=(SymptomDescription(
-            description="the operator says traffic to 10.10.10.0/24 never arrives"
-        ),),
+        symptoms=("the operator says traffic to 10.10.10.0/24 never arrives",),
         seed_hints=("CE", "ISP"),
         confidence_notes=("wording was colloquial",),
     )
@@ -158,7 +139,6 @@ def test_agent_can_supply_the_missing_goal() -> None:
     merged = merge_interpretation(draft, proposal, gaps=(InterpretationGap.NO_SYMPTOM,))
 
     assert merged.goal.symptoms[0].symptom_id == "symptom-1"
-    assert merged.goal.symptoms[0].source == "USER_REPORTED"
     assert "never arrives" in merged.goal.symptoms[0].description
     assert merged.output_spec is not None
     assert any("resolved gaps: NO_SYMPTOM" in note for note in merged.notes)
@@ -169,68 +149,12 @@ def test_duplicate_symptoms_are_merged_not_repeated() -> None:
     text = "Destination is unreachable."
     draft = draft_interpretation(text)
     proposal = TaskInterpretationProposal(
-        symptoms=(SymptomDescription(description=text),)
+        symptoms=(text,)
     )
 
     merged = merge_interpretation(draft, proposal)
 
     assert len(merged.goal.symptoms) == 1
-
-
-def test_agent_can_classify_an_unclassified_symptom() -> None:
-    draft = draft_interpretation("Packet loss between CE and ISP.")
-    proposal = TaskInterpretationProposal(
-        symptom_types=(
-            SymptomTypeAssignment(
-                symptom_id="symptom-1", symptom_type=SymptomType.REACHABILITY_FAILURE
-            ),
-        )
-    )
-
-    merged = merge_interpretation(draft, proposal)
-
-    assert merged.goal.symptoms[0].symptom_type is SymptomType.REACHABILITY_FAILURE
-
-
-def test_agent_cannot_override_a_rule_classified_symptom() -> None:
-    draft = draft_interpretation("Destination 10.0.0.1 is unreachable from CE.")
-    proposal = TaskInterpretationProposal(
-        symptom_types=(
-            SymptomTypeAssignment(
-                symptom_id="symptom-1", symptom_type=SymptomType.VRRP_DUAL_MASTER
-            ),
-        )
-    )
-
-    merged = merge_interpretation(draft, proposal)
-
-    # 规则能从原文判定的类型不被改写；要改 g 只能走 TaskContract 修订。
-    assert merged.goal.symptoms[0].symptom_type is SymptomType.REACHABILITY_FAILURE
-    assert any("deterministic classification" in note for note in merged.notes)
-
-
-def test_agent_symptom_type_for_an_unknown_id_is_ignored() -> None:
-    draft = draft_interpretation("Packet loss between CE and ISP.")
-    proposal = TaskInterpretationProposal(
-        symptom_types=(
-            SymptomTypeAssignment(
-                symptom_id="symptom-9", symptom_type=SymptomType.REACHABILITY_FAILURE
-            ),
-        )
-    )
-
-    merged = merge_interpretation(draft, proposal)
-
-    assert merged.goal.symptoms[0].symptom_type is SymptomType.UNCLASSIFIED
-    assert any("no such symptom" in note for note in merged.notes)
-
-
-def test_proposal_rejects_repeated_symptom_assignments() -> None:
-    assignment = SymptomTypeAssignment(
-        symptom_id="symptom-1", symptom_type=SymptomType.REACHABILITY_FAILURE
-    )
-    with pytest.raises(ValidationError, match="must not repeat a symptom_id"):
-        TaskInterpretationProposal(symptom_types=(assignment, assignment))
 
 
 def test_agent_cannot_undo_the_user_exclusion() -> None:
@@ -265,13 +189,13 @@ def test_agent_constraint_conflicting_with_requested_device_fails_closed():
 async def test_application_applies_model_constraint_and_rejects_unverified_source():
     from types import SimpleNamespace
 
-    from anthill.case.commands import StartDiagnosisCommand
     from anthill.contracts.errors import ContractViolation
+    from anthill.entrypoints.input import StartDiagnosisCommand
     from anthill.host.task_admission import interpret_request
 
 
     text = "Destination unreachable from CE; keep ISP untouched."
-    command = StartDiagnosisCommand(case_id="case:1", scenario_id="s", question=text)
+    command = StartDiagnosisCommand(case_id="case:1", question=text)
     session = SimpleNamespace(
         directory=SimpleNamespace(devices=("CE", "ISP"), ),
         adapter=lambda: SimpleNamespace(device_platforms={}),
@@ -375,8 +299,8 @@ def test_each_restriction_in_multiple_constraint_example_is_unresolved():
 async def test_unresolved_constraints_cannot_be_cleared_by_candidates(text, quotes):
     from types import SimpleNamespace
 
-    from anthill.case.commands import StartDiagnosisCommand
     from anthill.contracts.errors import ContractViolation
+    from anthill.entrypoints.input import StartDiagnosisCommand
     from anthill.host.task_admission import interpret_request
 
 
@@ -394,7 +318,7 @@ async def test_unresolved_constraints_cannot_be_cleared_by_candidates(text, quot
             assert max_tokens == self.token_bound
             return proposal, 10
 
-    command = StartDiagnosisCommand(case_id="case:1", scenario_id="s", question=text)
+    command = StartDiagnosisCommand(case_id="case:1", question=text)
     session = SimpleNamespace(
         directory=SimpleNamespace(devices=("CE", "ISP"), ),
         adapter=lambda: SimpleNamespace(device_platforms={}),
@@ -419,8 +343,8 @@ async def test_initial_constraints_remain_separate_from_observation_authority(
 ):
     from types import SimpleNamespace
 
-    from anthill.case.commands import StartDiagnosisCommand
     from anthill.contracts.errors import ContractViolation
+    from anthill.entrypoints.input import StartDiagnosisCommand
     from anthill.host.policy import HostPolicy
     from anthill.host.task_admission import interpret_request
 
@@ -435,7 +359,7 @@ async def test_initial_constraints_remain_separate_from_observation_authority(
     text = f"Destination unreachable from CE. {clause}."
     comparison = mode == "comparison"
     command = StartDiagnosisCommand(
-        case_id="case:1", scenario_id="s", question=text,
+        case_id="case:1", question=text,
         requested_read_devices={"CE", "ISP"} if comparison else frozenset(),
     )
     if comparison:

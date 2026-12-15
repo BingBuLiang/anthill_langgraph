@@ -1,1 +1,1 @@
-"""Case management, budget tracking, and governance policies (L1 Task & Context)."""
+"""Frozen tasks, Case lifecycle records and submitted diagnoses."""

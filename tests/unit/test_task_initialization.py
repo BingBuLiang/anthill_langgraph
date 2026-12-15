@@ -8,9 +8,14 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from anthill.agents.scoping.gaps import detect_gaps
+from anthill.case.records import DiagnosisGoal, TaskContract
+from anthill.contracts.errors import PermissionDenied
 from anthill.entrypoints.interpretation import (
+    TaskInterpretationError,
     draft_interpretation,
-    infer_protocol_domains,
+    extract_seeds,
+    normalize_device_name,
     object_hints,
 )
 from anthill.host.policy import (
@@ -18,12 +23,6 @@ from anthill.host.policy import (
     default_read_policy,
     resolve_policy,
 )
-from anthill.host.scope import initialize_scope
-from anthill.case.records import DiagnosisGoal, TaskContract
-from anthill.case.errors import TaskInterpretationError
-from anthill.contracts.errors import PermissionDenied
-from anthill.host.scopes import ScopeReadiness
-from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 
 _EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 _BGP_NODES = frozenset({"CLIENT", "CE", "ISP", "ORIGIN", "SERVER"})
@@ -58,6 +57,7 @@ def build_task(
     )
     return TaskContract(
         question=interpretation.question,
+        scope_seeds=extract_seeds(goal=interpretation.goal, question=interpretation.question),
         goal=interpretation.goal,
         readable_devices=policy.readable_devices,
         denied_read_devices=policy.denied_read_devices,
@@ -65,7 +65,6 @@ def build_task(
         allowed_operations=policy.allowed_operations,
         denied_operations=policy.denied_operations,
         output_spec=interpretation.output_spec,
-        reported_context=interpretation.reported_context,
     )
 
 
@@ -92,7 +91,6 @@ def test_ctbench_q37_extracts_reported_access_failure() -> None:
     assert symptom.description.startswith(
         "Access from EMPLOYEE_WIFI_CLIENT02 to GoogleWebServer01(114.114.114.114) fails,"
     )
-    assert symptom.symptom_type.value == "REACHABILITY_FAILURE"
     assert {"EMPLOYEE_WIFI_CLIENT02", "GoogleWebServer01", "114.114.114.114"} <= set(
         symptom.object_hints
     )
@@ -154,8 +152,6 @@ def test_bgp_question_yields_one_symptom_and_a_structured_output_spec() -> None:
     )
     assert "ENGLISH_ONLY" in spec.formatting_constraints
 
-    kinds = [item.kind.value for item in interpretation.reported_context]
-    assert kinds.count("TOPOLOGY_HINT") == 2
     # 用户没有提出限制：pi_u 为空，不代表系统没有权限。
     assert interpretation.requested_constraints.excluded_fault_targets == frozenset()
 
@@ -194,8 +190,6 @@ def test_vrrp_question_separates_exclusion_from_output_variants() -> None:
     assert spec.allowed_fault_reasons == ()
     assert any("closed set" in note for note in interpretation.notes)
 
-    kinds = [item.kind.value for item in interpretation.reported_context]
-    assert kinds == ["INTENT_ASSUMPTION"]
 
 
 def test_object_parser_does_not_extract_prepositions_as_objects() -> None:
@@ -209,45 +203,6 @@ def test_object_parser_does_not_extract_prepositions_as_objects() -> None:
     assert "ce" in object_hints("The router ce lost its BGP session.")
 
 
-def test_unrelated_nat_intent_does_not_add_a_protocol_domain() -> None:
-    interpretation = draft_interpretation(question("vrrp_dual_master")).require_goal()
-
-    domains = infer_protocol_domains(
-        goal=interpretation.goal,
-        reported_context=interpretation.reported_context,
-    )
-
-    # “不部署 NAT”是设计意图，不是本次症状涉及的协议。
-    assert domains == frozenset({"vrrp", "vlan"})
-    assert "nat" not in domains
-
-
-def test_output_spec_does_not_determine_protocol() -> None:
-    interpretation = draft_interpretation(question("ebgp_evidence_p0_f1")).require_goal()
-
-    spec = interpretation.output_spec
-    assert spec is not None
-    assert "import-policy" in spec.allowed_fault_reasons
-
-    # 用户给出的故障类别闭集是答案空间，不是网络事实：`import-policy` 既可能是
-    # BGP 的导入策略，也可能是别的导入机制。Question 全文没提协议，因此 Π 为空。
-    assert (
-        infer_protocol_domains(
-            goal=interpretation.goal,
-            reported_context=interpretation.reported_context,
-        )
-        == frozenset()
-    )
-    # 保留闭集本身：它是输出约束，与协议域推断无关。
-    assert spec.allowed_fault_reasons == (
-        "route-advertisement",
-        "export-policy",
-        "import-policy",
-        "route-selection-or-installation",
-        "forwarding",
-    )
-
-
 def test_missing_protocol_does_not_block_a_ready_scope() -> None:
     task = build_task(
         "ebgp_evidence_p0_f1",
@@ -256,21 +211,12 @@ def test_missing_protocol_does_not_block_a_ready_scope() -> None:
         text="Destination 10.9.9.9 is unreachable from CE.",
     )
 
-    scope = initialize_scope(task=task, case_id="case:bgp", known_topology=_BGP_NODES)
-
-    # 知道要查 CE，但不知道涉及哪个协议：这是合法的可调查状态。
-    assert scope.observation_targets == frozenset({"CE"})
-    assert scope.protocol_domains == frozenset()
-    assert scope.readiness is ScopeReadiness.READY
-    assert scope.readiness_detail == ""
-
-    # 协议未知只是上下文缺口：报告它，但不阻塞、也不让范围失去就绪状态。
+    assert "CE" in task.scope_seeds
     gaps = detect_gaps(
         draft_interpretation(task.question),
         known_devices=_BGP_NODES,
         readable_devices={"CE"},
     )
-    assert InterpretationGap.NO_PROTOCOL_DOMAIN in gaps
     assert all(gap.blocking is False for gap in gaps)
 
 
@@ -365,20 +311,9 @@ def test_task_contract_rejects_conflicting_policy() -> None:
 def test_initial_scope_is_symptom_driven_not_plan_driven() -> None:
     task = build_task("ebgp_evidence_p0_f1", readable={"CE", "ISP"}, deployed=set(_BGP_NODES))
 
-    scope = initialize_scope(task=task, case_id="case:bgp", known_topology=_BGP_NODES)
-
-    # 症状指向 client，报告上下文给出 CE/ISP/ORIGIN 的连接顺序；
-    # 足迹因此是“症状 + 上下文”在可读集合内的交集，而不是全部可读设备。
-    assert scope.observation_targets == frozenset({"CE", "ISP"})
-    assert scope.fault_search_targets == frozenset({"CE", "ISP"})
-    # 用户提到但未获读取授权的设备留在 frontier，而不是被静默丢弃。
-    assert {"CLIENT", "ORIGIN", "SERVER"} <= scope.frontier_targets
-    # 这份 Question 从未说 BGP（`route-advertisement` 等只是 ω 的故障类别）：
-    # 协议域为空是正确结果，不能靠答案空间反推网络事实。
-    assert scope.protocol_domains == frozenset()
-    assert "symptom-driven" in scope.rationale
-    assert scope.readiness is ScopeReadiness.READY
-    assert scope.readiness_detail == ""
+    hints = {normalize_device_name(seed) for seed in task.scope_seeds}
+    assert hints & task.readable_devices == {"CE", "ISP"}
+    assert {"CLIENT", "ORIGIN", "SERVER"} <= hints - task.readable_devices
 
 
 def test_unknown_device_never_expands_to_all_readable_devices() -> None:
@@ -390,16 +325,11 @@ def test_unknown_device_never_expands_to_all_readable_devices() -> None:
         text="Destination 10.9.9.9 is unreachable.",
     )
 
-    scope = initialize_scope(task=task, case_id="case:bgp", known_topology=_BGP_NODES)
-
-    # 绑定失败不允许把足迹放宽成“全部可读设备”：那会把未知对象伪装成已知。
-    assert scope.observation_targets == frozenset()
-    assert scope.fault_search_targets == frozenset()
-    assert "stays empty" in scope.rationale
-    assert scope.readiness is ScopeReadiness.DISCOVERY_REQUIRED
+    assert not set(task.scope_seeds) & task.readable_devices
+    assert task.readable_devices == {"CE"}
 
 
-def test_empty_scope_has_discovery_required_status() -> None:
+def test_generic_symptom_does_not_assign_a_device() -> None:
     task = build_task(
         "ebgp_evidence_p0_f1",
         readable={"CE"},
@@ -407,27 +337,18 @@ def test_empty_scope_has_discovery_required_status() -> None:
         text="The internal business system cannot reach an external service.",
     )
 
-    scope = initialize_scope(task=task, case_id="case:bgp", known_topology=_BGP_NODES)
-
-    assert scope.observation_targets == frozenset()
-    assert scope.readiness is ScopeReadiness.DISCOVERY_REQUIRED
-    # 非就绪状态必须说明下一步缺什么，否则只是给空范围换个名字。
-    assert "discovery" in scope.readiness_detail
+    assert not set(task.scope_seeds) & task.readable_devices
+    assert task.readable_devices == {"CE"}
 
 
 def test_excluded_fault_target_keeps_read_access_but_loses_attribution() -> None:
     nodes = {"CORE_SW_01", "CORE_SW_02"}
     task = build_task("vrrp_dual_master", readable={"CORE_SW_01", "CORE_SW_02"}, deployed=nodes)
 
-    assert task.can_read("CORE_SW_02") is True
+    assert ("CORE_SW_02" in task.readable_devices) is True
     assert task.allows_fault_target("CORE_SW_02") is False
 
-    scope = initialize_scope(task=task, case_id="case:vrrp", known_topology=nodes)
-    assert scope.observation_targets == frozenset(nodes)
-    assert scope.fault_search_targets == frozenset({"CORE_SW_01"})
-    assert {"vrrp", "vlan"} <= set(scope.protocol_domains)
-    assert "nat" not in scope.protocol_domains
-    assert scope.readiness is ScopeReadiness.READY
+    assert task.allowed_fault_targets == {"CORE_SW_01"}
 
     with pytest.raises(PermissionDenied, match="EXCLUDED_FAULT_TARGET"):
         task.require_fault_targets({"CORE_SW_01", "CORE_SW_02"})
@@ -435,3 +356,14 @@ def test_excluded_fault_target_keeps_read_access_but_loses_attribution() -> None
         task.require_fault_targets(["CORE_SW_02"])
     # 允许把没被排除的设备作为归因目标。
     task.require_fault_targets({"CORE_SW_01"})
+
+
+def test_unclassified_symptom_does_not_block_initialization():
+    text = "Packet loss between CE and ISP."
+    draft = draft_interpretation(text)
+    assert not detect_gaps(draft, known_devices=_BGP_NODES, readable_devices=("CE", "ISP"))
+    task = build_task("packet loss", readable={"CE", "ISP"}, text=text)
+    symptom, = task.goal.symptoms
+    assert symptom.description == task.question == text
+    assert set(symptom.object_hints) == {"CE", "ISP"}
+    assert set(symptom.model_dump()) == {"symptom_id", "description", "object_hints"}

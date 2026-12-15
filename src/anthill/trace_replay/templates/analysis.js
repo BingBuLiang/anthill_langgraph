@@ -27,7 +27,7 @@ function analysis(){
   <p>失败或拒绝 ${jumps(s.failures)}。连接失败、批次拒绝与提交校验分别查看原事件。</p>
   <p>连续至少三轮未记录拓扑、观测、正式证据或认识增量。此口径不统计窗口交付、协作和检索，不能据此判定停滞。</p>
   ${s.runs.map(r=>'<p>'+r.length+' 轮 '+jumps(r)+'</p>').join('')}
-  <h3>终态 · ${esc(end.decision||p.diagnostic_decision||end.result)} ${jump(end.step)}</h3><p>${esc(end.answer)}</p><p>${esc(p.reason||end.final?.proposal.summary)}</p>
+  <h3>终态 · ${esc(end.decision||p.diagnostic_decision||end.result)} ${jump(end.step)}</h3><p>${esc(end.answer)}</p><p>${esc(D.runtime?end.final?.results.map(row=>row.result_id+' · '+row.summary).join(' / '):p.reason)}</p>
   ${E.filter(e=>e.kind==='verification_report').map(e=>'<h3>验证时仍未决 '+jump(e.step)+'</h3>'+e.raw.payload.unresolved_conditions.map(x=>'<p>'+esc(x)+'</p>').join('')).join('')}
   ${fold('最终选择与来源',end.final)}`
 }

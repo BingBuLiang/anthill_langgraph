@@ -4,16 +4,16 @@ from datetime import UTC, datetime
 
 import pytest
 
-from anthill.case.records import CaseRecord, CaseStatus, DiagnosisGoal, TaskContract
-from anthill.case.results import admit_finish, propose_result
-from anthill.contracts.errors import ContractViolation
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.host.epochs import ContextEpochs
+from anthill.case.records import CaseRecord, CaseStatus, DiagnosisGoal, OutputSpec, TaskContract
+from anthill.contracts.errors import ContractViolation
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.evidence.pool import register_span
-from anthill.host.report_authority import formal_reports, validate_report
+from anthill.host.epochs import ContextEpochs
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import material_delivered
+from anthill.host.report_authority import formal_reports, validate_report
+from anthill.host.results import admit_finish, propose_result
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.reads import READ_CLI, STATIC_REPLAY_CONFIGURATION, ReadRequest
 from anthill.reasoning.records import (
@@ -62,6 +62,7 @@ def authority(tmp_path, request):
     operations = {READ_CLI}
     task = TaskContract(
         question="Check the record.",
+        output_spec=variant if isinstance(variant, OutputSpec) else None,
         goal=variant if isinstance(variant, DiagnosisGoal) else DiagnosisGoal.single_symptom("Missing entry."),
         readable_devices=frozenset({"EXAMPLE"}),
         allowed_operations=frozenset(operations),
@@ -214,10 +215,18 @@ def finish(
         tx,
         CASE,
         ROOT,
-        "The documented status explains the missing entry.",
-        candidates,
-        ("root-turn", "finish"), topology_basis=topology_basis,
+        candidates, topology_basis=topology_basis,
     )
+
+
+def commit_finish(tx, result):
+    import json
+
+    args = json.dumps({"results": [row.result_id for row in result.results]})
+    tx.save_reply(CASE, "root-turn", {"tool_calls": [
+        {"id": "finish", "function": {"name": "finish", "arguments": args}}
+    ]})
+    tx.complete(CASE, ROOT, result, ("root-turn", "finish"))
 
 
 def test_exact_review_schema_and_directional_evidence(authority):
@@ -239,10 +248,10 @@ def test_current_independent_report_binds_confirmed_report_and_evidence(authorit
         ref = assess(tx, evidence)
         result = finish(tx, [ref])
         assert result.evidence_ids == (FACT,)
-        assert result.proposal.report_refs == (ref,)
-        assert result.basis_bindings[-1].reference == ref
+        assert tuple(ref for row in result.results for refs in row.reports.values() for ref in refs) == (ref,)
+        assert result.results[0].basis_bindings[-1].reference == ref
         assert tx.get(CASE).diagnosis_result is None, "Admission alone never writes a result"
-        tx.complete(CASE, ROOT, result, ("root-turn", "finish"))
+        commit_finish(tx, result)
     with SQLiteDomainStore(store.path).transaction(write=False) as tx:
         assert tx.get(CASE).diagnosis_result == result
 
@@ -357,10 +366,10 @@ def test_partial_finish_preserves_adopted_report_without_upgrading_it(authority)
             "kind": "PARTIAL", "summary": "A premise is supported.", "reports": {TARGET: [ref]},
             "unresolved": ["The full mechanism remains unconfirmed."],
         })
-        result = admit_finish(tx, CASE, ROOT, "Close.", [saved], ("root-turn", "finish"))
-        assert result.proposal.decision.value == "PARTIAL"
-        assert result.proposal.report_refs == (ref,)
-        assert result.proposal.reports_by_target == {TARGET: (ref,)}
+        result = admit_finish(tx, CASE, ROOT, [saved])
+        assert result.decision.value == "PARTIAL"
+        assert tuple(ref for row in result.results for refs in row.reports.values() for ref in refs) == (ref,)
+        assert result.results[0].reports == {TARGET: (ref,)}
 
 
 def damage_independent_capture(store,tx):
@@ -394,16 +403,16 @@ def test_finish_does_not_substitute_another_delivered_full_support(authority):
             propose_result(tx, CASE, ROOT, ambiguous)
         saved = propose_result(tx, CASE, ROOT, single_proposal(TARGET, [chosen]))
     with store.transaction() as tx:
-        result = admit_finish(tx, CASE, ROOT, "Close.", [saved], ("root-turn", "finish"))
-        assert result.proposal.report_refs == (chosen,)
+        result = admit_finish(tx, CASE, ROOT, [saved])
+        assert tuple(ref for row in result.results for refs in row.reports.values() for ref in refs) == (chosen,)
     with store.transaction() as tx:
         damage_independent_capture(store,tx)
     with store.transaction() as tx:
         error = "RCA_REPORT_NOT_CITED_OR_DELIVERED"
         with pytest.raises(ContractViolation, match=error) as rejected:
-            admit_finish(tx, CASE, ROOT, "Close.", [saved], ("root-turn", "finish"))
+            admit_finish(tx, CASE, ROOT, [saved])
         assert rejected.value.details["result_ref"] == saved
-        assert finish(tx, [other]).proposal.report_refs == (other,)
+        assert tuple(ref for row in finish(tx, [other]).results for refs in row.reports.values() for ref in refs) == (other,)
 
 
 def test_no_aggregation_of_partial_reports(authority):
@@ -467,17 +476,17 @@ def test_t40_multiple_mechanisms_require_independent_support_per_exact_version(a
         elif len(tx.get(CASE).task.goal.symptoms) == 2:
             a = propose_result(tx, CASE, ROOT, single_proposal(TARGET, [first]))
             with pytest.raises(ContractViolation, match="RCA_UNEXPLAINED_SYMPTOMS"):
-                admit_finish(tx, CASE, ROOT, "Close.", [a], ("root-turn", "finish"))
+                admit_finish(tx, CASE, ROOT, [a])
             action = single_proposal(second_target, [second])
             action["explained_symptoms"][0]["symptom"] = "symptom-2"
             b = propose_result(tx, CASE, ROOT, action)
-            result = admit_finish(tx, CASE, ROOT, "Close.", [a, b, a], ("root-turn", "finish"))
-            assert result.proposal.explained_symptoms == ("symptom-1", "symptom-2")
-            assert len(result.proposal.locations) == 2
+            result = admit_finish(tx, CASE, ROOT, [a, b, a])
+            assert tuple(c.symptom for row in result.results for c in row.contributions) == ("symptom-1", "symptom-2")
+            assert [len(row.locations) for row in result.results] == [1, 1]
         else:
             result = finish(tx, [first], other_refs=[second])
-            assert result.proposal.symptom_explanations[0].hypotheses == ("hyp:one", "hyp:two")
-            assert len(result.proposal.locations) == 2
+            assert tuple(pin for row in result.results if row.contributions for pin in row.mechanisms) == (TARGET, second_target)
+            assert [len(row.locations) for row in result.results] == [1, 1]
 
 
 def test_faked_report_without_native_execution_cannot_be_adopted(authority):
@@ -555,9 +564,9 @@ def test_t39_config_locations_freeze_only_valid_sources(authority, mode, error):
             other = location | {"object": "A second location", "references": [second.span_id]}
             result = finish(tx, [ref], location=[location, other],
                             extra={"basis": [FACT, first.span_id]})
-            assert [item.object for item in result.proposal.locations] == [location["object"], other["object"]]
-            assert result.proposal.locations_by_target == {"hyp:one": (0, 1)}
-            tx.complete(CASE, ROOT, result, ("root-turn", "finish"))
+            assert [item.object for item in result.results[0].locations] == [location["object"], other["object"]]
+            assert tuple(result.results[0].mechanisms) == (TARGET,)
+            commit_finish(tx, result)
             assert tx.get(CASE).diagnosis_result == result
             binding = result.source_bindings[first.span_id]
             assert binding.span == first and result.source_bindings[second.span_id].span == second
@@ -622,9 +631,9 @@ def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
 def test_t48_host_commit_delivery_and_replay(authority):
     from anthill.host.cognition import commit_cognition
     from anthill.host.decision_sources import evidence_source
+    from anthill.infrastructure.diagnosis_graph_export import cognition_view
     from anthill.reasoning.graph import EpistemicState
     from anthill.reasoning.proposals import RecordClaims
-    from anthill.infrastructure.diagnosis_graph_export import cognition_view
 
     store, evidence = authority
 
@@ -761,8 +770,8 @@ def test_one_mechanism_two_explicit_symptoms_and_export(authority, tmp_path):
             for i, text in enumerate(("Entry not installed.", "Closed state blocks operation."), 1)
         ]
         result = finish(tx, [ref], extra={"explained_symptoms": explanations})
-        assert result.proposal.explained_symptoms == ("symptom-1", "symptom-2")
-        tx.complete(CASE, ROOT, result, ("root-turn", "finish"))
+        assert tuple(c.symptom for row in result.results for c in row.contributions) == ("symptom-1", "symptom-2")
+        commit_finish(tx, result)
     assert export_graphs(store.path, CASE, tmp_path) == {}
     exported = json.loads((tmp_path / "cognition_graph.json").read_text())
     assert exported["diagnosis_result"] == result.model_dump(mode="json")
@@ -797,7 +806,7 @@ def test_relation_adoption_and_counterevidence(authority, relation):
             with pytest.raises(ContractViolation, match="RCA_CONTESTED_MECHANISM"):
                 finish(tx, [ref])
             with pytest.raises(ContractViolation, match="RCA_CONTESTED_MECHANISM") as rejected:
-                admit_finish(tx, CASE, ROOT, "Close", [saved], ("root-turn", "finish"))
+                admit_finish(tx, CASE, ROOT, [saved])
             assert rejected.value.details["repair"] == "reasoning"
             assert rejected.value.details["result_ref"] == saved
         else:
@@ -812,13 +821,13 @@ def test_relation_adoption_and_counterevidence(authority, relation):
             )
             assert finish(
                 tx, [ref], extra={"relation_refs": [edge.ref]}
-            ).proposal.relation_refs == (edge.ref,)
+            ).results[0].relation_refs == (edge.ref,)
 
 
 def test_mixed_claim_report_loses_withdrawn_topology_basis(authority):
-    from anthill.topology.versions import topology_version
     from anthill.host.report_authority import current_reports
     from anthill.reasoning.graph import EpistemicState
+    from anthill.topology.versions import topology_version
 
     store, evidence = authority
     with store.transaction() as tx:
@@ -971,7 +980,7 @@ def test_invalid_request_association_has_no_domain_writes(authority, issue):
             assess(tx, evidence, actor=actor, request=request, target=target)
         assert tx.changes == before
         if issue == "closed":
-            assert finish(tx, [ref]).proposal.report_refs == (ref,)
+            assert tuple(ref for row in finish(tx, [ref]).results for refs in row.reports.values() for ref in refs) == (ref,)
 
 
 def test_ordinary_report_cannot_adopt_another_request_report(authority):
@@ -1069,10 +1078,108 @@ def test_shared_claim_in_result_uses_producer_delivery(authority, delivered_to_p
         action = single_proposal(TARGET, [ref]) | {"basis": ["claim:shared@1"]}
         if delivered_to_producer:
             saved = propose_result(tx, CASE, ROOT, action)
-            result = admit_finish(tx, CASE, ROOT, "Close.", [saved], ("root-turn", "finish"))
+            result = admit_finish(tx, CASE, ROOT, [saved])
             assert pin in result.evidence_ids
         else:
             with pytest.raises(ContractViolation, match="CLAIM_SOURCE_NOT_DELIVERED"):
                 propose_result(tx, CASE, ROOT, action)
             assert not any(row["kind"] == "result_proposed" for row in tx.diagnosis_events(CASE))
         assert pin not in material_delivered(tx, CASE, ROOT)
+
+
+def test_result_allocation_is_serialized_case_local_and_durable(authority):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, _ = authority
+
+    def save(reason):
+        with store.transaction() as tx:
+            return propose_result(tx, CASE, ROOT, {"kind": "ABSTAIN", "reason": reason})
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        ids = list(workers.map(save, ["no data", "no data", "no review", "no source"]))
+    assert ids[0] == ids[1] and set(ids) == {"R1", "R2", "R3"}
+    with SQLiteDomainStore(store.path).transaction() as tx:
+        assert propose_result(tx, CASE, ROOT, {"kind": "ABSTAIN", "reason": "no capture"}) == "R4"
+        other = CaseRecord(case_id="other", task=tx.get(CASE).task)
+        tx.create(other)
+        tx.replace(other.advance(CaseStatus.RUNNING), 0)
+        tx.add_instance("other", ROOT)
+        tx.initialize_execution("other", ROOT, {})
+        assert tx.saved_result("other", "R1") is None
+        with pytest.raises(ContractViolation, match="FINISH_PROPOSAL_REQUIRED"):
+            admit_finish(tx, "other", ROOT, ["R1"])
+        assert propose_result(tx, "other", ROOT, {"kind": "ABSTAIN", "reason": "different"}) == "R1"
+        assert tx.saved_result("other", "R1")["proposal"] != tx.saved_result(CASE, "R1")["proposal"]
+        with pytest.raises(ContractViolation, match="FINISH_INCOMPATIBLE_RESULTS"):
+            admit_finish(tx, CASE, ROOT, ["R1", "R2"])
+
+
+def test_unrelated_span_does_not_change_saved_result_or_historical_export(authority, monkeypatch):
+    from anthill.entrypoints import application, presentation
+
+    store, evidence = authority
+    with store.transaction() as tx:
+        for actor, turn in ((HVA, "hva-turn"), (ROOT, "root-turn")):
+            tx.record(CASE, kind="invoked", actor=actor, turn=turn)
+        review = assess(tx, evidence)
+        action = single_proposal(TARGET, [review])
+        ref = propose_result(tx, CASE, ROOT, action)
+        raw, = tx.observation(CASE, "O1").raw_output_refs
+        assert register_span(tx, CASE, "O1", raw, 0, b"observed").span_id == "E2"
+        assert propose_result(tx, CASE, ROOT, action) == ref == "R1"
+        result = admit_finish(tx, CASE, ROOT, [ref])
+        assert result.evidence_ids == ("E1",)
+        commit_finish(tx, result)
+        with pytest.raises(ContractViolation, match="CASE_NOT_RUNNING"):
+            propose_result(tx, CASE, ROOT, action)
+
+    def fail_render(*args):
+        raise ValueError("unrenderable")
+
+    monkeypatch.setattr(presentation, "render_diagnosis_result", fail_render)
+    rendered = application.finalize_diagnosis(store, CASE)
+    assert rendered.presentation_error == "unrenderable"
+    assert rendered.diagnosis_result == result
+    with store.transaction(write=False) as tx:
+        assert tx.get(CASE).diagnosis_result == result
+
+
+@pytest.mark.parametrize("authority", [OutputSpec(
+    format="LINE_RECORDS", fields=("fault-node", "fault-port", "fault-reason"),
+    adapter_options={"fault-port": ("port",)},
+)], indirect=True)
+def test_output_validation_runs_at_both_boundaries(authority):
+    from anthill.ctbench.output import validate_outputs
+
+    store, evidence = authority
+    with store.transaction() as tx:
+        review = assess(tx, evidence)
+        args = single_proposal(TARGET, [review])
+        with pytest.raises(ContractViolation, match="CTBENCH_ANSWER_FIELDS"):
+            propose_result(tx, CASE, ROOT, args, check_output=validate_outputs)
+        args["output_selections"] = [{"fault_port": "GE0/1", "fault_reason": "port"}]
+        ref = propose_result(tx, CASE, ROOT, args, check_output=validate_outputs)
+        with pytest.raises(ContractViolation, match="OUTPUT_ADAPTER_REQUIRED"):
+            admit_finish(tx, CASE, ROOT, [ref])
+        result = admit_finish(tx, CASE, ROOT, [ref],
+                              check_output=validate_outputs)
+        assert result.results[0].output_selections[0].fault_port == "GE0/1"
+
+
+def test_tampered_saved_location_is_not_a_new_rca(authority):
+    import sqlite3
+    from contextlib import closing
+
+    store, evidence = authority
+    with store.transaction() as tx:
+        report = assess(tx, evidence)
+        ref = propose_result(tx, CASE, ROOT, single_proposal(TARGET, [report]))
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute("""UPDATE diagnosis_events
+                      SET payload=json_set(payload, '$.proposal.locations[0].object', 'different')
+                      WHERE case_id=? AND json_extract(payload, '$.ref')=?""", (CASE, ref))
+    with store.transaction() as tx:
+        with pytest.raises(ContractViolation, match="RESULT_SOURCE_IDENTITY_CHANGED"):
+            admit_finish(tx, CASE, ROOT, [ref])
+        assert tx.get(CASE).diagnosis_result is None

@@ -1,61 +1,4 @@
-r"""L1 任务解释：$u\xrightarrow{\operatorname{InterpretTask}}
-(\hat g,\hat\pi_u,\hat\omega,\hat\eta)$。
-
-**本模块只做一件事**
-
-把用户的自然语言 Question 拆成四类**候选**：
-
-- $\hat g$：诊断目标（症状、定位粒度偏好）；
-- $\hat\pi_u$：用户提出的调查限制（禁止读取、排除故障归因、只查某设备）；
-- $\hat\omega$：输出规格；
-- $\hat\eta$：报告上下文（拓扑、设计意图、根因线索）。
-
-帽号表示它们尚未被 Host 接受。本模块不连接设备、不核定授权、不产生 Evidence，
-也不生成 Hypothesis：用户说的“可能是 VLAN 配置错误”进入 $\eta$，
-General Diagnosis 之后提出的候选原因才进入 $\mathcal H_t$。
-
-**为什么先解释、再核定**
-
-\[
-u\longrightarrow(\hat g,\hat\pi_u,\hat\omega,\hat\eta)
-\longrightarrow\pi\longrightarrow K^{\mathrm{core}}
-\longrightarrow\rho_0 .
-\]
-
-用户可以在 Question 里写“不要调查 Core_SW_02”，但这句话只能变成
-$\hat\pi_u$ 的一部分；能不能读 Core_SW_02 仍由 Host 依据环境清单与策略核定。
-反过来，用户没有提出任何限制时 $\hat\pi_u=\varnothing$，这表示“用户没有额外要求”，
-不表示系统没有权限。
-
-**实现取向**
-
-v1 只做确定性规则，而且**只保证处理规则覆盖得到的部分**：
-
-- 明确写出症状、字段列表、原因闭集、`exclude / 不要查找故障` 的 Question，
-  可以被完整解释；
-- 只给出输出格式、口语化描述、对象名与实验设备名不一致等情形，确定性规则
-  无法可靠判断，留给 Scoping Agent 补齐。
-
-任务草稿允许暂缺症状。需要完整目标时调用草稿的 require_goal()。
-解释结果必须经授权核定后才可写入冻结任务。
-
-**本模块也提供线索派生**
-
-`extract_seeds()`、`normalize_device_name()`、`infer_protocol_domains()`、
-`classify_symptom_type()` 只从 $\hat g,\hat\eta$ 派生线索，不读环境、不构造范围、
-不授予权限：
-
-- 种子 $S_0$ 是派生结果，不是与 $g,\eta$ 并列的第二个事实来源；
-- 设备名规范化不证明对象就是设备，是否真实存在仍由可信拓扑决定；
-- 协议域只是“先看哪里”的提示，不是能力声明。它只从“网络是什么样”的陈述
-  （症状、报告上下文）派生，**不**从 $\hat\omega$ 派生：用户规定的答案空间
-  不等于网络事实；
-- 症状类型只是“用户报告了哪类异常”的标签，不是根因、不是协议事实；
-  规则判不出来就是 `UNCLASSIFIED`，由 Scoping Agent 补充。
-
-Scoping（`anthill.host.scope`）与缺口判定（`anthill.agents.scoping`）
-因此都只依赖本模块，而不必互相依赖。
-"""
+"""Extract reported symptoms, explicit constraints and unverified hints from the original question."""
 
 from __future__ import annotations
 
@@ -64,19 +7,16 @@ from collections.abc import Iterable
 
 from pydantic import Field
 
-from anthill.agents.scoping.symptoms import _ACCESS_PATH_FAILURE, classify_symptom_type
-from anthill.case.errors import TaskInterpretationError
 from anthill.case.records import (
     DiagnosisGoal,
     OutputSpec,
-    ReportedContextItem,
-    ReportedContextKind,
-    ReportedSymptom,
+    Symptom,
 )
 from anthill.contracts.base import StrictModel
+from anthill.contracts.errors import ContractViolation
 from anthill.ctbench.output import _closed_reason_set, scoring_fields
 from anthill.host.task_constraints import UserTaskConstraints, _merge_cli_exclusions
-from anthill.knowledge import protocol_acronyms, protocol_knowledge_for_text
+from anthill.knowledge import protocol_acronyms
 
 # 确定性解释“识别到了要求，却没能提取出对象”的说明前缀。
 # Scoping Agent 的缺口判定依赖这两个常量，不要改写它们的开头。
@@ -259,44 +199,41 @@ _FUNCTION_WORDS = frozenset(
 # 这里只取并集用于过滤；不再在解释层维护第二份协议词汇。
 _PROTOCOL_ACRONYMS: frozenset[str] = protocol_acronyms()
 
-# 协议域关键词：只用于给 General Diagnosis 一个起点，不是能力声明。
-# 匹配逻辑迁到协议知识模型（`protocol_knowledge_for_text`），保持边界语义不变。
-
-# 症状标记：命中即认为该句报告了一个可识别的异常。
-_SYMPTOM_MARKERS: tuple[tuple[str, str], ...] = (
-    ("dual-master", "VRRP dual-master"),
-    ("dual master", "VRRP dual-master"),
-    ("both master", "VRRP dual-master"),
-    ("unreachable", "destination unreachable"),
-    ("cannot access", "destination unreachable"),
-    ("can not access", "destination unreachable"),
-    ("unable to access", "destination unreachable"),
-    ("cannot reach", "destination unreachable"),
-    ("can not reach", "destination unreachable"),
-    ("unable to reach", "destination unreachable"),
-    ("cannot ping", "destination unreachable"),
-    ("not reachable", "destination unreachable"),
-    ("failed to establish", "session down"),
-    ("failed to come up", "session down"),
-    ("flapping", "session flapping"),
-    ("is down", "object down"),
-    ("are down", "object down"),
-    ("went down", "object down"),
-    ("missing", "object missing"),
-    ("not present", "object missing"),
-    ("packet loss", "packet loss"),
-    ("timed out", "timeout"),
-    ("timeouts", "timeout"),
-    ("无法访问", "destination unreachable"),
-    ("不能访问", "destination unreachable"),
-    ("不可达", "destination unreachable"),
-    ("不通", "destination unreachable"),
-    ("双主", "VRRP dual-master"),
-    ("振荡", "session flapping"),
-    ("中断", "object down"),
-    ("缺失", "object missing"),
-    ("丢包", "packet loss"),
-    ("超时", "timeout"),
+# Only detect reported abnormal behavior. Preserve the original words.
+_SYMPTOM_MARKERS = (
+    "dual-master",
+    "dual master",
+    "both master",
+    "unreachable",
+    "cannot access",
+    "can not access",
+    "unable to access",
+    "cannot reach",
+    "can not reach",
+    "unable to reach",
+    "cannot ping",
+    "not reachable",
+    "failed to establish",
+    "failed to come up",
+    "flapping",
+    "is down",
+    "are down",
+    "went down",
+    "missing",
+    "not present",
+    "packet loss",
+    "timed out",
+    "timeouts",
+    "无法访问",
+    "不能访问",
+    "不可达",
+    "不通",
+    "双主",
+    "振荡",
+    "中断",
+    "缺失",
+    "丢包",
+    "超时",
 )
 
 _EXCLUSION_CUES = (
@@ -319,50 +256,29 @@ _NARROWING_CUES = (
     re.compile(r"(?:仅|只)(?:调查|检查|读取|排查)"),
 )
 _AMBIGUOUS_RESTRICTION = re.compile(r"\b(?:keep|leave)\s+[^.!?]+?\s+(?:untouched|alone)\b", re.I)
-_INTENT_CUES = re.compile(
-    r"\b(?:not planned|no plan|does not plan|do not plan|is not planned|won't deploy"
-    r"|will not deploy|not intended to)\b|不计划|不打算|不会部署|未规划",
+_ACCESS_PATH_FAILURE = re.compile(
+    r"^(?:the\s+)?(?:access|connection|connectivity)\s+from\s+"
+    r"([A-Za-z0-9_.:-]+)\s+to\s+([A-Za-z0-9_.:-]+)"
+    r"(?:\s*\([^()\n]+\))?\s+(?:fails?|failed|is\s+failing)\b",
     re.IGNORECASE,
 )
-_ROOT_CAUSE_CUES = re.compile(
-    r"\b(?:may be|might be|could be|possibly|suspect|suspects|likely due to|root cause is)\b"
-    r"|可能|怀疑|估计是",
-    re.IGNORECASE,
-)
-_TOPOLOGY_CUES = re.compile(
-    r"\b(?:connected|connects?|linked|links?|topology|in that order|peers? with)\b"
-    r"|连接|相连|拓扑|依次|直连",
-    re.IGNORECASE,
-)
-_ENVIRONMENT_CUES = re.compile(
-    r"\b(?:linux host|virtual machine|platform|environment)\b"
-    r"|运行环境|操作系统",
-    re.IGNORECASE,
-)
+
+
+
+
+class TaskInterpretationError(ContractViolation):
+    """缺少构造诊断任务所需的症状或上下文。"""
+
+    code = "TASK_INTERPRETATION_INCOMPLETE"
 
 
 class TaskInterpretation(StrictModel):
-    r"""Question 的解释结果：$(\hat g,\hat\pi_u,\hat\omega,\hat\eta)$ 加审计备注。
-
-    本对象是 Host 核定前的中间产物。它不能直接当作 `TaskContract` 使用：
-    $\hat g$ 需要确认症状非空，$\hat\pi_u$ 需要与 Host 策略一起核定，
-    $\hat\omega$ 与 $\hat\eta$ 只是展示与背景信息。
-
-    Attributes:
-        question: 被解释的原始 Question $u$；保留原文以便复核。
-        goal: 候选诊断目标 $\hat g$。
-        requested_constraints: 候选用户限制 $\hat\pi_u$。
-        output_spec: 候选输出规格 $\hat\omega$；`None` 表示用户未提出格式要求。
-        reported_context: 候选报告上下文 $\hat\eta$。
-        notes: 抽取过程中的说明（例如“提到输出格式但未给出字段列表”），
-            供人工复核；不参与任何判定。
-    """
+    """Reported task before Host admission. User statements confer no authority."""
 
     question: str = Field(min_length=1)
     goal: DiagnosisGoal
     requested_constraints: UserTaskConstraints = Field(default_factory=UserTaskConstraints)
     output_spec: OutputSpec | None = None
-    reported_context: tuple[ReportedContextItem, ...] = ()
     notes: tuple[str, ...] = ()
 
     def constraints_with_exclusions(self, devices: Iterable[str]) -> UserTaskConstraints:
@@ -381,35 +297,12 @@ class TaskInterpretation(StrictModel):
 
 
 class TaskInterpretationDraft(StrictModel):
-    r"""确定性解释的**可能不完整**结果；$\hat g$ 允许为空。
-
-    与 `TaskInterpretation` 的唯一区别是 `goal` 可为 `None`：
-
-    \[
-    \operatorname{Draft}(u)=(\hat g^{\,?},\hat\pi_u,\hat\omega,\hat\eta),
-    \qquad
-    \hat g^{\,?}\in\mathcal G\cup\{\bot\}.
-    \]
-
-    $\hat g=\bot$ 表示“确定性规则没有识别出可诊断的异常”，**不表示**这段输入
-    不是故障描述：它可能只是口语化、缺少标记词，或在描述一种规则没覆盖的异常。
-    这类缺口应由 `detect_gaps()` 判定，再交给 Scoping Agent 补齐；
-    只有在没有 Agent 或 Agent 仍然补不出 $\hat g$ 时，才拒绝任务。
-
-    Attributes:
-        question: 原始 Question $u$。
-        goal: 候选诊断目标；`None` 表示确定性规则未识别出症状。
-        requested_constraints: 候选用户限制 $\hat\pi_u$。
-        output_spec: 候选输出规格 $\hat\omega$。
-        reported_context: 候选报告上下文 $\hat\eta$。
-        notes: 抽取说明；缺口判定会读取其中的固定前缀。
-    """
+    """Allow missing symptoms until interpretation has resolved the gaps."""
 
     question: str = Field(min_length=1)
     goal: DiagnosisGoal | None = None
     requested_constraints: UserTaskConstraints = Field(default_factory=UserTaskConstraints)
     output_spec: OutputSpec | None = None
-    reported_context: tuple[ReportedContextItem, ...] = ()
     notes: tuple[str, ...] = ()
 
     def constraints_with_exclusions(self, devices: Iterable[str]) -> UserTaskConstraints:
@@ -443,28 +336,12 @@ class TaskInterpretationDraft(StrictModel):
             goal=self.goal,
             requested_constraints=self.requested_constraints,
             output_spec=self.output_spec,
-            reported_context=self.reported_context,
             notes=self.notes,
         )
 
 
 def draft_interpretation(question: str) -> TaskInterpretationDraft:
-    r"""把 Question 解释为四类候选，允许症状为空。
-
-    解释顺序：
-
-    1. 分句；
-    2. 找到报告异常的句子，构造 $\hat g$；一句都没有时保留 $\hat g=\bot$；
-    3. 从全文中抽取输出规格 $\hat\omega$；
-    4. 从非症状句抽取报告上下文 $\hat\eta$；
-    5. 从全文抽取用户限制 $\hat\pi_u$。
-
-    Args:
-        question: 用户原始故障叙述。
-
-    Returns:
-        可能不完整的解释结果；是否可执行由 `detect_gaps()` 与 Host 决定。
-    """
+    """Preserve the question and identify reported symptoms and explicit restrictions."""
     text = question.strip()
     sentences = _sentences(text)
     symptoms = _symptoms(sentences)
@@ -473,13 +350,11 @@ def draft_interpretation(question: str) -> TaskInterpretationDraft:
     constraints, constraint_note = _constraints(sentences)
     if constraint_note is not None:
         notes.append(constraint_note)
-    symptom_texts = {symptom.description for symptom in symptoms}
     return TaskInterpretationDraft(
         question=question,
         goal=DiagnosisGoal(symptoms=tuple(symptoms)) if symptoms else None,
         requested_constraints=constraints,
         output_spec=output_spec,
-        reported_context=_reported_context(sentences, symptom_texts),
         notes=tuple(notes),
     )
 
@@ -492,37 +367,28 @@ def _sentences(text: str) -> tuple[str, ...]:
     )
 
 
-def _symptoms(sentences: Iterable[str]) -> list[ReportedSymptom]:
-    symptoms: list[ReportedSymptom] = []
+def _symptoms(sentences: Iterable[str]) -> list[Symptom]:
+    symptoms: list[Symptom] = []
     seen: set[str] = set()
     for sentence in sentences:
         if _OUTPUT_CUE.search(sentence) or _SYMPTOM_OUTPUT_EXAMPLE.search(sentence):
             continue
-        if _symptom_label(sentence) is None:
+        if not _ACCESS_PATH_FAILURE.search(sentence) and not any(
+            marker in sentence.casefold() for marker in _SYMPTOM_MARKERS
+        ):
             continue
         description = sentence[:500]
         if description in seen:
             continue
         seen.add(description)
         symptoms.append(
-            ReportedSymptom(
+            Symptom(
                 symptom_id=f"symptom-{len(symptoms) + 1}",
                 description=description,
                 object_hints=object_hints(sentence),
-                symptom_type=classify_symptom_type(description),
             )
         )
     return symptoms
-
-
-def _symptom_label(sentence: str) -> str | None:
-    if _ACCESS_PATH_FAILURE.search(sentence):
-        return "destination unreachable"
-    lowered = sentence.casefold()
-    for needle, label in _SYMPTOM_MARKERS:
-        if needle in lowered:
-            return label
-    return None
 
 
 def object_hints(text: str) -> tuple[str, ...]:
@@ -572,76 +438,13 @@ def normalize_device_name(hint: str) -> str:
     return re.sub(r"\s+", "_", cleaned).upper()
 
 
-def extract_seeds(
-    *, goal: DiagnosisGoal, reported_context: Iterable[ReportedContextItem]
-) -> tuple[str, ...]:
-    r"""$S_0=\operatorname{ExtractSeeds}(g,\eta)$。
-
-    种子是**派生结果**，不是独立事实来源：它只由症状的对象线索与报告上下文生成，
-    因此不会与 $g,\eta$ 互相矛盾。顺序保留首次出现次序，可作为探索优先级。
-    """
-    seeds: list[str] = []
-    for symptom in goal.symptoms:
-        seeds.extend(symptom.object_hints)
-    for item in reported_context:
-        seeds.extend(object_hints(item.statement))
-    unique: list[str] = []
-    for seed in seeds:
-        if seed and seed not in unique:
-            unique.append(seed)
-    return tuple(unique)
-
-
-def infer_protocol_domains(
-    *,
-    goal: DiagnosisGoal,
-    reported_context: Iterable[ReportedContextItem],
-) -> frozenset[str]:
-    r"""从症状与症状相关上下文推断协议 / 功能域。
-
-    **来源限定（为什么只扫这两类）**
-
-    Question 里出现的协议词并不都属于当前调查。VRRP 题里有一句
-    “Huawei firewall in this question is not planned to deploy NAT”：它说的是
-    设计意图，不是症状涉及的协议。把它当作 `nat` 域，会让后续调查去查一条与
-    当前症状无关的路径。
-
-    因此参与推断的只有两类：
-
-    - $g$ 的症状描述：必须解释的异常；
-    - $\eta$ 中除 `INTENT_ASSUMPTION` 之外的上下文：与症状相关的报告。
-
-    **$\omega$ 不参与推断**
-
-    用户给出的故障类别闭集（`allowed_fault_reasons`）是**答案空间**，不是网络事实：
-
-    \[
-    \omega\not\Rightarrow\text{network protocol fact}.
-    \]
-
-    `import-policy` 既可能是 BGP 的导入策略，也可能是任何“导入某类信息”的机制；
-    闭集里还可能包含与本次故障无关的干扰项。若用它反推协议，等于让“用户以为
-    可能出错的东西”变成“网络上实际运行的东西”。
-
-    因此 $\Pi$ 可以为空，而且空 $\Pi$ 不是失败：范围可以 `READY`（已经知道查哪台
-    设备）而协议域为空，表示“当前无法从输入中可靠确定相关协议”。后续由
-    General Diagnosis 依据配置、路由表与邻接信息识别协议；空 $\Pi$ 既不触发
-    `SCOPE_NOT_READY`，也不阻断初始化。
-
-    **匹配方式**
-
-    关键词按字母边界匹配，而不是裸子串：`nat` 不会命中 `destination`
-    （`desti-nat-ion`），`vlan` 不会命中 `vlanif`（后者由 `vlanif` 关键词负责），
-    但 `vlanif120` 仍能通过 `vlanif` 命中。词汇表与匹配逻辑来自协议知识模型
-    （`anthill.knowledge.protocols`），本函数只负责“取哪几类文本”的限定。
-    """
-    parts = [symptom.description for symptom in goal.symptoms]
-    parts.extend(
-        item.statement
-        for item in reported_context
-        if item.kind is not ReportedContextKind.INTENT_ASSUMPTION
-    )
-    return protocol_knowledge_for_text(" ".join(parts))
+def extract_seeds(*, goal: DiagnosisGoal, question: str) -> tuple[str, ...]:
+    """Keep symptom hints first. Other operator statements remain unverified leads."""
+    hints = [hint for symptom in goal.symptoms for hint in symptom.object_hints]
+    for sentence in _sentences(question):
+        if not _OUTPUT_CUE.search(sentence) and not _SYMPTOM_OUTPUT_EXAMPLE.search(sentence):
+            hints.extend(object_hints(sentence))
+    return tuple(dict.fromkeys(hints))
 
 
 def _output_spec(text: str) -> tuple[OutputSpec | None, tuple[str, ...]]:
@@ -771,40 +574,3 @@ def _constraints(
         ),
         NOTE_CONSTRAINT_WITHOUT_OBJECT if unresolved_cue else NOTE_AMBIGUOUS_CONSTRAINT if ambiguous else None,
     )
-
-
-def _reported_context(
-    sentences: Iterable[str], symptom_texts: set[str]
-) -> tuple[ReportedContextItem, ...]:
-    r"""抽取报告上下文 $\eta$；症状句已经进入 $g$，不重复记录。"""
-    items: list[ReportedContextItem] = []
-    for sentence in sentences:
-        if sentence[:500] in symptom_texts:
-            continue
-        if _OUTPUT_CUE.search(sentence):
-            continue
-        kind = _context_kind(sentence)
-        if kind is None:
-            continue
-        items.append(
-            ReportedContextItem(
-                kind=kind,
-                statement=sentence[:500],
-                source_text=sentence[:500],
-            )
-        )
-    return tuple(items)
-
-
-def _context_kind(sentence: str) -> ReportedContextKind | None:
-    if _INTENT_CUES.search(sentence):
-        return ReportedContextKind.INTENT_ASSUMPTION
-    if _ROOT_CAUSE_CUES.search(sentence):
-        return ReportedContextKind.ROOT_CAUSE_HINT
-    if _TOPOLOGY_CUES.search(sentence):
-        return ReportedContextKind.TOPOLOGY_HINT
-    if _ENVIRONMENT_CUES.search(sentence):
-        return ReportedContextKind.ENVIRONMENT_DESCRIPTION
-    if _INTERFACE.search(sentence):
-        return ReportedContextKind.OBJECT_HINT
-    return None

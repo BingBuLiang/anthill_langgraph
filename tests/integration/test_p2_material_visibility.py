@@ -6,14 +6,13 @@ from collections import Counter
 import pytest
 from test_runtime_evaluation import CASE, WAIT, diagnose
 
-from anthill.host.resources import BudgetResource
-from anthill.network.reads import READ_CLI
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
-from anthill.host.policy import HostPolicy
 from anthill.host.history import material_delivered
+from anthill.host.policy import HostPolicy
+from anthill.host.resources import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-
+from anthill.network.reads import READ_CLI
 
 MARKER = "The local sample contains 41 records."
 COMMAND = "display interface brief"
@@ -116,8 +115,9 @@ async def test_archive_locator_differs_from_authorized_restored_material(
 async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monkeypatch):
     from test_runtime_evaluation import GDA, feedback_from_wire
     from test_runtime_p2a import ABSTAIN, finish
-    from anthill.case.application import VerificationCaseApplication
+
     from anthill.case.records import CaseStatus
+    from anthill.entrypoints.application import VerificationCaseApplication
 
     replay = Replay()
     store = SQLiteDomainStore(tmp_path / "native.db")
@@ -299,6 +299,7 @@ async def test_interface_only_catalog_limits_read_and_restore(tmp_path, monkeypa
 async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path, monkeypatch):
     from test_runtime_evaluation import GDA, feedback_from_wire
     from test_runtime_p2a import finish
+
     from anthill.case.records import CaseStatus
 
     replay = Replay()

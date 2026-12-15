@@ -3,13 +3,13 @@
 Frozen observations stay immutable. Where named below, the fixture re-expresses
 retired Result fields in the temporary branch; this is not an exact old-wire replay.
 """
-from copy import deepcopy
-from hashlib import sha256
-from json import dumps, loads
 import os
+import sqlite3
+from copy import deepcopy
+from functools import partial
+from json import dumps, loads
 from pathlib import Path
 from shutil import copytree
-import sqlite3
 from time import time
 
 import httpx
@@ -18,18 +18,17 @@ from test_interaction_history_completion import copy_history_fixture
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.records import CaseStatus, OutputSpec
-from anthill.case.result_contract import FaultLocation, TaskOutputSelection
-from anthill.case.decision import TERMINAL_PROPOSAL
-from anthill.case.results import _validate, admit_finish, source_identity
-from anthill.ctbench.output import scoring_line
-from anthill.host.epochs import current_epochs
+from anthill.case.result import FaultLocation, TaskOutputSelection
+from anthill.context.feedback import repetition_feedback
+from anthill.context.projection import load_context
 from anthill.contracts.references import ReferenceIssue
+from anthill.ctbench.output import scoring_line, validate_outputs
 from anthill.host.dispatch import dispatch
+from anthill.host.epochs import current_epochs
 from anthill.host.executor import runtime_hooks, validate_runtime_input
 from anthill.host.history import confirm_delivery, record_reply
-from anthill.context.feedback import repetition_feedback
 from anthill.host.native_tools import communication_tools, native_actions
-from anthill.context.projection import load_context
+from anthill.host.results import TERMINAL_PROPOSAL, _result_binder, admit_finish
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.diagnosis_graph_export import load_snapshot
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
@@ -142,7 +141,7 @@ async def _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, turn, re
         wire = loads(request.content)
         [finish] = [t["function"] for t in wire["tools"] if t["function"]["name"] == "finish"]
         refs = finish["parameters"]["properties"]["results"]
-        assert refs["minItems"] == 1 and refs["items"]["pattern"] == "^result:.+"
+        assert refs["minItems"] == 1 and refs["items"]["pattern"] == "^R[1-9][0-9]*$"
         context = loads(wire["messages"][-1]["content"])
         assert all(notice["result_ref"] in context["projection"]["material_refs"]
                    for notice in context["projection"].get("diagnostic_coverage", ()))
@@ -177,7 +176,7 @@ async def _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, turn, re
         assert confirm_delivery(tx, case, actor, turn, context, confirmed, materials)
         record_reply(tx, case, actor, turn, {**message, "tool_calls": native_actions(message, reason)})
         event = dispatch(tx, case, turn, 0, roles=roles, tools=tools,
-                         authorize=hooks["authorize"], resolve=hooks["resolve"], admit_finish=admit_finish)
+                         authorize=hooks["authorize"], resolve=hooks["resolve"], admit_finish=partial(admit_finish, check_output=validate_outputs))
         tx.end_turn(case, turn)
         return event
 
@@ -191,7 +190,7 @@ async def _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, turn, re
 ])
 def test_scoring_rejects_invalid_explicit_output_fields(change, field):
     output = OutputSpec(format="LINE_RECORDS", fields=("fault-node", "fault-port", "fault-reason"),
-                        fault_reasons_by_locator={"fault-port": ("interface IP error",),
+                        adapter_options={"fault-port": ("interface IP error",),
                                                   "destination-IP": ("blackhole route",)})
     location = FaultLocation(device="DEVICE", object="interface Vlanif120", fault_kind="INCORRECT",
                              references=("E1",))
@@ -275,7 +274,7 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
     with store.transaction(write=False) as tx:
         epochs = current_epochs(tx, case)
         initial_results = sum(e["kind"] == "result_proposed" for e in tx.diagnosis_events(case))
-    hooks = runtime_hooks(roles=roles, read_gateway=None,  epochs=epochs,
+    hooks = runtime_hooks(check_output=validate_outputs, roles=roles, read_gateway=None,  epochs=epochs,
                           allow_model_raw_output=True, store=store)
 
     async def act(turn, name, arguments):
@@ -319,10 +318,10 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
         result = tx.get(case)
         assert result.status is CaseStatus.COMPLETED
         adopted = corrected["reports"]
-        assert result.diagnosis_result.proposal.report_refs == tuple(adopted)
+        assert tuple(ref for row in result.diagnosis_result.results for refs in row.reports.values() for ref in refs) == tuple(adopted)
         committed = result.diagnosis_result
-        [location] = committed.proposal.locations
-        [bound] = committed.proposal.output_selections
+        [location] = committed.results[0].locations
+        [bound] = committed.results[0].output_selections
         assert location.references and bound.location_index == 0
         assert (bound.fault_port, bound.fault_reason) == ("Vlanif120", "interface IP error")
         expected = committed.model_dump(mode="json")
@@ -377,9 +376,9 @@ async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
         assert proposal["proposal"]["reports"] == [report]
         # Reconstitute the new source pin from real admission in the rewound branch.
         action = TERMINAL_PROPOSAL.validate_python(proposal["proposal"])
-        _, _, bindings = _validate(tx, case, actor, action, None)
-        proposal["source_identity"] = source_identity(bindings)
-        assert proposal["source_identity"]
+        _, fingerprint, _, _ = _result_binder(tx, tx.get(case), actor, None, validate_outputs)(action)
+        proposal["fingerprint"] = fingerprint
+        assert proposal["fingerprint"]
     # Only this scratch SQLite copy receives the re-expressed historical event.
     with sqlite3.connect(replay) as db:
         result = db.execute(
@@ -388,7 +387,7 @@ async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
             (dumps(proposal), result_ref),
         )
         assert result.rowcount == 1
-    hooks = runtime_hooks(roles=roles, read_gateway=None,  epochs=epochs,
+    hooks = runtime_hooks(check_output=validate_outputs, roles=roles, read_gateway=None,  epochs=epochs,
                           allow_model_raw_output=True, store=store)
 
     invalid = loads(first[1])
@@ -410,9 +409,9 @@ async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
     with SQLiteDomainStore(replay, read_only=True).transaction(write=False) as tx:
         record = tx.get(case)
         assert record.status is CaseStatus.COMPLETED
-        digest = sha256(repr((content, (result_ref,))).encode()).hexdigest()
-        assert record.diagnosis_result.action_digest == digest
-        assert record.diagnosis_result.proposal.report_refs == (report,)
+        [event] = [e for e in tx.diagnosis_events(case) if e["kind"] == "finished"]
+        assert event["action_digest"] == tx.finish_digest(record.diagnosis_result, (event["turn"], event["tool_call_id"]))
+        assert tuple(ref for row in record.diagnosis_result.results for refs in row.reports.values() for ref in refs) == (report,)
         events = tx.diagnosis_events(case)
         assert [e for e in events if e["kind"] == "result_proposed"] == [proposal]
         assert sum(e["kind"] == "finished" for e in events) == 1
@@ -469,7 +468,7 @@ async def test_q37_undelivered_basis_rejected_before_result_save(tmp_path, monke
     def archive_gateway(*_):
         return SimpleNamespace(replay_commands=lambda *args, **kwargs: ())
 
-    hooks = runtime_hooks(roles=roles, read_gateway=archive_gateway,  epochs=epochs,
+    hooks = runtime_hooks(check_output=validate_outputs, roles=roles, read_gateway=archive_gateway,  epochs=epochs,
                           allow_model_raw_output=True, store=store)
     rejected = await _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch,
                                     "q37-proposal", {"tool_calls": [call]})

@@ -10,7 +10,7 @@ def persist_initial(
     case: CaseRecord,
     inventory: AttestedInventory,
     events: list[dict],
-    *, initialize=None, initialization_budget=None,
+    *, initialize=None,
 ) -> None:
     with store.transaction() as tx:
         tx.create(case)
@@ -19,5 +19,3 @@ def persist_initial(
             tx.record(case.case_id, **event)
         if initialize is not None:
             initialize(tx)
-        elif initialization_budget is not None:
-            tx.create_budget(case.case_id, initialization_budget)

@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 from pydantic import Field, ValidationError, WrapValidator, model_validator
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
-from anthill.case.result_contract import (
+from anthill.case.result import (
     FaultLocation,
     HypothesisRef,
     SymptomContribution,

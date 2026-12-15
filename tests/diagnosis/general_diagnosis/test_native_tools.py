@@ -102,7 +102,7 @@ def test_role_specific_communication_models_and_parser(role):
     for name, args in {
         "request": request, "report": ordinary, "inform": request, "handoff": request,
         "cancel_request": {"request_id": "r:x"}, "wait": {},
-        "finish": {"content": "Adopt the finding.", "references": ["result:one"]},
+        "finish": {"content": "Adopt the finding.", "references": ["R1"]},
     }.items():
         schema = menu[name]
         wire = {"results": args["references"], "note": args["content"]} if name == "finish" else args

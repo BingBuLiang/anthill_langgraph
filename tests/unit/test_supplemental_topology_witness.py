@@ -9,15 +9,15 @@ from pathlib import Path
 
 import pytest
 
+from anthill.case.records import TaskContract
+from anthill.contracts.errors import ContractViolation
+from anthill.ctbench.session import CTBenchReadPolicy, capture_commands
+from anthill.evidence.observations import ObservationRecord
+from anthill.evidence.raw_outputs import RawOutputStore
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.case.records import TaskContract
-from anthill.contracts.errors import ContractViolation
-from anthill.evidence.observations import ObservationRecord
 from anthill.network.reads import ReadRequest
-from anthill.ctbench.session import CTBenchReadPolicy, capture_commands
-from anthill.evidence.raw_outputs import RawOutputStore
 
 
 def test_supplemental_ospf_witness_uses_real_same_actor_receipts_and_static_bytes():
@@ -42,7 +42,15 @@ def test_supplemental_ospf_witness_uses_real_same_actor_receipts_and_static_byte
         assert len(cases) == 1
         archive = json.loads(cases[0][0])
         case_id = archive["case_id"]
-        task = TaskContract.model_validate(archive["task"])
+        # Inspect only the historical read grant and original reported symptoms.
+        frozen_task = archive["task"]
+        task = TaskContract(**{key: frozen_task[key] for key in (
+            "question", "readable_devices", "denied_read_devices", "allowed_operations",
+            "denied_operations", "allowed_config_sections", "denied_config_sections", "revision",
+        ) if key in frozen_task}, goal={"symptoms": [
+            {key: item[key] for key in ("symptom_id", "description", "object_hints") if key in item}
+            for item in frozen_task["goal"]["symptoms"]
+        ]})
         trace = [
             json.loads(payload) for (payload,) in db.execute(
                 "SELECT payload FROM diagnosis_events WHERE case_id = ? ORDER BY sequence", (case_id,),

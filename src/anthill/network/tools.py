@@ -41,7 +41,7 @@ def list_commands(case, device: str, gateway) -> list[str]:
     commands = gateway.replay_commands(
         device,
         case_id=case.case_id,
-        authorized=case.task.can_read(device),
+        authorized=(device in case.task.readable_devices),
         permits=None,
     )
     if commands is None:

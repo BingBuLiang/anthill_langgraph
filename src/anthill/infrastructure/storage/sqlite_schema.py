@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 27
+SCHEMA_VERSION = 28
 """Pre-cutover stores require their original Anthill version."""
 
 SCHEMA = """
@@ -94,6 +94,10 @@ SCHEMA = """
         payload TEXT NOT NULL,
         PRIMARY KEY (case_id, sequence)
     );
+    CREATE UNIQUE INDEX saved_result ON diagnosis_events(case_id, json_extract(payload,'$.ref'))
+        WHERE json_extract(payload,'$.kind')='result_proposed';
+    CREATE UNIQUE INDEX saved_content ON diagnosis_events(case_id, json_extract(payload,'$.fingerprint'))
+        WHERE json_extract(payload,'$.kind')='result_proposed';
     CREATE UNIQUE INDEX one_execution ON diagnosis_events(
         case_id, json_extract(payload,'$.turn'), json_extract(payload,'$.ordinal')
     ) WHERE json_extract(payload,'$.kind') = 'action';

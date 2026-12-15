@@ -11,11 +11,11 @@ import pytest
 import test_runtime_evaluation as runtime
 
 from anthill.case.records import CaseStatus
-from anthill.network.reads import ReadRequest
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
-from anthill.host.policy import HostPolicy
 from anthill.host.history import delivered_messages
+from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.network.reads import ReadRequest
 
 EPOCH = "fixture:config"
 OBS = "O1"
@@ -407,7 +407,7 @@ async def test_native_configuration_anchor(
         assert outcome["outcome"] == "ACCEPTED", outcome
         assert result.status == CaseStatus.COMPLETED
         saved = result.diagnosis_result
-        [location] = saved.proposal.locations
+        [location] = saved.results[0].locations
         assert location.fault_kind == alter.get("fault_kind", "MISSING")
         assert location.references == tuple(spans)
         assert location.object == alter.get("object", "device configuration")
@@ -423,7 +423,7 @@ def test_original_q37_anchor_calls_remain_immutable():
         pytest.skip("Private Q37 SDK evidence is not present")
     from pydantic import ValidationError
 
-    from anthill.case.result_contract import FaultLocation
+    from anthill.case.result import FaultLocation
 
     for sequence in range(21, 27):
         path = archive / f"{sequence:04d}-response.json"
@@ -469,7 +469,7 @@ async def test_positive_location_keeps_agent_object_and_exact_span_not_host_gram
     )
     assert outcome["outcome"] == "ACCEPTED"
     assert result.status == CaseStatus.COMPLETED
-    [location] = result.diagnosis_result.proposal.locations
+    [location] = result.diagnosis_result.results[0].locations
     assert location.object == "不正确的链路说明"
     assert location.references == tuple(spans)
 
@@ -495,11 +495,11 @@ async def test_claim_location_uses_original_reader_without_grafting_cross_reader
     else:
         assert result.status == CaseStatus.COMPLETED
         saved = result.diagnosis_result
-        [location] = saved.proposal.locations
+        [location] = saved.results[0].locations
         [claim] = location.references
         assert claim.startswith("claim:") and claim.endswith("@1")
         assert set(saved.source_bindings) == set(spans)
-        index = next(slot for slot in saved.basis_bindings if slot.reference == claim)
+        index = next(slot for slot in saved.results[0].basis_bindings if slot.reference == claim)
         assert set(index.source_refs) == set(spans)
         assert all(saved.source_bindings[span].citation_receipt_ids for span in spans)
         assert not any(pin.startswith("E") for pin in gda_pins)
@@ -510,10 +510,9 @@ async def test_two_locations_freeze_one_shared_source(tmp_path, monkeypatch):
     result, [outcome], spans = await runtime_anchor(store, monkeypatch, two_locations=True)
     assert outcome["outcome"] == "ACCEPTED"
     saved = result.diagnosis_result
-    assert tuple(loc.object for loc in saved.proposal.locations) == (
+    assert tuple(loc.object for loc in saved.results[0].locations) == (
         "device configuration", "Second relevant location",
     )
-    assert saved.proposal.locations[0].references == saved.proposal.locations[1].references
+    assert saved.results[0].locations[0].references == saved.results[0].locations[1].references
     assert list(saved.source_bindings) == spans
-    [indices] = saved.proposal.locations_by_target.values()
-    assert indices == (0, 1)
+    assert len(saved.results) == 1 and len(saved.results[0].locations) == 2

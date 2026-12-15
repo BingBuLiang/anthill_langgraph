@@ -1,7 +1,7 @@
 """Report reference revocation, distinct from REPORT submission and acknowledgment."""
 
-from collections import Counter
 import json
+from collections import Counter
 
 import pytest
 from test_runtime_evaluation import CASE, FACT, GDA, HVA, WAIT, append_observation, diagnose
@@ -63,10 +63,10 @@ async def test_report_ref_revalidated_for_its_actual_recipient(tmp_path, monkeyp
 
 
 async def test_plaintext_without_citations_does_not_bypass_recipient_policy(tmp_path, monkeypatch):
-    from anthill.case import lifecycle
+    from anthill.host import runtime
 
     store = SQLiteDomainStore(tmp_path / "plain.db")
-    original = lifecycle.runtime_hooks
+    original = runtime.runtime_hooks
     private = "Private notification for an unauthorized recipient."
     wires = []
 
@@ -81,7 +81,7 @@ async def test_plaintext_without_citations_does_not_bypass_recipient_policy(tmp_
 
         return {**hooks, "authorize": policy}
 
-    monkeypatch.setattr(lifecycle, "runtime_hooks", restrict)
+    monkeypatch.setattr(runtime, "runtime_hooks", restrict)
 
     def respond(ctx):
         assert ctx["capability"] == GDA

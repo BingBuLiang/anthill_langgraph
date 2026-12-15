@@ -1,18 +1,17 @@
 """Replay the archived Q37 CONCLUDE through the native SDK and inspect actual tool feedback."""
 
-from json import loads
 import os
-from pathlib import Path
 import sqlite3
+from json import loads
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from test_runtime_evaluation import CASE, GDA, WAIT, diagnose, feedback_from_wire
 
-from anthill.case.decision import TERMINAL_PROPOSAL
+from anthill.host.results import TERMINAL_PROPOSAL
 from anthill.host.validation import validation_detail
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-
-from test_runtime_evaluation import CASE, GDA, WAIT, diagnose, feedback_from_wire
 
 
 async def test_archived_anchor_wire_is_not_accepted_as_a_location(tmp_path, monkeypatch):

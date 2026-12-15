@@ -1,11 +1,13 @@
 """Exact byte-window checks for archive reads and history replay."""
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from hashlib import sha256
 
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.evidence.pool import EvidenceSpan
+from anthill.evidence.read_reuse import observation_fresh
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,3 +72,30 @@ def verified_restore(tx, case_id, result, material):
     ):
         raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
     return span
+
+
+def stdout_source(tx, case_id, ref):
+    """Resolve a case-local span and its original observation before access checks."""
+    span = tx.span(case_id, ref)
+    if not span or span.stream != "stdout" or span.span_id != ref:
+        raise ContractViolation("EVIDENCE_SPAN_INVALID")
+    source = tx.observation(case_id, span.observation_id)
+    if source is None or source.case_id != case_id or source.observation_id != span.observation_id:
+        raise ContractViolation("EVIDENCE_SOURCE_UNAVAILABLE")
+    return source, span
+
+
+def verify_source(tx, case_id, source, span, *, verify_archive, read_capture):
+    """Check freshness, capture coordinates and bytes only after Host authorization."""
+    if not observation_fresh(source, datetime.now(UTC)):
+        raise ContractViolation("EVIDENCE_OBSERVATION_EXPIRED")
+    raw = capture_for(source, span)
+    if verify_archive:
+        if read_capture is None:
+            archive = tx.raw_outputs(case_id)
+            data = archive.read_range(
+                raw.digest, raw.captured_bytes, span.start_byte, span.end_byte
+            ).data
+        else:
+            data = read_capture(raw.digest, raw.captured_bytes)[span.start_byte:span.end_byte]
+        verify_slice(span, data)

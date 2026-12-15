@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from enum import StrEnum
-from typing import Annotated, Literal, Self
+from typing import Annotated, Self
 
 from pydantic import Field, StringConstraints, model_validator
 
-from anthill.case.diagnosis import DiagnosisResult
+from anthill.case.result import DiagnosisResult
 from anthill.contracts.base import Ref, StrictModel
 from anthill.contracts.errors import PermissionDenied
 
@@ -35,28 +35,15 @@ class CaseStatus(StrEnum):
     """任务执行异常失败（非假设证伪；Case `FAILED` 不意味着任何假设为 FALSE）。"""
 
 
-class SymptomType(StrEnum):
-    """症状的语义标签；只描述“观察到什么异常”，不描述“为什么”。"""
+class Symptom(StrictModel):
+    """User-reported behavior. Hints grant no access and establish no facts."""
 
-    UNCLASSIFIED = "UNCLASSIFIED"
-    REACHABILITY_FAILURE = "REACHABILITY_FAILURE"
-    ROUTE_ABSENCE = "ROUTE_ABSENCE"
-    NEIGHBORSHIP_FAILURE = "NEIGHBORSHIP_FAILURE"
-    VRRP_DUAL_MASTER = "VRRP_DUAL_MASTER"
-    INTERFACE_DOWN = "INTERFACE_DOWN"
-
-
-class SymptomDescription(StrictModel):
-    """Reported symptom and optional localization hints."""
-
+    symptom_id: Ref
     description: Annotated[str, StringConstraints(min_length=1, max_length=2000)] = Field(
         description="Reported behavior in the original problem.",
     )
     object_hints: tuple[Ref, ...] = Field(
         (), description="Objects named in connection with this symptom.",
-    )
-    symptom_type: SymptomType = Field(
-        SymptomType.UNCLASSIFIED, description="Observed symptom category, if known.",
     )
 
     @model_validator(mode="after")
@@ -66,17 +53,10 @@ class SymptomDescription(StrictModel):
         return self
 
 
-class ReportedSymptom(SymptomDescription):
-    symptom_id: Ref
-    source: Literal["USER_REPORTED"] = "USER_REPORTED"
-
-
 class DiagnosisGoal(StrictModel):
-    """需要解释的症状和诊断粒度。"""
+    """需要解释的用户症状。"""
 
-    symptoms: tuple[ReportedSymptom, ...] = Field(min_length=1)
-    objective: Literal["ROOT_CAUSE_ANALYSIS"] = "ROOT_CAUSE_ANALYSIS"
-    target_granularity: Literal["CONFIGURATION_LEVEL"] = "CONFIGURATION_LEVEL"
+    symptoms: tuple[Symptom, ...] = Field(min_length=1)
 
     @model_validator(mode="after")
     def unique_symptom_ids(self) -> Self:
@@ -92,16 +72,14 @@ class DiagnosisGoal(StrictModel):
         *,
         object_hints: Sequence[str] = (),
         symptom_id: str = "symptom-1",
-        symptom_type: SymptomType = SymptomType.UNCLASSIFIED,
     ) -> DiagnosisGoal:
-        """构造只含一个报告症状的目标（解释器与测试的便捷入口）。"""
+        """构造只含一个报告症状的目标（离线回放与测试的便捷入口）。"""
         return cls(
             symptoms=(
-                ReportedSymptom(
+                Symptom(
                     symptom_id=symptom_id,
                     description=description,
                     object_hints=tuple(object_hints),
-                    symptom_type=symptom_type,
                 ),
             )
         )
@@ -121,10 +99,7 @@ class OutputSpec(StrictModel):
     alternate_field_sets: tuple[tuple[Ref, ...], ...] = Field(
         (), description="Alternative permitted field sequences.",
     )
-    fault_reasons_by_locator: dict[Literal["destination-IP", "fault-port"], tuple[Ref, ...]] = Field(
-        default_factory=dict,
-        description="When supplied by a scoring adapter, complete requires a listed reason and its matching locator.",
-    )
+    adapter_options: dict[str, tuple[Ref, ...]] = Field(default_factory=dict, description="Frozen output adapter constraints by field.")
 
     @model_validator(mode="after")
     def unique_fields(self) -> Self:
@@ -146,41 +121,6 @@ class OutputSpec(StrictModel):
         return self
 
 
-class ReportedContextKind(StrEnum):
-    """用户报告上下文的类别；类别只描述“用户说了什么”，不描述可信度。"""
-
-    TOPOLOGY_HINT = "TOPOLOGY_HINT"
-    """用户描述的连接关系，例如“CE、ISP、ORIGIN 依次连接”。"""
-
-    OBJECT_HINT = "OBJECT_HINT"
-    """用户提到的对象线索，例如接口名、地址、协议实例。"""
-
-    INTENT_ASSUMPTION = "INTENT_ASSUMPTION"
-    """用户报告的设计意图，例如“不计划部署 NAT”。"""
-
-    ROOT_CAUSE_HINT = "ROOT_CAUSE_HINT"
-    """用户提出的可能原因；只是线索，不是已验证假设。"""
-
-    ENVIRONMENT_DESCRIPTION = "ENVIRONMENT_DESCRIPTION"
-    """用户对运行环境的描述，例如主机类型、平台限制。"""
-
-
-class ContextStatement(StrictModel):
-    """Reported context with the original wording."""
-
-    kind: ReportedContextKind = Field(description="Type of reported context.")
-    statement: Annotated[str, StringConstraints(min_length=1, max_length=2000)] = Field(
-        description="Reported background fact or assertion.",
-    )
-    source_text: Annotated[str, StringConstraints(min_length=1, max_length=2000)] = Field(
-        description="Exact supporting words from the question.",
-    )
-
-
-class ReportedContextItem(ContextStatement):
-    source: Literal["USER_REPORT"] = "USER_REPORT"
-
-
 class TaskContract(StrictModel):
     """初始化时冻结任务、授权上界与排除项。任务线索不授予或收窄设备权限。"""
 
@@ -196,10 +136,8 @@ class TaskContract(StrictModel):
     denied_config_sections: frozenset[str] = frozenset()
 
     output_spec: OutputSpec | None = None
-    reported_context: tuple[ReportedContextItem, ...] = ()
 
     scope_seeds: tuple[str, ...] = ()
-    protocol_domains: frozenset[str] = frozenset()
     revision: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
@@ -222,10 +160,6 @@ class TaskContract(StrictModel):
         ):
             raise ValueError("scope_seeds must be unique nonempty hints")
         return self
-
-    def can_read(self, device: str) -> bool:
-        r"""读取许可判定 $\operatorname{CanRead}(d,K)$；仍需查询级授权与范围约束。"""
-        return device in self.readable_devices and device not in self.denied_read_devices
 
     @property
     def allowed_fault_targets(self) -> frozenset[str]:

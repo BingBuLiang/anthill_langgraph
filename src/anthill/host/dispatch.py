@@ -5,7 +5,6 @@ from time import time
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.case.decision import candidate_for
 from anthill.case.records import CaseStatus
 from anthill.communication.messages import ACTIONS, close_request, resolve_receiver, send_message
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
@@ -131,7 +130,7 @@ def _pins(tx, case_id, actor, args, resolve, *, handoff_to=None, authorize=None)
 def finish_result_field(tx, case_id, actor, args, error):
     refs = args.get("references", ())
     ref = error.details.get("result_ref") or (refs[0] if len(refs) == 1 else None)
-    saved = candidate_for(tx, case_id, ref) if ref else None
+    saved = tx.saved_result(case_id, ref) if ref else None
     proposal = saved["proposal"] if saved and saved["actor"] == actor else None
     return result_field(error.field, proposal)
 
@@ -149,7 +148,7 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
             guidance="Submit FINISH in a separate model turn after receiving coverage feedback for saved Results.",
         )
     basis = tx.changes
-    result = admit_finish(tx, case_id, actor, args["content"], args["references"], identity)
+    result = admit_finish(tx, case_id, actor, args["references"])
     if tx.changes != basis or tx.execution(case_id)[0] != actor:
         raise ContractViolation("ADMISSION_CHANGED")
     if result is None:

@@ -176,7 +176,7 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
     store = SQLiteDomainStore(directory / "state.sqlite3", read_only=True)
     with store.transaction(write=False) as tx:
         assert tx.get(case_id).task.readable_devices == frozenset({"EXAMPLE"})
-        assert tx.get(case_id).task.output_spec.fault_reasons_by_locator == {
+        assert tx.get(case_id).task.output_spec.adapter_options == {
             "destination-IP": ("missing route",), "fault-port": ("wrong address",),
         }
         events = tx.diagnosis_events(case_id)

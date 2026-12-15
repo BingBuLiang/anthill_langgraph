@@ -10,12 +10,12 @@ from anthill.case.records import OutputSpec
 from anthill.contracts.references import ReferenceIssue
 
 if TYPE_CHECKING:
-    from anthill.case.result_contract import FaultLocation, TaskOutputSelection
+    from anthill.case.result import FaultLocation, TaskOutputSelection
 
 
 def scoring_locators(output: OutputSpec, reason: str | None) -> dict[str, str]:
     return {
-        locator: label for locator, categories in output.fault_reasons_by_locator.items()
+        locator: label for locator, categories in output.adapter_options.items()
         for label in categories if reason and label.casefold() == reason.casefold()
     }
 
@@ -31,7 +31,7 @@ def scoring_line(
     if not labels:
         labels_note = "; ".join(
             f"{locator}: {', '.join(categories)}"
-            for locator, categories in output.fault_reasons_by_locator.items()
+            for locator, categories in output.adapter_options.items()
         )
         message = "Use a listed CTBench category, not a natural-language mechanism explanation."
         if labels_note:
@@ -125,3 +125,36 @@ def _closed_reason_set(text: str) -> tuple[tuple[str, ...], str | None]:
             "not invent a category"
         )
     return (), None
+
+
+def validate_outputs(locations, selections, output):
+    if not selections:
+        raise ReferenceIssue("CTBENCH", "ANSWER_FIELDS", "output_selections", "",
+                             guidance="Provide the required output selections for this Result.")
+    for index, item in enumerate(selections):
+        scoring_line(locations[item.location_index], item, output, f"output_selections[{index}]")
+
+
+def _reason_labels(question: str, family: str) -> dict[str, str]:
+    section = re.search(
+        rf"^{family} fault output format:[^\n]*?Fault root causes include: (.*?)\. If multiple",
+        question, flags=re.MULTILINE,
+    )
+    if section is None:
+        raise ValueError(
+            f"CTBench question is missing the public {family.lower()} fault categories"
+        )
+    labels = [item.strip(" ;") for item in re.split(r"\(\d+\)", section[1]) if item.strip(" ;")]
+    return {label.casefold(): label for label in labels}
+
+
+def benchmark_output(question: str) -> OutputSpec:
+    return OutputSpec(
+        format="LINE_RECORDS", delimiter=";", one_fault_per_line=True,
+        fields=("fault-node", "destination-IP", "fault-reason"),
+        alternate_field_sets=(("fault-node", "fault-port", "fault-reason"),),
+        adapter_options={
+            "destination-IP": tuple(_reason_labels(question, "Route").values()),
+            "fault-port": tuple(_reason_labels(question, "Port").values()),
+        },
+    )

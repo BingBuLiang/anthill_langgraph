@@ -4,7 +4,7 @@ import pytest
 
 from anthill.agents.models import InvalidRoleConfiguration
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.result_contract import FaultLocation
+from anthill.case.result import FaultLocation
 
 PROMPT_FILES = {
     "diagnosis.scoping": "scoping.md",
@@ -141,8 +141,8 @@ def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -
 
 @pytest.mark.asyncio
 async def test_scoping_scope_interpretation_and_investigation_have_distinct_instructions() -> None:
-    from anthill.entrypoints.interpretation import draft_interpretation
     from anthill.agents.scoping.merge import TaskInterpretationProposal, propose_task_interpretation
+    from anthill.entrypoints.interpretation import draft_interpretation
 
     captured: list[str] = []
 

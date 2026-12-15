@@ -1,7 +1,7 @@
 // Current Runtime writes generic topology objects and separates SAVE from FINISH.
 function runtimeTopology(){
   const nodes=group('node'),edges=group('edge')
-  const locations=past.find(e=>e.final)?.final.proposal.locations||[]
+  const locations=past.find(e=>e.final)?.final.results.flatMap(row=>row.locations)||[]
   const targets=group('hyp').flatMap(c=>c.value.fault_targets)
   const commands=cur.read?[cur.read]:(cur.attempts||[cur.tool]).filter(t=>t?.name==='read_cli').map(t=>[t.args.device,t.args.command])
   const active=commands.map(a=>a[0])
@@ -38,7 +38,7 @@ function runtimeRca(){
   const end=past.find(e=>['finished','stopped'].includes(e.kind))
   const records=past.filter(e=>e.submission||e.kind==='result_proposed')
   return (end?'<h2>'+jump(end.step)+esc(end.decision||end.result)+' '+esc(end.answer)+'</h2>'+
-    (end.final?'<p>'+esc(end.final.proposal.summary)+'</p>'+fold('最终选择与证据绑定',end.final):fold('停止记录',end.raw)):empty('尚无正式终态'))+
+    (end.final?end.final.results.map(row=>'<p>'+esc(row.result_id+' · '+row.summary)+'</p>').join('')+fold('最终选择与证据绑定',end.final):fold('停止记录',end.raw)):empty('尚无正式终态'))+
     empty('save_diagnosis 保存候选结果。只有终态实际选中的结果计入最终诊断。')+
     records.map(e=>'<div class="card">'+jump(e.step)+esc(e.raw.name||e.kind)+' '+esc(e.result)+
       (e.tool?fold('模型提交',e.tool):'')+fold('Host 记录',e.raw)+'</div>').join('')+verification()

@@ -8,8 +8,6 @@ from uuid import uuid4
 
 from pydantic import BaseModel, TypeAdapter
 
-from anthill.case.decision import candidate_for
-from anthill.case.results import propose_result
 from anthill.context.history import history_hooks
 from anthill.context.projection import project_context
 from anthill.contracts.errors import DomainError, PermissionDenied
@@ -41,6 +39,7 @@ from anthill.host.report_authority import (
     validate_report,
 )
 from anthill.host.resources import BudgetResource
+from anthill.host.results import propose_result
 from anthill.host.session import project_message
 from anthill.host.topology_sources import source_lookup
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
@@ -102,7 +101,7 @@ def topology_snapshot(tx, case_id, epochs, allow_model_raw_output):
 
 def runtime_hooks(
     *, roles, read_gateway, epochs, allow_model_raw_output=False,
-    skill_registry=None, store=None, read_seconds=None, command_catalog=None,
+    skill_registry=None, store=None, read_seconds=None, command_catalog=None, check_output=None,
 ):
     """Bind one Case's frozen policy and real read gateway; SQLite owns all mutable state."""
     registered = frozenset(roles.ids())
@@ -118,7 +117,7 @@ def runtime_hooks(
         return span.span_id
 
     def resolve(tx, case_id, actor, ref):
-        if candidate := candidate_for(tx, case_id, ref):
+        if candidate := tx.saved_result(case_id, ref):
             return ref if candidate["actor"] == actor else None
         if target := resolve_target(tx, case_id, ref):
             if target in material_delivered(tx, case_id, actor):
@@ -194,7 +193,7 @@ def runtime_hooks(
                 return False
             gateway = read_gateway(tx.get(case_id), InMemoryObservationStore(), actor)
             return any(gateway.replay_commands(
-                device, case_id=case_id, authorized=task.can_read(device), permits=None,
+                device, case_id=case_id, authorized=(device in task.readable_devices), permits=None,
             ) for device in task.readable_devices if device in command_catalog)
         if op in {"start", "discover", "invoke", "request", "handoff", "inform", "report", "cancel"}:
             return target in registered
@@ -219,7 +218,7 @@ def runtime_hooks(
 
     def catalog(tx, case_id, actor, device):
         case = tx.get(case_id)
-        if not case.task.can_read(device):
+        if device not in case.task.readable_devices:
             raise PermissionDenied("DEVICE_OUTSIDE_SCOPE")
         gateway = read_gateway(case, InMemoryObservationStore(), actor)
         return list_commands(case, device, gateway)
@@ -236,7 +235,7 @@ def runtime_hooks(
     def submit_result(tx, case_id, actor, action: SaveDiagnosis):
         try:
             return propose_result(
-                tx, case_id, actor, action.terminal(),
+                tx, case_id, actor, action.terminal(), check_output=check_output,
                 topology_basis=lambda _: snapshot(tx, case_id)[1].citation_basis(),
             )
         except ReferenceIssue as error:

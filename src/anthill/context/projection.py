@@ -64,6 +64,12 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
         "backlog": len(pending) - len(batch),
         "projection": project(tx, case_id, actor, history, events=events) if project else {},
     }
+    if row["capability"] == GENERAL:
+        context["reported_symptoms"] = {
+            item.symptom_id: item.description for item in task.goal.symptoms
+        }
+        if task.output_spec:
+            context["requested_output"] = task.output_spec.model_dump(mode="json", exclude_defaults=True)
     if "skill_catalog" in context["projection"]:
         context["skill_catalog"] = context["projection"].pop("skill_catalog")
     # Mark visible provenance on this wire without changing the authoritative message.

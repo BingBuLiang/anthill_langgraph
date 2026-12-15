@@ -9,8 +9,11 @@ from pydantic import JsonValue
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation
-from anthill.entrypoints.presentation import render_diagnosis_result, render_diagnosis_stop
-from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.entrypoints.presentation import present_case
+from anthill.infrastructure.storage.sqlite_store import (
+    DomainTransaction,
+    SQLiteDomainStore,
+)
 
 
 def runtime_source_identity() -> dict[str, JsonValue]:
@@ -84,13 +87,12 @@ def diagnosis_snapshot(tx: DomainTransaction, case_id: str) -> dict:
     if result is not None and (
         terminal is None or terminal["kind"] != "finished"
         or terminal["outcome"] != case.status.value
-        or result.action_identity != (terminal["turn"], terminal["tool_call_id"])
-        or result.action_digest != terminal["action_digest"]
+        or tx.finish_digest(result, (terminal["turn"], terminal["tool_call_id"])) != terminal["action_digest"]
     ):
         raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH")
     active = tx.span_versions(case_id)
     invalid = sorted(
-        ref for ref, version in result.evidence_versions.items() if active.get(ref) != version
+        ref for ref, source in result.source_bindings.items() if active.get(ref) != source.version
     ) if result else []
     budgets = {}
     try:
@@ -153,12 +155,7 @@ def recover_diagnosis_trace(store: SQLiteDomainStore, case_id: str) -> dict:
         except KeyError as exc:
             raise ContractViolation("DIAGNOSIS_CHECKPOINT_NOT_FOUND") from exc
         case = tx.get(case_id)
-    result = case.diagnosis_result
-    termination = snapshot["termination"]
-    if result:
-        snapshot["rendered_answer"] = render_diagnosis_result(result, case.task.output_spec)
-    elif termination:
-        snapshot["rendered_answer"] = render_diagnosis_stop(case.status, termination["reason_code"])
-    else:
-        snapshot["rendered_answer"] = None
+    snapshot["rendered_answer"], error = present_case(case, snapshot["termination"])
+    if error:
+        snapshot["presentation_error"] = error
     return snapshot
