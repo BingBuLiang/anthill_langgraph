@@ -2,7 +2,7 @@ import pytest
 from pydantic import ValidationError
 
 from anthill.evidence.epochs import ContextEpochs
-from anthill.agents.reads import DiagnosisReadProposal
+from anthill.network.tools import DiagnosisReadProposal
 from anthill.network.reads import ReadRequest
 from anthill.evidence.read_reuse import diagnosis_read_key
 

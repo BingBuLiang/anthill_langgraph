@@ -127,10 +127,15 @@ class Changes(StrictModel):
 
 
 class Query(StrictModel):
-    node: Text | None = None
-    address: Text | None = None
-    relation: Text | None = None
-    limit: Annotated[StrictInt, Field(ge=1, le=200)] = 50
+    """Query recorded nodes and relationships. Check truncated before interpreting results. No
+    match does not establish absence."""
+
+    node: Text | None = Field(None, description="Exact node ID or relation endpoint.")
+    address: Text | None = Field(None, description="IP address to match against properties.")
+    relation: Text | None = Field(None, description="Exact relation name.")
+    limit: Annotated[StrictInt, Field(ge=1, le=200)] = Field(
+        50, description="Maximum full nodes and edges per group, default 50.",
+    )
 
     @field_validator("address")
     @classmethod

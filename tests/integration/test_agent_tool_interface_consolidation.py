@@ -29,7 +29,18 @@ def sdk_menu(wire, ctx):
         "cancel", "read_network", "restore_evidence", "search_evidence", "recall",
         "assert_structure", "propose_result",
     }
-    assert {"request", "wait", "inform", "record_topology", "correct_topology",
+    for fn in functions:
+        assert fn["description"].strip()
+        for obj in [fn["parameters"], *fn["parameters"].get("$defs", {}).values()]:
+            for field, schema in obj.get("properties", {}).items():
+                assert schema.get("description"), (fn["name"], field)
+    role = ctx["capability"]
+    for name in ("record_topology", "correct_topology"):
+        assert (name in menu) == (role == SCOPE)
+    for name in ("record_hypotheses", "revise_hypothesis", "save_diagnosis", "finish"):
+        assert (name in menu) == (role == GDA)
+    assert ("record_claims" in menu) == (role in {GDA, HVA})
+    assert {"request", "wait", "inform",
             "query_topology", "load_skill", "inspect_evidence", "read_observation",
             "search_observations", "recall_context"} <= menu.keys()
     assert not menu["wait"]["properties"]

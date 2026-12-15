@@ -3,7 +3,7 @@
 from json import dumps
 
 from anthill.host.decision_sources import material_delivered
-from anthill.host.evidence_access import verified_restore
+from anthill.evidence.tools import verified_restore
 from anthill.evidence.proposals import OBSERVATION_READ_ACTIONS
 from anthill.infrastructure.agent_backends.structured_openai import MAX_INPUT_BYTES
 from anthill.evidence.receipts import Receipt

@@ -49,9 +49,15 @@ class SymptomType(StrEnum):
 class SymptomDescription(StrictModel):
     """Reported symptom and optional localization hints."""
 
-    description: Annotated[str, StringConstraints(min_length=1, max_length=2000)]
-    object_hints: tuple[Ref, ...] = ()
-    symptom_type: SymptomType = SymptomType.UNCLASSIFIED
+    description: Annotated[str, StringConstraints(min_length=1, max_length=2000)] = Field(
+        description="Reported behavior in the original problem.",
+    )
+    object_hints: tuple[Ref, ...] = Field(
+        (), description="Objects named in connection with this symptom.",
+    )
+    symptom_type: SymptomType = Field(
+        SymptomType.UNCLASSIFIED, description="Observed symptom category, if known.",
+    )
 
     @model_validator(mode="after")
     def unique_hints(self) -> Self:
@@ -104,13 +110,17 @@ class DiagnosisGoal(StrictModel):
 class OutputSpec(StrictModel):
     """用户要求的结果呈现格式，不改变诊断粒度或证据要求。"""
 
-    format: Ref
-    fields: tuple[Ref, ...] = Field(min_length=1)
-    delimiter: Ref | None = None
-    allowed_fault_reasons: tuple[Ref, ...] = ()
-    one_fault_per_line: bool = False
-    formatting_constraints: tuple[Ref, ...] = ()
-    alternate_field_sets: tuple[tuple[Ref, ...], ...] = ()
+    format: Ref = Field(description="Requested presentation format.")
+    fields: tuple[Ref, ...] = Field(min_length=1, description="Required output fields in order.")
+    delimiter: Ref | None = Field(None, description="Requested field separator.")
+    allowed_fault_reasons: tuple[Ref, ...] = Field((), description="Allowed fault categories.")
+    one_fault_per_line: bool = Field(False, description="Whether each fault needs its own line.")
+    formatting_constraints: tuple[Ref, ...] = Field(
+        (), description="Additional explicit formatting instructions.",
+    )
+    alternate_field_sets: tuple[tuple[Ref, ...], ...] = Field(
+        (), description="Alternative permitted field sequences.",
+    )
     fault_reasons_by_locator: dict[Literal["destination-IP", "fault-port"], tuple[Ref, ...]] = Field(
         default_factory=dict,
         description="When supplied by a scoring adapter, complete requires a listed reason and its matching locator.",
@@ -158,9 +168,13 @@ class ReportedContextKind(StrEnum):
 class ContextStatement(StrictModel):
     """Reported context with the original wording."""
 
-    kind: ReportedContextKind
-    statement: Annotated[str, StringConstraints(min_length=1, max_length=2000)]
-    source_text: Annotated[str, StringConstraints(min_length=1, max_length=2000)]
+    kind: ReportedContextKind = Field(description="Type of reported context.")
+    statement: Annotated[str, StringConstraints(min_length=1, max_length=2000)] = Field(
+        description="Reported background fact or assertion.",
+    )
+    source_text: Annotated[str, StringConstraints(min_length=1, max_length=2000)] = Field(
+        description="Exact supporting words from the question.",
+    )
 
 
 class ReportedContextItem(ContextStatement):

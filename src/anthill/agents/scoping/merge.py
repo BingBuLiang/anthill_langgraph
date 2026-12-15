@@ -36,46 +36,41 @@ if TYPE_CHECKING:
 
 
 class SymptomTypeAssignment(StrictModel):
-    r"""给某个**已存在**的报告症状补充语义标签。
+    """Only classify existing unclassified symptoms."""
 
-    **为什么按 ID 而不是按原文匹配**
-
-    `symptom_id` 在 `DiagnosisGoal` 内唯一且由解释器生成，用它指认症状不会因为
-    重新表述而错配。若 Agent 连 ID 都引不对（症状不存在），Host 会拒绝这条补充，
-    而不是猜它指的是哪一句。
-
-    **Host 的接受规则**
-
-    确定性规则优先：规则能从描述里判定类型时，提议被忽略（见
-    `anthill.entrypoints.interpretation.accept_symptom_type`）。Agent 只能填
-    `UNCLASSIFIED`，不能改写已判定的 $g$；要改 $g$ 只能走 TaskContract 修订。
-
-    Attributes:
-        symptom_id: 目标症状的标识；必须已存在于当前目标。
-        symptom_type: 提议的语义标签；`UNCLASSIFIED` 等于没有补充。
-    """
-
-    symptom_id: str = Field(min_length=1)
-    symptom_type: SymptomType
+    symptom_id: str = Field(min_length=1, description="Existing symptom ID.")
+    symptom_type: SymptomType = Field(description="Proposed category of the reported behavior.")
 
 
 class TaskInterpretationProposal(StrictModel):
-    """Candidate interpretation of the operator input."""
+    """Clarify reported symptoms, restrictions and starting hints using the operator input. Leave unsupported details unspecified."""
 
-    symptoms: tuple[SymptomDescription, ...] = ()
-    symptom_types: tuple[SymptomTypeAssignment, ...] = ()
-    requested_constraints: UserTaskConstraints | None = None
-    constraint_source_quotes: tuple[str, ...] = ()
+    symptoms: tuple[SymptomDescription, ...] = Field((), description="Additional reported symptoms.")
+    symptom_types: tuple[SymptomTypeAssignment, ...] = Field(
+        (), description="Labels for existing unclassified symptoms.",
+    )
+    requested_constraints: UserTaskConstraints | None = Field(
+        None, description="Restrictions explicitly requested by the operator.",
+    )
+    constraint_source_quotes: tuple[str, ...] = Field(
+        (), description="Exact clauses supporting proposed restrictions.",
+    )
     unresolved_constraint_quotes: tuple[str, ...] = Field(
         default=(), max_length=8,
         description=(
             "Exact clauses with observation or attribution restrictions that need clarification."
         ),
     )
-    output_spec: OutputSpec | None = None
-    reported_context: tuple[ContextStatement, ...] = ()
-    seed_hints: tuple[str, ...] = Field(default=(), max_length=32)
-    confidence_notes: tuple[str, ...] = ()
+    output_spec: OutputSpec | None = Field(None, description="Explicit presentation requirements.")
+    reported_context: tuple[ContextStatement, ...] = Field(
+        (), description="Background statements attributed to the operator.",
+    )
+    seed_hints: tuple[str, ...] = Field(
+        default=(), max_length=32, description="Starting points mentioned in the question.",
+    )
+    confidence_notes: tuple[str, ...] = Field(
+        (), description="Ambiguities or limits of this interpretation.",
+    )
 
     @model_validator(mode="after")
     def unique_symptom_assignments(self) -> TaskInterpretationProposal:

@@ -8,7 +8,7 @@ from test_runtime_evaluation import (
 )
 from test_runtime_p2a import PROPOSE
 
-from anthill.agents.inspection import RecallEvidenceAction
+from anthill.evidence.proposals import RecallEvidenceAction
 from anthill.contracts.errors import PermissionDenied
 from anthill.evidence.epochs import current_epochs
 from anthill.host.history import material_delivered

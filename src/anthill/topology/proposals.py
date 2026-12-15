@@ -37,39 +37,60 @@ Properties = Annotated[dict[str, Any], AfterValidator(_json)]
 
 
 class Discovery(StrictModel):
-    id: Text
-    type: Text
-    properties: Properties = Field(default_factory=dict)
+    id: Text = Field(description="Stable node ID. Reuse the recorded ID for the same object.")
+    type: Text = Field(description="Object type, consistent with any existing node.")
+    properties: Properties = Field(
+        default_factory=dict, description="JSON properties supported by the cited sources.",
+    )
 
 
 class Relation(StrictModel):
-    source: Text
-    relation: Text
-    target: Text
-    properties: Properties = Field(default_factory=dict)
+    source: Text = Field(description="Source node ID.")
+    relation: Text = Field(description="Directed relationship name.")
+    target: Text = Field(description="Target node ID.")
+    properties: Properties = Field(
+        default_factory=dict, description="JSON properties supported by the cited sources.",
+    )
 
 
 class PropertyTarget(StrictModel):
-    node_id: Text
-    property: str
+    node_id: Text = Field(description="Existing node ID.")
+    property: str = Field(description="Exact property key.")
 
 
 class PropertyReplacement(PropertyTarget):
-    value: Annotated[Any, AfterValidator(_json)]
+    value: Annotated[Any, AfterValidator(_json)] = Field(description="New JSON value.")
 
 
 class RelationReplacement(StrictModel):
-    relation_id: Text
-    properties: Properties
+    relation_id: Text = Field(description="Existing edge ID.")
+    properties: Properties = Field(description="Complete replacement map.")
+
+
+_SOURCES = (
+    "Cite delivered evidence or spans. An observation ID is valid only when it resolves to "
+    "one current delivered source. For task:question use basis unresolved and explain the gap in note."
+)
 
 
 # Defer only the array elements: one malformed item must not discard its valid siblings.
 class RecordTopology(StrictModel):
-    sources: list[Text] = Field(min_length=1)
-    basis: Basis
-    note: str | None = None
-    nodes: list[SkipValidation[Discovery]] = Field(default_factory=list)
-    relations: list[SkipValidation[Relation]] = Field(default_factory=list)
+    """Merge discovered nodes and relations using shared sources. UPDATED or UNCHANGED accepts
+    the batch. PARTIAL keeps valid items, so retry only failed items. FAILED accepts none."""
+
+    sources: list[Text] = Field(
+        min_length=1, description=_SOURCES,
+    )
+    basis: Basis = Field(
+        description="Distinguish direct observations, inferences and unresolved structure.",
+    )
+    note: str | None = Field(None, description="Explain uncertainty. Required when citing task:question.")
+    nodes: list[SkipValidation[Discovery]] = Field(
+        default_factory=list, description="Objects to add or merge. Supply nodes or relations.",
+    )
+    relations: list[SkipValidation[Relation]] = Field(
+        default_factory=list, description="Links between visible nodes or nodes in this batch.",
+    )
 
     @model_validator(mode="after")
     def check_batch(self) -> Self:
@@ -79,9 +100,14 @@ class RecordTopology(StrictModel):
 
 
 class CorrectTopology(StrictModel):
-    sources: list[Text] = Field(default_factory=list, description="Required for replacements.")
+    """Replace or retract recorded topology. PARTIAL keeps valid edits. Retry only failed
+    items. FAILED accepts none."""
+
+    sources: list[Text] = Field(
+        default_factory=list, description="Required for replacements. " + _SOURCES,
+    )
     basis: Basis | None = Field(None, description="Required for replacements.")
-    note: str | None = None
+    note: str | None = Field(None, description="Explain uncertainty. Required when citing task:question.")
     reason: Text | None = Field(None, description="Required for retractions.")
     replace_properties: list[SkipValidation[PropertyReplacement]] = Field(
         default_factory=list, description="Replace all existing values of each named property."
@@ -89,9 +115,15 @@ class CorrectTopology(StrictModel):
     replace_relation_properties: list[SkipValidation[RelationReplacement]] = Field(
         default_factory=list, description="Replace the entire property map, not a patch."
     )
-    retract_relations: list[SkipValidation[Text]] = Field(default_factory=list)
-    retract_properties: list[SkipValidation[PropertyTarget]] = Field(default_factory=list)
-    retract_nodes: list[SkipValidation[Text]] = Field(default_factory=list)
+    retract_relations: list[SkipValidation[Text]] = Field(
+        default_factory=list, description="Edge IDs to retract.",
+    )
+    retract_properties: list[SkipValidation[PropertyTarget]] = Field(
+        default_factory=list, description="Node properties to remove.",
+    )
+    retract_nodes: list[SkipValidation[Text]] = Field(
+        default_factory=list, description="Node IDs to retract after removing active edges.",
+    )
 
     @model_validator(mode="after")
     def check_batch(self) -> Self:

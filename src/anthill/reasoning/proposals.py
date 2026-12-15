@@ -18,15 +18,21 @@ FaultTargets = Annotated[tuple[Ref, ...], Field(max_length=10)]
 
 
 class Direction(StrictModel):
-    target: Ref
-    reason: Text
+    target: Ref = Field(description="Claim, local:name or in-scope hypothesis reference.")
+    reason: Text = Field(description="Explain how this finding bears on the target.")
 
 
 class ClaimProposal(StrictModel):
-    statement: Text
+    statement: Text = Field(description="One finding grounded in cited material.")
     sources: tuple[Ref, ...] = Field(default=(), max_length=12, description=_BASIS)
-    supports: tuple[Direction, ...] = Field(default=(), max_length=_MAX_RELATIONS)
-    refutes: tuple[Direction, ...] = Field(default=(), max_length=_MAX_RELATIONS)
+    supports: tuple[Direction, ...] = Field(
+        default=(), max_length=_MAX_RELATIONS,
+        description="Targets supported by this claim and why.",
+    )
+    refutes: tuple[Direction, ...] = Field(
+        default=(), max_length=_MAX_RELATIONS,
+        description="Targets contradicted by this claim and why.",
+    )
     revise: Ref | None = Field(default=None, pattern=r"^claim:", description="Claim to edit.")
     name: str | None = Field(
         default=None, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,57}$",
@@ -47,7 +53,7 @@ class ClaimProposal(StrictModel):
 class RelationProposal(StrictModel):
     source: Ref = Field(description=_BASIS)
     target: Ref = Field(description="A claim, local:name or in-scope hypothesis.")
-    relation: RelationKind
+    relation: RelationKind = Field(description="How the source bears on the target.")
     reason: Text | None = Field(default=None, description="Required for SUPPORTS and REFUTES.")
 
     @model_validator(mode="after")
@@ -62,8 +68,17 @@ class RelationProposal(StrictModel):
 
 
 class RecordClaims(StrictModel):
-    claims: tuple[ClaimProposal, ...] = Field(default=(), max_length=8)
-    relations: tuple[RelationProposal, ...] = Field(default=(), max_length=_MAX_RELATIONS)
+    """Record grounded claims or relations in one batch. RECORDED or UNCHANGED returns
+    references. Correct rejected items before resubmitting the batch."""
+
+    claims: tuple[ClaimProposal, ...] = Field(
+        default=(), max_length=8,
+        description="New or revised findings. Supply claims or relations.",
+    )
+    relations: tuple[RelationProposal, ...] = Field(
+        default=(), max_length=_MAX_RELATIONS,
+        description="Explicit links. At most 16 links including inline supports and refutes.",
+    )
 
     @model_validator(mode="after")
     def check_batch(self) -> Self:
@@ -82,20 +97,35 @@ class RecordClaims(StrictModel):
 
 
 class HypothesisProposal(StrictModel):
-    mechanism: Text
-    rationale: Text | None = None
+    mechanism: Text = Field(description="How the candidate fault could produce the symptoms.")
+    rationale: Text | None = Field(
+        None, description="Why this mechanism is plausible and what remains uncertain.",
+    )
     fault_targets: FaultTargets = Field(default=(), description=_DEVICES)
     sources: tuple[Ref, ...] = Field(default=(), max_length=8, description=_BASIS)
 
 
 class RecordHypotheses(StrictModel):
-    hypotheses: tuple[HypothesisProposal, ...] = Field(min_length=1, max_length=8)
+    """Record candidate fault mechanisms for investigation. Returns versioned references on
+    success. A rejected batch saves nothing."""
+
+    hypotheses: tuple[HypothesisProposal, ...] = Field(
+        min_length=1, max_length=8,
+        description="Distinct candidate mechanisms to record together.",
+    )
 
 
 class ReviseHypothesis(StrictModel):
+    """Revise one current hypothesis. Omit unchanged fields. Use the returned version for
+    subsequent references."""
+
     ref: Ref = Field(pattern=r"^hyp:", description="Current hypothesis to edit.")
-    mechanism: Text | SkipJsonSchema[None] = None
-    rationale: Text | SkipJsonSchema[None] = None
+    mechanism: Text | SkipJsonSchema[None] = Field(
+        None, description="How the candidate fault could produce the symptoms.",
+    )
+    rationale: Text | SkipJsonSchema[None] = Field(
+        None, description="Why this mechanism is plausible and what remains uncertain.",
+    )
     fault_targets: FaultTargets | SkipJsonSchema[None] = Field(
         default=None, description=_DEVICES + " Omit to preserve, [] to clear."
     )

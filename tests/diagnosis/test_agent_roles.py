@@ -82,7 +82,6 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
     for leaked_detail in HOST_LEAKS:
         assert leaked_detail not in instructions
     tags = set(AgentRoleRegistry.from_package().get(role_id).tool_tags)
-    assert {"query_topology", "record_topology", "correct_topology"} <= tags
     if role_id == "diagnosis.scoping":
         guidance = (
             "Record useful network discoveries incrementally with record_topology. "

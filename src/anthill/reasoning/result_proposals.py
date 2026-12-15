@@ -28,17 +28,18 @@ _OptionalHypothesis = Annotated[
 
 
 class Output(StrictModel):
-    destination: _OptionalText = None
-    fault_port: _OptionalText = None
-    fault_reason: _OptionalText = None
+    destination: _OptionalText = Field(None, description="Task-requested destination address.")
+    fault_port: _OptionalText = Field(None, description="Task-requested interface locator.")
+    fault_reason: _OptionalText = Field(None, description="Fault category permitted by the task.")
 
 
 class Location(StrictModel):
     device: _OptionalText = Field(None, description="Omit only if sources identify one device.")
-    object: Text
-    fault_kind: FaultKind
+    object: Text = Field(description="Affected configuration property, object or operational state.")
+    fault_kind: FaultKind = Field(description="Type of fault at this location.")
     sources: tuple[DiagnosisRef, ...] = Field(
-        min_length=1, max_length=64, serialization_alias="references"
+        min_length=1, max_length=64, serialization_alias="references",
+        description="Delivered evidence, stdout spans or exact versions of grounded claims.",
     )
     outputs: tuple[Output, ...] = Field(
         default=(), max_length=64, description="Task-specific rows for this location, if required."
@@ -47,7 +48,10 @@ class Location(StrictModel):
 
 class Explanation(StrictModel):
     symptom: Text = Field(description="Task symptom ID.")
-    reason: Text = Field(serialization_alias="explanation")
+    reason: Text = Field(
+        serialization_alias="explanation",
+        description="Explain how the mechanism contributes to this symptom.",
+    )
 
 
 _ACTIONS = {"CONCLUDE": ConcludeAction, "PARTIAL": PartialAction, "ABSTAIN": AbstainAction}
@@ -58,6 +62,10 @@ _REPORT_MAP = TypeAdapter(_ReportMap)
 
 
 class SaveDiagnosis(StrictModel):
+    """Save one diagnosis and receive a Result ID for finish. CONCLUDE requires independent
+    full support. Use PARTIAL for unresolved findings or ABSTAIN when no diagnosis is
+    justified. Rejection saves no result."""
+
     model_config = {
         "json_schema_extra": {
             "if": {"properties": {"kind": {"const": "CONCLUDE"}}},
@@ -73,24 +81,44 @@ class SaveDiagnosis(StrictModel):
     kind: Literal["CONCLUDE", "PARTIAL", "ABSTAIN"] = Field(
         "CONCLUDE", description="Defaults to CONCLUDE."
     )
-    hypothesis: _OptionalHypothesis = None
-    summary: _OptionalText = None
-    locations: tuple[Location, ...] = Field(default=(), min_length=1, max_length=32)
+    hypothesis: _OptionalHypothesis = Field(
+        None, description="Current delivered hyp: version for CONCLUDE.",
+    )
+    summary: _OptionalText = Field(
+        None, description="Causal explanation for CONCLUDE or supported findings for PARTIAL.",
+    )
+    locations: tuple[Location, ...] = Field(
+        default=(), min_length=1, max_length=32,
+        description="Grounded fault locations for CONCLUDE.",
+    )
     explains: tuple[Explanation, ...] = Field(
-        default=(), min_length=1, max_length=32, serialization_alias="explained_symptoms"
+        default=(), min_length=1, max_length=32, serialization_alias="explained_symptoms",
+        description="Symptom contributions for CONCLUDE.",
     )
     reports: _ReportList | _ReportMap = Field(
         default=(),
         description="Report IDs; omit if unique. PARTIAL: map exact target versions to IDs.",
     )
     sources: tuple[DirectBasisRef, ...] = Field(
-        default=(), max_length=32, serialization_alias="basis"
+        default=(), max_length=32, serialization_alias="basis",
+        description="Additional evidence, spans or grounded claims for CONCLUDE or PARTIAL.",
     )
-    relation_refs: tuple[Text, ...] = ()
-    alternative_hypotheses: tuple[HypothesisRef, ...] = ()
-    decisive_counterevidence: bool = False
-    limitations: tuple[Text, ...] = Field(default=(), max_length=16)
-    unresolved: tuple[Text, ...] = Field(default=(), max_length=16)
+    relation_refs: tuple[Text, ...] = Field(
+        (), description="Delivered rel: IDs discussed in the conclusion.",
+    )
+    alternative_hypotheses: tuple[HypothesisRef, ...] = Field(
+        (), description="Other hypothesis versions considered in the conclusion.",
+    )
+    decisive_counterevidence: bool = Field(
+        False, description="True when unresolved contradictions prevent a complete conclusion.",
+    )
+    limitations: tuple[Text, ...] = Field(
+        default=(), max_length=16, description="Limits on the findings or investigation.",
+    )
+    unresolved: tuple[Text, ...] = Field(
+        default=(), max_length=16,
+        description="Remaining gaps. Required for PARTIAL. At most eight for ABSTAIN.",
+    )
     hypotheses: tuple[HypothesisRef, ...] = Field(
         default=(), max_length=16, description="PARTIAL only."
     )
@@ -171,7 +199,7 @@ class Finish(StrictModel):
         "json_schema_extra": {
             "description": (
                 "Finish the diagnosis by selecting previously saved Results. "
-                "Review coverage and unresolved conditions before finishing."
+                "Call in a later turn after receiving coverage feedback. Review unresolved conditions first."
             )
         }
     }

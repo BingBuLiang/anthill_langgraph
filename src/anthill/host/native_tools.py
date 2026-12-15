@@ -11,7 +11,6 @@ from pydantic import ValidationError
 from pydantic_core import to_json
 
 from anthill.communication.messages import ACTIONS, action_schema, validate_action
-from anthill.reasoning.result_proposals import Finish as FinishProposal
 from anthill.evidence.material_names import (
     CaseReferences,
     map_material_refs,
@@ -24,29 +23,25 @@ from anthill.host.validation import schema_issue, validation_detail
 
 
 def compact_schema(
-    value: object, *, named_members: bool = False, description_limit: int | None = None,
+    value: object, *, named_members: bool = False,
 ) -> Any:
-    """Trim presentation text while preserving schema constraints and field names."""
+    """Keep descriptions, named members and constraints at every schema depth."""
     if isinstance(value, list):
-        return [compact_schema(item, description_limit=description_limit) for item in value]
+        return [compact_schema(item) for item in value]
     if not isinstance(value, dict):
         return value
     return {
         key: (
             item if not named_members and key in {"const", "enum"}
             else compact_schema(
-                item, description_limit=description_limit,
+                item,
                 named_members=not named_members and key in {
                     "properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
                 },
             )
         )
         for key, item in value.items()
-        if named_members or (
-            key not in {"title", "examples", "default"}
-            and not (key == "description" and description_limit is not None
-                     and isinstance(item, str) and len(item) > description_limit)
-        )
+        if named_members or key not in {"title", "examples", "default"}
     }
 
 
@@ -297,21 +292,23 @@ def communication_tools(*, capability=None, bindings=None, report_assignments=No
     tools = []
     for name in ACTIONS:
         exposed_name = "cancel_request" if name == "cancel" else name
-        schema = (FinishProposal.model_json_schema() if name == "finish"
-                  else action_schema(name, report_assignments=report_assignments,
-                                     **_communication_options(capability)))
+        schema = action_schema(
+            name, report_assignments=report_assignments, **_communication_options(capability),
+        )
         if name == "request" and capability == GENERAL:
             schema["required"].remove("receiver")
             schema["anyOf"] = [{"required": ["receiver"]}, {
                 "required": ["targets"], "properties": {"targets": {"minItems": 1}},
             }]
-            schema["properties"]["receiver"]["description"] = "Defaults to HVA for verification targets."
+            schema["properties"]["receiver"]["description"] = "Recipient capability. Defaults to HVA for verification targets."
         if bindings and exposed_name in bindings:
             for branch in (schema, schema.get("then", {}), schema.get("else", {})):
                 if "request_id" in branch.get("required", ()):
                     branch["required"].remove("request_id")
             if name == "report" and "target" in bindings and "reviews" in schema["properties"]:
-                schema["properties"]["reviews"]["items"]["required"].remove("target_ref")
+                review = schema["properties"]["reviews"]["items"]
+                review["required"].remove("target_ref")
+                review["properties"]["target_ref"]["description"] = "Defaults to the sole assigned version."
             schema["properties"]["request_id"]["description"] = "Defaults to the sole open request."
         tools.append(
             {
@@ -359,15 +356,12 @@ def native_action(call: dict, tools, *, capability=None, bindings=None) -> tuple
             for review in arguments["reviews"]:
                 if isinstance(review, dict):
                     review.setdefault("target_ref", bindings["target"])
+    primitive = "cancel" if name == "cancel_request" else name
+    options = _communication_options(capability)
     try:
-        if name == "finish":
-            return name, FinishProposal.model_validate(arguments, strict=True).internal()
-        return name, validate_action("cancel" if name == "cancel_request" else name,
-                                     arguments, **_communication_options(capability))
+        return name, validate_action(primitive, arguments, **options)
     except ValidationError as error:
-        schema = (FinishProposal.model_json_schema() if name == "finish"
-                  else action_schema("cancel" if name == "cancel_request" else name,
-                                     report_assignments=None, **_communication_options(capability)))
+        schema = action_schema(primitive, **options)
         if name == "report" and "reviews" in arguments and "then" in schema:
             # Use only the selected branch for allowed fields. Keep the conditional
             # vocabulary so redaction can still point at content and references.

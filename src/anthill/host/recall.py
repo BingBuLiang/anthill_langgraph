@@ -6,7 +6,7 @@ from json import dumps
 from anthill.evidence.epochs import ContextEpochs
 from anthill.evidence.proposals import CONTEXT_RECALL_ACTIONS
 from anthill.contracts.errors import PermissionDenied
-from anthill.agents.inspection import RecallTarget
+from anthill.evidence.proposals import RecallTarget
 from anthill.evidence.observation_records import ObservationRecord
 from anthill.host.history import material_delivered, read
 from anthill.host.permissions import ReadPermissionPolicy

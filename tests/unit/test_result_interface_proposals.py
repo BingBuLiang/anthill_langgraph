@@ -26,7 +26,7 @@ _TERMINAL = TypeAdapter(TerminalAction)
 
 
 def test_wire_uses_one_public_object_and_no_internal_fields():
-    schema = compact_schema(SaveDiagnosis.model_json_schema(), description_limit=160)
+    schema = compact_schema(SaveDiagnosis.model_json_schema())
     assert schema["type"] == "object" and "anyOf" not in schema and "oneOf" not in schema
     assert schema["then"]["required"] == ["hypothesis", "summary", "locations", "explains"]
     for name in (

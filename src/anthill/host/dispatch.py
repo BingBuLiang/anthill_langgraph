@@ -1,12 +1,11 @@
 """Atomic execution and task ownership. No model or external I/O in these transactions."""
 
 from re import fullmatch
-from secrets import token_urlsafe
 from time import time
 
 from pydantic import ValidationError
 
-from anthill.communication.messages import ACTIONS, resolve_receiver
+from anthill.communication.messages import ACTIONS, close_request, resolve_receiver, send_message
 from anthill.case.records import CaseStatus
 from anthill.host.exceptions import BudgetExceeded
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
@@ -72,15 +71,6 @@ def start(tx, case_id, root, roles, authorize, limits, quotas, *, budget=None):
     return actor
 
 
-def _close(tx, case_id, actor, request, recipient, *, outcome, **detail):
-    """Close once against the original callee; only REPORT carries an Agent message."""
-    callee = recipient if outcome == "CANCELLED" else actor
-    tx.close_request(case_id, request, callee)
-    seq = tx.record(case_id, kind="closed", actor=actor, request_id=request,
-                    outcome=outcome, **detail)
-    tx.enqueue(case_id, recipient, seq)
-
-
 def terminate(tx, case_id, actor, reason):
     """A failed execution has a system outcome, never an Agent report."""
     row = tx.instances(case_id)[actor]
@@ -98,9 +88,9 @@ def terminate(tx, case_id, actor, reason):
     tx.record(case_id, kind="agent_failed", actor=actor, reason_code=reason)
     for ref, (caller, callee) in tx.relations(case_id).items():
         if callee == actor:
-            _close(tx, case_id, actor, ref, caller, outcome="FAILED", reason_code=reason)
+            close_request(tx, case_id, actor, ref, caller, outcome="FAILED", reason_code=reason)
         elif caller == actor:
-            _close(tx, case_id, actor, ref, callee, outcome="CANCELLED", reason_code=reason)
+            close_request(tx, case_id, actor, ref, callee, outcome="CANCELLED", reason_code=reason)
 
 
 def drain_cleanup(tx, case_id):
@@ -187,9 +177,10 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_re
         raise ValueError("TARGET_UNAVAILABLE")
     request = args.get("request_id")
     if name == "cancel_request":
-        _close(tx, case_id, actor, request, target,
-               outcome="CANCELLED", reason_code="CALLER_CANCELLED",
-               **({"reason": args["reason"]} if args.get("reason") else {}))
+        close_request(
+            tx, case_id, actor, request, target, outcome="CANCELLED", reason_code="CALLER_CANCELLED",
+            **({"reason": args["reason"]} if args.get("reason") else {}),
+        )
         return {"request_id": request}
     pins = _pins(tx, case_id, actor, args, resolve,
                  handoff_to=target if name == "handoff" else None, authorize=authorize)
@@ -217,42 +208,16 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_re
         tx.add_instance(case_id, target, fingerprint=definition.configuration_fingerprint)
     if not authorize(tx, case_id, target, "receive", actor):
         raise ValueError("POLICY_DENIED")
-    if name == "request":
-        # Compare only authorized, resolved pins. Preserve the first message's reference order.
-        pins = [pin for pin in dict.fromkeys(pins) if pin not in targets]
-        bindings = set(pins)
-        for ref, parties in relations.items():
-            if parties != (actor, target):
-                continue
-            prior = tx.message(case_id, ref)
-            if (prior["content"] == args["content"] and set(prior["references"]) == bindings
-                    and set(prior.get("targets", ())) == set(targets)):
-                delivered = any(
-                    e.get("message_id") == ref for _, e in tx.confirmed(case_id, target)
-                )
-                return {
-                    "request_id": ref, "request_status": "OPEN", "reused": True,
-                    "delivery_status": "DELIVERED" if delivered else "PENDING",
-                }
     if name == "handoff":
         if not authorize(tx, case_id, target, "accept_handoff", actor) or not authorize(
             tx, case_id, target, "invoke", target
         ):
             raise ValueError("POLICY_DENIED")
         tx.transfer_owner(case_id, actor, target)
-    identity = ("r:" if name == "request" else "m:") + token_urlsafe(9)
-    tx.add_message(case_id, identity, name.upper(), actor, target, body, pins, request, targets=targets)
-    if name == "report":
-        _close(tx, case_id, actor, request, target, outcome="REPORTED", message_id=identity)
-        return {"message_id": identity, "request_id": request}
-    if name == "request":
-        tx.open_request(case_id, identity, actor, target)
-    seq = tx.record(case_id, kind="sent", actor=actor, message_id=identity)
-    tx.enqueue(case_id, target, seq)
-    if name == "request":
-        return {"request_id": identity, "request_status": "OPEN", "reused": False,
-                "delivery_status": "PENDING"}
-    return {"message_id": identity}
+    return send_message(
+        tx, case_id, actor, name, target, body, pins,
+        request=request, targets=targets, relations=relations,
+    )
 
 
 def dispatch(

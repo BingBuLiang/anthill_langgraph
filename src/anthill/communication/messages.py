@@ -1,33 +1,38 @@
 """Agent-visible actions. Execution identity and task ownership are never model arguments."""
 
+from secrets import token_urlsafe
 from typing import Annotated, Literal
 
 from pydantic import Field
 
 from anthill.contracts.base import ProposalText, StrictModel
+from anthill.reasoning.result_proposals import Finish
 
 _ReportRef = Annotated[ProposalText, Field(max_length=400)]
 _Target = Annotated[str, Field(pattern=r"^(hyp|claim):.+@[1-9][0-9]*$")]
-_Result = Annotated[str, Field(pattern=r"^result:.+")]
 
 
 class DirectedMessage(StrictModel):
     receiver: ProposalText = Field(description="Recipient capability.")
     content: ProposalText = Field(description="Message to the recipient.")
     references: list[ProposalText] = Field(
-        default_factory=list, description="Authorized citations."
+        default_factory=list,
+        description="Delivered evidence, spans, topology or exact claim and hypothesis versions.",
     )
 
 
 class Request(DirectedMessage):
-    """Ask another role to investigate an open question."""
+    """Ask another role an open question. Identical open requests reuse their ID and delivery status."""
 
     content: ProposalText = Field(description="Open question, purpose and necessary boundaries.")
-    references: list[ProposalText] = Field(default_factory=list, description="Background only.")
+    references: list[ProposalText] = Field(
+        default_factory=list,
+        description="Delivered material or exact claim and hypothesis versions for context only.",
+    )
 
 
 class RequestWithTargets(Request):
-    """Request investigation or independent verification."""
+    """Request investigation or independent verification. Identical open requests reuse their ID."""
 
     targets: list[_Target] = Field(
         default_factory=list,
@@ -36,17 +41,18 @@ class RequestWithTargets(Request):
 
 
 class Report(StrictModel):
-    """Answer one delivered open request."""
+    """Answer one delivered open request. An accepted report closes that request."""
 
-    request_id: ProposalText = Field(description="Original request ID.")
+    request_id: ProposalText = Field(description="Open inbound request ID.")
     content: ProposalText = Field(description="Findings and important limitations.")
     references: list[ProposalText] = Field(
-        default_factory=list, description="Authorized citations."
+        default_factory=list,
+        description="Delivered evidence, spans, topology or exact claim and hypothesis versions.",
     )
 
 
 class FormalReport(StrictModel):
-    """For verification, review every assigned target."""
+    """Review all assigned targets together. An invalid review leaves the request open."""
 
     class Review(StrictModel):
         target_ref: _ReportRef = Field(description="Exact version assigned in targets.")
@@ -71,7 +77,7 @@ class FormalReport(StrictModel):
             )
         )
 
-    request_id: _ReportRef = Field(description="Original request ID.")
+    request_id: _ReportRef = Field(description="Open inbound request ID.")
     reviews: list[Review] = Field(min_length=1, description="All and only requested targets.")
 
 
@@ -86,21 +92,12 @@ class Handoff(DirectedMessage):
 class Cancel(StrictModel):
     """Withdraw your open outbound request."""
 
-    request_id: ProposalText = Field(description="Original request ID.")
+    request_id: ProposalText = Field(description="Open outbound request ID.")
     reason: ProposalText | None = Field(None, description="Optional reason for withdrawing this request.")
 
 
 class Wait(StrictModel):
-    """Wait for new input."""
-
-
-class Finish(StrictModel):
-    """Select saved results after reviewing coverage feedback."""
-
-    content: ProposalText = Field(description="Closing statement.")
-    references: list[_Result] = Field(
-        min_length=1, description="Result IDs saved by save_diagnosis."
-    )
+    """Suspend this session until new input arrives. Open requests remain active."""
 
 
 ACTIONS: dict[str, type[StrictModel]] = {
@@ -164,7 +161,10 @@ def validate_action(name: str, arguments: dict, *, allow_targets=True, allow_rev
     model, formal = _models(name, allow_targets, allow_reviews)
     if formal is not None and isinstance(arguments, dict) and "reviews" in arguments:
         model = formal
-    return model.model_validate(arguments, strict=True).model_dump(exclude_unset=True)
+    parsed = model.model_validate(arguments, strict=True)
+    if isinstance(parsed, Finish):
+        return parsed.internal()
+    return parsed.model_dump(exclude_unset=True)
 
 
 def resolve_receiver(name, arguments, *, capabilities, actor, relations):
@@ -184,3 +184,47 @@ def resolve_receiver(name, arguments, *, capabilities, actor, relations):
     if target == actor:
         raise ValueError("SELF_TARGET")
     return target
+
+
+def close_request(tx, case_id, actor, request, recipient, *, outcome, **detail):
+    """Close once against the original callee; only REPORT carries an Agent message."""
+    callee = recipient if outcome == "CANCELLED" else actor
+    tx.close_request(case_id, request, callee)
+    seq = tx.record(case_id, kind="closed", actor=actor, request_id=request,
+                    outcome=outcome, **detail)
+    tx.enqueue(case_id, recipient, seq)
+
+
+def send_message(tx, case_id: str, actor: str, name: str, target: str, body: str | dict,
+                 pins, *, request: str | None, targets, relations) -> dict:
+    """Record an authorized message and its request or delivery event in the caller's transaction."""
+    if name == "request":
+        # Compare only authorized, resolved pins. Preserve the first message's reference order.
+        pins = [pin for pin in dict.fromkeys(pins) if pin not in targets]
+        bindings = set(pins)
+        for ref, parties in relations.items():
+            if parties != (actor, target):
+                continue
+            prior = tx.message(case_id, ref)
+            if (prior["content"] == body and set(prior["references"]) == bindings
+                    and set(prior.get("targets", ())) == set(targets)):
+                delivered = any(
+                    e.get("message_id") == ref for _, e in tx.confirmed(case_id, target)
+                )
+                return {
+                    "request_id": ref, "request_status": "OPEN", "reused": True,
+                    "delivery_status": "DELIVERED" if delivered else "PENDING",
+                }
+    identity = ("r:" if name == "request" else "m:") + token_urlsafe(9)
+    tx.add_message(case_id, identity, name.upper(), actor, target, body, pins, request, targets=targets)
+    if name == "report":
+        close_request(tx, case_id, actor, request, target, outcome="REPORTED", message_id=identity)
+        return {"message_id": identity, "request_id": request}
+    if name == "request":
+        tx.open_request(case_id, identity, actor, target)
+    seq = tx.record(case_id, kind="sent", actor=actor, message_id=identity)
+    tx.enqueue(case_id, target, seq)
+    if name == "request":
+        return {"request_id": identity, "request_status": "OPEN", "reused": False,
+                "delivery_status": "PENDING"}
+    return {"message_id": identity}

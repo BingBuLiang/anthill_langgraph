@@ -4,38 +4,26 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
 from anthill.contracts.base import StrictModel
 
 
 class UserTaskConstraints(StrictModel):
-    r"""用户提出的调查限制 $\hat\pi_u$；它是**候选**，不是授权。
+    """Operator restrictions can only narrow access. Reading and fault attribution are independent."""
 
-    **语义**
-
-    - 空集表示“用户没有额外要求”，不表示系统没有权限；
-    - `requested_devices` 只能收窄调查，不能凭 Question 扩大读取范围；
-    - `excluded_fault_targets` 与 `denied_read_devices` 是两个维度：
-      排除故障归因不禁止读取，禁止读取也不自动排除故障可能。
-
-    **不变量**
-
-    \[
-    \mathrm{requested\_devices}\cap\mathrm{denied\_read\_devices}=\varnothing.
-    \]
-
-    Attributes:
-        requested_devices: 用户要求只关注哪些设备；只能收窄。
-        denied_read_devices: 用户要求禁止读取的设备。
-        excluded_fault_targets: 用户要求不得认定为故障根因的设备。
-        denied_operations: 用户明确禁止的操作。
-    """
-
-    requested_devices: frozenset[str] = frozenset()
-    denied_read_devices: frozenset[str] = frozenset()
-    excluded_fault_targets: frozenset[str] = frozenset()
-    denied_operations: frozenset[str] = frozenset()
+    requested_devices: frozenset[str] = Field(
+        frozenset(), description="Limit reads to these devices. Exclude any denied devices.",
+    )
+    denied_read_devices: frozenset[str] = Field(
+        frozenset(), description="Devices the operator prohibits reading.",
+    )
+    excluded_fault_targets: frozenset[str] = Field(
+        frozenset(), description="Devices excluded from fault attribution.",
+    )
+    denied_operations: frozenset[str] = Field(
+        frozenset(), description="Operations prohibited by the operator.",
+    )
 
     @model_validator(mode="after")
     def no_self_contradiction(self) -> UserTaskConstraints:

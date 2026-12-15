@@ -3,6 +3,7 @@
 import json
 
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.topology.proposals import CorrectTopology, RecordTopology
 from anthill.topology.pool import Changes
 from anthill.host.native_tools import compact_schema
 
@@ -78,11 +79,13 @@ async def test_topology_tool_feedback_correction_and_handoff(tmp_path, monkeypat
     tools = {row["function"]["name"]: row["function"] for row in bodies[0]["tools"]}
     assert "assert_structure" not in tools
     assert {"record_topology", "correct_topology", "query_topology"} <= tools.keys()
-    for name in ("record_topology", "correct_topology"):
-        schema = json.dumps(tools[name]["parameters"])
+    for name, model in (("record_topology", RecordTopology), ("correct_topology", CorrectTopology)):
+        parameters = tools[name]["parameters"]
+        assert parameters["properties"]["sources"]["description"] == model.model_fields["sources"].description
+        schema = json.dumps(parameters)
         assert '"operations"' not in schema and "UpsertNode" not in schema
     raw = Changes.model_json_schema()
-    before = json.dumps(compact_schema(raw, description_limit=160), separators=(",", ":"))
+    before = json.dumps(compact_schema(raw), separators=(",", ":"))
     after = json.dumps(tools["record_topology"]["parameters"], separators=(",", ":"))
     assert len(after) < len(before)
     for body in bodies:

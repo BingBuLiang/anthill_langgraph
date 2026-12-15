@@ -159,10 +159,11 @@ class OpenAIStructuredModel:
         """Pre-Case interpretation; callers reserve and settle against the Case budget."""
         name = "interpret_task"
         definition = self._roles.get(role)
+        parameters = schema.model_json_schema()
         tool = {"type": "function", "function": {
             "name": name,
-            "description": "Clarify reported symptoms, constraints and starting hints.",
-            "parameters": compact_schema(schema.model_json_schema(), description_limit=120),
+            "description": parameters.pop("description"),
+            "parameters": compact_schema(parameters),
         }}
         choice, tokens, _ = await self._call(
             definition, instructions, context, [tool], max_tokens, intake=True,

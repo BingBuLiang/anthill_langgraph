@@ -274,7 +274,13 @@ async def test_intake_native_proposal_rejects_ambiguous_fields_and_keeps_usage(
         native = json.loads(request.content)
         assert len(native["tools"]) == 1
         assert native["tool_choice"] == "required"
-        assert native["tools"][0]["function"]["name"] == "interpret_task"
+        tool = native["tools"][0]["function"]
+        assert tool["name"] == "interpret_task"
+        schema = TaskInterpretationProposal.model_json_schema()
+        assert tool["description"] == schema["description"]
+        assert "description" not in tool["parameters"]
+        for name, field in tool["parameters"]["properties"].items():
+            assert field["description"] == schema["properties"][name]["description"]
         assert native["messages"][0]["content"] == "Interpretation only."
         args = '{"seed_hints":["EXAMPLE"]'
         if duplicate_keys:

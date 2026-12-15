@@ -1,8 +1,8 @@
 """Public observation selectors. Authorization, delivery and paging belong to the Host."""
 
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic import Field, StringConstraints, ValidationError, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
@@ -17,11 +17,21 @@ CONTEXT_RECALL_ACTIONS = frozenset({"recall", "recall_context"})
 
 
 class SearchObservations(StrictModel):
-    observations: tuple[ObservationId, ...] = Field(min_length=1, max_length=4)
+    """Locate literal text in archived stdout. Each page covers at most one observation. Follow
+    next_cursor for more. Matches locate text for read_observation and cannot serve as
+    citations."""
+
+    observations: tuple[ObservationId, ...] = Field(
+        min_length=1, max_length=4,
+        description="Distinct observation IDs with archived stdout, in search order.",
+    )
     query: str = Field(
         min_length=1, max_length=256, description="Literal text, up to 256 UTF-8 bytes."
     )
-    cursor: str | None = Field(default=None, max_length=80)
+    cursor: str | None = Field(
+        default=None, max_length=80,
+        description="Use next_cursor with the same ordered observations and query.",
+    )
 
     @field_validator("observations")
     @classmethod
@@ -46,12 +56,18 @@ Line = Annotated[int, Field(strict=True, ge=1)]
 
 
 class ReadObservation(StrictModel):
+    """Read archived stdout by observation. Omit ranges for the next unseen window. Follow
+    continuation for truncated text. ALREADY_VISIBLE returns no new text. Reuse the exact
+    evidence_ref in evidence_working_set."""
+
     model_config = {"json_schema_extra": {
         "not": {"required": ["lines", "byte_range"],
                 "properties": {"lines": {"type": "array"}, "byte_range": {"type": "array"}}},
     }}
 
-    observation: ObservationId
+    observation: ObservationId = Field(
+        description="Observation ID for archived stdout, not an evidence or span reference.",
+    )
     lines: tuple[Line, Line] | None = Field(
         default=None, description="One-based inclusive [start, end]. Omit when using byte_range."
     )
@@ -110,4 +126,36 @@ def compile_read_observation(proposal: ReadObservation) -> ReadEvidenceAction:
     # archive prioritizes its anchor. The existing reader allows at most 100 lines after it.
     return ReadEvidenceAction(
         observation_id=proposal.observation, line=start, after=min(end - start, 100)
+    )
+
+
+class RecallTarget(StrictModel):
+    kind: Literal["cognition", "observation", "structure", "symptom", "interaction", "message"]
+    ref: Annotated[str, StringConstraints(min_length=1, max_length=400)] = Field(
+        description="Use message for a sent or received message_id (including REQUEST IDs), "
+        "interaction for your own turn ID."
+    )
+
+
+class InspectEvidenceAction(StrictModel):
+    """Inspect a current Evidence Fact by reference. Observation IDs and raw text spans are
+    rejected."""
+
+    ref: Annotated[str, StringConstraints(min_length=1)] = Field(
+        description="Evidence Fact reference (E number or ev: ID).",
+    )
+
+
+class RecallEvidenceAction(StrictModel):
+    """Recall an authorized message, interaction, symptom, observation metadata, topology or
+    judgment. Follow next_cursor for more. Unavailable references grant no access."""
+
+    ref: Annotated[str, StringConstraints(min_length=1, max_length=400)] = Field(
+        description=(
+            "Message or request ID, own turn ID, symptom ID, observation ID or exact delivered "
+            "version of a claim, hypothesis or topology item."
+        ),
+    )
+    cursor: Annotated[str, StringConstraints(min_length=32, max_length=32)] | None = Field(
+        None, description="Use next_cursor from the previous page for the same ref.",
     )
