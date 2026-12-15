@@ -10,7 +10,6 @@ from anthill.host.history import (
     SCOPING, delivered_requests, material_delivered, repetition_feedback, source_only_refs,
     topology_discovery_feedback, visible_message,
 )
-from anthill.host.report_authority import VERIFIER
 
 
 def project_message(tx, case_id, message, pin, resolve):
@@ -29,7 +28,7 @@ def project_message(tx, case_id, message, pin, resolve):
     return visible_message(message, pin, citation=citation)
 
 
-def load_context(tx, case_id, actor, roles, authorize, resolve, project, *, closing=False):
+def load_context(tx, case_id, actor, roles, authorize, resolve, project):
     """Build one private model input using current authority, not the sender's receipts."""
     row = tx.instances(case_id)[actor]
     if not authorize(tx, case_id, actor, "invoke", row["capability"]):
@@ -38,19 +37,6 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project, *, clos
     events = []
     pending = tx.pending(case_id, actor)
     owner, limits = tx.execution(case_id)
-    if closing:
-        def priority(item):
-            event = item[1]
-            if "message_id" not in event:
-                return 1
-            message = tx.message(case_id, event["message_id"])
-            return not (
-                message["primitive"] == "REQUEST" and message.get("targets")
-                if actor == VERIFIER else
-                message["primitive"] == "REPORT" and message["sender"] == VERIFIER
-            )
-
-        pending.sort(key=priority)
     batch = pending[:limits.get("inbox_capacity")]
     for sequence, event in batch:
         if "message_id" in event:
@@ -66,6 +52,7 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project, *, clos
     known = delivered_requests(tx, case_id, actor)
     known.update(item["message"]["message_id"] for item in events if "message" in item)
     task = tx.get(case_id).task
+    is_scoping = row["capability"] == SCOPING
     history = tx.history(case_id, actor) if project else ()
     context = {
         "instance_handle": actor,
@@ -74,7 +61,10 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project, *, clos
             cap for cap in roles.ids() if authorize(tx, case_id, actor, "discover", cap)
         ],
         "owner": owner,
-        "task": task.question,
+        "task": (
+            "\n".join(symptom.description for symptom in task.goal.symptoms)
+            if is_scoping else task.question
+        ),
         "readable_devices": sorted(task.readable_devices),
         "excluded_fault_targets": sorted(task.excluded_fault_targets),
         "fault_attribution_note": "Attribution exclusions do not prohibit authorized comparison reads.",
@@ -98,7 +88,6 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project, *, clos
                 if indirect:
                     item["source_only_refs"] = indirect
     source = context["workbench"].get("source_revision")
-    is_scoping = row["capability"] == SCOPING
     journal = tx.diagnosis_events(case_id) if is_scoping or source else ()
     if is_scoping and (notice := topology_discovery_feedback(journal, actor)):
         context["investigation_feedback"] = notice

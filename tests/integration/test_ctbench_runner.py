@@ -169,6 +169,11 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
     output = capsys.readouterr()
     assert code == 0, output.err
     assert paths == ["/ip/health", "/ip/api/agent/get_devices_list"] and wires
+    for wire in wires:
+        context = json.loads(wire["messages"][-1]["content"])
+        if "instance_handle" in context:
+            assert context["task"] == "Destination 192.0.2.10 is unreachable from EXAMPLE."
+            assert "Route fault output format:" not in wire["messages"][-1]["content"]
     result = json.loads((directory / "artifacts.json").read_text())
     assert result["status"] == "STOPPED" and result["diagnosis_result"] is None
     case_id = result["case_id"]

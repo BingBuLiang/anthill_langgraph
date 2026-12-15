@@ -31,14 +31,14 @@ class OfflineNetwork:
         return None  # No executable reads in this communication-only environment.
 
 
-def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclude=False):
+def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclude=False, question=None):
     dotenv = tmp_path / ".env"
     dotenv.write_text("ANTHILL_CONTAINERLAB_NAME=documents\n")
     state = tmp_path / "state.db"
     scenario = tmp_path / "case.json"
     scenario.write_text(json.dumps({
         "scenario_id": "offline-entry",
-        "task": {"id": 1, "question": "Destination 192.0.2.10 is unreachable from EXAMPLE."},
+        "task": {"id": 1, "question": question or "Destination 192.0.2.10 is unreachable from EXAMPLE."},
     }))
     for key, value in {
         "ANTHILL_NETWORK_MODE": "containerlab",
@@ -191,6 +191,20 @@ def test_cli_initializes_without_provider_and_replays_locally(monkeypatch, tmp_p
     restored = json.loads(capsys.readouterr().out)
     assert restored["checkpoint_status"] == "INCOMPLETE"
     assert restored["events"][0]["kind"] == "initialized"
+
+
+def test_only_scoping_receives_ordered_symptoms_as_task(monkeypatch, tmp_path, capsys):
+    symptoms = (
+        "Destination 192.0.2.10 is unreachable from EXAMPLE.\n"
+        "Destination 192.0.2.11 is unreachable from EXAMPLE."
+    )
+    question = symptoms + "\nRoute fault output format: fault node;destination IP;fault root cause."
+    path, _, wires = _run(monkeypatch, tmp_path, capsys, question=question)
+    assert [(wire["capability"], wire["task"]) for wire in wires] == [
+        (SCOPING, symptoms), (GENERAL, question), (GENERAL, question),
+    ]
+    with SQLiteDomainStore(path, read_only=True).transaction(write=False) as tx:
+        assert tx.get(CASE).task.question == question
 
 
 def test_cli_turns_and_exports_follow_committed_root_handoff(monkeypatch, tmp_path, capsys):

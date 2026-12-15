@@ -19,14 +19,12 @@ from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import native_action
 from anthill.host.history import COGNITION_WRITE_TOOLS, SCOPING, material_delivered
 from anthill.host.observation_citations import observation_citation
-from anthill.host.report_authority import GENERAL, VERIFIER, request_targets
+from anthill.host.report_authority import GENERAL, request_targets
 from anthill.host.resources import BudgetResource
 from anthill.host.validation import validation_detail
 from anthill.network.cli_policy import cli_admission_issue
 from anthill.network.errors import CliCommandDenied
 
-
-CLOSING_TOOLS = frozenset({"save_diagnosis", "finish"})
 
 _PUBLIC_PERMISSION_GUIDANCE = {
     "ARCHIVE_CURSOR_INVALID": "Restart the search or use the cursor returned for the same query.",
@@ -288,11 +286,6 @@ def dispatch(
         handoff_only = actor == SCOPING and invocation.get("handoff")
         if handoff_only and name != "handoff":
             raise ContractViolation("HANDOFF_REQUIRED")
-        if (actor == VERIFIER and name != "report"
-                and invocation.get("report_opportunity") is True):
-            raise ContractViolation("REPORT_REQUIRED")
-        if invocation.get("closing") and name not in CLOSING_TOOLS:
-            raise ContractViolation("CLOSING_ACTION_REQUIRED")
         if not authorize(tx, case_id, actor, "dispatch", name):
             raise ValueError("POLICY_DENIED")
         bindings = None

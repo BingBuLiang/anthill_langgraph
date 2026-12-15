@@ -69,16 +69,33 @@ def project_archive_windows(tx, case_id, actor, history, output, *, epochs, mate
                 "projection_source": "TOOL_RESULT" if turn == len(history) else "REPROJECT",
             }
             quoted[pin] = receipt, window, turn
-    windows = select_working_set(
-        quoted.values(),
-        fits=lambda items: len(dumps([output, items], ensure_ascii=False).encode()) <= MAX_INPUT_BYTES,
-    )
+
+    def fits(items):
+        projected = {**output, "evidence_working_set": items}
+        projected["observation_summary"] = _indexed_observations(output["observation_summary"], items)
+        return len(dumps(projected, ensure_ascii=False).encode()) <= MAX_INPUT_BYTES
+
+    windows = select_working_set(quoted.values(), fits=fits)
     for item in windows:
         item.pop("receipt_id", None)
         item.pop("source_ref", None)
         if item.get("evidence_ref") not in quoted:
             item.pop("evidence_ref", None)
     return windows
+
+
+def _indexed_observations(observations, windows):
+    """Link observation summaries to projected text only, never to unselected archive ranges."""
+    summaries = {row["observation_id"]: dict(row) for row in observations}
+    for window in windows:
+        summary = summaries.get(window["observation_id"])
+        if summary is None or not window.get("text"):
+            continue
+        span = {key: window[key] for key in ("stream", "start_byte", "end_byte", "evidence_ref")
+                if key in window}
+        summary.setdefault("working_set_spans", []).append(span)
+    return list(summaries.values())
+
 
 def project_case(tx, case_id, actor, history, snapshot, budget, *, task_hints, capabilities, epochs, store, material, allow_raw):
     case, ledger, topology, selection, observations = snapshot
@@ -109,5 +126,6 @@ def project_case(tx, case_id, actor, history, snapshot, budget, *, task_hints, c
     ) if allow_raw and store is not None else []
     if windows:
         output["evidence_working_set"] = windows
+        output["observation_summary"] = _indexed_observations(output["observation_summary"], windows)
         refs.update(row["evidence_ref"] for row in windows if "evidence_ref" in row)
     return output, refs

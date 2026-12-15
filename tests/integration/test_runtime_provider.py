@@ -1,6 +1,7 @@
 """Exercise the production Provider over real SDK serialization without any network."""
 
 import json
+from pathlib import Path
 
 import httpx
 import openai
@@ -10,6 +11,7 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.agents.scoping.merge import TaskInterpretationProposal
 from anthill.contracts.errors import PermissionDenied
 from anthill.host.exceptions import ModelCallFailed
+from anthill.host.native_tools import native_actions
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 
 KEY = "fixture-api-key-not-on-wire"
@@ -301,3 +303,104 @@ async def test_intake_native_proposal_rejects_ambiguous_fields_and_keeps_usage(
         assert proposal is None
     else:
         assert proposal is not None and proposal.seed_hints == ("EXAMPLE",)
+
+
+def archived_response(stamp):
+    path = Path(__file__).parents[1] / "fixtures" / f"q1_20261215_{stamp}_response.json"
+    return json.loads(path.read_bytes())["body"]
+
+
+async def replay_response(monkeypatch, body):
+    async def receive(request):
+        return httpx.Response(200, json=body)
+
+    install_transport(monkeypatch, receive)
+    model, definition = assemble(Trace())
+    tools = [
+        {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
+        for name in ("load_skill", "list_commands")
+    ]
+    return await model.invoke(definition, {}, tools, 500)
+
+
+@pytest.mark.parametrize("stamp", ["195407", "200206"])
+async def test_archived_q1_empty_placeholders_keep_native_batch(monkeypatch, stamp):
+    body = archived_response(stamp)
+    original = body["choices"][0]["message"]
+    message, finish, usage, *_ = await replay_response(monkeypatch, body)
+    calls = native_actions(message, finish)
+    assert calls == original["tool_calls"]
+    assert [call["function"]["name"] for call in calls] == ["load_skill", "list_commands"]
+    assert message["content"] == original["content"]
+    assert usage == body["usage"]["total_tokens"]
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("refusal", " "),
+    ("function_call", {"name": "wait", "arguments": ""}),
+    ("function_call", {"name": "", "arguments": "{}"}),
+    ("audio", {"id": "", "data": "AA==", "expires_at": 0, "transcript": ""}),
+    ("audio", {"id": "", "data": "", "expires_at": 1, "transcript": ""}),
+    ("audio", {"id": "", "data": "", "expires_at": 0, "transcript": "private"}),
+    ("audio", {"id": "", "data": "", "expires_at": 0, "transcript": "", "extra": "x"}),
+])
+async def test_unsupported_output_still_rejects_entire_batch(monkeypatch, key, value):
+    body = archived_response("195407")
+    body["choices"][0]["message"][key] = value
+    message, finish, *_ = await replay_response(monkeypatch, body)
+    assert message[key] is None
+    with pytest.raises(ModelCallFailed) as error:
+        native_actions(message, finish)
+    assert error.value.code == "INVALID_TOOL_ENVELOPE"
+
+
+@pytest.mark.parametrize(("finish", "code"), [
+    ("length", "INCOMPLETE_RESPONSE"),
+    ("tool_calls", "INVALID_TOOL_CALL_ID"),
+])
+async def test_placeholders_do_not_mask_truncation_or_duplicate_ids(monkeypatch, finish, code):
+    body = archived_response("200206")
+    choice = body["choices"][0]
+    choice["finish_reason"] = finish
+    if finish == "tool_calls":
+        first, second = choice["message"]["tool_calls"]
+        second["id"] = first["id"]
+    message, actual_finish, *_ = await replay_response(monkeypatch, body)
+    with pytest.raises(ModelCallFailed) as error:
+        native_actions(message, actual_finish)
+    assert error.value.code == code
+
+
+@pytest.mark.parametrize("refusal", ["", "cannot comply"])
+async def test_intake_accepts_only_empty_gateway_placeholders(monkeypatch, refusal):
+    body = archived_response("195407")
+    wire = body["choices"][0]["message"]
+    wire["refusal"] = refusal
+    wire["tool_calls"] = [{
+        "id": "proposal", "type": "function",
+        "function": {"name": "interpret_task", "arguments": '{"seed_hints":["EXAMPLE"]}'},
+    }]
+
+    async def receive(request):
+        return httpx.Response(200, json=body)
+
+    install_transport(monkeypatch, receive)
+    model, _ = assemble(Trace())
+    proposal, usage = await model.invoke_proposal(
+        "diagnosis.scoping", "Interpretation only.", {}, TaskInterpretationProposal, max_tokens=500,
+    )
+    assert usage == body["usage"]["total_tokens"]
+    if refusal:
+        assert proposal is None
+    else:
+        assert proposal is not None and proposal.seed_hints == ("EXAMPLE",)
+
+
+async def test_empty_placeholders_do_not_create_actions_on_stop(monkeypatch):
+    body = archived_response("200206")
+    choice = body["choices"][0]
+    choice["finish_reason"] = "stop"
+    choice["message"]["tool_calls"] = None
+    message, finish, *_ = await replay_response(monkeypatch, body)
+    assert native_actions(message, finish) == []
+    assert message["content"] == choice["message"]["content"]

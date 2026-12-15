@@ -11,7 +11,7 @@ const refButton=k=>state.has(k)?keyButton(state.get(k)):esc(short(k))
 const group=g=>[...state.values()].filter(c=>c.group===g&&(c.op!=='remove'||c.step===n))
 const historyOf=k=>changes.filter(c=>c.key===k)
 const names={node:'节点',edge:'边',obs:'观测',ev:'证据',claim:'命题',hyp:'假设',eval:'评价',rel:'论证关系',span:'交付窗口'}
-const tabs=['拓扑','观测','证据','E–C–H','通信','RCA']
+const tabs=['topology pool','观测回显','Evidence Pool','E-C-H graph','agent 通信','RCA']
 let n,cur,past,state,changes,selected=0,timer,filtered
 const title=e=>D.runtime?(e.read?.join(' · ')||e.tool?.name||e.message?.[0]||e.raw.name||e.kind):e.raw.payload.action_kind&&e.kind==='verification_action_result'?e.raw.payload.action_kind+' · '+e.result:e.read?.join(' · ')||e.tool?.name||e.message?.[0]||e.failure||
   (e.kind==='llm_finished'?'模型返回 · '+(e.attempts?.map(t=>t.name).join(' / ')||e.result):

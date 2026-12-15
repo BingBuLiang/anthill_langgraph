@@ -26,6 +26,23 @@ MAX_INPUT_BYTES = 2_000_000
 CONNECT_TIMEOUT_SECONDS = 20.0
 
 
+def _unsupported_outputs(message: BaseModel) -> set[str]:
+    """Ignore only the exact empty defaults emitted by compatible gateways."""
+    fields = message.model_dump(
+        mode="json", include={"function_call", "refusal", "audio"}, exclude_unset=True,
+    )
+    unsupported = {key for key, value in fields.items() if value is not None}
+    if fields.get("refusal") == "":
+        unsupported.discard("refusal")
+    if fields.get("function_call") == {"name": "", "arguments": ""}:
+        unsupported.discard("function_call")
+    audio = fields.get("audio")
+    if (audio == {"id": "", "data": "", "expires_at": 0, "transcript": ""}
+            and type(audio["expires_at"]) is int):
+        unsupported.discard("audio")
+    return unsupported
+
+
 def _unsent(code: str) -> ModelCallFailed:
     """The SDK transport has not received this rejected request."""
     return ModelCallFailed(code, code=code, stage="BEFORE_DISPATCH")
@@ -128,9 +145,8 @@ class OpenAIStructuredModel:
         message = {k: actual[k] for k in ("role", "content", "tool_calls") if k in actual}
         # Preserve the fact of an unsupported output for native validation, without
         # forwarding an unsupported payload (for instance an audio body).
-        for key in ("function_call", "refusal", "audio"):
-            if key in actual:
-                message[key] = None
+        for key in _unsupported_outputs(choice.message):
+            message[key] = None
         if choice.finish_reason == "stop":
             message.setdefault("tool_calls", [])
         accepted = tuple(event["sequence"] for event in submitted.get("events", ()))
@@ -154,8 +170,7 @@ class OpenAIStructuredModel:
         message = choice.message
         calls = message.tool_calls or ()
         if (message.role != "assistant" or choice.finish_reason != "tool_calls"
-                or message.function_call is not None or message.refusal is not None
-                or message.audio is not None or not isinstance(calls, list) or len(calls) != 1
+                or _unsupported_outputs(message) or not isinstance(calls, list) or len(calls) != 1
                 or calls[0].type != "function" or calls[0].function.name != name):
             return None, tokens
         try:

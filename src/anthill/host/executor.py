@@ -447,12 +447,22 @@ def runtime_hooks(
             if call_id is None:
                 output["feedback"].append(event)
                 continue
-            # The actual tool message is the sole carrier of the result. Keep the
-            # receipt keys used by the SDK and interaction lookup on the index.
-            output["feedback"].append({
+            # Surface no-change outcomes immediately, without copying the tool payload.
+            receipt = {
                 "turn": event["turn"], "ordinal": event["ordinal"], "name": event["name"],
                 "native_tool_call_id": call_id,
-            })
+            }
+            result = event.get("result")
+            if isinstance(result, dict):
+                status = result.get("status")
+                if result.get("raw_delivery") == "ALREADY_VISIBLE":
+                    status = "ALREADY_VISIBLE"
+                if status in {"ALREADY_VISIBLE", "ALL_OBSERVATION_TEXT_DELIVERED",
+                              "REUSED_QUERY", "UNCHANGED"}:
+                    receipt["status"] = status
+            if event["outcome"] == "REJECTED":
+                receipt["reason_code"] = event.get("reason_code", "REJECTED")
+            output["feedback"].append(receipt)
         for event in feedback:
             result = event.get("result")
             if isinstance(result, dict) and "material_ref" in result:
@@ -1277,12 +1287,16 @@ def runtime_hooks(
         )),
         ("search_observations", _tool(
             "search_observations", SearchObservations, search_archive,
-            "Find literal text locations in known network observations. Search matches are not evidence citations.",
+            "Locate literal text in archived observations. Each page covers one observation at most. "
+            "For further pages pass next_cursor as cursor with the same observations and query. "
+            "Use visible text directly. Matches are not evidence citations.",
             external=True,
         )),
         ("read_observation", _tool(
             "read_observation", ReadObservation, read_observation,
-            "Read original network output by observation reference and optional line range. "
+            "Read missing network output by observation reference and optional line range. "
+            "working_set_spans points to text already in evidence_working_set. Reuse its exact "
+            "evidence_ref when present. ALREADY_VISIBLE returns no additional text. "
             "Omit the range to continue reading unseen text.", external=True,
         )),
         ("read_cli", _tool(
