@@ -15,7 +15,7 @@ function topo(){
   const devices=[...new Set(nodes.map(c=>c.value.object.identity.device))]
   const commands=cur.read?[cur.read]:(cur.attempts||[cur.tool]).filter(t=>t?.name==='observe').map(t=>[t.args.device,t.args.command])
   const request=cur.raw.payload.request
-  if(cur.kind.endsWith('_read_admitted')&&request?.args?.command)commands.push([request.device,request.args.command])
+  if(cur.kind.endsWith('_read_admitted')&&request?.command)commands.push([request.device,request.command])
   if(cur.result==='REUSED'&&cur.raw.payload.action_kind==='READ_CLI'){
     for(const id of cur.raw.payload.observation_refs){
       const obs=state.get(id)?.value

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
 
 from anthill.case.records import (
     DiagnosisGoal,
@@ -10,15 +9,13 @@ from anthill.case.records import (
     SymptomType,
     TaskContract,
 )
-from anthill.contracts.base import StrictModel
-from anthill.contracts.errors import ContractViolation
 from anthill.entrypoints.interpretation import infer_protocol_domains
 from anthill.knowledge import (
     protocol_acronyms,
     protocol_knowledge_for_text,
     validate_protocol_vocabulary,
 )
-from anthill.network.capabilities import CapabilityRegistry
+
 
 #: 旧 `interpretation._PROTOCOL_ACRONYMS` 的完整取值；知识模型必须覆盖它。
 _LEGACY_ACRONYMS = {
@@ -135,29 +132,3 @@ def test_acronym_vocabulary_is_complete() -> None:
 
 
 # ---------------------------------------------------------------- scoping 消费
-
-
-# ------------------------------------------------------------ capabilities 消费
-
-
-class _ProtocolTypoCapability:
-    operation: str = "READ_BOGUS"
-    response_model = StrictModel
-    evidence_kind: str = "bogus"
-    protocol_domains = frozenset({"bogus-bgp"})
-    required_parameters: tuple[str, ...] = ("device",)
-    parser_version = "bogus/1"
-    semantic_model_version = "bogus/1"
-
-    def validate_request(self, request) -> None: ...
-    def interpret_payload(self, request, payload): ...
-
-
-def test_capability_registry_rejects_unregistered_protocol_domains() -> None:
-    with pytest.raises(ContractViolation, match="bogus-bgp"):
-        CapabilityRegistry([_ProtocolTypoCapability()])
-
-
-def test_capability_config_domain_is_not_a_protocol_and_is_allowed() -> None:
-    # `config` 是设备功能面，不属于协议知识模型；单独的放行不构成协议词汇声明。
-    assert validate_protocol_vocabulary(("config",)) == ("config",)

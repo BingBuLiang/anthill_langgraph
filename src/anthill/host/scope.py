@@ -63,7 +63,6 @@ def initialize_scope(
         scope_id=scope_id or f"scope:{case_id}:0",
         case_id=case_id,
         revision=0,
-        targets=(),
         observation_targets=frozenset(observation),
         fault_search_targets=fault_targets,
         protocol_domains=task_protocol_domains(task),

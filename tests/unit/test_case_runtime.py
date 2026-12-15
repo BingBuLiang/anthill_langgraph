@@ -10,8 +10,8 @@ from anthill.host.exceptions import BudgetExceeded
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.host.resources import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.errors import UnsupportedCapability
-from anthill.network.reads import ReadRequest, ReadScope
+from anthill.network.errors import UnsupportedRead
+from anthill.network.reads import ReadRequest
 
 
 def make_task(**overrides: Any) -> TaskContract:
@@ -26,15 +26,8 @@ def make_task(**overrides: Any) -> TaskContract:
     return TaskContract(**values)
 
 
-def make_request(device: str = "core-1", operation: str = "READ_BGP_PEER_STATUS") -> ReadRequest:
-    return ReadRequest(
-        request_id="req-1",
-        case_id="case-1",
-        device=device,
-        operation=operation,
-        scope=ReadScope(vrf="default", afi_safi="ipv4", table="loc-rib"),
-        args={"peer": "192.0.2.1"},
-    )
+def make_request(device="core-1"):
+    return ReadRequest(request_id="req-1", case_id="case-1", device=device, command="show version")
 
 
 def test_budget_reserve_commit_release() -> None:
@@ -128,10 +121,10 @@ def test_read_permission_policy_checks_device_and_operation() -> None:
     task = make_task(
         readable_devices=frozenset({"core-1", "core-3"}),
         denied_read_devices=frozenset({"core-2"}),
-        excluded_fault_targets=frozenset({"core-1"}),
+        excluded_fault_targets=frozenset({"core-1"}), allowed_operations={"READ_CLI"},
     )
     policy = ReadPermissionPolicy(
-        supported_operations={"READ_BGP_PEER_STATUS"},
+        supported_operations={"READ_CLI"},
         denied_operations={"READ_RUNNING_CONFIG"},
     )
 
@@ -141,10 +134,8 @@ def test_read_permission_policy_checks_device_and_operation() -> None:
         policy.check(task, make_request(device="core-2"))
     with pytest.raises(PermissionDenied, match="not readable"):
         policy.check(task, make_request(device="core-4"))
-    with pytest.raises(PermissionDenied, match="operation denied"):
-        policy.check(task, make_request(operation="READ_RUNNING_CONFIG"))
-    with pytest.raises(UnsupportedCapability):
-        policy.check(task, make_request(operation="READ_UNKNOWN"))
+    with pytest.raises(UnsupportedRead):
+        ReadPermissionPolicy(set()).check(task, make_request())
 
 
 def test_budget_commit_releases_unused_reservation() -> None:
@@ -263,54 +254,23 @@ def test_budget_initial_state_is_validated() -> None:
 
 
 def test_read_permission_policy_uses_snapshots_and_denies_explicitly() -> None:
-    supported = {"READ_BGP_PEER_STATUS"}
-    denied = {"READ_RUNNING_CONFIG"}
+    supported = {"READ_CLI"}
+    denied = {"READ_CLI"}
     policy = ReadPermissionPolicy(supported, denied)
-    supported.add("READ_AFTER_CONSTRUCTION")
+    supported.clear()
     denied.clear()
-    assert policy.supported_operations == frozenset({"READ_BGP_PEER_STATUS"})
-    assert policy.denied_operations == frozenset({"READ_RUNNING_CONFIG"})
-
-    task = make_task()
-    with pytest.raises(UnsupportedCapability):
-        policy.check(task, make_request(operation="READ_AFTER_CONSTRUCTION"))
-    with pytest.raises(PermissionDenied, match="operation denied"):
-        policy.check(task, make_request(operation="READ_RUNNING_CONFIG"))
-
-    both = ReadPermissionPolicy({"READ_BOTH"}, {"READ_BOTH"})
-    with pytest.raises(PermissionDenied, match="operation denied"):
-        both.check(task, make_request(operation="READ_BOTH"))
+    assert policy.supported_operations == policy.denied_operations == {"READ_CLI"}
+    with pytest.raises(PermissionDenied):
+        policy.check(make_task(readable_devices={"core-1"}, allowed_operations={"READ_CLI"}), make_request())
 
 
-def test_read_request_scope_and_defaults() -> None:
-    scope = ReadScope(vrf="blue", afi_safi="ipv6", table="adj-rib-in")
-    request = ReadRequest(
-        request_id="req-1",
-        case_id="case-1",
-        device="core-1",
-        operation="READ_BGP_PEER_STATUS",
-        scope=scope,
-        args={"peer": "192.0.2.1", "detail": True},
-    )
-    assert request.scope == scope
-    assert request.args == {"peer": "192.0.2.1", "detail": True}
-
+@pytest.mark.parametrize("field", ["command", "request_id", "case_id", "device"])
+def test_read_request_non_empty_identifiers(field):
+    values = make_request().model_dump()
     with pytest.raises(ValueError):
-        ReadScope(vrf="blue", extra="forbidden")  # type: ignore[call-arg]
-
-
-def test_read_request_defaults_and_non_empty_identifiers() -> None:
-    request = ReadRequest(
-        request_id="req-1",
-        case_id="case-1",
-        device="core-1",
-        operation="READ_RUNNING_CONFIG",
-    )
-    assert request.scope == ReadScope()
-    assert request.args == {}
-
+        ReadRequest(**(values | {field: ""}))
     with pytest.raises(ValueError):
-        ReadRequest(request_id="", case_id="case-1", device="core-1", operation="READ_X")
+        ReadRequest(**values, scope={})
 
 
 def test_unrecorded_hold_rolls_back_only_the_new_pending_read() -> None:

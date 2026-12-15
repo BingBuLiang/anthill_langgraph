@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
 """Pre-cutover stores require their original Anthill version."""
 
 SCHEMA = """

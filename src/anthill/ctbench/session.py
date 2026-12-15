@@ -1,6 +1,7 @@
 """Adapt CTBench static HTTP captures to the Case read gateway."""
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -8,7 +9,6 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
-from anthill.case.records import CaseRecord
 from anthill.contracts.errors import PermissionDenied
 from anthill.ctbench.client import CTBenchClient
 from anthill.evidence.observations import (
@@ -18,17 +18,14 @@ from anthill.evidence.observations import (
     ObservationStatus,
     RawOutputRef,
 )
-from anthill.host.permissions import ReadPermissionPolicy
-from anthill.network.capabilities import CapabilityRegistry
+from anthill.evidence.raw_outputs import RawOutputError, RawOutputStore
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
-from anthill.network.environment import NetworkSnapshot
+from anthill.network.environment import DeviceDirectory, NetworkSnapshot
 from anthill.network.errors import cli_output_status
-from anthill.network.output_session import OutputSession
-from anthill.network.raw_outputs import RawOutputError, RawOutputStore
+from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.reads import READ_CLI, STATIC_REPLAY_CONFIGURATION, ReadRequest
-from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
-from anthill.network.vrp_topology import PLATFORM, parse_vrp_topology
 
+PLATFORM = "huawei-vrp-ctbench"
 CONFIG_CAPTURE = "display current-configuration"
 LINUX_READS = ("ip addr", "ip route", "ip neigh show dev eth0")
 
@@ -70,7 +67,6 @@ class CTBenchReadPolicy(CommandSafetyPolicy):
 
     def __init__(self, command_catalog: dict[str, tuple[str, ...]], question_number: int) -> None:
         self.command_catalog = command_catalog
-        self.commands = _command_examples(command_catalog)
         self.policy_version = f"ctbench-q{question_number}-v1"
 
     def admit(
@@ -79,19 +75,14 @@ class CTBenchReadPolicy(CommandSafetyPolicy):
         normalized = next(
             (item for item in self.commands_for(device) if command.casefold() == item.casefold()), None,
         )
-        if normalized is None or (
+        if normalized is None or not _is_read_command(normalized) or (
             platform != PLATFORM and platform not in {
                 f"ctbench-{item.split()[0]}" for item in self.commands_for(device)
             }
         ):
-            allowed_commands = self.commands_for(device)
             return CliAdmissionDecision(
                 False, platform, self.policy_version, command,
-                reason_code="COMMAND_FAMILY_DENIED",
-                reason=(
-                    "Choose an exact command from the CTBench replay list for "
-                    f"{device or 'this device'}: {list(allowed_commands)!r}"
-                ),
+                reason_code="COMMAND_FAMILY_DENIED", reason="Choose a permitted catalog command.",
             )
         return CliAdmissionDecision(
             True, platform, self.policy_version, command, normalized_command=normalized,
@@ -103,26 +94,15 @@ class CTBenchReadPolicy(CommandSafetyPolicy):
 
 
 @dataclass(frozen=True, slots=True)
-class CTBenchTopology:
-    lab_name: str
-    devices: frozenset[str]
-    device_capabilities: dict[str, dict[str, str]]
-
-
-@dataclass(frozen=True, slots=True)
 class CTBenchSession:
     client: CTBenchClient
-    topology: CTBenchTopology
+    directory: DeviceDirectory
     api_devices: dict[str, str]
     snapshot: NetworkSnapshot
     question_number: int
     command_catalog: dict[str, tuple[str, ...]]
     raw_outputs: RawOutputStore | None = None
     replay_platforms: dict[str, str] = field(default_factory=dict)
-
-    @property
-    def supported_operations(self) -> frozenset[str]:
-        return frozenset({READ_CLI})
 
     @property
     def identity(self) -> str:
@@ -144,27 +124,23 @@ class CTBenchSession:
     def with_raw_outputs(self, raw_outputs: RawOutputStore) -> "CTBenchSession":
         return replace(self, raw_outputs=raw_outputs)
 
-    def adapter(self) -> "CTBenchSession":
-        return self
-
     def gateway(
-        self, *, case: CaseRecord, capabilities: CapabilityRegistry,
-        observations: InMemoryObservationStore, permissions: ReadPermissionPolicy,
+        self, *, case_id: str,
+        observations: InMemoryObservationStore, authorize: Callable[[ReadRequest], None],
         initiator: str | None = "host",
-    ) -> OutputSession:
-        return OutputSession(
-            self, case=case, capabilities=capabilities, observations=observations,
-            permissions=permissions, initiator=initiator,
+    ) -> GatekeepingReadGateway:
+        return GatekeepingReadGateway(
+            self, case_id=case_id, observations=observations,
+            authorize=authorize, initiator=initiator,
             cli_policy=CTBenchReadPolicy(self.command_catalog, self.question_number),
             raw_outputs=self.raw_outputs,
         )
 
     async def read(self, request: ReadRequest) -> ObservationRecord:
-        command = request.args.get("command")
-        if request.operation != READ_CLI or (
-            not isinstance(command, str)
-            or command not in self.command_catalog.get(request.device, ())
-        ):
+        command = request.command
+        if self.raw_outputs is not None and self.raw_outputs.case_id != request.case_id:
+            raise PermissionDenied("CTBENCH_REPLAY_NOT_ALLOWED")
+        if not _is_read_command(command) or command not in self.command_catalog.get(request.device, ()):
             raise PermissionDenied("CTBENCH_REPLAY_NOT_ALLOWED")
         api_device = self.api_devices[request.device]
         reply = await self.client.request("/ip/api/agent/execute", {
@@ -185,9 +161,9 @@ class CTBenchSession:
                 body = None
             if isinstance(body, dict) and body.get("device_name") == api_device and (
                 body.get("command_executed") == command
-            ) and isinstance(body.get("result"), str):
+            ) and isinstance(result := body.get("result"), str):
                 if reply.status == 200 and body.get("status") == "success":
-                    text = body["result"]
+                    text = result
                     payload["cli_status"] = cli_output_status(command, text)
                 elif reply.status == 422:
                     error = (
@@ -243,17 +219,9 @@ class CTBenchSession:
             CONFIG_CAPTURE, "show running-config",
         }:
             payload["command_family"] = STATIC_REPLAY_CONFIGURATION
-        # Retain the existing normalization bridge until the shared read gateway owns it.
-        if (
-            status is ObservationStatus.SUCCEEDED and archive_status == "AVAILABLE"
-            and text is not None and payload["platform"] == PLATFORM
-            and payload.get("cli_status") == "OUTPUT_PRESENT"
-        ):
-            if facts := parse_vrp_topology(request.device, command, data):
-                payload[VRP_TOPOLOGY_FACT] = [fact.model_dump(mode="json") for fact in facts]
         return ObservationRecord(
             observation_id=f"obs:{uuid4()}", request_id=request.request_id, case_id=request.case_id,
-            device=request.device, operation=request.operation, status=status, request=request,
+            device=request.device, operation=READ_CLI, status=status, request=request,
             payload=payload, error_code=error, collected_at=datetime.now(UTC),
             truncated=reply.truncated, query_dispatched=True, raw_output_refs=refs,
             raw_archive_status=archive_status, raw_archive_error=archive_error,
@@ -322,9 +290,8 @@ class CTBenchEnvironment:
             raise ValueError(f"CTBench Q{number} inventory has missing or ambiguous devices")
         source = f"ctbench-static:q{number}:{uuid4()}"
         return CTBenchSession(
-            self.client, CTBenchTopology(
+            self.client, DeviceDirectory(
                 f"ctbench-q{number}", frozenset(names),
-                {name: {READ_CLI: "SUPPORTED"} for name in self.command_catalog},
             ), names, NetworkSnapshot(source, source), number, self.command_catalog,
             replay_platforms=self.replay_platforms,
         )

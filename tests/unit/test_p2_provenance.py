@@ -1,129 +1,86 @@
-r"""P2-2：观测来源（Provenance 发起者/操作者）由可信网关绑定，Agent 不可自述伪造。
-
-**为什么不能拿 Agent 填的值当来源**
-
-`ReadRequest.initiator` 是请求方（规划器/L4）的自我声明，**不可信**。真正会落档
-`ObservationRecord.initiator` 的是**可信网关在其构造点
-绑定**的 Host/Runtime 身份；`executor` 是实际执行回显的适配器身份。网关归档前会
-覆盖请求或适配器携带的任何同名值，因此智能体无法伪造“是谁发起的读”。
-
-**安全边界（本组用例钉住）**
-
-- 网关绑定的 `initiator` 覆盖请求里填的、以及适配器回显里带的同名值；
-- `executor` 取自适配器身份（`identity` 或类名），不是 Agent 提供；
-- 没有给可信 `initiator` 时 `None`（未知），显式标记而不是猜；
-- 失败观测（超时等）同样被盖上可信来源；
-- `initiator` 是组件身份，不含凭据，不参与权限判定（权限在绑定前已由策略完成）。
-"""
+"""Trusted identities are bound only at the execution boundary."""
 
 from datetime import UTC, datetime
+from functools import partial
 
 import pytest
 
-from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.network.reads import ReadRequest, ReadScope
-from anthill.evidence.observations import InMemoryObservationStore
-from anthill.evidence.observations import ObservationRecord
-from anthill.network.adapters.fake import FakeReadGateway
-from anthill.network.capabilities import DomainClosure, CoverageCompleteness
-from anthill.evidence.observations import ObservationStatus
-from anthill.network.capabilities import (
-    READ_BGP_ROUTE,
-    BgpRouteCapability,
-    CapabilityRegistry,
+from anthill.evidence.observations import (
+    InMemoryObservationStore,
+    ObservationRecord,
+    ObservationStatus,
 )
+from anthill.host.permissions import ReadPermissionPolicy
+from anthill.network.adapters.fake import FakeReadGateway
+from anthill.network.cli_policy import FRR_READ_POLICY
 from anthill.network.gateway import GatekeepingReadGateway
+from anthill.network.reads import ReadRequest
 
-TIME = datetime(2026, 11, 21, tzinfo=UTC)
+TIME = datetime.now(UTC)
 
 
-def route_request(**updates) -> ReadRequest:
+def cli_request(**kwargs):
     return ReadRequest(
-        **(
-            {
-                "request_id": "route-1",
-                "case_id": "case-1",
-                "operation": READ_BGP_ROUTE,
-                "device": "CE",
-                "scope": ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib"),
-                "args": {"prefix": "192.0.2.0/24"},
-            }
-            | updates
-        )
+        case_id="case-1", request_id="route-1", device="CE", command="show version", **kwargs
     )
 
 
-def route_payload(*, present: bool = False) -> dict:
-    return {
-        "scope": {
-            "device": "CE",
-            "vrf": "default",
-            "afi_safi": "ipv4",
-            "table": "loc_rib",
-            "prefix": "192.0.2.0/24",
-        },
-        "routes": [{"prefix": "192.0.2.0/24"}] if present else [],
-        "completeness": CoverageCompleteness.COMPLETE,
-        "config_epoch": "C1",
-        "state_epoch": "S1",
-    }
+@pytest.mark.parametrize("field", ["proposer", "initiator", "executor"])
+def test_request_rejects_claimed_identity(field):
+    with pytest.raises(ValueError):
+        cli_request(**{field: "claimed"})
 
 
 class _ForgingAdapter:
-    r"""一个试图伪造来源的适配器：既没有 `identity`，回显里还带错误的同名值。"""
+    """没有 identity；回显里还试图自带伪造来源值。"""
 
     def __init__(self) -> None:
-        self._inner = FakeReadGateway({("CE", READ_BGP_ROUTE): route_payload(present=True)})
+        self._inner = FakeReadGateway({("CE", "show version"): {}})
+        self.calls = 0
 
     async def read(self, request: ReadRequest) -> ObservationRecord:
+        self.calls += 1
         record = await self._inner.read(request)
-        # 适配器（或更早的某层）尝试给自己标上不实身份。
         return record.model_copy(
             deep=True,
             update={"initiator": "adapter-claimed", "executor": "adapter-claimed-executor"},
         )
 
 
+class _TimeoutAdapter:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def read(self, request: ReadRequest) -> ObservationRecord:
+        self.calls += 1
+        raise TimeoutError("simulated timeout")
+
+
 class _NamedAdapter(_ForgingAdapter):
-    @property
-    def identity(self) -> str:
-        return "fixture:network"
+    identity = "fixture:network"
 
 
-def _registry() -> CapabilityRegistry:
-    return CapabilityRegistry(
-        [
-            BgpRouteCapability(
-                parser_version="fake-1",
-                semantic_model_version="bgp-1",
-                negative_proof=DomainClosure.CLOSED_WORLD,
-            )
-        ]
-    )
-
-
-def _case() -> CaseRecord:
-    return CaseRecord(
+def _gateway(adapter, *, initiator="host:unit", permissions=None):
+    case = CaseRecord(
         case_id="case-1",
         task=TaskContract(
-            question="Where is the route?",
+            question="Route missing?",
             goal=DiagnosisGoal.single_symptom("route missing"),
-            readable_devices=frozenset({"CE"}),
+            readable_devices={"CE"},
+            allowed_operations={"READ_CLI"},
         ),
     )
-
-
-def _gateway(adapter, *, initiator: str | None):
-    registry = _registry()
     return GatekeepingReadGateway(
         adapter,
-        case=_case(),
-        capabilities=registry,
-        observations=InMemoryObservationStore(),
-        # 测试显式声明“本用例允许全部已注册能力”；生产装配必须传任务契约白名单。
-        permissions=ReadPermissionPolicy(set(registry.operations)),
+        case_id=case.case_id,
         initiator=initiator,
+        observations=InMemoryObservationStore(),
+        cli_policy=FRR_READ_POLICY,
+        device_platforms={"CE": "frr"},
+        authorize=partial(
+            (permissions or ReadPermissionPolicy.for_task(case.task)).check, case.task
+        ),
     )
 
 
@@ -131,7 +88,7 @@ async def test_gateway_binds_host_initiator_over_forged_values() -> None:
     """可信网关注入的 `initiator` 覆盖请求与适配器里的伪造值；executor 取适配器类名。"""
     gateway = _gateway(_ForgingAdapter(), initiator="host:unit")
 
-    observation = await gateway.read(route_request(initiator="agent-claimed"))
+    observation = await gateway.read(cli_request())
 
     assert observation.initiator == "host:unit"
     assert observation.executor == "_ForgingAdapter"
@@ -141,7 +98,7 @@ async def test_gateway_binds_executor_from_adapter_identity() -> None:
     """适配器声明 `identity` 时，`executor` 取该身份而不是类名。"""
     gateway = _gateway(_NamedAdapter(), initiator="host:unit")
 
-    observation = await gateway.read(route_request())
+    observation = await gateway.read(cli_request())
 
     assert observation.initiator == "host:unit"
     assert observation.executor == "fixture:network"
@@ -151,7 +108,7 @@ async def test_unknown_initiator_is_marked_none_not_guessed() -> None:
     """没有给可信 `initiator` 时，归档为 `None`（未知），不去猜一个假身份。"""
     gateway = _gateway(_ForgingAdapter(), initiator=None)
 
-    observation = await gateway.read(route_request())
+    observation = await gateway.read(cli_request())
 
     assert observation.initiator is None
     assert observation.executor == "_ForgingAdapter"
@@ -159,13 +116,14 @@ async def test_unknown_initiator_is_marked_none_not_guessed() -> None:
 
 async def test_failure_observations_also_get_trusted_provenance() -> None:
     """四周失败分支（此处为超时）生成的观测同样盖上可信来源。"""
+
     class _TimeoutAdapter:
         async def read(self, request: ReadRequest) -> ObservationRecord:
             raise TimeoutError("simulated timeout")
 
     gateway = _gateway(_TimeoutAdapter(), initiator="host:unit")
 
-    observation = await gateway.read(route_request())
+    observation = await gateway.read(cli_request())
 
     assert observation.status is ObservationStatus.TIMED_OUT
     assert observation.error_code == "TIMEOUT"
@@ -173,30 +131,83 @@ async def test_failure_observations_also_get_trusted_provenance() -> None:
     assert observation.executor == "_TimeoutAdapter"
 
 
-@pytest.mark.parametrize("initiator", ("host:discovery", "diagnosis.general", "host:verifier"))
-async def test_parser_does_not_replace_gateway_provenance(initiator: str) -> None:
-    """解析不覆盖网关绑定的来源。"""
-    adapter = FakeReadGateway({("CE", READ_BGP_ROUTE): route_payload(present=True)})
-    gateway = _gateway(adapter, initiator=initiator)
+async def test_gate_blocked_request_has_no_executor_and_no_exec_window() -> None:
+    """越权被拦截：从未派发到适配器 → executor=None、执行窗口=None，仍盖可信来源。"""
+    adapter = _ForgingAdapter()
+    # "READ_CLI" 在支持集里但被 Host 显式拒绝 → PermissionDenied 拦截在适配器之外。
+    gateway = _gateway(
+        adapter,
+        initiator="host:unit",
+        permissions=ReadPermissionPolicy(
+            supported_operations={"READ_CLI"},
+            denied_operations={"READ_CLI"},
+        ),
+    )
 
-    observation = await gateway.read(route_request())
-    (entry,) = _registry().get(READ_BGP_ROUTE).interpret_payload(route_request(),observation.payload).evidence
-    assert entry.fact["present"] is True
-    assert entry.coverage.completeness.value == "COMPLETE"
-    assert observation.initiator == initiator
-    assert observation.executor == "FakeReadGateway"
+    observation = await gateway.read(cli_request(task_ref="goal:g1"))
+
+    assert observation.status is ObservationStatus.PERMISSION_DENIED
+    assert observation.error_code == "PERMISSION_DENIED"
+    # 核心负例：没有伪造执行者、没有物理执行窗口。
+    assert observation.executor is None
+    assert observation.collection_started_at is None
+    assert observation.collection_ended_at is None
+    # 适配器根本没有被调用。
+    assert adapter.calls == 0
+    # 发起者（谁让这次尝试发生）与任务维度仍被标注。
+    assert observation.initiator == "host:unit"
+    assert observation.task_ref == "goal:g1"
 
 
-def test_legacy_records_without_provenance_are_allowed_and_unknown() -> None:
-    """字段引入前的历史记录反序列化后 `initiator` / `executor` 为 `None`，不重算。"""
+async def test_adapter_executed_failure_still_binds_executor() -> None:
+    """适配器真被调用后超时 → 那是物理执行者，executor=适配器、窗口非空。
+
+    与上一条对照：只有“真正执行”的失败才绑定执行者，拦截不算执行。
+    """
+    adapter = _TimeoutAdapter()
+    gateway = _gateway(adapter, initiator="host:unit")
+
+    observation = await gateway.read(cli_request(task_ref="goal:g2"))
+
+    assert observation.status is ObservationStatus.TIMED_OUT
+    assert adapter.calls == 1
+    assert observation.executor == "_TimeoutAdapter"
+    assert observation.collection_started_at is not None
+    assert observation.collection_ended_at is not None
+    assert observation.initiator == "host:unit"
+    assert observation.task_ref == "goal:g2"
+
+
+# --------------------------------------------------------------------------- #
+# § 任务维度：观测 → 证据
+# --------------------------------------------------------------------------- #
+async def test_task_ref_survives_observation_roundtrip() -> None:
+    """任务维度按 观测 → 证据 原样继承，与 initiator/executor 一起保留。"""
+    gateway = _gateway(
+        FakeReadGateway({("CE", "show version"): {}}),
+        initiator="host:unit",
+    )
+
+    request = cli_request(task_ref="goal:g3")
+    observation = await gateway.read(request)
+    record = ObservationRecord.model_validate_json(observation.model_dump_json())
+    assert record.task_ref == "goal:g3"
+    assert record.initiator == "host:unit"
+    assert record.executor == "FakeReadGateway"
+    assert record.observation_id == observation.observation_id
+
+
+def test_legacy_records_default_task_ref_none() -> None:
+    """字段引入前的历史记录不重算：`task_ref` 保持 `None`。"""
     observation = ObservationRecord(
         observation_id="obs:legacy:1",
         request_id="req:1",
         case_id="case-1",
         device="CE",
-        operation=READ_BGP_ROUTE,
+        operation="READ_CLI",
         status=ObservationStatus.SUCCEEDED,
         collected_at=TIME,
     )
+    assert observation.task_ref is None
     assert observation.initiator is None
     assert observation.executor is None

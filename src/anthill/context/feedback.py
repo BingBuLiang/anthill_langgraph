@@ -14,7 +14,6 @@ from anthill.evidence.tools import (
 from anthill.host.history import (
     CANCEL_EVENTS,
     COGNITION_WRITE_EVENTS,
-    STRUCTURED_READ_EVENTS,
     TOPOLOGY_WRITE_EVENTS,
     new_observation,
     structure_changed,
@@ -37,7 +36,7 @@ def topology_discovery_feedback(journal, actor):
         if event["name"] in TOPOLOGY_WRITE_EVENTS:
             if structure_changed(result):
                 observed = at_last_invocation = 0
-        elif (event["actor"] == actor and event["name"] in {"read_cli", "read_network"}
+        elif (event["actor"] == actor and event["name"] == "read_cli"
               and new_observation(result)):
             observed += 1
     if observed // threshold <= at_last_invocation // threshold:
@@ -104,8 +103,6 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
     def current_name(name):
         if name in CANCEL_EVENTS:
             return "cancel_request"
-        if name in STRUCTURED_READ_EVENTS:
-            return "read_network_state"
         if name == "propose_result":
             return "save_diagnosis"
         if name == "submit_claims":
@@ -125,7 +122,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
         pending, seen = [args], set()
         if isinstance(result, dict):
             # For cached reads, the acquisition itself is the first execution.
-            if name in OBSERVATION_READ_ACTIONS | STRUCTURED_READ_EVENTS | {"read_cli"}:
+            if name in OBSERVATION_READ_ACTIONS | {"read_cli"}:
                 start = max(start, attachments.get(result.get("material_ref"), 0))
             elif result.get("material_ref"):
                 pending.append(result["material_ref"])
@@ -151,7 +148,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
         except (TypeError, ValueError, RecursionError):
             return (current_name(name), fn["arguments"]), {}
         if isinstance(args, dict):
-            if name in STRUCTURED_READ_EVENTS | {"read_cli"}:
+            if name in {"read_cli"}:
                 args.pop("purpose", None)
                 if args.pop("refresh_reason", None):
                     args["refresh_reason"] = True
@@ -182,7 +179,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
         name, result = event["name"], event.get("result")
         fresh = False
         if isinstance(result, dict):
-            if name in OBSERVATION_READ_ACTIONS | STRUCTURED_READ_EVENTS | {"read_cli"}:
+            if name in OBSERVATION_READ_ACTIONS | {"read_cli"}:
                 fresh = ("text" in result or result.get("raw_delivery") == "ATTACHED"
                          or bool(result.get("physical_reads")))
                 if name == "read_observation" and result.get("reused"):

@@ -87,7 +87,7 @@ def test_q1_report_requires_both_requested_reviews(tmp_path):
         message, targets = formal_request(tx, case, request_id)
         assert targets == (hypothesis, claim)
         assert {key: message[key] for key in request} == request
-    hooks = runtime_hooks(roles=roles, read_gateway=None, capabilities=None, epochs=epochs,
+    hooks = runtime_hooks(roles=roles, read_gateway=None,  epochs=epochs,
                           allow_model_raw_output=True, store=store)
     options = dict(roles=roles, validate_report=hooks["validate_report"],
                    tools={tag: hooks["tools"][tag] for tag in roles.get(actor).tool_tags},

@@ -3,10 +3,10 @@ from http.client import IncompleteRead
 
 import pytest
 
-from anthill.network.reads import READ_CLI, ReadRequest
+from anthill.network.reads import ReadRequest
 from anthill.ctbench.client import CTBenchClient, HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment, CONFIG_CAPTURE
-from anthill.network.raw_outputs import RawOutputStore
+from anthill.evidence.raw_outputs import RawOutputStore
 
 
 class Response:
@@ -72,7 +72,7 @@ async def test_failed_capture_has_restricted_audit_reference(tmp_path, command, 
     archive = RawOutputStore(tmp_path / "raw", "case:1")
     session = (await CTBenchEnvironment(Replay(reply), 1, {"CORE_SW_01": (command,)}).connect()).with_raw_outputs(archive)
     request = ReadRequest(request_id="r", case_id="case:1", device="CORE_SW_01",
-                          operation=READ_CLI, args={"command": command})
+                          command=command)
     result = await session.read(request)
     ref = result.payload["http_body_capture"]
     assert ref["access"] == "RESTRICTED_AUDIT"

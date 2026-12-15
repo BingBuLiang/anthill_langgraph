@@ -3,7 +3,7 @@
 from re import fullmatch
 from time import time
 
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
 from anthill.case.decision import candidate_for
 from anthill.case.records import CaseStatus
@@ -23,7 +23,6 @@ from anthill.host.observation_citations import observation_citation
 from anthill.host.report_authority import GENERAL, request_targets
 from anthill.host.resources import BudgetResource
 from anthill.host.validation import validation_detail
-from anthill.network.cli_policy import cli_admission_issue
 from anthill.network.errors import CliCommandDenied
 from anthill.reasoning.result_proposals import result_field
 
@@ -222,6 +221,32 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_re
     )
 
 
+def cli_admission_issue(
+    exc: Exception, *, requested: str | None = None,
+) -> dict[str, JsonValue] | None:
+    """Return only the command choices already admitted by the read-only gateway."""
+    if not isinstance(exc, CliCommandDenied):
+        return None
+    reason = exc.reason
+    if requested is not None and exc.allowed_commands:
+        # Only surface a wider capture when this exact device lists the base command.
+        base, pipe, _ = requested.partition("|")
+        wider = next((cmd for cmd in exc.allowed_commands
+                      if pipe and cmd.casefold() == base.strip().casefold()), None)
+        reason = (
+            f"The filtered command is unavailable on {exc.device}. The catalog lists '{wider}' "
+            "without the filter. You can locate captured text with search_observations when available."
+            if wider else f"Choose an exact command listed for {exc.device}."
+        )
+    return {
+        "stage": "HOST_ADMISSION",
+        "code": exc.code,
+        "reason": reason,
+        "device": exc.device,
+        "allowed_commands": list(exc.allowed_commands),
+    }
+
+
 def dispatch(
     tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=None,
     validate_report=None, admit_finish=None,
@@ -412,7 +437,7 @@ def dispatch(
                 item["unexplained_symptoms"] = issue["unexplained_symptoms"]
             errors.append(item)
         feedback["result"] = {"status": "REJECTED", "errors": errors}
-    if name in {"read_cli", "read_network_state", "cancel_request"} and feedback["outcome"] == "REJECTED":
+    if name in {"read_cli", "cancel_request"} and feedback["outcome"] == "REJECTED":
         if "result" not in feedback:
             errors = [{
                 "field": row.get("field_path") or "$",

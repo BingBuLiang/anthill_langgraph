@@ -15,7 +15,7 @@ from anthill.network.reads import READ_CLI
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.capabilities import CapabilityRegistry
+
 
 
 def response(*actions):
@@ -58,7 +58,7 @@ async def diagnose(tmp_path, monkeypatch, environment, scenario, mock):
 
     devices = frozenset(environment.command_catalog)
     app = VerificationCaseApplication(
-        environment=environment, capabilities=CapabilityRegistry(()),
+        environment=environment,
         host_policy=HostPolicy(
             readable_devices=devices, allowed_operations=frozenset({READ_CLI}),
             excluded_fault_targets=frozenset(x.upper() for x in scenario.excluded_fault_devices),

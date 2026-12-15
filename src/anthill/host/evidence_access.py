@@ -6,12 +6,12 @@ from json import dumps
 
 from anthill.contracts.errors import DomainError, PermissionDenied
 from anthill.evidence.anchors import capture_for, verify_slice
+from anthill.evidence.capture import capture_matches_request
+from anthill.evidence.raw_outputs import RawOutputError
+from anthill.evidence.read_reuse import observation_fresh
 from anthill.host.epochs import current_epochs
 from anthill.host.history import delivery_receipt, material_delivered
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.network.capture import capture_within_projection
-from anthill.network.raw_outputs import RawOutputError
-from anthill.network.read_reuse import observation_fresh
 
 
 def search_locator_current(tx, case_id, result):
@@ -53,7 +53,7 @@ def authorized_stdout(case, observation) -> bool:
         and observation.case_id == case.case_id
         and observation.usable_stdout
         and authorize_observation(case.task, observation)
-        and capture_within_projection(observation)
+        and capture_matches_request(observation)
     )
 
 

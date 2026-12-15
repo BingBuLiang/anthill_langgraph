@@ -20,7 +20,6 @@ from anthill.host.history import (
     CANCEL_EVENTS,
     HANDOFF_ATTEMPTS,
     SCOPING,
-    STRUCTURED_READ_EVENTS,
     TOPOLOGY_WRITE_EVENTS,
     confirm_delivery,
     delivered_messages,
@@ -50,7 +49,7 @@ def _recovery_progress(event):
         return True
     if event["name"] in OBSERVATION_READ_ACTIONS and result.get("reused"):
         return False
-    if event["name"] in STRUCTURED_READ_EVENTS | {"read_cli"} and (
+    if event["name"] in {"read_cli"} and (
         result.get("error_code") or result.get("cli_status") not in {None, "OUTPUT_PRESENT"}
     ):
         return False

@@ -12,14 +12,14 @@ from anthill.contracts.errors import ContractViolation
 from anthill.host.budget import BudgetLedger
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.adapters.fake import FakeReadGateway
-from anthill.network.cli_policy import DEFAULT_CLI_SAFETY_POLICY
-from anthill.network.frr import READ_LLDP_NEIGHBORS
+from anthill.network.cli_policy import FRR_READ_POLICY
+
 from anthill.network.gateway import GatekeepingReadGateway
 
 SCOPE = "diagnosis.scoping"
 DEVICE = "EXAMPLE"
-READ = ("read_network_state", {
-    "device": DEVICE, "operation": READ_LLDP_NEIGHBORS,
+READ = ("read_cli", {
+    "device": DEVICE, "command": "show version",
     "purpose": "Inspect the local fixture.",
     "refresh_reason": "Measure each independent charge.",
 })
@@ -28,17 +28,12 @@ READ = ("read_network_state", {
 class ReadEnvironment(OfflineEnvironment):
     def __init__(self):
         self.backend = FakeReadGateway({
-            (DEVICE, READ_LLDP_NEIGHBORS): {
-                "device": DEVICE, "completeness": "COMPLETE", "adjacencies": [{
-                    "local_device": DEVICE, "local_interface": "first",
-                    "remote_device": "PAPER", "remote_interface": "second",
-                }],
-            },
+            (DEVICE, "show version"): {"stdout":"version 1"},
         })
 
     def gateway(self, **kwargs):
         return GatekeepingReadGateway(
-            self.backend, cli_policy=DEFAULT_CLI_SAFETY_POLICY, device_platforms={DEVICE: "frr"},
+            self.backend, cli_policy=FRR_READ_POLICY, device_platforms={DEVICE: "frr"},
             **kwargs,
         )
 
@@ -97,7 +92,7 @@ async def test_nested_resources_conserve_case_reads_and_accesses(
         assert len(observations) == expected
         assert all(rows[row.initiator]["capability"] == SCOPE for row in observations)
         events = tx.diagnosis_events(CASE)
-        actions = [e for e in events if e["kind"] == "action" and e["name"] == "read_network_state"]
+        actions = [e for e in events if e["kind"] == "action" and e["name"] == "read_cli"]
         assert [a["outcome"] for a in actions] == (
             ["EXECUTED"] * expected + ["REJECTED"] * (2 - expected)
         )
@@ -158,7 +153,7 @@ def test_case_budget_hold_and_idempotent_settlement_survive_reopen(tmp_path, cas
     store = SQLiteDomainStore(path)
     frozen = CaseRecord(case_id=CASE, task=TaskContract(
         question="Check the local record.", goal=DiagnosisGoal.single_symptom("Entry missing."),
-        readable_devices=frozenset({DEVICE}), allowed_operations=frozenset({READ_LLDP_NEIGHBORS}),
+        readable_devices=frozenset({DEVICE}), allowed_operations=frozenset({"READ_CLI"}),
     ))
     read, missing = Budget.NETWORK_READ, Budget.EVIDENCE_ACCESS
     operation = "real-operation"

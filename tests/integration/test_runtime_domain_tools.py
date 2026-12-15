@@ -21,8 +21,9 @@ from anthill.infrastructure.agent_backends.structured_openai import OpenAIStruct
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.adapters.fake import FakeReadGateway
-from anthill.network.capabilities import frr_capabilities
-from anthill.network.frr import READ_LLDP_NEIGHBORS
+
+
+from functools import partial
 from anthill.network.gateway import GatekeepingReadGateway
 
 ROOT = "diagnosis.general"
@@ -39,7 +40,7 @@ async def test_structured_read_without_raw_output_registers_only_observation(mon
             goal=DiagnosisGoal.single_symptom("Missing entry."),
             readable_devices=frozenset({"EXAMPLE"}),
             denied_read_devices=frozenset({"PRIVATE"}),
-            allowed_operations=frozenset({READ_LLDP_NEIGHBORS}),
+            allowed_operations=frozenset({"READ_CLI"}),
             scope_seeds=("EXAMPLE",),
         ),
     )
@@ -47,26 +48,18 @@ async def test_structured_read_without_raw_output_registers_only_observation(mon
         tx.create(case)
         tx.record(CASE, kind="initialized", **epochs.model_dump())
 
-    fake = FakeReadGateway({
-        ("EXAMPLE", READ_LLDP_NEIGHBORS): {
-            "device": "EXAMPLE", "completeness": "COMPLETE", **epochs.model_dump(),
-            "adjacencies": [{
-                "local_device": "EXAMPLE", "local_interface": "first",
-                "remote_device": "PAPER", "remote_interface": "second",
-            }],
-        },
-    })
+    from anthill.network.cli_policy import FRR_READ_POLICY
+    fake = FakeReadGateway({("EXAMPLE", "show version"): epochs.model_dump()})
     roles = AgentRoleRegistry.from_package()
-    capabilities = frr_capabilities()
 
     def gateway(current, observations, actor):
         return GatekeepingReadGateway(
-            fake, case=current, capabilities=capabilities, observations=observations,
-            permissions=ReadPermissionPolicy.for_task(current.task), initiator=actor,
+            fake, case_id=current.case_id, cli_policy=FRR_READ_POLICY, device_platforms={"EXAMPLE":"frr"},  observations=observations,
+            authorize=partial((ReadPermissionPolicy.for_task(current.task)).check, current.task), initiator=actor,
         )
 
     hooks = runtime_hooks(
-        roles=roles, read_gateway=gateway, capabilities=capabilities, epochs=epochs, store=store,
+        roles=roles, read_gateway=gateway,  epochs=epochs, store=store,
     )
     evidence_wire = []
     calls = 0
@@ -78,7 +71,7 @@ async def test_structured_read_without_raw_output_registers_only_observation(mon
         ctx = json.loads(sdk["messages"][-1]["content"])
         if calls == 1:
             commands = [
-                ("read_network_state", {"device": device, "operation": READ_LLDP_NEIGHBORS,
+                ("read_cli", {"device": device, "command": "show version",
                                   "purpose": "Review the fixture."})
                 for device in ("PRIVATE", "EXAMPLE")
             ]
@@ -114,7 +107,7 @@ async def test_structured_read_without_raw_output_registers_only_observation(mon
         assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1
         events = tx.diagnosis_events(CASE)
         reads = [event for event in events if event["kind"] == "action"
-                 and event["name"] == "read_network_state"]
+                 and event["name"] == "read_cli"]
         assert [event["outcome"] for event in reads] == ["REJECTED", "EXECUTED"]
         assert reads[0]["reason_code"] == "POLICY_DENIED"
         assert reads[1]["result"]["observation_id"] == observation.observation_id
@@ -151,7 +144,7 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
             question="Review the sample text.",
             goal=DiagnosisGoal.single_symptom("Missing sample."),
             readable_devices=frozenset({"EXAMPLE"}),
-            allowed_operations=frozenset({"READ_DEVICE_CONFIG"}),
+            allowed_operations=frozenset({"READ_CLI"}),
             allowed_config_sections=frozenset({"bgp"}),
         ),
     )
@@ -160,13 +153,13 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
     digest = bundle.put(data)
     obs_request = ReadRequest(
         case_id=CASE, device="EXAMPLE", request_id="example-read",
-        operation="READ_DEVICE_CONFIG", args={"section": "bgp"},
+        command="show running-config bgpd",
     )
     observation = ObservationRecord(
         case_id=CASE, request_id=obs_request.request_id, observation_id="O1",
-        device=obs_request.device, operation=obs_request.operation, request=obs_request,
+        device=obs_request.device, operation="READ_CLI", request=obs_request,
         collected_at=datetime.now(UTC), status="SUCCEEDED", raw_archive_status="AVAILABLE",
-        payload={"command": "show running-config bgp", "config_epoch": "cfg", "state_epoch": "state"},
+        payload={"executed_command": obs_request.command, "config_epoch": "cfg", "state_epoch": "state"},
         raw_output_refs=(RawOutputRef(
             stream="stdout", digest=digest, capture_complete=True, captured_bytes=len(data),
         ),),
@@ -177,7 +170,7 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
         tx.record(CASE, kind="runtime_epochs", config_epoch="cfg", state_epoch="state")
     roles = AgentRoleRegistry.from_package()
     hooks = runtime_hooks(
-        roles=roles, read_gateway=None, capabilities=frr_capabilities(),
+        roles=roles, read_gateway=None,
         epochs=ContextEpochs(config_epoch="cfg", state_epoch="state"), store=store, allow_model_raw_output=allow_raw,
     )
     wires = []

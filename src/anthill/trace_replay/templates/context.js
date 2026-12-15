@@ -79,7 +79,7 @@ function projectionDetails(ctx,data){
   return '<h3>原文在输入中的出现情况</h3><div class="ctx-numbers">'+
     metric('当前窗口条目',evidence.length)+metric('此前同范围同文本',repeated.length)+
     metric('上次有、本次未见',previous?gone.length:'—')+metric('可识别配置 ≈ Token',fmt(estimate(size)))+'</div>'+
-    empty('配置按输入内的配置读取命令或 READ_DEVICE_CONFIG 标识，其他原文不强行归为运行状态。历史重复按观测、流、字节范围及文本核对，跨轮重投与同一请求重复分开。')+
+    empty('配置按输入内的配置读取命令识别，其他原文不强行归为运行状态。历史重复按观测、流、字节范围及文本核对，跨轮重投与同一请求重复分开。')+
     evidence.map(({row,part,command,matches,copies})=>'<div class="card"><b>'+esc([row.device,command].filter(Boolean).join(' · ')||row.observation_id)+'</b> · ≈ '+fmt(estimate(part.size))+' · '+percent(part.size,data.total)+
       '<p><code>'+esc(row.observation_id)+' ['+esc(row.start_byte)+', '+esc(row.end_byte)+')</code></p>'+
       esc(row.projection_source||part.path)+' · 本次 '+copies+' 份 · 历史 '+matches.length+' 次 '+matches.map(([e])=>jump(e.step)).join('')+fold('实际窗口',row)+'</div>').join('')+
@@ -240,7 +240,7 @@ function trend(ctx){
 }
 function isConfig(row,projection){
   const command=row.command||projection.observation_summary?.find(o=>o.observation_id===row.observation_id)?.command||''
-  return /current-configuration|running-config|show configuration/i.test(command)||row.operation==='READ_DEVICE_CONFIG'
+  return /current-configuration|running-config|show configuration/i.test(command)
 }
 
 // Display source-to-target links without borrowing labels from the other view.

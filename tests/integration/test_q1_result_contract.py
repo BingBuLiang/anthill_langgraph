@@ -275,7 +275,7 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
     with store.transaction(write=False) as tx:
         epochs = current_epochs(tx, case)
         initial_results = sum(e["kind"] == "result_proposed" for e in tx.diagnosis_events(case))
-    hooks = runtime_hooks(roles=roles, read_gateway=None, capabilities=None, epochs=epochs,
+    hooks = runtime_hooks(roles=roles, read_gateway=None,  epochs=epochs,
                           allow_model_raw_output=True, store=store)
 
     async def act(turn, name, arguments):
@@ -388,7 +388,7 @@ async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
             (dumps(proposal), result_ref),
         )
         assert result.rowcount == 1
-    hooks = runtime_hooks(roles=roles, read_gateway=None, capabilities=None, epochs=epochs,
+    hooks = runtime_hooks(roles=roles, read_gateway=None,  epochs=epochs,
                           allow_model_raw_output=True, store=store)
 
     invalid = loads(first[1])
@@ -469,7 +469,7 @@ async def test_q37_undelivered_basis_rejected_before_result_save(tmp_path, monke
     def archive_gateway(*_):
         return SimpleNamespace(replay_commands=lambda *args, **kwargs: ())
 
-    hooks = runtime_hooks(roles=roles, read_gateway=archive_gateway, capabilities=None, epochs=epochs,
+    hooks = runtime_hooks(roles=roles, read_gateway=archive_gateway,  epochs=epochs,
                           allow_model_raw_output=True, store=store)
     rejected = await _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch,
                                     "q37-proposal", {"tool_calls": [call]})

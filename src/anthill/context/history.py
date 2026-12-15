@@ -14,7 +14,6 @@ from anthill.evidence.tools import (
 from anthill.host.evidence_access import inspection_visible, search_locator_current
 from anthill.host.history import (
     COGNITION_WRITE_EVENTS,
-    STRUCTURED_READ_EVENTS,
     material_delivered,
     read,
     source_only_refs,
@@ -111,7 +110,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     value = {"status": "HISTORICAL_OUTCOME_UNAVAILABLE"}
                 else:
                     key = entry["turn"], ordinal
-                    raw = event["name"] in OBSERVATION_READ_ACTIONS | STRUCTURED_READ_EVENTS | {"read_cli"}
+                    raw = event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}
                     result = event.get("result")
                     historical = raw and key not in latest and isinstance(result, dict) and "text" in result
                     safe = _feedback_current(event, material, tx, case_id, structure, actor, allow_text)
@@ -170,7 +169,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     continue  # Its historical command catalog is no longer authorized.
                 if _feedback_current(row, material, tx, case_id, structure, actor, allow_text):
                     feedback.append(_project_feedback(row))
-                elif row["name"] in OBSERVATION_READ_ACTIONS | STRUCTURED_READ_EVENTS | {"read_cli"}:
+                elif row["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}:
                     feedback.append({**row, "result": {"status": "ARCHIVE_SOURCE_UNAVAILABLE",
                         "guidance": "The previous result cannot be safely delivered; obtain current evidence."}})
         for event in feedback:
@@ -237,7 +236,7 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
                         return False
     if event["name"] in OBSERVATION_SEARCH_ACTIONS:
         return search_locator_current(tx, case_id, result)
-    if event["name"] in OBSERVATION_READ_ACTIONS | STRUCTURED_READ_EVENTS | {"read_cli"} and "text" in result:
+    if event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"} and "text" in result:
         return verified_restore(tx, case_id, result, material) is not None
     if pin := result.get("material_ref"):
         return material(tx, case_id, pin) == pin
@@ -304,7 +303,7 @@ def _project_feedback(event):
     if not isinstance(result, dict):
         return event
     hidden = {"blob_digest", "archive_revision", "adapter_calls", "usage_uncertain"}
-    if event["name"] in STRUCTURED_READ_EVENTS | {"read_cli"}:
+    if event["name"] in {"read_cli"}:
         hidden.add("request")
     value = {
         key: item for key, item in result.items()

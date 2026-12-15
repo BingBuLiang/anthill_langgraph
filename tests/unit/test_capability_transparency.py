@@ -1,47 +1,14 @@
-r"""能力透明投影（P0-3）测试。
-
-固定“模型可表达 / 适配器可读 / 策略允许 / 案例已观察到”四个相互独立的面，
-避免把“模型能表达”读成“已观察到”：
-
-- 模型能表达 VRRP 关系 ≠ 适配器能采集 VRRP（注册表没有 VRRP 操作）；
-- 适配器可读 ≠ 策略允许（registered-but-denied 应从 policy_allowed 掉出）；
-- 策略允许 ≠ 案例已观察到；
-- 未注册 / 被拒操作的读取在网关层显式得到 `UNSUPPORTED` / `PERMISSION_DENIED`，
-  不会回落成本例观测里的“空”。
-"""
-
-from __future__ import annotations
-
-
-import pytest
-
-from anthill.host.budget import BudgetLedger
+from anthill.case.records import DiagnosisGoal, TaskContract
 from anthill.entrypoints.presentation import render_task_initialization
-from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.network.object_ref import ObjectRef
-from anthill.host.epochs import ContextEpochs
-from anthill.host.resources import BudgetResource
-from anthill.network.read_types import ObjectType
 from anthill.host.scopes import InvestigationScope
-from anthill.network.capabilities import (
-    READ_BGP_PEER_STATUS,
-    READ_BGP_ROUTE,
-    BgpPeerStatusCapability,
-    BgpRouteCapability,
-    CapabilityRegistry,
-)
 from anthill.topology.pool import TopologyPool
 
 _CASE = "case:transparency"
-_EPOCHS = ContextEpochs(config_epoch="config:2", state_epoch="state:2")
-
-
-def _device(name: str) -> ObjectRef:
-    return ObjectRef(object_type=ObjectType.DEVICE, identity={"device": name})
 
 
 def _peer_graph(ref):
-    from anthill.topology.pool import UpsertNode, AddEdge
+    from anthill.topology.pool import AddEdge, UpsertNode
+
     graph = TopologyPool(case_id=_CASE)
     basis = dict(basis="observed", sources=[ref])
     for key in ("CE", "CE/192.0.2.2"):
@@ -50,73 +17,17 @@ def _peer_graph(ref):
     return graph
 
 
-@pytest.fixture
-def transparency_materials():
-    view = _peer_graph("E1")
-    case = CaseRecord(
-        case_id=_CASE,
-        task=TaskContract(
-            question="Check CE's BGP neighbors",
-            goal=DiagnosisGoal.single_symptom("BGP adjacency lost", object_hints=("CE",)),
-            readable_devices=frozenset({"CE", "ISP"}),
-            # 事件：allowed 含一个未注册操作 VRRP_READ；denied 含一个已注册操作
-            # PEER_STATUS。两者不相交（契约不变量）。
-            allowed_operations=frozenset({READ_BGP_ROUTE, "VRRP_READ"}),
-            denied_operations=frozenset({READ_BGP_PEER_STATUS}),
-        ),
+def test_only_observed_relations_are_presented():
+    task = TaskContract(
+        question="Check neighbors",
+        goal=DiagnosisGoal.single_symptom("Adjacency lost"),
+        readable_devices={"CE"},
+        allowed_operations={"READ_CLI"},
     )
     scope = InvestigationScope(
-        scope_id="scope:transparency",
-        case_id=_CASE,
-        revision=1,
-        observation_targets=frozenset({"CE"}),
+        scope_id="scope", case_id=_CASE, revision=1, observation_targets={"CE"}
     )
-    budget = BudgetLedger({BudgetResource.NETWORK_READ: 3})
-    capabilities = CapabilityRegistry(
-        [
-            BgpPeerStatusCapability(parser_version="frr/test", semantic_model_version="frr/test"),
-            BgpRouteCapability(parser_version="frr/test", semantic_model_version="frr/test"),
-        ]
-    )
-    return dict(
-        case=case,
-        scope=scope,
-        network_view=view, relation_projection=view,
-
-        capabilities=capabilities,
-        budget=budget,
-        budget_stage="INITIALIZATION",
-        epochs=_EPOCHS,
-    )
-
-
-def test_initialization_render_shows_faces_and_does_not_claim_vrrp_observed(
-    transparency_materials,
-) -> None:
-    task = transparency_materials["case"].task
-    scope = transparency_materials["scope"]
-    capabilities = transparency_materials["capabilities"]
-    rendered = render_task_initialization(
-        task=task,
-        scope=scope,
-        network_context=transparency_materials["network_view"],
-        capabilities=capabilities,
-    )
-    assert "capability transparency:" in rendered
-    assert "model-expressible relation-types:" not in rendered
-    assert "adapter-can-read operations:" in rendered
-    assert "policy-allowed operations:" in rendered
-    assert "READ_BGP_ROUTE" in rendered
-    observed_line = next(
-        line for line in rendered.splitlines() if "observed relation-types:" in line
-    )
-    assert "peer" in observed_line
-    assert "VRRP" not in observed_line
-    assert "adapter-readable ≠ policy-allowed ≠ case-observed" in rendered
-
-
-def test_render_without_registry_states_capabilities_missing(transparency_materials) -> None:
-    task = transparency_materials["case"].task
-    scope = transparency_materials["scope"]
-    rendered = render_task_initialization(task=task, scope=scope)
-    assert "capability transparency: (capabilities not provided)" in rendered
+    rendered = render_task_initialization(task=task, scope=scope, network_context=_peer_graph("E1"))
+    observed = next(line for line in rendered.splitlines() if "observed relation-types:" in line)
+    assert "peer" in observed and "VRRP" not in observed
+    assert "observed relation-types:" not in render_task_initialization(task=task, scope=scope)

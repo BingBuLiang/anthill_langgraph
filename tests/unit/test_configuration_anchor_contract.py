@@ -10,14 +10,14 @@ from pydantic import ValidationError
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.decision import TERMINAL_PROPOSAL
 from anthill.case.result_contract import FaultLocation
-from anthill.network.capture import configuration_capture_complete
+from anthill.evidence.capture import configuration_capture_complete
 from anthill.evidence.coverage import complete_configuration_coverage
 from anthill.host.epochs import ContextEpochs
 from anthill.evidence.pool import EvidenceSpan
 from anthill.evidence.observations import RawOutputRef
 from anthill.evidence.observations import ObservationStatus
 from anthill.host.executor import runtime_hooks
-from anthill.network.capabilities import frr_capabilities
+
 from anthill.reasoning.result_proposals import SaveDiagnosis
 
 MISSING = {"fault_kind": "MISSING", "object": "设备缺少所需策略", "references": ["E1"]}
@@ -48,7 +48,7 @@ MISSING = {"fault_kind": "MISSING", "object": "设备缺少所需策略", "refer
 def test_native_location_schema_only_exposes_generic_fields(change, accepted):
     jsonschema = pytest.importorskip("jsonschema")
     tool = runtime_hooks(
-        roles=AgentRoleRegistry.from_package(), read_gateway=None, capabilities=frr_capabilities(),
+        roles=AgentRoleRegistry.from_package(), read_gateway=None,
         epochs=ContextEpochs(),
     )["tools"]["save_diagnosis"][0]["function"]
     schema = tool["parameters"]
@@ -88,6 +88,9 @@ def test_location_object_must_not_be_blank():
         (b"<edge>display current-configuration\n#\nsysname edge\n#\nreturn\n<edge>", b"return", True),
         (b"<edge>display current-configuration\n#\nsysname edge\n#\n<edge>", b"return", False),
         (b"#\nreturn\n", b"return", False),
+        (b"edge# show running-config\nend\n", b"end", False),
+        (b"% Invalid input detected\nend\n", b"end", False),
+        (b"display current-configuration\nreturn\n", b"return", False),
         (b'interface eth0\n description "<redacted>"\n!\nend\n', b"end", False),
         (b"interface eth0\n ---- More ----\n!\nend\n", b"end", False),
         (b"vlan 10\nend\nvlan 20\nend\n", b"end", False),
@@ -108,7 +111,7 @@ def test_complete_range_verifies_a_single_observation_and_never_reads_an_ineligi
     data = b"vlan 10\nend\n"
     digest = sha256(data).hexdigest()
     request = SimpleNamespace(
-        operation="READ_DEVICE_CONFIG", args={"section": "bgp" if defect == "restricted-view" else "all"},
+        command="show running-config bgpd" if defect == "restricted-view" else "show running-config",
     )
     raw = RawOutputRef(
         stream="stdout", digest=digest, captured_bytes=len(data),
@@ -117,8 +120,8 @@ def test_complete_range_verifies_a_single_observation_and_never_reads_an_ineligi
     )
     source = SimpleNamespace(
         observation_id="O1", request=request, matches_request=lambda req: req is request,
-        operation="READ_DEVICE_CONFIG", payload={
-            "command": "show running-config bgp" if defect == "restricted-view" else "show running-config",
+        operation="READ_CLI", payload={
+            "executed_command":request.command, "source":"CTBENCH_STATIC_REPLAY",
             "config_epoch": "old" if defect == "stale" else "now",
         },
         status=ObservationStatus.FAILED if defect == "failure" else ObservationStatus.SUCCEEDED,

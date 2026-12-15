@@ -35,7 +35,7 @@ async def test_access_rejection_precedes_capture_read(tmp_path, name, why):
     if why != "missing":
         record(stderr=b"private diagnostic", device="OTHER" if why == "denied_device" else "CE",
                epoch="wrong" if why == "epoch" else "cfg", committed=why != "uncommitted",
-               command="show running-config" if why == "scope" else "show running-config bgp")
+               command="show running-config" if why == "scope" else "show running-config bgpd")
     if why == "invalidated":
         with store.transaction() as tx:
             tx.record(CASE, kind="runtime_epochs", config_epoch="new", state_epoch="state")
@@ -78,7 +78,7 @@ async def test_detached_result_must_still_match_at_commit(tmp_path, name, change
             [blob] = tmp_path.rglob(row.raw_output_refs[0].digest)
             blob.write_bytes(b"x" * blob.stat().st_size)
         else:
-            field = "state_epoch" if change == "epoch" else "command"
+            field = "state_epoch" if change == "epoch" else "executed_command"
             replace_observation(store, row.model_copy(update={"payload": {**row.payload, field: "changed"}}))
 
     args = {"query": "not-found"} if name == "search_observations" else {}

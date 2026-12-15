@@ -8,12 +8,12 @@ from anthill.case.decision_basis import bind_decision_basis, bind_source
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.references import ReferenceIssue
 from anthill.evidence.anchors import capture_for, verify_slice
+from anthill.evidence.capture import is_configuration_source
 from anthill.evidence.coverage import complete_configuration_coverage
+from anthill.evidence.read_reuse import observation_fresh
 from anthill.host.epochs import current_epochs
 from anthill.host.evidence_access import authorized_stdout
 from anthill.host.history import delivery_receipt, material_delivered
-from anthill.network.capture import is_configuration_source
-from anthill.network.read_reuse import observation_fresh
 
 
 def evidence_source(tx, case_id, ref, *, epochs=None, verify_archive=True, read_capture=None):

@@ -6,7 +6,7 @@ from test_runtime_evaluation import CASE, WAIT, diagnose
 
 from anthill.host.resources import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.capabilities import CapabilityRegistry
+
 
 
 async def test_scp_keeps_authorized_capture_without_recharging_and_drops_revocation(
@@ -42,7 +42,7 @@ async def test_scp_keeps_authorized_capture_without_recharging_and_drops_revocat
 
     await diagnose(
         store, monkeypatch, respond, environment=replay.environment(), host_policy=READ_POLICY,
-        capabilities=CapabilityRegistry(()), allow_model_raw_output=True,
+         allow_model_raw_output=True,
     )
     assert len(turns) >= 5 and replay.reads == 1
     with store.transaction(write=False) as tx:

@@ -59,9 +59,7 @@ def submit_hypothesis(tx, reference, version, text, rationale="The record explai
 def authority(tmp_path, request):
     store = SQLiteDomainStore(tmp_path / "case.db")
     variant = getattr(request, "param", None)
-    operations = {"READ_STATUS"}
-    if variant == "archived-config":
-        operations.add(READ_CLI)
+    operations = {READ_CLI}
     task = TaskContract(
         question="Check the record.",
         goal=variant if isinstance(variant, DiagnosisGoal) else DiagnosisGoal.single_symptom("Missing entry."),
@@ -70,13 +68,13 @@ def authority(tmp_path, request):
     )
     new = CaseRecord(case_id=CASE, task=task)
     now = datetime.now(UTC)
-    read = ReadRequest(request_id="read", case_id=CASE, device="EXAMPLE", operation="READ_STATUS")
+    read = ReadRequest(request_id="read", case_id=CASE, device="EXAMPLE", command="show version")
     source = ObservationRecord(
         observation_id="O1",
         request_id="read",
         case_id=CASE,
         device="EXAMPLE",
-        operation="READ_STATUS",
+        operation=READ_CLI,
         status="SUCCEEDED",
         request=read,
         collected_at=now,
@@ -86,7 +84,7 @@ def authority(tmp_path, request):
     raw = RawOutputRef(stream="stdout",digest=store.raw_outputs(CASE).put(data),
                         captured_bytes=len(data),capture_complete=True)
     source = source.model_copy(update={"raw_archive_status":"AVAILABLE","raw_output_refs":(raw,),
-                               "payload":{"state_epoch":"state","config_epoch":EPOCH}})
+                               "payload":{"executed_command":read.command,"state_epoch":"state","config_epoch":EPOCH}})
     with store.transaction() as tx:
         tx.create(new)
         tx.record(CASE, kind="initialized", state_epoch="state", config_epoch=EPOCH)
@@ -521,8 +519,7 @@ def test_t39_config_locations_freeze_only_valid_sources(authority, mode, error):
     raw = RawOutputRef(stream="stdout", digest=digest, captured_bytes=len(data), capture_complete=True)
     command = "show running-config"
     request = ReadRequest(
-        request_id="config", case_id=CASE, device="EXAMPLE", operation=READ_CLI,
-        args={"command": command},
+        request_id="config", case_id=CASE, device="EXAMPLE", command=command,
     )
     source = ObservationRecord(
         observation_id="O2", request_id="config", case_id=CASE, device="EXAMPLE",
@@ -1040,7 +1037,7 @@ def test_only_matching_request_without_visible_target_is_not_evaluable(authority
 def test_authorized_request_preview_cannot_substitute_for_delivery(authority, status):
     store, _ = authority
     hooks = runtime_hooks(
-        roles=AgentRoleRegistry.from_package(), read_gateway=None, capabilities=None,
+        roles=AgentRoleRegistry.from_package(), read_gateway=None,
         epochs=ContextEpochs(config_epoch=EPOCH), store=store,
     )
     with store.transaction() as tx:

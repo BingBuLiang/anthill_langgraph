@@ -4,10 +4,10 @@ from functools import cache
 from hashlib import sha256
 
 from anthill.contracts.errors import DomainError
+from anthill.evidence.raw_outputs import MAX_CAPTURE_BYTES, MAX_WINDOW_BYTES, RawOutputError
 from anthill.host.decision_sources import evidence_source
 from anthill.host.exceptions import BudgetExceeded
 from anthill.host.resources import BudgetResource
-from anthill.network.raw_outputs import MAX_CAPTURE_BYTES, MAX_WINDOW_BYTES, RawOutputError
 from anthill.topology.query import select_topology
 
 

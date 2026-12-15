@@ -3,14 +3,19 @@
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from time import time
+from typing import Annotated
 from uuid import uuid4
 
-from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
+from pydantic import Field
+
+from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.evidence.anchors import substantive_text, verified_restore
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import InMemoryObservationStore, ObservationRecord
 from anthill.evidence.pool import register_span
+from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
+from anthill.evidence.read_reuse import reusable_observation
 from anthill.evidence.tools import OBSERVATION_READ_ACTIONS
 from anthill.host.budget import reservation_key
 from anthill.host.epochs import current_epochs
@@ -26,17 +31,27 @@ from anthill.host.history import (
     require_current_basis,
 )
 from anthill.host.native_tools import tool_failure
-from anthill.host.permissions import ReadPermissionPolicy
 from anthill.host.report_authority import (
     VERIFIER,
     assigned_targets,
 )
 from anthill.host.resources import BudgetResource
-from anthill.network.raw_outputs import MAX_WINDOW_BYTES
-from anthill.network.read_reuse import reusable_observation
-from anthill.network.reads import READ_CLI
-from anthill.network.tools import CliReadProposal, DiagnosisReadProposal, admit_read, read_feedback
+from anthill.network.errors import CliCommandDenied
+from anthill.network.reads import ReadRequest
+from anthill.network.tools import CliReadProposal, read_feedback
 from anthill.reasoning.graph import EpistemicState
+from anthill.reasoning.records import Text
+
+_HypothesisRefs = Annotated[
+    tuple[Text, ...],
+    Field(max_length=4, description="Current delivered hyp: references. For verification use assigned versions only."),
+]
+
+
+class AttributedRead(CliReadProposal):
+    """Read authorized CLI output. Failed or incomplete output cannot establish absence."""
+
+    hypothesis_refs: _HypothesisRefs = ()
 
 
 def bind_read_hypotheses(
@@ -110,15 +125,15 @@ def _associate(tx, case_id, actor, proposal, capability, binding):
     return attribute
 
 
-def prepare_read(tx, case_id, actor, proposal: CliReadProposal | DiagnosisReadProposal, *,
-                 read_gateway, read_access, resolve, read_seconds, epochs, reserve, deliver_stdout):
+def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
+                 read_gateway, read_access, read_seconds, epochs, reserve, deliver_stdout):
     """Return the external operation and its transactional completion callback."""
     require_current_basis(tx, case_id, actor, topology=False)
     case = tx.get(case_id)
     request_id = f"read:{uuid4().hex}"
     observations = InMemoryObservationStore()
     gateway = read_gateway(case, observations, actor)
-    operations, _, refresh = read_access(tx, case_id, actor, gateway=gateway)
+    _, refresh = read_access(tx, case_id, actor, gateway=gateway)
     capability = tx.instances(case_id)[actor]["capability"]
     if not refresh and "refresh_reason" in proposal.model_fields_set:
         raise tool_failure("UNSUPPORTED_FIELD", "refresh_reason",
@@ -128,12 +143,18 @@ def prepare_read(tx, case_id, actor, proposal: CliReadProposal | DiagnosisReadPr
                            "Scoping reads describe the network; omit hypothesis_refs.")
     requests = delivered_requests(tx, case_id, actor) & tx.relations(case_id).keys()
     binding = next(iter(requests)) if len(requests) == 1 else None
-    request = admit_read(
-        case, request_id, proposal, binding=binding, gateway=gateway, operations=operations,
-        check=ReadPermissionPolicy.for_task(case.task).check, tool_failure=tool_failure,
-    )
-    if any(not resolve(tx, case_id, actor, ref) for ref in getattr(proposal, "evidence_refs", ())):
-        raise PermissionDenied("EVIDENCE_UNAVAILABLE")
+    try:
+        request, _ = gateway.admit_cli_request(ReadRequest(
+            case_id=case_id, request_id=request_id, device=proposal.device,
+            command=proposal.command, task_ref=binding,
+        ))
+    except CliCommandDenied as exc:
+        if exc.code == "COMMAND_FAMILY_DENIED":
+            exc.allowed_commands = gateway.replay_commands(
+                proposal.device, case_id=case_id,
+                authorized=case.task.can_read(proposal.device), permits=None,
+            ) or ()
+        raise
     attribute = _associate(tx, case_id, actor, proposal, capability, binding)
     seconds = max(0, tx.execution(case_id)[1]["deadline"] - time())
     if read_seconds is not None:
@@ -215,8 +236,6 @@ def deliver_stdout(
     material,
 ) -> dict:
     """Publish an authorized first stdout window using the existing span contract."""
-    if observation.operation != READ_CLI and not observation.raw_output_refs:
-        return result
     if cli_status := observation.payload.get("cli_status"):
         result = {**result, "cli_status": cli_status}
     if not allow_model_raw_output or store is None:

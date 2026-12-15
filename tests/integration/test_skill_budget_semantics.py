@@ -6,7 +6,7 @@ from test_runtime_evaluation import CASE, WAIT, diagnose, feedback_from_wire
 
 from anthill.host.resources import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.capabilities import CapabilityRegistry
+
 
 SKILL = ("load_skill", {"skill_id": "diagnostic.ospf"})
 
@@ -42,7 +42,7 @@ async def test_optional_skill_and_physical_reads_have_separate_budget(tmp_path, 
         submitted=submitted,
         environment=replay.environment(),
         host_policy=READ_POLICY,
-        capabilities=CapabilityRegistry(()),
+
         quotas={BudgetResource.NETWORK_READ: 6},
     )
     assert replay.reads == 1

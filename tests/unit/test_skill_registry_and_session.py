@@ -13,7 +13,7 @@ from anthill.knowledge.skills import (
     SkillRegistry,
     evaluate_applicability,
 )
-from anthill.network.cli_policy import DEFAULT_CLI_SAFETY_POLICY, FRR_PLATFORM
+from anthill.network.cli_policy import FRR_READ_POLICY, FRR_PLATFORM
 
 
 def _write_skill(
@@ -43,7 +43,7 @@ def _write_skill(
         f"  os_family: {os_family}\n"
         + (f"  os_versions:\n{ver_lines}\n" if ver_lines else "  os_versions: []\n")
         + "topics:\n  - ospf\n"
-        + "related_capabilities:\n  - READ_BGP_ROUTE\n  - NON_EXISTENT_CAP\n"
+        + "related_capabilities:\n  - READ_CLI\n  - NON_EXISTENT_CAP\n"
         + (f"references:\n{ref_lines}\n" if ref_lines else "references: []\n")
         + "---\n\n"
         + body
@@ -159,7 +159,7 @@ def test_loading_security_traversal_symlink_oversize_and_undeclared_ref(tmp_path
 
 def test_skill_instructions_cannot_expand_cli_policy() -> None:
     # Even if a skill contains imperative text, CommandSafetyPolicy remains unchanged
-    dec = DEFAULT_CLI_SAFETY_POLICY.admit(platform=FRR_PLATFORM, command="configure terminal")
+    dec = FRR_READ_POLICY.admit(platform=FRR_PLATFORM, command="configure terminal")
     assert dec.admitted is False
 
 

@@ -1,0 +1,208 @@
+Anthill Network 整改与离线验收
+2026-12-16
+
+结论
+====
+生产读取已统一到 CLI。Network 剩 10 个 Python 文件（含两个包入口）。
+专项 370 项通过。全仓回归仍有 27 个基线失败，不能声称全仓验收通过。
+没有运行真实 Provider、付费实验或真实设备访问。真实请求与费用均为 0。
+
+1  基线与边界
+============
+提交 f7f00ef2bd053d80b560bd4ffa1ed67aa50616ce
+本地回退分支 codex/network-base-anthill-net.A3MScA 指向上述提交。
+初始 git status、已跟踪差异、未跟踪文件分别保存在
+/tmp/anthill-net.A3MScA/{status,pre.patch,untracked.tgz}。临时目录可能被系统清理。
+初始变动包括环境样例、忽略规则、AGENTS、README、run、历史文档、HTML 与归档。
+初始 src、scripts 和 tests 的受控文件均无差异。未改写原有实验库、tar、历史资料或用户改动。
+分支只保存 Git 提交，不能靠切换分支恢复未提交文件。没有提交或推送本轮修改。
+
+Batch 1  盘点生产入口、动态工具注册、命令目录、脚本、历史测试和部署版本。
+Batch 2  复用已有 CLI、安全策略及 CTBench 传输，切换 Host、Case、Adapter 和探测入口。
+Batch 3  删除结构化读取、协议 Schema、编译、投影、自动入图及其工具、展示和测试消费者。
+Batch 4  Evidence 统一持有原文和完整性，Gateway 统一持有执行账本，Host 持有权限和认知关联。
+Batch 5  迁移负例与离线夹具，检查目录、静态依赖、入口和全仓测试。
+各批按相同工作区连续实施，未为中间状态创建兼容实现或独立发布版本。
+
+2  规模与核算
+============
+按 Git HEAD 与最终工作区的 Python 物理行计数，包括注释和空行。
+统计使用临时 Git index 纳入新增文件，按 git diff --cached --no-renames --numstat 计算。
+仓库生产口径为 src 和 scripts，不把历史快照、用户本地归档、第三方依赖或测试算入生产。
+子包是 src 的子集，不重复相加。
+
+范围                 原行数    现行数    增加行    删除行    净变化
+network               6245      1047       354      5552     -5198
+evidence               604      1103       503         4      +499
+host                  5812      5625       132       319      -187
+ctbench                566       533        22        55       -33
+case                  1519      1514        14        19        -5
+src                  24401     19433      1049      6017     -4968
+scripts               1305      1314        31        22        +9
+生产合计             25706     20747      1080      6039     -4959
+tests                22809     19591       798      4016     -3218
+
+迁移按原文件与目标文件之间至少 3 行连续逐字匹配的非纯空块计算，
+使用 difflib.SequenceMatcher(autojunk=False)。可复核脚本见临时目录 metrics.sh 和 metrics.py。
+raw_outputs → evidence/raw_outputs 321 行，→ network/gateway 48 行
+capture → evidence/capture 108 行，read_reuse → evidence/read_reuse 27 行
+output_session → network/gateway 30 行，tools → host/diagnosis_read 7 行
+cli_policy → host/dispatch 26 行。合计可识别迁移 567 行，含包内迁移。
+按此口径扣除迁移后，删除或重写掉旧行 5472，新增或重写形成新行 513，净减 4959。
+这是文本口径，改写过的迁移可能分别计入删、增，无法精确拆分语义重写和全新功能。
+另有角色 TOML、FRR Skill 和回放 JS 合计 +10/-21，不计入 Python 统计。
+同步修改本地 docs/Anthill_Context_Projection_Strategy.md 和 Anthill_Skill_Architecture_Design.md
+中的两个旧入口描述。仓库忽略这两份 Markdown，未改写历史审计和实施报告。
+
+3  原 Network 文件逐项处置
+==========================
+以下同名文件仍在 src/anthill/network，跨包路径相对 src/anthill。
+原文件                   裁决          删除内容及保留去向
+__init__.py              RETAIN        只保留包说明，无转发导出
+adapters/__init__.py     RETAIN        离线 Adapter 包入口
+adapters/fake.py         REPLACE       删除 Operation 匹配，按设备和命令匹配，支持原文、异常状态、截断和调用记录
+addressing.py            DELETE        旧对象及协议查询地址包装无正式消费者，CLI 安全直接使用 ipaddress
+capabilities.py          DELETE        注册表、协议参数与结果、解析、覆盖、证据草稿全部退出
+capture.py               REPLACE/MOVE  删除协议精确范围投影，命令、配置边界和不完整回显检查归 evidence/capture.py
+cli_policy.py            REPLACE       保留只读策略接口和独立 FRR 安全语法，去掉通用默认 FRR、闲置示例，提示归 host/dispatch.py
+environment.py           REPLACE       去掉注册表和能力图，保留 DeviceDirectory、连接、快照、归档和 Gateway 装配
+errors.py                REPLACE       删除 Capability 异常名，保留 UnsupportedRead、拒绝原因和 CLI 回显分类
+frr.py                   DELETE        删除查询编译与选择语义，FRR 命令知识归 knowledge/skills/vendors/frr
+gateway.py               REPLACE       去掉 Case 对象、能力交集和参数分派，保留授权回调、身份、超时、调用记录和幂等
+inventory.py             REPLACE       删除 EndpointAlias 和能力映射，保留设备规范化、来源与部署版本
+object_ref.py            DELETE        旧 ObjectRef 无正式生产消费者，现有 EvidenceSpan、拓扑 ID 和认知引用继续生效
+objects.py               DELETE        删除旧设备、接口、路由、邻居、策略、策略条目、前缀列表、VRRP、VLAN 身份与注册表
+output_session.py        MOVE/REPLACE  移除继承层，锁、同 ID 去重、冲突、未决保护和回放合并到 gateway.py
+raw_outputs.py           MOVE/SPLIT    唯一归档实现在 evidence/raw_outputs.py，SQLite 请求预留和完成在 gateway.py
+read_reuse.py            MOVE/REPLACE  evidence/read_reuse.py 按 Case、设备、命令、状态、版本与时间匹配
+read_types.py            DELETE        删除旧枚举和 InvestigationTarget。唯一生产构造始终传空 targets，host/scopes.py 保留设备范围
+reads.py                 REPLACE       去掉 scope、args 和自报身份，保留 Case、请求、设备、命令、可选 task_ref
+route_projection.py      DELETE        删除路径、前缀、下一跳及语义投影版本
+selectors.py             DELETE        去掉 AFI 补全、选择器推导和协议比较键
+tools.py                 REPLACE       保留 ListCommands、CliReadProposal 和执行反馈，认知关联归 host/diagnosis_read.py
+vrp_topology.py          DELETE        删除 VRP 事实、关系和摘要，ctbench/session.py 不再自动写拓扑事实
+
+4  最终生产链
+============
+network/
+  __init__.py   environment.py   inventory.py   reads.py   tools.py
+  gateway.py    cli_policy.py    errors.py
+  adapters/__init__.py   adapters/fake.py
+
+agents/definitions/{scoping,diagnosis,verifier}.toml → host/executor.runtime_hooks
+→ host/native_tools.native_action → host/dispatch.dispatch → host/diagnosis_read.prepare_read
+→ GatekeepingReadGateway.admit_cli_request → 复用检查或预算预留
+→ GatekeepingReadGateway.read → CTBenchSession.read → CTBenchClient.request。
+case/lifecycle.run_diagnosis 绑定当前 Case 和 ReadPermissionPolicy.check。
+list_commands 经过 Host 设备授权和 Gateway.replay_commands，逐项按当前策略过滤。
+CTBench 接受回放目录中的只读命令，目录中既有的固定 include 过滤文本只用作静态回放键，
+不能拼接任意管道或重定向。FRR 安全策略只供显式选用它的环境和离线夹具使用。
+scripts/run_ctbench.py 的诊断与 --probe 均经 Gateway。未新增真实设备驱动。
+
+read_cli(device, command, purpose) 在可刷新环境接受 refresh_reason。静态回放隐藏并拒绝刷新。
+GDA、HVA 仍可在 Host 层提供 hypothesis_refs 作为归因，保留已有版本与交付检查；
+Scoping 不接收此字段。Gateway 无假设、Claim、Agent 历史或 Case 编排依赖。
+READ_CLI 仅为权限和观测操作标签，未保留协议 Operation 分派。
+
+CTBenchSession 校验设备和回传命令，分开归档 HTTP 审计字节和 stdout。
+RawOutputStore.put → RawOutputRef → ObservationRecord → InMemoryObservationStore.append_once
+→ host/dispatch.complete_external → DomainTransaction.register_observation 关联 acquisition_id 与 Case 内 O 编号
+→ deliver_stdout 或 host/archive_read.read_observation → evidence/pool.register_span
+→ DomainTransaction.retain_span。EvidenceSpan 保存原文哈希、字节区间和切片哈希。
+host/archive_search 的定位结果不代替原文交付，实际交付仍依赖原有 Wire 确认。
+evidence/coverage.complete_configuration_coverage 校验单源完整区间、版本、成功状态、摘要及配置结束边界。
+局部视图、分页、截断、空回显、命令错误、过期或缺页均不能证明全局缺失。
+Topology 更新继续走 Scoping 提案、host/topology_sources.source_lookup、topology/tools.apply_topology
+和 TopologyPool.apply。E–C–H 与独立 REPORT 结案保护沿用既有实现。
+
+Gateway 同 ID 先重验当前权限和策略，再检查请求内容。持久账本在 Case 目录 requests.sqlite3，
+已预留未完成返回 RECONCILE_REQUIRED，禁止盲重试。回放核验发起者、执行者、请求和归档摘要。
+不同请求的复用由 Host 检查授权、刷新意图和当前上下文，Evidence 查询合法同源观测。
+动态新鲜度沿用 10 分钟，静态回放仍须匹配配置和状态 Epoch。临时归档只提供会话内幂等。
+SQLite 版本 26 → 27，原因是请求和设备目录 JSON 不兼容。旧库须由原版本只读查看，不自动升级。
+
+5  验收
+--------
+在仓库根目录使用 .venv/bin 下的 Python、Ruff 和 Pyright。
+基线 python -m pytest -q                            1338 通过，27 失败，21 跳过，0 收集错误
+最终 python -m pytest -q --tb=short -rsf            1125 通过，27 失败，21 跳过，0 收集错误
+专项                                             370 通过，0 失败，0 跳过，0 收集错误
+两次全仓 FAILED 节点排序后 diff 为空。通过数净减 213，涉及旧协议解析、编译、对象注册、
+覆盖与自动拓扑参数化测试退出，以及有效测试合并和增补。共移除 19 个旧测试文件，
+其中来源粒度合并到 test_p2_provenance，命令错配、失败和截断转入 CLI、归档和配置覆盖测试。
+没有增加 skip 或 xfail。跳过的是依赖指定历史归档路径的可选用例，具体原因见附录。
+
+专项复查命令（bash/zsh）
+python -m pytest -q tests/unit/test_{network,cli_safety_policy,gateway_tool_capabilities,raw_outputs,observation_archive_write,evidence_pipeline,evidence_access_security,config_evidence_production,configuration_anchor_contract,diagnosis_read_reuse,p2_provenance,p2_failure_reason,sqlite_domain_store}.py tests/integration/test_{output_session,read_cli_gateway,ctbench_replay,ctbench_capture_integrity,ctbench_runner,agent_tool_interface_consolidation,initial_scoping_handoff,p4_a_2_vertical_slices,p2_material_visibility,p3_s5_verification,configuration_fault_anchor,runtime_domain_tools}.py tests/diagnosis/general_diagnosis/test_p0a_direct_read.py
+
+覆盖对照（测试文件名省略 test_ 前缀与 .py）
+01–04 目录、配置、运行状态、多设备多命令    ctbench_replay、network、p2_material_visibility
+05–07 注入、拒绝、设备与 Case 隔离          cli_safety_policy、read_cli_gateway、evidence_pipeline
+08–10 失败、超时、空与截断                  ctbench_capture_integrity、ctbench_replay、network、evidence_pipeline
+11–13 摘要、原始区间、行窗口、搜索与撤权     raw_outputs、observation_archive_write、evidence_access_security
+14–15 缺失与错误配置、完整性与范围          configuration_fault_anchor、configuration_anchor_contract、config_evidence_production
+16–18 幂等、冲突、重放撤权、复用与刷新       output_session、diagnosis_read_reuse、agent_tool_interface_consolidation
+19–20 静态回放、三角色工具与 SDK 交付       ctbench_runner、ctbench_replay、agent_tool_interface_consolidation、initial_scoping_handoff
+
+git diff --check 通过。以下检查通过
+ruff check src/anthill/network src/anthill/evidence/{capture,read_reuse,raw_outputs}.py
+pyright src/anthill/network src/anthill/ctbench/session.py src/anthill/evidence/{read_reuse,capture,raw_outputs}.py
+变动的受控 Python 文件 ruff check --select F 通过。未宣称全仓 Pyright 无错误。
+静态导入图检查未发现经过 Network 模块的循环。未发现生产旧查询符号或工具注册。
+python -m anthill.entrypoints.cli --help 与 python scripts/run_ctbench.py --help 均正常。
+当前 trace_replay/runtime.py 使用 request.command，独立的旧日志读取器只读其历史 JSON 格式。
+
+既有失败与未验证项
+------------------
+5 项角色与 Prompt 断言涉及提示词内容。未为匹配历史英文句子改写现有角色职责。
+8 项 function_calling_convergence 涉及旧库、旧 span 引用格式或空写入结果字段。
+4 项 realignment_p4b_execution 涉及 OK 与 ALREADY_VISIBLE 反馈差异。
+4 项 repetition_feedback 涉及历史工具名和重复反馈缺失。
+runtime_case_entry、scp_default_retain、structural_assertions_k4 各 1 项，涉及任务文本、
+驻留材料和失效来源。以上仍是未通过的验收项，本轮未改变 SCP、认知或拓扑准入算法。
+3 项 trace_replay 使用版本 25 的旧库，基线期望 26，当前期望 27。未绕过版本保护。
+上述为失败现象分组，不能由节点相同推断所有底层原因完全一致。
+无真实网络设备读写、无真实 Provider 调用、无模型费用。未验证真实设备、付费认知质量、
+所有历史档案或未来厂商适配。未完成全仓全绿，未发现新增失败节点。
+
+附录  基线与最终共同失败的测试
+FAILED tests/diagnosis/test_agent_roles.py::test_role_prompt_is_methodology_not_host_contract[diagnosis.scoping]
+FAILED tests/diagnosis/test_agent_roles.py::test_role_prompt_is_methodology_not_host_contract[diagnosis.verifier]
+FAILED tests/diagnosis/test_agent_roles.py::test_diagnosis_prompt_separates_grounded_locations_from_task_output
+FAILED tests/diagnosis/test_agent_roles.py::test_scoping_prompt_requires_direct_evidence_without_q1_specific_example
+FAILED tests/integration/test_function_calling_convergence.py::test_q1_frozen_dispatch[False-77-3524]
+FAILED tests/integration/test_function_calling_convergence.py::test_q1_frozen_dispatch[False-79-3494]
+FAILED tests/integration/test_function_calling_convergence.py::test_q1_frozen_dispatch[False-80-3494]
+FAILED tests/integration/test_function_calling_convergence.py::test_q1_frozen_dispatch[True-77-3524]
+FAILED tests/integration/test_function_calling_convergence.py::test_q1_frozen_dispatch[True-79-3494]
+FAILED tests/integration/test_function_calling_convergence.py::test_q1_frozen_dispatch[True-80-3494]
+FAILED tests/integration/test_function_calling_convergence.py::test_empty_write_does_not_renew_quiescence[True]
+FAILED tests/integration/test_function_calling_convergence.py::test_empty_write_does_not_renew_quiescence[False]
+FAILED tests/integration/test_k5_b_prompt_wire.py::test_exact_scope_prompt_and_independent_action_order
+FAILED tests/integration/test_realignment_p4b_execution.py::test_observe_and_recovery_batch_keeps_tools_available[order0]
+FAILED tests/integration/test_realignment_p4b_execution.py::test_observe_and_recovery_batch_keeps_tools_available[order1]
+FAILED tests/integration/test_realignment_p4b_execution.py::test_observe_and_recovery_batch_keeps_tools_available[order2]
+FAILED tests/integration/test_realignment_p4b_execution.py::test_observe_and_recovery_batch_keeps_tools_available[order3]
+FAILED tests/integration/test_repetition_feedback.py::test_recorded_q1_action_replays_three_times[restore_evidence]
+FAILED tests/integration/test_repetition_feedback.py::test_real_model_input_warns_after_two_without_blocking
+FAILED tests/integration/test_repetition_feedback.py::test_no_progress_read_batches_in_native_model_input[diagnosis.scoping]
+FAILED tests/integration/test_repetition_feedback.py::test_no_progress_read_batches_in_native_model_input[diagnosis.general]
+FAILED tests/integration/test_runtime_case_entry.py::test_only_scoping_receives_ordered_symptoms_as_task
+FAILED tests/integration/test_scp_default_retain.py::test_scp_keeps_authorized_capture_without_recharging_and_drops_revocation
+FAILED tests/integration/test_structural_assertions_k4.py::test_invalidated_source_filters_whole_group_and_exact_delivery
+FAILED tests/integration/test_trace_replay.py::RuntimeReplayTest::test_current_complete
+FAILED tests/integration/test_trace_replay.py::RuntimeReplayTest::test_current_stopped_with_saved_candidate
+FAILED tests/integration/test_trace_replay.py::RequestArchiveTest::test_sdk_request_and_provider_usage_match_original_records
+
+附录  跳过原因
+SKIPPED [3] tests/integration/test_interaction_history_completion.py:135: Set ANTHILL_TRACE_ROOT to the CTBench archive directory.
+SKIPPED [9] tests/integration/test_phase1_archive_corpus.py:34: Set ANTHILL_TRACE_ROOT to the local CTBench archive root.
+SKIPPED [1] tests/integration/test_phase1_archive_corpus.py:53: Set ANTHILL_TRACE_ROOT to the local CTBench archive root.
+SKIPPED [1] tests/integration/test_q1_report_admission.py:27: Set ANTHILL_Q1_REPORT_TRACE to replay the archived two-target Q1 case.
+SKIPPED [1] tests/integration/test_q1_result_contract.py:211: Set ANTHILL_Q1_RESULT_TRACE to replay the archived Q1 case.
+SKIPPED [1] tests/integration/test_q1_result_contract.py:339: Set ANTHILL_TRACE_ROOT to replay the archived Q1 citation mismatch.
+SKIPPED [1] tests/integration/test_q1_result_contract.py:424: Set ANTHILL_TRACE_ROOT to replay the archived Q37 Result.
+SKIPPED [1] tests/integration/test_q37_missing_anchor_feedback.py:21: Set ANTHILL_Q37_ANCHOR_TRACE to replay the archived Q37 proposal.
+SKIPPED [1] tests/integration/test_repetition_feedback.py:265: Set ANTHILL_Q37_CACHE_TRACE to replay the cached-read Q37 trace.
+SKIPPED [1] tests/integration/test_repetition_feedback.py:391: Set ANTHILL_TRACE_ROOT for the Q37 interrupted cycles.
+SKIPPED [1] tests/integration/test_request_idempotency.py:164: Set ANTHILL_TRACE_ROOT for the Q37 SDK archive.

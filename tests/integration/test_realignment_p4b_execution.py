@@ -9,7 +9,7 @@ from test_runtime_p2a import ABSTAIN, finish
 from anthill.host.resources import BudgetResource as Budget
 from anthill.case.records import CaseStatus
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.capabilities import CapabilityRegistry
+
 
 SIZE = len((MARKER + "\n").encode())
 REFRESH = ("read_cli", READ[1] | {"refresh_reason": "Compare a fresh sample."})
@@ -31,7 +31,7 @@ async def recorded(store, monkeypatch, replay, respond, **kwargs):
         respond,
         environment=replay.environment(),
         host_policy=READ_POLICY,
-        capabilities=CapabilityRegistry(()),
+
         allow_model_raw_output=True,
         **kwargs,
     )

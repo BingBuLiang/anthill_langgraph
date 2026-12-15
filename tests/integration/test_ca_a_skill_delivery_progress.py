@@ -22,7 +22,7 @@ class AdvisoryEnvironment(OfflineEnvironment):
     def gateway(self, **kwargs):
         # Skill catalog applicability needs deployed platform metadata, not a physical read.
         return SimpleNamespace(
-            device_platforms={"EXAMPLE": "frr"}, supported_operations=frozenset(), supports_cli=False,
+            device_platforms={"EXAMPLE": "frr"}, supports_cli=False,
         )
 
 
@@ -180,8 +180,8 @@ async def test_vendor_match_uses_authorized_metadata_and_checks_version(
     tmp_path, monkeypatch, version
 ):
     class Mixed(OfflineEnvironment):
-        topology = SimpleNamespace(
-            lab_name="mixed", devices=frozenset({"EXAMPLE", "OTHER"}), device_capabilities={}
+        directory = SimpleNamespace(
+            lab_name="mixed", devices=frozenset({"EXAMPLE", "OTHER"}),
         )
 
         def gateway(self, **kwargs):

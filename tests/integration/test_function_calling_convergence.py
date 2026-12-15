@@ -68,7 +68,7 @@ def test_q1_frozen_dispatch(tmp_path, monkeypatch, number, column, migrate):
     store = SQLiteDomainStore(path)
     roles = AgentRoleRegistry.from_package()
     with store.transaction() as tx:
-        hooks = runtime_hooks(roles=roles, store=store, read_gateway=None, capabilities=None,
+        hooks = runtime_hooks(roles=roles, store=store, read_gateway=None,
                               epochs=current_epochs(tx, cid), allow_model_raw_output=True)
         hooks.pop("project")
         hooks.pop("select_tools")

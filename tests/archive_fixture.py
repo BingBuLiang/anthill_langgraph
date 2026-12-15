@@ -15,7 +15,7 @@ from anthill.host.dispatch import complete_external, dispatch, start
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import confirm_delivery, record_reply
 from anthill.context.projection import load_context
-from anthill.network.capabilities import frr_capabilities
+
 from anthill.network.reads import ReadRequest
 
 
@@ -23,12 +23,12 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None,
                  existing=None, epochs=None):
     case = existing or CaseRecord(case_id=case_id, task=TaskContract(
         question="Where is the route?", goal=DiagnosisGoal.single_symptom("route missing"),
-        readable_devices={"CE"}, allowed_operations={"READ_DEVICE_CONFIG"}, allowed_config_sections={"bgp"},
+        readable_devices={"CE"}, allowed_operations={"READ_CLI"}, allowed_config_sections={"bgp"},
     ))
     roles = AgentRoleRegistry.from_package()
     hooks = runtime_hooks(roles=roles, read_gateway=None, store=store, allow_model_raw_output=allow,
                           epochs=epochs or ContextEpochs(config_epoch="cfg", state_epoch="state"),
-                          capabilities=frr_capabilities())
+                          )
     with store.transaction() as tx:
         if not existing:
             tx.create(case)
@@ -37,19 +37,18 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None,
                       {"deadline": time() + 120, "token_bound": 1000}, dict(ACCESS_LIMITS) | (quotas or {}))
 
     def record(oid="O1", data=b"alpha beta gamma", *, stderr=None, truncated=False, device="CE",
-               epoch="cfg", command="show running-config bgp", committed=True):
+               epoch="cfg", command="show running-config bgpd", committed=True):
         archive = store.raw_outputs(case_id)
         refs = [RawOutputRef(stream="stdout", digest=archive.put(data), captured_bytes=len(data),
                              truncated=truncated, capture_complete=not truncated)]
         if stderr:
             refs.append(RawOutputRef(stream="stderr", digest=archive.put(stderr),
                                      captured_bytes=len(stderr), capture_complete=True))
-        request = ReadRequest(case_id=case_id, request_id=oid, device=device, operation="READ_DEVICE_CONFIG",
-                              args={"section": "bgp"})
+        request = ReadRequest(case_id=case_id, request_id=oid, device=device, command="show running-config bgpd")
         row = ObservationRecord(
             case_id=case_id, observation_id=oid, request_id=oid, device=device, request=request,
-            operation=request.operation, status="SUCCEEDED", collected_at=datetime.now(UTC),
-            payload={"config_epoch": epoch, "state_epoch": "state", "command": command},
+            operation="READ_CLI", status="SUCCEEDED", collected_at=datetime.now(UTC),
+            payload={"config_epoch": epoch, "state_epoch": "state", "executed_command": command},
             raw_archive_status="AVAILABLE", raw_output_refs=tuple(refs), truncated=truncated,
         )
         if committed:

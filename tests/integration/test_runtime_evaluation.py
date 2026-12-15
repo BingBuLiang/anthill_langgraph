@@ -27,10 +27,10 @@ INSPECT = ("read_observation", {"observation": "O1"})
 
 
 class OfflineEnvironment:
-    topology = SimpleNamespace(
+    directory = SimpleNamespace(
         lab_name="records",
         devices=frozenset({"EXAMPLE"}),
-        device_capabilities={},
+
     )
     inventory_source_ref = "inventory:offline"
     snapshot = SimpleNamespace(config_epoch="cfg", state_epoch="state")
@@ -49,13 +49,12 @@ def append_observation(store, fact=FACT, *, epochs=None):
     """Only source data is pre-recorded. No request, judgment, subject or receipt is seeded."""
     now = datetime.now(UTC)
     with store.transaction() as tx:
-        operations = tx.get(CASE).task.allowed_operations
-        operation = sorted(op for op in operations if op != "READ_CLI" and "CONFIG" not in op and op not in {"READ_BGP_ROUTE", "READ_BGP_PEER"})[0]
+        operation = "READ_CLI"
         sample = "O" + str(len(tx.observations(CASE)) + 1)
         data = b"sample state closed"
         digest = store.raw_outputs(CASE).put(data)
         request = ReadRequest(
-            request_id=f"source:{sample}", case_id=CASE, device="EXAMPLE", operation=operation
+            request_id=f"source:{sample}", case_id=CASE, device="EXAMPLE", command="show version"
         )
         source = ObservationRecord(
             observation_id=sample,
@@ -66,7 +65,7 @@ def append_observation(store, fact=FACT, *, epochs=None):
             request=request,
             status="SUCCEEDED",
             collected_at=now,
-            payload=epochs or {"config_epoch": "cfg", "state_epoch": "state"},
+            payload={"executed_command":request.command, **(epochs or {"config_epoch":"cfg", "state_epoch":"state"})},
             raw_archive_status="AVAILABLE",
             raw_output_refs=(RawOutputRef(stream="stdout", digest=digest, captured_bytes=len(data),
                                          capture_complete=True),),

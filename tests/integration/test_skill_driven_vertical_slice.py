@@ -13,7 +13,7 @@ from anthill.knowledge.skills import SkillRegistry
 from types import SimpleNamespace
 from test_runtime_evaluation import OfflineEnvironment
 from anthill.network.gateway import GatekeepingReadGateway
-from anthill.network.cli_policy import DEFAULT_CLI_SAFETY_POLICY
+from anthill.network.cli_policy import FRR_READ_POLICY
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from datetime import UTC, datetime
 from anthill.network.reads import READ_CLI
@@ -24,22 +24,22 @@ OSPF_EXSTART_OUTPUT = json.dumps(
 
 
 class OfflineOspf(OfflineEnvironment):
-    topology = SimpleNamespace(lab_name="offline",devices=frozenset({"CE","ISP"}),device_capabilities={})
+    directory = SimpleNamespace(lab_name="offline",devices=frozenset({"CE","ISP"}),)
 
     def with_raw_outputs(self,outputs):
         self.outputs = outputs
         return self
 
     def gateway(self,**kwargs):
-        return GatekeepingReadGateway(self,cli_policy=DEFAULT_CLI_SAFETY_POLICY,device_platforms={"CE":"frr"},**kwargs)
+        return GatekeepingReadGateway(self,cli_policy=FRR_READ_POLICY,device_platforms={"CE":"frr"},**kwargs)
 
     async def read(self,request):
         data = OSPF_EXSTART_OUTPUT.encode()
         raw = RawOutputRef(stream="stdout",digest=self.outputs.put(data),captured_bytes=len(data),capture_complete=True)
         return ObservationRecord(case_id=request.case_id,request_id=request.request_id,observation_id="fixture",
-            device=request.device,operation=request.operation,request=request,status="SUCCEEDED",query_dispatched=True,
+            device=request.device,operation="READ_CLI",request=request,status="SUCCEEDED",query_dispatched=True,
             collected_at=datetime.now(UTC),raw_archive_status="AVAILABLE",raw_output_refs=(raw,),
-            payload={"config_epoch":"cfg","state_epoch":"state","executed_command":request.args["command"],"cli_status":"OUTPUT_PRESENT"})
+            payload={"config_epoch":"cfg","state_epoch":"state","executed_command":request.command,"cli_status":"OUTPUT_PRESENT"})
 
 
 async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path, monkeypatch):
@@ -173,9 +173,9 @@ def test_declarative_skill_extension_cost_without_core_code_changes(tmp_path: Pa
     fb = reg.load("vendor.frr.isis_preview", platforms={"frr"})
     assert fb.status == "LOADED"
     # Even though the new Skill mentions `show isis neighbor`, CommandSafetyPolicy still denies it
-    from anthill.network.cli_policy import DEFAULT_CLI_SAFETY_POLICY
+    from anthill.network.cli_policy import FRR_READ_POLICY
 
     assert (
-        DEFAULT_CLI_SAFETY_POLICY.admit(platform="frr", command="show isis neighbor").admitted
+        FRR_READ_POLICY.admit(platform="frr", command="show isis neighbor").admitted
         is False
     )

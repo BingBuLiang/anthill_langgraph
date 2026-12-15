@@ -24,8 +24,7 @@ warning / 反例形状（同一次实测）：
 - 查询不存在的邻居：``{ "warning": "No such neighbor in this view/vrf" }``。
 """
 
-from anthill.network.reads import ReadRequest, ReadScope
-from anthill.network.capabilities import READ_BGP_ROUTE, READ_IP_ROUTE
+
 
 # --------------------------------------------------------------------------- #
 # 逐 Peer BGP 路由视图
@@ -197,49 +196,3 @@ SOFT_RECONFIG_WARNING_RAW = b'{ "warning": "Inbound soft reconfiguration not ena
 
 #: 查询不存在的邻居：不能当成空集合，整体归类 DEVICE_OUTPUT_UNRECOGNISED。
 BAD_PEER_WARNING_RAW = b'{ "warning": "No such neighbor in this view/vrf" }'
-
-
-def route_request(
-    device: str,
-    table: str,
-    prefix: str,
-    *,
-    peer: str | None = None,
-    semantics: str | None = None,
-    vrf: str = "default",
-    afi_safi: str = "ipv4",
-) -> ReadRequest:
-    r"""构造一次 BGP 路由视图读取请求（表进 scope，peer/语义进 args）。"""
-    args: dict[str, str] = {"prefix": prefix}
-    if semantics is not None:
-        args["semantics"] = semantics
-    if peer is not None:
-        args["peer"] = peer
-    return ReadRequest(
-        request_id="req-route-view",
-        case_id="case",
-        device=device,
-        operation=READ_BGP_ROUTE,
-        scope=ReadScope(vrf=vrf, afi_safi=afi_safi, table=table),
-        args=args,
-    )
-
-
-def ip_route_request(
-    device: str,
-    table: str,
-    prefix: str,
-    semantics: str,
-    *,
-    vrf: str = "default",
-    afi_safi: str = "ipv4",
-) -> ReadRequest:
-    r"""构造一次 `READ_IP_ROUTE` 读取请求。"""
-    return ReadRequest(
-        request_id="req-ip-route",
-        case_id="case",
-        device=device,
-        operation=READ_IP_ROUTE,
-        scope=ReadScope(vrf=vrf, afi_safi=afi_safi, table=table),
-        args={"prefix": prefix, "semantics": semantics},
-    )

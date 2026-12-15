@@ -16,7 +16,7 @@ from anthill.host.executor import runtime_hooks
 from anthill.host.native_tools import native_action, native_actions, tool_arguments, tool_result
 from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArchive
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
-from anthill.network.capabilities import CapabilityRegistry
+
 
 OBSERVED = {"id": "example/port", "type": "interface"}
 PROPOSAL = {"sources": ["span:sample"], "basis": "observed", "nodes": [OBSERVED]}
@@ -24,7 +24,7 @@ PROPOSAL = {"sources": ["span:sample"], "basis": "observed", "nodes": [OBSERVED]
 
 def _write_tool(roles):
     tools = runtime_hooks(
-        roles=roles, read_gateway=None, capabilities=CapabilityRegistry(()), epochs=ContextEpochs(),
+        roles=roles, read_gateway=None,  epochs=ContextEpochs(),
     )["tools"]
     return tools["record_topology"][0]
 

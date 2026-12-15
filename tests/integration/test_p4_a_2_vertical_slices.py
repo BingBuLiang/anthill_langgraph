@@ -10,55 +10,43 @@ from anthill.case.records import CaseStatus
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.adapters.fake import FakeReadGateway
-from anthill.network.cli_policy import CommandSafetyPolicy
-from anthill.network.frr import READ_LLDP_NEIGHBORS
+from anthill.network.cli_policy import FRR_READ_POLICY
+
 from anthill.network.gateway import GatekeepingReadGateway
 
 
 class RecordEnvironment(OfflineEnvironment):
     def __init__(self):
-        self.adapter = FakeReadGateway(
-            {
-                ("EXAMPLE", READ_LLDP_NEIGHBORS): {
-                    "config_epoch": self.snapshot.config_epoch,
-                    "state_epoch": self.snapshot.state_epoch,
-                    "device": "EXAMPLE",
-                    "completeness": "COMPLETE",
-                    "adjacencies": [
-                        {
-                            "local_device": "EXAMPLE",
-                            "local_interface": "first",
-                            "remote_device": "PAPER",
-                            "remote_interface": "second",
-                        }
-                    ],
-                },
-            }
-        )
+        self.adapter = FakeReadGateway({("EXAMPLE", "show version"): {
+            "config_epoch": self.snapshot.config_epoch, "state_epoch": self.snapshot.state_epoch,
+            "stdout": "Fixture version 1",
+        }})
+
+    def with_raw_outputs(self, outputs):
+        self.adapter.raw_outputs = outputs
+        return self
 
     def gateway(self, **settings):
         return GatekeepingReadGateway(
             self.adapter,
             device_platforms={"EXAMPLE": "frr"},
-            cli_policy=CommandSafetyPolicy(),
+            cli_policy=FRR_READ_POLICY,
             **settings,
         )
 
 
-def read(*, role="structured", device="EXAMPLE", hypothesis=None):
+def read(*, role="allowed", device="EXAMPLE", hypothesis=None):
     args = {"device": device, "purpose": "Review this fixture."}
     if hypothesis is not None:
         args["hypothesis_refs"] = [hypothesis]
-    if role == "cli":
-        return "read_cli", args | {"command": "show version"}
-    return "read_network_state", args | {"operation": READ_LLDP_NEIGHBORS}
+    return "read_cli", args | {"command": "show version" if role == "allowed" else "configure terminal"}
 
 
 @pytest.mark.parametrize(
     ("limit", "operation", "error"),
     [
-        (0, "structured", "BUDGET_EXHAUSTED"),
-        (1, "cli", "POLICY_DENIED"),
+        (0, "allowed", "BUDGET_EXHAUSTED"),
+        (1, "unsafe", "MODE_SWITCH_OR_WRITE_DENIED"),
     ],
 )
 async def test_denied_or_exhausted_read_does_not_fabricate_evidence(
@@ -86,8 +74,7 @@ async def test_denied_or_exhausted_read_does_not_fabricate_evidence(
         environment=env,
         host_policy=HostPolicy(
             readable_devices=frozenset({"EXAMPLE"}),
-            allowed_operations=frozenset({READ_LLDP_NEIGHBORS}),
-            denied_operations=frozenset({"READ_CLI"}),
+            allowed_operations=frozenset({"READ_CLI"}),
         ),
         quotas={BudgetResource.NETWORK_READ: limit},
     )
@@ -97,7 +84,7 @@ async def test_denied_or_exhausted_read_does_not_fabricate_evidence(
         assert not tx.budget(CASE)[1].used.get(BudgetResource.NETWORK_READ)
 
 
-async def test_duplicate_current_structured_query_reuses_authorized_observation(
+async def test_duplicate_current_command_reuses_authorized_observation(
     tmp_path, monkeypatch
 ):
     store = SQLiteDomainStore(tmp_path / "reuse.db")
@@ -117,7 +104,7 @@ async def test_duplicate_current_structured_query_reuses_authorized_observation(
         reads = [
             e
             for e in tx.diagnosis_events(CASE)
-            if e.get("name") == "read_network_state" and e["kind"] == "action"
+            if e.get("name") == "read_cli" and e["kind"] == "action"
         ]
         assert len(reads) == 2 and all(e["outcome"] == "EXECUTED" for e in reads)
         assert reads[0]["result"]["observation_id"] == reads[1]["result"]["observation_id"]

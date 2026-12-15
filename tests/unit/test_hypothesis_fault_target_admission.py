@@ -14,7 +14,7 @@ r"""L4 假设准入的归因闸门（P0-1）单元测试。
 from __future__ import annotations
 
 
-from anthill.network.cli_policy import cli_admission_issue
+from anthill.host.dispatch import cli_admission_issue
 from anthill.case.records import DiagnosisGoal, TaskContract
 from anthill.network.errors import CliCommandDenied
 
@@ -30,7 +30,7 @@ def _task(
         readable_devices=frozenset({"CE", "ISP"}),
         denied_read_devices=denied_read,
         excluded_fault_targets=excluded,
-        allowed_operations=frozenset({"READ_BGP_ROUTE"}),
+        allowed_operations=frozenset({"READ_CLI"}),
     )
 
 

@@ -12,7 +12,7 @@ from anthill.host.exceptions import ModelCallFailed
 from anthill.host.executor import runtime_hooks
 from anthill.host.native_tools import native_action, native_actions
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
-from anthill.network.capabilities import CapabilityRegistry
+
 
 from test_runtime_provider import KEY, WAIT, Trace, completion, install_transport
 
@@ -133,7 +133,7 @@ def test_json_repair_rejects_incomplete_or_ambiguous_values(raw):
 async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(monkeypatch, status):
     roles = AgentRoleRegistry.from_package()
     tools = runtime_hooks(
-        roles=roles, read_gateway=None, capabilities=CapabilityRegistry(()), epochs=ContextEpochs(),
+        roles=roles, read_gateway=None,  epochs=ContextEpochs(),
     )["tools"]
     declaration = next(t for t in communication_tools(capability="diagnosis.verifier")
                        if t["function"]["name"] == "report")

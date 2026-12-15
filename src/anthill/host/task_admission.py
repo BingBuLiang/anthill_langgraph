@@ -15,7 +15,6 @@ from anthill.host.resources import BudgetResource
 from anthill.host.structured import StructuredModel
 from anthill.host.task_constraints import UserTaskConstraints
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.environment import ConnectedNetwork
 
 
@@ -24,7 +23,6 @@ async def interpret_request(
     draft: TaskInterpretationDraft,
     *,
     session: ConnectedNetwork,
-    capabilities: CapabilityRegistry,
     host_policy: HostPolicy | None = None,
     model: StructuredModel | None = None,
     trace: DiagnosisTrace | None = None,
@@ -49,23 +47,21 @@ async def interpret_request(
     """
     # 先按确定性解释核定一次策略：Agent 需要知道当前能读哪些设备。
     baseline = host_policy or default_read_policy(
-        deployed_devices=session.topology.devices,
-        registered_operations=capabilities.operations,
+        deployed_devices=session.directory.devices,
     )
 
     def authorize(constraints: UserTaskConstraints) -> EffectivePolicy:
         return resolve_policy(
-            deployed_devices=session.topology.devices,
+            deployed_devices=session.directory.devices,
             host_policy=baseline,
             user_constraints=constraints,
             cli_requested_devices=command.requested_read_devices,
-            registered_operations=capabilities.operations,
         )
 
     policy = authorize(draft.constraints_with_exclusions(command.excluded_fault_targets))
     gaps = detect_gaps(
         draft,
-        known_devices=session.topology.devices,
+        known_devices=session.directory.devices,
         readable_devices=policy.readable_devices,
     )
 

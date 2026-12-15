@@ -3,10 +3,9 @@
 import json
 import os
 import re
-import sqlite3
 import stat
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
@@ -47,6 +46,7 @@ def _directory(
 class RawOutputStore:
     def __init__(self, root: Path, case_id: str, *, persistent: bool = True) -> None:
         self.persistent = persistent
+        self.case_id = case_id
         self._root = root
         self._case = sha256(case_id.encode()).hexdigest()
 
@@ -60,56 +60,10 @@ class RawOutputStore:
         ):
             yield base
 
-    def _request_db(self) -> sqlite3.Connection:
-        # Keep this index beside, but independent from, existing content blobs.
-        try:
-            with self._base(create=True):
-                pass
-            path = self._root / self._case / "requests.sqlite3"
-            if path.is_symlink():
-                raise RawOutputError("REQUEST_STORE_UNSAFE")
-            db = sqlite3.connect(path, timeout=10)
-            os.chmod(path, 0o600)
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute("PRAGMA synchronous=FULL")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS requests "
-                "(request_id TEXT PRIMARY KEY, request TEXT NOT NULL, observation TEXT)"
-            )
-            db.commit()
-            return db
-        except (OSError, sqlite3.Error) as exc:
-            raise RawOutputError("REQUEST_STORE_UNAVAILABLE") from exc
-
-    def reserve_request(self, request_id: str, request: str) -> tuple[bool, str | None]:
-        """Reserve once, or return the durable result; incomplete reservations fail closed."""
-        try:
-            with closing(self._request_db()) as db, db:
-                db.execute("BEGIN IMMEDIATE")
-                row = db.execute(
-                    "SELECT request, observation FROM requests WHERE request_id=?", (request_id,)
-                ).fetchone()
-                if row is None:
-                    db.execute("INSERT INTO requests VALUES (?, ?, NULL)", (request_id, request))
-                    return True, None
-                if row[0] != request:
-                    raise ContractViolation(f"conflicting request ID: {request_id}")
-                return False, row[1]
-        except sqlite3.Error as exc:
-            raise RawOutputError("REQUEST_STORE_UNAVAILABLE") from exc
-
-    def complete_request(self, request_id: str, request: str, observation: str) -> None:
-        try:
-            with closing(self._request_db()) as db, db:
-                cursor = db.execute(
-                    "UPDATE requests SET observation=? "
-                    "WHERE request_id=? AND request=? AND observation IS NULL",
-                    (observation, request_id, request),
-                )
-                if cursor.rowcount != 1:
-                    raise RawOutputError("REQUEST_RESERVATION_LOST")
-        except sqlite3.Error as exc:
-            raise RawOutputError("REQUEST_STORE_UNAVAILABLE") from exc
+    def case_directory(self) -> Path:
+        """Ensure the private Case directory exists before opening a sibling index."""
+        with self._base(create=True):
+            return self._root / self._case
 
     @staticmethod
     def _read(
@@ -182,6 +136,10 @@ class RawOutputStore:
             raise RawOutputError("RAW_OUTPUT_MISSING") from exc
         except OSError as exc:
             raise RawOutputError("RAW_OUTPUT_READ_FAILED") from exc
+
+    def verify(self, digest: str, size: int) -> None:
+        """Authenticate a saved receipt before replay, including zero-length captures."""
+        self._verified(digest, size)
 
     def assert_archived(self, digest: str, size: int) -> None:
         r"""确认某条 `RawOutputRef` 指向的归档**确实存在且大小相符**。

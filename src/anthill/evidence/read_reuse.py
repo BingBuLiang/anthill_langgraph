@@ -2,8 +2,8 @@
 
 from datetime import datetime, timedelta
 
+from anthill.evidence.capture import capture_matches_request
 from anthill.evidence.observations import ObservationRecord
-from anthill.network.selectors import read_option_key
 
 DYNAMIC_OBSERVATION_MAX_AGE = timedelta(minutes=10)
 
@@ -16,22 +16,23 @@ def observation_fresh(row: "ObservationRecord", now: datetime) -> bool:
 
 
 def reusable_observation(request, observations, epochs, evaluated_at: datetime):
-    key = read_option_key(request)
     return next(
         (
             row
             for row in reversed(observations)
             if row.case_id == request.case_id
             and row.request
-            and row.matches_request(row.request)
-            and read_option_key(row.request) == key
-            and row.status == "SUCCEEDED"
+            and row.device == request.device
+            and row.request.command == request.command
+            and capture_matches_request(row)
+            and row.usable_stdout
             and not row.truncated
             and not row.error_code
-            and row.exit_code in (None, 0)
-            and row.raw_archive_status != "FAILED"
-            and not row.payload.get("query_warning")
-            and row.payload.get("cli_status") not in {"COMMAND_ERROR", "EMPTY_OUTPUT"}
+            and all(
+                not ref.truncated and ref.capture_complete
+                for ref in row.raw_output_refs
+                if ref.stream == "stdout"
+            )
             and row.matches_epochs(epochs)
             and observation_fresh(row, evaluated_at)
         ),

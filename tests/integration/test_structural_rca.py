@@ -21,14 +21,14 @@ from anthill.reasoning.graph import EpistemicState
 def capture(store, name, text):
     oid = f"obs:{name}"
     request = ReadRequest(case_id=CASE, request_id=name, device="EXAMPLE",
-                          operation="READ_CLI", args={"command": "show running-config"})
+                          command="show running-config")
     now = datetime.now(UTC)
     data = text.encode()
     digest = store.raw_outputs(CASE).put(data)
     with store.transaction() as tx:
         row = tx.register_observation(ObservationRecord(
             observation_id=oid, request_id=name, case_id=CASE, device=request.device,
-            operation=request.operation, request=request, status="SUCCEEDED",
+            operation="READ_CLI", request=request, status="SUCCEEDED",
             collected_at=now, raw_archive_status="AVAILABLE",
             payload={"config_epoch": CFG, "state_epoch": STATE, "source": "CTBENCH_STATIC_REPLAY",
                      "executed_command": "show running-config"},
@@ -122,7 +122,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
 
     result, _ = await diagnose(store, monkeypatch, respond, environment=StructuralEnvironment(), submitted=sdk,
                                allow_model_raw_output=True, host_policy=HostPolicy(
-        readable_devices={"EXAMPLE"}, allowed_operations={"READ_CLI", "READ_LLDP_NEIGHBORS"},
+        readable_devices={"EXAMPLE"}, allowed_operations={"READ_CLI"},
         allowed_config_sections={"all"},
     ))
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:

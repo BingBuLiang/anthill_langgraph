@@ -33,7 +33,7 @@ from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLit
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
-from anthill.network.raw_outputs import RawOutputError
+from anthill.evidence.raw_outputs import RawOutputError
 
 CASE_ID = "case:sdo-p0-4"
 OTHER_CASE = "case:sdo-p0-4-other"
@@ -78,7 +78,7 @@ def archived(
         request_id="request:archive",
         case_id=case_id,
         device="CE",
-        operation="READ_BGP_PEER_STATUS",
+        operation="READ_CLI",
         status="SUCCEEDED",
         collected_at=datetime.now(UTC),
         raw_archive_status=status,
@@ -94,7 +94,7 @@ def unarchived(observation_id: str = "obs:no-archive") -> ObservationRecord:
         request_id="request:archive",
         case_id=CASE_ID,
         device="CE",
-        operation="READ_BGP_PEER_STATUS",
+        operation="READ_CLI",
         status="SUCCEEDED",
         collected_at=datetime.now(UTC),
         raw_archive_status="UNAVAILABLE",
@@ -175,7 +175,7 @@ def test_declared_available_without_stream_refs_is_a_contract_error() -> None:
             request_id="request:archive",
             case_id=CASE_ID,
             device="CE",
-            operation="READ_BGP_PEER_STATUS",
+            operation="READ_CLI",
             status="SUCCEEDED",
             collected_at=datetime.now(UTC),
             raw_archive_status="AVAILABLE",

@@ -24,7 +24,7 @@ from anthill.host.archive_read import inspect, read_observation
 from anthill.host.archive_search import prepare_archive_search
 from anthill.host.cognition import commit_cognition
 from anthill.host.decision_sources import evidence_source
-from anthill.host.diagnosis_read import deliver_stdout, prepare_read
+from anthill.host.diagnosis_read import AttributedRead, deliver_stdout, prepare_read
 from anthill.host.evidence_access import (
     authorize_observation,
 )
@@ -47,8 +47,6 @@ from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
 from anthill.knowledge.tools import SkillLoadProposal, load_skill
 from anthill.network.reads import READ_CLI
 from anthill.network.tools import (
-    CliReadProposal,
-    DiagnosisReadProposal,
     ListCommands,
     list_commands,
 )
@@ -103,7 +101,7 @@ def topology_snapshot(tx, case_id, epochs, allow_model_raw_output):
 
 
 def runtime_hooks(
-    *, roles, read_gateway, capabilities, epochs, allow_model_raw_output=False,
+    *, roles, read_gateway, epochs, allow_model_raw_output=False,
     skill_registry=None, store=None, read_seconds=None, command_catalog=None,
 ):
     """Bind one Case's frozen policy and real read gateway; SQLite owns all mutable state."""
@@ -158,43 +156,31 @@ def runtime_hooks(
         if gateway is None and read_gateway:
             gateway = read_gateway(case, InMemoryObservationStore(), actor)
         if gateway is None:
-            return frozenset(), False, False
+            return False, False
         allowed = case.task.allowed_operations - case.task.denied_operations
-        declared = getattr(gateway, "supported_operations", None)
-        if declared is not None:
-            allowed &= declared
         cli = READ_CLI in allowed and getattr(
             gateway, "supports_cli", callable(getattr(gateway, "admit_cli_request", None)),
         )
         refresh = getattr(gateway, "supports_refresh", command_catalog is None)
-        structured = frozenset(getattr(capabilities, "operations", ()))
-        return frozenset((allowed - {READ_CLI}) & structured), cli, refresh
+        return cli, refresh
 
     def select_tools(tx, case_id, actor, available):
-        names = {"read_cli", "read_network_state"} & available.keys()
-        if not names:
+        if "read_cli" not in available:
             return available
-        operations, _, refresh = read_access(tx, case_id, actor)
-        scoped = tx.instances(case_id)[actor]["capability"] == "diagnosis.scoping"
-        view = dict(available)
-        for name in names:
-            wire, *binders = available[name]
-            wire = deepcopy(wire)
-            fields = wire["function"]["parameters"]["properties"]
-            if not refresh:
-                fields.pop("refresh_reason", None)
-            if scoped:
-                fields.pop("hypothesis_refs", None)
-            if name == "read_network_state":
-                fields["operation"]["enum"] = sorted(operations)
-            view[name] = (wire, *binders)
-        return view
+        _, refresh = read_access(tx, case_id, actor)
+        wire, *binders = available["read_cli"]
+        wire = deepcopy(wire)
+        fields = wire["function"]["parameters"]["properties"]
+        if not refresh:
+            fields.pop("refresh_reason", None)
+        if tx.instances(case_id)[actor]["capability"] == "diagnosis.scoping":
+            fields.pop("hypothesis_refs", None)
+        return {**available, "read_cli": (wire, *binders)}
 
     def authorize(tx, case_id, actor, op, target):
         if op in {"menu", "dispatch"}:
-            if target in {"read_network_state", "read_cli"}:
-                operations, cli, _ = read_access(tx, case_id, actor)
-                return cli if target == "read_cli" else bool(operations)
+            if target == "read_cli":
+                return read_access(tx, case_id, actor)[0]
             if target in {"read_observation", "search_observations"}:
                 if not allow_model_raw_output or store is None:
                     if op == "dispatch":
@@ -324,7 +310,7 @@ def runtime_hooks(
         store=store, epochs=epochs, allow_model_raw_output=allow_model_raw_output,
     )
     network_read = partial(
-        prepare_read, read_gateway=read_gateway, read_access=read_access, resolve=resolve,
+        prepare_read, read_gateway=read_gateway, read_access=read_access,
         read_seconds=read_seconds, epochs=epochs,
         reserve=_reserve,
         deliver_stdout=partial(deliver_stdout, material=material, **archive),
@@ -344,7 +330,6 @@ def runtime_hooks(
         _tool("load_skill", SkillLoadProposal, partial(
             load_skill, skills=skills, read_gateway=read_gateway,
         )),
-        _tool("read_network_state", DiagnosisReadProposal, network_read, external=True),
         _tool("recall_context", RecallContext, recall),
         _tool("search_observations", SearchObservations, partial(
             prepare_archive_search, store=store, allow_text=allow_model_raw_output, epochs=epochs,
@@ -353,7 +338,7 @@ def runtime_hooks(
         _tool("read_observation", ReadObservation, partial(
             read_observation, reserve=_reserve, charge=_charge, **archive,
         ), external=True),
-        _tool("read_cli", CliReadProposal, network_read, external=True),
+        _tool("read_cli", AttributedRead, network_read, external=True),
     ])
     return {"validate_report": report, "tools": tools, "authorize": authorize, "resolve": resolve,
             "project": project, "select_tools": select_tools}

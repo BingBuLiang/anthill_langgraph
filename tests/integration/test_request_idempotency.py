@@ -198,7 +198,7 @@ async def test_q37_three_recorded_requests_one_delivery(tmp_path, monkeypatch):
     roles = AgentRoleRegistry.from_package()
     with store.transaction(write=False) as tx:
         hooks = runtime_hooks(
-            roles=roles, capabilities=None, epochs=current_epochs(tx, case), store=store,
+            roles=roles,  epochs=current_epochs(tx, case), store=store,
             read_gateway=lambda *_: SimpleNamespace(replay_commands=lambda *a, **kw: ()),
             allow_model_raw_output=True,
         )

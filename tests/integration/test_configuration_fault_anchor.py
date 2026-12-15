@@ -37,8 +37,7 @@ def captured_config(store, data, *, command="show running-config", complete=True
         case_id=case,
         request_id="gather",
         device="EXAMPLE",
-        operation="READ_CLI",
-        args={"command": command},
+        command=command,
     )
     with store.transaction() as tx:
         tx.append_observation(
@@ -47,7 +46,7 @@ def captured_config(store, data, *, command="show running-config", complete=True
                 observation_id=OBS,
                 request_id=request.request_id,
                 device="EXAMPLE",
-                operation=request.operation,
+                operation="READ_CLI",
                 request=request,
                 status="SUCCEEDED",
                 collected_at=now,

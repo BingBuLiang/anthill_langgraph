@@ -23,8 +23,8 @@ GENERAL = "diagnosis.general"
 
 
 class OfflineNetwork:
-    topology = SimpleNamespace(
-        lab_name="documents", devices=frozenset({"EXAMPLE"}), device_capabilities={},
+    directory = SimpleNamespace(
+        lab_name="documents", devices=frozenset({"EXAMPLE"}),
     )
     inventory_source_ref = "inventory:offline"
     snapshot = SimpleNamespace(config_epoch="fixture:config", state_epoch="fixture:state")

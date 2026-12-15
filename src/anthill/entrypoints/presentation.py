@@ -22,7 +22,6 @@ from anthill.case.diagnosis import DiagnosisResult
 from anthill.case.records import CaseStatus, OutputSpec, TaskContract
 from anthill.ctbench.output import scoring_line
 from anthill.host.scopes import InvestigationScope
-from anthill.network.capabilities import CapabilityRegistry
 from anthill.topology.pool import TopologyPool
 
 _INIT_NOTE = (
@@ -37,7 +36,6 @@ def render_task_initialization(
     scope: InvestigationScope,
     notes: Sequence[str] = (),
     network_context: TopologyPool | None = None,
-    capabilities: CapabilityRegistry | None = None,
 ) -> str:
     r"""渲染任务初始化结果：$g,\pi,\omega,\eta$ 与 $\rho_0$。
 
@@ -46,8 +44,7 @@ def render_task_initialization(
         scope: 初始调查范围。
         notes: 任务解释阶段的说明，供人工复核。
         network_context: 局部网络关系视图 $\widehat T_0$；给出时展示已知关系。
-        capabilities: 能力注册表；给出时展示能力透明投影（模型可表达 / 适配器
-            可读 / 策略允许 / 案例已观察到），缺省时不展示该投影。
+
 
     Returns:
         多行纯文本摘要；不包含任何被解释成事实的报告内容。
@@ -84,7 +81,10 @@ def render_task_initialization(
     else:
         lines.append("reported context: (none)")
 
-    lines.extend(_capability_transparency_lines(task, capabilities, network_context))
+    if network_context is not None:
+        observed = sorted({edge.relation for edge in network_context.edges.values() if not edge.retracted})
+        lines.append("observed relation-types: " + (_join(observed) or "(none yet)"))
+        lines.append("Unobserved relations may still exist.")
 
     lines.extend(
         [
@@ -108,46 +108,6 @@ def render_task_initialization(
         lines.append(f"note: {note}")
     lines.append(_INIT_NOTE)
     return "\n".join(lines)
-
-
-def _capability_transparency_lines(
-    task: TaskContract,
-    capabilities: CapabilityRegistry | None,
-    network_context: TopologyPool | None,
-) -> list[str]:
-    r"""渲染能力透明投影：模型可表达 / 适配器可读 / 策略允许 / 案例已观察到。
-
-    四个维度刻意分开：模型能表达 VRRP 关系 ≠ 适配器能采集 VRRP；适配器可读 ≠
-    策略允许；策略允许 ≠ 本 Case 已观察到。缺省给出部分数据时只展示可确证的维度，
-    并在结尾明示“未观察到 ≠ 不存在”。未注册或被拒绝的操作在读取授权层以
-    `UnsupportedCapability` / `PermissionDenied` 显式拒绝，不会变成这里的“空”。
-    """
-    registered = set() if capabilities is None else set(capabilities.operations)
-    allowed = (task.allowed_operations & registered) - task.denied_operations
-    if not registered and not network_context:
-        return ["capability transparency: (capabilities not provided)"]
-    lines = ["capability transparency:"]
-    lines.append(
-        "  adapter-can-read operations: "
-        + ("(none)" if not registered else _join(sorted(registered)))
-    )
-    if registered:
-        lines.append(
-            "  policy-allowed operations: "
-            + ("(none)" if not allowed else _join(sorted(allowed)))
-        )
-    if network_context is not None:
-        observed = sorted(
-            {record.relation for record in network_context.edges.values() if not record.retracted}
-        )
-        lines.append(
-            "  observed relation-types: " + ("(none yet)" if not observed else _join(observed))
-        )
-    lines.append(
-        "  note: adapter-readable ≠ policy-allowed ≠ case-observed; "
-        "empty observed lists mean not yet observed, not absent from the network"
-    )
-    return lines
 
 
 def _output_spec_line(spec: OutputSpec | None) -> str:

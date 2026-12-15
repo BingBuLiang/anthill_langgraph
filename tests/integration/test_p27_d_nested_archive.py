@@ -12,7 +12,7 @@ from anthill.host.resources import BudgetResource as Budget
 from anthill.network.reads import ReadRequest
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.frr import READ_LLDP_NEIGHBORS
+
 
 FIRST = "O1"
 SECOND = "O2"
@@ -27,12 +27,12 @@ def publish_archives(store):
     with store.transaction() as tx:
         for identity, content in BYTES.items():
             request = ReadRequest(case_id=CASE, request_id=identity, device=DEVICE,
-                                  operation=READ_LLDP_NEIGHBORS)
+                                  command="show version")
             now = datetime.now(UTC)
             tx.append_observation(ObservationRecord(
                 case_id=CASE, observation_id=identity, request_id=identity, device=DEVICE,
-                operation=request.operation, status="SUCCEEDED", request=request,
-                collected_at=now, payload={"config_epoch":"cfg","state_epoch":"state"},raw_archive_status="AVAILABLE",
+                operation="READ_CLI", status="SUCCEEDED", request=request,
+                collected_at=now, payload={"executed_command":request.command,"config_epoch":"cfg","state_epoch":"state"},raw_archive_status="AVAILABLE",
                 raw_output_refs=(RawOutputRef(stream="stdout", digest=raw.put(content),
                                               captured_bytes=len(content)),),
             ))

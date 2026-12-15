@@ -10,7 +10,7 @@ from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose
 from anthill.host.policy import HostPolicy
 from anthill.host.resources import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.frr import READ_LLDP_NEIGHBORS, READ_VRRP_STATUS
+
 from anthill.network.reads import READ_CLI
 from anthill.reasoning.graph import EpistemicState
 
@@ -18,7 +18,6 @@ SCOPE = "diagnosis.scoping"
 DEVICE = "EXAMPLE"
 CAPTURES = {DEVICE: {"ip addr": ADDRESS}}
 CLI = {"device": DEVICE, "command": "ip addr", "purpose": "Check local addressing."}
-STATE = {"device": DEVICE, "operation": READ_LLDP_NEIGHBORS, "purpose": "Check neighbors."}
 
 
 def sdk_menu(wire, ctx):
@@ -51,14 +50,13 @@ def sdk_menu(wire, ctx):
     return menu
 
 
-@pytest.mark.parametrize("mode", ["snapshot", "mixed", "structured"])
+@pytest.mark.parametrize("mode", ["snapshot", "dynamic"])
 async def test_role_adapter_and_task_intersection_reaches_the_sdk_and_adapter(
     tmp_path, monkeypatch, mode,
 ):
     store = SQLiteDomainStore(tmp_path / "menus.db")
     submitted, turns = [], Counter()
     static = mode == "snapshot"
-    cli = mode != "structured"
     command = CLI if static else {**CLI, "command": "show version"}
 
     def respond(ctx):
@@ -66,22 +64,17 @@ async def test_role_adapter_and_task_intersection_reaches_the_sdk_and_adapter(
         turns[role] += 1
         n = turns[role]
         menu = sdk_menu(submitted[-1], ctx)
-        assert ("read_cli" in menu) == cli
+        assert "read_cli" in menu
         assert ("list_commands" in menu) == static
-        assert ("read_network_state" in menu) != static
-        if cli:
-            fields = set(menu["read_cli"]["properties"])
-            expected = {"device", "command", "purpose"}
-            if role != SCOPE:
-                expected.add("hypothesis_refs")
-            if not static:
-                expected.add("refresh_reason")
-            assert fields == expected
-            assert set(menu["read_cli"]["required"]) == {"device", "command", "purpose"}
+        assert "read_network_state" not in menu
+        fields = set(menu["read_cli"]["properties"])
+        expected = {"device", "command", "purpose"}
+        if role != SCOPE:
+            expected.add("hypothesis_refs")
         if not static:
-            fields = menu["read_network_state"]["properties"]
-            assert fields["operation"]["enum"] == [READ_LLDP_NEIGHBORS]
-            assert {"device", "operation", "purpose", "scope", "args"} <= fields.keys()
+            expected.add("refresh_reason")
+        assert fields == expected
+        assert set(menu["read_cli"]["required"]) == {"device", "command", "purpose"}
         if role == GDA:
             if n == 1:
                 return [("request", {"receiver": HVA, "content": "Check scope only."}), WAIT]
@@ -93,28 +86,21 @@ async def test_role_adapter_and_task_intersection_reaches_the_sdk_and_adapter(
         if n == 1:
             # Hidden fields and unsupported operations must also be rejected at execution.
             invalid = []
-            if cli:
-                invalid.append(("read_cli", {**command, "hypothesis_refs": []}))
+            invalid.append(("read_cli", {**command, "hypothesis_refs": []}))
             if static:
                 invalid.append(("read_cli", {**command, "refresh_reason": "Try again."}))
             else:
-                invalid.extend([
-                    ("read_network_state", {**STATE, "operation": READ_VRRP_STATUS}),
-                    ("read_network_state", {**STATE, "args": {"unexpected": True}}),
-                ])
+                invalid.append(("read_cli", {**command, "args": {"unexpected": True}}))
             return invalid
         if n == 2:
             assert feedback and all(row["outcome"] == "REJECTED" for row in feedback)
-            actions = [("read_cli", command)] if cli else []
-            if not static:
-                actions.append(("read_network_state", STATE))
-            return actions
+            return [("read_cli", command)]
         if n == 3:
             assert feedback and all(row["outcome"] == "EXECUTED" for row in feedback)
             if static:
                 return [("read_cli", {**command, "purpose": "Check a different symptom."})]
-            return [("read_cli" if cli else "read_network_state", {
-                **(command if cli else STATE), "refresh_reason": "Check for a state change.",
+            return [("read_cli", {
+                **command, "refresh_reason": "Check for a state change.",
             })]
         assert n == 4
         [reply] = feedback
@@ -133,23 +119,15 @@ async def test_role_adapter_and_task_intersection_reaches_the_sdk_and_adapter(
         expected_reads = [READ_CLI]
     else:
         env = RecordEnvironment()
-        # The Adapter has CLI and LLDP. The task also permits VRRP, but the Adapter does not.
-        supported = frozenset({READ_CLI, READ_LLDP_NEIGHBORS})
-        for target in (env, env.adapter):
-            monkeypatch.setattr(target, "supported_operations", supported, raising=False)
-        allowed = {READ_LLDP_NEIGHBORS, READ_VRRP_STATUS}
-        if cli:
-            allowed.add(READ_CLI)
+        allowed = {READ_CLI}
         result, _ = await diagnose(
             store, monkeypatch, respond, root=SCOPE, environment=env,
             submitted=submitted, allow_model_raw_output=True,
             host_policy=HostPolicy(readable_devices=frozenset({DEVICE}),
                                    allowed_operations=frozenset(allowed)),
         )
-        expected_reads = [READ_CLI, READ_LLDP_NEIGHBORS, READ_CLI] if cli else [
-            READ_LLDP_NEIGHBORS, READ_LLDP_NEIGHBORS,
-        ]
-        assert [req.operation for req in env.adapter.calls] == expected_reads
+        expected_reads = ["show version"] * 2
+        assert [req.command for req in env.adapter.calls] == expected_reads
     assert result.termination and result.termination["reason_code"] == "GLOBAL_QUIESCENCE"
     assert set(turns) == {SCOPE, GDA, HVA}
     with store.transaction(write=False) as tx:

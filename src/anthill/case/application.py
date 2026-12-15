@@ -14,6 +14,7 @@ from anthill.contracts.errors import ContractViolation
 from anthill.entrypoints.input import freeze_task
 from anthill.entrypoints.interpretation import draft_interpretation
 from anthill.entrypoints.presentation import render_task_initialization
+from anthill.evidence.raw_outputs import RawOutputStore
 from anthill.host import budget as resources
 from anthill.host import task_admission
 from anthill.host.epochs import ContextEpochs
@@ -27,9 +28,7 @@ from anthill.infrastructure.diagnosis_trace import (
     runtime_source_identity,
 )
 from anthill.infrastructure.storage.diagnosis import persist_initial
-from anthill.network.capabilities import frr_capabilities
 from anthill.network.inventory import attested_inventory
-from anthill.network.raw_outputs import RawOutputStore
 from anthill.network.reads import READ_CLI
 from anthill.topology.pool import TopologyPool
 
@@ -40,9 +39,8 @@ def _deployment(network):
         config_epoch=snapshot.config_epoch, state_epoch=snapshot.state_epoch,
     ) if snapshot else ContextEpochs()
     inventory = attested_inventory(
-        lab_name=network.topology.lab_name, devices=network.topology.devices,
+        lab_name=network.directory.lab_name, devices=network.directory.devices,
         source_ref=network.inventory_source_ref, config_epoch=epochs.config_epoch,
-        device_capabilities=network.topology.device_capabilities,
     )
     return epochs, inventory
 
@@ -50,13 +48,12 @@ def _deployment(network):
 class VerificationCaseApplication:
     def __init__(
         self, *, environment, host_policy=None, quotas=resources.DEFAULT_QUOTAS,
-        wall_time_seconds=600, case_timeout_seconds=None, capabilities=None, domain_store=None,
+        wall_time_seconds=600, case_timeout_seconds=None, domain_store=None,
         allow_model_raw_output=False, model_factory=None, roles=None,
         root="diagnosis.scoping", inbox_capacity=None,
     ):
         self._environment = environment
         self._host_policy = host_policy
-        self._capabilities = frr_capabilities() if capabilities is None else capabilities
         self._quotas = dict(quotas)
         self._store = domain_store
         self._model_factory = model_factory
@@ -111,7 +108,7 @@ class VerificationCaseApplication:
         async with timeout(max(0, deadline - time())):
             network = (await self._environment.connect()).with_raw_outputs(raw_outputs)
         policy, interpretation, notes, seed_hints = await task_admission.interpret_request(
-            command, draft=draft, session=network, capabilities=self._capabilities,
+            command, draft=draft, session=network,
             model=model, trace=trace, host_policy=self._host_policy, budget=budget,
             deadline=deadline,
         )
@@ -126,7 +123,7 @@ class VerificationCaseApplication:
         })
         if model is not None:
             await run_diagnosis(
-                store, case_id, network=network, capabilities=self._capabilities,
+                store, case_id, network=network,
                 epochs=epochs, roles=self._roles, model=model, root=self._root,
                 limits=limits, quotas=self._quotas, budget=budget,
                 initial=(case, inventory, trace.events),
@@ -141,13 +138,12 @@ class VerificationCaseApplication:
                 initialization_budget=budget,
             )
         topology = TopologyPool(case_id=case_id)
-        scope = initialize_scope(task=task, case_id=case_id, known_topology=network.topology.devices)
+        scope = initialize_scope(task=task, case_id=case_id, known_topology=network.directory.devices)
         return CaseRunResult(
             case_id=case_id, status=CaseStatus.CREATED,
             rendered_answer=render_task_initialization(
                 task=task, scope=scope,
                 notes=notes, network_context=topology,
-                capabilities=self._capabilities,
             ),
         )
 
@@ -183,9 +179,7 @@ class VerificationCaseApplication:
             raise ContractViolation("RECOVERY_DEPLOYMENT_CHANGED")
         policy = self._host_policy
         task = saved_case.task
-        available = self._capabilities.operations | (
-            {READ_CLI} if policy is not None and READ_CLI in policy.allowed_operations else set()
-        )
+        available = {READ_CLI}
         if not task.allowed_operations <= available or (
             policy is not None and (
                 not task.readable_devices <= policy.readable_devices - policy.denied_read_devices
@@ -200,7 +194,7 @@ class VerificationCaseApplication:
         if type(model.token_bound) is not int or not 0 < model.token_bound <= limits["token_bound"]:
             raise ContractViolation("RECOVERY_PROVIDER_BOUND_CHANGED")
         await run_diagnosis(
-            store, case_id, network=network, capabilities=self._capabilities,
+            store, case_id, network=network,
             epochs=epochs, roles=self._roles, model=model, root=self._root, limits=limits,
             quotas=self._quotas, recover=True, trace=trace, read_seconds=self._read_seconds,
             allow_model_raw_output=self._allow_raw,

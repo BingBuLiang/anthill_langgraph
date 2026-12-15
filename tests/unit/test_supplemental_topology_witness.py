@@ -15,8 +15,9 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.case.records import TaskContract
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.observations import ObservationRecord
+from anthill.network.reads import ReadRequest
 from anthill.ctbench.session import CTBenchReadPolicy, capture_commands
-from anthill.network.raw_outputs import RawOutputStore
+from anthill.evidence.raw_outputs import RawOutputStore
 
 
 def test_supplemental_ospf_witness_uses_real_same_actor_receipts_and_static_bytes():
@@ -47,10 +48,23 @@ def test_supplemental_ospf_witness_uses_real_same_actor_receipts_and_static_byte
                 "SELECT payload FROM diagnosis_events WHERE case_id = ? ORDER BY sequence", (case_id,),
             )
         ]
+        def witness(payload):
+            # Inspect the historical receipt without opening the journal for migration.
+            row = json.loads(payload)
+            req = row["request"]
+            assert req["operation"] == "READ_CLI" and set(req["args"]) == {"command"}
+            row["request"] = ReadRequest(
+                request_id=req["request_id"], case_id=req["case_id"], device=req["device"],
+                command=req["args"]["command"], task_ref=req.get("task_ref"),
+            )
+            return ObservationRecord.model_validate({
+                k:v for k,v in row.items() if k not in {"normalization_status","normalization_error"}
+            })
+
         observations = {
             observation.observation_id: observation
             for (payload,) in db.execute("SELECT payload FROM observations WHERE case_id = ?", (case_id,))
-            for observation in (ObservationRecord.model_validate({k:v for k,v in json.loads(payload).items() if k not in {"normalization_status","normalization_error"}}),)
+            for observation in (witness(payload),)
         }
         invalidated = {ref for (ref,) in db.execute(
             "SELECT evidence_id FROM evidence_invalidations WHERE case_id = ?", (case_id,),
@@ -89,7 +103,7 @@ def test_supplemental_ospf_witness_uses_real_same_actor_receipts_and_static_byte
         assert any(row["invocation"] == delivered["invocation"] for row in events("model_response_acknowledged"))
         observation = observations[wire["observation_id"]]
         assert observation.status == "SUCCEEDED" and observation.device == device.upper()
-        assert observation.request is not None and observation.request.args["command"] == command
+        assert observation.request is not None and observation.request.command == command
         ReadPermissionPolicy.for_task(task).check(task, observation.request)
         assert f"ev:{observation.observation_id}:raw-cli" not in invalidated
         actors.add(delivered["actor"])

@@ -4,9 +4,10 @@ import asyncio
 import json
 import re
 import sys
-from datetime import datetime
 from contextlib import ExitStack
 from dataclasses import replace
+from datetime import datetime
+from functools import partial
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from tempfile import mkdtemp
@@ -16,35 +17,35 @@ from uuid import uuid4
 from pydantic import JsonValue
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.infrastructure.agent_trajectory import export_agent_trajectory
 from anthill.case.application import VerificationCaseApplication
-from anthill.host.budget import DEFAULT_QUOTAS
-from anthill.infrastructure.diagnosis_graph_export import export_graphs
-from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-from anthill.host.policy import HostPolicy
-from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.infrastructure.topology_export import export_topology
-from anthill.case.records import OutputSpec
 from anthill.case.commands import CaseRunResult, StartDiagnosisCommand
-from anthill.host.resources import BudgetResource
-from anthill.case.records import CaseStatus
+from anthill.case.records import CaseStatus, DiagnosisGoal, OutputSpec, TaskContract
 from anthill.contracts.errors import DomainError
-from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
-from anthill.experiments.model_audit import archive_sdk_http
-from anthill.experiments.cost_guard import guard_case_model_cost
 from anthill.ctbench.session import CTBenchEnvironment
-from anthill.entrypoints.replay import export_replay
 from anthill.entrypoints.pipeline import (
     config_enabled,
     deepseek_thinking_enabled,
-    load_pipeline_config,
     diagnosis_enabled,
+    load_pipeline_config,
 )
+from anthill.entrypoints.replay import export_replay
+from anthill.evidence.observations import InMemoryObservationStore
+from anthill.evidence.raw_outputs import RawOutputStore
+from anthill.experiments.cost_guard import guard_case_model_cost
+from anthill.experiments.model_audit import archive_sdk_http
+from anthill.host.budget import DEFAULT_QUOTAS
+from anthill.host.permissions import ReadPermissionPolicy
+from anthill.host.policy import HostPolicy
+from anthill.host.resources import BudgetResource
 from anthill.host.structured import CASE_MODEL_SECONDS
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
-from anthill.network.capabilities import CapabilityRegistry
-from anthill.network.raw_outputs import RawOutputStore
+from anthill.infrastructure.agent_trajectory import export_agent_trajectory
+from anthill.infrastructure.diagnosis_graph_export import export_graphs
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.topology_export import export_topology
+from anthill.network.reads import READ_CLI, ReadRequest
 
 REPLAY_GUIDANCE = (
     "These are static CTBench captures. Use read_cli with the authorized replay catalog. "
@@ -125,12 +126,20 @@ async def _probe(
     case_id = case_prefix + uuid4().hex
     archive = RawOutputStore(directory / "outputs", case_id)
     session = (await environment.connect()).with_raw_outputs(archive)
-    result = await session.read(ReadRequest(
+    task = TaskContract(
+        question="Offline CLI probe", goal=DiagnosisGoal.single_symptom("Inspect replay capture"),
+        readable_devices=frozenset(session.command_catalog), allowed_operations={READ_CLI},
+    )
+    gateway = session.gateway(
+        case_id=case_id, observations=InMemoryObservationStore(),
+        authorize=partial(ReadPermissionPolicy.for_task(task).check, task), initiator="probe",
+    )
+    result = await gateway.read(ReadRequest(
         request_id=f"probe:{uuid4().hex}", case_id=case_id, device=device.upper(),
-        operation=READ_CLI, args={"command": command},
+        command=command,
     ))
     print(result.model_dump_json(indent=2))
-    if args.search and result.raw_output_refs:
+    if args.search and result.usable_stdout:
         [ref] = result.raw_output_refs
         hits = archive.search(
             ref.digest, ref.captured_bytes, args.search.encode(), 0, ref.captured_bytes,
@@ -168,7 +177,7 @@ async def _diagnose(
         )
 
     app = VerificationCaseApplication(
-        environment=environment, capabilities=CapabilityRegistry(()),
+        environment=environment,
         host_policy=HostPolicy(
             readable_devices=readable_devices, allowed_operations=frozenset({READ_CLI}),
             excluded_fault_targets=frozenset(item.upper() for item in case.excluded_fault_devices),

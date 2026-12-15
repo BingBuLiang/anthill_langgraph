@@ -7,7 +7,7 @@ from pydantic import AwareDatetime, Field, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation
-from anthill.network.reads import ReadRequest
+from anthill.network.reads import READ_CLI, ReadRequest
 
 
 class ObservationStatus(StrEnum):
@@ -138,7 +138,8 @@ class ObservationRecord(StrictModel):
             self.request_id == request.request_id
             and self.case_id == request.case_id
             and self.device == request.device
-            and self.operation == request.operation
+            and self.operation == READ_CLI
+            and self.payload.get("executed_command", request.command) == request.command
             and (self.request is None or self.request == request)
         )
 

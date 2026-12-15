@@ -3,7 +3,7 @@
 import pytest
 
 from anthill.network.cli_policy import (
-    DEFAULT_CLI_SAFETY_POLICY,
+    FRR_READ_POLICY,
     FRR_CLI_POLICY_VERSION,
     FRR_PLATFORM,
 )
@@ -42,7 +42,7 @@ from anthill.network.cli_policy import (
 def test_admits_reviewed_frr_commands_without_capability(
     command: str, expected_family: str, expected_format: str
 ) -> None:
-    decision = DEFAULT_CLI_SAFETY_POLICY.admit(platform=FRR_PLATFORM, command=command)
+    decision = FRR_READ_POLICY.admit(platform=FRR_PLATFORM, command=command)
     assert decision.admitted is True
     assert decision.policy_version == FRR_CLI_POLICY_VERSION
     assert decision.command_family == expected_family
@@ -51,7 +51,7 @@ def test_admits_reviewed_frr_commands_without_capability(
 
 
 def test_normalizes_extra_spaces_consistently() -> None:
-    decision = DEFAULT_CLI_SAFETY_POLICY.admit(
+    decision = FRR_READ_POLICY.admit(
         platform=FRR_PLATFORM, command="  show   ip   ospf   neighbor   json  "
     )
     assert decision.admitted is True
@@ -68,6 +68,7 @@ def test_normalizes_extra_spaces_consistently() -> None:
         (FRR_PLATFORM, "", "EMPTY_COMMAND"),
         (FRR_PLATFORM, "   ", "EMPTY_COMMAND"),
         (FRR_PLATFORM, "show ip ospf\nconfigure terminal", "UNSAFE_SYNTAX"),
+        (FRR_PLATFORM, "show version\n", "UNSAFE_SYNTAX"),
         (FRR_PLATFORM, "show ip ospf; id", "UNSAFE_SYNTAX"),
         (FRR_PLATFORM, "show ip ospf | include Full", "UNSAFE_SYNTAX"),
         (FRR_PLATFORM, "show ip ospf > /tmp/out", "UNSAFE_SYNTAX"),
@@ -94,7 +95,7 @@ def test_normalizes_extra_spaces_consistently() -> None:
 def test_denies_unsafe_ambiguous_sensitive_and_unsupported_commands(
     platform: str | None, command: str, expected_code: str
 ) -> None:
-    decision = DEFAULT_CLI_SAFETY_POLICY.admit(platform=platform, command=command)
+    decision = FRR_READ_POLICY.admit(platform=platform, command=command)
     assert decision.admitted is False
     assert decision.reason_code == expected_code
     assert decision.argv is None

@@ -11,17 +11,18 @@ from anthill.infrastructure.storage.diagnosis import persist_initial
 
 
 async def run_diagnosis(
-    store, case_id, *, network, capabilities, epochs, roles, model, root, limits, quotas,
+    store, case_id, *, network, epochs, roles, model, root, limits, quotas,
     trace, read_seconds, budget=None, recover=False, allow_model_raw_output=False, initial=None,
 ):
     hooks = runtime_hooks(
         command_catalog=getattr(network, "command_catalog", None),
-        store=store, roles=roles, capabilities=capabilities, epochs=epochs,
+        store=store, roles=roles, epochs=epochs,
         read_seconds=read_seconds,
         allow_model_raw_output=allow_model_raw_output,
         read_gateway=lambda active_case, observations, initiator: network.gateway(
-            case=active_case, capabilities=capabilities, observations=observations,
-            permissions=ReadPermissionPolicy.for_task(active_case.task), initiator=initiator,
+            case_id=active_case.case_id, observations=observations,
+            authorize=partial(ReadPermissionPolicy.for_task(active_case.task).check, active_case.task),
+            initiator=initiator,
         ),
     )
     model.validate_input = lambda wire: validate_runtime_input(

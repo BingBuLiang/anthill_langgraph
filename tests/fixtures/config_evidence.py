@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
-from anthill.network.frr import compile_read
+
 
 
 SAMPLE_CONFIG = """Building configuration...
@@ -18,7 +18,7 @@ end
 
 
 def archived_config(archive, request, data=SAMPLE_CONFIG, *, collected_at=None, **updates):
-    payload = dict(command=compile_read(request).command, config_epoch="C1", state_epoch="S1")
+    payload = dict(executed_command=request.command, source="CTBENCH_STATIC_REPLAY", config_epoch="C1", state_epoch="S1")
     payload.update(updates.pop("payload", {}))
     ref = RawOutputRef(
         stream="stdout", digest=archive.put(data), captured_bytes=len(data),
@@ -26,7 +26,7 @@ def archived_config(archive, request, data=SAMPLE_CONFIG, *, collected_at=None, 
     )
     return ObservationRecord(
         observation_id=f"obs:{request.request_id}", request_id=request.request_id,
-        case_id=request.case_id, device=request.device, operation=request.operation,
+        case_id=request.case_id, device=request.device, operation="READ_CLI",
         status="SUCCEEDED", collected_at=collected_at or datetime.now(UTC), payload=payload,
         request=request, raw_archive_status="AVAILABLE",
         raw_output_refs=(ref,),

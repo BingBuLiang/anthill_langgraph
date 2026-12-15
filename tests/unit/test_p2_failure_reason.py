@@ -4,56 +4,25 @@ from datetime import UTC, datetime
 
 import pytest
 
-from anthill.network.reads import ReadRequest, ReadScope
-from anthill.evidence.observations import ObservationRecord
-from anthill.network.capabilities import DomainClosure
-from anthill.evidence.observations import ObservationStatus
-from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
+from anthill.evidence.observations import ObservationRecord, ObservationStatus
+from anthill.network.reads import ReadRequest
 
 NOW = datetime(2026, 11, 22, tzinfo=UTC)
-PREFIX = "10.10.10.0/24"
-READ_SCOPE = ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib")
 from anthill.network.tools import read_feedback
 
 
-# --------------------------------------------------------------------------- #
-# 1. 解释层：非 SUCCEEDED 观测把 error_code 上浮到 InterpretationResult
-# --------------------------------------------------------------------------- #
+def _request():
+    return ReadRequest(request_id="req", case_id="case", device="CE", command="show version")
 
 
-def _registry() -> CapabilityRegistry:
-    return CapabilityRegistry(
-        [
-            BgpRouteCapability(
-                parser_version="parser",
-                semantic_model_version="route-v1",
-                negative_proof=DomainClosure.CLOSED_WORLD,
-            )
-        ]
-    )
-
-
-def _request(*, request_id: str = "req") -> ReadRequest:
-    return ReadRequest(
-        request_id=request_id,
-        case_id="case",
-        device="CE",
-        operation=READ_BGP_ROUTE,
-        scope=READ_SCOPE,
-        args={"prefix": PREFIX},
-    )
-
-
-def _failing_observation(
-    *, status: ObservationStatus, error_code: str | None
-) -> ObservationRecord:
+def _failing_observation(*, status: ObservationStatus, error_code: str | None) -> ObservationRecord:
     request = _request()
     return ObservationRecord(
         observation_id="obs:fail",
         request_id=request.request_id,
         case_id=request.case_id,
         device=request.device,
-        operation=request.operation,
+        operation="READ_CLI",
         status=status,
         collected_at=NOW,
         payload={},
@@ -72,39 +41,18 @@ def _failing_observation(
         (ObservationStatus.UNSUPPORTED, "OPERATION_UNSUPPORTED"),
     ],
 )
-def test_error_code_in_network_feedback(
-    status, error_code
-) -> None:
+def test_error_code_in_network_feedback(status, error_code) -> None:
     """取证的物理失败带着原始 error_code 上浮，不折叠成“没细节的取证状态”。"""
     request = _request()
     observation = _failing_observation(status=status, error_code=error_code)
 
-    result = read_feedback(observation,request)
+    result = read_feedback(observation, request)
 
     assert result.status is status
     assert result.error_code == error_code
     assert not observation.usable_stdout
 
 
-def test_succeeded_observation_has_no_error_code_and_parses() -> None:
-    """成功观测的 `error_code` 为 `None`，正常走解析路径。"""
-    request = _request()
-    observation = _failing_observation(
-        status=ObservationStatus.SUCCEEDED,
-        error_code=None,
-    ).model_copy(
-        update={
-            "payload": {
-                "scope": {"device": "CE", "prefix": PREFIX, **READ_SCOPE.model_dump()},
-                "routes": [{"prefix": PREFIX}],
-                "completeness": "COMPLETE",
-                "config_epoch": "C1",
-                "state_epoch": "S1",
-            }
-        }
-    )
-
-    result = read_feedback(observation,request)
-
-    assert result.error_code is None
-    assert _registry().get(request.operation).interpret_payload(request,observation.payload).evidence
+def test_succeeded_observation_has_no_error_code():
+    observation = _failing_observation(status=ObservationStatus.SUCCEEDED, error_code=None)
+    assert read_feedback(observation, _request()).error_code is None

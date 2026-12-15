@@ -8,6 +8,9 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.evidence.capture import capture_matches_request
+from anthill.evidence.raw_outputs import MAX_CAPTURE_BYTES
+from anthill.evidence.read_reuse import observation_fresh
 from anthill.evidence.tools import (
     OBSERVATION_SEARCH_ACTIONS,
     SearchObservations,
@@ -16,9 +19,6 @@ from anthill.host.epochs import current_epochs
 from anthill.host.evidence_access import search_locator_current
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.host.resources import BudgetResource
-from anthill.network.capture import capture_within_projection
-from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
-from anthill.network.read_reuse import observation_fresh
 
 
 def prepare_archive_search(
@@ -45,7 +45,7 @@ def prepare_archive_search(
             or not row.usable_stdout
             or row.request is None
             or not row.matches_request(row.request)
-            or not capture_within_projection(row)
+            or not capture_matches_request(row)
         ):
             raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
         # Search distinguishes a denied device from an unavailable capture.

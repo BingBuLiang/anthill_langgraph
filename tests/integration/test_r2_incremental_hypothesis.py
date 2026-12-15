@@ -20,7 +20,7 @@ from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.frr import READ_LLDP_NEIGHBORS
+
 from anthill.reasoning.graph import EpistemicState
 
 
@@ -233,7 +233,7 @@ async def test_invalid_candidate_target_or_source_does_not_commit(tmp_path, monk
         respond,
         host_policy=HostPolicy(
             readable_devices=frozenset({"EXAMPLE"}),
-            allowed_operations=frozenset({READ_LLDP_NEIGHBORS}),
+            allowed_operations=frozenset({"READ_CLI"}),
             excluded_fault_targets=frozenset({"EXAMPLE"})
             if invalid == "excluded-target"
             else frozenset(),

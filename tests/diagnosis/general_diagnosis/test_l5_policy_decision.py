@@ -19,7 +19,7 @@ from anthill.entrypoints.presentation import render_diagnosis_result
 
 from anthill.host.decision_sources import response_sources
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.capabilities import BgpRouteScope
+
 from anthill.case.decision import TERMINAL_PROPOSAL, evaluate_response
 from anthill.reasoning.graph import EpistemicState
 
@@ -69,8 +69,8 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
         ),
     )
 
-    route = BgpRouteScope(device=DEVICE,vrf="default",afi_safi="ipv4",table=view,prefix=PREFIX,peer=peer)
-    lines = [CONFIG_LINE, f"neighbor {PEER} route-map IMPORT-UPLINK in", route.domain]
+    route = f"{DEVICE} default ipv4 {view} {PREFIX} peer {peer}"
+    lines = [CONFIG_LINE, f"neighbor {PEER} route-map IMPORT-UPLINK in", route]
     if history in {"processed","omitted"}:
         lines.append(f"{PEER} Established")
     state = EpistemicState(case_id=case.case_id)
@@ -103,7 +103,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
             config = index < 2
             command = "show running-config" if config else "show ip bgp"
             request = ReadRequest(request_id=f"request:{index}",case_id=case.case_id,device=DEVICE,
-                                  operation="READ_CLI",args={"command":command})
+                                  command=command)
             header = f"hostname {DEVICE}\n".encode() if config else b""
             line = (text+"\n").encode()
             data = header + line + (b"end\n" if config else b"")
@@ -111,7 +111,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
                             captured_bytes=len(data),capture_complete=True)
             row=tx.register_observation(ObservationRecord(
                 observation_id=request.request_id, request_id=request.request_id,case_id=case.case_id,
-                device=DEVICE, operation=request.operation,status="SUCCEEDED",collected_at=datetime.now(UTC),
+                device=DEVICE, operation="READ_CLI",status="SUCCEEDED",collected_at=datetime.now(UTC),
                 request=request, raw_archive_status="AVAILABLE",raw_output_refs=(raw,),
                 payload={"source":"CTBENCH_STATIC_REPLAY","executed_command":command,**EPOCHS.model_dump()}))
             span=register_span(tx,case.case_id,row.observation_id,raw,len(header),line)

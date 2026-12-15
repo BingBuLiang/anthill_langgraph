@@ -4,8 +4,8 @@ import pytest
 
 from anthill.evidence.pool import register_span
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.frr import READ_DEVICE_CONFIG
-from anthill.network.raw_outputs import RawOutputStore
+
+from anthill.evidence.raw_outputs import RawOutputStore
 from anthill.network.reads import ReadRequest
 from tests.fixtures.config_evidence import SAMPLE_CONFIG, archived_config
 
@@ -14,8 +14,7 @@ def request(section="bgp", device="CE", case_id="case-cfg"):
     return ReadRequest(
         case_id=case_id,
         device=device,
-        operation=READ_DEVICE_CONFIG,
-        args={"section": section},
+        command="show running-config" if section=="all" else "show running-config bgpd",
         request_id="cfg-new",
     )
 

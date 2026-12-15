@@ -13,7 +13,7 @@ from anthill.ctbench.session import CTBenchEnvironment
 from anthill.host.policy import HostPolicy
 from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.capabilities import CapabilityRegistry
+
 
 MARKER = "The local sample contains 41 records."
 COMMAND = "display interface brief"
@@ -98,7 +98,7 @@ async def test_archive_locator_differs_from_authorized_restored_material(
 
     _, wires = await diagnose(
         store, monkeypatch, respond, environment=replay.environment(),
-        host_policy=READ_POLICY, capabilities=CapabilityRegistry(()),
+        host_policy=READ_POLICY,
         allow_model_raw_output=allow_raw, submitted=calls,
     )
     assert len(calls) >= (4 if allow_raw else 3) and replay.reads == 1 and bool(refs) == allow_raw
@@ -174,7 +174,7 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
 
     result, wires = await diagnose(
         store, monkeypatch, respond, submitted=calls, environment=replay.environment(),
-        host_policy=READ_POLICY, capabilities=CapabilityRegistry(()), allow_model_raw_output=True,
+        host_policy=READ_POLICY,  allow_model_raw_output=True,
     )
     assert result.status is CaseStatus.ABSTAINED and replay.reads == 1
     reopened = SQLiteDomainStore(store.path)
@@ -192,9 +192,11 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
 @pytest.mark.parametrize("catalog", [False, True])
 async def test_catalog_hidden_without_backend_or_cli_permission(tmp_path, monkeypatch, catalog):
     menus = []
-    options = dict(environment=Replay().environment(), host_policy=HostPolicy(
-        readable_devices={"EXAMPLE"}, allowed_operations={"READ_LLDP_NEIGHBORS"},
-    )) if catalog else {}
+    options = {}
+    if catalog:
+        options = dict(environment=CTBenchEnvironment(Replay(), 98, {"EXAMPLE": ("show running-config bgpd",)}),
+                       host_policy=HostPolicy(readable_devices={"EXAMPLE"}, allowed_operations={"READ_CLI"},
+                                              allowed_config_sections=set()))
     await diagnose(SQLiteDomainStore(tmp_path / "menu.db"), monkeypatch, lambda ctx: [WAIT],
                    menus=menus, **options)
     assert menus and all("list_commands" not in menu for menu in menus)
@@ -233,7 +235,7 @@ async def test_partial_reply_and_out_of_catalog_read_are_not_disclosed(tmp_path,
         return [WAIT]
 
     await diagnose(store, monkeypatch, respond, submitted=calls, environment=replay.environment(),
-                   host_policy=READ_POLICY, capabilities=CapabilityRegistry(()), allow_model_raw_output=True)
+                   host_policy=READ_POLICY,  allow_model_raw_output=True)
     assert len(calls) >= 4 and replay.reads == 1
     assert MARKER not in json.dumps(calls)
     with store.transaction(write=False) as tx:
@@ -286,11 +288,11 @@ async def test_interface_only_catalog_limits_read_and_restore(tmp_path, monkeypa
 
     await diagnose(store, monkeypatch, respond, submitted=wires,
                    environment=CTBenchEnvironment(client, 98, {"EXAMPLE": (scoped,)}),
-                   host_policy=READ_POLICY, capabilities=CapabilityRegistry(()), allow_model_raw_output=True)
+                   host_policy=READ_POLICY,  allow_model_raw_output=True)
     assert len(wires) >= 5 and client.reads == 1 and outside not in json.dumps(wires)
     with store.transaction(write=False) as tx:
         [obs] = tx.observations(CASE)
-        assert obs.request.args["command"] == scoped
+        assert obs.request.command == scoped
         assert outside not in str(tx.spans(CASE,limit=-1))
 
 
@@ -347,7 +349,7 @@ async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path
     result, _ = await diagnose(
         store, monkeypatch, respond, root=scoping, submitted=calls,
         environment=replay.environment(), host_policy=READ_POLICY,
-        capabilities=CapabilityRegistry(()), allow_model_raw_output=True,
+         allow_model_raw_output=True,
     )
     assert result.status == CaseStatus.COMPLETED and replay.reads == 1
     assert result.diagnosis_result.diagnostic_decision == "partial"

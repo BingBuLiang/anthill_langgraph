@@ -9,7 +9,7 @@ from anthill.host.resources import BudgetResource as Budget
 from anthill.network.reads import READ_CLI
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
-from anthill.network.cli_policy import DEFAULT_CLI_SAFETY_POLICY
+from anthill.network.cli_policy import FRR_READ_POLICY
 
 
 async def test_no_fabricated_handoff_when_case_call_budget_expires(tmp_path, monkeypatch):
@@ -46,7 +46,7 @@ async def test_permission_and_command_denials_do_not_acquire_initial_evidence(
         n = len(submitted)
         if n == 1:
             return [
-                ("read_network_state", {**READ[1], "device": "PRIVATE"}),
+                ("read_cli", {**READ[1], "device": "PRIVATE"}),
                 ("read_cli", {"device": "EXAMPLE", "command": "configure terminal",
                               "purpose": "Invalid fixture command."}),
             ]
@@ -57,7 +57,7 @@ async def test_permission_and_command_denials_do_not_acquire_initial_evidence(
             assert unsafe["outcome"] == "REJECTED" and unsafe["reason_code"] == "MODE_SWITCH_OR_WRITE_DENIED"
             [issue] = unsafe["detail"]
             assert issue["device"] == "EXAMPLE" and issue["code"] == unsafe["reason_code"]
-            decision = DEFAULT_CLI_SAFETY_POLICY.admit(
+            decision = FRR_READ_POLICY.admit(
                 platform="frr", command="configure terminal", device="EXAMPLE",
             )
             assert not decision.admitted and decision.reason_code == issue["code"]
@@ -66,7 +66,7 @@ async def test_permission_and_command_denials_do_not_acquire_initial_evidence(
 
     policy = HostPolicy(
         readable_devices=frozenset({"EXAMPLE"}),
-        allowed_operations=frozenset({READ_CLI, READ[1]["operation"]}),
+        allowed_operations=frozenset({READ_CLI}),
     )
     result, _ = await diagnose(
         store, monkeypatch, respond, root=SCOPE, environment=env, host_policy=policy, submitted=submitted,
@@ -86,7 +86,7 @@ async def test_read_material_rolls_back_on_journal_failure_retaining_charge(tmp_
     n = 0
 
     def fail_once(tx, case_id, **event):
-        if event.get("kind") == "action" and event.get("name") == "read_network_state":
+        if event.get("kind") == "action" and event.get("name") == "read_cli":
             raise RuntimeError("store failure after remote read, before journal commit")
         return record(tx, case_id, **event)
 
@@ -103,5 +103,5 @@ async def test_read_material_rolls_back_on_journal_failure_retaining_charge(tmp_
         assert not tx.observations(CASE) and not tx.spans(CASE) and not tx.topology(CASE).edges
         ledger = tx.budget(CASE)[1]
         assert sum(row.get(Budget.NETWORK_READ, 0) for row in ledger.reservations.values()) == 1
-        assert not any(row["kind"] == "action" and row["name"] == "read_network_state"
+        assert not any(row["kind"] == "action" and row["name"] == "read_cli"
                        for row in tx.diagnosis_events(CASE))

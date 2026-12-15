@@ -8,6 +8,8 @@ from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.anchors import capture_for, substantive_text, verify_slice
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.pool import register_span
+from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
+from anthill.evidence.read_reuse import observation_fresh
 from anthill.evidence.tools import (
     OBSERVATION_READ_ACTIONS,
     InspectEvidenceAction,
@@ -17,8 +19,6 @@ from anthill.host.epochs import current_epochs
 from anthill.host.evidence_access import authorized_stdout, delivered_archive_ranges
 from anthill.host.history import delivery_receipt, raw_span_visible
 from anthill.host.resources import BudgetResource
-from anthill.network.raw_outputs import MAX_WINDOW_BYTES
-from anthill.network.read_reuse import observation_fresh
 
 
 def inspect(tx, case_id, actor, args: InspectEvidenceAction, *, material, allow_text, charge):

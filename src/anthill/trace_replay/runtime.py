@@ -4,8 +4,8 @@ import json
 from collections import Counter
 
 from anthill.entrypoints.presentation import render_diagnosis_result
+from anthill.evidence.raw_outputs import RawOutputError
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.raw_outputs import RawOutputError
 
 from .events import ROLES
 from .parser import attach_request, sdk
@@ -81,11 +81,11 @@ def normalize(tx, case_id, trace, sdk_root):
                     e["submission"] = raw["outcome"]
                 if isinstance(result, dict):
                     e["result"] = result.get("status") or e["result"]
-                    if raw["name"] in ("read_cli", "read_network_state") and result.get(
+                    if raw["name"] == "read_cli" and result.get(
                         "observation_id"
                     ):
-                        request = result.get("request") or {}
-                        e["read"] = [request.get("device"), request.get("args", {}).get("command")]
+                        read_request = result.get("request") or {}
+                        e["read"] = [read_request.get("device"), read_request.get("command")]
                         e["physical"] = result.get("physical_reads", 0)
         if raw.get("outcome") in ("REJECTED", "FAILED") or e["result"] == "FAILED":
             e["failure"] = e["result"]

@@ -5,7 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 from anthill.evidence.observations import RawOutputRef
-from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputError, RawOutputStore
+from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES, RawOutputError, RawOutputStore
 
 
 def test_atomic_content_deduplication_and_case_isolation(tmp_path) -> None:
@@ -101,7 +101,7 @@ def test_committed_case_authority_and_legacy_observations(tmp_path) -> None:
 
     task = TaskContract(
         question="Where is the route?", goal=DiagnosisGoal.single_symptom("route missing"),
-        readable_devices={"CE"}, allowed_operations={"READ_DEVICE_CONFIG"},
+        readable_devices={"CE"}, allowed_operations={"READ_CLI"},
         allowed_config_sections={"bgp"},
     )
     first = CaseRecord(case_id="case:first", task=task)
@@ -111,12 +111,12 @@ def test_committed_case_authority_and_legacy_observations(tmp_path) -> None:
     digest = outputs.put(b"one\n")
     request = ReadRequest(
         case_id=first.case_id, request_id="read-1", device="CE",
-        operation="READ_DEVICE_CONFIG", args={"section": "bgp"},
+        command="show running-config bgpd",
     )
     legacy = {
         "observation_id": "obs:old", "request_id": request.request_id, "case_id": first.case_id,
-        "device": request.device, "operation": request.operation,
-        "status": ObservationStatus.SUCCEEDED,
+        "device": request.device, "operation": "READ_CLI",
+        "status": ObservationStatus.SUCCEEDED, "payload":{"executed_command":request.command},
         "collected_at": datetime.now(UTC), "request": request,
     }
     observed = ObservationRecord.model_validate(legacy | {

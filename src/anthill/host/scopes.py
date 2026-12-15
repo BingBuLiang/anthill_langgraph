@@ -1,4 +1,4 @@
-"""Static scope presentation and network query selectors, never grants."""
+"""Static device scope hints, never grants."""
 
 from collections.abc import Mapping
 from enum import StrEnum
@@ -7,7 +7,6 @@ from typing import Any, Self
 from pydantic import Field, model_validator
 
 from anthill.contracts.base import StrictModel
-from anthill.network.read_types import InvestigationTarget
 
 
 class ScopeReadiness(StrEnum):
@@ -24,9 +23,6 @@ class InvestigationScope(StrictModel):
     scope_id: str = Field(min_length=1)
     case_id: str = Field(min_length=1)
     revision: int = Field(strict=True, ge=0)
-    targets: tuple[InvestigationTarget, ...] = ()
-    path_refs: tuple[str, ...] = ()
-
     observation_targets: frozenset[str] = frozenset()
     fault_search_targets: frozenset[str] = frozenset()
     protocol_domains: frozenset[str] = frozenset()
@@ -39,41 +35,16 @@ class InvestigationScope(StrictModel):
     @model_validator(mode="before")
     @classmethod
     def derive_device_footprint(cls, data: Any) -> Any:
-        """从精确目标补齐设备足迹；未显式给出故障范围时默认等于足迹。"""
+        """未显式给出故障范围时默认等于足迹。"""
         if not isinstance(data, Mapping):
             return data
         values = dict(data)
-        targets = values.get("targets") or ()
-        if not values.get("observation_targets") and targets:
-            devices: set[str] = set()
-            for target in targets:
-                device = (
-                    target.device
-                    if isinstance(target, InvestigationTarget)
-                    else target.get("device")
-                    if isinstance(target, Mapping)
-                    else None
-                )
-                if isinstance(device, str) and device:
-                    devices.add(device)
-            values["observation_targets"] = frozenset(devices)
         if "fault_search_targets" not in values:
             values["fault_search_targets"] = values.get("observation_targets") or frozenset()
         return values
 
     @model_validator(mode="after")
     def validate_footprint(self) -> Self:
-        if len(set(self.targets)) != len(self.targets):
-            raise ValueError("duplicate investigation targets")
-        if any(not ref for ref in self.path_refs) or len(set(self.path_refs)) != len(
-            self.path_refs
-        ):
-            raise ValueError("path_refs must be unique nonempty refs")
-        for target in self.targets:
-            if target.path_ref is not None and target.path_ref not in self.path_refs:
-                raise ValueError("target.path_ref must be declared in scope.path_refs")
-            if target.device not in self.observation_targets:
-                raise ValueError("target device must be inside the observation footprint")
         if any(not device.strip() for device in self.observation_targets):
             raise ValueError("observation targets must not be blank")
         if not self.fault_search_targets.issubset(self.observation_targets):

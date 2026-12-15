@@ -47,7 +47,7 @@ async def test_identical_dynamic_refresh_does_not_reset_stall(tmp_path, monkeypa
         if ctx["capability"] == GDA:
             return [WAIT]
         if len(menus) <= 4:
-            assert "read_network_state" in menus[-1]
+            assert "read_cli" in menus[-1]
             return [READ]  # The dynamic adapter permits explicit refresh.
         assert len(menus) == 5 and menus[-1] == {"handoff"}
         assert ctx["handoff"]["reason_code"] == "SCOPING_STALLED"
@@ -68,7 +68,7 @@ async def test_explicit_regular_limit_finishes_first_and_hard_cap_still_wins(
 
     def respond(ctx):
         if len(menus) <= 3:
-            assert "read_network_state" in menus[-1]
+            assert "read_cli" in menus[-1]
             return [READ]
         assert menus[-1] == {"handoff"}
         return [INVALID]

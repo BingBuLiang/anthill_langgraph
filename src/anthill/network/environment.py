@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
-from anthill.case.records import CaseRecord
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.host.permissions import ReadPermissionPolicy
-from anthill.network.capabilities import CapabilityRegistry
+from anthill.evidence.raw_outputs import RawOutputStore
 from anthill.network.gateway import GatekeepingReadGateway
-from anthill.network.raw_outputs import RawOutputStore
+from anthill.network.reads import ReadRequest
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,20 +21,15 @@ class NetworkSnapshot:
         return {"config_epoch": self.config_epoch, "state_epoch": self.state_epoch}
 
 
-class DiagnosisTopology(Protocol):
-    @property
-    def lab_name(self) -> str: ...
-
-    @property
-    def devices(self) -> frozenset[str]: ...
-
-    @property
-    def device_capabilities(self) -> Mapping[str, Mapping[str, str]]: ...
+@dataclass(frozen=True, slots=True)
+class DeviceDirectory:
+    lab_name: str
+    devices: frozenset[str]
 
 
 class ConnectedNetwork(Protocol):
     @property
-    def topology(self) -> DiagnosisTopology: ...
+    def directory(self) -> DeviceDirectory: ...
 
     @property
     def snapshot(self) -> NetworkSnapshot | None: ...
@@ -49,10 +42,9 @@ class ConnectedNetwork(Protocol):
     def gateway(
         self,
         *,
-        case: CaseRecord,
-        capabilities: CapabilityRegistry,
+        case_id: str,
         observations: InMemoryObservationStore,
-        permissions: ReadPermissionPolicy,
+        authorize: Callable[[ReadRequest], None],
         initiator: str | None = "host",
     ) -> GatekeepingReadGateway: ...
 

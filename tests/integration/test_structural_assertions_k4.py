@@ -34,11 +34,11 @@ def archive_raw(
     now = datetime.now(UTC)
     with store.transaction() as tx:
         ops = tx.get(CASE).task.allowed_operations
-        operation = "READ_CLI" if command else "READ_LLDP_NEIGHBORS"
+        operation = "READ_CLI"
+        command = command or "show version"
         assert operation in ops
         request = ReadRequest(
-            request_id=f"read:{sample}", case_id=CASE, device=device, operation=operation,
-            args={"command": command} if command else {},
+            request_id=f"read:{sample}", case_id=CASE, device=device, command=command,
         )
         obs = ObservationRecord(
             case_id=CASE, observation_id=f"obs:{sample}", request_id=request.request_id,

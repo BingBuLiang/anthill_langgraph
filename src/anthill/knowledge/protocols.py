@@ -1,4 +1,4 @@
-"""Task vocabulary shared by interpretation and capability declaration checks."""
+"""Protocol vocabulary for task interpretation."""
 
 import re
 from collections.abc import Iterable

@@ -27,7 +27,7 @@ from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 
 _EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 _BGP_NODES = frozenset({"CLIENT", "CE", "ISP", "ORIGIN", "SERVER"})
-_OPERATIONS = frozenset({"READ_BGP_ROUTE", "READ_BGP_PEER_STATUS"})
+_OPERATIONS = frozenset({"READ_CLI"})
 
 
 def question(name: str) -> str:
@@ -51,11 +51,10 @@ def build_task(
         deployed_devices=deployed_devices,
         host_policy=host_policy
         or default_read_policy(
-            deployed_devices=deployed_devices, registered_operations=operations
+            deployed_devices=deployed_devices
         ),
         user_constraints=interpretation.requested_constraints,
         cli_requested_devices=readable,
-        registered_operations=operations,
     )
     return TaskContract(
         question=interpretation.question,
@@ -125,7 +124,6 @@ def test_policy_filters_exclusions_against_inventory_case_insensitively() -> Non
             allowed_operations=_OPERATIONS,
         ),
         user_constraints=interpretation.requested_constraints,
-        registered_operations=_OPERATIONS,
     )
     assert policy.excluded_fault_targets == frozenset({"CORE_SW_02"})
     assert policy.readable_devices == frozenset({"CE", "CORE_SW_02"})
@@ -294,11 +292,9 @@ def test_policy_narrows_with_cli_and_user_limits_only() -> None:
         deployed_devices={"CORE_SW_01", "CORE_SW_02", "AGG_SW_01"},
         host_policy=default_read_policy(
             deployed_devices={"CORE_SW_01", "CORE_SW_02", "AGG_SW_01"},
-            registered_operations=_OPERATIONS,
         ),
         user_constraints=interpretation.requested_constraints,
         cli_requested_devices={"core_sw_01"},
-        registered_operations=_OPERATIONS,
     )
 
     assert policy.readable_devices == frozenset({"CORE_SW_01"})
@@ -312,11 +308,10 @@ def test_policy_refuses_devices_outside_the_deployed_lab() -> None:
         resolve_policy(
             deployed_devices={"CE"},
             host_policy=default_read_policy(
-                deployed_devices={"CE"}, registered_operations=_OPERATIONS
+                deployed_devices={"CE"},
             ),
             user_constraints=interpretation.requested_constraints,
             cli_requested_devices={"RR1"},
-            registered_operations=_OPERATIONS,
         )
 
 
@@ -326,10 +321,9 @@ def test_policy_refuses_a_question_that_restricts_to_unknown_devices() -> None:
         resolve_policy(
             deployed_devices={"CE"},
             host_policy=default_read_policy(
-                deployed_devices={"CE"}, registered_operations=_OPERATIONS
+                deployed_devices={"CE"},
             ),
             user_constraints=interpretation.requested_constraints,
-            registered_operations=_OPERATIONS,
         )
 
 
@@ -343,7 +337,6 @@ def test_policy_refuses_when_no_operation_is_available() -> None:
                 allowed_operations=frozenset({"READ_RUNNING_CONFIG"}),
             ),
             user_constraints=interpretation.requested_constraints,
-            registered_operations=_OPERATIONS,
         )
 
 
@@ -361,8 +354,8 @@ def test_task_contract_rejects_conflicting_policy() -> None:
             question="q",
             goal=goal,
             readable_devices=frozenset({"CE"}),
-            allowed_operations=frozenset({"READ_BGP_ROUTE"}),
-            denied_operations=frozenset({"READ_BGP_ROUTE"}),
+            allowed_operations=frozenset({"READ_CLI"}),
+            denied_operations=frozenset({"READ_CLI"}),
         )
 
 

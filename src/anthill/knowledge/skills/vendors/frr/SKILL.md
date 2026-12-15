@@ -16,22 +16,14 @@ topics:
   - bgp
   - routing
   - interface
-related_capabilities:
-  - READ_BGP_PEER_STATUS
-  - READ_BGP_PEER
-  - READ_BGP_ROUTE
-  - READ_IP_ROUTE
-  - READ_DEVICE_CONFIG
+related_capabilities: []
 references:
   - ospf
 ---
 
 # FRRouting Observation Semantics
 
-FRRouting is typically observed through `vtysh -c "<command>"`. Structured
-capabilities (`READ_BGP_PEER_STATUS`, `READ_BGP_ROUTE`, `READ_IP_ROUTE`, and
-related reads) return normalized views when they apply. Protocols without a
-registered capability are observed through authorized `read_cli`.
+Use `read_cli` with a permitted FRRouting command. Use `list_commands` when available.
 
 Most `show ... json` commands return JSON. Empty output or a `% ...` banner is
 an execution or parser result, not proof that an object is absent. When
@@ -39,15 +31,12 @@ an execution or parser result, not proof that an object is absent. When
 they appear in actual output.
 
 Daemon configuration slices (`show running-config ospfd`, `bgpd`, `zebra`) are
-narrower than a full running-config. A capability result and a raw CLI dump of
-the same object are not automatically equivalent.
+narrower than a full running-config.
 
 Load the `ospf` reference for FRR OSPF command and field meanings. Skill text
 never grants extra CLI permission.
 
-Use structured `READ_BGP_ROUTE` for an exact BGP prefix when available. Its
-Loc-RIB projection describes exact entry presence in the named VRF and
-address family. FRR 8.4's bounded prefix query can also collect more-specific
+Check the requested VRF and address family in the raw output. FRR 8.4's bounded prefix query can also collect more-specific
 routes, which do not establish exact entry presence. Covering routes and
 longest-prefix matches answer other questions. Loc-RIB absence alone gives
 no verdict about the IP RIB, forwarding, reachability, or policy causation.

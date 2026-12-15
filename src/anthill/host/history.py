@@ -81,7 +81,6 @@ def delivered_requests(tx, case_id, actor):
 
 
 # Old journal events remain readable; these sets are never used for tool registration.
-STRUCTURED_READ_EVENTS = frozenset({"read_network_state", "read_network"})
 CANCEL_EVENTS = frozenset({"cancel_request", "cancel"})
 COGNITION_WRITE_TOOLS = frozenset({"record_claims", "record_hypotheses", "revise_hypothesis"})
 COGNITION_WRITE_EVENTS = COGNITION_WRITE_TOOLS | {"submit_claims", "propose_hypotheses"}
@@ -147,7 +146,7 @@ def scoping_handoff(journal, *, observations=()):
                     ranges = archive_intervals.setdefault(key, [])
                     new_region = bool(range_gaps((start, end), ranges))
                     ranges.append((start, end, ""))
-            if name in STRUCTURED_READ_EVENTS | {"read_cli"}:
+            if name in {"read_cli"}:
                 if new_observation(result):
                     # A refreshed request can produce the same capture under a new observation ID.
                     request = result.get("request", {})
@@ -155,8 +154,7 @@ def scoping_handoff(journal, *, observations=()):
                     digest = result.get("_archive_digest")
                     if not digest and observation:
                         digest = sha256(dumps(observation.payload, sort_keys=True).encode()).hexdigest()
-                    key = (name, request.get("device"), request.get("operation"),
-                           dumps(request.get("args"), sort_keys=True), digest or result["observation_id"])
+                    key = (name, request.get("device"), request.get("command"), digest or result["observation_id"])
                     if key not in seen:
                         idle = 0
                         seen.add(key)

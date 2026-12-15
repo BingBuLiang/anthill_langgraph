@@ -2,28 +2,23 @@
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 import pytest
 
-from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.records import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
-from anthill.evidence.observations import ObservationStatus
-from anthill.network.reads import READ_CLI, ReadRequest
-from anthill.evidence.observations import InMemoryObservationStore
-from anthill.network.capabilities import (
-    READ_BGP_ROUTE,
-    READ_DEVICE_CONFIG,
-    frr_capabilities,
-)
-from anthill.network.cli_policy import DEFAULT_CLI_SAFETY_POLICY
-from anthill.network.gateway import GatekeepingReadGateway
+from anthill.evidence.observations import InMemoryObservationStore, ObservationStatus
+from anthill.host.permissions import ReadPermissionPolicy
 from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
+from anthill.network.cli_policy import FRR_READ_POLICY
+from anthill.network.gateway import GatekeepingReadGateway
+from anthill.network.reads import READ_CLI, ReadRequest
 
 
 def _make_case(
     *,
-    allowed_operations: tuple[str, ...] = (READ_CLI, READ_BGP_ROUTE),
+    allowed_operations: tuple[str, ...] = (READ_CLI,),
     denied_operations: tuple[str, ...] = (),
     readable_devices: tuple[str, ...] = ("CE",),
     denied_read_devices: tuple[str, ...] = (),
@@ -48,22 +43,24 @@ def _make_case(
 async def test_business_permissions_do_not_imply_read_cli_and_denials_never_dispatch(
     tmp_path: Path,
 ) -> None:
-    adapter = FakeReadGateway({("CE", READ_CLI):FakeResponse()})
-    # Task only has READ_BGP_ROUTE and READ_DEVICE_CONFIG, NOT READ_CLI
-    case_no_cli = _make_case(allowed_operations=(READ_BGP_ROUTE, READ_DEVICE_CONFIG))
-    gw = GatekeepingReadGateway(adapter,cli_policy=DEFAULT_CLI_SAFETY_POLICY,device_platforms={"CE":"frr"},
-        case=case_no_cli,
-        capabilities=frr_capabilities(),
+    adapter = FakeReadGateway({("CE", "show version"): FakeResponse()})
+    case_no_cli = _make_case(allowed_operations=())
+    gw = GatekeepingReadGateway(
+        adapter,
+        cli_policy=FRR_READ_POLICY,
+        device_platforms={"CE": "frr"},
+        case_id=case_no_cli.case_id,
         observations=InMemoryObservationStore(),
-        permissions=ReadPermissionPolicy(set(case_no_cli.task.allowed_operations)),
+        authorize=partial(
+            (ReadPermissionPolicy(set(case_no_cli.task.allowed_operations))).check, case_no_cli.task
+        ),
     )
     obs = await gw.read(
         ReadRequest(
             case_id=case_no_cli.case_id,
             request_id="req-no-cli",
             device="CE",
-            operation=READ_CLI,
-            args={"command": "show ip ospf neighbor json"},
+            command="show ip ospf neighbor json",
         )
     )
     assert obs.status is ObservationStatus.UNSUPPORTED
@@ -72,19 +69,20 @@ async def test_business_permissions_do_not_imply_read_cli_and_denials_never_disp
 
     # Unsafe command denied by CommandSafetyPolicy without touching Transport
     case_with_cli = _make_case(allowed_operations=(READ_CLI,))
-    gw2 = GatekeepingReadGateway(adapter,cli_policy=DEFAULT_CLI_SAFETY_POLICY,device_platforms={"CE":"frr"},
-        case=case_with_cli,
-        capabilities=frr_capabilities(),
+    gw2 = GatekeepingReadGateway(
+        adapter,
+        cli_policy=FRR_READ_POLICY,
+        device_platforms={"CE": "frr"},
+        case_id=case_with_cli.case_id,
         observations=InMemoryObservationStore(),
-        permissions=ReadPermissionPolicy({READ_CLI}),
+        authorize=partial((ReadPermissionPolicy({READ_CLI})).check, case_with_cli.task),
     )
     unsafe_obs = await gw2.read(
         ReadRequest(
             case_id=case_with_cli.case_id,
             request_id="req-unsafe",
             device="CE",
-            operation=READ_CLI,
-            args={"command": "configure terminal"},
+            command="configure terminal",
         )
     )
     assert unsafe_obs.status is ObservationStatus.PERMISSION_DENIED
@@ -97,8 +95,7 @@ async def test_business_permissions_do_not_imply_read_cli_and_denials_never_disp
             case_id=case_with_cli.case_id,
             request_id="req-unauth-dev",
             device="ISP",
-            operation=READ_CLI,
-            args={"command": "show ip ospf neighbor json"},
+            command="show ip ospf neighbor json",
         )
     )
     assert unauth_obs.status is ObservationStatus.PERMISSION_DENIED
@@ -120,46 +117,81 @@ async def test_business_permissions_do_not_imply_read_cli_and_denials_never_disp
     ],
 )
 async def test_cli_config_sections_require_task_and_policy_authorization(
-    tmp_path: Path, command: str, task_sections: set[str], policy_sections: set[str],
-    denied_sections: set[str], allowed: bool,
+    tmp_path: Path,
+    command: str,
+    task_sections: set[str],
+    policy_sections: set[str],
+    denied_sections: set[str],
+    allowed: bool,
 ) -> None:
-    adapter = FakeReadGateway({("CE", READ_CLI):FakeResponse()})
+    adapter = FakeReadGateway({("CE", command): FakeResponse()})
     case = _make_case(allowed_operations=(READ_CLI,))
-    case = case.model_copy(update={"task": case.task.model_copy(
-        update={"allowed_config_sections": frozenset(task_sections)},
-    )})
-    gateway = GatekeepingReadGateway(adapter,cli_policy=DEFAULT_CLI_SAFETY_POLICY,device_platforms={"CE":"frr"},
-        case=case,
-        capabilities=frr_capabilities(),
+    case = case.model_copy(
+        update={
+            "task": case.task.model_copy(
+                update={"allowed_config_sections": frozenset(task_sections)},
+            )
+        }
+    )
+    gateway = GatekeepingReadGateway(
+        adapter,
+        cli_policy=FRR_READ_POLICY,
+        device_platforms={"CE": "frr"},
+        case_id=case.case_id,
         observations=InMemoryObservationStore(),
-        permissions=ReadPermissionPolicy(
-            {READ_CLI}, allowed_config_sections=policy_sections,
-            denied_config_sections=denied_sections,
+        authorize=partial(
+            (
+                ReadPermissionPolicy(
+                    {READ_CLI},
+                    allowed_config_sections=policy_sections,
+                    denied_config_sections=denied_sections,
+                )
+            ).check,
+            case.task,
         ),
     )
-    obs = await gateway.read(ReadRequest(
-        case_id=case.case_id, request_id="config-read", device="CE",
-        operation=READ_CLI, args={"command": command},
-    ))
-    assert obs.status is (ObservationStatus.SUCCEEDED if allowed else ObservationStatus.PERMISSION_DENIED)
+    obs = await gateway.read(
+        ReadRequest(
+            case_id=case.case_id,
+            request_id="config-read",
+            device="CE",
+            command=command,
+        )
+    )
+    assert obs.status is (
+        ObservationStatus.SUCCEEDED if allowed else ObservationStatus.PERMISSION_DENIED
+    )
     assert bool(adapter.calls) is allowed
 
 
 @pytest.mark.asyncio
 async def test_cli_config_task_deny_prevents_dispatch(tmp_path: Path) -> None:
-    adapter = FakeReadGateway({("CE", READ_CLI):FakeResponse()})
+    adapter = FakeReadGateway({("CE", "show version"): FakeResponse()})
     case = _make_case(allowed_operations=(READ_CLI,))
-    case = case.model_copy(update={"task": case.task.model_copy(
-        update={"denied_config_sections": frozenset({"ospf"})},
-    )})
-    gateway = GatekeepingReadGateway(adapter,cli_policy=DEFAULT_CLI_SAFETY_POLICY,device_platforms={"CE":"frr"},
-        case=case, capabilities=frr_capabilities(),
-        observations=InMemoryObservationStore(),
-        permissions=ReadPermissionPolicy({READ_CLI}, allowed_config_sections={"ospf"}),
+    case = case.model_copy(
+        update={
+            "task": case.task.model_copy(
+                update={"denied_config_sections": frozenset({"ospf"})},
+            )
+        }
     )
-    obs = await gateway.read(ReadRequest(
-        case_id=case.case_id, request_id="denied-config", device="CE",
-        operation=READ_CLI, args={"command": "show running-config ospfd"},
-    ))
+    gateway = GatekeepingReadGateway(
+        adapter,
+        cli_policy=FRR_READ_POLICY,
+        device_platforms={"CE": "frr"},
+        case_id=case.case_id,
+        observations=InMemoryObservationStore(),
+        authorize=partial(
+            (ReadPermissionPolicy({READ_CLI}, allowed_config_sections={"ospf"})).check, case.task
+        ),
+    )
+    obs = await gateway.read(
+        ReadRequest(
+            case_id=case.case_id,
+            request_id="denied-config",
+            device="CE",
+            command="show running-config ospfd",
+        )
+    )
     assert obs.status is ObservationStatus.PERMISSION_DENIED
     assert not adapter.calls

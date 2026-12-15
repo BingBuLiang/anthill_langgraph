@@ -8,7 +8,7 @@ from anthill.host.evidence_access import search_locator_current
 from anthill.host.resources import BudgetResource
 from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.capabilities import CapabilityRegistry
+
 
 
 @pytest.mark.parametrize("query", ("41 records", "not-in-this-capture"))
@@ -58,7 +58,7 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
     await diagnose(
         store, monkeypatch, respond, environment=replay.environment(), host_policy=READ_POLICY,
         # No first-window allowance: searching must still return positions, never raw text.
-        capabilities=CapabilityRegistry(()), allow_model_raw_output=True,
+         allow_model_raw_output=True,
         quotas={BudgetResource.NETWORK_READ: 1, BudgetResource.MODEL_RAW_BYTES: 0}, submitted=wires,
     )
     assert len(turns) >= 4 and replay.reads == 1

@@ -165,7 +165,7 @@ async def test_q37_sdk_history(tmp_path, monkeypatch, turn, sources):
         hooks = runtime_hooks(
             roles=roles,
             read_gateway=lambda *_: SimpleNamespace(replay_commands=lambda *a, **kw: ()),
-            capabilities=None, epochs=current_epochs(tx, case), store=store,
+             epochs=current_epochs(tx, case), store=store,
             allow_model_raw_output=True,
         )
         context = load_context(

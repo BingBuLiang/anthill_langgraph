@@ -6,8 +6,10 @@ from uuid import uuid4
 from pydantic import AwareDatetime, Field
 
 from anthill.contracts.base import StrictModel
-from anthill.evidence.observations import ObservationRecord, ObservationStatus
-from anthill.network.reads import ReadRequest
+from anthill.evidence.observations import ObservationRecord, ObservationStatus, RawOutputRef
+from anthill.evidence.raw_outputs import RawOutputStore
+from anthill.network.errors import cli_output_status
+from anthill.network.reads import READ_CLI, ReadRequest
 
 
 class FakeResponse(StrictModel):
@@ -24,30 +26,20 @@ class FakeResponse(StrictModel):
     status: ObservationStatus = ObservationStatus.SUCCEEDED
     collected_at: AwareDatetime | None = None
     error_code: str | None = None
+    truncated: bool = False
 
 
 class FakeReadGateway:
-    r"""基于内存测试夹具的模拟网络只读网关适配器（实现 `ReadGateway` 协议）。
-
-    用于单元测试与回归测试环境中无真实网络连接时的测试驱动。
-    支持按 `(device, operation)` 匹配基础夹具，以及按 `(operation, request_id)`
-    覆盖特定请求的模拟响应，以验证重试、多次读取和谱系分化行为。
-
-    **不变量**
-
-    1. **记录调用历史**：每次读取请求的深拷贝都会存入 `self.calls` 供断言验证。
-    2. **请求幂等与重试观测区分**：
-       同一 `request_id` 的初次调用生成 `obs:{request_id}`；
-       若同一 `request_id` 再次调用（重试），则生成带随机 UUID 的唯一 `obs:retry:{uuid}`
-       以模拟不同的物理观测记录。
-    """
+    """Replay device/command fixtures and record physical calls."""
 
     def __init__(
         self,
         responses: Mapping[tuple[str, str], dict | FakeResponse],
         *,
+        raw_outputs: RawOutputStore | None = None,
         request_responses: Mapping[tuple[str, str], FakeResponse] | None = None,
     ) -> None:
+        self.raw_outputs = raw_outputs
         self._responses = deepcopy(dict(responses))
         self._request_responses = deepcopy(dict(request_responses or {}))
         self._seen_requests: set[str] = set()
@@ -63,29 +55,54 @@ class FakeReadGateway:
             根据配置夹具生成的模拟观测记录。
         """
         self.calls.append(request.model_copy(deep=True))
-        response = self._request_responses.get((request.operation, request.request_id))
+        response = self._request_responses.get((request.command, request.request_id))
         if response is None:
-            fixture = self._responses.get((request.device, request.operation), {})
-            response = (
-                fixture if isinstance(fixture, FakeResponse) else FakeResponse(payload=fixture)
-            )
+            fixture = self._responses.get((request.device, request.command))
+            if fixture is None:
+                response = FakeResponse(
+                    status=ObservationStatus.UNSUPPORTED, error_code="NO_FIXTURE"
+                )
+            else:
+                response = (
+                    fixture if isinstance(fixture, FakeResponse) else FakeResponse(payload=fixture)
+                )
 
         observation_id = f"obs:{request.request_id}"
         if request.request_id in self._seen_requests:
             observation_id = f"obs:retry:{uuid4()}"
         self._seen_requests.add(request.request_id)
         collected_at = response.collected_at or datetime.now(UTC)
+        payload = {"executed_command": request.command, **deepcopy(response.payload)}
+        refs = ()
+        archive = "UNAVAILABLE"
+        if (stdout := payload.pop("stdout", None)) is not None:
+            payload["cli_status"] = cli_output_status(request.command, stdout)
+            if self.raw_outputs is not None:
+                data = stdout.encode()
+                archive = "AVAILABLE" if self.raw_outputs.persistent else "EPHEMERAL"
+                refs = (
+                    RawOutputRef(
+                        stream="stdout",
+                        digest=self.raw_outputs.put(data),
+                        captured_bytes=len(data),
+                        truncated=response.truncated,
+                        capture_complete=not response.truncated,
+                    ),
+                )
         return ObservationRecord(
             observation_id=observation_id,
             request_id=request.request_id,
             case_id=request.case_id,
             device=request.device,
-            operation=request.operation,
+            operation=READ_CLI,
             status=response.status,
             collected_at=collected_at,
             collection_started_at=response.collected_at,
             collection_ended_at=response.collected_at,
-            payload=deepcopy(response.payload),
+            payload=payload,
+            raw_output_refs=refs,
+            raw_archive_status=archive,
             error_code=response.error_code,
+            truncated=response.truncated,
             request=request.model_copy(deep=True),
         )

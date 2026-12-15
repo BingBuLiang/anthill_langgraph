@@ -12,7 +12,7 @@ from test_runtime_evaluation import CASE, GDA, WAIT, diagnose, feedback_from_wir
 from anthill.communication.messages import ACTIONS
 from anthill.context.feedback import repetition_feedback
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.capabilities import CapabilityRegistry
+
 
 
 def exchange(turn, name, arguments, *, result=None, error=None):
@@ -116,7 +116,7 @@ async def test_real_model_input_warns_after_two_without_blocking(tmp_path, monke
         return [WAIT]
 
     await diagnose(store, monkeypatch, respond, submitted=wires, environment=replay.environment(),
-                   host_policy=READ_POLICY, capabilities=CapabilityRegistry(()),
+                   host_policy=READ_POLICY,
                    allow_model_raw_output=True)
     assert seen and replay.reads == 1
     with store.transaction(write=False) as tx:
@@ -245,7 +245,7 @@ async def test_gda_repeated_denied_batch_warns_without_forcing_handoff(tmp_path,
 
     await diagnose(store, monkeypatch, respond, root=GDA, submitted=wires,
                    environment=replay.environment(), host_policy=READ_POLICY,
-                   capabilities=CapabilityRegistry(()))
+                   )
     assert replay.reads == 1 and len(wires) >= 7
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 0
@@ -455,7 +455,7 @@ async def test_interleaving_on_actual_sdk_wire(tmp_path, monkeypatch):
 
     await diagnose(store, monkeypatch, respond, root=GDA, submitted=wires,
                    environment=replay.environment(), host_policy=READ_POLICY,
-                   capabilities=CapabilityRegistry(()))
+                   )
     assert seen[-2:] == [("A", 9), ("B", 3)]
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 0

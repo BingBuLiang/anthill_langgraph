@@ -7,7 +7,7 @@ from anthill.network.reads import READ_CLI
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.host.policy import HostPolicy
-from anthill.network.capabilities import CapabilityRegistry
+
 
 from test_runtime_evaluation import diagnose
 
@@ -54,7 +54,7 @@ async def run_captures(store, monkeypatch, respond, captures, *, readable=None, 
     )
     result, wires = await diagnose(
         store, monkeypatch, respond, environment=environment, host_policy=policy,
-        capabilities=CapabilityRegistry(()), **options,
+         **options,
     )
     return result, wires, replay.reads
 

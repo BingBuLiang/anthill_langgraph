@@ -56,7 +56,7 @@ async def test_exact_native_restore_replays_trace_without_repeating_visible_raw(
 
     from anthill.case.records import CaseRecord
     from anthill.contracts.errors import PermissionDenied
-    from anthill.network.raw_outputs import RawOutputStore
+    from anthill.evidence.raw_outputs import RawOutputStore
 
     path = os.environ.get("ANTHILL_Q1_REPLAY_DIR")
     args = {"lines": [2, 4]}

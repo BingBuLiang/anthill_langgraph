@@ -1,40 +1,4 @@
-r"""Host 侧策略核定：$\pi=\operatorname{ResolvePolicy}(\pi_{\mathrm{host}},
-\hat\pi_u,\mathcal C_t)$。
-
-**职责**
-
-把三方约束合成为一个**生效策略**：
-
-| 来源 | 含义 | 能做什么 |
-| --- | --- | --- |
-| $\pi_{\mathrm{host}}$ | 可信 Host 策略 | 授予基线读取与操作权限 |
-| $\hat\pi_u$ | 用户限制候选 | 只能收窄，不能扩权 |
-| $\mathcal C_t$ | 当前已注册能力 | 决定哪些操作真的可执行 |
-
-\[
-R=(D_{\mathrm{deployed}}\cap R_{\mathrm{host}})
-\cap R_{\mathrm{requested}}
-\setminus (D^{\mathrm{host}}_{\mathrm{read}}\cup D^{u}_{\mathrm{read}}),
-\]
-
-\[
-O_{\mathrm{allow}}=(O_{\mathrm{host}}\cap O_{\mathrm{registered}})
-\setminus (O^{\mathrm{host}}_{\mathrm{deny}}\cup O^{u}_{\mathrm{deny}}).
-\]
-
-**为什么“设备已部署”不等于“设备可读”**
-
-\[
-d\in D_{\mathrm{deployed}}\ \not\Rightarrow\ \operatorname{CanRead}(d,K).
-\]
-
-部署清单标识节点。回放环境可以使用默认只读权限，其他环境应显式指定 HostPolicy。
-
-**为什么用户限制只能收窄**
-
-$\hat\pi_u$ 来自自然语言，不能作为授权凭证。用户可以要求“不要读 Core_SW_02”，
-这只会让 $R$ 变小；用户不能在 Question 中要求读取自己无权访问的设备。
-"""
+"""Narrow the Host CLI grant by deployed devices and explicit user restrictions."""
 
 from __future__ import annotations
 
@@ -71,7 +35,7 @@ class HostPolicy(StrictModel):
     Attributes:
         readable_devices: Host 允许读取的设备；仍需与部署清单求交。
         denied_read_devices: Host 明确禁止读取的设备。
-        allowed_operations: Host 允许的只读能力；仍需与已注册能力求交。
+        allowed_operations: Host 允许的只读能力；当前只支持 READ_CLI。
         denied_operations: Host 明确禁止的操作。
         excluded_fault_targets: Host 层面不允许作为故障归因的设备。
     """
@@ -123,13 +87,13 @@ class EffectivePolicy(StrictModel):
 
 
 def default_read_policy(
-    *, deployed_devices: Collection[str], registered_operations: Collection[str],
+    *, deployed_devices: Collection[str],
     config_sections: frozenset[str] = frozenset(),
 ) -> HostPolicy:
     """Read-only defaults for a caller-provided inventory, with no configuration grant by default."""
     return HostPolicy(
         readable_devices=_normalize(deployed_devices),
-        allowed_operations=frozenset(registered_operations),
+        allowed_operations=frozenset({READ_CLI}),
         allowed_config_sections=config_sections,
     )
 
@@ -140,7 +104,6 @@ def resolve_policy(
     host_policy: HostPolicy,
     user_constraints: UserTaskConstraints,
     cli_requested_devices: Collection[str] = (),
-    registered_operations: Collection[str],
 ) -> EffectivePolicy:
     r"""合成生效策略。
 
@@ -150,14 +113,13 @@ def resolve_policy(
     2. CLI 请求收窄；请求了未部署设备直接拒绝；
     3. Question 中的收窄提示求交；若与部署清单无交集则拒绝；
     4. 扣除 Host 与用户禁止读取的设备；
-    5. 操作集合：Host 基线 ∩ 已注册能力，再扣除两侧禁止项。
+    5. 操作集合：Host 基线 ∩ READ_CLI，再扣除两侧禁止项。
 
     Args:
         deployed_devices: 运行时发现的可信节点清单。
         host_policy: 可信 Host 授权基线。
         user_constraints: 从 Question 抽取的用户限制候选 $\hat\pi_u$。
         cli_requested_devices: 操作者在命令行点名的设备；只是收窄提示。
-        registered_operations: 当前已注册的只读能力。
 
     Returns:
         生效策略；其 `readable_devices` 与 `allowed_operations` 均非空。
@@ -197,11 +159,8 @@ def resolve_policy(
             "the task cannot start without authorized read access"
         )
 
-    registered = frozenset(registered_operations) | (
-        frozenset({READ_CLI}) if READ_CLI in host_policy.allowed_operations else frozenset()
-    )
     allowed_operations = (
-        frozenset(host_policy.allowed_operations) & registered
+        frozenset(host_policy.allowed_operations) & {READ_CLI}
     ) - _normalize_operations(
         host_policy.denied_operations
     ) - _normalize_operations(user_constraints.denied_operations)
@@ -219,10 +178,7 @@ def resolve_policy(
             | _normalize(user_constraints.excluded_fault_targets)
         ) & deployed,
         allowed_operations=allowed_operations,
-        allowed_config_sections=(
-            host_policy.allowed_config_sections
-            if allowed_operations.intersection({"READ_DEVICE_CONFIG", READ_CLI}) else frozenset()
-        ),
+        allowed_config_sections=host_policy.allowed_config_sections,
         denied_operations=_normalize_operations(host_policy.denied_operations)
         | _normalize_operations(user_constraints.denied_operations),
     )

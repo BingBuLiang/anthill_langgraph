@@ -17,7 +17,7 @@ from anthill.case.result_contract import (
 )
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.references import ReferenceIssue, canonical_ref
-from anthill.network.raw_outputs import RawOutputError
+from anthill.evidence.raw_outputs import RawOutputError
 from anthill.reasoning.records import BoundRef
 
 

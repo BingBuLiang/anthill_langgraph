@@ -10,7 +10,7 @@ from anthill.evidence.tools import (
     SearchObservations,
 )
 from anthill.host.validation import validation_detail
-from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputError, RawOutputStore
+from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES, RawOutputError, RawOutputStore
 
 OBS = "O1"
 

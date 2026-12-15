@@ -9,7 +9,7 @@ from anthill.network.reads import ReadRequest
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.frr import READ_LLDP_NEIGHBORS
+
 
 from test_runtime_evaluation import CASE, GDA, WAIT, diagnose
 
@@ -21,11 +21,11 @@ OBS = "O1"
 
 def store_capture(store):
     request = ReadRequest(request_id="fixture-source", case_id=CASE, device="EXAMPLE",
-                          operation=READ_LLDP_NEIGHBORS)
+                          command="show version")
     record = ObservationRecord(
         observation_id=OBS, request_id=request.request_id, case_id=CASE, device=request.device,
-        operation=request.operation, request=request, collected_at=datetime.now(UTC),
-        status="SUCCEEDED", raw_archive_status="AVAILABLE", payload=EPOCHS,
+        operation="READ_CLI", request=request, collected_at=datetime.now(UTC),
+        status="SUCCEEDED", raw_archive_status="AVAILABLE", payload={"executed_command":request.command, **EPOCHS},
         raw_output_refs=(RawOutputRef(
             stream="stdout", digest=store.raw_outputs(CASE).put(RAW),
             captured_bytes=len(RAW), capture_complete=True,
@@ -85,7 +85,7 @@ async def test_scoping_restore_remains_private_after_followup_and_handoff(tmp_pa
         store, monkeypatch, respond, root=SCOPING, environment=CapturesEnvironment(),
         allow_model_raw_output=True, menus=menus,submitted=submitted,
         host_policy=HostPolicy(readable_devices=frozenset({"EXAMPLE"}),
-                               allowed_operations=frozenset({READ_LLDP_NEIGHBORS})),
+                               allowed_operations=frozenset({"READ_CLI"})),
     )
     assert result.status is CaseStatus.STOPPED and result.diagnosis_result is None
     assert all({"read_observation", "query_topology", "handoff"} <= menu for menu in menus[:3])

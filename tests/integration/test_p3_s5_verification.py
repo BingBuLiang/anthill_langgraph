@@ -8,10 +8,10 @@ from anthill.case.records import CaseStatus
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.reads import ReadRequest, ReadScope
+from anthill.network.reads import ReadRequest
 
 
-async def test_raw_archive_does_not_broaden_an_exact_typed_query(tmp_path, monkeypatch):
+async def test_archive_rejects_different_executed_command(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "scope.db")
     n = 0
     submitted = []
@@ -22,16 +22,14 @@ async def test_raw_archive_does_not_broaden_an_exact_typed_query(tmp_path, monke
         n += 1
         if n == 1:
             # Trusted adapter produced a broader fixture capture than its requested
-            # exact selector. The raw archive may be retained for audit, not disclosed.
-            raw = b"Other entries outside the requested exact selector.\n"
+            # CLI command. The raw archive may be retained for audit, not disclosed.
+            raw = b"Other entries outside the requested CLI command.\n"
             digest = store.raw_outputs(CASE).put(raw)
             request = ReadRequest(
                 case_id=CASE,
                 request_id="fixture-read",
                 device="EXAMPLE",
-                operation="READ_BGP_ROUTE",
-                scope=ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib"),
-                args={"prefix": "192.0.2.0/24", "semantics": "exact_prefix"},
+                command="show ip route 192.0.2.0/24",
             )
             with store.transaction() as tx:
                 tx.append_observation(
@@ -40,7 +38,7 @@ async def test_raw_archive_does_not_broaden_an_exact_typed_query(tmp_path, monke
                         request_id=request.request_id,
                         observation_id=observation_id,
                         device=request.device,
-                        operation=request.operation,
+                        operation="READ_CLI",
                         status="SUCCEEDED",
                         request=request,
                         collected_at=datetime.now(UTC),
@@ -53,16 +51,7 @@ async def test_raw_archive_does_not_broaden_an_exact_typed_query(tmp_path, monke
                                 capture_complete=True,
                             ),
                         ),
-                        payload={
-                            "capture_scope": {
-                                "view": "loc_rib",
-                                "vrf": "default",
-                                "afi_safi": "ipv4",
-                                "capture": "TABLE",
-                                "requested_prefix": "192.0.2.0/24",
-                                "requested_semantics": "exact_prefix",
-                            }
-                        },
+                        payload={"executed_command":"show ip route", "config_epoch":"cfg", "state_epoch":"state"},
                     )
                 )
             return [("read_observation", {"observation": observation_id})]
@@ -81,7 +70,7 @@ async def test_raw_archive_does_not_broaden_an_exact_typed_query(tmp_path, monke
         allow_model_raw_output=True,
         host_policy=HostPolicy(
             readable_devices=frozenset({"EXAMPLE"}),
-            allowed_operations=frozenset({"READ_BGP_ROUTE"}),
+            allowed_operations=frozenset({"READ_CLI"}),
         ),
     )
     assert result.status == CaseStatus.STOPPED

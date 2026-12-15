@@ -1,24 +1,11 @@
-r"""Platform-level Command Safety Policy for general-purpose `READ_CLI` observation.
-
-Separates platform execution safety from business `CapabilityRegistry` semantics:
-- `CapabilityRegistry` defines structured business operations, schemas, and parsers.
-- `CommandSafetyPolicy` defines deterministic, fail-closed read-only CLI admission
-  for supported platforms without requiring any business Capability or Parser.
-
-This module belongs to the trusted host/gateway boundary. Agent `purpose`, external
-skills, and device outputs can never modify or expand this policy.
-"""
+"""Fail-closed FRR CLI safety policy and command admission feedback."""
 
 from __future__ import annotations
 
 import ipaddress
 import re
 from dataclasses import dataclass
-from typing import Literal
-
-from pydantic import JsonValue
-
-from anthill.network.errors import CliCommandDenied
+from typing import Literal, Protocol
 
 FRR_CLI_POLICY_VERSION = "frr-cli-safety-v1"
 FRR_PLATFORM = "frr"
@@ -203,17 +190,16 @@ def _match_frr_command(
     return None
 
 
-class CommandSafetyPolicy:
-    """Platform-aware deterministic CLI safety policy (fail-closed)."""
+class CommandSafetyPolicy(Protocol):
+    def admit(
+        self, *, platform: str | None, command: str, device: str | None = None,
+    ) -> CliAdmissionDecision: ...
 
-    def __init__(
-        self,
-        *,
-        supported_platforms: frozenset[str] = frozenset({FRR_PLATFORM}),
-        policy_version: str = FRR_CLI_POLICY_VERSION,
-    ) -> None:
-        self.supported_platforms = frozenset(p.lower() for p in supported_platforms)
-        self.policy_version = policy_version
+
+class FrrReadPolicy:
+    """Only reviewed FRR vtysh commands are eligible for this platform."""
+
+    policy_version = FRR_CLI_POLICY_VERSION
 
     def admit(
         self, *, platform: str | None, command: str, device: str | None = None,
@@ -247,7 +233,7 @@ class CommandSafetyPolicy:
                 reason_code="COMMAND_TOO_LONG",
                 reason=f"Command exceeds {_MAX_COMMAND_CHARS} characters",
             )
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ord(ch) > 0x7E for ch in raw):
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ord(ch) > 0x7E for ch in command):
             return CliAdmissionDecision(
                 admitted=False,
                 platform=platform,
@@ -256,7 +242,7 @@ class CommandSafetyPolicy:
                 reason_code="UNSAFE_SYNTAX",
                 reason="Control, newline, tab, or non-ASCII characters are forbidden",
             )
-        if any(ch in _FORBIDDEN_CHARS for ch in raw):
+        if any(ch in _FORBIDDEN_CHARS for ch in command):
             return CliAdmissionDecision(
                 admitted=False,
                 platform=platform,
@@ -307,7 +293,7 @@ class CommandSafetyPolicy:
                 )
 
         norm_platform = platform.lower() if platform else None
-        if norm_platform is None or norm_platform not in self.supported_platforms:
+        if norm_platform != FRR_PLATFORM:
             return CliAdmissionDecision(
                 admitted=False,
                 platform=platform,
@@ -317,78 +303,29 @@ class CommandSafetyPolicy:
                 reason=f"Platform {platform!r} is not supported for read_cli",
             )
 
-        if norm_platform == FRR_PLATFORM:
-            matched = _match_frr_command(tokens)
-            if matched is None:
-                return CliAdmissionDecision(
-                    admitted=False,
-                    platform=norm_platform,
-                    policy_version=self.policy_version,
-                    requested_command=command,
-                    reason_code="COMMAND_FAMILY_DENIED",
-                    reason=f"Command {normalized!r} is outside reviewed FRR read-only families",
-                )
-            family, output_format = matched
+        matched = _match_frr_command(tokens)
+        if matched is None:
             return CliAdmissionDecision(
-                admitted=True,
+                admitted=False,
                 platform=norm_platform,
                 policy_version=self.policy_version,
                 requested_command=command,
-                normalized_command=normalized,
-                argv=("vtysh", "-c", normalized),
-                output_format=output_format,
-                command_family=family,
-                reason_code="ADMITTED",
-                reason="Command admitted by FRR read-only safety policy",
+                reason_code="COMMAND_FAMILY_DENIED",
+                reason=f"Command {normalized!r} is outside reviewed FRR read-only families",
             )
-
+        family, output_format = matched
         return CliAdmissionDecision(
-            admitted=False,
+            admitted=True,
             platform=norm_platform,
             policy_version=self.policy_version,
             requested_command=command,
-            reason_code="UNSUPPORTED_PLATFORM",
-            reason=f"No safety grammar for platform {norm_platform!r}",
-        )
-
-    @staticmethod
-    def safe_examples() -> tuple[str, ...]:
-        """Minimal representative examples for Agent context disclosure."""
-        return (
-            "show version",
-            "show ip ospf neighbor json",
-            "show ip ospf interface json",
-            "show ip ospf database",
-            "show ip route json",
-            "show interface brief",
-            "show bgp summary json",
+            normalized_command=normalized,
+            argv=("vtysh", "-c", normalized),
+            output_format=output_format,
+            command_family=family,
+            reason_code="ADMITTED",
+            reason="Command admitted by FRR read-only safety policy",
         )
 
 
-DEFAULT_CLI_SAFETY_POLICY = CommandSafetyPolicy()
-
-
-def cli_admission_issue(
-    exc: Exception, *, requested: str | None = None,
-) -> dict[str, JsonValue] | None:
-    """Return only the command choices already admitted by the read-only gateway."""
-    if not isinstance(exc, CliCommandDenied):
-        return None
-    reason = exc.reason
-    if requested is not None and exc.allowed_commands:
-        # Only surface a wider capture when this exact device lists the base command.
-        base, pipe, _ = requested.partition("|")
-        wider = next((cmd for cmd in exc.allowed_commands
-                      if pipe and cmd.casefold() == base.strip().casefold()), None)
-        reason = (
-            f"The filtered command is unavailable on {exc.device}. The catalog lists '{wider}' "
-            "without the filter. You can locate captured text with search_observations when available."
-            if wider else f"Choose an exact command listed for {exc.device}."
-        )
-    return {
-        "stage": "HOST_ADMISSION",
-        "code": exc.code,
-        "reason": reason,
-        "device": exc.device,
-        "allowed_commands": list(exc.allowed_commands),
-    }
+FRR_READ_POLICY = FrrReadPolicy()

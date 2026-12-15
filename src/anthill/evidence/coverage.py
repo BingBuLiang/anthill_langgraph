@@ -3,9 +3,9 @@
 from collections.abc import Callable, Collection
 from hashlib import sha256
 
+from anthill.evidence.capture import configuration_capture, configuration_capture_complete
 from anthill.evidence.observations import ObservationRecord, ObservationStatus
 from anthill.evidence.pool import EvidenceSpan
-from anthill.network.capture import configuration_capture, configuration_capture_complete
 
 
 def range_gaps(

@@ -6,7 +6,7 @@ from pydantic import Field, StringConstraints, ValidationError, field_validator,
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
-from anthill.network.raw_outputs import MAX_WINDOW_BYTES
+from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 
 ObservationId = Annotated[str, StringConstraints(pattern=r"^O[1-9][0-9]*$")]
 Offset = Annotated[int, Field(strict=True, ge=0)]
