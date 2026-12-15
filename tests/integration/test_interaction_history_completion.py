@@ -17,7 +17,7 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.evidence.epochs import current_epochs
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import delivered_messages
-from anthill.host.session import load_context
+from anthill.context.projection import load_context
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -47,8 +47,7 @@ def recall(ref, kind="message"):
     return "recall_context", {"ref": ref}
 
 
-@pytest.mark.parametrize("workbench", [False, True])
-async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monkeypatch, workbench):
+async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "history.db")
     wires, turns, ids = [], Counter(), {}
     received = {role: [] for role in (SCOPING, GDA, HVA)}
@@ -104,7 +103,7 @@ async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monke
             payload["choices"][0]["finish_reason"] = "length"
 
     await diagnose(store, monkeypatch, respond, submitted=wires, root=SCOPING,
-                   wire_reply=truncate, workbench_enabled=workbench)
+                   wire_reply=truncate)
     assert turns[GDA] >= 4 and turns[HVA] == 3
     with store.transaction(write=False) as tx:
         assert not tx.relations(CASE)
@@ -167,7 +166,7 @@ async def test_q37_sdk_history(tmp_path, monkeypatch, turn, sources):
             roles=roles,
             read_gateway=lambda *_: SimpleNamespace(replay_commands=lambda *a, **kw: ()),
             capabilities=None, epochs=current_epochs(tx, case), store=store,
-            allow_model_raw_output=True, workbench_enabled=False,
+            allow_model_raw_output=True,
         )
         context = load_context(
             tx, case, actor, roles, hooks["authorize"], hooks["resolve"], hooks["project"],
@@ -262,7 +261,7 @@ async def test_receipt_limits_history_and_recall_after_authority_changes(tmp_pat
         assert pins[0] not in str(wires[-1]["messages"][1:-1])
         return [("report", {"request_id": request, "content": "Source withdrawn."}), WAIT]
 
-    await diagnose(store, monkeypatch, respond, submitted=wires, workbench_enabled=False)
+    await diagnose(store, monkeypatch, respond, submitted=wires)
     assert turns[HVA] == 3
     with store.transaction(write=False) as tx:
         assert not set(pins) & material_delivered(tx, CASE, HVA)

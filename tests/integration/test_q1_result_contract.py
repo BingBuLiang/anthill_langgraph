@@ -28,7 +28,7 @@ from anthill.host.dispatch import dispatch
 from anthill.host.executor import runtime_hooks, validate_runtime_input
 from anthill.host.history import confirm_delivery, record_reply, repetition_feedback
 from anthill.host.native_tools import communication_tools, native_actions
-from anthill.host.session import load_context
+from anthill.context.projection import load_context
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.diagnosis_graph_export import load_snapshot
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
@@ -143,8 +143,8 @@ async def _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, turn, re
         refs = finish["parameters"]["properties"]["results"]
         assert refs["minItems"] == 1 and refs["items"]["pattern"] == "^result:.+"
         context = loads(wire["messages"][-1]["content"])
-        assert all(notice["result_ref"] in context["workbench"]["material_refs"]
-                   for notice in context["workbench"].get("diagnostic_coverage", ()))
+        assert all(notice["result_ref"] in context["projection"]["material_refs"]
+                   for notice in context["projection"].get("diagnostic_coverage", ()))
         return httpx.Response(200, json={
             "id": "archived", "object": "chat.completion", "model": "offline", "created": 1,
             "choices": [{"index": 0, "finish_reason": "tool_calls",
@@ -275,7 +275,7 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
         epochs = current_epochs(tx, case)
         initial_results = sum(e["kind"] == "result_proposed" for e in tx.diagnosis_events(case))
     hooks = runtime_hooks(roles=roles, read_gateway=None, capabilities=None, epochs=epochs,
-                          allow_model_raw_output=True, store=store, workbench_enabled=False)
+                          allow_model_raw_output=True, store=store)
 
     async def act(turn, name, arguments):
         reply = {"tool_calls": [
@@ -388,7 +388,7 @@ async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
         )
         assert result.rowcount == 1
     hooks = runtime_hooks(roles=roles, read_gateway=None, capabilities=None, epochs=epochs,
-                          allow_model_raw_output=True, store=store, workbench_enabled=False)
+                          allow_model_raw_output=True, store=store)
 
     invalid = loads(first[1])
     function = invalid["tool_calls"][0]["function"]
@@ -469,7 +469,7 @@ async def test_q37_undelivered_basis_rejected_before_result_save(tmp_path, monke
         return SimpleNamespace(replay_commands=lambda *args, **kwargs: ())
 
     hooks = runtime_hooks(roles=roles, read_gateway=archive_gateway, capabilities=None, epochs=epochs,
-                          allow_model_raw_output=True, store=store, workbench_enabled=False)
+                          allow_model_raw_output=True, store=store)
     rejected = await _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch,
                                     "q37-proposal", {"tool_calls": [call]})
     assert rejected["reason_code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED", rejected

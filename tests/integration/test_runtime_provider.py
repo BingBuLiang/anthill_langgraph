@@ -73,7 +73,7 @@ def completion(request, *, finish="tool_calls", usage=None):
 async def test_production_sdk_confirms_only_the_exact_serialized_input(monkeypatch):
     context = {
         "instance_handle": "i:reader", "events": [{"sequence": 4, "message": {"content": "note"}}],
-        "workbench": {"material_refs": ["record@1"]},
+        "projection": {"material_refs": ["record@1"]},
     }
     trace = Trace()
     calls = []
@@ -115,7 +115,7 @@ async def test_completed_no_action_response_keeps_prose_usage_and_actual_ack(
 ):
     trace = Trace()
     context = {"instance_handle": "i:reader", "events": [{"sequence": 7}],
-               "workbench": {"material_refs": ["record@1"]}}
+               "projection": {"material_refs": ["record@1"]}}
     attempts = []
 
     async def receive(request):
@@ -188,7 +188,7 @@ async def test_changed_wire_is_blocked_before_transport_and_never_confirms(monke
 
 async def test_late_authority_revocation_blocks_matching_wire_before_transport(monkeypatch):
     trace = Trace()
-    real_context = {"instance_handle": "i:reader", "workbench": {"material_refs": ["record@1"]}}
+    real_context = {"instance_handle": "i:reader", "projection": {"material_refs": ["record@1"]}}
     checked = []
 
     async def should_not_send(request):

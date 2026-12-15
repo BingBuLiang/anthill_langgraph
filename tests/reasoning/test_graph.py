@@ -219,7 +219,7 @@ assert EpistemicState.from_events('a',[dict(kind='cognition_committed',payload=c
 
 
 def test_projection_preserves_older_counterarguments_and_separate_producers(s):
-    from anthill.workbench.cognition import cognition_view
+    from anthill.infrastructure.diagnosis_graph_export import cognition_view
 
     a = write(s, 1, claims=[C], relations=[edge("ev:1", "local:c", "REFUTES", "observed")])
     target = a.claims[0].ref + "@1"
@@ -232,8 +232,8 @@ def test_projection_preserves_older_counterarguments_and_separate_producers(s):
             relations=[edge("ev:2", target, "SUPPORTS", f"reason {i}")],
         )
     view = cognition_view(s, lambda ref, _: M.get(ref))
-    assert len(view["relations"]) == 48 and len(s.relations) == 54
-    assert len([n for n in view["nodes"] if n["kind"] == "claim"]) == 24
+    assert len(view["relations"]) == len(s.relations) == 54
+    assert len([n for n in view["nodes"] if n["kind"] == "claim"]) == len(s.claims)
     assert {
         r["producer"]["instance_handle"] for r in view["relations"] if r["relation"] == "REFUTES"
     } == {"g", "v"}

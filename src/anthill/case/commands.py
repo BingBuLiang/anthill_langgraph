@@ -7,7 +7,6 @@ from pydantic import Field, JsonValue
 from anthill.case.diagnosis import DiagnosisResult
 from anthill.case.records import CaseStatus, OutputSpec
 from anthill.contracts.base import StrictModel
-from pydantic import BaseModel, SerializeAsAny
 
 
 class StartDiagnosisCommand(StrictModel):
@@ -34,5 +33,4 @@ class CaseRunResult(StrictModel):
     presentation_error: str | None = None
     termination: dict[str, JsonValue] | None = None
     investigation_snapshot: dict[str, JsonValue] | None = None
-    context_pack: SerializeAsAny[BaseModel] | None = None
     diagnosis_trace: tuple[dict[str, JsonValue], ...] = ()

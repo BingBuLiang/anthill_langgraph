@@ -6,7 +6,8 @@ from datetime import UTC, datetime
 import pytest
 
 from anthill.agents.general_diagnosis.terminal import ConcludeAction
-from anthill.context.knowledge import project_knowledge
+from anthill.topology.query import select_topology
+from anthill.context.cognition import project_knowledge
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.excerpts import EvidenceSpan
 from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
@@ -127,8 +128,7 @@ def snapshot():
                            "references": ["claim:1@1"]}],
             "explained_symptoms": [{"symptom": "s", "explanation": "Observed consequence."}],
         })
-    return dict(topology=pool, state=state, can_view=lambda _: True,
-                source_allowed=lambda ref, basis: ref != "span:secret",
+    return dict(topology=select_topology(pool, lambda ref, basis: ref != "span:secret"), state=state, can_view=lambda _: True,
                 evidence_index=sources.get, evaluations=reviews, results=results)
 
 
@@ -139,10 +139,7 @@ def test_scoping_current_authorized_topology_only(snapshot):
     graph = view["topology"]
     assert [node["id"] for node in graph["nodes"]] == ["a", "b", "c"]
     assert [edge["id"] for edge in graph["edges"]] == ["e1", "e2"]
-    assert graph["edges"][0]["supports"] == [
-        {"basis": "unresolved", "sources": ["task:question"], "note": "Unverified endpoint"},
-    ]
-    assert graph["edges"][0]["version_ref"].startswith("topology:edge:e1@")
+    assert set(graph["edges"][0]) == {"id", "source", "relation", "target"}
     assert "secret" not in json.dumps(view)
 
 

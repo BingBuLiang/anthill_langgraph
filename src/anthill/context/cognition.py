@@ -5,18 +5,16 @@ from collections.abc import Callable, Iterable, Mapping
 from functools import cache
 
 from anthill.agents.general_diagnosis.terminal import TerminalAction
+from anthill.context.observation import Source, evidence_metadata
+from anthill.context.topology import topology_overview
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.excerpts import EvidenceSpan
-from anthill.evidence.observation_records import ObservationRecord
-from anthill.evidence.records import EvidenceRecord
-from anthill.evidence.references import evidence_pin
+from anthill.host.diagnosis_context import result_feedback
+from anthill.host.history import delivered_messages, material_delivered
+from anthill.host.report_authority import current_reports, formal_reports
 from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.records import BoundRef
 from anthill.topology.pool import TopologyPool
-from anthill.topology.query import select_topology
 from anthill.topology.versions import topology_version
-
-Source = tuple[EvidenceRecord, ObservationRecord, EvidenceSpan | None]
 
 
 def _pin(binding: BoundRef) -> str:
@@ -26,69 +24,12 @@ def _pin(binding: BoundRef) -> str:
     return f"{binding.ref}@{binding.version}"
 
 
-def _index(case_id: str, pin: str, source: Source) -> dict | None:
-    record, observation, span = source
-    if (record.case_id != case_id or observation.case_id != case_id
-            or observation.observation_id != record.observation_id):
-        return None
-    if span is None:
-        if pin != f"{record.evidence_id}@{evidence_pin(record)}":
-            return None
-    elif span.span_id != pin or span.observation_id != observation.observation_id:
-        return None
-
-    # Preserve the actual scope and negative-proof conditions, not fact/payload
-    # blobs. An observed absence is not a proof outside its recorded coverage.
-    entry = record.model_dump(mode="json", exclude_none=True, include={
-        "evidence_id", "observation_id", "subject_key", "version", "origin",
-        "coverage", "source_span", "source_config_digest", "capability",
-        "parser_version", "semantic_model_version",
-    })
-    entry.update(version_ref=pin, operation=observation.operation)
-    if isinstance(record.fact.get("present"), bool):
-        entry["present"] = record.fact["present"]
-    if span is not None:
-        capture = next((
-            r for r in observation.raw_output_refs if r.stream == span.stream
-            and r.digest == span.blob_digest and span.end_byte <= r.captured_bytes
-        ), None)
-        if capture is None:
-            return None
-        entry["span"] = span.model_dump(mode="json", exclude={"retained_by", "receipt_id"})
-        entry["capture"] = capture.model_dump(mode="json", exclude={"digest", "stream"})
-    return entry
-
-
-def _topology(pool, source_allowed, can_view, verification):
-    # Edges in the open property graph have no machine-readable verification
-    # dependency boundary. Use §4.2's explicit assignment-authorized fallback,
-    # never a guessed path or a fixed number of hops.
-    basis = select_topology(pool, source_allowed).citation_basis()
-    nodes, edges, pins = {}, [], set()
-    # Process nodes before edges so neither endpoint can bypass its own grant.
-    for ref, row in sorted(basis.items(), key=lambda item: item[0].startswith("topology:edge:")):
-        pin = f"{ref}@{topology_version(row)}"
-        if not can_view(pin):
-            continue
-        if ref.startswith("topology:node:"):
-            nodes[row["id"]] = dict(row, version_ref=pin)
-        elif row["source"] in nodes and row["target"] in nodes:
-            edges.append(dict(row, version_ref=pin))
-        else:
-            continue
-        pins.add(pin)
-    return {
-        "scope": "assignment_authorized" if verification else "case_authorized",
-        "nodes": [nodes[k] for k in sorted(nodes)],
-        "edges": sorted(edges, key=lambda edge: edge["id"]),
-    }, pins
-
-
 def project_knowledge(
     role: str, *, topology: TopologyPool, state: EpistemicState,
-    source_allowed: Callable[[str, str], bool], can_view: Callable[[str], bool],
+    can_view: Callable[[str], bool],
     evidence_index: Callable[[str], Source | None],
-    evaluations: Mapping[tuple[str, str], dict], results: Mapping[str, TerminalAction],
+    evaluations: Mapping[tuple[str, str], dict] | None = None,
+    results: Mapping[str, TerminalAction] | None = None,
     targets: Iterable[str] = (),
 ) -> dict:
     """Project one consistent, currently authorized Case/assignment snapshot.
@@ -106,7 +47,7 @@ def project_knowledge(
     if topology.case_id != state.case_id:
         raise ContractViolation("CASE_MISMATCH")
     verification = role == "diagnosis.verifier"
-    graph, structures = _topology(topology, source_allowed, can_view, verification)
+    graph, structures = topology_overview(topology, can_view, verification)
     view: dict = {"topology": graph}
     if role == "diagnosis.scoping":
         return view
@@ -123,7 +64,7 @@ def project_knowledge(
     incoming, reviews = defaultdict(list), defaultdict(list)
     for edge in state.relations:
         incoming[_pin(edge.target)].append(edge)
-    for (message, target), review in sorted(evaluations.items()):
+    for (message, target), review in sorted((evaluations or {}).items()):
         if review["target_ref"] == target:
             reviews[target].append((message, review))
 
@@ -141,7 +82,7 @@ def project_knowledge(
             return True
         if pin.startswith(("ev:", "span:")):
             source = evidence_index(pin)
-            if source and (index := _index(state.case_id, pin, source)):
+            if source and (index := evidence_metadata(state.case_id, pin, source)):
                 evidence[pin] = index
                 return True
         return False
@@ -178,10 +119,11 @@ def project_knowledge(
 
     view["cognition"] = {
         "nodes": [nodes[k] for k in sorted(nodes)], "relations": relations,
-        "evaluations": judgments, "unavailable_dependencies_of": sorted(limited),
+        **({"evaluations": judgments} if evaluations is not None else {}),
+        "unavailable_dependencies_of": sorted(limited),
     }
     view["evidence_index"] = [evidence[k] for k in sorted(evidence)]
-    if not verification:
+    if not verification and results is not None:
         view["results"] = []
         for ref, action in sorted(results.items()):
             if not can_view(ref):
@@ -192,3 +134,91 @@ def project_knowledge(
             if all(pin in nodes for pin in selected):
                 view["results"].append(dict(proposal, result_ref=ref))
     return view
+
+
+def public_locations(action):
+    rows = []
+    for index, item in enumerate(action.get("locations", ())):
+        row = dict(item)
+        row["sources"] = row.pop("references", [])
+        outputs = [{k: v for k, v in value.items() if k != "location_index" and v is not None}
+                   for value in action.get("output_selections", ()) if value["location_index"] == index]
+        if outputs:
+            row["outputs"] = outputs
+        rows.append(row)
+    return rows
+
+
+def diagnosis_context(tx, case, actor, structure, *, state, graph_pins):
+    """Show saved Results and pending coverage feedback to their author."""
+    case_id = case.case_id
+    log = tx.diagnosis_events(case_id)
+    delivered = material_delivered(tx, case_id, actor)
+    candidates = {}
+    for ref in state.hypothesis_refs:
+        row = state.hypothesis(ref)
+        pin = f"{ref}@{row.version}"
+        if (row.producer.instance_handle != actor and pin not in delivered
+                or not all(case.task.allows_fault_target(device) for device in row.fault_targets)):
+            continue
+        candidates[pin] = {
+            "version_ref": pin, "fault_targets": list(row.fault_targets), "reports": [],
+            **({"mechanism": row.mechanism} if pin not in graph_pins else {}),
+        }
+
+    if candidates:
+        confirmed = dict(delivered_messages(tx, case_id, actor))
+        active = current_reports(
+            tx, case_id, actor, state,
+            topology_version=lambda ref: topology_version(structure[ref]) if ref in structure else None,
+        )
+        for message in formal_reports(tx, case_id):
+            mid = message["message_id"]
+            for item in message["reviews"]:
+                target = item["target_ref"]
+                if target in candidates and target in confirmed.get(mid, ()):
+                    candidates[target]["reports"].append({
+                        "message_id": mid, "coverage": item["coverage"], "verdict": item["verdict"],
+                        "applicable": (mid, target) in active,
+                    })
+
+    saved, pending = result_feedback(log, actor)
+    current = next(reversed(saved.values()), {})
+    submitted = [{
+        "result_ref": row["ref"], "kind": row["proposal"]["kind"],
+        "hypotheses": list(_selected(row["proposal"], candidates)),
+        "reports": row["proposal"].get("reports", []),
+        "limitations": row["proposal"].get("limitations", []),
+        "unresolved": row["proposal"].get("unresolved", []),
+    } for row in saved.values()]
+    selected_pins = {pin for item in submitted for pin in item["hypotheses"]}
+    notices = []
+    for row in pending:
+        action = row["proposal"]
+        selected = _selected(action, candidates)
+        notices.append({
+            "result_ref": row["ref"],
+            "kind": action["kind"],
+            **({"hypothesis": action["hypothesis"], "locations": public_locations(action)}
+               if action["kind"] == "CONCLUDE" and selected else {"hypotheses": selected}),
+            "not_selected": [pin for pin in candidates if pin not in selected_pins],
+            "open_requests": [ref for ref, (sender, _) in tx.relations(case_id).items() if sender == actor],
+            "guidance": "Select saved Results in FINISH, continue investigation or submit a revision.",
+        })
+
+    selected = _selected(current.get("proposal", {}), candidates)
+    for pin, item in candidates.items():
+        item["in_current_result"] = pin in selected
+
+    return {
+        "diagnostic_hypotheses": list(candidates.values()),
+        "current_result_ref": current.get("ref"),
+        **({"submitted_results": submitted} if submitted else {}),
+        **({"diagnostic_coverage": notices} if notices else {}),
+    }
+
+
+def _selected(proposal, candidates):
+    # A saved Result can become stale. Show only its current candidate links.
+    pins = [proposal["hypothesis"]] if proposal.get("kind") == "CONCLUDE" else proposal.get("hypotheses", ())
+    return [pin for pin in pins if pin in candidates]

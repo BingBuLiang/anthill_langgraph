@@ -11,6 +11,7 @@ from pydantic import BaseModel, ValidationError
 
 from anthill.agents.models import AgentBlueprint
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.context.capacity import MAX_INPUT_BYTES, check_wire_size, output_budget
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.exceptions import AgentBackendUnavailable, ModelCallFailed
 from anthill.host.native_tools import compact_schema, native_actions
@@ -22,7 +23,6 @@ from anthill.infrastructure.agent_backends.model_debug import (
 
 MAX_OUTPUT_TOKENS = 6000
 THINKING_MAX_OUTPUT_TOKENS = 16000
-MAX_INPUT_BYTES = 2_000_000
 CONNECT_TIMEOUT_SECONDS = 20.0
 
 
@@ -150,7 +150,7 @@ class OpenAIStructuredModel:
         if choice.finish_reason == "stop":
             message.setdefault("tool_calls", [])
         accepted = tuple(event["sequence"] for event in submitted.get("events", ()))
-        references = tuple(submitted.get("workbench", {}).get("material_refs", ()))
+        references = tuple(submitted.get("projection", {}).get("material_refs", ()))
         return message, choice.finish_reason, tokens, accepted, references
 
     async def invoke_proposal[T: BaseModel](
@@ -196,24 +196,21 @@ class OpenAIStructuredModel:
             self.token_bound is not None and bound < self.token_bound
         ):
             raise _unsent("COST_BOUND_UNAVAILABLE")
-        history, omitted = _wire_history(context.get("workbench", {}).get("native_history", ()))
+        history, omitted = _wire_history(context.get("projection", {}).get("native_history", ()))
         if history:
-            current = dict(context["workbench"])
+            current = dict(context["projection"])
             current.pop("native_history")
-            context = {**context, "workbench": current}
+            context = {**context, "projection": current}
         messages = [
             {"role": "system", "content": instructions},
             *history,
             {"role": "user", "content": dumps(context, ensure_ascii=False, allow_nan=False)},
         ]
         model = self._model or definition.model
-        capacity = self.token_bound or bound
-        max_tokens = min(capacity, self._max_output)
-        if self._count_input is not None:
-            count = self._count_input(messages, tools)
-            if type(count) is not int or count < 0 or count >= capacity:
-                raise _unsent("LLM_INPUT_LIMIT")
-            max_tokens = min(max_tokens, capacity - count)
+        max_tokens = output_budget(
+            messages, tools, capacity=self.token_bound or bound, maximum=self._max_output,
+            count_input=self._count_input,
+        )
         submitted = None
         binding = {"actor": context.get("instance_handle"), "role": definition.definition_id}
         tool_choice = "required" if intake and not self._thinking else "auto"
@@ -233,8 +230,7 @@ class OpenAIStructuredModel:
                 raise _unsent("SDK_WIRE_CONTENT_CHANGED") from None
             if not isinstance(actual, dict) or any(actual.get(k) != v for k, v in expected.items()):
                 raise _unsent("SDK_WIRE_CONTENT_CHANGED")
-            if len(request.content) > self._input_limit:
-                raise _unsent("LLM_INPUT_LIMIT")
+            check_wire_size(request.content, self._input_limit)
             if self._api_key.encode() in request.content:
                 raise _unsent("MODEL_WIRE_CONTAINS_CREDENTIAL")
             wire_context = loads(actual["messages"][-1]["content"])
@@ -246,7 +242,7 @@ class OpenAIStructuredModel:
                         replay = actual["messages"][1:-1]
                         for index in omitted:
                             replay[index] = {**replay[index], "tool_calls": []}
-                        wire_context["workbench"]["native_history"] = replay
+                        wire_context["projection"]["native_history"] = replay
                     self.validate_input(wire_context)
                 except (ContractViolation, PermissionDenied):
                     raise _unsent("MODEL_WIRE_AUTHORITY_CHANGED") from None
@@ -295,7 +291,7 @@ class OpenAIStructuredModel:
             audit["prompt_tokens"] = response.usage.prompt_tokens
         acknowledged = [
             [item["turn"], item["ordinal"]]
-            for item in submitted.get("workbench", {}).get("feedback", ())
+            for item in submitted.get("projection", {}).get("feedback", ())
             if isinstance(item, dict) and isinstance(item.get("turn"), str)
             and type(item.get("ordinal")) is int
         ]

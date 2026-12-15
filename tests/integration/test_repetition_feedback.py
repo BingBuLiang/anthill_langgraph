@@ -10,7 +10,7 @@ from test_p2_material_visibility import READ, READ_POLICY, Replay
 from test_runtime_evaluation import CASE, GDA, WAIT, diagnose, feedback_from_wire
 
 from anthill.communication.messages import ACTIONS
-from anthill.host.history import repetition_feedback
+from anthill.context.feedback import repetition_feedback
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.capabilities import CapabilityRegistry
 
@@ -87,8 +87,7 @@ def test_recorded_q1_action_replays_three_times(tool):
     assert "HANDOFF" not in json.dumps(message)
 
 
-@pytest.mark.parametrize("workbench", [True, False])
-async def test_real_model_input_warns_after_two_without_blocking(tmp_path, monkeypatch, workbench):
+async def test_real_model_input_warns_after_two_without_blocking(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "repetition.sqlite3")
     replay = Replay()
     wires = []
@@ -118,7 +117,7 @@ async def test_real_model_input_warns_after_two_without_blocking(tmp_path, monke
 
     await diagnose(store, monkeypatch, respond, submitted=wires, environment=replay.environment(),
                    host_policy=READ_POLICY, capabilities=CapabilityRegistry(()),
-                   allow_model_raw_output=True, workbench_enabled=workbench)
+                   allow_model_raw_output=True)
     assert seen and replay.reads == 1
     with store.transaction(write=False) as tx:
         actions = [row for row in tx.diagnosis_events(CASE)
@@ -154,8 +153,7 @@ def test_communication_failures_and_accepted_request_facts(tool):
     assert detect("REJECTED", changed_error=True) is None
 
 
-@pytest.mark.parametrize("workbench", [True, False])
-async def test_repeated_finish_rejections_warn_without_blocking_correction(tmp_path, monkeypatch, workbench):
+async def test_repeated_finish_rejections_warn_without_blocking_correction(tmp_path, monkeypatch):
     from test_runtime_p2a import ABSTAIN, finish
 
     store = SQLiteDomainStore(tmp_path / "finish.sqlite3")
@@ -179,7 +177,7 @@ async def test_repeated_finish_rejections_warn_without_blocking_correction(tmp_p
             return [ABSTAIN]
         return [finish(feedback_from_wire(ctx, wires[-1]))]
 
-    await diagnose(store, monkeypatch, respond, submitted=wires, workbench_enabled=workbench)
+    await diagnose(store, monkeypatch, respond, submitted=wires)
     with store.transaction(write=False) as tx:
         attempts = [e for e in tx.diagnosis_events(CASE)
                     if e["kind"] == "action" and e["name"] == "finish"]
@@ -247,7 +245,7 @@ async def test_gda_repeated_denied_batch_warns_without_forcing_handoff(tmp_path,
 
     await diagnose(store, monkeypatch, respond, root=GDA, submitted=wires,
                    environment=replay.environment(), host_policy=READ_POLICY,
-                   capabilities=CapabilityRegistry(()), workbench_enabled=False)
+                   capabilities=CapabilityRegistry(()))
     assert replay.reads == 1 and len(wires) >= 7
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 0
@@ -294,9 +292,8 @@ def test_recorded_q37_already_visible_read_batches(tmp_path):
         assert len(history) == 18  # The archived loop contains 72 reused CLI calls.
 
 
-@pytest.mark.parametrize("workbench", [False, True])
 @pytest.mark.parametrize("root", ["diagnosis.scoping", GDA])
-async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypatch, workbench, root):
+async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypatch, root):
     from test_ca_a_structural_discovery import run_captures
 
     devices = ("FW_01", "FW_02", "CORE_SW_01", "CORE_SW_02")
@@ -343,7 +340,7 @@ async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypa
 
     _, _, physical = await run_captures(
         store, monkeypatch, respond, captures, root=root,
-        submitted=wires, workbench_enabled=workbench, allow_model_raw_output=True,
+        submitted=wires, allow_model_raw_output=True,
         question=f"Destination 192.0.2.10 is unreachable from {devices[0]}.",
     )
     expected = [(device, command) for device in devices]
@@ -428,8 +425,7 @@ def test_q37_exact_interleaved_history_and_terminal_error(tmp_path):
                     assert "unchanged" in item["reason"] and "save_diagnosis" in item["guidance"]
 
 
-@pytest.mark.parametrize("workbench", [True, False])
-async def test_interleaving_on_actual_sdk_wire(tmp_path, monkeypatch, workbench):
+async def test_interleaving_on_actual_sdk_wire(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "interleaved.db")
     replay, wires = Replay(), []
     pattern = "AAAB" * 3
@@ -459,7 +455,7 @@ async def test_interleaving_on_actual_sdk_wire(tmp_path, monkeypatch, workbench)
 
     await diagnose(store, monkeypatch, respond, root=GDA, submitted=wires,
                    environment=replay.environment(), host_policy=READ_POLICY,
-                   capabilities=CapabilityRegistry(()), workbench_enabled=workbench)
+                   capabilities=CapabilityRegistry(()))
     assert seen[-2:] == [("A", 9), ("B", 3)]
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 0

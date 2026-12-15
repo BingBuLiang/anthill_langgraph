@@ -17,12 +17,10 @@ from datetime import UTC, datetime
 import pytest
 
 from anthill.host.budget import BudgetLedger
-from anthill.workbench.context_pack import build_context_pack
 from anthill.entrypoints.presentation import render_task_initialization
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.network.object_ref import ObjectRef
 from anthill.evidence.epochs import ContextEpochs
-from anthill.workbench.views import ContextPack
 from anthill.evidence.status import CoverageCompleteness, EvidenceOrigin, NegativeProofStatus
 from anthill.host.resources import BudgetResource
 from anthill.network.read_types import ObjectType
@@ -122,31 +120,6 @@ def transparency_materials():
         budget_stage="INITIALIZATION",
         epochs=_EPOCHS,
     )
-
-
-def test_four_faces_are_separate_and_honest(transparency_materials) -> None:
-    pack = build_context_pack(**transparency_materials)
-    face = pack.capability_transparency
-
-    # 2) 适配器可读 = 注册表操作；注册表没有 VRRP 采集操作，因此适配器无法读 VRRP。
-    assert set(face.adapter_can_read_operations) == {READ_BGP_ROUTE, READ_BGP_PEER_STATUS}
-    assert "VRRP_READ" not in face.adapter_can_read_operations
-    assert not any("VRRP" in op for op in face.adapter_can_read_operations)
-
-    # 3) 策略允许 ⊆ 适配器可读：未注册的 VRRP_READ 掉出，已注册但被策略拒绝的
-    #    PEER_STATUS 也在 policy_allowed 里不可见（尽管适配器可读）。
-    assert set(face.policy_allowed_operations) == {READ_BGP_ROUTE}
-    assert set(face.policy_allowed_operations) <= set(face.adapter_can_read_operations)
-    assert READ_BGP_PEER_STATUS in face.adapter_can_read_operations
-
-    # 4) 案例已观察到：只观察到了 BGP 关系与 PEER_STATUS 证据，绝不出现 VRRP。
-    assert set(face.observed_relation_types) == {"peer"}
-    assert set(face.observed_evidence_operations) == {READ_BGP_PEER_STATUS}
-
-
-def test_transparency_survives_pack_round_trip(transparency_materials) -> None:
-    pack = build_context_pack(**transparency_materials)
-    assert ContextPack.model_validate_json(pack.model_dump_json()) == pack
 
 
 def test_initialization_render_shows_faces_and_does_not_claim_vrrp_observed(

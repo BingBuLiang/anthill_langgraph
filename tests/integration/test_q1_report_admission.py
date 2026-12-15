@@ -17,7 +17,7 @@ from anthill.host.executor import runtime_hooks
 from anthill.host.history import confirm_delivery, record_reply
 from anthill.host.report_authority import formal_request
 from anthill.host.history import delivered_messages
-from anthill.host.session import load_context
+from anthill.context.projection import load_context
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
@@ -88,7 +88,7 @@ def test_q1_report_requires_both_requested_reviews(tmp_path):
         assert targets == (hypothesis, claim)
         assert {key: message[key] for key in request} == request
     hooks = runtime_hooks(roles=roles, read_gateway=None, capabilities=None, epochs=epochs,
-                          allow_model_raw_output=True, store=store, workbench_enabled=False)
+                          allow_model_raw_output=True, store=store)
     options = dict(roles=roles, validate_report=hooks["validate_report"],
                    tools={tag: hooks["tools"][tag] for tag in roles.get(actor).tool_tags},
                    authorize=hooks["authorize"], resolve=hooks["resolve"])

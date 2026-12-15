@@ -61,12 +61,12 @@ async def test_archive_locator_differs_from_authorized_restored_material(
         if stage == 1:
             return [READ]
         if stage == 2:
-            first = ctx["workbench"]["feedback"][0]["result"]
+            first = ctx["projection"]["feedback"][0]["result"]
             assert json.dumps(calls[-1]).count(MARKER) == int(allow_raw)
             if allow_raw:
                 assert first["raw_delivery"] == "ATTACHED"
                 pin = first["material_ref"]
-                assert pin.startswith("span:") and pin in ctx["workbench"]["material_refs"]
+                assert pin.startswith("span:") and pin in ctx["projection"]["material_refs"]
                 refs.append(pin)
             else:
                 assert "material_ref" not in first
@@ -78,7 +78,7 @@ async def test_archive_locator_differs_from_authorized_restored_material(
                 "observation": observation.observation_id, "byte_range": [0, len((MARKER + "\n").encode())],
             })]
         if stage == 3:
-            [feedback] = ctx["workbench"]["feedback"]
+            [feedback] = ctx["projection"]["feedback"]
             if allow_raw:
                 result = feedback["result"]
                 assert result["status"] == "ALREADY_VISIBLE" and "text" not in result
@@ -107,14 +107,12 @@ async def test_archive_locator_differs_from_authorized_restored_material(
         assert ledger.used.get(BudgetResource.ARCHIVE_SCAN_BYTES, 0) == size
 
 
-async def test_case_without_workbench_preserves_native_history_and_scoped_delivery(tmp_path, monkeypatch):
-    import sys
+async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monkeypatch):
     from test_runtime_evaluation import GDA, feedback_from_wire
     from test_runtime_p2a import ABSTAIN, finish
     from anthill.case.application import VerificationCaseApplication
     from anthill.case.records import CaseStatus
 
-    monkeypatch.setitem(sys.modules, "anthill.workbench", None)
     replay = Replay()
     store = SQLiteDomainStore(tmp_path / "native.db")
     calls, turns, pins = [], Counter(), []
@@ -124,12 +122,13 @@ async def test_case_without_workbench_preserves_native_history_and_scoped_delive
         role = ctx["capability"]
         turns[role] += 1
         n = turns[role]
-        assert all("result" not in row for row in ctx["workbench"]["feedback"])
-        feedback = feedback_from_wire(ctx, calls[-1])
+        wire_input = json.loads(calls[-1]["messages"][-1]["content"])
+        assert all("result" not in row for row in wire_input["projection"]["feedback"])
+        feedback = feedback_from_wire(wire_input, calls[-1])
         menu = {t["function"]["name"] for t in calls[-1]["tools"]}
         assert "list_commands" in menu
         assert ("finish" in menu) == (role == GDA)
-        assert "cognition" not in ctx["workbench"]
+        assert ("cognition" in ctx["projection"]) == (role == GDA)
         if role == scoping:
             assert MARKER not in json.dumps(calls[-1])
             if n == 1:
@@ -137,7 +136,7 @@ async def test_case_without_workbench_preserves_native_history_and_scoped_delive
                 assert request["references"] == [pins[1]]
                 return [("recall_context", {"ref": pins[1]})]
             assert feedback[0]["result"]["cognition_graph"]["nodes"][0]["statement"] == "Report available."
-            assert pins[0] not in ctx["workbench"]["material_refs"]
+            assert pins[0] not in ctx["projection"]["material_refs"]
             return [("report", {"request_id": ctx["inbound"][0], "content": "Only a claim was delivered."}), WAIT]
         assert role == GDA
         if n == 1:
@@ -153,7 +152,9 @@ async def test_case_without_workbench_preserves_native_history_and_scoped_delive
         if n == 3:
             repeated = feedback[0]["result"]
             assert repeated["status"] == "ALREADY_VISIBLE" and "text" not in repeated
-            assert repeated["material_ref"] == pins[0] and json.dumps(calls[-1]).count(MARKER) == 1
+            assert repeated["material_ref"] == pins[0] and MARKER not in json.dumps(calls[-1])
+            past = json.loads(calls[-1]["messages"][2]["content"])["result"]
+            assert past["restore"]["observation"] == past["observation_id"]
             return [("record_claims", {"claims": [{
                 "name": "c", "statement": "Report available.", "sources": pins,
             }]})]
@@ -168,12 +169,11 @@ async def test_case_without_workbench_preserves_native_history_and_scoped_delive
     result, wires = await diagnose(
         store, monkeypatch, respond, submitted=calls, environment=replay.environment(),
         host_policy=READ_POLICY, capabilities=CapabilityRegistry(()), allow_model_raw_output=True,
-        workbench_enabled=False,
     )
     assert result.status is CaseStatus.ABSTAINED and replay.reads == 1
     reopened = SQLiteDomainStore(store.path)
     application = VerificationCaseApplication(
-        environment=replay.environment(), domain_store=reopened, workbench_enabled=False,
+        environment=replay.environment(), domain_store=reopened,
     )
     assert (await application.recover_diagnosis(CASE, execute=False))["execution_status"] == "ABSTAINED"
     with reopened.transaction(write=False) as tx:
@@ -208,7 +208,7 @@ async def test_partial_reply_and_out_of_catalog_read_are_not_disclosed(tmp_path,
     calls = []
 
     def respond(ctx):
-        feedback = ctx["workbench"]["feedback"]
+        feedback = ctx["projection"]["feedback"]
         if len(calls) == 1:
             return [("read_cli", {**READ[1], "command": "display current-configuration"})]
         if len(calls) == 2:
@@ -259,7 +259,7 @@ async def test_interface_only_catalog_limits_read_and_restore(tmp_path, monkeypa
     def respond(ctx):
         if len(wires) == 1:
             return [("list_commands", {"device": "EXAMPLE"})]
-        [event] = ctx["workbench"]["feedback"]
+        [event] = ctx["projection"]["feedback"]
         if len(wires) == 2:
             assert event["result"]["commands"] == [scoped]
             return [("read_cli", {**READ[1], "command": "display current-configuration"})]
@@ -267,15 +267,15 @@ async def test_interface_only_catalog_limits_read_and_restore(tmp_path, monkeypa
             assert event["outcome"] == "REJECTED" and not client.reads
             return [("read_cli", {**READ[1], "command": scoped})]
         if len(wires) == 4:
-            [window] = ctx["workbench"]["evidence_working_set"]
-            assert window["text"] == local and window["evidence_ref"] == event["result"]["material_ref"]
+            assert event["result"]["text"] == local
+            assert event["result"]["material_ref"] in ctx["projection"]["material_refs"]
             return [("read_observation", {
                 "observation": event["result"]["observation_id"], "byte_range": [0, len(local.encode())],
             })]
         if len(wires) == 5:
             repeated = event["result"]
             assert repeated["status"] == "ALREADY_VISIBLE" and "text" not in repeated
-            assert repeated["material_ref"] in ctx["workbench"]["material_refs"]
+            assert repeated["material_ref"] in ctx["projection"]["material_refs"]
         return [WAIT]
 
     await diagnose(store, monkeypatch, respond, submitted=wires,
@@ -288,8 +288,7 @@ async def test_interface_only_catalog_limits_read_and_restore(tmp_path, monkeypa
         assert outside not in str(tx.evidence(CASE, include_invalid=True))
 
 
-@pytest.mark.parametrize("workbench", [False, True])
-async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path, monkeypatch, workbench):
+async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path, monkeypatch):
     from test_runtime_evaluation import GDA, feedback_from_wire
     from test_runtime_p2a import finish
     from anthill.case.records import CaseStatus
@@ -342,7 +341,7 @@ async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path
     result, _ = await diagnose(
         store, monkeypatch, respond, root=scoping, submitted=calls,
         environment=replay.environment(), host_policy=READ_POLICY,
-        capabilities=CapabilityRegistry(()), allow_model_raw_output=True, workbench_enabled=workbench,
+        capabilities=CapabilityRegistry(()), allow_model_raw_output=True,
     )
     assert result.status == CaseStatus.COMPLETED and replay.reads == 1
     assert result.diagnosis_result.diagnostic_decision == "partial"

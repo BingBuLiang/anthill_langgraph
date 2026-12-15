@@ -25,8 +25,8 @@ async def test_topology_tool_feedback_correction_and_handoff(tmp_path, monkeypat
     def respond(ctx):
         actor = ctx["capability"]
         n = calls[actor] = calls.get(actor, 0) + 1
-        workbench = ctx["workbench"]
-        feedback = [row["result"] for row in workbench["feedback"] if "result" in row]
+        projection = ctx["projection"]
+        feedback = [row["result"] for row in projection["feedback"] if "result" in row]
         if actor == GDA:
             if n == 1:
                 assert ctx["events"][0]["message"]["primitive"] == "HANDOFF"

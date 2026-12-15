@@ -24,7 +24,7 @@ from anthill.host.history import (
 )
 from anthill.host.report_authority import GENERAL, VERIFIER
 from anthill.evidence.proposals import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
-from anthill.host.session import load_context
+from anthill.context.projection import load_context
 
 
 def _recovery_progress(event):
@@ -179,7 +179,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
                     and all(resolve(tx, case_id, actor, pin) == pin for pin in targets)
                     and (reason := repeated_verifier_stall(
                         tx.diagnosis_events(case_id), actor, rid, lambda: tx.history(case_id, actor),
-                        execution=context["workbench"].get("source_revision", {}).get("execution"),
+                        execution=context["projection"].get("source_revision", {}).get("execution"),
                     ))):
                 prior = ("Repeated searches returned the same pages. " if reason == "REPEATED_SEARCH"
                          else "Repeated commands were denied by the read policy. "
@@ -213,7 +213,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
             **({"handoff": handoff} if handoff else {}),
             **({"report_opportunity": "advisory"} if "report_opportunity" in context else {}),
-            basis=context.get("workbench", {}).get("source_revision"),
+            basis=context.get("projection", {}).get("source_revision"),
             **({"bindings": bindings} if bindings else {}),
         )
 

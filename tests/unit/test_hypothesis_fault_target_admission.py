@@ -16,10 +16,7 @@ from __future__ import annotations
 
 from anthill.network.cli_policy import cli_admission_issue
 from anthill.case.records import DiagnosisGoal, TaskContract
-from anthill.evidence.epochs import ContextEpochs
-from anthill.workbench.views import ContextPack, PackTopology, PackScope, PackTaskConstraints
 from anthill.network.errors import CliCommandDenied
-from anthill.host.scopes import ScopeReadiness
 
 
 def _task(
@@ -34,37 +31,6 @@ def _task(
         denied_read_devices=denied_read,
         excluded_fault_targets=excluded,
         allowed_operations=frozenset({"READ_BGP_ROUTE"}),
-    )
-
-
-def _pack() -> ContextPack:
-    return ContextPack(
-        case_id="case:t",
-        diagnosis_goal=DiagnosisGoal.single_symptom("destination unreachable"),
-        task_constraints=PackTaskConstraints(
-            revision=0,
-            readable_devices=(),
-            denied_read_devices=(),
-            excluded_fault_targets=(),
-            allowed_operations=(),
-            denied_operations=(),
-        ),
-        investigation_scope=PackScope(
-            scope_id="scope:t",
-            revision=0,
-            readiness=ScopeReadiness.READY,
-            readiness_detail="",
-            observation_targets=(),
-            fault_search_targets=(),
-            frontier_targets=(),
-            protocol_domains=(),
-        ),
-        target_epochs=ContextEpochs(config_epoch="C1", state_epoch="S1"),
-        topology=PackTopology(),
-        evidence_summary=(),
-        available_capabilities=(),
-        budget_stage="VERIFICATION",
-        remaining_budget={},
     )
 
 

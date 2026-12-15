@@ -35,6 +35,8 @@ def sdk_menu(wire, ctx):
             for field, schema in obj.get("properties", {}).items():
                 assert schema.get("description"), (fn["name"], field)
     role = ctx["capability"]
+    assert "topology" in ctx["projection"]
+    assert ("cognition" in ctx["projection"]) == (role != SCOPE)
     for name in ("record_topology", "correct_topology"):
         assert (name in menu) == (role == SCOPE)
     for name in ("record_hypotheses", "revise_hypothesis", "save_diagnosis", "finish"):
@@ -87,7 +89,7 @@ async def test_role_adapter_and_task_intersection_reaches_the_sdk_and_adapter(
         if role == HVA:
             return [("report", {"content": "No independent conclusion."}), WAIT]
         assert role == SCOPE
-        feedback = ctx["workbench"]["feedback"]
+        feedback = ctx["projection"]["feedback"]
         if n == 1:
             # Hidden fields and unsupported operations must also be rejected at execution.
             invalid = []
@@ -172,6 +174,8 @@ async def test_hva_read_association_never_decides_truth_and_only_the_caller_canc
         menu = sdk_menu(submitted[-1], ctx)
         if role == HVA:
             if n == 1:
+                graph = ctx["projection"]["cognition"]
+                assert {node["version_ref"] for node in graph["nodes"]} == set(targets)
                 requests.extend(ctx["inbound"])
                 assert len(requests) == (2 if mode == "two_requests" else 1)
                 assert "cancel_request" not in menu
@@ -188,7 +192,7 @@ async def test_hva_read_association_never_decides_truth_and_only_the_caller_canc
             record = ("record_hypotheses", {"hypotheses": hypotheses})
             return [record, ("read_cli", CLI)] if mode == "cached" else [record]
         if n == 2:
-            targets.extend(ctx["workbench"]["feedback"][0]["result"]["hypotheses"])
+            targets.extend(ctx["projection"]["feedback"][0]["result"]["hypotheses"])
             groups = [[ref] for ref in targets] if mode == "two_requests" else [targets]
             return [("request", {"targets": group, "content": "Review independently."})
                     for group in groups] + [WAIT]

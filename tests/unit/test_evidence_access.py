@@ -1,26 +1,22 @@
 """Real archive search, recovery, transaction and projection boundaries."""
 
 from hashlib import sha256
-from itertools import permutations
+from json import loads
 
 import pytest
 from archive_fixture import archive_case
 
-from anthill.evidence.observation_records import RawOutputRef
-from anthill.evidence.receipts import Receipt, retained_span_id
 from anthill.host.decision_sources import material_delivered
 from anthill.host.resources import BudgetResource as Budget
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.workbench.working_set import select_working_set
 
 CASE = "case:access"
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-async def test_unconfirmed_retry_overlap_and_exact_coverage(tmp_path, enabled):
+async def test_unconfirmed_retry_overlap_and_exact_coverage(tmp_path):
     store = SQLiteDomainStore(tmp_path / "retry.db")
     record, call, context, actor, hooks = archive_case(
-        store, enabled=enabled, quotas={Budget.MODEL_RAW_BYTES: 12},
+        store, quotas={Budget.MODEL_RAW_BYTES: 12},
     )
     row = record(stderr=b"private diagnostics")
     pins = {}
@@ -42,10 +38,9 @@ async def test_unconfirmed_retry_overlap_and_exact_coverage(tmp_path, enabled):
             assert ledger.used[Budget.MODEL_RAW_BYTES] == cost and not ledger.reservations
             assert not material_delivered(tx, CASE, actor)
             assert hooks["resolve"](tx, CASE, actor, pin) is None
-        prepared = context()["workbench"]
+        prepared = context()["projection"]
         assert pin in prepared["material_refs"] and "private diagnostics" not in str(prepared)
-        if enabled:
-            assert [w["text"] for w in prepared["evidence_working_set"]] == [result["text"]]
+        assert loads(prepared["native_history"][-1]["content"])["result"]["text"] == result["text"]
     assert (await call(byte_range=(11, 13)))["reason_code"] == "BUDGET_EXHAUSTED"
     with store.transaction(write=False) as tx:
         assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 4 * 16
@@ -98,13 +93,13 @@ async def test_exact_native_restore_replays_trace_without_repeating_visible_raw(
             case.task.require_fault_targets(["CORE_SW_02"])
 
     store = SQLiteDomainStore(tmp_path / "exact-replay.db")
-    record, call, context, actor, _ = archive_case(store, enabled=False)
+    record, call, context, actor, _ = archive_case(store)
     record(data=data)
     first = (await call(**args))["result"]
     if path:
         assert first["text"] == historical
     visible = context()
-    current = visible["workbench"]
+    current = visible["projection"]
     assert "result" not in current["feedback"][0]
     assert current["feedback"][0]["native_tool_call_id"] == current["native_history"][-1]["tool_call_id"]
     assert current["material_refs"] == [first["material_ref"]]
@@ -112,7 +107,13 @@ async def test_exact_native_restore_replays_trace_without_repeating_visible_raw(
     assert repeated["status"] == "ALREADY_VISIBLE"
     assert repeated["material_ref"] == first["material_ref"] and "text" not in repeated
     assert visible["readable_devices"] == ["CE"] and visible["excluded_fault_targets"] == []
-    visible["workbench"]["native_history"] = []
+    visible = context()
+    past = loads(visible["projection"]["native_history"][1]["content"])["result"]
+    assert "text" not in past and past["restore"] == {
+        "observation": first["observation_id"], "byte_range": [first["start_byte"], first["end_byte"]],
+    }
+    with store.transaction(write=False) as tx:
+        assert tx.history(CASE, actor)[0][1][0]["result"]["text"] == first["text"]
     restored = (await call(presented=visible, **args))["result"]
     assert restored["text"] == first["text"]
     with store.transaction(write=False) as tx:
@@ -202,42 +203,6 @@ async def test_span_retention_limit_never_grants_a_new_pin(tmp_path):
         assert len(tx.spans(CASE)) == 8 and not material_delivered(tx, CASE, actor)
         ledger = tx.budget(CASE)[1]
         assert ledger.used[Budget.MODEL_RAW_BYTES] == 8 and not ledger.reservations
-
-
-def window(oid, data, start, end, turn=1):
-    digest = sha256(data).hexdigest()
-    raw = RawOutputRef(stream="stdout", digest=digest, captured_bytes=len(data), capture_complete=True)
-    receipt = Receipt(CASE, oid, "stdout", start, end, digest, sha256(data[start:end]).hexdigest(),
-                      raw, "MATCH", ("cfg", "state"), 1)
-    return receipt, {**receipt.audit(oid), "text": data[start:end].decode(),
-                     "evidence_ref": retained_span_id(receipt)}, turn
-
-
-@pytest.mark.parametrize("length", [2048, 2049, 2832, 4096, 13396, 32769])
-def test_working_set_exact_duplicates_and_union_coverage(length):
-    data = b"x" * length
-    rows = [window("obs:1", data, 0, 100), window("obs:1", data, 50, length)]
-    selected = select_working_set(rows + rows, fits=lambda _: True)
-    assert [(w["start_byte"], w["end_byte"]) for w in selected] == [(0, 100), (100, length)]
-    assert "".join(w["text"] for w in selected).encode() == data
-    assert selected[0]["evidence_ref"] == rows[0][1]["evidence_ref"] and "evidence_ref" not in selected[1]
-
-
-def test_scp_capacity_choice_and_wire_order_are_stable_under_permutation():
-    items = [window("obs:" + name, b"same", 0, 4) for name in "cba"]
-    for order in permutations(items):
-        chosen = select_working_set(order, fits=lambda rows: len(rows) <= 2)
-        assert [w["observation_id"] for w in chosen] == ["obs:a", "obs:b"]
-
-
-def test_scp_capacity_preserves_utf8_recency_and_disjoint_ranges():
-    newest = window("obs:new", "甲乙丙".encode(), 0, 9, turn=3)
-    old = window("obs:old", b"abc", 0, 3)
-    selected = select_working_set([old, newest], fits=lambda rows: sum(len(w["text"].encode()) for w in rows) <= 7)
-    assert [(w["text"], w["end_byte"]) for w in selected] == [("甲乙", 6), ("a", 1)]
-    assert all("evidence_ref" not in w for w in selected)
-    assert select_working_set([old], fits=lambda _: False) == []
-    assert select_working_set([old], fits=lambda _: True)[0]["text"] == "abc"
 
 
 async def test_implicit_read_advances_only_after_confirmed_delivery(tmp_path):

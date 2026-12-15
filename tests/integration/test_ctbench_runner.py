@@ -81,8 +81,7 @@ def test_runner_honors_diagnosis_dotenv(tmp_path, monkeypatch, diagnose):
     assert received == ([1] if diagnose else [])
 
 
-@pytest.mark.parametrize("workbench", [None, "true"])
-def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch, capsys, workbench):
+def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("ANTHILL_TRACE_REPLAY_ENABLED", raising=False)
     case_number = 2
     capture = tmp_path / str(case_number) / "EXAMPLE"
@@ -99,9 +98,7 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
         )},
     }))
     env = tmp_path / "runtime.env"
-    env.write_text("ANTHILL_DIAGNOSE=true\n"
-                   + (f"ANTHILL_WORKBENCH_ENABLED={workbench}\n" if workbench else ""))
-    monkeypatch.delenv("ANTHILL_WORKBENCH_ENABLED", raising=False)
+    env.write_text("ANTHILL_DIAGNOSE=true\n")
     for key, value in {
         "OPENAI_API_KEY": "offline-only-key",
         "OPENAI_BASE_URL": "https://offline.invalid/v1",
@@ -132,7 +129,7 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
         wires.append(wire)
         context = json.loads(wire["messages"][-1]["content"])
         if "instance_handle" in context:
-            assert ("cognition" in context["workbench"]) == (workbench == "true")
+            assert "cognition" not in context["projection"]
             assert "static CTBench captures" in wire["messages"][0]["content"]
             assert "CANCEL" not in wire["messages"][0]["content"]
             tools = {entry["function"]["name"]: entry["function"]["parameters"]
@@ -172,8 +169,7 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
     for wire in wires:
         context = json.loads(wire["messages"][-1]["content"])
         if "instance_handle" in context:
-            assert context["task"] == "Destination 192.0.2.10 is unreachable from EXAMPLE."
-            assert "Route fault output format:" not in wire["messages"][-1]["content"]
+            assert context["task"] == json.loads(task.read_text())["question"]["text"]
     result = json.loads((directory / "artifacts.json").read_text())
     assert result["status"] == "STOPPED" and result["diagnosis_result"] is None
     case_id = result["case_id"]

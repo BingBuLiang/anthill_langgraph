@@ -7,16 +7,44 @@ from pathlib import Path
 
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.references import evidence_pin
+from anthill.host.report_authority import formal_reports
 from anthill.infrastructure import export_files
-from anthill.infrastructure.diagnosis_graph_svg import render_svg
+from anthill.infrastructure.diagnosis_graph_svg import cognition_svg_view, render_svg
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.reasoning.graph import EpistemicState
-from anthill.host.report_authority import formal_reports
-from anthill.workbench.cognition import cognition_view
-from anthill.workbench.diagnosis_visualization import cognition_svg_view
+from anthill.topology.versions import topology_ref
 
 VIEWS = ("cognition",)
 MANIFEST = "diagnosis_graph_exports.json"
+
+
+def cognition_view(state: EpistemicState, material) -> dict:
+    """Serialize the complete terminal graph, including original citation receipt IDs."""
+    hypotheses = state.hypothesis_refs
+    claims = state.claims
+    relations = state.current_relations(lambda ref: material(ref, "source_ref"))
+    evidence = {
+        r.source.ref
+        for r in relations
+        if r.source.ref not in state.claims and not topology_ref(r.source.ref)
+    }
+    nodes = [{"kind": "evidence", "ref": ref} for ref in sorted(evidence)]
+    for ref in (*sorted(claims), *hypotheses):
+        row = state.claims.get(ref) or state.hypothesis(ref)
+        assert row is not None
+        explanation = state.explanation(ref, row.version) if ref in hypotheses else None
+        nodes.append(
+            {
+                **({"rationale": explanation} if explanation else {}),
+                "kind": "claim" if ref in state.claims else "hypothesis",
+                **row.model_dump(mode="json"),
+                "version_ref": f"{ref}@{row.version}",
+            }
+        )
+    return {
+        "nodes": nodes,
+        "relations": [dict(ref=row.ref, **row.model_dump(mode="json")) for row in relations],
+    }
 
 
 def load_snapshot(db_path: Path, case_id: str) -> dict:
@@ -33,7 +61,6 @@ def load_snapshot(db_path: Path, case_id: str) -> dict:
         graph = cognition_view(
             state, lambda ref, _: evidence_pin(records[ref]) if ref in records else (
                 ref if ref.startswith("span:") and tx.span(case_id,ref) else None),
-            bounded=False,
         )
         requested = {node["ref"] for node in graph["nodes"] if node["kind"] == "evidence"}
         locators = {

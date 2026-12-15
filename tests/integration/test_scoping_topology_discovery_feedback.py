@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from anthill.host.history import topology_discovery_feedback
+from anthill.context.feedback import topology_discovery_feedback
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 from test_ca_a_structural_discovery import ADDRESS, query, read, run_captures
@@ -20,11 +20,11 @@ DEVICES = tuple(f"EDGE{i}" for i in range(1, 7))
 NOTICE = "TOPOLOGY_UPDATE_SUGGESTED"
 
 
-@pytest.mark.parametrize(("root", "workbench", "warn"), [
-    (SCOPING, True, True), (SCOPING, False, True), ("diagnosis.general", True, False),
+@pytest.mark.parametrize(("root", "warn"), [
+    (SCOPING, True), ("diagnosis.general", False),
 ])
 async def test_topology_advice_on_actual_sdk_once_per_new_batch(
-    tmp_path, monkeypatch, root, workbench, warn,
+    tmp_path, monkeypatch, root, warn,
 ):
     store = SQLiteDomainStore(tmp_path / "topology-advice.sqlite3")
     wires = []
@@ -39,12 +39,13 @@ async def test_topology_advice_on_actual_sdk_once_per_new_batch(
             menu = {item["function"]["name"] for item in wires[-1]["tools"]}
             assert {"read_cli", "record_topology", "correct_topology", "handoff", "wait"} <= menu
             prompt = wires[-1]["messages"][0]["content"]
-            assert "unresolved structure distinct" in prompt
-            assert ("Keep causal explanations separate from topology" in prompt
-                    or "Use the Topology Pool only for network structure" in prompt)
+            assert "协议状态、逻辑邻接和转发推断不作为物理连接写入" in prompt
+            assert "不开展故障诊断" in prompt
             structure = next(t["function"] for t in wires[-1]["tools"]
                              if t["function"]["name"] == "record_topology")
-            assert "incremental" in structure["description"] and "supporting observations" in structure["description"]
+            assert "Merge" in structure["description"] and "PARTIAL" in structure["description"]
+            assert "sources" in structure["parameters"]["required"]
+            assert "unresolved" in structure["parameters"]["properties"]["basis"]["description"]
             assert "record_topology" in notice["guidance"] and "correct_topology" in notice["guidance"]
         else:
             assert notice is None
@@ -58,7 +59,7 @@ async def test_topology_advice_on_actual_sdk_once_per_new_batch(
 
     _, _, reads = await run_captures(
         store, monkeypatch, respond, {d: {COMMAND: ADDRESS} for d in DEVICES},
-        root=root, workbench_enabled=workbench, submitted=wires,
+        root=root, submitted=wires,
     )
     assert len(wires) == (7 if warn else 5)
     if warn:

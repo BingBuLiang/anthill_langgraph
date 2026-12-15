@@ -3,7 +3,7 @@
 from xml.etree import ElementTree
 
 from anthill.infrastructure.diagnosis_graph_svg import render_svg
-from anthill.workbench.diagnosis_visualization import cognition_svg_view
+from anthill.infrastructure.diagnosis_graph_svg import cognition_svg_view
 
 
 def test_svg_keeps_graph_types_and_escapes_evidence_labels():

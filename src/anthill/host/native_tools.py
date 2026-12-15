@@ -64,7 +64,7 @@ def project_material_arguments(
 ) -> tuple[list[dict], Callable[[dict], dict]]:
     """Bind native arguments to this wire; suggest only material in the authorized projection."""
     projected, candidates = names.shorten(messages, preview=False)
-    # Prefer the latest workbench. Never look up a description outside it.
+    # Prefer the current projection. Never look up a description outside it.
 
     descriptions = {}
     if projected and projected[-1].get("role") == "user":

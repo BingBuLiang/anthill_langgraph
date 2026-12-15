@@ -42,8 +42,7 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 SCP = "diagnosis.scoping"
 
 
-@pytest.mark.parametrize("workbench", [True, False])
-async def test_public_question_and_same_batch_idempotency(tmp_path, monkeypatch, workbench):
+async def test_public_question_and_same_batch_idempotency(tmp_path, monkeypatch):
     path = tmp_path / "question.json"
     question = ("EXAMPLE cannot reach 192.0.2.10.\nCategories: route faults and port faults.\n"
                 "Inspect EXAMPLE only. Do not change configuration. Output one fault per line.")
@@ -97,7 +96,7 @@ async def test_public_question_and_same_batch_idempotency(tmp_path, monkeypatch,
         return [WAIT]
 
     await diagnose(store, monkeypatch, respond, root=SCP, submitted=wires,
-                   question=public.question, workbench_enabled=workbench)
+                   question=public.question)
     assert turns[SCP] == 2 and turns[HVA] == 2 and turns[GDA] >= 3
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
@@ -201,7 +200,7 @@ async def test_q37_three_recorded_requests_one_delivery(tmp_path, monkeypatch):
         hooks = runtime_hooks(
             roles=roles, capabilities=None, epochs=current_epochs(tx, case), store=store,
             read_gateway=lambda *_: SimpleNamespace(replay_commands=lambda *a, **kw: ()),
-            allow_model_raw_output=True, workbench_enabled=False,
+            allow_model_raw_output=True,
         )
     wires = []
 

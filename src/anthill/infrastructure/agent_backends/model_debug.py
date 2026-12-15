@@ -17,7 +17,7 @@ from anthill.host.validation import schema_vocabulary
 MAX_RECORD_BYTES = 256 * 1024
 MAX_RUN_BYTES = 2 * 1024 * 1024
 _MAX_CANDIDATE_BYTES = 64 * 1024
-_PAYLOAD_KEYS = {"capability", "events", "workbench", "material_refs", "sequence", "references"}
+_PAYLOAD_KEYS = {"capability", "events", "projection", "material_refs", "sequence", "references"}
 _REDACTED = "<redacted>"
 
 # The optional CTBench SDK audit also shares these redaction patterns.

@@ -45,7 +45,7 @@ function difference(ctx,data){
           (before&&name!=='持续出现'?fold((name==='同次重复'?'同请求内 ':'上次 ')+before.path,before.value):'')+
           (part?fold('本次 '+part.path,part.value):'')+'</div>'
       }).join('')+'</details>').join('')+
-    empty('未按相邻事件推断变化原因。窗口的 projection_source 及请求中的省略记录见 Workbench。')
+    empty('未按相邻事件推断变化原因。原文范围与交付回执见上下文。')
 }
 function rawView(request,data){
   const meta=request.audit||{}
@@ -55,8 +55,8 @@ function rawView(request,data){
     fold('归档元数据与字节数',meta)+fold('完整 SDK Request · 归档 JSON',request.request)+
     data.messages.map((m,i)=>fold('['+i+'] '+m.role, m.content)).join('')
 }
-function workbench(ctx,data){
-  const b=data.wb, previous=profile(ctx.prior.at(-1))
+function projectionDetails(ctx,data){
+  const b=data.projection, previous=profile(ctx.prior.at(-1))
   const visible=new Set(data.windows.map(w=>w.ref))
   const gone=previous?.windows.filter(w=>!visible.has(w.ref))||[]
   const earlier=ctx.prior.map(e=>[e,profile(e)]).filter(([,p])=>p)
@@ -74,15 +74,8 @@ function workbench(ctx,data){
   const missing=visibility(ctx.request,'cognition').rows.filter(r=>r.global?.group==='rel'&&
     ['REFUTES','CONTRADICTS'].includes(r.global.value.relation)&&!r.agent)
   const hasGraph=b.cognition||b.cognition_graph
-  const policies=Object.fromEntries(Object.entries(b).filter(([key])=>/omitted|budget|pressure|retained|excluded|evict|restore|always_in|on_demand|access_options/.test(key)))
-  const decisions=past.filter(e=>e.call===ctx.request.call&&/working_set|evict|projection|material_delivered|evidence_window_delivered/.test(e.kind))
-  const since=ctx.prior.at(-1)?.step
-  const commits=since?past.filter(e=>e.kind==='cognition_committed'&&e.step>since&&e.step<ctx.request.step):[]
-  const restored=gone.filter(w=>(b.observation_summary||[]).some(o=>o.observation_id===w.row.observation_id))
+  const decisions=past.filter(e=>e.call===ctx.request.call&&/material_delivered|evidence_window_delivered/.test(e.kind))
   const reused=visibility(ctx.request,'cognition').rows.filter(r=>r.status==='已投影')
-  const reprojected=evidence.filter(w=>w.row.projection_source==='REPROJECT')
-  const access=b.evidence_access_options?.goal_material_access||{}
-  const record=decisions.find(e=>e.kind==='evidence_working_set_dispatched')?.raw.payload
   return '<h3>原文在输入中的出现情况</h3><div class="ctx-numbers">'+
     metric('当前窗口条目',evidence.length)+metric('此前同范围同文本',repeated.length)+
     metric('上次有、本次未见',previous?gone.length:'—')+metric('可识别配置 ≈ Token',fmt(estimate(size)))+'</div>'+
@@ -92,19 +85,11 @@ function workbench(ctx,data){
       esc(row.projection_source||part.path)+' · 本次 '+copies+' 份 · 历史 '+matches.length+' 次 '+matches.map(([e])=>jump(e.step)).join('')+fold('实际窗口',row)+'</div>').join('')+
     (gone.length?fold('本次未见的上轮范围 · 原因未判定',gone.map(w=>w.ref)):'')+
     '<h3>可见证据与反证</h3>'+
-    empty('请求中可匹配既有认识记录 '+reused.length+' 条。明确标记 REPROJECT 的原文窗口 '+reprojected.length+' 条。是否被用于推理不能由投影本身确定。')+
+    empty('请求中可匹配既有认识记录 '+reused.length+' 条。是否被用于推理不能由投影本身确定。')+
     empty(hasGraph?'未匹配到同版本结构化投影的 REFUTES / CONTRADICTS 关系 '+missing.length+' 条。未检查自然语言等价表达，不能据此认定关键证据遗漏。':'没有结构化认识投影可核对。')+
     (missing.length?fold('待核查关系',missing.map(r=>r.global)):'')+
-    '<h3>Workbench 与 SCP</h3>'+fold('实际工作集与预算字段',policies)+
-    (record?'<p>派发原文 '+fmt(record.raw_bytes)+' B · 重投 '+fmt(record.reprojected_bytes)+' B · 计入预算 '+fmt(record.charged_bytes)+' B</p>':'')+
-    (Object.keys(access).length?fold('按需访问 · 原始 goal_material_access',access):'')+
-    decisions.map(e=>fold((e.step>ctx.request.step?'请求后回执 ':'请求前 ' )+'#'+e.step+' '+e.kind,e.raw)).join('')+
-    empty('Always-in / On-demand / Excluded 缺少逐对象决策标签。剩余预算或 omitted 数量不能说明淘汰原因。以下按本次可见记录核查，任务充分性和角色分工合理性仍需人工判断。')+
-    fold('建议补录的最小字段','按请求摘要与 Agent 身份关联各对象的 ID、版本或字节范围、投影类别、授权与适用性、驻留前后状态、容量用量与阈值、每次移出或恢复的原因码和合法恢复入口。')+
-    '<table><tr><th>规则</th><th>可确认的事实与缺口</th></tr>'+
-    '<tr><td>FP-1 默认保留</td><td>'+(previous?'上轮有 '+gone.length+' 个范围本轮未见。':'缺少相邻请求。')+'未记录完整适用性、压力与驻留决定，无法判定。</td></tr>'+
-    '<tr><td>FP-2 认知独立</td><td>'+(since?'相邻请求间认识提交 '+commits.length+' 次 '+commits.map(e=>jump(e.step)).join(''):'无上轮对照。')+' 未记录淘汰触发因素，无法判定因果。</td></tr>'+
-    '<tr><td>FP-3 可恢复</td><td>'+(previous?'本次未见的上轮范围中，'+restored.length+' 个仍有对应观测摘要。':'')+' 可定位不等于已授权恢复，缺少逐项判定。</td></tr></table>'
+    '<h3>交付回执</h3>'+
+    decisions.map(e=>fold('#'+e.step+' '+e.kind,e.raw)).join('')
 }
 function knowledgeView(request){
   const {rows,projected,shared}=visibility(request,scope)
@@ -126,7 +111,6 @@ function knowledgeView(request){
     projectedLinks(list,mode)+list.map((r,i)=>{
       const c=mode==='agent'?r.agent:r.global||r.agent
       return '<div class="card" id="ctx-object-'+i+'"><span class="tag">'+esc(names[c.group]||'引用')+'</span> <code>'+esc(display(c))+'</code> '+
-        (mode==='diff'&&r.access?'<span class="tag">'+esc(r.access)+'</span>':'')+
         (mode==='diff'?'<b class="'+(r.status==='已投影'?'Scoping':'edit')+'">'+r.status+'</b>':'')+
         (mode!=='agent'&&r.global?fold('共享记录 · #'+r.global.step,r.global.value):'')+
         (mode!=='global'&&r.agent?fold('实际投影',r.agent.value):'')+'</div>'
@@ -166,7 +150,7 @@ function contextPanel(){
     metric('实际请求字节',fmt(request.audit?.body_bytes??request.raw.payload.request_bytes))+
     metric('声明工具',data?.tools?.length??'未知')+'</div>'+
     (usage?fold('Provider Usage · 截至当前步骤',usage):empty('当前尚无用量回执。跳至本轮末条记录查看已返回的 Usage。'))
-  const tabs=['输入','规模趋势','同角色差分','知识视图','Workbench','SDK 原文','输出与执行']
+  const tabs=['输入','规模趋势','同角色差分','知识视图','上下文','SDK 原文','输出与执行']
   let body
   if(contextTab==='输出与执行')body=outcomeView(ctx)
   else if(contextTab==='规模趋势')body=trend(ctx)
@@ -175,7 +159,7 @@ function contextPanel(){
     empty('不从终态知识或历史输出拼装请求。后续采集可启用 CTBench SDK 归档，按请求摘要关联脱敏正文。')+
     empty('FP-1、FP-2、FP-3 均缺少可对照的实际窗口。建议同步记录请求 ID、材料版本与范围、授权、驻留前后状态、压力阈值、决策原因和恢复入口。')
   else if(contextTab==='同角色差分')body=difference(ctx,data)
-  else if(contextTab==='Workbench')body=workbench(ctx,data)
+  else if(contextTab==='上下文')body=projectionDetails(ctx,data)
   else if(contextTab==='SDK 原文')body=rawView(request,data)
   else body=(request.audit?.compact_matches_wire?'':empty('当前显示脱敏归档。紧凑编码与原始字节摘要不同，字节级原文不可还原。'))+inputView(request,data)
   pane.innerHTML=top+steps+summary+header+'<nav>'+tabs.map(t=>rowButton('context',t,contextTab)).join('')+'</nav>'+
@@ -239,7 +223,7 @@ function trend(ctx){
   const rows=[...ctx.prior,ctx.request].map(e=>{
     const p=profile(e), usage=providerUsage(e)
     const raw=p?.windows.reduce((n,w)=>n+w.part.size,0)
-    const config=p?.windows.filter(w=>isConfig(w.row,p.wb)).reduce((n,w)=>n+w.part.size,0)
+    const config=p?.windows.filter(w=>isConfig(w.row,p.projection)).reduce((n,w)=>n+w.part.size,0)
     return {e,p,raw,config,tokens:usage?.prompt_tokens}
   })
   const max=Math.max(1,...rows.map(r=>r.p?.total||0))
@@ -254,8 +238,8 @@ function trend(ctx){
           '<td colspan="3">正文缺失</td>')+'</tr>'
     }).join('')+'</table>'
 }
-function isConfig(row,wb){
-  const command=row.command||wb.observation_summary?.find(o=>o.observation_id===row.observation_id)?.command||''
+function isConfig(row,projection){
+  const command=row.command||projection.observation_summary?.find(o=>o.observation_id===row.observation_id)?.command||''
   return /current-configuration|running-config|show configuration/i.test(command)||row.operation==='READ_DEVICE_CONFIG'
 }
 

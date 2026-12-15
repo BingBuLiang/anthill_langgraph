@@ -67,7 +67,7 @@ def scenario(*, present: bool) -> dict[str, object]:
     }
 
 def write_dotenv(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_cli: Path, *, workbench: str | None = "true",
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_cli: Path,
 ) -> Path:
     for key in (
         "ANTHILL_NETWORK_MODE",
@@ -75,7 +75,6 @@ def write_dotenv(
         "ANTHILL_DOCKER_ENDPOINT",
         "ANTHILL_DOCKER_ENGINE_ID",
         "ANTHILL_DOCKER_CLI",
-        "ANTHILL_WORKBENCH_ENABLED",
     ):
         monkeypatch.delenv(key, raising=False)
     path = tmp_path / ".env"
@@ -84,8 +83,7 @@ def write_dotenv(
         f"ANTHILL_CONTAINERLAB_NAME={LAB}\n"
         f"ANTHILL_DOCKER_ENDPOINT={ENDPOINT}\n"
         f"ANTHILL_DOCKER_ENGINE_ID={ENGINE_ID}\n"
-        f"ANTHILL_DOCKER_CLI={docker_cli}\n"
-        + (f"ANTHILL_WORKBENCH_ENABLED={workbench}\n" if workbench is not None else ""),
+        f"ANTHILL_DOCKER_CLI={docker_cli}\n",
         encoding="utf-8",
     )
     return path
@@ -146,13 +144,12 @@ def test_preview_needs_no_lab_or_plan(tmp_path, capsys, monkeypatch) -> None:
     assert "verification_plan" not in payload
 
 
-@pytest.mark.parametrize("workbench", [None, "false", "true"])
 @pytest.mark.parametrize("devices", [(), ("CE",)])
 def test_execute_without_model_only_initializes_the_case(
-    tmp_path, capsys, fake_docker, monkeypatch, devices, workbench,
+    tmp_path, capsys, fake_docker, monkeypatch, devices,
 ) -> None:
     fake_docker.configure(scenario(present=False))
-    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary, workbench=workbench)
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
 
     code = main(diagnose_args(tmp_path, dotenv, devices=devices))
 
@@ -160,14 +157,7 @@ def test_execute_without_model_only_initializes_the_case(
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == CaseStatus.CREATED.value
     assert result["diagnosis_ref"] is None
-    pack = result["context_pack"]
-    if workbench == "true":
-        assert set(pack["task_constraints"]["readable_devices"]) == (
-            set(devices) if devices else {node.upper() for node in NODES}
-        )
-        assert pack["investigation_scope"]["observation_targets"] == ["CE"]
-    else:
-        assert pack is None
+    assert "context_pack" not in result
     answer = result["rendered_answer"]
     # 只完成了任务解释、策略核定与初始范围初始化。
     assert "task contract: case:entry-test" in answer
@@ -375,8 +365,7 @@ def test_initialization_reads_nothing(
 
     assert code == 0, capsys.readouterr().err
     result = json.loads(capsys.readouterr().out)
-    pack = result["context_pack"]
-    assert pack["investigation_scope"]["protocol_domains"] == []
+    assert "protocol-domains: (none)" in result["rendered_answer"]
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert verbs.count("exec") == 0
 
@@ -395,14 +384,9 @@ def test_initialization_preserves_protocol_without_network_reads(
 
     assert code == 0, capsys.readouterr().err
     result = json.loads(capsys.readouterr().out)
-    pack = result["context_pack"]
     assert result["status"] == "CREATED"
     assert result["diagnosis_ref"] is None and result["diagnosis_result"] is None
-    assert pack["investigation_scope"]["protocol_domains"] == ["bgp"]
-    assert "context_needs" not in pack
-    assert pack["budget_stage"] == "INITIALIZATION"
-    assert pack["remaining_budget"]["NETWORK_READ"] == 0
-    assert "discovery_feedback" not in pack
+    assert "protocol-domains: bgp" in result["rendered_answer"]
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert "exec" not in verbs
     with SQLiteDomainStore(tmp_path / "initialized.sqlite3").transaction(write=False) as tx:

@@ -5,14 +5,13 @@ from json import dumps
 
 from pydantic import ValidationError
 
-from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
+from anthill.contracts.errors import DomainError, PermissionDenied
 from anthill.evidence.proposals import (
     CONTEXT_RECALL_ACTIONS,
     OBSERVATION_READ_ACTIONS,
     OBSERVATION_SEARCH_ACTIONS,
 )
 from anthill.evidence.tools import verified_restore
-from anthill.host.diagnosis_context import diagnosis_context
 from anthill.host.evidence_access import search_locator_current
 from anthill.host.history import (
     COGNITION_WRITE_EVENTS,
@@ -21,18 +20,14 @@ from anthill.host.history import (
     read,
     source_only_refs,
 )
-from anthill.host.report_authority import (
-    GENERAL,
-)
-from anthill.host.scope import initialize_scope
 from anthill.host.session import project_message
 from anthill.knowledge.tools import SkillLoadProposal
 from anthill.network.reads import READ_CLI
 from anthill.topology.versions import topology_rows, topology_version
 
 
-def history_hooks(*, authorize, resolve, material, snapshot, workbench_enabled, capabilities,
-                  epochs, store, allow_model_raw_output, skills, roles, catalog):
+def history_hooks(*, authorize, resolve, material, catalog):
+    """Bind message recall and history rendering to the same disclosure rules."""
     def cli_denial(event):
         if event["name"] == "read_cli":
             return next((detail for detail in event.get("detail", ())
@@ -81,10 +76,11 @@ def history_hooks(*, authorize, resolve, material, snapshot, workbench_enabled, 
                 return target["ref"]
         return None
 
-    def native_history(tx, case_id, actor, history, structure, resident):
+    def project_history(tx, case_id, actor, history, structure):
         from anthill.host.native_tools import tool_result
 
-        messages, replayed, material_refs = [], {}, set()
+        messages, replayed, refs = [], {}, set()
+        latest = {(event["turn"], event["ordinal"]) for _, batch in history[-1:] for event in batch}
         # Only complete bodies emitted into this very request justify a shorter result.
         visible_bodies = {}
         visible_reports = {}
@@ -115,6 +111,10 @@ def history_hooks(*, authorize, resolve, material, snapshot, workbench_enabled, 
                 if event is None:
                     value = {"status": "HISTORICAL_OUTCOME_UNAVAILABLE"}
                 else:
+                    key = entry["turn"], ordinal
+                    raw = event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}
+                    result = event.get("result")
+                    historical = raw and key not in latest and isinstance(result, dict) and "text" in result
                     safe = _feedback_current(event, material, tx, case_id, structure)
                     if event["name"] == "list_commands" and "result" in event:
                         row = event["result"]
@@ -146,68 +146,21 @@ def history_hooks(*, authorize, resolve, material, snapshot, workbench_enabled, 
                             value = {**value, "result": {**value["result"], "in_historical_events": True}}
                         else:
                             value = {**value, "result": {**value["result"], "messages": [msg]}}
-                    if safe:
-                        replayed[event["turn"], ordinal] = call["id"]
-                        result = value.get("result")
-                        if (event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}
-                                and isinstance(result, dict)
-                                and isinstance(text := result.get("text"), str)
-                                and (pin := result.get("material_ref"))):
-                            material_refs.add(pin)
-                            if resident.get(pin) == text:
-                                value = {**value, "result": {
-                                    **{key: val for key, val in result.items() if key != "text"},
-                                    "text_in_workbench": True,
-                                }}
+                    if safe and historical:
+                        # Strip only after checking the exact archive, version and coordinates.
+                        del value["result"]["text"]
+                        value["result"].pop("raw_delivery", None)
+                        value["result"]["restore"] = {
+                            "observation": result["observation_id"],
+                            "byte_range": [result["start_byte"], result["end_byte"]],
+                        }
+                    if safe and key in latest:
+                        replayed[key] = call["id"]
                 messages.append(tool_result(call["id"], {
                     key: val for key, val in value.items()
                     if key not in {"actor", "kind", "ordinal", "turn"}
                 }))
-        return messages, replayed, material_refs
-
-    def project(tx, case_id, actor, history):
-        view = snapshot(tx, case_id)
-        structure = view[3].citation_basis()
         topology_pins = {ref: f"{ref}@{topology_version(basis)}" for ref, basis in structure.items()}
-        output, refs = {}, set()
-        if workbench_enabled:
-            from anthill.workbench.projection import project_case
-            _, budget = tx.budget(case_id)
-            output, refs = project_case(
-                tx, case_id, actor, history, view, budget,
-                task_hints=initialize_scope(task=view[0].task, case_id=case_id, known_topology=view[0].task.readable_devices),
-                capabilities=capabilities, epochs=epochs,
-                store=store, material=material, allow_raw=allow_model_raw_output,
-            )
-            # The transport status alone cannot distinguish CLI errors from command output.
-            cli_status = {obs.observation_id: obs.payload["cli_status"] for obs in view[4]
-                          if obs.operation == READ_CLI and obs.payload.get("cli_status")}
-            for summary in output.get("observation_summary", ()):
-                if status := cli_status.get(summary["observation_id"]):
-                    summary["cli_status"] = status
-        if "load_skill" in roles.get(tx.instances(case_id)[actor]["capability"]).tool_tags:
-            output["skill_catalog"] = skills.catalog()
-        resident = {
-            window["evidence_ref"]: window["text"]
-            for window in output.get("evidence_working_set", ())
-            if "evidence_ref" in window and "text" in window
-        }
-        output["native_history"], replayed, history_refs = native_history(
-            tx, case_id, actor, history, structure, resident,
-        )
-        refs.update(history_refs)
-        output["source_revision"] = source_revision(tx, case_id)
-        if tx.instances(case_id)[actor]["capability"] == GENERAL:
-            graph_pins = {node["version_ref"] for node in output.get("cognition", {}).get("nodes", ())
-                          if node.get("kind") == "hypothesis"}
-            diagnostic = diagnosis_context(
-                tx, view[0], actor, structure, graph_pins=graph_pins,
-            )
-            output.update(diagnostic)
-            refs.update(row["version_ref"] for row in diagnostic["diagnostic_hypotheses"])
-            # The existing wire receipt prevents repeating an acknowledged advisory
-            # when a truncated response leaves the previous action history unchanged.
-            refs.update(row["result_ref"] for row in diagnostic.get("diagnostic_coverage", ()))
         feedback = []
         for _, events in history[-1:]:
             for row in events:
@@ -223,11 +176,11 @@ def history_hooks(*, authorize, resolve, material, snapshot, workbench_enabled, 
                 allowed = catalog(tx, case_id, actor, result["device"])
                 if not set(result["commands"]).issubset(allowed):
                     raise PermissionDenied("REPLAY_CATALOG_AUTHORITY_CHANGED")
-        output["feedback"] = []
+        index = []
         for event in feedback:
             call_id = replayed.get((event["turn"], event["ordinal"]))
             if call_id is None:
-                output["feedback"].append(event)
+                index.append(event)
                 continue
             # Surface no-change outcomes immediately, without copying the tool payload.
             receipt = {
@@ -244,25 +197,22 @@ def history_hooks(*, authorize, resolve, material, snapshot, workbench_enabled, 
                     receipt["status"] = status
             if event["outcome"] == "REJECTED":
                 receipt["reason_code"] = event.get("reason_code", "REJECTED")
-            output["feedback"].append(receipt)
+            index.append(receipt)
         for event in feedback:
             result = event.get("result")
             if isinstance(result, dict) and "material_ref" in result:
                 refs.add(result["material_ref"])
+            if event["name"] in STRUCTURED_READ_EVENTS and isinstance(result, dict):
+                for ref in result.get("evidence_refs", ()):
+                    if pin := material(tx, case_id, ref):
+                        refs.add(pin)
             if event["name"] == "query_topology" and isinstance(result, dict):
                 refs.update(topology_pins[key] for key in topology_rows(result) if key in topology_pins)
             if event["name"] in COGNITION_WRITE_EVENTS and isinstance(result, dict):
                 refs.update(pin for key in ("claims", "hypotheses") for pin in result.get(key, ()))
-        # Source citations explain provenance. Seeing one in the graph or a report
-        # does not grant a new receipt for its underlying text.
-        received = material_delivered(tx, case_id, actor) | refs
-        for node in output.get("cognition", {}).get("nodes", ()):
-            if node.get("kind") == "evidence" and node.get("ref") not in received:
-                node["source_only"] = True
-        output["material_refs"] = sorted(refs)
-        return output
+        return {"native_history": messages, "feedback": index}, refs
 
-    return project, recalled_message
+    return project_history, recalled_message
 
 
 def _feedback_current(event, material, tx, case_id, structure):
@@ -293,13 +243,6 @@ def _feedback_current(event, material, tx, case_id, structure):
         # Text with no substantive durable source cannot be republished after a later turn.
         return False
     return True
-
-
-def source_revision(tx, case_id):
-    return {
-        "case": tx.get(case_id).revision,
-        "topology": topology_version(tx.topology(case_id).model_dump(mode="json")),
-    }
 
 
 def _project_skill_result(result, call, visible, turn, ordinal):
@@ -395,26 +338,3 @@ def _project_feedback(event):
             for row in result["operations"]
         ]
     return {**event, "result": value}
-
-
-def require_current_basis(tx, case_id, actor, *, topology=True, topology_chain=False):
-    turn = tx.instances(case_id)[actor]["turn"]
-    basis = tx.turn_basis(case_id, turn)
-    current = source_revision(tx, case_id)
-    if not basis or basis.get("case") != current["case"]:
-        raise ContractViolation("MODEL_CASE_CONTEXT_CHANGED")
-    if not topology:
-        return
-    expected = basis.get("topology")
-    if topology_chain:
-        for action in tx.actions(case_id, turn):
-            if action["name"] not in {"record_topology", "correct_topology"} or action["outcome"] != "EXECUTED":
-                continue
-            transition = action.get("result", {}).get("_topology_transition")
-            if transition:
-                before, after = transition
-                if before != expected:
-                    raise ContractViolation("TOPOLOGY_CONTEXT_CHANGED")
-                expected = after
-    if expected != current["topology"]:
-        raise ContractViolation("TOPOLOGY_CONTEXT_CHANGED")

@@ -16,11 +16,11 @@ r"""把已提交的结构化结果渲染为可读文本（Presenter）。
 并明确说明“视图里没有某条关系”不等于“网络中不存在”。
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 
-from anthill.ctbench.output import scoring_line
-from anthill.case.records import CaseStatus, OutputSpec, TaskContract
 from anthill.case.diagnosis import DiagnosisResult
+from anthill.case.records import CaseStatus, OutputSpec, TaskContract
+from anthill.ctbench.output import scoring_line
 from anthill.host.scopes import InvestigationScope
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.topology.pool import TopologyPool
@@ -35,7 +35,6 @@ def render_task_initialization(
     *,
     task: TaskContract,
     scope: InvestigationScope,
-    context: Mapping[str, str] | None = None,
     notes: Sequence[str] = (),
     network_context: TopologyPool | None = None,
     capabilities: CapabilityRegistry | None = None,
@@ -45,7 +44,6 @@ def render_task_initialization(
     Args:
         task: 已冻结的核心契约。
         scope: 初始调查范围。
-        context: 接入上下文（实验名、可读设备、快照标签），仅用于展示。
         notes: 任务解释阶段的说明，供人工复核。
         network_context: 局部网络关系视图 $\widehat T_0$；给出时展示已知关系。
         capabilities: 能力注册表；给出时展示能力透明投影（模型可表达 / 适配器
@@ -106,8 +104,6 @@ def render_task_initialization(
             f"  rationale: {scope.rationale}",
         ]
     )
-    if context:
-        lines.append("context: " + ", ".join(f"{key}={value}" for key, value in context.items()))
     for note in notes:
         lines.append(f"note: {note}")
     lines.append(_INIT_NOTE)

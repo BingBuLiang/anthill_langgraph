@@ -12,7 +12,7 @@ import pytest
     "anthill.host.executor",
     "anthill.case.application",
     "anthill.reasoning.graph",
-    "anthill.workbench.context_pack",
+    "anthill.context.projection",
     "anthill.topology.query",
     "anthill.host.topology_sources",
 ])

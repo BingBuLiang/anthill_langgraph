@@ -6,22 +6,19 @@ from tempfile import TemporaryDirectory
 from time import time
 
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.case.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.case.finalizer import finalize_diagnosis
 from anthill.case.lifecycle import run_diagnosis
-from anthill.case.records import CaseRecord
-from anthill.case.commands import CaseRunResult, StartDiagnosisCommand
-from anthill.evidence.epochs import ContextEpochs
-from anthill.host.resources import BudgetResource
-from anthill.case.records import CaseStatus
+from anthill.case.records import CaseRecord, CaseStatus
 from anthill.contracts.errors import ContractViolation
-from anthill.network.reads import READ_CLI
 from anthill.entrypoints.input import freeze_task
 from anthill.entrypoints.interpretation import draft_interpretation
 from anthill.entrypoints.presentation import render_task_initialization
-from anthill.evidence.ledger import InMemoryEvidenceLedger
+from anthill.evidence.epochs import ContextEpochs
 from anthill.host import budget as resources
 from anthill.host import task_admission
 from anthill.host.loop import recover_terminal
+from anthill.host.resources import BudgetResource
 from anthill.host.scope import initialize_scope
 from anthill.host.structured import CASE_MODEL_CALL_LIMIT, CASE_MODEL_SECONDS
 from anthill.infrastructure.diagnosis_trace import (
@@ -33,6 +30,7 @@ from anthill.infrastructure.storage.diagnosis import persist_initial
 from anthill.network.capabilities import containerlab_capabilities
 from anthill.network.inventory import attested_inventory
 from anthill.network.raw_outputs import RawOutputStore
+from anthill.network.reads import READ_CLI
 from anthill.topology.pool import TopologyPool
 
 
@@ -54,7 +52,7 @@ class VerificationCaseApplication:
         self, *, environment, host_policy=None, quotas=resources.DEFAULT_QUOTAS,
         wall_time_seconds=600, case_timeout_seconds=None, capabilities=None, domain_store=None,
         allow_model_raw_output=False, model_factory=None, roles=None,
-        root="diagnosis.scoping", inbox_capacity=None, workbench_enabled=False,
+        root="diagnosis.scoping", inbox_capacity=None,
     ):
         self._environment = environment
         self._host_policy = host_policy
@@ -66,7 +64,6 @@ class VerificationCaseApplication:
         if model_factory is not None and roles is None:
             self._roles = AgentRoleRegistry.from_package()
         self._root = root
-        self._workbench_enabled = workbench_enabled
         self._allow_raw = allow_model_raw_output
         self._read_seconds = wall_time_seconds
         if inbox_capacity is not None and (type(inbox_capacity) is not int or inbox_capacity < 1):
@@ -133,7 +130,7 @@ class VerificationCaseApplication:
                 epochs=epochs, roles=self._roles, model=model, root=self._root,
                 limits=limits, quotas=self._quotas, budget=budget,
                 initial=(case, inventory, trace.events),
-                trace=trace, allow_model_raw_output=self._allow_raw, workbench_enabled=self._workbench_enabled,
+                trace=trace, allow_model_raw_output=self._allow_raw,
                 read_seconds=self._read_seconds,
             )
             return await to_thread(finalize_diagnosis, store, case_id)
@@ -145,22 +142,13 @@ class VerificationCaseApplication:
             )
         topology = TopologyPool(case_id=case_id)
         scope = initialize_scope(task=task, case_id=case_id, known_topology=network.topology.devices)
-        if self._workbench_enabled:
-            from anthill.workbench.context_pack import build_context_pack, initial_context
         return CaseRunResult(
             case_id=case_id, status=CaseStatus.CREATED,
             rendered_answer=render_task_initialization(
                 task=task, scope=scope,
-                context=initial_context(lab=inventory.lab_name, task=task, epochs=epochs)
-                if self._workbench_enabled else None,
                 notes=notes, network_context=topology,
                 capabilities=self._capabilities,
             ),
-            context_pack=build_context_pack(
-                case=case, scope=scope, network_view=topology, ledger=InMemoryEvidenceLedger(),
-                capabilities=self._capabilities, budget=budget, budget_stage="INITIALIZATION",
-                epochs=epochs,
-            ) if self._workbench_enabled else None,
         )
 
     async def recover_diagnosis(self, case_id: str, *, execute: bool = True) -> dict:
@@ -215,6 +203,6 @@ class VerificationCaseApplication:
             store, case_id, network=network, capabilities=self._capabilities,
             epochs=epochs, roles=self._roles, model=model, root=self._root, limits=limits,
             quotas=self._quotas, recover=True, trace=trace, read_seconds=self._read_seconds,
-            allow_model_raw_output=self._allow_raw, workbench_enabled=self._workbench_enabled,
+            allow_model_raw_output=self._allow_raw,
         )
         return await to_thread(recover_diagnosis_trace, store, case_id)

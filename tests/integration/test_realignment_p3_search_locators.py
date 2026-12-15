@@ -26,13 +26,13 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
         if len(turns) == 1:
             return [READ]
         if len(turns) == 2:
-            assert ctx["workbench"]["feedback"][0]["result"]["raw_delivery"] == "ARCHIVE_DELIVERY_BUDGET"
+            assert ctx["projection"]["feedback"][0]["result"]["raw_delivery"] == "ARCHIVE_DELIVERY_BUDGET"
             with store.transaction(write=False) as tx:
                 [row] = tx.observations(CASE)
                 saved.append(row)
             return [("search_observations", {"observations": [row.observation_id], "query": query})]
         if len(turns) == 3:
-            [feedback] = ctx["workbench"]["feedback"]
+            [feedback] = ctx["projection"]["feedback"]
             outcome = feedback["result"]
             assert outcome["observation"] == saved[0].observation_id
             assert outcome["status"] == "OK"
@@ -50,7 +50,7 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
                 "cursor": "0.0." + "a" * 32,
             })]
         if len(turns) == 4:
-            [rejected] = ctx["workbench"]["feedback"]
+            [rejected] = ctx["projection"]["feedback"]
             assert rejected["outcome"] == "REJECTED" and rejected["reason_code"] == "ARCHIVE_CURSOR_INVALID"
         assert MARKER not in str(ctx)
         return [WAIT]
@@ -74,7 +74,7 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
         assert not tx.spans(CASE) and not ledger.reservations
     # The receipt for a still-visible locator is not permission to recover a stale source.
     with store.transaction() as tx:
-        pointer = turns[2]["workbench"]["feedback"][0]
+        pointer = turns[2]["projection"]["feedback"][0]
         assert "blob_digest" not in pointer["result"]
         page = tx.actions(CASE, pointer["turn"])[pointer["ordinal"]]["result"]
         assert page["matching"] == "literal" and page["observation_id"] == saved[0].observation_id

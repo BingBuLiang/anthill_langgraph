@@ -1,4 +1,4 @@
-"""Static Workbench presentation and network query selectors, never grants."""
+"""Static scope presentation and network query selectors, never grants."""
 
 from collections.abc import Mapping
 from enum import StrEnum
@@ -19,7 +19,7 @@ class ScopeReadiness(StrEnum):
 
 
 class InvestigationScope(StrictModel):
-    """Frozen display data for the current Workbench. Not a read or evidence ACL."""
+    """Frozen display data for the current scope. Not a read or evidence ACL."""
 
     scope_id: str = Field(min_length=1)
     case_id: str = Field(min_length=1)

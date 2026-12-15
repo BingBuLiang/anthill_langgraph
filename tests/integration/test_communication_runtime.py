@@ -49,7 +49,7 @@ def pin(tx, case, actor, ref):
     return ref if ref == "record@1" else None
 
 
-def project(tx, case, actor, history):
+def project(tx, case, actor, history, *, events=()):
     return {
         "calls": [reply.get("tool_calls", []) for reply, _ in history],
         "feedback": [event for _, events in history for event in events],
@@ -130,7 +130,7 @@ async def run(
             if confirmation is not None:
                 trusted = confirmation(matched, counts[matched["instance_handle"]], trusted)
             return (choice.message.model_dump(exclude_none=True), choice.finish_reason,
-                    reply.usage.total_tokens, trusted, matched["workbench"].get("material_refs", []))
+                    reply.usage.total_tokens, trusted, matched["projection"].get("material_refs", []))
 
         try:
             result = await asyncio.wait_for(loop.run_case(
@@ -197,7 +197,7 @@ async def test_t01_t04_t05_same_worker_three_requests_one_persistent_history(sto
         if n == 2:
             [third] = inbound(ctx)
             assert ctx["inbound"] == [pending[0], third]
-            assert ctx["workbench"]["feedback"][0]["name"] == "report"
+            assert ctx["projection"]["feedback"][0]["name"] == "report"
             return [report(pending[0]), report(third), WAIT]
         return [WAIT]
 
@@ -222,7 +222,7 @@ async def test_handoff_without_wait_suspends_sender_until_followup_request(store
                 return [handoff("worker")]
             assert n == 2 and ctx["owner"] == "worker"
             [request] = inbound(ctx)
-            [previous] = ctx["workbench"]["feedback"]
+            [previous] = ctx["projection"]["feedback"]
             assert previous["name"] == "handoff" and previous["outcome"] == "ACCEPTED"
             return [report(request), WAIT]
         if n == 1:
@@ -256,7 +256,7 @@ async def test_t02_t03_t09_t33_t38_handoff_retains_the_original_caller(store):
             assert ctx["owner"] == "relay"
             return [ask("origin"), report(ref), WAIT]
         if cap == "relay" and n == 1:
-            assert not ctx["workbench"]["calls"]
+            assert not ctx["projection"]["calls"]
             return [ask("origin")]
         return [WAIT]
 
@@ -264,7 +264,7 @@ async def test_t02_t03_t09_t33_t38_handoff_retains_the_original_caller(store):
     _, wires = await run(store, respond, roles=roles)
     assert [w["capability"] for w in wires[:4]] == ["origin", "review", "relay", "origin"]
     resumed = wires[3]
-    assert resumed["workbench"]["feedback"][1]["name"] == "handoff"
+    assert resumed["projection"]["feedback"][1]["name"] == "handoff"
     assert resumed["owner"] == "relay"
     with store.transaction(write=False) as tx:
         assert tx.execution(CASE)[0] == "relay"
@@ -341,7 +341,7 @@ async def test_t07_t13_t23_native_history_keeps_mixed_order_and_real_outcomes(st
             if n == 1:
                 return [ask(), ("read", {"record": "first"}), ("read", {"forbid": True}),
                         ("read", {}), ("read", {"record": "first"}), WAIT]
-            assert "Private fixture" not in str(ctx["workbench"]["feedback"])
+            assert "Private fixture" not in str(ctx["projection"]["feedback"])
             return [WAIT]
         [ref] = ctx["inbound"]
         return [WAIT, ("read", {"record": "worker"}), report(ref)]
@@ -422,7 +422,7 @@ async def test_t37_worker_failure_closes_both_callers_without_killing_sibling(st
 async def test_t34_later_case_does_not_reuse_private_history(store):
     async def respond(ctx, n, wire):
         if n == 1:
-            assert not ctx["workbench"]["calls"]
+            assert not ctx["projection"]["calls"]
         return [WAIT]
 
     create(store, "case:second")
@@ -761,7 +761,7 @@ async def test_t05_t06_t16_unconfirmed_then_duplicate_and_late_report(store):
             completed.append(ctx["inbound"][0])
             return [report(completed[0]), WAIT]
         if n == 2:
-            assert ctx["workbench"]["feedback"][0]["reason_code"] == "REQUEST_NOT_DELIVERED"
+            assert ctx["projection"]["feedback"][0]["reason_code"] == "REQUEST_NOT_DELIVERED"
             return [report(completed[0]), report(completed[0])]
         [other] = ctx["inbound"]
         assert other != completed[0]
@@ -923,7 +923,7 @@ async def test_t06_t10_delivery_denial_leaves_no_partial_actions(store):
         assert ctx["capability"] == "worker"
         if n == 1:
             return [report(ctx["inbound"][0])]
-        [feedback] = ctx["workbench"]["feedback"]
+        [feedback] = ctx["projection"]["feedback"]
         assert feedback["reason_code"] == "POLICY_DENIED"
         with store.transaction(write=False) as tx:
             assert set(tx.relations(CASE)) == set(ctx["inbound"])
@@ -1133,9 +1133,9 @@ async def test_t37_direct_failures_and_cancellations_only_then_reject_done_after
     assert not again and snapshot(reopened)[2] == journal
 
 
-async def test_host_without_workbench_delivers_request_and_report(store):
+async def test_host_without_projection_delivers_request_and_report(store):
     async def respond(ctx, n, wire):
-        assert ctx["workbench"] == {}
+        assert ctx["projection"] == {}
         if ctx["inbound"]:
             return [report(ctx["inbound"][0], "Independently checked."), WAIT]
         return [ask(), WAIT] if n == 1 else [WAIT]
@@ -1160,14 +1160,16 @@ def terminal_setup(store):
     from anthill.case.results import admit_finish
     from anthill.case.decision import candidate_for
     from anthill.case.results import propose_result
-    from anthill.host.diagnosis_context import diagnosis_context
+    from anthill.context.cognition import diagnosis_context
+    from anthill.reasoning.graph import EpistemicState
 
     def resolve(tx, case, actor, ref):
         candidate = candidate_for(tx, case, ref)
         return ref if candidate and candidate["actor"] == actor else None
 
-    def terminal_projection(tx, case, actor, turn_history):
-        view = diagnosis_context(tx, tx.get(case), actor, {}, graph_pins=set())
+    def terminal_projection(tx, case, actor, turn_history, *, events):
+        state = EpistemicState.from_events(case, tx.diagnosis_events(case))
+        view = diagnosis_context(tx, tx.get(case), actor, {}, state=state, graph_pins=set())
         return {**project(tx, case, actor, turn_history), **view,
                 "material_refs": [item["result_ref"] for item in view.get("diagnostic_coverage", ())]}
 
@@ -1196,8 +1198,8 @@ async def test_t21_finish_commit_survives_crash_before_cleanup(store, monkeypatc
             return [WAIT]
         if n == 1:
             return [ask(), PROPOSE]
-        proposal = ctx["workbench"]["feedback"][-1]["result"]
-        assert [row["result_ref"] for row in ctx["workbench"]["diagnostic_coverage"]] == [proposal]
+        proposal = ctx["projection"]["feedback"][-1]["result"]
+        assert [row["result_ref"] for row in ctx["projection"]["diagnostic_coverage"]] == [proposal]
         return [("finish", {"note": "Close with the stated uncertainty.", "results": [proposal]}), ask()]
 
     monkeypatch.setattr(loop, "drain_cleanup", crash)
@@ -1242,7 +1244,7 @@ async def test_report_wait_or_no_op_suspends_until_the_next_request(store, expli
             assert not ctx["events"] and not ctx["inbound"] and not ctx["outbound"]
             return "No additional work."
         [next_request] = inbound(ctx)
-        assert ctx["workbench"]["feedback"][0]["name"] == "report"
+        assert ctx["projection"]["feedback"][0]["name"] == "report"
         return [report(next_request), WAIT]
 
     _, wires = await run(store, respond)

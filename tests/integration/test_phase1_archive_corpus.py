@@ -7,7 +7,7 @@ import sqlite3
 
 import pytest
 
-from anthill.host.history import repetition_feedback
+from anthill.context.feedback import repetition_feedback
 
 
 ARCHIVES = (

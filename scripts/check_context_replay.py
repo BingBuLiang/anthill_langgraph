@@ -21,7 +21,7 @@ def check(browser, path):
         if(providerUsage(req)||callContext().events.some(e=>e.response))throw Error('future result')
         if(!req.request)gaps++
         const before=canonical(beforeRequest(req))
-        for(const tab of ['规模趋势','同角色差分','知识视图','Workbench','SDK 原文','输出与执行']){
+        for(const tab of ['规模趋势','同角色差分','知识视图','上下文','SDK 原文','输出与执行']){
           contextTab=tab
           contextPanel()
         }

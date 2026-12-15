@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 from anthill.case.records import (
-    CaseRecord,
     DiagnosisGoal,
     ReportedSymptom,
     SymptomType,
@@ -14,9 +13,6 @@ from anthill.case.records import (
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation
 from anthill.entrypoints.interpretation import infer_protocol_domains
-from anthill.host.scopes import (
-    InvestigationScope,
-)
 from anthill.knowledge import (
     protocol_acronyms,
     protocol_knowledge_for_text,
@@ -139,44 +135,6 @@ def test_acronym_vocabulary_is_complete() -> None:
 
 
 # ---------------------------------------------------------------- scoping 消费
-
-
-# ------------------------------------------------------------ context pack 消费
-
-
-def test_context_pack_does_not_inject_knowledge_for_established_domains() -> None:
-    from anthill.evidence.epochs import ContextEpochs
-    from anthill.evidence.ledger import InMemoryEvidenceLedger
-    from anthill.host.budget import BudgetLedger
-    from anthill.host.resources import BudgetResource
-    from anthill.topology.pool import TopologyPool
-    from anthill.workbench.context_pack import build_context_pack
-
-    case = CaseRecord(
-        case_id="case:knowledge",
-        task=_task("Destination 10.9.9.9 is unreachable from CE."),
-    )
-    scope = InvestigationScope(
-        scope_id="scope:knowledge:0",
-        case_id="case:knowledge",
-        revision=0,
-        observation_targets=frozenset({"CE"}),
-        protocol_domains=frozenset({"bgp"}),
-    )
-    ledger = InMemoryEvidenceLedger()
-    budget = BudgetLedger({BudgetResource.NETWORK_READ: 1})
-    pack = build_context_pack(
-        case=case,
-        scope=scope,
-        network_view=TopologyPool(case_id=case.case_id),
-        ledger=ledger,
-        budget=budget,
-        epochs=ContextEpochs(config_epoch="cfg-1", state_epoch="state-1"),
-        capabilities=CapabilityRegistry(()),
-        budget_stage="INITIALIZATION",
-    )
-    assert pack.investigation_scope.protocol_domains == ("bgp",)
-    assert not {"knowledge_slices", "skill_feedback", "skill_catalog"} & pack.model_dump().keys()
 
 
 # ------------------------------------------------------------ capabilities 消费

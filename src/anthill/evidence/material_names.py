@@ -137,7 +137,7 @@ class CaseReferences:
         return map_material_refs(arguments, lambda _, ref: self._originals.get(short_name(ref) or "", ref))
 
     def preview(self, messages: list[dict]) -> list[dict]:
-        """Size an unsent workbench without reserving any names."""
+        """Size an unsent request without reserving any names."""
         return self.shorten(messages, preview=True)[0]
 
     @property
@@ -151,7 +151,7 @@ def material_ranges(payload: dict) -> list[dict]:
     def _pick(row, *keys):
         return {key: row[key] for key in keys if row.get(key) is not None}
 
-    view = payload.get("context_pack", payload.get("context", payload))
+    view = payload.get("projection", payload)
     return [
         {
             **_pick(item, "ref", "device", "operation", "command", "epoch_match"),

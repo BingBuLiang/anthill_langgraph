@@ -113,13 +113,13 @@ def feedback_from_wire(context, wire):
     }
     return [
         {**row, **native[row["native_tool_call_id"]]} if "native_tool_call_id" in row else row
-        for row in context["workbench"]["feedback"]
+        for row in context["projection"]["feedback"]
     ]
 
 
 def visible_text_from_wire(context, wire, material_ref):
     """Find exact delivered text in the wire, never in the backend or archive."""
-    candidates = list(context["workbench"].get("evidence_working_set", ()))
+    candidates = []
     candidates.extend(json.loads(row["content"]).get("result") for row in wire["messages"] if row["role"] == "tool")
     texts = {row["text"] for row in candidates if isinstance(row, dict)
              and (row.get("material_ref") or row.get("evidence_ref")) == material_ref
@@ -160,10 +160,8 @@ async def diagnose(
             try:
                 # Let scripted agents read the indexed SDK tool messages. Preserve
                 # both the original body and the captured context for wire assertions.
-                view = context
-                if options.get("workbench_enabled", True):
-                    rows = feedback_from_wire(context, body)
-                    view = {**context, "workbench": {**context["workbench"], "feedback": rows}}
+                rows = feedback_from_wire(context, body)
+                view = {**context, "projection": {**context["projection"], "feedback": rows}}
                 actions = respond(view)
             except Exception as error:
                 errors.append(error)
@@ -206,7 +204,6 @@ async def diagnose(
             super().__init__(*args, **{**kwargs, "transport": httpx.MockTransport(upstream)})
 
     monkeypatch.setattr(httpx, "AsyncClient", LocalClient)
-    options.setdefault("workbench_enabled", True)
     app = VerificationCaseApplication(
         environment=environment or OfflineEnvironment(),
         domain_store=store,
@@ -288,7 +285,7 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
         cap = ctx["capability"]
         counts[cap] += 1
         n = counts[cap]
-        feedback = ctx["workbench"]["feedback"]
+        feedback = ctx["projection"]["feedback"]
         if cap == GDA:
             refs.extend(e["message"]["message_id"] for e in ctx["events"] if "reviews" in e.get("message",{}))
             if scenario in {"partial_sum", "conflict"} and n >= 4:

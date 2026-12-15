@@ -57,8 +57,7 @@ Line = Annotated[int, Field(strict=True, ge=1)]
 
 class ReadObservation(StrictModel):
     """Read archived stdout by observation. Omit ranges for the next unseen window. Follow
-    continuation for truncated text. ALREADY_VISIBLE returns no new text. Reuse the exact
-    evidence_ref in evidence_working_set."""
+    continuation for truncated text. ALREADY_VISIBLE returns no new text. Reuse the delivered material_ref or specify a range to restore it."""
 
     model_config = {"json_schema_extra": {
         "not": {"required": ["lines", "byte_range"],

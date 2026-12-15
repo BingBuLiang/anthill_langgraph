@@ -29,7 +29,7 @@ function sectionName(field){
   if(['task','question','goal','diagnosis_goal','reported_symptoms','scoping_goal','task_constraints','exact_targets'].includes(field))return '任务与约束'
   if(['cognition','cognition_graph','diagnostic_hypotheses','epistemic_state','verification_reports'].includes(field))return '认识投影'
   if(field==='topology')return '拓扑投影'
-  if(['observation_summary','evidence_summary','retained_spans','evidence_catalog','evidence_working_set','evidence_access_options'].includes(field))return '观测与证据'
+  if(['observation_summary','evidence_index'].includes(field))return '观测与证据'
   if(['native_history','recent_interactions','feedback','events'].includes(field))return '交互历史'
   if(['inbound','outbound','messages'].includes(field))return '通信'
   if(['skill_catalog','knowledge_slices'].includes(field))return '领域知识'
@@ -66,7 +66,7 @@ function profile(e){
   }
   function partition(field,value,path){
     const name=sectionName(field)
-    if(['workbench','context_pack','context'].includes(field)&&value&&typeof value==='object'){
+    if(field==='projection'&&value&&typeof value==='object'){
       for(const [k,v] of Object.entries(value))partition(k,v,path+'.'+k)
     }else if(['topology','cognition','cognition_graph'].includes(field)&&value){
       for(const [k,v] of Object.entries(value))rows(name,path+'.'+k,v)
@@ -99,10 +99,10 @@ function profile(e){
   })
   if(Array.isArray(tools))rows('Tool Schema','tools',tools)
   add('调用参数','request',settings)
-  const wb=user.workbench||user.context_pack||user.context||{}
+  const projection=user.projection||{}
   const total=parts.reduce((a,b)=>a+b.size,0)
   const fixed=parts.filter(p=>['System Prompt','Tool Schema'].includes(p.name)).reduce((a,b)=>a+b.size,0)
-  const data={messages,tools,settings,user,wb,parts,sections,windows,total,fixed}
+  const data={messages,tools,settings,user,projection,parts,sections,windows,total,fixed}
   profiles.set(e,data)
   return data
 }
@@ -145,7 +145,7 @@ function viewKey(group,row){
   return group+' / '+(row.id||row.ref||row.evidence_id||row.observation_id)
 }
 function visibility(request,scope){
-  const data=profile(request), wb=data?.wb
+  const data=profile(request), projection=data?.projection
   const groups={topology:['node','edge'],cognition:['hyp','claim','rel','eval'],materials:['obs','ev','span']}[scope]
   const snapshot=beforeRequest(request)
   const shared=snapshot.filter(c=>groups.includes(c.group))
@@ -163,18 +163,18 @@ function visibility(request,scope){
   const projected=[]
   function append(group,value){projected.push({group,value})}
   if(scope==='topology'){
-    for(const v of wb?.topology?.nodes||[])append('node',v)
-    for(const v of wb?.topology?.edges||[])append('edge',v)
+    for(const v of projection?.topology?.nodes||[])append('node',v)
+    for(const v of projection?.topology?.edges||[])append('edge',v)
   }else if(scope==='cognition'){
-    const graph=wb?.cognition||wb?.cognition_graph
+    const graph=projection?.cognition||projection?.cognition_graph
     for(const v of graph?.nodes||[]){
-      append(v.kind==='hypothesis'?'hyp':v.kind==='evidence'?'citation':'claim',v)
+      append(v.ref?.startsWith('hyp:')?'hyp':v.kind==='evidence'?'citation':'claim',v)
       for(const a of v.evaluations||[])append('eval',a)
     }
     for(const v of graph?.relations||[])append('rel',v)
   }else{
-    for(const v of wb?.observation_summary||[])append('obs',v)
-    for(const v of wb?.evidence_summary||[])append('ev',v)
+    for(const v of projection?.observation_summary||[])append('obs',v)
+    for(const v of projection?.evidence_index||[])append('ev',v)
     for(const w of data?.windows||[])append('span',w.row)
   }
   function key(c){
@@ -193,10 +193,9 @@ function visibility(request,scope){
     const agent=byKey.get(key(c))?.shift()
     const version=c.value.version, shown=agent?.value.version
     const different=version!=null&&shown!=null&&canonical(version)!==canonical(shown)
-    const cites=(wb?.material_refs||[]).some(ref=>ref===c.key||typeof ref==='string'&&ref.startsWith(c.key+'@'))
-    const access=wb?.evidence_access_options?.goal_material_access?.[c.key]
-    const status=!data?'请求缺失':different?'版本不同':agent?'已投影':access==='ARCHIVE_INSPECTABLE'?'可查询 · 未见投影':cites?'仅引用 · 权限未知':'未见结构化投影 · 权限未知'
-    return {global:c,agent,status,access}
+    const cites=(projection?.material_refs||[]).some(ref=>ref===c.key||typeof ref==='string'&&ref.startsWith(c.key+'@'))
+    const status=!data?'请求缺失':different?'版本不同':agent?'已投影':cites?'仅引用 · 权限未知':'未见结构化投影 · 权限未知'
+    return {global:c,agent,status}
   })
   for(const agent of [...byKey.values()].flat())rows.push({agent,status:agent.group==='citation'?'证据引用':'仅投影侧匹配'})
   return {rows,projected,shared}

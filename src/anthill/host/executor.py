@@ -10,12 +10,12 @@ from pydantic import BaseModel, TypeAdapter
 
 from anthill.case.decision import candidate_for
 from anthill.case.results import propose_result
+from anthill.context.history import history_hooks
+from anthill.context.projection import project_context
 from anthill.contracts.errors import DomainError, PermissionDenied
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.evidence.proposals import (
-    OBSERVATION_READ_ACTIONS,
-    OBSERVATION_SEARCH_ACTIONS,
     InspectEvidenceAction,
     ReadObservation,
     RecallEvidenceAction,
@@ -35,6 +35,7 @@ from anthill.host.history import (
     delivered_messages,
     material_delivered,
     raw_span_visible,
+    require_current_basis,
 )
 from anthill.host.native_tools import compact_schema
 from anthill.host.observation_citations import observation_citation
@@ -45,7 +46,6 @@ from anthill.host.report_authority import (
 )
 from anthill.host.resources import BudgetResource
 from anthill.host.session import project_message
-from anthill.host.tool_history import history_hooks, require_current_basis
 from anthill.host.topology_sources import source_lookup
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
 from anthill.knowledge.tools import SkillLoadProposal, load_skill
@@ -113,7 +113,7 @@ def topology_snapshot(tx, case_id, epochs, allow_model_raw_output):
 
 def runtime_hooks(
     *, roles, read_gateway, capabilities, epochs, allow_model_raw_output=False,
-    skill_registry=None, store=None, read_seconds=None, workbench_enabled=True, command_catalog=None,
+    skill_registry=None, store=None, read_seconds=None, command_catalog=None,
 ):
     """Bind one Case's frozen policy and real read gateway; SQLite owns all mutable state."""
     registered = frozenset(roles.ids())
@@ -247,10 +247,12 @@ def runtime_hooks(
         gateway = read_gateway(case, InMemoryObservationStore(), actor)
         return list_commands(case, device, gateway)
 
-    project, recalled_message = history_hooks(
-        authorize=authorize, resolve=resolve, material=material, snapshot=snapshot,
-        workbench_enabled=workbench_enabled, capabilities=capabilities, epochs=epochs,
-        store=store, allow_model_raw_output=allow_model_raw_output, skills=skills, roles=roles, catalog=catalog,
+    project_history, recalled_message = history_hooks(
+        authorize=authorize, resolve=resolve, material=material, catalog=catalog,
+    )
+    project = partial(
+        project_context, snapshot=snapshot, project_history=project_history,
+        material=material, skills=skills, roles=roles, epochs=epochs,
     )
 
     def submit_result(tx, case_id, actor, action: SaveDiagnosis):
@@ -397,38 +399,14 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
             not authorize(tx, case_id, actor, "discover", role) for role in context["capabilities"]
         ):
             raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
-        searches = [row for row in context["workbench"].get("feedback", ())
-                    if row["name"] in OBSERVATION_SEARCH_ACTIONS and "result" in row]
-        pins = context["workbench"].get("material_refs", ())
-        topology_pins = {pin for pin in pins if pin.startswith("topology:")}
-        catalogs = [row for row in context["workbench"].get("feedback", ())
-                    if row["name"] == "list_commands" and "result" in row]
-        history = context["workbench"].get("native_history")
-        queries = [row for row in context["workbench"].get("feedback", ())
-                   if row["name"] == "query_topology" and "result" in row]
-        windows = context["workbench"].get("evidence_working_set", ())
-        restored = [row for row in context["workbench"].get("feedback", ())
-                    if row["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"} and "text" in row.get("result", {})]
-        diagnostic_keys = {"diagnostic_hypotheses", "current_result_ref", "diagnostic_coverage", "submitted_results"}
-        diagnostic = {key: context["workbench"][key] for key in diagnostic_keys if key in context["workbench"]}
-        if topology_pins or catalogs or history or queries or searches or restored or windows or diagnostic:
-            current = project(tx, case_id, actor, tx.history(case_id, actor)) if project else {}
-            if (windows and current.get("evidence_working_set") != windows
-                    or any(row not in current.get("feedback", ()) for row in restored)):
-                raise PermissionDenied("MODEL_INPUT_ARCHIVE_CHANGED")
-            if diagnostic != {key: current[key] for key in diagnostic_keys if key in current}:
-                raise PermissionDenied("MODEL_INPUT_DIAGNOSIS_CONTEXT_CHANGED")
-            if history and current.get("native_history") != history:
-                raise PermissionDenied("MODEL_INPUT_HISTORY_CHANGED")
-            if any(row not in current.get("feedback", ()) for row in searches):
-                raise PermissionDenied("MODEL_INPUT_SEARCH_SOURCE_CHANGED")
-            if any(row not in current.get("feedback", ()) for row in queries):
-                raise PermissionDenied("MODEL_INPUT_TOPOLOGY_CHANGED")
-            if any(row not in current.get("feedback", ()) for row in catalogs):
-                raise PermissionDenied("REPLAY_CATALOG_AUTHORITY_CHANGED")
-            if not topology_pins <= set(current.get("material_refs", ())):
-                raise PermissionDenied("MODEL_INPUT_TOPOLOGY_CHANGED")
-        for pin in pins:
+        projection = context["projection"]
+        if project:
+            current = project(tx, case_id, actor, tx.history(case_id, actor), events=context["events"])
+            if current.pop("skill_catalog", None) != context.get("skill_catalog"):
+                raise PermissionDenied("MODEL_INPUT_SKILLS_CHANGED")
+            if current != projection:
+                raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
+        for pin in projection.get("material_refs", ()):
             if pin.startswith(("ev:", "span:")):
                 try:
                     evidence_source(tx, case_id, pin)

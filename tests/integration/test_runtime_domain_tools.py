@@ -85,7 +85,7 @@ async def test_production_read_commits_authorized_evidence_and_actual_delivery(m
             ]
         else:
             commands = [("wait", {})]
-            evidence_wire.extend(ctx["workbench"]["evidence_summary"])
+            evidence_wire.extend(ctx["projection"]["evidence_index"])
         return httpx.Response(200, json={
             "id": "completion", "created": 0, "model": "offline", "object": "chat.completion",
             "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
@@ -232,7 +232,7 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
             pin = raw["material_ref"]
             assert tx.span(CASE, pin).retained_by == restore["actor"]
             context = json.loads(wires[1]["messages"][-1]["content"])
-            assert pin in context["workbench"]["material_refs"]
+            assert pin in context["projection"]["material_refs"]
             assert receipt["result"]["material_ref"] == pin
             assert sum((row.get("content") or "").count(data.decode()) for row in wires[1]["messages"]) == 1
             assert any(row["kind"] == "material_delivered" and pin in row["refs"] for row in rows)

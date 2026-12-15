@@ -15,12 +15,12 @@ from anthill.host.budget import ACCESS_LIMITS
 from anthill.host.dispatch import complete_external, dispatch, start
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import confirm_delivery, record_reply
-from anthill.host.session import load_context
+from anthill.context.projection import load_context
 from anthill.network.capabilities import containerlab_capabilities
 from anthill.network.reads import ReadRequest
 
 
-def archive_case(store, case_id="case:access", *, allow=True, quotas=None, enabled=True,
+def archive_case(store, case_id="case:access", *, allow=True, quotas=None,
                  existing=None, epochs=None):
     case = existing or CaseRecord(case_id=case_id, task=TaskContract(
         question="Where is the route?", goal=DiagnosisGoal.single_symptom("route missing"),
@@ -29,7 +29,7 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None, enabl
     roles = AgentRoleRegistry.from_package()
     hooks = runtime_hooks(roles=roles, read_gateway=None, store=store, allow_model_raw_output=allow,
                           epochs=epochs or ContextEpochs(config_epoch="cfg", state_epoch="state"),
-                          capabilities=containerlab_capabilities(), workbench_enabled=enabled)
+                          capabilities=containerlab_capabilities())
     with store.transaction() as tx:
         if not existing:
             tx.create(case)
@@ -73,7 +73,7 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None, enabl
         with store.transaction() as tx:
             tx.claim_turn(case_id, actor, turn)
             if presented is not None:
-                assert confirm_delivery(tx, case_id, actor, turn, presented, (), presented["workbench"]["material_refs"])
+                assert confirm_delivery(tx, case_id, actor, turn, presented, (), presented["projection"]["material_refs"])
             tx.record(case_id, kind="invoked", turn=turn, actor=actor, selected=[], visible=[])
             record_reply(tx, case_id, actor, turn, {"role": "assistant", "tool_calls": [{
                 "type": "function", "id": turn, "function": {"name": name, "arguments": json.dumps(args)},

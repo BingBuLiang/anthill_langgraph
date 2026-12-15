@@ -1,0 +1,327 @@
+"""History-derived feedback for the next decision, without scheduling changes."""
+
+from json import dumps, loads
+
+from pydantic import ValidationError
+
+from anthill.communication.messages import ACTIONS
+from anthill.evidence.proposals import (
+    CONTEXT_RECALL_ACTIONS,
+    OBSERVATION_READ_ACTIONS,
+    OBSERVATION_SEARCH_ACTIONS,
+    ReadObservation,
+    SearchObservations,
+    compile_read_observation,
+    compile_search_observations,
+)
+from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
+from anthill.host.history import (
+    CANCEL_EVENTS,
+    COGNITION_WRITE_EVENTS,
+    STRUCTURED_READ_EVENTS,
+    TOPOLOGY_WRITE_EVENTS,
+    new_observation,
+    structure_changed,
+)
+
+
+def topology_discovery_feedback(journal, actor):
+    """Advisory projection from recorded actions, never a condition on execution."""
+    threshold = 3
+    observed = at_last_invocation = 0
+    for event in journal:
+        kind = event["kind"]
+        if kind == "invoked" and event["actor"] == actor:
+            at_last_invocation = observed
+        if kind != "action" or event["outcome"] != "EXECUTED":
+            continue
+        result = event.get("result")
+        if not isinstance(result, dict):
+            continue
+        if event["name"] in TOPOLOGY_WRITE_EVENTS:
+            if structure_changed(result):
+                observed = at_last_invocation = 0
+        elif (event["actor"] == actor and event["name"] in {"read_cli", "read_network"}
+              and new_observation(result)):
+            observed += 1
+    if observed // threshold <= at_last_invocation // threshold:
+        return None
+    return {
+        "kind": "TOPOLOGY_UPDATE_SUGGESTED",
+        "new_observations_since_topology_update": observed,
+        "guidance": "Check whether the new observations establish or revise any task-relevant "
+                    "structure. Use record_topology or correct_topology for grounded changes; otherwise "
+                    "continue investigating or hand off when ready. Do not invent relationships.",
+    }
+
+
+def repetition_feedback(history, *, journal=(), actor=None, execution=None):
+    """Count equivalent executions of the latest actions without inferring cognitive progress."""
+    if not history:
+        return None
+
+    # Changes are local to referenced objects. Never put private records or arguments on the wire.
+    positions, changed, dependencies = {}, {}, {}
+    delivered, attachments = set(), {}
+    boundary, same_execution = 0, True
+    for pos, row in enumerate(journal, 1):
+        kind = row["kind"]
+        if kind == "invoked" and row["actor"] == actor:
+            same_execution = (row.get("basis") or {}).get("execution") == execution
+            if not same_execution:
+                boundary = pos
+        elif kind == "action" and row["actor"] == actor:
+            if not same_execution:
+                boundary = pos + 1
+            positions[row["turn"], row["ordinal"]] = pos
+            result = row.get("result")
+            if isinstance(result, dict) and "text" in result and result.get("material_ref"):
+                attachments[result["material_ref"]] = pos
+                changed[result["material_ref"]] = pos
+        elif kind == "read_attribution" and row["actor"] == actor:
+            for pin in row["hypothesis_refs"]:
+                changed[pin.partition("@")[0]] = pos
+        elif kind in {"material_delivered", "delivery"} and row["actor"] == actor:
+            # A message's source citations do not confer delivery of the raw evidence.
+            pins = row["refs"] if kind == "material_delivered" else (
+                pin for refs in row["references"].values() for pin in refs
+                if pin.startswith(("hyp:", "claim:", "topology:"))
+            )
+            for pin in pins:
+                if pin not in delivered:
+                    changed[pin.partition("@")[0]] = pos
+                    delivered.add(pin)
+        elif kind == "cognition_committed" and row.get("changed", True):
+            payload = row["payload"]
+            for item in (*payload["hypotheses"], *payload["claims"]):
+                changed[item["ref"]] = pos
+            for edge in payload["relations"]:
+                target = edge["target"]["ref"]
+                changed[target] = pos
+                dependencies.setdefault(target, []).append(edge["source"]["ref"])
+        elif kind == "result_proposed" and row["actor"] == actor:
+            dependencies[row["ref"]] = [row["proposal"]]
+            changed["finish"] = pos
+        elif kind == "closed":
+            changed[row["request_id"]] = pos
+
+    def current_name(name):
+        if name in CANCEL_EVENTS:
+            return "cancel_request"
+        if name in STRUCTURED_READ_EVENTS:
+            return "read_network_state"
+        if name == "propose_result":
+            return "save_diagnosis"
+        if name == "submit_claims":
+            return "record_claims"
+        if name == "propose_hypotheses":
+            return "record_hypotheses"
+        if name in OBSERVATION_READ_ACTIONS:
+            return "read_observation"
+        if name in OBSERVATION_SEARCH_ACTIONS:
+            return "search_observations"
+        if name in CONTEXT_RECALL_ACTIONS:
+            return "recall_context"
+        return name
+
+    def since(name, args, result):
+        start = max(boundary, changed.get(name, 0))
+        pending, seen = [args], set()
+        if isinstance(result, dict):
+            # For cached reads, the acquisition itself is the first execution.
+            if name in OBSERVATION_READ_ACTIONS | STRUCTURED_READ_EVENTS | {"read_cli"}:
+                start = max(start, attachments.get(result.get("material_ref"), 0))
+            elif result.get("material_ref"):
+                pending.append(result["material_ref"])
+        while pending:
+            value = pending.pop()
+            if isinstance(value, dict):
+                pending.extend(value.values())
+            elif isinstance(value, (list, tuple)):
+                pending.extend(value)
+            elif isinstance(value, str) and ":" in value:
+                ref = value.partition("@")[0]
+                if ref not in seen:
+                    seen.add(ref)
+                    start = max(start, changed.get(ref, 0))
+                    pending.extend(dependencies.get(ref, ()))
+        return start
+
+    def identify(call):
+        fn = call["function"]
+        name = fn["name"]
+        try:
+            args = loads(fn["arguments"])
+        except (TypeError, ValueError, RecursionError):
+            return (current_name(name), fn["arguments"]), {}
+        if isinstance(args, dict):
+            if name in STRUCTURED_READ_EVENTS | {"read_cli"}:
+                args.pop("purpose", None)
+                if args.pop("refresh_reason", None):
+                    args["refresh_reason"] = True
+                for key in ("hypothesis_refs", "evidence_refs"):
+                    if args.get(key) == []:
+                        args.pop(key)
+            if name in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS:
+                try:
+                    if name in OBSERVATION_READ_ACTIONS:
+                        internal = (compile_read_observation(ReadObservation.model_validate(args))
+                                    if name == "read_observation" else ReadEvidenceAction.model_validate(args))
+                    else:
+                        internal = (compile_search_observations(SearchObservations.model_validate(args))
+                                    if name == "search_observations" else SearchEvidenceAction.model_validate(args))
+                    args = internal.model_dump(mode="json", exclude_none=True)
+                except ValidationError:
+                    pass  # Preserve the rejected payload's identity without treating it as executable.
+            elif name in CONTEXT_RECALL_ACTIONS | {"query_topology"}:
+                args = {k: v for k, v in args.items() if v is not None}
+            if name == "finish":
+                args.pop("content", None)
+                args.pop("note", None)  # FINISH selects immutable Results.
+                if "results" in args and "references" not in args:
+                    args["references"] = args.pop("results")
+            if name in ACTIONS:
+                for field in ("references", "targets"):
+                    if isinstance(args.get(field), list):
+                        args[field] = sorted(args[field], key=str)
+        return (current_name(name), dumps(args, sort_keys=True)), args
+
+    def outcome(event):
+        name, result = event["name"], event.get("result")
+        fresh = False
+        if isinstance(result, dict):
+            if name in OBSERVATION_READ_ACTIONS | STRUCTURED_READ_EVENTS | {"read_cli"}:
+                fresh = ("text" in result or result.get("raw_delivery") == "ATTACHED"
+                         or bool(result.get("physical_reads")))
+                if name == "read_observation" and result.get("reused"):
+                    fresh = False
+                if result.get("material_ref") and (name in OBSERVATION_READ_ACTIONS or
+                        result.get("raw_delivery") in {"ATTACHED", "ALREADY_VISIBLE"}):
+                    result = {key: result.get(key) for key in (
+                        "material_ref", "observation_id", "stream", "start_byte", "end_byte",
+                        "cli_status", "error_code", "evidence_refs",
+                    )}
+                else:
+                    result = {k: v for k, v in result.items() if k not in {
+                        "request", "adapter_calls", "physical_reads", "reused", "text",
+                        "_archive_digest", "_archive_stamp",
+                    }}
+            elif name in TOPOLOGY_WRITE_EVENTS:
+                fresh = structure_changed(result)
+            elif name in COGNITION_WRITE_EVENTS:
+                fresh = result.get("status") not in {"REJECTED", "UNCHANGED", "FAILED"}
+            elif name in OBSERVATION_SEARCH_ACTIONS | {"query_topology"}:
+                ignored = {"reused_result", "_selection_version"}
+                result = {k: v for k, v in result.items() if k not in ignored}
+        signature = (event["outcome"], event.get("reason_code"), event.get("detail"),
+                     event.get("guidance"), result)
+        return signature, fresh
+
+    # Scan backwards once for the latest distinct actions. A changed result or actual
+    # acquisition starts a new series for that key only. Include its first execution.
+    counts, latest, stopped = {}, {}, set()
+    tools = {current_name(event["name"]) for event in history[-1][1]}
+    for offset, (reply, events) in enumerate(reversed(history)):
+        calls = reply.get("tool_calls", ())
+        if not offset and len(calls) != len(events):
+            return None
+        if offset and not latest.keys() - stopped:
+            break
+        for i in reversed(range(len(calls))):
+            call = calls[i]
+            if offset and current_name(call["function"]["name"]) not in tools:
+                continue
+            key, args = identify(call)
+            if key[0] == "request" and i < len(events) and events[i].get("request_id"):
+                # The accepted ID captures exact bindings and changes on reopening.
+                key = ("request", events[i]["request_id"])
+            if key in stopped or offset and key not in latest:
+                continue
+            if i >= len(events) or current_name(events[i]["name"]) != key[0]:
+                stopped.add(key)
+                continue
+            event = events[i]
+            signature, fresh = outcome(event)
+            if key not in latest:
+                if fresh or (
+                    key[0] in (ACTIONS.keys() | {"cancel_request"}) and key[0] != "request" and event["outcome"] == "ACCEPTED"
+                ):
+                    stopped.add(key)
+                    continue
+                latest[key] = call, event, signature, since(key[0], args, event.get("result"))
+                counts[key] = 0
+            _, _, expected, start = latest[key]
+            pos = positions.get((event["turn"], event.get("ordinal", i)), 0)
+            if signature != expected or pos < start:
+                stopped.add(key)
+                continue
+            counts[key] += 1
+            if fresh:
+                stopped.add(key)
+
+    notices = []
+    for key in reversed(latest):
+        if counts[key] < 2:
+            continue
+        call, event, _, _ = latest[key]
+        name, status = key[0], event["outcome"]
+        result = event.get("result")
+        result = result if isinstance(result, dict) else {}
+        detail = next(iter(event.get("detail") or ()), {})
+        if name in TOPOLOGY_WRITE_EVENTS:
+            detail = next(iter(result.get("errors", ())), next(
+                (row for row in result.get("operations", ()) if row.get("code")), detail,
+            ))
+        code = event.get("reason_code") or detail.get("code") or result.get("error_code")
+        notice = {"tool": name, "last_tool_call_id": call["id"], "count": counts[key],
+                  "outcome": status, "status": result.get("status", status)}
+        if "ALREADY_VISIBLE" in (result.get("raw_delivery"), result.get("status")):
+            notice.update(
+                status="ALREADY_VISIBLE", new_material=False,
+                reason="The same material is already visible. No new text or observation.",
+            )
+        elif name == "request" and status == "ACCEPTED":
+            notice.update(reason="Equivalent REQUEST accepted again.")
+            if event.get("reused"):
+                notice.update(
+                    request_id=event["request_id"], delivery_status=event["delivery_status"],
+                    reason="Reused the open REQUEST. No new message was queued.",
+                )
+        elif code or status in {"REJECTED", "FAILED"} or result.get("status") in {
+            "REJECTED", "FAILED", "READ_FAILED"
+        }:
+            notice.update(reason="The same error remains unresolved. No new successful result.",
+                          reason_code=code or result.get("status", status))
+            if status == "REJECTED":
+                notice["new_material"] = False
+            for field in ("field_path", "repair"):
+                if field in detail:
+                    notice[field] = detail[field]
+            if "path" in detail:
+                notice["field_path"] = detail["path"]
+            notice.setdefault("repair", name)
+            advice = (detail.get("guidance") or detail.get("next_step") or detail.get("detail") or event.get("guidance")
+                      or detail.get("message"))
+            if name == "finish" and (detail.get("repair") in {"Result", "reasoning"} or code in {
+                "DIAGNOSIS_BASIS_NOT_DELIVERED", "CTBENCH_ANSWER_FIELDS",
+            }):
+                notice.update(
+                    repair=detail.get("repair", "Result"),
+                    reason="The Result is unchanged. Repeating FINISH cannot repair this error.",
+                )
+                if not detail.get("repair"):
+                    advice = "Correct the field with save_diagnosis and select the new Result."
+            if advice:
+                notice["guidance"] = advice
+            elif detail.get("reason"):
+                notice["guidance"] = "See the admission reason and commands in the tool response."
+        else:
+            notice.update(reason="Same execution result. No distinct result recorded.")
+        if result.get("cli_status"):
+            notice["cli_status"] = result["cli_status"]
+        notices.append(notice)
+    if not notices:
+        return None
+    if len(notices) == 1:
+        return {"kind": "REPEATED_TOOL_ACTION", **notices[0]}
+    return {"kind": "REPEATED_TOOL_BATCH", "actions": notices}

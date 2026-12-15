@@ -11,11 +11,11 @@ from anthill.infrastructure.storage.diagnosis import persist_initial
 
 async def run_diagnosis(
     store, case_id, *, network, capabilities, epochs, roles, model, root, limits, quotas,
-    trace, read_seconds, budget=None, recover=False, allow_model_raw_output=False, initial=None, workbench_enabled=True,
+    trace, read_seconds, budget=None, recover=False, allow_model_raw_output=False, initial=None,
 ):
     hooks = runtime_hooks(
         command_catalog=getattr(network, "command_catalog", None),
-        workbench_enabled=workbench_enabled, store=store, roles=roles, capabilities=capabilities, epochs=epochs,
+        store=store, roles=roles, capabilities=capabilities, epochs=epochs,
         read_seconds=read_seconds,
         allow_model_raw_output=allow_model_raw_output,
         read_gateway=lambda active_case, observations, initiator: network.gateway(

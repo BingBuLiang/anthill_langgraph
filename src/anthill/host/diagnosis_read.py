@@ -23,7 +23,7 @@ from anthill.host.report_authority import (
     assigned_targets,
 )
 from anthill.host.resources import BudgetResource
-from anthill.host.tool_history import require_current_basis
+from anthill.host.history import require_current_basis
 from anthill.network.tools import CliReadProposal, DiagnosisReadProposal, admit_read, execute_read
 from anthill.reasoning.graph import EpistemicState
 

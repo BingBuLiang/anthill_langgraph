@@ -662,7 +662,7 @@ def test_t48_host_commit_delivery_and_replay(authority):
     from anthill.host.decision_sources import evidence_source
     from anthill.reasoning.graph import EpistemicState
     from anthill.reasoning.proposals import RecordClaims
-    from anthill.workbench.cognition import cognition_view
+    from anthill.infrastructure.diagnosis_graph_export import cognition_view
 
     store, evidence = authority
 
