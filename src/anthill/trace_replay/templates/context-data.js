@@ -14,12 +14,15 @@ function callContext(){
   if(!request)return {calls}
   const peers=calls.filter(e=>e.agent===request.agent)
   const index=peers.indexOf(request)
-  const events=past.filter(e=>e.call===request.call&&e.step>=request.step)
+  const following=calls.find(e=>e.call===request.call&&e.step>request.step)
+  const events=past.filter(e=>e.call===request.call&&e.step>=request.step&&(!following||e.step<following.step))
   return {calls,request,events,prior:peers.slice(0,index),next:peers[index+1]}
 }
 function providerUsage(request){
-  const response=past.find(e=>e.call===request.call&&e.step>=request.step&&
-    ['provider_response','llm_finished'].includes(e.kind))
+  const wire=request.raw.payload?.wire_sha256
+  const next=past.find(e=>e.step>request.step&&isRequest(e)&&e.call===request.call)
+  const response=past.find(e=>e.call===request.call&&e.step>request.step&&(!next||e.step<next.step)&&
+    ['provider_response','llm_finished'].includes(e.kind)&&(!wire||wire===e.raw.payload?.wire_sha256))
   if(!response)return null
   const p=response.raw.payload
   return response.usage||response.response?.usage||p.usage||
@@ -59,7 +62,7 @@ function profile(e){
   }
   const residentSources=new Map()
   function windowText(row,path){
-    const source=residentSources.get(row?.material_ref)||row
+    const source=residentSources.get(row?.material_ref??row?.action?.join('/'))||row
     if(!source?.observation_id)return row
     function slice(text,range,at){
       const [start_byte,end_byte]=range
@@ -79,9 +82,9 @@ function profile(e){
   function partition(field,value,path){
     const name=sectionName(field)
     if(field==='projection'&&value&&typeof value==='object'){
-      for(const item of value.history_index||[])for(const {result} of item.actions||[]){
-        if(result?.resident_body)residentSources.set(result.material_ref,result)
-      }
+      for(const item of value.history_index||[])(item.actions||[]).forEach(({result},i)=>{
+        if(result?.resident_body)residentSources.set(result.material_ref??[item.sequence,i].join('/'),result)
+      })
       for(const [k,v] of Object.entries(value))partition(k,v,path+'.'+k)
     }else if(['topology','cognition','cognition_graph'].includes(field)&&value){
       for(const [k,v] of Object.entries(value))rows(name,path+'.'+k,v)
@@ -93,7 +96,7 @@ function profile(e){
       const at=path+'['+i+']'
       const key=path+' / '+(subject(row)??i)
       const info=windowText(row,at)
-      add(name,at,info,key)
+      add(row?.action&&row.content?'领域知识':name,at,info,key)
     })
   }
   let user={}

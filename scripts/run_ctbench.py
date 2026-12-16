@@ -122,6 +122,30 @@ async def _probe(
     return 0 if result.status.value == "SUCCEEDED" else 2
 
 
+def _local_counter(directory, *, thinking):
+    """Use only an operator-supplied local chat template for the selected deployment."""
+    if not Path(directory).is_dir():
+        raise ValueError("ANTHILL_TOKENIZER_DIR must be a local tokenizer directory")
+    try:
+        from transformers import AutoTokenizer
+    except ImportError as exc:
+        raise ValueError("ANTHILL_TOKENIZER_DIR requires transformers") from exc
+    tokenizer = AutoTokenizer.from_pretrained(
+        str(directory), local_files_only=True, trust_remote_code=False,
+    )
+
+    def count(messages, tools):
+        options = {"tokenize": True, "add_generation_prompt": True, "return_dict": False,
+                   "enable_thinking": thinking}
+        ids = tokenizer.apply_chat_template(messages, tools=tools, **options)
+        if tools and ids == tokenizer.apply_chat_template(messages, **options):
+            raise ValueError("Configured chat template ignores tool definitions")
+        return len(ids)
+
+    count.method = "local_chat_template"
+    return count
+
+
 async def _diagnose(
     args: argparse.Namespace, case: CTBenchCase, store: SQLiteDomainStore,
     config: dict[str, str | None], environment: CTBenchEnvironment, case_prefix: str,
@@ -142,6 +166,10 @@ async def _diagnose(
     if context_limit < 1:
         raise ValueError("ANTHILL_MODEL_CONTEXT_TOKENS is required for model execution.")
     app_input_limit = config.get("ANTHILL_MAX_INPUT_BYTES")
+    if provider_input_token_count is None and (directory := config.get("ANTHILL_TOKENIZER_DIR")):
+        if not args.model:
+            raise ValueError("Specify --model for the deployment matching ANTHILL_TOKENIZER_DIR")
+        provider_input_token_count = _local_counter(directory, thinking=thinking)
 
     def backend(trace: DiagnosisTrace, roles: AgentRoleRegistry) -> OpenAIStructuredModel:
         return OpenAIStructuredModel(

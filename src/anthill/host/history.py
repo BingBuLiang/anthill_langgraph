@@ -55,12 +55,16 @@ def projected_results(projection):
         if item["role"] == "tool":
             candidates.append(loads(item["content"]).get("result"))
     candidates.extend(projection.get("evidence_bodies", ()))
-    resident = iter(projection.get("resident_material", ()))
+    resident = (row for row in projection.get("resident_material", ()) if "material_ref" in row)
     body = next(resident, None)
     for record in projection.get("history_index", ()):
         for action in record["actions"]:
             value = action.get("result")
-            if body and isinstance(value, dict) and value.get("resident_body") and value.get("material_ref") == body["material_ref"]:
+            if not isinstance(value, dict):
+                continue
+            if value.get("text_in_observation"):
+                candidates.append(value)
+            if body and value.get("resident_body") and value.get("material_ref") == body["material_ref"]:
                 candidates.append({**value, **body})
                 body = next(resident, None)
     return candidates
@@ -221,9 +225,15 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
             ) for e in context["events"]
             if e["sequence"] in receipts and "message" in e
         }
-        outstanding = {row["ref"]: row["reason"] for row in context["projection"].get("undelivered", ())}
+        revision = context["projection"].get("source_revision", {})
+        dependencies = [[seq, pin] for seq, pin in revision.get("dependencies", ()) if seq in receipts]
+        required = {pin for _, pin in dependencies}
+        outstanding = {row["ref"]: row["reason"]
+                       for row in revision.get("presentation", {}).get("outstanding", ())
+                       if row["ref"] in required}
         tx.record(case_id, kind="delivery", turn=turn, actor=actor,
                   confirmed=receipts, references=references,
+                  **({"dependencies": dependencies} if dependencies else {}),
                   **({"outstanding": outstanding} if receipts and outstanding else {}))
     if materials:
         raw = _confirmed_material(tx, case_id, context["projection"], set(materials))

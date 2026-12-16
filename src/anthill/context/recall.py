@@ -41,7 +41,7 @@ def actor_recall(tx, case_id, actor, selection, *, structure=None, message=None,
         kinds.append("structure")
     if any(row.symptom_id == ref for row in case.task.goal.symptoms):
         kinds.append("symptom")
-    if interaction and (ref == "history" or any(
+    if interaction and (ref == "history" or ref.startswith("historical:") or any(
         row.get("turn") == ref
         for _, row in tx.actor_events(case_id, actor, kinds=("delivery", "response"))
     )):
@@ -188,7 +188,22 @@ def recall_page(target: RecallTarget, rows: list[dict], offset: int) -> tuple[di
 
 
 def _page_key(case_id, actor, ref, rows, offset):
-    return sha256(dumps([case_id, actor, ref, rows, offset], sort_keys=True).encode()).hexdigest()[:32]
+    # Applicability is recomputed at projection time. Bind every other field, including
+    # the observation identity and all original arguments, to the authorized page.
+    def stable(row):
+        if row.get("name") != "recall_context" or not isinstance(row.get("result"), dict):
+            return row
+        result = row["result"]
+        if "observations" in result:
+            result = {**result, "observations": [
+                {k: v for k, v in card.items() if k != "epoch_match"}
+                for card in result["observations"]]}
+        if "interactions" in result:
+            result = {**result, "interactions": [stable(item) for item in result["interactions"]]}
+        return {**row, "result": result}
+
+    bound = [{**entry, "value": stable(entry["value"])} for entry in rows]
+    return sha256(dumps([case_id, actor, ref, bound, offset], sort_keys=True).encode()).hexdigest()[:32]
 
 
 def _bounded_rows(rows):

@@ -284,6 +284,10 @@ class OpenAIStructuredModel:
                 manifest = {
                     "presentation": {**revision["presentation"], "units": revision["units"],
                         "origins": revision["origins"],
+                        "dependencies": revision.get("dependencies", []),
+                        "delivery_cost": revision.get("delivery_cost", {}),
+                        "native": [t for t, _ in revision["units"]
+                                   if t not in revision["presentation"]["folded"]],
                         "refs": context["projection"]["material_refs"],
                         "events": [event["sequence"] for event in context["events"]],
                         "input_limit": cost.hard, "work_limit": cost.work, "byte_limit": cost.byte_limit,
@@ -293,7 +297,7 @@ class OpenAIStructuredModel:
             self._trace.append("provider_request", {
                 **manifest,
                 **binding, "request_bytes": len(request.content),
-                "input_tokens": cost.tokens, "count_method": cost.method,
+                "input_tokens": cost.tokens, "count_method": cost.method, "model": model,
                 "message_content_bytes": sum(
                     len((message.get("content") or "").encode()) for message in actual["messages"]
                 ),

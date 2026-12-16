@@ -131,24 +131,20 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
     return context
 
 
-def _message_evidence(events, topology, state, current, incoming):
+def _message_evidence(msg, topology, state, current, incoming):
     """Use only the selected objects and one incoming Claim hop of an open assignment."""
-    pins, hypotheses = set(), set()
-    for event in events:
-        msg = event.get("message", {})
-        if msg.get("primitive") not in {"HANDOFF", "REQUEST"}:
-            continue
-        for ref in msg.get("references", ()):
-            if msg["primitive"] == "HANDOFF" and ref in topology:
-                row = topology[ref]
-                supports = list(row.get("supports", ()))
-                for values in row.get("properties", {}).values():
-                    if isinstance(values, list):
-                        supports.extend(value for value in values if isinstance(value, dict))
-                pins.update(p for s in supports for p in s.get("sources", ()) if p.startswith("E"))
-        if msg.get("hypothesis") in current:
-            hypotheses.add(msg["hypothesis"])
-    for target in hypotheses:
+    pins = set()
+    if msg.get("primitive") not in {"HANDOFF", "REQUEST"}:
+        return pins
+    for ref in msg.get("references", ()):
+        if msg["primitive"] == "HANDOFF" and ref in topology:
+            row = topology[ref]
+            supports = list(row.get("supports", ()))
+            for values in row.get("properties", {}).values():
+                if isinstance(values, list):
+                    supports.extend(value for value in values if isinstance(value, dict))
+            pins.update(p for s in supports for p in s.get("sources", ()) if p.startswith("E"))
+    if (target := msg.get("hypothesis")) in current:
         for edge in incoming.get(target, ()):
             src = edge.source
             if src.ref.startswith("E"):
@@ -216,7 +212,7 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
                 "text": data.decode("utf-8")}
         if pin in segments:
             body.update(start_byte=span.start_byte, end_byte=span.end_byte)
-            body = segment(body, segments[pin])
+            body = segment(body, segments[pin], output["_segment_sources"])
             interval = tuple(body["byte_range"])
             if charge:
                 charge[BudgetResource.MODEL_RAW_BYTES] = sum(b - a for a, b in range_gaps(interval, prior))
@@ -291,18 +287,20 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     shared = {pin for _, entry in tx.actor_events(case_id, actor, kinds=("material_delivered",))
               for pin in (*entry.get("resident_evidence", ()), *entry.get("evidence_prefixes", {}).values())
               if pin not in excluded}
-    incoming_evidence = set()
+    incoming_evidence, by_message = set(), {}
     for event in events:
         msg = event.get("message", {})
         if msg.get("primitive") not in {"REQUEST", "HANDOFF", "REPORT"}:
             continue
         if msg.get("primitive") == "REPORT" and msg.get("body_withheld"):
             continue
-        incoming_evidence.update(ref for ref in msg.get("references", ()) if ref.startswith("E"))
+        pins = {ref for ref in msg.get("references", ()) if ref.startswith("E")}
         if msg.get("verdict"):
             basis = tx.message(case_id, msg["message_id"], include_basis=True)["claim_basis"]
             for pin in msg.get("references", ()):
-                incoming_evidence.update(basis.get(pin, {}).get("evidence", ()))
+                pins.update(basis.get(pin, {}).get("evidence", ()))
+        by_message[event["sequence"]] = pins
+        incoming_evidence.update(pins)
     shared.update(incoming_evidence)
     excluded.difference_update(incoming_evidence)
     if role not in {SCOPING, GENERAL, VERIFIER}:
@@ -387,17 +385,27 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         if row and pin == f"{key}@{row.version}":
             current.add(pin)
     incoming = incoming_relations(state) if role != SCOPING else {}
-    dependencies = _message_evidence(events, topology_pins, state, current, incoming)
+    dependencies = set()
+    for event in events:
+        pins = _message_evidence(event.get("message", {}), topology_pins, state, current, incoming)
+        if pins:
+            by_message[event["sequence"]].update(pins)
+            dependencies.update(pins)
+    revision["dependencies"] = [[seq, pin] for seq, pins in by_message.items() for pin in sorted(pins)]
     shared.update(dependencies)
     excluded.difference_update(dependencies)
     for pin, reason in boundary["pending"].items():
         if pin not in shared | chosen | refs and material(tx, case_id, pin) == pin:
             span = tx.span(case_id, pin)
             source_refs.add(pin)
-            output.setdefault("undelivered", []).append({
-                "ref": pin, "reason": reason, "inspect_evidence": {"ref": pin},
-                "byte_range": [span.start_byte, span.end_byte],
-            })
+            prior = delivered_archive_ranges(tx, case_id, actor, span.observation_id,
+                                             span.stream, span.blob_digest)
+            visible = output["_coverage"].get((span.observation_id, span.stream), ())
+            for gap in range_gaps((span.start_byte, span.end_byte), [*prior, *visible]):
+                output.setdefault("undelivered", []).append({
+                    "ref": pin, "reason": reason, "inspect_evidence": {"ref": pin},
+                    "byte_range": list(gap),
+                })
     if boundary["deferred"]:
         sequences = {item["sequence"] for item in events}
         deferred = (dependencies | incoming_evidence) - delivered - chosen - refs

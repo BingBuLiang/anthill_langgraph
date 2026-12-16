@@ -48,9 +48,15 @@ def measure_request(body, capacity, maximum, byte_limit, count_input, *, plannin
         return dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
 
     if count_input is not None:
-        tokens = count_input(body["messages"], body["tools"])
-        method = "provider_counter"
-        safety = 0
+        try:
+            tokens = count_input(body["messages"], body["tools"])
+        except (ValueError, TypeError, RuntimeError) as exc:
+            raise ModelCallFailed(
+                "INPUT_COUNT_UNAVAILABLE", stage="BEFORE_DISPATCH", code="CONTEXT_BLOCKED"
+            ) from exc
+        local = getattr(count_input, "method", None) == "local_chat_template"
+        method = "local_chat_template" if local else "provider_counter"
+        safety = min(2000, ceil(capacity / 16)) if local else 0
     else:
         # 150 archived Flash requests: max prompt_tokens / wire bytes = 0.317.
         # Leave additional headroom for different content. Never infer an exact count.

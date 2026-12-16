@@ -66,7 +66,8 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None,
             tx.claim_turn(case_id, actor, turn)
             if presented is not None:
                 assert confirm_delivery(tx, case_id, actor, turn, presented, (), presented["projection"]["material_refs"])
-            tx.record(case_id, kind="invoked", turn=turn, actor=actor, selected=[], visible=[])
+            tx.record(case_id, kind="invoked", turn=turn, actor=actor, selected=[], visible=[],
+                      basis=presented["projection"]["source_revision"] if presented else {})
             record_reply(tx, case_id, actor, turn, {"role": "assistant", "tool_calls": [{
                 "type": "function", "id": turn, "function": {"name": name, "arguments": json.dumps(args)},
             }]})

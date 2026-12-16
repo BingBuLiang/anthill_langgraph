@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 from json import dumps
+from re import fullmatch
 
 from pydantic import ValidationError
 
@@ -22,7 +23,7 @@ from anthill.topology.versions import topology_id, topology_rows, topology_versi
 _RAW_ACTIONS = OBSERVATION_READ_ACTIONS | {"read_cli", "inspect_evidence"}
 
 
-def segment(result, limit):
+def segment(result, limit, sources=None):
     if limit is None:
         return result
     data = result["text"].encode()
@@ -33,12 +34,15 @@ def segment(result, limit):
     stop = start + len(prefix.encode())
     if stop == end:
         return result
+    if sources is not None:
+        sources[result["material_ref"]] = data
     partial = {
-        **result, "text": prefix, "end_byte": stop, "next_byte": stop,
+        **result, "text": prefix, "end_byte": stop,
         "material_ref": window_ref(result["observation_id"], start, stop),
         "byte_range": [start, stop], "window_truncated": True,
-        "continuation": {"observation": result["observation_id"], "byte_range": [stop, end]},
     }
+    partial.pop("continuation", None)
+    partial.pop("next_byte", None)
     if "lines_read" in result:
         first = result["lines_read"][0]
         partial["lines_read"] = [first, first + prefix.count("\n") - int(prefix.endswith("\n"))]
@@ -46,10 +50,6 @@ def segment(result, limit):
     if "continuation" in result:
         partial["after_window"] = result["continuation"]
     if result["material_ref"].startswith("E"):
-        if end - stop > MAX_WINDOW_BYTES:
-            tail = data[len(prefix.encode()):][:MAX_WINDOW_BYTES].decode("utf-8", errors="ignore")
-            partial["continuation"]["byte_range"][1] = stop + len(tail.encode())
-        partial["remaining_ranges"] = [[stop, end]]
         partial["inspect_evidence"] = {"ref": result["material_ref"]}
     return partial
 
@@ -82,6 +82,31 @@ def _delivery_ranges(tx, case_id, actor, event, result):
     if through < end:
         result["delivered_ranges"] = [[start, through]] if through > start else []
         result["remaining_ranges"] = [[through, end]]
+
+
+def historical_page(result, turn, ordinal, offset, limit):
+    """Keep stale bytes separate from live coverage and citation receipts."""
+    start, end = result.get("original_range", result["byte_range"])
+    data = result["text"].encode()
+    limit = min(limit, MAX_WINDOW_BYTES)
+    if not start <= offset < end:
+        return None
+    try:
+        text = data[offset-start:offset-start+limit].decode()
+    except UnicodeDecodeError as error:
+        if error.reason != "unexpected end of data" or not error.start:
+            return None
+        text = data[offset-start:offset-start+error.start].decode()
+    stop = offset + len(text.encode())
+    page = {**result, "text": text, "byte_range": [offset, stop], "original_range": [start,end]}
+    if "lines_read" in result:
+        lines = result.get("original_lines", result["lines_read"])
+        first = lines[0] + data.count(b"\n", 0, offset-start)
+        page["original_lines"] = lines
+        page["lines_read"] = [first, first + text[:-1].count("\n")]
+    if stop < end:
+        page["recall_context"] = {"ref": f"historical:{turn}:{ordinal}:{stop}"}
+    return page
 
 
 def history_hooks(*, authorize, resolve, material, catalog, allow_text):
@@ -164,6 +189,20 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
 
     def interaction(tx, case_id, actor, turn, structure):
         """Only the actor's own public envelope and reauthorized public outcomes."""
+        if match := fullmatch(r"historical:([^:]+):([0-9]+):([0-9]+)", turn):
+            source, ordinal, offset = match.groups()
+            for _, action in tx.actor_events(case_id, actor, kinds=("action",)):
+                if (action["turn"] != source or str(action["ordinal"]) != ordinal
+                        or action["name"] != "inspect_evidence" or action["outcome"] != "EXECUTED"):
+                    continue
+                result = action["result"]
+                if (result.get("status") != "HISTORICAL_ONLY" or not tx.turn(case_id,source)[2]
+                        or not can_replay(tx, case_id, actor, action, structure)):
+                    return []
+                page = historical_page(_project_feedback(action)["result"], source,
+                                       ordinal, int(offset), 1600)
+                return [{"turn":source, **page}] if page else []
+            return []
         if turn == "history":
             directory = {}
             for sequence, entry in tx.actor_events(case_id, actor, kinds=("response", "action")):
@@ -202,7 +241,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                 if not can_replay(tx, case_id, actor, event, structure):
                     row["status"] = "HISTORICAL_SOURCE_UNAVAILABLE"
                 else:
-                    value = _project_feedback(event)
+                    value = _project_feedback(event, historical=True)
                     row.update({k: v for k, v in value.items()
                                 if k not in {"actor", "kind", "call", "result"}})
                     result = value.get("result")
@@ -247,14 +286,16 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
         # A selection closes earlier windows of this actor only. Reads in the same
         # model response have not yet been shown, so they start a new visibility period.
         retained, selected, units = {}, set(), []
+        scp, closed, unavailable = set(), [], []
         for _, batch in history:
             for event in batch:
                 if event["name"] != "record_evidence" or event["outcome"] != "EXECUTED":
                     continue
                 result = event["result"]
                 oid = result["observation_id"]
-                retained = {pin: key for pin, key in retained.items()
-                            if not pin.startswith(f"window:{oid}:")}
+                for pin in tuple(retained):
+                    if pin.startswith(f"window:{oid}:"):
+                        scp.add(retained.pop(pin))
                 selected.update(result["evidence_refs"])
             for event in batch:
                 result = event.get("result")
@@ -263,7 +304,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     retained[result["material_ref"]] = event["turn"], event["ordinal"]
         for pin in state["exits"]:
             retained.pop(pin, None)
-        windows, coverage, origins = [], {}, []
+        windows, coverage, origins, sources = [], {}, [], {}
         for pin, key in retained.items():
             if pin.startswith("window:") and _feedback_current(
                 actions[key], material, tx, case_id, structure, actor, allow_text,
@@ -334,11 +375,16 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         elif evidence in historical:
                             del value["result"]["text"]
                             value["result"]["text_in_history"] = evidence
+                        elif limit := state["segments"].get("historical:" + evidence):
+                            page = historical_page(value["result"], event["turn"], ordinal,
+                                                   result["byte_range"][0], limit)
+                            if page:
+                                value["result"] = page
                         historical.add(evidence)
                     if safe and has_body and retained.get(result["material_ref"]) == key:
                         pin = result["material_ref"]
                         if pin in state["segments"]:
-                            value["result"] = segment(value["result"], state["segments"][pin])
+                            value["result"] = segment(value["result"], state["segments"][pin], sources)
                         if pin.startswith("E") and "partial_for" in value["result"]:
                             locators.add(pin)
                             output_partial.add(pin)
@@ -358,6 +404,10 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         del value["result"]["text"]
                         value["result"].pop("raw_delivery", None)
                         _delivery_ranges(tx, case_id, actor, event, value["result"])
+                        reason = ("SCP" if key in scp else "CONTEXT_LIMIT"
+                                  if result["material_ref"] in state["exits"] else "REPLACED")
+                        closed.append([*key, result["material_ref"], reason,
+                                       value["result"].get("remaining_ranges", [])])
                         if result["material_ref"].startswith("E"):
                             locators.add(result["material_ref"])
                             value["result"]["inspect_evidence"] = {"ref": result["material_ref"]}
@@ -377,6 +427,11 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         unique_text(value["result"], coverage)
                     if safe and key in latest:
                         replayed[key] = call["id"]
+                    if value.get("status") == "HISTORICAL_SOURCE_UNAVAILABLE":
+                        unavailable.append([*key, value["status"]])
+                    if value.get("status") == "HISTORICAL_SOURCE_UNAVAILABLE" and entry["turn"] in state["folded"]:
+                        # Preserve the committed envelope without restoring an unauthorized payload.
+                        value.update(name=event["name"], outcome=event["outcome"])
                 messages.append(tool_result(call["id"], {
                     key: val for key, val in value.items()
                     if key not in {"actor", "kind", "ordinal", "turn"}
@@ -437,6 +492,10 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                  **({"reference_version": ref} if ref else {})}
                 for skill, section, version, ref, _ in visible_bodies
             ]
+        output["_history_status"] = {k:v for k,v in (
+            ("closed", closed), ("unavailable", unavailable)
+        ) if v}
+        output["_segment_sources"] = sources
         output["_origins"] = origins
         output["_selected"] = selected
         output["_units"] = units
@@ -517,7 +576,7 @@ def _project_skill_result(result, call, visible, turn, ordinal):
     return {**projected, "content": body}
 
 
-def _project_feedback(event):
+def _project_feedback(event, *, historical=False):
     if event.get("reused") and event["name"] == "request":
         return {**event, "status": "UNCHANGED"}
     if event["outcome"] == "REJECTED" and not event.get("detail"):
@@ -538,7 +597,7 @@ def _project_feedback(event):
             del value[key]
     if event["name"] == "read_cli" and result.get("raw_delivery") == "ALREADY_VISIBLE":
         value["guidance"] = "No new information. The same observation is already visible. Use its existing text."
-    if event["name"] == "search_observations" and "match_locations" in result:
+    if not historical and event["name"] == "search_observations" and "match_locations" in result:
         observation = result["observation_id"]
         value = {
             "status": result["status"], "observation": observation,

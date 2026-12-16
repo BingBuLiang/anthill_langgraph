@@ -126,6 +126,21 @@ function outcomeView(ctx){
       (e.response?fold('模型实际输出',e.response):'')+(e.tool?fold('工具参数',e.tool):'')+
       fold('事件与 Host 反馈',e.raw)+(e.changes.length?fold('知识变更',e.changes):'')+'</div>').join('')||empty('尚未到达输出或执行事件。'))
 }
+function presentationView(request){
+  const p=request.raw.payload?.presentation
+  if(!p)return ''
+  const checkpoint=past.findLast(e=>e.kind==='context_checkpoint'&&e.step<request.step&&
+    e.raw.state?.checkpoint_ref===p.checkpoint_ref&&e.raw.input_digest===p.input_digest)?.raw
+  return '<h3>本次请求的呈现记录</h3><div class="ctx-numbers">'+
+    metric('原生交互',p.native?.length??'未知')+metric('结构化交互',p.folded.length)+
+    metric('驻留区间',p.resident.length)+metric('未覆盖区间',p.outstanding.length)+'</div>'+
+    (checkpoint?fold('本次整理前后用量',{method:checkpoint.method,tokens:[checkpoint.before_tokens,checkpoint.tokens],
+      bytes:[checkpoint.before_bytes,checkpoint.request_bytes],attempts:checkpoint.attempts}):'')+
+    fold('检查点与交互顺序',{checkpoint:p.checkpoint_ref,boundary:p.boundary,units:p.units,folded:p.folded,compact:p.compact})+
+    fold('正文范围与退出记录',{resident:p.resident,historical:p.historical,closed:p.closed,exits:p.exits,unavailable:p.unavailable,outstanding:p.outstanding})+
+    fold('消息依赖与本次交付费用',{events:p.events,dependencies:p.dependencies,delivery_cost:p.delivery_cost})+
+    empty('记录反映发送时的内容。交付确认和实际用量以对应回执为准。')
+}
 function contextPanel(){
   const ctx=callContext(), request=ctx.request, pane=$('contextPane')
   const chooser='<select aria-label="定位模型请求" id="callPicker"><option value="">选择模型请求</option>'+
@@ -157,9 +172,9 @@ function contextPanel(){
   else if(contextTab==='知识视图')body=knowledgeView(request)
   else if(!data)body='<p class="bad">无法还原实际输入 · '+esc(request.request_gap||'缺少正文')+'</p>'+fold('请求事件',request.raw)+
     empty('不从终态知识或历史输出拼装请求。后续采集可启用 CTBench SDK 归档，按请求摘要关联脱敏正文。')+
-    empty('FP-1、FP-2、FP-3 均缺少可对照的实际窗口。建议同步记录请求 ID、材料版本与范围、授权、驻留前后状态、压力阈值、决策原因和恢复入口。')
+    presentationView(request)
   else if(contextTab==='同角色差分')body=difference(ctx,data)
-  else if(contextTab==='上下文')body=projectionDetails(ctx,data)
+  else if(contextTab==='上下文')body=presentationView(request)+projectionDetails(ctx,data)
   else if(contextTab==='SDK 原文')body=rawView(request,data)
   else body=(request.audit?.compact_matches_wire?'':empty('当前显示脱敏归档。紧凑编码与原始字节摘要不同，字节级原文不可还原。'))+inputView(request,data)
   pane.innerHTML=top+steps+summary+header+'<nav>'+tabs.map(t=>rowButton('context',t,contextTab)).join('')+'</nav>'+
