@@ -1,7 +1,7 @@
 """Single temporary Case projection. Full v2 windowing and view selection are pending."""
 
 from hashlib import sha256
-from json import dumps
+from json import dumps, loads
 
 from anthill.case.records import current_epochs
 from anthill.context.cognition import diagnosis_context, project_knowledge
@@ -22,7 +22,7 @@ from anthill.host.history import (
     source_revision,
 )
 from anthill.reasoning.graph import EpistemicState, resolve_target
-from anthill.topology.versions import topology_version
+from anthill.topology.versions import entity_ref, topology_version
 
 
 def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, project) -> dict:
@@ -134,8 +134,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                 if message.get("hypothesis"):
                     targets.add(message["hypothesis"])
 
-    # Only project the selected objects and edges between them. The query tool
-    # continues to use the whole authorized snapshot.
+    # Focus limits topology details, not the sources of current graph relations.
     focus = {pin for event in events if (msg := event.get("message"))
              for pin in (*msg.get("targets", ()), *msg.get("references", ()))}
     for message in received:
@@ -159,23 +158,23 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             row["id"] in nodes if p.startswith("topology:node:") else
             row["source"] in nodes and row["target"] in nodes
         ))
-    # Authorized Claim sources may supply locators. They never supply raw receipts.
-    source_refs = {edge.source.ref for edge in state.relations
-                   if f"{edge.target.ref}@{edge.target.version}" in focus and edge.source.ref.startswith("E")}
-
-    source_refs.update(pin for pin in focus if pin.startswith("E"))
+    source_refs = {pin for pin in focus if pin.startswith("E")}
+    if role == SCOPING:
+        # Scoping has no graph projection. Keep locators for explicitly shared claims.
+        source_refs.update(
+            edge.source.ref for edge in state.relations
+            if edge.source.ref.startswith("E")
+            and f"{edge.target.ref}@{edge.target.version}" in focus
+        )
     for pin in selected:
         for support in topology_pins[pin]["supports"]:
             source_refs.update(ref for ref in support["sources"] if ref.startswith("E"))
 
     def can_view(pin):
-        if pin.startswith("topology:") and (selected or handoff):
-            return pin in selected
+        # Graph evidence contributes a verified locator, never a raw delivery receipt.
         if pin.startswith("E"):
-            return (pin in delivered or pin in source_refs) and material(tx, case_id, pin) == pin
-        if not verification:
-            return True
-        return pin in targets or pin in delivered or pin.startswith("rel:")
+            return material(tx, case_id, pin) == pin
+        return True
 
     def evidence_index(pin):
         try:
@@ -183,7 +182,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         except (DomainError, KeyError):
             return None
 
-    # A stale assignment never grants access to the replacement version.
+    # A stale assignment stays unavailable even when the current node is shared.
     current = set()
     for pin in targets:
         key = pin.rpartition("@")[0]
@@ -202,6 +201,13 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             "edges": [topology_pins[p] for p in sorted(selected) if p.startswith("topology:edge:")],
         }
         refs.update(selected)
+    elif role == SCOPING:
+        # Bind only displayed IDs to this turn. Overview rows are not detail receipts.
+        visible = {entity_ref(kind, row["id"]) for kind in ("node", "edge")
+                   for row in output["topology"][kind + "s"]}
+        revision["handoff_pins"] = sorted(
+            pin for pin in topology_pins if pin.rpartition("@")[0] in visible
+        )
     if targets - current:
         output["unavailable_targets"] = sorted(targets - current)
     graph = output.get("cognition", {})
@@ -223,6 +229,17 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             span = tx.span(case_id, pin)
             index.append({"version_ref": pin, "observation_id": span.observation_id,
                           "stream": span.stream, "byte_range": [span.start_byte, span.end_byte]})
+    # Only suggest a range already discoverable in this actor's current view.
+    for feedback in output["feedback"]:
+        if feedback.get("reason_code") != "EVIDENCE_NOT_DELIVERED":
+            continue
+        call = history[-1][0]["tool_calls"][feedback["ordinal"]]
+        ref = loads(call["function"]["arguments"])["ref"]
+        locator = next((item for item in index if item["version_ref"] == ref), None)
+        if locator:
+            feedback["read"] = {
+                "observation": locator["observation_id"], "byte_range": locator["byte_range"],
+            }
     output["material_refs"] = sorted(refs)
     return output
 

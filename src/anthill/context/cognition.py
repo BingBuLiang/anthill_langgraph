@@ -1,6 +1,6 @@
 """Pure current-knowledge projection. No delivery, retention or admission decisions."""
 
-from collections import defaultdict, deque
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from functools import cache
 
@@ -32,9 +32,9 @@ def project_knowledge(
     results: Mapping[str, TerminalAction] | None = None,
     targets: Iterable[str] = (),
 ) -> dict:
-    """Project one consistent, currently authorized Case/assignment snapshot.
+    """Project the authorized current Case graph independently of request focus.
 
-    The caller supplies assignment-scoped topology support and disclosure checks
+    The caller supplies authorized topology support and disclosure checks
     (exact object, relation, message and Result pins); no identifier grants access.
     evidence_index must resolve only authorized, current, source-verified indices,
     including epoch and archive checks. None means unavailable, not absent.
@@ -57,8 +57,8 @@ def project_knowledge(
         h = state.hypothesis(ref)
         if h is not None:
             objects[f"{ref}@{h.version}"] = h
-    roots = sorted(set(targets)) if verification else [p for p in sorted(objects) if can_view(p)]
-    if verification and any(pin not in objects or not can_view(pin) for pin in roots):
+    visible = {pin for pin in objects if can_view(pin)}
+    if verification and not visible.issuperset(targets):
         raise ContractViolation("REQUEST_TARGET_UNAVAILABLE")
 
     incoming, evaluations_by_target = defaultdict(list), defaultdict(list)
@@ -68,31 +68,21 @@ def project_knowledge(
         if review["hypothesis"] == target:
             evaluations_by_target[target].append((message, review))
 
-    pending = deque(roots)
     nodes, evidence, relations, judgments, limited = {}, {}, [], [], set()
 
     @cache
     def include(pin: str) -> bool:
-        if pin in structures:
+        if pin in structures or pin in visible:
             return True
-        if not can_view(pin):
-            return False
-        if pin in objects:
-            pending.append(pin)
-            return True
-        if pin.startswith("E"):
+        if pin.startswith("E") and can_view(pin):
             source = evidence_index(pin)
             if source and (index := evidence_metadata(state.case_id, pin, source)):
                 evidence[pin] = index
                 return True
         return False
 
-    # Walk incoming grounds, support AND refutation. Shared premises and cycles
-    # are keyed by exact version, not text. Never follow a premise's other uses.
-    while pending:
-        target = pending.popleft()
-        if target in nodes:
-            continue
+    # Include isolated nodes and all uses of shared premises, once per exact version.
+    for target in sorted(visible):
         obj = objects[target]
         node = obj.model_dump(mode="json")
         if rationale := state.explanation(obj.ref, obj.version):

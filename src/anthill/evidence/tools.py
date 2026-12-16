@@ -27,8 +27,8 @@ Offset = Annotated[int, Field(strict=True, ge=0)]
 
 class SearchObservations(StrictModel):
     """Locate literal text in archived stdout. Each page covers at most one observation. Follow
-    next_cursor for more. Matches locate text for read_observation and cannot serve as
-    citations."""
+    next_cursor for more. Empty matches apply only to this page. Use read_observation
+    for citations."""
 
     observations: tuple[ObservationId, ...] = Field(
         min_length=1,
@@ -184,7 +184,7 @@ def inspect(tx, case_id, actor, args: InspectEvidenceAction, *, material, allow_
         )
         .data
     )
-    verify_slice(span, data)
+    verify_slice(source, raw, span, data)
     budget.commit(key, cost)
     tx.replace_budget(case_id, budget, expected_revision=revision)
     return {
@@ -409,7 +409,12 @@ def search_feedback(page, stamp, oid, ref, start, needle, next_cursor):
             }
             for (match, _), line in zip(page.windows, page.match_lines, strict=True)
         ],
-        "meaning": "Literal locations in the verified capture only, not a citation or absence.",
+        "meaning": (
+            "Literal locations in the verified capture only, not a citation or absence."
+            + (" Capture truncated." if ref.truncated else "")
+            + (" Search incomplete. Pass next_cursor as cursor with the same inputs."
+               if next_cursor else "")
+        ),
     }
 
 
@@ -425,5 +430,9 @@ PERMISSION_GUIDANCE = {
     "ARCHIVE_SOURCE_STALE": "Obtain current authorized evidence before restoring this text.",
     "ARCHIVE_SOURCE_UNAVAILABLE": "Use another authorized observation or obtain current evidence.",
     "ARCHIVE_TEXT_DISABLED": "Raw archive text is unavailable; use authorized structured evidence.",
+    "EVIDENCE_NOT_DELIVERED": (
+        "The evidence text has not been delivered to you. Use read_observation with the "
+        "read arguments in feedback if available, or select an authorized observation."
+    ),
     "EVIDENCE_UNAVAILABLE": "Use a current evidence reference available to you.",
 }

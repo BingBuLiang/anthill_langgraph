@@ -1,6 +1,8 @@
 """A repeated archive restore is not another physical read or a new principal."""
 
 
+import sqlite3
+
 import pytest
 from test_p2_material_visibility import MARKER, READ, READ_POLICY, Replay
 from test_runtime_evaluation import CASE, diagnose
@@ -181,16 +183,17 @@ async def test_restore_denial_does_not_publish_or_charge_raw_bytes(tmp_path, mon
             with store.transaction() as tx:
                 assert not tx.spans(CASE)
                 [row] = tx.observations(CASE)
-                oid = row.observation_id
                 raw = row.raw_output_refs[0]
                 if failure == "invalidated":
                     tx.record(CASE, kind="runtime_epochs",config_epoch="withdrawn",state_epoch="changed")
                 else:
-                    tx.retain_span(CASE, EvidenceSpan(
-                        span_id="E2", observation_id=oid,
-                        stream="stdout", start_byte=0, end_byte=20, blob_digest=raw.digest,
-                        slice_digest="f" * 64,
-                    ))
+                    data = tx.raw_outputs(CASE).read_range(raw.digest, raw.captured_bytes, 0, 20).data
+                    tx.retain_span(CASE, EvidenceSpan.from_capture("E2", row, raw, 0, data))
+            if failure != "invalidated":
+                # Simulate corruption after insertion. The writer rejects forged digests.
+                with sqlite3.connect(store.path) as db:
+                    db.execute("UPDATE evidence_spans SET payload=json_set(payload,'$.slice_digest',?) "
+                               "WHERE case_id=? AND span_id='E2'", ("f" * 64, CASE))
             return [restore(store, (0, 20))]
         [feedback] = ctx["projection"]["feedback"]
         if len(calls) == 3:

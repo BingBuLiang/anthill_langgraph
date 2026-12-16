@@ -11,7 +11,7 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.result import FaultLocation
 from anthill.evidence.capture import configuration_capture_complete
 from anthill.evidence.coverage import complete_configuration_coverage
-from anthill.evidence.observations import ObservationStatus, RawOutputRef
+from anthill.evidence.observations import ObservationStatus, RawOutputRef, VersionAnchor
 from anthill.evidence.pool import EvidenceSpan
 from anthill.evidence.observations import ContextEpochs
 from anthill.host.executor import runtime_hooks
@@ -103,7 +103,7 @@ def test_capture_framing_only(data, terminator, complete):
 
 @pytest.mark.parametrize("defect", [
     None, "stale", "unknown", "truncated", "unavailable", "failure", "gap", "different-capture",
-    "different-digest", "restricted-view",
+    "different-version", "different-digest", "restricted-view",
 ])
 def test_complete_range_verifies_a_single_observation_and_never_reads_an_ineligible_source(defect):
     data = b"vlan 10\nend\n"
@@ -117,6 +117,7 @@ def test_complete_range_verifies_a_single_observation_and_never_reads_an_ineligi
         truncated=defect == "truncated",
     )
     source = SimpleNamespace(
+        device="CE", version=VersionAnchor(config_epoch="now", observed_at="2026-01-01T00:00:00Z"),
         observation_id="O1", request=request, matches_request=lambda req: req is request,
         operation="READ_CLI", payload={
             "executed_command":request.command, "source":"CTBENCH_STATIC_REPLAY",
@@ -128,7 +129,13 @@ def test_complete_range_verifies_a_single_observation_and_never_reads_an_ineligi
         raw_output_refs=(raw,),
     )
     def span(start, stop, oid, blob):
+        version = source.version
+        if start and defect == "different-version":
+            version = version.model_copy(update={"state_epoch": "another"})
         return EvidenceSpan(
+            device=source.device, command=request.command, origin="EXPLICIT_CONFIG",
+            captured_bytes=len(data), capture_complete=raw.capture_complete, truncated=raw.truncated,
+            coverage={"domain": "fixture"}, version=version, initiator=None, executor=None,
             span_id=f"E{start+1}", observation_id=oid, stream="stdout", start_byte=start,
             end_byte=stop, blob_digest=blob, slice_digest=sha256(data[start:stop]).hexdigest(),
 

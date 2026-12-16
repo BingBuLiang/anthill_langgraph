@@ -294,7 +294,9 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             terminate(tx, case_id, actor, "POLICY_DENIED")
             return
         try:
-            reserve(tx, case_id, turn, limits["token_bound"], handoff=bool(handoff))
+            context["remaining_budget"] = reserve(
+                tx, case_id, turn, limits["token_bound"], handoff=bool(handoff),
+            )
         except BudgetExceeded:
             reason = "COST_BOUND_UNAVAILABLE" if not limits["token_bound"] else "BUDGET_EXHAUSTED"
             if handoff:
@@ -358,6 +360,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
 
     message = tokens = finish = None
     dispatched = True
+    reservation = turn
     confirmed = materials = ()
     error = None
     try:
@@ -371,12 +374,25 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             try:
                 reply = await invoke(definition, context, menu, limits["token_bound"])
             except ModelCallFailed as exc:
-                if exc.stage != "BEFORE_DISPATCH" or exc.code != "LLM_INPUT_LIMIT":
+                if exc.code != "LLM_INPUT_LIMIT" or exc.stage not in (
+                    "BEFORE_DISPATCH", "PROVIDER_REJECTED",
+                ):
                     raise
                 with store.transaction(write=False) as tx:
                     folded = fold_for_capacity(tx, case_id, actor, context, project)
                 if folded is None:
                     raise
+                if exc.stage == "PROVIDER_REJECTED":
+                    # The rejected request went over the wire. Its usage is unknown.
+                    retry_key = f"{turn}:capacity"
+                    with store.transaction() as tx:
+                        folded["remaining_budget"] = reserve(
+                            tx, case_id, retry_key, limits["token_bound"], handoff=bool(handoff),
+                        )
+                        settle(tx, case_id, turn, None)
+                        tx.record(case_id, kind="retry", actor=actor, turn=turn,
+                                  reason_code="LLM_INPUT_LIMIT", reservation=retry_key)
+                    reservation = retry_key
                 context = folded
                 reply = await invoke(definition, context, menu, limits["token_bound"])
             message, finish, tokens, confirmed, materials = reply
@@ -386,9 +402,12 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         error = "CANCELLED"
     except TimeoutError:
         error = "TIMEOUT"
+    except BudgetExceeded:
+        error = "BUDGET_EXHAUSTED"
     except ModelCallFailed as exc:
         dispatched = exc.stage != "BEFORE_DISPATCH"
-        error = exc.code if not dispatched else "INVALID_MODEL_OUTPUT"
+        error = (exc.code if not dispatched or exc.stage == "PROVIDER_REJECTED"
+                 else "INVALID_MODEL_OUTPUT")
     except Exception:
         error = "PROVIDER_ERROR"
 
@@ -401,7 +420,8 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             tokens = None
             terminate(tx, case_id, owner, "COST_BOUND_EXCEEDED")
         voluntary = initial and not error and not handoff and _voluntary_handoff(calls)
-        settle(tx, case_id, turn, tokens, dispatched=dispatched, handoff=bool(handoff) or voluntary)
+        settle(tx, case_id, reservation, tokens, dispatched=dispatched,
+               handoff=bool(handoff) or voluntary)
         instances = tx.instances(case_id)
         if instances[owner]["status"] == "DONE" or instances[actor]["status"] == "DONE":
             tx.record(case_id, kind="late_return", turn=turn, actor=actor)

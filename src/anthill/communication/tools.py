@@ -8,7 +8,7 @@ from anthill.communication.messages import COMMUNICATION_ACTIONS
 from anthill.contracts.base import ProposalText, StrictModel
 from anthill.contracts.errors import ContractViolation
 from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivered_messages
-from anthill.host.policy import message_pins
+from anthill.host.policy import handoff_pins, message_pins
 
 
 class Cancel(StrictModel):
@@ -20,6 +20,38 @@ class Cancel(StrictModel):
 
 MESSAGE_TOOLS = {**COMMUNICATION_ACTIONS, "cancel_request": Cancel}
 _RECIPIENTS = {"GDA": GENERAL, "HVA": VERIFIER, "Scoping": SCOPING}
+
+
+_HVA_FIELDS = (
+    "Provide coverage, verdict and reason for the requested version. Cite distinct current "
+    "delivered grounded Claims in references unless the verdict is UNDETERMINED."
+)
+_REPLY = ("request_id", "Use an open REQUEST delivered to you for reply.")
+_REPORT_ERRORS = {
+    "COVERAGE_REQUIRED": ("coverage", _HVA_FIELDS),
+    "VERDICT_REQUIRED": ("verdict", _HVA_FIELDS),
+    "REASON_REQUIRED": ("reason", _HVA_FIELDS),
+    "REPORT_EVIDENCE_DENIED": ("references", _HVA_FIELDS),
+    "REPORT_TARGET_MISMATCH": (
+        "request_id", "Reply only to a REQUEST for the current delivered hypothesis version."
+    ),
+    "REQUEST_CLOSED": _REPLY,
+    "REQUEST_NOT_DELIVERED": _REPLY,
+    "REPORT_REQUIRES_FORMAL_REQUEST": _REPLY,
+    "REPORT_REQUEST_NOT_DELIVERED": _REPLY,
+    "POLICY_DENIED": _REPLY,
+    "UNEXPECTED_COVERAGE": ("coverage", "Omit coverage and verdict for Scoping."),
+    "UNEXPECTED_VERDICT": ("verdict", "Omit coverage and verdict for Scoping."),
+    "REPORT_CONTENT_REQUIRED": ("reason", "Provide a reason or topology references for Scoping."),
+    "REFERENCE_DENIED": ("references", "Use current delivered references authorized for sharing."),
+    "AMBIGUOUS_REFERENCE": ("references", "Use an exact delivered topology version."),
+}
+
+
+def report_rejection(feedback):
+    if issue := _REPORT_ERRORS.get(feedback["reason_code"]):
+        field, guidance = issue
+        feedback["detail"] = [{"field_path": field, "next_step": guidance}]
 
 
 def close_request(tx, case_id, actor, request, recipient, *, outcome, **detail):
@@ -105,6 +137,12 @@ def _reuse(tx, case_id, actor, target, payload, relations):
             }
 
 
+class HandoffReferencesDenied(ContractViolation):
+    def __init__(self, detail):
+        super().__init__("REFERENCE_DENIED")
+        self.detail = detail
+
+
 def send(
     tx, case_id, actor, name, args, roles, authorize, resolve, validate_report, *, forced=False
 ):
@@ -145,6 +183,8 @@ def send(
         )
         return {"request_id": rid}
 
+    scoping_handoff = actor == SCOPING and name == "handoff"
+    excluded = []
     if name == "request":
         payload = _request(tx, case_id, actor, target, args, resolve)
     elif name == "report":
@@ -155,23 +195,22 @@ def send(
             raise ContractViolation("HANDOFF_REFERENCES_REQUIRED")
         if name == "inform" and not refs and not args.get("note"):
             raise ContractViolation("INFORM_CONTENT_REQUIRED")
-        payload = {
-            "references": message_pins(
-                tx,
-                case_id,
-                actor,
-                refs,
-                resolve,
-                kind="topology" if actor == SCOPING and name == "handoff" else None,
-            )
-        }
+        if scoping_handoff:
+            selected, excluded = handoff_pins(tx, case_id, actor, target, refs, authorize)
+            if not selected and not forced:
+                raise HandoffReferencesDenied(excluded)
+            payload = {"references": selected}
+        else:
+            payload = {"references": message_pins(tx, case_id, actor, refs, resolve)}
         if args.get("note"):
             payload["note"] = args["note"]
 
     pins = [*payload.get("references", ()), *payload.get("targets", ())]
     if payload.get("hypothesis") and name == "request":
         pins.append(payload["hypothesis"])
-    if not all(authorize(tx, case_id, actor, "disclose", (target, pin)) for pin in pins):
+    if not scoping_handoff and not all(
+        authorize(tx, case_id, actor, "disclose", (target, pin)) for pin in pins
+    ):
         raise ValueError("REFERENCE_DENIED")
     if row is None:
         tx.add_instance(case_id, target, fingerprint=roles.get(target).configuration_fingerprint)
@@ -201,4 +240,4 @@ def send(
             "reused": False,
             "delivery_status": "PENDING",
         }
-    return {"message_id": mid}
+    return {"message_id": mid, **({"detail": excluded} if excluded else {})}

@@ -5,14 +5,14 @@ const badge=a=>'<span class="tag '+esc(a)+'">'+esc(a)+'</span>'
 const jump=i=>'<button class="jump" data-step="'+i+'">#'+i+'</button>'
 const empty=s=>'<p class="muted">'+s+'</p>'
 const pretty=x=>x===undefined?'未记录':typeof x==='string'?x:JSON.stringify(x,null,2)
-const fold=(title,x)=>`<details><summary>${esc(title)}</summary><div class="row"><input type="search" placeholder="搜索文本"><small></small><button data-copy>复制</button></div><pre>${esc(pretty(x))}</pre></details>`
+const fold=(title,x,open=false)=>`<details${open?' open':''}><summary>${esc(title)}</summary><div class="row"><input type="search" placeholder="搜索文本"><small></small><button data-copy>复制</button></div><pre><span>${esc(pretty(x)).replaceAll('\r','&#13;')}</span></pre></details>`
 const keyButton=(c,title=label(c))=>`<button class="${c.step===n?c.op:''}" data-key="${esc(c.key)}">${esc(title)}</button>`
 const refButton=k=>state.has(k)?keyButton(state.get(k)):esc(short(k))
 const group=g=>[...state.values()].filter(c=>c.group===g&&(c.op!=='remove'||c.step===n))
 const historyOf=k=>changes.filter(c=>c.key===k)
-const names={node:'节点',edge:'边',obs:'观测',ev:'证据',claim:'命题',hyp:'假设',eval:'评价',rel:'论证关系',span:'交付窗口'}
+const names={node:'节点',edge:'边',obs:'观测',claim:'命题',hyp:'假设',eval:'评价',rel:'论证关系',span:'证据片段'}
 const tabs=['topology pool','观测回显','Evidence Pool','E-C-H graph','agent 通信','RCA']
-let n,cur,past,state,changes,selected=0,timer,filtered
+let n,cur,past,state,evidence,changes,selected=0,timer,filtered
 const title=e=>D.runtime?(e.read?.join(' · ')||e.tool?.name||e.message?.[0]||e.raw.name||e.kind):e.raw.payload.action_kind&&e.kind==='verification_action_result'?e.raw.payload.action_kind+' · '+e.result:e.read?.join(' · ')||e.tool?.name||e.message?.[0]||e.failure||
   (e.kind==='llm_finished'?'模型返回 · '+(e.attempts?.map(t=>t.name).join(' / ')||e.result):
   e.kind==='llm_started'?'模型请求 '+e.call:e.kind==='cognition_committed'?'认识提交 · '+e.raw.payload.revision:
@@ -25,9 +25,13 @@ function modal(html){
 }
 function inspect(k){
   const c=state.get(k), v=c.value
+  if(c.group==='span')return modal(evidenceCard(evidence.get(k),true))
   const versions=historyOf(k)
   const refs=group('span').filter(a=>a.value.observation_id===(v.observation_id||k))
-  const related=[...group('rel'),...group('eval')].filter(a=>[k,...refs.map(s=>s.key)].some(id=>JSON.stringify(a.value).includes(id)))
+  const ids=new Set([k,...refs.map(s=>s.key)])
+  const related=[...group('rel'),...group('eval')].filter(a=>a.group==='rel'?
+    ids.has(a.value.source.ref)||ids.has(a.value.target.ref):
+    ids.has(a.value.subject.ref)||a.value.basis.some(b=>ids.has(b.ref)))
   let html='<h2>'+names[c.group]+' · '+esc(label(c))+'</h2><code>'+esc(k)+'</code>'
   if(c.group==='hyp'){
     html+=verification()+fold('原始故障',D.question)
@@ -48,20 +52,66 @@ function inspect(k){
   if(v.streams)html+=fold('原始 stdout',v.streams.stdout)
   modal(html)
 }
-function stores(g){
-  const cards=group(g).map(c=>{
-    const id=c.value.observation_id, obs=state.get(id).value
-    const spans=group('span').filter(s=>s.value.observation_id===id)
-    const access=past.filter(e=>/access|delivered|reused|action|read_context/.test(e.kind)&&JSON.stringify(e.raw).includes(id))
-    const linked=[...group('rel'),...group('eval')].filter(a=>spans.some(s=>JSON.stringify(a.value).includes(s.key)))
+function observations(){
+  const cards=group('obs').map(c=>{
+    const obs=c.value
+    const spans=group('span').filter(s=>s.value.observation_id===c.key)
+    const access=past.filter(e=>/access|delivered|reused|action|read_context/.test(e.kind)&&
+      JSON.stringify(e.raw).includes(JSON.stringify(c.key)))
     return `<div class="card">${jump(c.step)} ${badge(c.agent)} ${keyButton(c)}
-      <p><b>${esc(obs.device)}</b> · ${esc(obs.payload.executed_command)}</p><code>${esc(c.key)}</code>
-      ${g==='obs'?'<h3>访问、交付与结果引用</h3>'+access.map(e=>jump(e.step)).join(''):
-      '<p>定位 '+refButton(id)+'</p>'+fold('正式证据记录',c.value)+linked.map(a=>refButton(a.value.subject?.ref||a.value.target.ref)).join('')}
-      <div>${spans.map(s=>keyButton(s,'字节 ['+s.value.start+', '+s.value.end+')')).join('')}</div>
+      <p><b>${esc(obs.device)}</b> · ${esc(obs.payload.executed_command)} · ${esc(obs.payload.cli_status||obs.status)}</p>
+      <h3>访问、交付与结果引用</h3>${access.map(e=>jump(e.step)).join('')}
+      <div>${spans.map(s=>keyButton(s,s.key+' · 字节 ['+s.value.start+', '+s.value.end+')')).join('')||empty('暂无证据片段')}</div>
       ${fold('原始 stdout',obs.streams.stdout)}</div>`
   })
-  return empty(g==='ev'?'仅列出 evidence 表中有读取事件关联的记录。交付窗口按字节定位，单独计数。':'访问步骤包含恢复、交付和复用等明确引用该 ID 的记录。')+(cards.join('')||empty('尚无记录'))
+  return empty('访问步骤包含明确引用该观测 ID 的事件。')+(cards.join('')||empty('尚无记录'))
+}
+// Only confirmed raw receipts and committed graph edges count at the selected step.
+function evidenceAt(events,spans,relations){
+  const rows=new Map(spans.map(c=>[c.key,{c,agents:new Map(),links:[]}]))
+  for(const e of events){
+    const refs=e.kind==='material_delivered'?e.raw.raw_spans:
+      e.kind==='evidence_window_delivered'?[e.raw.payload.evidence_ref]:[]
+    for(const ref of refs||[]){
+      const row=rows.get(ref)
+      if(row&&row.c.step<=e.step&&!row.agents.has(e.agent))row.agents.set(e.agent,e.step)
+    }
+  }
+  for(const link of relations){
+    const refs=link.group==='rel'?[link.value.source]:link.value.basis
+    for(const {ref} of refs)rows.get(ref)?.links.push(link)
+  }
+  return rows
+}
+function evidenceCard({c,agents,links},detail=false){
+  const v=c.value, obs=state.get(v.observation_id).value
+  const raw=v.version?v:obs.raw_output_refs.find(r=>r.stream===v.stream)
+  const size=raw?.captured_bytes
+  const integrity=raw?.truncated||obs.truncated?'已截断':raw?.capture_complete?'完整':raw?.capture_complete===false?'不完整':'完整性未知'
+  const coverage=v.start===0&&v.end===size?'全部归档字节':'部分归档字节'
+  const deliveries=[...agents].map(([agent,step])=>badge(agent)+jump(step)).join(' ')
+  const citations=links.map(a=>{
+    const target=a.value.target||a.value.subject
+    return jump(a.step)+keyButton(a,a.value.relation||'评价依据')+' → '+refButton(target.ref)+' '+esc(target.version?'v'+target.version:'')
+  })
+  return `<div class="card" data-span="${esc(c.key)}">
+    <div class="row">${detail?esc(c.key):keyButton(c)} ${refButton(v.observation_id)} <b>${esc(v.device??obs.device)}</b> <code>${esc(v.command??obs.payload.executed_command??obs.request?.command)}</code></div>
+    <p>采集 ${esc(v.version?.observed_at||obs.collected_at||'时间未知')} · ${D.runtime?'首次注册':'首次记录'} ${jump(c.step)}</p>
+    <p>${esc(v.stream)} · ${integrity} · ${size??'未知'} 字节<br>
+    <code>[${v.start}, ${v.end})</code> · ${v.end-v.start} 字节 · ${coverage}</p>
+    ${v.version?`<p>来源 ${esc(v.origin)} · 采集完整 ${v.capture_complete??'未知'} · 截断 ${v.truncated}<br>
+    覆盖域 ${esc(v.coverage.domain)} · ${esc(v.coverage.completeness)} · ${esc(v.coverage.negative_proof)}<br>
+    发起 ${esc(v.initiator??'未知')} · 执行 ${esc(v.executor??'未知')} · 任务 ${esc(v.task_ref??'未记录')}</p>`:''}
+    <div class="row">确认交付 ${deliveries||'暂无回执'}</div>
+    <div>图引用 ${citations.join('<br>')||'暂无引用'}</div>
+    ${v.text===undefined?'<p class="bad">原文缺失或校验失败</p>':fold('片段原文',v.text,detail)}
+    ${v.version?fold('采集版本',v.version):''}
+  </div>`
+}
+function evidencePool(){
+  if(!evidence.size)return empty('截至第 '+n+' 步，尚无证据片段。')
+  return empty('截至第 '+n+' 步，按证据 ID 去重。交付显示各角色首次确认的步骤，图引用显示已提交的关系及目标版本。')+
+    [...evidence.values()].map(row=>evidenceCard(row)).join('')
 }
 function verification(){
   if(D.runtime)return past.filter(e=>e.mail?.primitive==='REPORT').map(mailCard).join('')
@@ -89,7 +139,7 @@ function rca(){
 }
 function panel(){
   $('tabs').innerHTML=tabs.map((s,i)=>'<button data-tab="'+i+'" class="'+(i===selected?'active':'')+'">'+s+'</button>').join('')
-  $('view').innerHTML=((selected===0||selected===3)&&cur.call?'<p><button data-compare="'+(selected===0?'topology':'cognition')+'">比较决策前 Global / Agent / Diff ↗</button></p>':'')+[topo,()=>stores('obs'),()=>stores('ev'),cognition,sequence,rca][selected]()
+  $('view').innerHTML=((selected===0||selected===3)&&cur.call?'<p><button data-compare="'+(selected===0?'topology':'cognition')+'">比较决策前 Global / Agent / Diff ↗</button></p>':'')+[topo,observations,evidencePool,cognition,sequence,rca][selected]()
 }
 function delta(e){
   const counts={}
@@ -107,7 +157,7 @@ function inspector(){
   const last=cur.call&&E.findLast(e=>e.call===cur.call)
   const context=past.find(e=>e.kind==='scoping_result')
   const serialized=JSON.stringify(p)
-  const referenced=group('obs').filter(c=>serialized.includes(c.key))
+  const referenced=group('obs').filter(c=>serialized.includes(JSON.stringify(c.key)))
   const changesHere=cur.changes.map(c=>keyButton(c)).join('')
   const actions=round.filter(e=>e.tool||e.read||e.failure||e.message||e.changes.length||/turn|tool_result|action_result/.test(e.kind))
   return `<small>事件 #${n} · ${esc(cur.time?cur.time.slice(11,23)+" UTC":"未记录时间")}</small>
@@ -117,7 +167,7 @@ function inspector(){
     ${cur.read&&state.has(p.observation_id||p.result?.observation_id)?fold('原始回显',state.get(p.observation_id||p.result?.observation_id).value.streams.stdout):''}
     ${referenced.map(c=>keyButton(c,c.value.device+' · '+c.value.payload.executed_command)).join('')}
     <h3>本步变更</h3><p>${delta(cur)}</p>
-    ${cur.changes.some(c=>c.group==='ev')?'':empty('Evidence Pool 无变化')}
+    ${cur.kind==='material_delivered'?(cur.raw.raw_spans||[]).filter(k=>evidence.get(k)?.agents.get(cur.agent)===n).map(k=>keyButton(state.get(k),'首次交付 '+cur.agent+' · '+k)).join(''):''}
     ${changesHere?'<details><summary>变更对象</summary>'+changesHere+'</details>':''}
     ${cur.mail?mailCard(cur):cur.receipts?.length?cur.receipts.map(i=>mailCard(E[i-1])).join(''):cur.message?fold('通信内容',p):''}
     <h3>任务与模型</h3>${fold('任务原文',goal||D.question)}
@@ -129,7 +179,7 @@ function inspector(){
 }
 function matches(e){
   if($('agent').value&&$('agent').value!==e.agent)return false
-  const model=['llm_started','provider_request'].includes(e.kind), tool=!!e.tool, knowledge=e.changes.some(c=>c.group!=='span')
+  const model=['llm_started','provider_request'].includes(e.kind), tool=!!e.tool, knowledge=e.changes.length||e.raw.raw_spans?.length
   return [model||['llm_finished','response','finished','stopped','result_proposed'].includes(e.kind)||e.receipts?.length||tool||knowledge||e.message||e.failure||e.submission||e.kind==='diagnosis_stopped',
     true,model||['llm_finished','response','provider_response'].includes(e.kind),tool,e.read,e.message||e.receipts?.length,e.changes.length,e.failure][$('filter').selectedIndex]
 }
@@ -138,6 +188,13 @@ function show(step){
   cur=E[n-1];past=E.slice(0,n)
   changes=past.flatMap(e=>e.changes.map(c=>({...c,step:e.step,agent:e.agent})))
   state=new Map(changes.map(c=>[c.key,c]))
+  evidence=evidenceAt(past,group('span'),[...group('rel'),...group('eval')])
+  const rows=[...evidence.values()]
+  const metrics=[
+    ['节点',group('node').length,0],['边',group('edge').length,0],['观测',group('obs').length,1],
+    [D.runtime?'已持久化片段':'交付窗口',rows.length,2],['已确认交付',rows.filter(r=>r.agents.size).length,2],
+    ['图已引用',rows.filter(r=>r.links.length).length,2],['命题',group('claim').length,3],['假设',group('hyp').length,3]
+  ]
   $('step').value=$('seek').value=n
   filtered=E.filter(matches)
   $('list').innerHTML=(filtered.length?'':empty('没有匹配事件，保留当前步骤'))+E.filter(e=>e.step===n||matches(e)).map(e=>
@@ -146,7 +203,7 @@ function show(step){
   $('prev').disabled=!filtered.some(e=>e.step<n)
   $('next').disabled=!filtered.some(e=>e.step>n)
   $('summary').innerHTML=badge(cur.agent)+' '+(cur.call?'本角色第 '+cur.turn+' 轮 · 全局调用 '+cur.call:'')+'　'+esc(cur.kind)+
-    '<div class="metrics">'+['node','edge','obs','ev','claim','hyp'].map((g,i)=>'<button data-tab="'+[0,0,1,2,3,3][i]+'">'+names[g]+'<b>'+group(g).length+'</b></button>').join('')+'</div>'
+    '<div class="metrics">'+metrics.map(([name,count,tab])=>'<button data-tab="'+tab+'">'+name+'<b>'+count+'</b></button>').join('')+'</div>'
   if(!$('contextPane').hidden){contextPanel();$('contextPane').scrollTop=0;return}
   panel()
   $('inspector').innerHTML=inspector()

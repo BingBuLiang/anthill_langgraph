@@ -204,7 +204,7 @@ function choiceEvidence(ctx){
   const data=profile(ctx.request), reply=ctx.events.find(e=>e.response)
   if(!data||!reply?.attempts?.length)return ''
   function collect(value,key,items){
-    if(typeof value==='string'&&(/^(?:obs|ev|span|claim|hyp|rel|topology|result|m|r):/.test(value)||['device','command','skill_id'].includes(key)))items.add(value)
+    if(typeof value==='string'&&(/^(?:[OE][1-9]\d*$|(?:obs|span|claim|hyp|rel|topology|result|m|r):)/.test(value)||['device','command','skill_id'].includes(key)))items.add(value)
     else if(value&&typeof value==='object')for(const [k,v] of Object.entries(value))collect(v,k,items)
   }
   return '<h3>工具选择与请求内可核对的引用</h3>'+reply.attempts.map(t=>{

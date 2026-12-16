@@ -11,6 +11,8 @@ from anthill.evidence.coverage import range_gaps
     "defect",
     [
         {"start_byte": -1},
+        {"captured_bytes": 9},
+        {"truncated": True},
         {"end_byte": 1},
         {"end_byte": 0},
         {"blob_digest": "md5:abc"},
@@ -22,6 +24,10 @@ from anthill.evidence.coverage import range_gaps
 )
 def test_invalid_anchor(defect):
     fields = dict(
+        device="fixture", command="display", origin="UNKNOWN",
+        captured_bytes=10, capture_complete=True, truncated=False,
+        coverage={"domain": "fixture"}, version={"observed_at": "2026-01-01T00:00:00Z"},
+        initiator=None, executor=None,
         span_id="E1",
         observation_id="O1",
         stream="stdout",
@@ -30,6 +36,7 @@ def test_invalid_anchor(defect):
         blob_digest="0" * 64,
         slice_digest="f" * 64,
     )
+    EvidenceSpan(**fields)
     with pytest.raises(ValidationError):
         EvidenceSpan(**(fields | defect))
 

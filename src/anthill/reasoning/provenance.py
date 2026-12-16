@@ -119,11 +119,14 @@ def bind_decision_basis(
 
 
 def result_hypothesis(
-    ref, path, *, state, bind_version, require_fault_targets, structure_version, structures,
+    ref, path, *, state, visible, bind_version, require_fault_targets,
+    structure_version, structures,
 ):
+    if not ref.startswith("hyp:"):
+        raise ReferenceIssue("HYPOTHESIS", "WRONG_TYPE", path, ref)
     row = state.hypothesis(canonical_ref(ref))
-    if row is None:
-        raise ReferenceIssue("HYPOTHESIS", "NOT_FOUND" if ref.startswith("hyp:") else "WRONG_TYPE", path, ref)
+    if row is None or row.ref not in visible:
+        raise ReferenceIssue("HYPOTHESIS", "NOT_FOUND", path, ref)
     bind_version(ref, path, row.version, "HYPOTHESIS")
     require_fault_targets(row.fault_targets)
     for dependency in structural_dependencies(state, BoundRef(ref=row.ref, version=row.version)):

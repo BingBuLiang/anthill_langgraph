@@ -7,9 +7,33 @@ function label(c){
   if(v.relation)return v.relation+' → '+short(v.target.ref)
   return short(c.key)
 }
+function deviceLinks(){
+  const devices=new Map(group('node').filter(c=>c.value.type==='device'&&!c.value.retracted)
+    .map(c=>[c.value.id,c]))
+  const links=new Map()
+  for(const edge of group('edge')){
+    const {source,target,relation,retracted}=edge.value
+    if(retracted||relation!=='connected_to'||!devices.has(source)||!devices.has(target))continue
+    if(!links.has(source))links.set(source,new Map())
+    const neighbors=links.get(source)
+    if(!neighbors.has(target))neighbors.set(target,[])
+    neighbors.get(target).push(edge)
+  }
+  if(!links.size)return ''
+  const device=id=>keyButton(devices.get(id),id)
+  return '<h3>设备连线</h3>'+[...links].map(([source,neighbors])=>
+    '<div class="device-links">'+device(source)+'<div>'+[...neighbors].map(([target,edges])=>
+      '<div class="device-pair"><div>'+edges.map(c=>{
+        const {local_interface,neighbor_interface,aggregate}=c.value.properties||{}
+        return '<div class="cable">'+keyButton(c,[c.value.id,aggregate].filter(Boolean).join(' · '))+
+          '<small>'+esc(local_interface)+'</small><small>'+esc(neighbor_interface)+'</small></div>'
+      }).join('')+'</div>'+device(target)+'</div>'
+    ).join('')+'</div></div>'
+  ).join('')+'<h3>拓扑记录</h3>'
+}
 function topo(){
   const rows=[...group('node'),...group('edge')]
-  return rows.map(c=>'<div>'+jump(c.step)+keyButton(c)+' '+esc(c.value.type||c.value.relation_type||'')+'</div>').join('')||empty('尚无拓扑写入')
+  return (D.runtime?deviceLinks():'')+rows.map(c=>'<div>'+jump(c.step)+keyButton(c)+' '+esc(c.value.type||c.value.relation_type||'')+'</div>').join('')||empty('尚无拓扑写入')
 }
 function cognition(){
   const rel=group('rel'), hyp=group('hyp'), claims=group('claim')

@@ -13,12 +13,17 @@ from anthill.reasoning.records import Ref, RelationKind, Text
 
 _BASIS = "Delivered evidence, spans or grounded claims. Topology is neutral only."
 _DEVICES = "Allowed fault devices only. Describe interfaces in the mechanism."
+_HYPOTHESIS_REF = (
+    "Use a current delivered hypothesis reference returned by record_hypotheses or "
+    "revise_hypothesis. Do not construct a reference from a mechanism description."
+)
+_TARGET = "Claim, local:name or in-scope hypothesis. " + _HYPOTHESIS_REF
 _MAX_RELATIONS = 16
 FaultTargets = Annotated[tuple[Ref, ...], Field(max_length=10)]
 
 
 class Direction(StrictModel):
-    target: Ref = Field(description="Claim, local:name or in-scope hypothesis reference.")
+    target: Ref = Field(description=_TARGET)
     reason: Text = Field(description="Explain how this finding bears on the target.")
 
 
@@ -52,7 +57,7 @@ class ClaimProposal(StrictModel):
 
 class RelationProposal(StrictModel):
     source: Ref = Field(description=_BASIS)
-    target: Ref = Field(description="A claim, local:name or in-scope hypothesis.")
+    target: Ref = Field(description=_TARGET)
     relation: RelationKind = Field(description="How the source bears on the target.")
     reason: Text | None = Field(default=None, description="Required for SUPPORTS and REFUTES.")
 
@@ -126,7 +131,7 @@ class ReviseHypothesis(StrictModel):
     of the investigation. Omit unchanged fields. Use the returned version for subsequent
     references."""
 
-    ref: Ref = Field(pattern=r"^hyp:", description="Current hypothesis to edit.")
+    ref: Ref = Field(pattern=r"^hyp:", description=_HYPOTHESIS_REF)
     mechanism: Text | SkipJsonSchema[None] = Field(
         None, description="How the candidate fault could produce the symptoms.",
     )

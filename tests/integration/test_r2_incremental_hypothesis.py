@@ -16,6 +16,7 @@ from test_runtime_evaluation import (
 
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.evidence.pool import EvidenceSpan
+from anthill.network.reads import ReadRequest
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.policy import HostPolicy
 from anthill.entrypoints.application import recover_diagnosis_trace
@@ -171,6 +172,9 @@ async def test_invalid_candidate_target_or_source_does_not_commit(tmp_path, monk
                 ObservationRecord(
                     case_id=foreign_case,
                     observation_id="O99",
+                    request=ReadRequest(case_id=foreign_case, request_id="fixture",
+                                        device="EXAMPLE", command="display vrrp"),
+                    payload={"executed_command": "display vrrp"},
                     request_id="fixture",
                     device="EXAMPLE",
                     operation="READ_CLI",
@@ -187,18 +191,10 @@ async def test_invalid_candidate_target_or_source_does_not_commit(tmp_path, monk
                     ),
                 )
             )
-            tx.retain_span(
-                foreign_case,
-                EvidenceSpan(
-                    span_id="E99",
-                    observation_id="O99",
-                    stream="stdout",
-                    start_byte=0,
-                    end_byte=len(payload),
-                    blob_digest=digest,
-                    slice_digest=digest,
-                ),
-            )
+            row = tx.observation(foreign_case, "O99")
+            tx.retain_span(foreign_case, EvidenceSpan.from_capture(
+                "E99", row, row.raw_output_refs[0], 0, payload
+            ))
 
     def respond(ctx):
         nonlocal n

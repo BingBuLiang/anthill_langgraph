@@ -90,3 +90,75 @@ def test_acquisition_retry_and_slice_integrity_after_restart(tmp_path):
         three = register_span(tx, case, "O2", raw, 2, b"cde")
         assert one.overlaps(two) and not two.overlaps(three)
         assert [one.span_id, two.span_id, three.span_id] == ["E1", "E2", "E3"]
+
+
+def test_span_provenance_filters_and_archive_integrity(tmp_path):
+    import pytest
+
+    from anthill.contracts.errors import ContractViolation
+    from anthill.evidence.pool import EvidenceSpan, register_span
+    from anthill.network.reads import ReadRequest
+    from tests.fixtures.config_evidence import SAMPLE_CONFIG, archived_config
+
+    path = tmp_path / "pool.db"
+    store = SQLiteDomainStore(path)
+    case = "case:metadata"
+    archive_case(store, case)
+    req = ReadRequest(case_id=case, request_id="config", device="CE", command="show running-config")
+    source = archived_config(store.raw_outputs(case), req, initiator="GDA", executor="adapter", task_ref="task")
+    with store.transaction() as tx:
+        row = tx.register_observation(source)
+        raw, = row.raw_output_refs
+        whole = register_span(tx, case, "O1", raw, 0, SAMPLE_CONFIG)
+        part = register_span(tx, case, "O1", raw, 0, SAMPLE_CONFIG[:9])
+        assert whole.origin == "EXPLICIT_CONFIG" and whole.coverage.completeness == "COMPLETE"
+        assert whole.coverage.negative_proof == part.coverage.negative_proof == "OPEN_WORLD"
+        assert part.coverage.completeness == "PARTIAL" and part.capture_complete
+        assert part.captured_bytes == len(SAMPLE_CONFIG)
+        assert (part.initiator, part.executor, part.task_ref) == ("GDA", "adapter", "task")
+        assert part.version == whole.version == row.version
+        assert set(whole.model_dump()) == set(
+            "span_id observation_id device command origin stream start_byte end_byte blob_digest "
+            "slice_digest captured_bytes capture_complete truncated coverage version initiator "
+            "executor task_ref".split()
+        )
+        assert EvidenceSpan.model_validate_json(whole.model_dump_json()) == whole
+        for change in ({"device": "fake"}, {"coverage": whole.coverage}, {"slice_digest": "f"*64},
+                       {"version": part.version.model_copy(update={"config_epoch": "future"})}):
+            with pytest.raises(ContractViolation, match="INTEGRITY"):
+                tx.retain_span(case, part.model_copy(update={"span_id": "E3", **change}))
+    with SQLiteDomainStore(path).transaction(write=False) as tx:
+        assert tx.span(case, "E1") == whole
+        assert tx.spans(case, device="CE", command=req.command) == (part, whole)
+        assert tx.spans(case, limit=-1) == (part, whole)
+        assert not tx.spans(case, device="other") and not tx.spans(case, command="show")
+        assert set(tx.observation_spans(case, "O1")) == {whole, part}
+    blob, = tmp_path.glob(f"*.raw_outputs/*/sha256/*/{raw.digest}")
+    blob.write_bytes(b"x" * len(SAMPLE_CONFIG))
+    for start, end in ((1, 4), (0, 9)):
+        with store.transaction() as tx, pytest.raises(ContractViolation, match="DIGEST_MISMATCH"):
+            register_span(tx, case, "O1", raw, start, SAMPLE_CONFIG[start:end])
+
+
+def test_unclassified_truncated_and_ineligible_sources(tmp_path):
+    import pytest
+
+    from anthill.contracts.errors import ContractViolation
+    from anthill.evidence.pool import register_span
+
+    store = SQLiteDomainStore(tmp_path / "admission.db")
+    record, *_ = archive_case(store)
+    row = record("O1", b"partial", truncated=True)
+    case = row.case_id
+    with store.transaction() as tx:
+        raw, = row.raw_output_refs
+        part = register_span(tx, case, "O1", raw, 0, b"partial")
+        assert part.origin == "UNKNOWN" and part.truncated and part.capture_complete is False
+        assert part.coverage.completeness == "PARTIAL" and part.coverage.negative_proof == "OPEN_WORLD"
+        for oid, status in (("O2", "COMMAND_ERROR"), ("O3", "EMPTY_OUTPUT")):
+            tx.append_observation(row.model_copy(update={
+                "observation_id": oid, "payload": {**row.payload, "cli_status": status}
+            }))
+            with pytest.raises(ContractViolation, match="EVIDENCE_SPAN_INVALID"):
+                register_span(tx, case, oid, raw, 0, b"partial")
+        assert tx.spans(case) == (part,)

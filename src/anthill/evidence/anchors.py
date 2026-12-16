@@ -48,11 +48,11 @@ def capture_for(source: ObservationRecord, span: EvidenceSpan):
     return raw
 
 
-def verify_slice(span: EvidenceSpan, data: bytes) -> None:
-    if (
-        len(data) != span.end_byte - span.start_byte
-        or sha256(data).hexdigest() != span.slice_digest
-    ):
+def verify_slice(
+    source: ObservationRecord, raw: RawOutputRef, span: EvidenceSpan, data: bytes
+) -> None:
+    """Recompute both the slice digest and the metadata from the authenticated capture."""
+    if span != span.from_capture(span.span_id, source, raw, span.start_byte, data):
         raise ContractViolation("EVIDENCE_ARCHIVE_INTEGRITY")
 
 
@@ -103,7 +103,7 @@ def verify_source(tx, case_id, source, span, *, verify_archive, read_capture):
             ).data
         else:
             data = read_capture(raw.digest, raw.captured_bytes)[span.start_byte:span.end_byte]
-        verify_slice(span, data)
+        verify_slice(source, raw, span, data)
 
 
 def observation_citation(tx, case_id, observation, delivered, resolve):

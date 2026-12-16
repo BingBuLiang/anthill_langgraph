@@ -1,11 +1,40 @@
 """Byte coverage of one capture, independent of its diagnostic interpretation."""
 
-from collections.abc import Callable, Collection
-from hashlib import sha256
+from __future__ import annotations
 
+from collections.abc import Callable, Collection
+from enum import StrEnum
+from hashlib import sha256
+from typing import TYPE_CHECKING
+
+from pydantic import Field
+
+from anthill.contracts.base import StrictModel
 from anthill.evidence.capture import configuration_capture, configuration_capture_complete
 from anthill.evidence.observations import ObservationRecord, ObservationStatus
-from anthill.evidence.pool import EvidenceSpan
+
+if TYPE_CHECKING:
+    from anthill.evidence.pool import EvidenceSpan
+
+
+class CoverageCompleteness(StrEnum):
+    COMPLETE = "COMPLETE"
+    PARTIAL = "PARTIAL"
+    UNKNOWN = "UNKNOWN"
+
+
+class NegativeProofStatus(StrEnum):
+    CLOSED_WORLD = "CLOSED_WORLD"
+    OPEN_WORLD = "OPEN_WORLD"
+    UNKNOWN = "UNKNOWN"
+
+
+class Coverage(StrictModel):
+    """Scope of the captured view. Byte completeness alone cannot prove absence."""
+
+    domain: str = Field(min_length=1)
+    completeness: CoverageCompleteness = CoverageCompleteness.UNKNOWN
+    negative_proof: NegativeProofStatus = NegativeProofStatus.OPEN_WORLD
 
 
 def range_gaps(
@@ -62,6 +91,9 @@ def complete_configuration_coverage(
         (span.start_byte, span.end_byte, span.slice_digest)
         for span in windows
         if span.observation_id == source.observation_id
+        and span.version == source.version
+        and span.device == source.device
+        and span.captured_bytes == blob.captured_bytes
         and span.stream == "stdout"
         and span.blob_digest == blob.digest
         and span.end_byte <= blob.captured_bytes

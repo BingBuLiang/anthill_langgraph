@@ -26,7 +26,7 @@ from anthill.case.records import CaseRecord, CaseStatus
 from anthill.case.result import DiagnosisDecision
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.anchors import RawOutputWindow, capture_for
+from anthill.evidence.anchors import RawOutputWindow, capture_for, verify_slice
 from anthill.evidence.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.evidence.pool import EvidenceSpan
 from anthill.evidence.raw_outputs import (
@@ -383,23 +383,32 @@ class DomainTransaction:
         )
         return tuple(EvidenceSpan.model_validate_json(row["payload"]) for row in rows)
 
-    def spans(self, case_id: str, *, limit: int = 12) -> tuple[EvidenceSpan, ...]:
+    def spans(
+        self, case_id: str, *, limit: int = 12, device: str | None = None, command: str | None = None
+    ) -> tuple[EvidenceSpan, ...]:
+        """Newest first, with exact optional filters. Use limit=-1 for the whole case."""
         rows = self._db.execute(
-            "SELECT payload FROM evidence_spans WHERE case_id = ? ORDER BY rowid DESC LIMIT ?",
-            (case_id, limit),
+            "SELECT payload FROM evidence_spans WHERE case_id = ? "
+            "AND (? IS NULL OR json_extract(payload, '$.device') = ?) "
+            "AND (? IS NULL OR json_extract(payload, '$.command') = ?) ORDER BY rowid DESC LIMIT ?",
+            (case_id, device, device, command, command, limit),
         )
         return tuple(EvidenceSpan.model_validate_json(row["payload"]) for row in rows)
 
     def retain_span(self, case_id: str, span: EvidenceSpan) -> tuple[EvidenceSpan, bool]:
         existing = self.span(case_id, span.span_id)
-        if existing is not None:
-            if existing != span:
-                raise ContractViolation("SPAN_CONTENT_CONFLICT")
-            return existing, False
+        if existing is not None and existing != span:
+            raise ContractViolation("SPAN_CONTENT_CONFLICT")
         source = self.observation(case_id, span.observation_id)
         if source is None or source.case_id != case_id:
             raise ContractViolation("EVIDENCE_SPAN_INVALID")
-        capture_for(source, span)
+        raw = capture_for(source, span)
+        data = self.raw_outputs(case_id).read_range(
+            raw.digest, raw.captured_bytes, span.start_byte, span.end_byte
+        ).data
+        verify_slice(source, raw, span, data)
+        if existing is not None:
+            return existing, False
         self._db.execute(
             "INSERT INTO evidence_spans VALUES (?, ?, ?, ?)",
             (case_id, span.span_id, span.observation_id, span.model_dump_json()),

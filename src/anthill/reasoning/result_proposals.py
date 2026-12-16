@@ -112,7 +112,7 @@ class SaveDiagnosis(StrictModel):
         (), description="Delivered rel: IDs discussed in the conclusion.",
     )
     alternative_hypotheses: tuple[HypothesisRef, ...] = Field(
-        (), description="Other hypothesis versions considered in the conclusion.",
+        (), description="Other current delivered hypotheses considered for CONCLUDE.",
     )
     decisive_counterevidence: bool = Field(
         False, description="True when unresolved contradictions prevent a complete conclusion.",
@@ -125,7 +125,7 @@ class SaveDiagnosis(StrictModel):
         description="Remaining gaps. Required for PARTIAL. At most eight for ABSTAIN.",
     )
     hypotheses: tuple[HypothesisRef, ...] = Field(
-        default=(), max_length=16, description="PARTIAL only."
+        default=(), max_length=16, description="Current delivered hypothesis references for PARTIAL."
     )
     follow_up: _OptionalText = Field(None, description="PARTIAL or ABSTAIN only.")
     reason: _OptionalText = Field(None, description="ABSTAIN only.")

@@ -16,7 +16,7 @@ function analysis(){
   ${table(['设备与命令','次数','步骤'],Object.entries(s.commands).map(([k,v])=>[esc(k),v.length,jumps(v)]))}
   <h3>知识生产 · 按触发角色计数</h3>
   ${agents.map(([name,a])=>'<details><summary>'+badge(name)+' '+Object.entries(a.writes).map(([k,v])=>names[k.split('/')[0]]+(k.endsWith('edit')?'修订':k.endsWith('remove')?'撤回':'新增')+v.length).join(' · ')+'</summary>'+Object.entries(a.writes).map(([k,v])=>'<p>'+k+' '+jumps(v)+'</p>').join('')+'</details>').join('')}
-  ${table(['步骤','节点','边','观测','证据','窗口','命题','假设','关系'],s.evolution.map(([i,c])=>[jump(i),...['node','edge','obs','ev','span','claim','hyp','rel'].map(k=>c[k]||0)]))}
+  ${table(['步骤','节点','边','观测','证据片段','命题','假设','关系'],s.evolution.map(([i,c])=>[jump(i),...['node','edge','obs','span','claim','hyp','rel'].map(k=>c[k]||0)]))}
   <h3>正式通信原语</h3>
   ${Object.entries(s.messages).map(([k,v])=>k+' '+v.length+' '+jumps(v)).join('　')}
   <p>${D.runtime?'按正式消息计数，交付回执不重复计数。':'handoff 工具与 Host 辅助返回不计入正式 HANDOFF。原语以 payload.primitive 为准。'}</p>
@@ -25,7 +25,7 @@ function analysis(){
   <h3>分析线索</h3>
   <p>连续相同设备和命令的物理读取（后一次） ${jumps(s.duplicates)}</p>
   <p>失败或拒绝 ${jumps(s.failures)}。连接失败、批次拒绝与提交校验分别查看原事件。</p>
-  <p>连续至少三轮未记录拓扑、观测、正式证据或认识增量。此口径不统计窗口交付、协作和检索，不能据此判定停滞。</p>
+  <p>连续至少三轮未记录拓扑、观测、证据片段或认识增量。此口径不统计窗口交付、协作和检索，不能据此判定停滞。</p>
   ${s.runs.map(r=>'<p>'+r.length+' 轮 '+jumps(r)+'</p>').join('')}
   <h3>终态 · ${esc(end.decision||p.diagnostic_decision||end.result)} ${jump(end.step)}</h3><p>${esc(end.answer)}</p><p>${esc(D.runtime?end.final?.results.map(row=>row.result_id+' · '+row.summary).join(' / '):p.reason)}</p>
   ${E.filter(e=>e.kind==='verification_report').map(e=>'<h3>验证时仍未决 '+jump(e.step)+'</h3>'+e.raw.payload.unresolved_conditions.map(x=>'<p>'+esc(x)+'</p>').join('')).join('')}

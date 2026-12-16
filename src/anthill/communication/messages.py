@@ -16,11 +16,14 @@ class Request(StrictModel):
     without blocking further investigation. For HVA, reference one existing hypothesis
     using its returned versioned reference. Leave the independent judgment open."""
 
-    receiver: Text = Field(description="Recipient role ID.")
+    receiver: Text = Field(
+        description="HVA requires one hypothesis from GDA. Scoping requires targets or instruction."
+    )
     hypothesis: Text | None = Field(
-        None, description="An existing hypothesis reference returned by record_hypotheses or "
-        "revise_hypothesis. Required when requesting HVA verification. Do not construct a "
-        "reference from a mechanism description. Omit for Scoping.",
+        None,
+        description="A current, delivered hypothesis reference authorized for sharing. Use the "
+        "version returned by record_hypotheses or revise_hypothesis. Required for HVA. "
+        "Do not construct a reference from a mechanism description. Omit for Scoping.",
     )
     targets: list[Text] = Field(
         default_factory=list, description="Topology focus, never access restrictions."
@@ -37,10 +40,10 @@ class Report(StrictModel):
     mechanism from the verdict, and provide supporting references and reasoning as required.
     Preserve unresolved conditions rather than forcing a definitive judgment."""
 
-    request_id: Text = Field(description="Delivered open request ID.")
+    request_id: Text = Field(description="ID of an open REQUEST delivered to you for reply.")
     references: list[Text] = Field(
         default_factory=list,
-        description="For HVA, cite distinct, delivered, current Claim references. "
+        description="At either coverage, HVA cites distinct, delivered, current grounded Claims. "
         "At least one is required unless the verdict is UNDETERMINED. For Scoping, supply "
         "topology references or a reason.",
     )
@@ -80,7 +83,8 @@ class Handoff(StrictModel):
 
     receiver: Text = Field(description="Recipient role ID.")
     references: list[Text] = Field(
-        description="Select relevant references. Scoping selects topology IDs from query_topology."
+        description="Select relevant references. Scoping selects node or edge IDs "
+                    "from the current topology overview or query_topology."
     )
 
 

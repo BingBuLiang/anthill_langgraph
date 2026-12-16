@@ -5,6 +5,8 @@ import test_runtime_evaluation as runtime
 from test_configuration_fault_anchor import runtime_anchor
 
 from anthill.case.records import CaseStatus
+from anthill.contracts.errors import ContractViolation
+from anthill.evidence.sources import evidence_source
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
@@ -47,10 +49,14 @@ async def test_authority_change_between_proposal_and_finish(tmp_path, monkeypatc
             tx.record(runtime.CASE, kind="runtime_epochs", config_epoch="cfg", state_epoch="updated" if transition=="state" else None)
         assert tx.get(runtime.CASE).revision == revision
 
-    result, [finish], _ = await runtime_anchor(store, monkeypatch, transition=update)
-    assert finish["reason_code"] == "EVIDENCE_VERSION_MISMATCH"
+    result, [finish], spans = await runtime_anchor(store, monkeypatch, transition=update)
+    # The expired evidence also invalidates the selected review, checked before sources.
+    assert finish["reason_code"] == "RCA_REPORT_NOT_CITED_OR_DELIVERED"
+    assert finish["detail"][0]["field_path"] == "reports[0]"
     assert result.diagnosis_result is None
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        with pytest.raises(ContractViolation, match="EVIDENCE_VERSION_MISMATCH"):
+            evidence_source(tx, runtime.CASE, spans[0])
         assert tx.get(runtime.CASE).status == CaseStatus.STOPPED
         assert not any(e["kind"] == "finished" for e in tx.diagnosis_events(runtime.CASE))
 

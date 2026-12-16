@@ -246,10 +246,12 @@ def commit_finish(tx, result):
     tx.complete(CASE, ROOT, result, ("root-turn", "finish"))
 
 
-def test_exact_review_schema_and_directional_evidence(authority):
+@pytest.mark.parametrize("coverage", ["FULL_MECHANISM", "PARTIAL"])
+@pytest.mark.parametrize("verdict", ["SUPPORTED", "REFUTED", "PROVISIONAL"])
+def test_exact_review_schema_and_directional_evidence(authority, coverage, verdict):
     from anthill.communication.messages import Report
     store, _ = authority
-    args = dict(request_id=REQUEST, coverage="FULL_MECHANISM", verdict="SUPPORTED",
+    args = dict(request_id=REQUEST, coverage=coverage, verdict=verdict,
                 references=[], reason="Unsubstantiated.")
     assert Report.model_validate(args).model_dump() == args
     with pytest.raises(ValueError):
@@ -343,8 +345,14 @@ def test_inapplicable_evidence_cannot_be_bypassed_by_delivery(authority, invalid
             tx.record(CASE, kind="runtime_epochs",config_epoch=EPOCH,state_epoch="changed")
         else:
             tx.record(CASE, kind="runtime_epochs", config_epoch="new-epoch")
-        with pytest.raises(ContractViolation, match="EVIDENCE_NOT_FOUND|EVIDENCE_STALE|EVIDENCE_VERSION_MISMATCH"):
+        # The same expired capture invalidates both the REPORT and the direct basis.
+        with pytest.raises(ContractViolation, match="RCA_REPORT_NOT_CITED_OR_DELIVERED"):
             finish(tx, [ref])
+        with pytest.raises(ContractViolation, match="EVIDENCE_NOT_FOUND|EVIDENCE_STALE|EVIDENCE_VERSION_MISMATCH"):
+            propose_result(tx, CASE, ROOT, {
+                "kind": "PARTIAL", "basis": [evidence], "summary": "Observed state.",
+                "unresolved": ["Cause unknown."],
+            })
 
 
 @pytest.mark.parametrize("coverage", ["FULL_MECHANISM", "PARTIAL"])
@@ -521,6 +529,8 @@ def test_unreceived_material_cannot_be_used_even_with_a_resolver(authority):
         incomplete = f"{evidence}altered"
         with pytest.raises(ContractViolation, match="REPORT_EVIDENCE_DENIED"):
             assess(tx, incomplete)
+        with pytest.raises(ContractViolation, match="REPORT_EVIDENCE_DENIED"):
+            assess(tx, "claim:sourceE1@2")
 
 
 @pytest.mark.parametrize(
@@ -1203,3 +1213,30 @@ def test_tampered_saved_location_is_not_a_new_rca(authority):
         with pytest.raises(ContractViolation, match="RESULT_SOURCE_IDENTITY_CHANGED"):
             admit_finish(tx, CASE, ROOT, [ref])
         assert tx.get(CASE).diagnosis_result is None
+
+
+def test_result_reference_precedes_support_and_basis(authority):
+    store, _ = authority
+    with store.transaction() as tx:
+        submit_hypothesis(tx, "hyp:private", 1, "Undisclosed mechanism.")
+        for target, code in (
+            ("claim:one@1", "HYPOTHESIS_WRONG_TYPE"),
+            ("hyp:missing@1", "HYPOTHESIS_NOT_FOUND"),
+            ("hyp:invented mechanism description", "HYPOTHESIS_NOT_FOUND"),
+            ("hyp:private@1", "HYPOTHESIS_NOT_FOUND"),
+            (TARGET, "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"),
+        ):
+            action = single_proposal(target, [])
+            del action["reports"]
+            action["basis"] = ["E999"]
+            with pytest.raises(ContractViolation, match=code) as rejected:
+                propose_result(tx, CASE, ROOT, action)
+            if target != TARGET:
+                assert rejected.value.field == "hypothesis"
+                assert "record_hypotheses" in rejected.value.guidance
+                assert target not in str(rejected.value)
+        submit_hypothesis(tx, "hyp:one", 2, "Revised mechanism.")
+        with pytest.raises(ContractViolation, match="HYPOTHESIS_VERSION_NOT_CURRENT_OR_DELIVERED"):
+            propose_result(tx, CASE, ROOT, action)
+        assert not tx.saved_result(CASE, "R1")
+        assert sum(e["kind"] == "cognition_committed" for e in tx.diagnosis_events(CASE)) == 4

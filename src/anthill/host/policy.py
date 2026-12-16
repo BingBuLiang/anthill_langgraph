@@ -17,7 +17,7 @@ from anthill.evidence.observations import (
     RawOutputRef,
 )
 from anthill.evidence.raw_outputs import RawOutputError, check_archive_identity
-from anthill.host.history import material_delivered, source_revision
+from anthill.host.history import GENERAL, SCOPING, material_delivered, source_revision
 from anthill.network.cli_policy import configuration_scope
 from anthill.network.errors import UnsupportedRead
 from anthill.network.reads import READ_CLI, ReadRequest
@@ -253,7 +253,7 @@ def require_current_basis(tx, case_id, actor, *, topology=True, topology_chain=F
         raise ContractViolation("TOPOLOGY_CONTEXT_CHANGED")
 
 
-def resolve(tx, case_id, actor, ref, *, snapshot, material):
+def resolve(tx, case_id, actor, ref, *, snapshot, material, handoff=False):
     if candidate := tx.saved_result(case_id, ref):
         return ref if candidate["actor"] == actor else None
     if target := resolve_target(tx, case_id, ref):
@@ -277,6 +277,8 @@ def resolve(tx, case_id, actor, ref, *, snapshot, material):
         basis = snapshot(tx, case_id)[1].citation_basis().get(key)
         if not basis or topology_version(basis) != version:
             return None
+        if handoff:
+            return ref if actor == SCOPING and ref in _overview_pins(tx, case_id, actor) else None
         pin = ref
     else:
         pin = material(tx, case_id, ref)
@@ -333,6 +335,8 @@ def authorize(
         if ref.startswith("E"):
             return ref in material_delivered(tx, case_id, actor) and material(tx, case_id, ref) == ref
         if ref.startswith("topology:"):
+            if actor == SCOPING and target == (GENERAL, ref, "handoff"):
+                return resolve(tx, case_id, actor, ref, handoff=True) == ref
             return ref in material_delivered(tx, case_id, actor) and resolve(tx, case_id, actor, ref) == ref
         # Resolution can expose the next inbox item; disclosure needs a receipt, not a queue entry.
         if ref.startswith(("hyp:", "claim:")):
@@ -341,6 +345,40 @@ def authorize(
     if op in {"receive", "accept_handoff"}:
         return target in tx.instances(case_id)
     return op == "finish"
+
+
+def _overview_pins(tx, case_id, actor):
+    turn = tx.instances(case_id)[actor]["turn"]
+    basis = tx.turn_basis(case_id, turn) if turn else None
+    return set((basis or {}).get("handoff_pins", ()))
+
+
+def handoff_pins(tx, case_id, actor, target, refs, authorize):
+    """Only the selected, currently disclosable Scoping references may cross ownership."""
+    overview = _overview_pins(tx, case_id, actor)
+    candidates = material_delivered(tx, case_id, actor) | overview
+    pins, excluded = [], []
+    for i, ref in enumerate(refs):
+        keys = {ref, entity_ref("node", ref), entity_ref("edge", ref)}
+        matches = []
+        problem = "NOT_IN_VISIBLE_OR_DELIVERED_TOPOLOGY"
+        for pin in candidates:
+            if not pin.startswith("topology:") or (pin != ref and pin.rpartition("@")[0] not in keys):
+                continue
+            problem = "STALE_OR_DISCLOSURE_DENIED"
+            recipient = (target, pin, "handoff") if pin in overview else (target, pin)
+            if authorize(tx, case_id, actor, "disclose", recipient):
+                matches.append(pin)
+        if len(matches) == 1:
+            pins.append(matches[0])
+        else:
+            excluded.append({
+                "field_path": f"references[{i}]", "invalid_refs": [ref],
+                "code": "AMBIGUOUS_REFERENCE" if matches else problem,
+                "next_step": "Select a unique current node or edge ID from the visible topology "
+                             "or query_topology, or omit this reference.",
+            })
+    return pins, excluded
 
 
 def message_pins(tx, case_id, actor, refs, resolve, *, kind=None):
@@ -357,6 +395,8 @@ def message_pins(tx, case_id, actor, refs, resolve, *, kind=None):
         if subject and kind != "topology":
             pin = f"{key}@{subject.version}"
             if (ref not in {pin, key} and ref not in aliases) or pin not in delivered:
+                if kind == "claim":
+                    raise ContractViolation("REPORT_EVIDENCE_DENIED")
                 raise ContractViolation("REQUEST_TARGET_UNAVAILABLE")
         elif kind in {"hyp", "claim"}:
             raise ContractViolation("REQUEST_TARGET_UNAVAILABLE" if kind == "hyp" else "REPORT_EVIDENCE_DENIED")

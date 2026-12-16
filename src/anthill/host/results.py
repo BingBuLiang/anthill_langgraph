@@ -89,6 +89,7 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
         source_current=lambda pin: source_is_current(tx, case_id, pin, lookup=lookup),
     )
     delivered = dict(delivered_messages(tx, case_id, actor))
+    visible_hypotheses = {canonical_ref(pin) for pin in received if pin.startswith("hyp:")}
     bind_version = _version_binder(received)
     bind_basis, bind_location = response_sources(
         tx, case_id, actor, epochs, state, bind_version, topology_version=structure_version,
@@ -121,11 +122,10 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
         return span.span_id
 
     def bind(action, result_ref=None):
-        action = select_support(action, current, delivered, received, result_ref)
         structures = set()
 
         hypothesis = partial(
-            result_hypothesis, state=state, bind_version=bind_version,
+            result_hypothesis, state=state, visible=visible_hypotheses, bind_version=bind_version,
             require_fault_targets=case.task.require_fault_targets,
             structure_version=structure_version, structures=structures,
         )
@@ -133,14 +133,34 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
         locations, citations, mechanisms, reports = [], [], {}, {}
         complete = action.kind == "CONCLUDE"
         try:
-            for i, ref in enumerate(getattr(action, "basis", ())):
-                field = f"basis[{i}]"
-                citations.append(bind_basis(ref, field))
             if complete:
                 field = "hypothesis"
                 target = action.hypothesis
                 subject = hypothesis(target, field)
                 mechanisms[target] = subject.mechanism
+                for i, ref in enumerate(action.alternative_hypotheses):
+                    field = f"alternative_hypotheses[{i}]"
+                    if hypothesis(ref, field).ref == subject.ref:
+                        raise ContractViolation("SELECTED_HYPOTHESIS_IS_ALTERNATIVE")
+                field = "reports"
+                action = select_support(action, current, delivered, result_ref)
+                if len(set(action.reports)) != len(action.reports):
+                    raise ContractViolation("RCA_DUPLICATE_REPORT_REFERENCE")
+                require_selected_reports(
+                    target, action.reports, field, current=current, delivered=delivered,
+                )
+                if contested(state, target, material):
+                    raise ContractViolation("RCA_CONTESTED_MECHANISM")
+                reports[target] = action.reports
+            elif action.kind == "PARTIAL":
+                for i, ref in enumerate(action.hypotheses):
+                    field = f"hypotheses[{i}]"
+                    mechanisms[ref] = hypothesis(ref, field).mechanism
+                reports = dict(sorted(action.reports.items()))
+            for i, ref in enumerate(getattr(action, "basis", ())):
+                field = f"basis[{i}]"
+                citations.append(bind_basis(ref, field))
+            if complete:
                 for i, location in enumerate(action.locations):
                     field = f"locations[{i}]"
                     located, sources = bind_location(location, field)
@@ -160,23 +180,12 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                     if check_output is None:
                         raise ContractViolation("OUTPUT_ADAPTER_REQUIRED")
                     check_output(locations, action.output_selections, output)
-                field = "reports"
-                if len(set(action.reports)) != len(action.reports):
-                    raise ContractViolation("RCA_DUPLICATE_REPORT_REFERENCE")
-                require_selected_reports(target, action.reports, field, current=current, delivered=delivered)
-                if contested(state, target, material):
-                    raise ContractViolation("RCA_CONTESTED_MECHANISM")
-                reports[target] = action.reports
                 remaining = {item.symptom_id for item in case.task.goal.symptoms}
                 for i, item in enumerate(action.explained_symptoms):
                     field = f"explained_symptoms[{i}].symptom"
                     if item.symptom not in remaining:
                         raise ContractViolation("RCA_INVALID_SYMPTOM")
                     remaining.remove(item.symptom)
-                for i, ref in enumerate(action.alternative_hypotheses):
-                    field = f"alternative_hypotheses[{i}]"
-                    if hypothesis(ref, field).ref == subject.ref:
-                        raise ContractViolation("SELECTED_HYPOTHESIS_IS_ALTERNATIVE")
                 if action.decisive_counterevidence:
                     field = "decisive_counterevidence"
                     raise ContractViolation("RCA_DECISIVE_CONTRADICTION")
@@ -186,11 +195,6 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                         field = f"relation_refs[{i}]"
                         if ref not in valid:
                             raise ContractViolation("RCA_RELATION_NOT_CURRENT_OR_DELIVERED")
-            elif action.kind == "PARTIAL":
-                for i, ref in enumerate(action.hypotheses):
-                    field = f"hypotheses[{i}]"
-                    mechanisms[ref] = hypothesis(ref, field).mechanism
-                reports = dict(sorted(action.reports.items()))
             field = "reports"
             adopted = [(ref, target) for target, refs in reports.items() for ref in refs]
             if len(adopted) > 16 or len(set(adopted)) != len(adopted):

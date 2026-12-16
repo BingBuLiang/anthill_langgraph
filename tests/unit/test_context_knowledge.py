@@ -42,6 +42,10 @@ def source(key, *, raw=False):
                                       captured_bytes=100, capture_complete=True),),
     )
     span = EvidenceSpan(
+        device=obs.device, command="display", origin="UNKNOWN",
+        captured_bytes=100, capture_complete=True, truncated=False,
+        coverage={"domain": "fixture"}, version=obs.version,
+        initiator=None, executor=None,
         span_id=f"E{number}", observation_id=obs.observation_id, stream="stdout",
         start_byte=6, end_byte=12, blob_digest="a" * 64, slice_digest="b" * 64,
     )
@@ -135,27 +139,33 @@ def test_gda_no_display_caps_no_loss_of_existing_results(snapshot):
     assert json.dumps(view) == json.dumps(project_knowledge(GDA, **snapshot))
 
 
-def test_hva_exact_closure_keeps_conflicts_cycles_but_not_other_uses(snapshot):
+def test_hva_shares_full_graph_regardless_of_assignment(snapshot):
     snapshot["can_view"] = lambda pin: not pin.startswith("topology:node:c@")
     view = project_knowledge(HVA, targets=["hyp:1@1"], **snapshot)
     assert "results" not in view and view["topology"]["scope"] == "assignment_authorized"
     assert [edge["id"] for edge in view["topology"]["edges"]] == ["e1"]
     graph = view["cognition"]
-    assert [n["ref"] for n in graph["nodes"]] == ["claim:1", "claim:2", "claim:3", "hyp:1"]
-    assert graph["nodes"][-1]["rationale"] == "Working explanation."
-    assert len(graph["relations"]) == 7
+    assert graph == project_knowledge(GDA, **snapshot)["cognition"]
+    assert view == project_knowledge(HVA, **snapshot)
+    assert view == project_knowledge(HVA, targets=["hyp:2@1"], **snapshot)
+    assert [n["ref"] for n in graph["nodes"]] == [
+        "claim:1", "claim:2", "claim:3", "claim:4", "hyp:1", "hyp:2", "hyp:3",
+    ]
+    assert graph["nodes"][4]["rationale"] == "Working explanation."
+    assert len(graph["relations"]) == 9
     assert {"SUPPORTS", "REFUTES", "GROUNDS"} == {e["relation"] for e in graph["relations"]}
-    assert [e["message_id"] for e in graph["evaluations"]] == ["m:1"]
-    assert {r["observation_id"] for r in view["evidence_index"]} == {"O1", "O2"}
-    assert "hyp:2" not in json.dumps(view) and "E3" not in json.dumps(view)
+    assert [e["message_id"] for e in graph["evaluations"]] == ["m:1", "m:2"]
+    assert {r["observation_id"] for r in view["evidence_index"]} == {"O1", "O2", "O3"}
 
 
 def test_restricted_basis_no_disclosure_or_claim_of_closure(snapshot):
-    snapshot["can_view"] = lambda pin: not pin.startswith(("E2", "claim:3", "E1"))
+    snapshot["can_view"] = lambda pin: not pin.startswith(("E", "claim:3"))
     snapshot["evidence_index"] = lambda _: pytest.fail("No authorized basis left to access")
     view = project_knowledge(HVA, targets=["hyp:1@1"], **snapshot)
     graph = view["cognition"]
-    assert graph["unavailable_dependencies_of"] == ["claim:1@1", "claim:2@1", "hyp:1@1"]
+    assert graph["unavailable_dependencies_of"] == [
+        "claim:1@1", "claim:2@1", "claim:4@1", "hyp:1@1", "hyp:2@1",
+    ]
     assert graph["evaluations"][0]["body_withheld"]
     assert not view["evidence_index"]
     assert not any(s in json.dumps(view) for s in ("E2", "claim:3", "E1",
@@ -203,7 +213,8 @@ def test_assignment_recheck_does_not_reuse_previous_grants_or_reviews(snapshot):
     snapshot["can_view"] = lambda pin: pin not in {"hyp:1@1", "m:1", "m:2"}
     current = project_knowledge(HVA, targets=["hyp:2@1"], **snapshot)
     assert old["cognition"]["evaluations"] and not current["cognition"]["evaluations"]
-    assert "hyp:1@1" not in json.dumps(current) and "E2" not in json.dumps(current)
+    assert "hyp:1@1" not in json.dumps(current)
+    assert "E2" in json.dumps(current)  # Still authorized independently of the revoked target.
     with pytest.raises(ContractViolation, match="REQUEST_TARGET_UNAVAILABLE"):
         project_knowledge(HVA, targets=["hyp:1@1"], **snapshot)
 

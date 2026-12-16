@@ -176,7 +176,7 @@ def report_guidance(target, current, delivered):
     return "Select a delivered FULL_MECHANISM, SUPPORTED REPORT for this version or reassess."
 
 
-def select_support(action, current, delivered, received, result_ref):
+def select_support(action, current, delivered, result_ref):
     if action.kind == "CONCLUDE" and not action.reports:
         # Only a new proposal may resolve an omitted selection. FINISH never reselects.
         matches = [
@@ -185,14 +185,7 @@ def select_support(action, current, delivered, received, result_ref):
             and full_support(review)
         ]
         if result_ref is not None or len(matches) != 1:
-            raise ReferenceIssue(
-                "RCA", "INDEPENDENT_HVA_REPORT_REQUIRED", "reports", "",
-                guidance=(
-                    report_guidance(action.hypothesis, current, delivered)
-                    if result_ref is None and action.hypothesis in received
-                    else "Select delivered full support for this exact mechanism."
-                ),
-            )
+            raise ContractViolation("RCA_INDEPENDENT_HVA_REPORT_REQUIRED")
         action = action.model_copy(update={"reports": tuple(matches)})
     return action
 

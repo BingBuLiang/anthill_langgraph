@@ -1,5 +1,6 @@
 """Immutable, case-local anchors stored in the existing SQLite transaction."""
 
+from enum import StrEnum
 from hashlib import sha256
 from typing import Self
 
@@ -7,20 +8,107 @@ from pydantic import Field, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.observations import OutputStream, RawOutputRef
+from anthill.evidence.capture import capture_matches_request, is_configuration_source
+from anthill.evidence.coverage import (
+    Coverage,
+    CoverageCompleteness,
+    complete_configuration_coverage,
+)
+from anthill.evidence.observations import (
+    ObservationRecord,
+    OutputStream,
+    RawOutputRef,
+    VersionAnchor,
+)
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 
 
+class EvidenceOrigin(StrEnum):
+    EXPLICIT_CONFIG = "EXPLICIT_CONFIG"
+    OBSERVED_STATE = "OBSERVED_STATE"
+    UNKNOWN = "UNKNOWN"
+
+
 class EvidenceSpan(StrictModel):
-    """Coordinates of an exact retained slice or a previously delivered raw window."""
+    """Immutable collection metadata and byte coordinates of an archived window."""
 
     span_id: str = Field(pattern=r"^E[1-9][0-9]*$")
     observation_id: str = Field(pattern=r"^O[1-9][0-9]*$")
+    device: str = Field(min_length=1)
+    command: str = Field(min_length=1)
+    origin: EvidenceOrigin
     stream: OutputStream
     start_byte: int = Field(ge=0)
     end_byte: int = Field(gt=0)
     blob_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     slice_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    captured_bytes: int = Field(gt=0)
+    capture_complete: bool | None
+    truncated: bool
+    coverage: Coverage
+    version: VersionAnchor
+    initiator: str | None = Field(min_length=1)
+    executor: str | None = Field(min_length=1)
+    task_ref: str | None = Field(default=None, min_length=1)
+
+    @classmethod
+    def from_capture(
+        cls, span_id: str, source: ObservationRecord, raw: RawOutputRef, start: int, data: bytes
+    ) -> Self:
+        if (
+            not source.usable_stdout
+            or not capture_matches_request(source)
+            or raw not in source.raw_output_refs
+            or raw.stream != "stdout"
+            or not 0 < len(data) <= MAX_WINDOW_BYTES
+            or start < 0
+            or start + len(data) > raw.captured_bytes
+        ):
+            raise ContractViolation("EVIDENCE_SPAN_INVALID")
+        origin = EvidenceOrigin.UNKNOWN
+        if is_configuration_source(source):
+            origin = EvidenceOrigin.EXPLICIT_CONFIG
+        elif source.payload.get("source") == "CTBENCH_STATIC_REPLAY":
+            origin = EvidenceOrigin.OBSERVED_STATE
+
+        whole = start == 0 and len(data) == raw.captured_bytes
+        completeness = CoverageCompleteness.UNKNOWN
+        if raw.truncated or source.truncated or raw.capture_complete is False or not whole:
+            completeness = CoverageCompleteness.PARTIAL
+        span = cls(
+            span_id=span_id,
+            observation_id=source.observation_id,
+            device=source.device,
+            command=source.request.command,
+            origin=origin,
+            stream=raw.stream,
+            start_byte=start,
+            end_byte=start + len(data),
+            blob_digest=raw.digest,
+            slice_digest=sha256(data).hexdigest(),
+            captured_bytes=raw.captured_bytes,
+            capture_complete=raw.capture_complete,
+            truncated=raw.truncated,
+            version=source.version,
+            coverage=Coverage(
+                domain=f"cli:{source.device}:{source.observation_id}", completeness=completeness
+            ),
+            initiator=source.initiator,
+            executor=source.executor,
+            task_ref=source.task_ref,
+        )
+        if (
+            whole
+            and origin == EvidenceOrigin.EXPLICIT_CONFIG
+            and complete_configuration_coverage(
+                source, (span,), span.version.config_epoch, lambda *_: data
+            )
+        ):
+            coverage = span.coverage.model_copy(
+                update={"completeness": CoverageCompleteness.COMPLETE}
+            )
+            return span.model_copy(update={"coverage": coverage})
+        return span
 
     def overlaps(self, other: "EvidenceSpan") -> bool:
         """Compare spans within one case; spans do not carry a case identifier."""
@@ -37,6 +125,8 @@ class EvidenceSpan(StrictModel):
         # Each anchor represents one verifiable archive window.
         if not 0 < self.end_byte - self.start_byte <= MAX_WINDOW_BYTES:
             raise ValueError("invalid evidence span byte range")
+        if self.end_byte > self.captured_bytes or (self.truncated and self.capture_complete):
+            raise ValueError("inconsistent evidence capture")
         return self
 
 
@@ -45,42 +135,15 @@ def register_span(
 ) -> EvidenceSpan:
     """Register a verified archive window under the writer transaction, never a receipt."""
     source = tx.observation(case_id, observation_id)
-    if (
-        source is None
-        or not source.usable_stdout
-        or source.case_id != case_id
-        or raw not in source.raw_output_refs
-        or raw.stream != "stdout"
-        or not 0 < len(data) <= MAX_WINDOW_BYTES
-        or start < 0
-        or start + len(data) > raw.captured_bytes
-    ):
+    if source is None or source.case_id != case_id or source.observation_id != observation_id:
         raise ContractViolation("EVIDENCE_SPAN_INVALID")
     end = start + len(data)
-    digest = sha256(data).hexdigest()
     for span in tx.observation_spans(case_id, observation_id):
         if (span.stream, span.start_byte, span.end_byte) == (raw.stream, start, end):
-            if span.blob_digest != raw.digest or span.slice_digest != digest:
-                raise ContractViolation("SPAN_CONTENT_CONFLICT")
-            return span
-    # Revalidate before insertion, including partial windows from external reads.
-    if start == 0 and end == raw.captured_bytes:
-        valid = digest == raw.digest
+            span_id = span.span_id
+            break
     else:
-        valid = (
-            tx.raw_outputs(case_id).read_range(raw.digest, raw.captured_bytes, start, end).data
-            == data
-        )
-    if not valid:
-        raise ContractViolation("EVIDENCE_ARCHIVE_INTEGRITY")
-    span = EvidenceSpan(
-        span_id=tx.next_span_id(case_id),
-        observation_id=observation_id,
-        stream=raw.stream,
-        start_byte=start,
-        end_byte=end,
-        blob_digest=raw.digest,
-        slice_digest=digest,
-    )
-    tx.retain_span(case_id, span)
-    return span
+        span_id = tx.next_span_id(case_id)
+    candidate = EvidenceSpan.from_capture(span_id, source, raw, start, data)
+    retained, _ = tx.retain_span(case_id, candidate)
+    return retained

@@ -57,26 +57,25 @@ def project(case_id, events, observations, spans, notes):
 
     def window(ref):
         span = spans.get(ref)
-        if not span or span.observation_id not in state:
+        if not span or ref in state or span.observation_id not in state:
             return
-        text = state[span.observation_id]["streams"].get(span.stream)
-        if text is None:
-            return
-        data = text.encode()[span.start_byte : span.end_byte]
-        if hashlib.sha256(data).hexdigest() != span.slice_digest:
-            notes.append(f"{ref} 切片摘要不匹配")
-            return
-        put(
-            "span",
-            ref,
-            dict(
-                observation_id=span.observation_id,
-                stream=span.stream,
-                start=span.start_byte,
-                end=span.end_byte,
-                text=data.decode(),
-            ),
-        )
+        obs = state[span.observation_id]
+        value = span.model_dump(mode="json")
+        value["start"] = value.pop("start_byte")
+        value["end"] = value.pop("end_byte")
+        text = obs["streams"].get(span.stream)
+        if text is not None:
+            data = text.encode()[span.start_byte : span.end_byte]
+            if (
+                any(r["stream"] == span.stream and r["digest"] == span.blob_digest
+                    for r in obs["raw_output_refs"])
+                and len(data) == span.end_byte - span.start_byte
+                and hashlib.sha256(data).hexdigest() == span.slice_digest
+            ):
+                value["text"] = data.decode()
+            else:
+                notes.append(f"{ref} 归档或切片校验失败")
+        put("span", ref, value)
 
     for event in events:
         raw = event["raw"]
@@ -94,10 +93,9 @@ def project(case_id, events, observations, spans, notes):
                     put("obs", oid, obs)
         if raw["kind"] == "material_delivered":
             delivered[actor].update(raw.get("raw_spans", []))
-            for ref in raw.get("raw_spans", []):
-                window(ref)
         if raw["kind"] == "action" and isinstance(result, dict):
-            window(result.get("material_ref"))
+            if raw["name"] in {"read_cli", "read_observation"} and raw["outcome"] == "EXECUTED":
+                window(result.get("material_ref"))
             if "_topology_transition" in result:
                 try:
                     graph = transition(graph, event, result, delivered[actor], spans)
@@ -122,3 +120,5 @@ def project(case_id, events, observations, spans, notes):
                 )
     if missing := observations.keys() - state.keys():
         notes.append(f"{len(missing)} 条观测未能定位创建步骤，未投影。")
+    if missing := spans.keys() - state.keys():
+        notes.append(f"{len(missing)} 条证据片段未能定位注册步骤，未投影。")

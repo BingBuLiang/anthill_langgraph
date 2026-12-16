@@ -251,3 +251,19 @@ def test_span_storage_preserves_limits_per_window_and_case(tmp_path):
             register_span(tx, CASE, "O1", raw, len(data), b"x")
     with store.transaction(write=False) as tx:
         assert len(tx.observation_spans(CASE, "O1")) == 9
+
+
+async def test_empty_first_search_page_preserves_later_hit(tmp_path):
+    store = SQLiteDomainStore(tmp_path / "later.db")
+    record, call, context, _, _ = archive_case(store)
+    row = record(data=b"x" * 109405 + b"VRRP", truncated=True)
+    await call("search_observations", query="VRRP")
+    first = loads(context()["projection"]["native_history"][-1]["content"])["result"]
+    assert first["matches"] == [] and first["next_cursor"]
+    assert "Search incomplete" in first["meaning"] and "Capture truncated" in first["meaning"]
+    await call("search_observations", query="VRRP", cursor=first["next_cursor"])
+    last = loads(context()["projection"]["native_history"][-1]["content"])["result"]
+    assert last["matches"] and last["next_cursor"] is None
+    assert "Capture truncated" in last["meaning"]
+    with store.transaction(write=False) as tx:
+        assert tx.observation(CASE, "O1") == row and not tx.spans(CASE)

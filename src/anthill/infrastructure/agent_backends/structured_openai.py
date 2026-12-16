@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from hashlib import sha256
 from json import dumps, loads
+from re import match
 from typing import Protocol
 from urllib.parse import urlsplit
 
@@ -37,6 +38,24 @@ def _unsupported_outputs(message: BaseModel) -> set[str]:
             and type(audio["expires_at"]) is int):
         unsupported.discard("audio")
     return unsupported
+
+
+def _context_rejected(error) -> bool:
+    """Only explicit context-window rejections, never transport or quota failures."""
+    if getattr(error, "status_code", None) not in (400, 422):
+        return False
+    limits = ("context_length_exceeded", "context_window_exceeded")
+    if error.code in limits or error.type in limits:
+        return True
+    if error.code not in (None, "invalid_request_error", "invalid_request"):
+        return False
+    body = error.body
+    message = body.get("message") if isinstance(body, dict) else None
+    return isinstance(message, str) and bool(match(
+        r"this model's maximum context length is [\d,]+ tokens[.]? "
+        r"however, (?:you requested|your messages resulted in) [\d,]+ tokens\b",
+        message.strip().lower(),
+    ))
 
 
 def _unsent(code: str) -> ModelCallFailed:
@@ -273,6 +292,9 @@ class OpenAIStructuredModel:
             # The SDK wraps request-hook failures as connection errors.
             if isinstance(error.__cause__, ModelCallFailed):
                 raise error.__cause__ from None
+            if submitted is not None and _context_rejected(error):
+                self._trace.append("provider_failure", {**binding, "reason_code": "LLM_INPUT_LIMIT"})
+                raise ModelCallFailed("LLM_INPUT_LIMIT", stage="PROVIDER_REJECTED") from None
             self._trace.append("provider_failure", binding)
             raise RuntimeError("PROVIDER_ERROR") from None
         if submitted is None or len(response.choices) != 1:

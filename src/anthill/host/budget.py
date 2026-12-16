@@ -294,16 +294,18 @@ def diagnosis_budget(
 
 def reserve(
     tx, case_id: str, turn: str, token_bound: int | None, *, handoff=False,
-) -> None:
-    """Claim the entire authorized per-call ceiling before leaving the write transaction."""
+) -> dict[BudgetResource, int | None]:
+    """Reserve the call and return the shared balance including this call."""
     if type(token_bound) is not int or token_bound <= 0:
         raise BudgetExceeded("COST_BOUND_UNAVAILABLE")
     revision, ledger = tx.budget(case_id)
     request = {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: token_bound}
     if not handoff and BudgetResource.LLM_REGULAR_CALL in ledger.limits:
         request[BudgetResource.LLM_REGULAR_CALL] = 1
+    remaining = {resource: ledger.remaining(resource) for resource in sorted(ledger.limits)}
     ledger.reserve(turn, request)
     tx.replace_budget(case_id, ledger, expected_revision=revision)
+    return remaining
 
 
 def settle(

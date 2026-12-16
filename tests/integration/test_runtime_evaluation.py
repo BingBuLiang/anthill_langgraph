@@ -138,6 +138,8 @@ async def diagnose(
                 rows = feedback_from_wire(context, body)
                 view = {**context, "projection": {**context["projection"], "feedback": rows}}
                 actions = respond(view)
+                if isinstance(actions, httpx.Response):
+                    return actions
             except Exception as error:
                 errors.append(error)
                 raise

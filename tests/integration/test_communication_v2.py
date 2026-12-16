@@ -137,6 +137,19 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
         ref = general[name]["parameters"]["properties"]["hypothesis"]["description"]
         assert "record_hypotheses" in ref and "revise_hypothesis" in ref
         assert "Do not construct" in ref
+    request = general["request"]["parameters"]["properties"]
+    assert "targets or instruction" in request["receiver"]["description"]
+    assert "current, delivered" in request["hypothesis"]["description"]
+    assert "never access restrictions" in request["targets"]["description"]
+    revision = general["revise_hypothesis"]["parameters"]["properties"]["ref"]
+    assert "record_hypotheses" in revision["description"]
+    assert "record_claims" in menus[HVA]
+    for menu in menus.values():
+        search = menu["search_observations"]
+        assert "only to this page" in search["description"]
+        assert "next_cursor" in search["parameters"]["properties"]["cursor"]["description"]
+        for name in {"request", "report"} & menu.keys():
+            assert not {"if", "then", "else", "oneOf", "allOf"} & menu[name]["parameters"].keys()
     report = menus[HVA]["report"]["parameters"]["properties"]
     for key in ("coverage", "verdict", "reason"):
         assert "Required for HVA" in report[key]["description"]
@@ -245,7 +258,8 @@ async def test_new_version_opens_another_request_and_cancel_is_local(tmp_path, m
             if n == 4:
                 assert ctx["projection"]["feedback"][0]["outcome"] == "EXECUTED"
                 cancel = "cancel_request", {"request_id": "Q1"}
-                return [request, cancel, cancel, WAIT]
+                stale = ("request", {"receiver": HVA, "hypothesis": original[0]})
+                return [stale, request, cancel, cancel, WAIT]
             return [WAIT]
         if ctx["inbound"] == ["Q1"]:
             return [WAIT]
@@ -257,6 +271,7 @@ async def test_new_version_opens_another_request_and_cancel_is_local(tmp_path, m
         assert tx.message(CASE, "Q1")["hypothesis"] == original[0]
         assert tx.message(CASE, "Q2")["hypothesis"] == original[0].removesuffix("@1") + "@2"
         log = tx.diagnosis_events(CASE)
+        assert any(e.get("reason_code") == "REQUEST_TARGET_UNAVAILABLE" for e in log)
         assert [(e["request_id"], e["outcome"]) for e in log if e["kind"] == "closed"] == [
             ("Q1", "CANCELLED"),
             ("Q2", "REPORTED"),
@@ -265,3 +280,58 @@ async def test_new_version_opens_another_request_and_cancel_is_local(tmp_path, m
             "cancel_request",
             "report",
         ]
+
+
+async def test_reference_and_reply_errors_on_wire(tmp_path, monkeypatch):
+    from test_runtime_evaluation import CANDIDATE, proposal
+
+    store = SQLiteDomainStore(tmp_path / "admission.db")
+    turns = Counter()
+    fabricated = "hyp:description of a possible mechanism"
+    _, invalid = proposal(fabricated, [])
+    del invalid["reports"]
+
+    def respond(ctx):
+        actor = ctx["capability"]
+        turns[actor] += 1
+        feedback = ctx["projection"]["feedback"]
+        if actor == GDA:
+            if turns[actor] == 1:
+                return [
+                    ("save_diagnosis", invalid),
+                    ("request", {"receiver": HVA}),
+                    ("request", {"receiver": HVA, "hypothesis": fabricated}),
+                    ("request", {"receiver": SCOPING}),
+                    CANDIDATE,
+                ]
+            if turns[actor] == 2:
+                assert [item["reason_code"] for item in feedback[:-1]] == [
+                    "HYPOTHESIS_NOT_FOUND", "HYPOTHESIS_REQUIRED",
+                    "REQUEST_TARGET_UNAVAILABLE", "EXPLORATION_TARGET_REQUIRED",
+                ]
+                [issue] = feedback[0]["result"]["errors"]
+                assert issue["field"] == "hypothesis" and "record_hypotheses" in issue["guidance"]
+                [pin] = feedback[-1]["result"]["hypotheses"]
+                return [("request", {"receiver": HVA, "hypothesis": pin}), WAIT]
+            return [WAIT]
+        assert actor == HVA and ctx["inbound"] == ["Q1"]
+        if turns[actor] == 1:
+            return [
+                ("report", {"request_id": "Q1"}),
+                ("report", {"request_id": "Q1", "coverage": "FULL_MECHANISM",
+                            "verdict": "SUPPORTED", "reason": "No references supplied."}),
+                ("report", {"request_id": "Q999"}),
+            ]
+        assert [row["reason_code"] for row in feedback] == [
+            "COVERAGE_REQUIRED", "REPORT_EVIDENCE_DENIED", "REQUEST_CLOSED",
+        ]
+        for row, field in zip(feedback, ("coverage", "references", "request_id"), strict=True):
+            [issue] = row["detail"]
+            assert issue["field_path"] == field and issue["next_step"]
+        return [inconclusive("Q1", "Unknown cause."), WAIT]
+
+    await diagnose(store, monkeypatch, respond)
+    assert turns[HVA] == 2
+    with store.transaction(write=False) as tx:
+        assert not tx.saved_result(CASE, "R1")
+        assert len(list(formal_reports(tx, CASE))) == 1

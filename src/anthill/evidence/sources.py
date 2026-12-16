@@ -84,7 +84,7 @@ def inspection_visible(tx, case_id, actor, result, allow_text):
         raw = capture_for(row, span)
         archive = tx.raw_outputs(case_id)
         data = archive.read_range(raw.digest, raw.captured_bytes, span.start_byte, span.end_byte).data
-        verify_slice(span, data)
+        verify_slice(row, raw, span, data)
         return data == result["text"].encode()
     except (DomainError, RawOutputError):
         return False
@@ -116,7 +116,7 @@ def bounded_lookup(tx, case, epochs, allow_text, reserve=None):
                     reserve(raw.captured_bytes)
                 captures[key] = tx.raw_outputs(case_id).read_capture(*key, account=lambda _: None)
             data = captures[key][span.start_byte:span.end_byte]
-            verify_slice(span, data)
+            verify_slice(row, raw, span, data)
             return span.span_id
         except BudgetExceeded:
             raise

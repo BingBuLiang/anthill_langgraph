@@ -15,7 +15,12 @@ from anthill.case.tools import (
     result_rejection,
     saved_result_coverage,
 )
-from anthill.communication.tools import close_request, send
+from anthill.communication.tools import (
+    HandoffReferencesDenied,
+    close_request,
+    report_rejection,
+    send,
+)
 from anthill.context.tools import PERMISSION_GUIDANCE as CONTEXT_GUIDANCE
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue
@@ -215,7 +220,9 @@ def dispatch(
             code if isinstance(code, str) and fullmatch("[A-Z][A-Z0-9_]{1,95}", code)
             else "CONTRACT_DENIED"
         )}
-        if isinstance(error, ReferenceIssue):
+        if isinstance(error, HandoffReferencesDenied):
+            feedback["detail"] = error.detail
+        elif isinstance(error, ReferenceIssue):
             detail = {"stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
                       "message": error.guidance[:480] or "Select an authorized, delivered reference."}
             if name in COGNITION_WRITE_TOOLS:
@@ -235,6 +242,8 @@ def dispatch(
         }:
             code = "INVALID_ACTION"
         feedback = {"outcome": "REJECTED", "reason_code": code}
+    if name == "report" and feedback["outcome"] == "REJECTED":
+        report_rejection(feedback)
     if name in {"save_diagnosis", "finish"} and feedback["outcome"] == "REJECTED":
         result_rejection(feedback)
     if name in {"read_cli", "cancel_request"} and feedback["outcome"] == "REJECTED":

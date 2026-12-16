@@ -20,6 +20,7 @@ from anthill.evidence.pool import EvidenceSpan
 
 
 def fixture_result(selections=()):
+    version = VersionAnchor(config_epoch="epoch:1", observed_at="2026-01-01T00:00:00Z")
     locations = (
         FaultLocation(device="edge-b", object="policy attached to Transit 北", fault_kind="INCORRECT",
                       references=("E1",)),
@@ -33,9 +34,12 @@ def fixture_result(selections=()):
                            output_selections=selections, mechanisms={"H": "filtering"}),),
         config_epoch="epoch:1",
         source_bindings={ref: SourceBinding(
-            operation="READ_CLI", version=VersionAnchor(
-                config_epoch="epoch:1", observed_at="2026-01-01T00:00:00Z"),
+            operation="READ_CLI", version=version,
             span=EvidenceSpan(span_id=ref, observation_id="O1", stream="stdout",
+                device="fixture", command="display", origin="UNKNOWN",
+                captured_bytes=2, capture_complete=True, truncated=False,
+                coverage={"domain": "fixture"}, version=version,
+                initiator=None, executor=None,
                 start_byte=i, end_byte=i+1, blob_digest="a"*64, slice_digest="b"*64))
             for i, ref in enumerate(("E1", "E2"))},
     )

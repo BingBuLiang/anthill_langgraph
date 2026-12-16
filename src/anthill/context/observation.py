@@ -32,6 +32,9 @@ def observation_index(observations, *, actor: str, verification: bool) -> list[d
         {
             "observation_id": row.observation_id, "device": row.device,
             "operation": row.operation, "status": row.status.value,
+            **({"command": row.request.command} if row.request else {}),
+            "collected_at": row.collected_at.isoformat(),
+            **({"raw_archive_status": row.raw_archive_status} if row.raw_archive_status else {}),
             "truncated": row.truncated,
             **({"cli_status": row.payload["cli_status"]} if row.payload.get("cli_status") else {}),
         }

@@ -57,7 +57,6 @@ def analyze(events):
             counts[group] += int(change["op"] == "add") - int(change["op"] == "remove")
         if e["changes"]:
             evolution.append([i, counts.copy()])
-        if any(c["group"] != "span" for c in e["changes"]):
             if len(quiet) > 3:
                 runs.append(quiet[:-1])
             quiet = []

@@ -115,6 +115,75 @@ async def test_message_focus_survives_followup_without_raw_receipts(tmp_path, mo
             assert "E1" not in material_delivered(tx, CASE, actor)
 
 
+async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "graph.db")
+    wires, versions = [], []
+
+    def respond(ctx):
+        n = len(wires)
+        view = json.loads(wires[-1]["messages"][-1]["content"])["projection"]
+        graph = view["cognition"]
+        nodes = {row["communication_id"]: row for row in graph["nodes"]}
+        if n == 1:
+            return [read("ip addr")]
+        if n == 2:
+            return [("record_hypotheses", {"hypotheses": [
+                {"mechanism": "Assigned candidate."}, {"mechanism": "Other candidate."},
+            ]}), ("record_claims", {"claims": [{"statement": "Local fact.", "sources": ["E1"]}]})]
+        if n == 3:
+            versions.append(nodes["H2"]["version_ref"])
+            return [("request", {"receiver": HVA, "hypothesis": "H1"}), WAIT]
+        if ctx["capability"] == HVA:
+            assert ctx["inbound"] == ["Q1"]
+            assert "private-owner-output" not in json.dumps(wires[-1])
+            assert "E1" not in view["material_refs"]
+            assert {"H1", "H2", "C1"} <= nodes.keys()
+            assert nodes["H2"]["version_ref"] == versions[0]
+            assert any(r["source"]["ref"] == "E1" for r in graph["relations"])
+            assert any(e["version_ref"] == "E1" for e in view["evidence_index"])
+            if n == 4:
+                return [
+                    ("inspect_evidence", {"ref": "E1"}),
+                    ("record_claims", {"relations": [{
+                        "source": nodes["C1"]["version_ref"], "target": versions[0],
+                        "relation": "SUPPORTS", "reason": "Outside this assignment.",
+                    }]}),
+                    read("ip route"),
+                ]
+            if n == 5:
+                inspect, write, _ = ctx["projection"]["feedback"]
+                assert inspect["reason_code"] == "EVIDENCE_NOT_DELIVERED"
+                assert "HYPOTHESIS_OUTSIDE_SCOPE" in str(write)
+                claim = {"statement": "Peer fact.", "sources": ["E2"]}
+                return [("record_claims", {"claims": [claim]})]
+            assert n == 6 and "C2" in nodes
+            return [inconclusive("Q1", "Mechanism unresolved."), WAIT]
+        assert "private-verifier-output" not in json.dumps(wires[-1])
+        assert "E2" not in view["material_refs"]
+        assert nodes["C2"]["statement"] == "Peer fact."
+        assert {r["source"]["ref"] for r in graph["relations"]} == {"E1", "E2"}
+        assert {e["version_ref"] for e in view["evidence_index"]} == {"E1", "E2"}
+        if n == 7:
+            return [("revise_hypothesis", {"ref": versions[0], "mechanism": "Revised candidate."})]
+        assert nodes["H2"]["mechanism"] == "Revised candidate."
+        assert versions[0] not in json.dumps(graph)
+        if n == 8:
+            return [("recall_context", {"ref": versions[0]})]
+        if n == 10:
+            return [("finish", {"results": ["R1"]})]
+        [old] = ctx["projection"]["feedback"][0]["result"]["cognition_graph"]["nodes"]
+        assert old["version_ref"] == versions[0] and old["mechanism"] == "Other candidate."
+        return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "Mechanism unresolved."})]
+
+    await run_captures(store, monkeypatch, respond, {"EXAMPLE": {
+        "ip addr": "private-owner-output", "ip route": "private-verifier-output",
+    }}, submitted=wires)
+    assert len(wires) == 10
+    with store.transaction(write=False) as tx:
+        assert "E1" not in material_delivered(tx, CASE, HVA)
+        assert "E2" not in material_delivered(tx, CASE, GDA)
+
+
 async def test_empty_and_denied_reads_leave_the_next_batch_usable(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "empty.db")
     wires = []

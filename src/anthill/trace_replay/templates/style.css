@@ -8,7 +8,7 @@ button:hover,select:hover{border-color:var(--teal);color:var(--teal)}
 button:disabled{opacity:.4}
 header button{background:#213e5a;border-color:#41617b}header button:hover{color:white}
 #controls{padding:12px 20px;background:white;border-bottom:1px solid var(--line)}
-#play,#stats,.active{background:var(--teal);color:white;border-color:var(--teal)}
+#play,#stats,.active,nav button.active:hover{background:var(--teal);color:white;border-color:var(--teal)}
 #seek{flex:1;accent-color:var(--teal);min-width:40px}#step{width:78px}
 main{display:grid;grid-template-columns:245px minmax(0,1fr) minmax(330px,27vw);height:calc(100dvh - 126px);gap:12px;padding:12px}
 aside,article,dialog,.card{background:white;border:1px solid var(--line);border-radius:12px;min-width:0;overflow:auto}
@@ -41,3 +41,11 @@ dialog{width:min(950px,94vw);color:inherit;max-height:90vh;padding:24px}dialog::
 table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid var(--line);padding:7px;text-align:left}
 @media(max-width:1100px){main{grid-template-columns:205px 1fr;height:auto}aside:first-child,article{height:72vh}#inspector{grid-column:1/-1}}
 @media(max-width:700px){header,#controls{flex-wrap:wrap;padding:8px;gap:5px}main{display:flex;flex-direction:column;padding:5px}aside:first-child{height:200px}article{height:auto}#view{max-height:75vh}header code{display:none}}
+.device-links,.device-pair{display:grid;grid-template-columns:24% 1fr;margin:6px 0}
+.device-pair{grid-template-columns:1fr 31.58%}
+.device-links>button,.device-pair>button{color:var(--ink);background:#eef5fa;font-size:12px;font-weight:600;min-width:0}
+.cable{display:grid;grid-template-columns:1fr 1fr;position:relative;padding:5px 0}
+.cable:before{content:'';position:absolute;top:18px;width:100%;border-top:2px solid var(--teal)}
+.cable button{grid-column:1/-1;justify-self:center;position:relative;padding:2px 7px;font-size:12px;color:var(--teal)}
+.cable small{margin:2px 5px 0;font:11px monospace}
+.cable small:last-child{text-align:right}

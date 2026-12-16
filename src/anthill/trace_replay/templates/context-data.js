@@ -146,7 +146,7 @@ function viewKey(group,row){
 }
 function visibility(request,scope){
   const data=profile(request), projection=data?.projection
-  const groups={topology:['node','edge'],cognition:['hyp','claim','rel','eval'],materials:['obs','ev','span']}[scope]
+  const groups={topology:['node','edge'],cognition:['hyp','claim','rel','eval'],materials:['obs','span']}[scope]
   const snapshot=beforeRequest(request)
   const shared=snapshot.filter(c=>groups.includes(c.group))
   if(scope==='cognition'){
@@ -156,7 +156,7 @@ function visibility(request,scope){
       if(c.group==='eval')for(const b of c.value.basis||[])used.add(b.ref)
     }
     for(const c of snapshot){
-      if(['ev','span'].includes(c.group)&&used.has(c.key))
+      if(c.group==='span'&&used.has(c.key))
         shared.push({...c,group:'citation',value:{ref:c.key,observation_id:c.value.observation_id}})
     }
   }
@@ -174,7 +174,7 @@ function visibility(request,scope){
     for(const v of graph?.relations||[])append('rel',v)
   }else{
     for(const v of projection?.observation_summary||[])append('obs',v)
-    for(const v of projection?.evidence_index||[])append('ev',v)
+    for(const v of projection?.evidence_index||[])append('span',{...v,start:v.byte_range?.[0],end:v.byte_range?.[1]})
     for(const w of data?.windows||[])append('span',w.row)
   }
   function key(c){
