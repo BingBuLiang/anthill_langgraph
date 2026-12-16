@@ -19,6 +19,14 @@ from anthill.host.history import (
 )
 from anthill.host.policy import message_pins, require_current_basis
 from anthill.reasoning.graph import EpistemicState
+from anthill.reasoning.provenance import trace
+from anthill.reasoning.records import BoundRef
+
+
+def _basis_relations(state, pin):
+    ref, version = pin.rsplit("@", 1)
+    root = BoundRef(ref=ref, version=int(version))
+    return trace(state, root, historical=True, include_refutations=False).relations
 
 
 def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_basis=dict):
@@ -38,9 +46,7 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
         if ref != f"{canonical_ref(ref)}@{version}" or ref not in delivered_material:
             raise ContractViolation("REPORT_EVIDENCE_DENIED")
 
-    from anthill.reasoning.provenance import structural_dependencies, trace
-    from anthill.reasoning.records import BoundRef
-    from anthill.topology.versions import topology_version
+    from anthill.topology.versions import topology_ref, topology_version
 
     def freeze_basis(pins):
         closure = {}
@@ -58,15 +64,13 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
                 sources = [source.span.span_id for source in decision.sources]
             except DomainError:
                 raise ContractViolation("REPORT_EVIDENCE_DENIED") from None
-            ref, version = pin.rsplit("@", 1)
-            root = BoundRef(ref=ref, version=int(version))
-            dependencies = structural_dependencies(state, root)
-            ancestry = trace(state, root, historical=True, include_refutations=False)
+            edges = _basis_relations(state, pin)
+            dependencies = {edge.source for edge in edges if topology_ref(edge.source.ref)}
             closure[pin] = {
                 **({"structure": {p.ref: p.version for p in dependencies}} if dependencies else {}),
                 "claims": [f"{claim.ref}@{claim.version}" for claim in decision.claims],
                 "evidence": sources,
-                "relations": [edge.ref for edge in ancestry.relations],
+                "relations": [edge.ref for edge in edges],
             }
         return closure
 
@@ -117,6 +121,15 @@ def current_reports(
             for proof in proofs
         ):
             continue
+        # Pre-correction REPORTs lack edge pins. Resolve only their original ancestry.
+        if state.retracted and any("relations" not in proof for proof in proofs):
+            events = tx.diagnosis_events(case_id)
+            end = next(i for i, e in enumerate(events)
+                       if e["kind"] == "closed" and e.get("message_id") == msg["message_id"])
+            original = EpistemicState.from_events(case_id, events[:end])
+            if any(edge.ref in state.retracted for pin in msg["references"]
+                   for edge in _basis_relations(original, pin)):
+                continue
         sources = tuple(dict.fromkeys(ref for proof in proofs for ref in proof["evidence"]))
         if any(not source_current(pin) for pin in sources):
             continue
@@ -147,6 +160,12 @@ def require_selected_reports(target, refs, field, *, current, delivered):
                 ]},
             )
         candidates.append(current[ref, target])
+    _check_report_refutations(target, field, current, delivered)
+    if not candidates or not all(full_support(item) for item in candidates):
+        raise ContractViolation("RCA_INDEPENDENT_HVA_REPORT_REQUIRED")
+
+
+def _check_report_refutations(target, field, current, delivered):
     conflicts = [
         {"verdict": "REFUTED", "target": target, **(
             {"report": mid} if target in delivered.get(mid, ()) else {"withheld": True}
@@ -159,8 +178,6 @@ def require_selected_reports(target, refs, field, *, current, delivered):
             guidance="Review the independent REFUTED REPORT for this version.",
             details={"target": target, "conflicts": conflicts},
         )
-    if not candidates or not all(full_support(item) for item in candidates):
-        raise ContractViolation("RCA_INDEPENDENT_HVA_REPORT_REQUIRED")
 
 
 def report_guidance(target, current, delivered):
@@ -200,6 +217,7 @@ def select_support(action, current, delivered, result_ref):
             and full_support(review)
         ]
         if result_ref is not None or len(matches) != 1:
+            _check_report_refutations(action.hypothesis, "reports", current, delivered)
             raise ContractViolation("RCA_INDEPENDENT_HVA_REPORT_REQUIRED")
         action = action.model_copy(update={"reports": tuple(matches)})
     return action

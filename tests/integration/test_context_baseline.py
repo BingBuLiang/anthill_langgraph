@@ -144,6 +144,8 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
                 {"mechanism": "Assigned candidate."}, {"mechanism": "Other candidate."},
             ]}), ("record_claims", {"claims": [{"statement": "Local fact.", "sources": ["E1"]}]})]
         if n == 3:
+            assert view["evidence_index"][0]["referenceable"]
+            assert [edge["relation"] for edge in graph["relations"]] == ["GROUNDS"]
             versions.append(nodes["H2"]["version_ref"])
             return [("request", {"receiver": HVA, "hypothesis": "H1"}), WAIT]
         if ctx["capability"] == HVA:
@@ -177,7 +179,7 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
                 assert "HYPOTHESIS_OUTSIDE_SCOPE" in str(write)
                 return [("record_evidence", {"observation_id": "O2", "line_ranges": [[1, 1]]})]
             if n == 6 and "C2" not in nodes:
-                claim = {"statement": "Peer fact.", "sources": ["E2"]}
+                claim = {"statement": "Peer fact.", "sources": ["E1", "E2"]}
                 return [("record_claims", {"claims": [claim]})]
             assert n == 6 and "C2" in nodes
             return [inconclusive("Q1", "Mechanism unresolved."), WAIT]

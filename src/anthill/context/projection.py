@@ -301,6 +301,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     shared = {pin for _, entry in tx.actor_events(case_id, actor, kinds=("material_delivered",))
               for pin in (*entry.get("resident_evidence", ()), *entry.get("evidence_prefixes", {}).values())
               if pin not in excluded}
+
     def presentation():
         view = present(output, units, boundary)
         if view.get("evidence_index"):

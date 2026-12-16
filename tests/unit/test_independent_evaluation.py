@@ -289,6 +289,12 @@ def test_non_support_can_report_but_cannot_complete(authority, coverage, verdict
         ref = assess(tx, evidence, coverage=coverage, verdict=verdict)
         with pytest.raises(ContractViolation, match=error):
             finish(tx, [ref])
+        if verdict == "REFUTED":
+            with pytest.raises(ContractViolation, match=error) as rejected:
+                action = single_proposal(TARGET, [])
+                del action["reports"]
+                propose_result(tx, CASE, ROOT, action)
+            assert rejected.value.details["conflicts"][0]["report"] == ref
         assert tx.get(CASE).status == CaseStatus.RUNNING
 
 
@@ -602,7 +608,7 @@ def test_t39_config_locations_freeze_only_valid_sources(authority, mode, error):
 
 @pytest.mark.parametrize("revise_after_assessment", [False, True])
 def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
-    authority, revise_after_assessment
+    authority, revise_after_assessment, monkeypatch
 ):
     store, evidence = authority
     with store.transaction() as tx:
@@ -656,6 +662,11 @@ def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
             }
             tx.record(CASE, kind="relation_retracted", relation_ref=commit.relations[0].ref,
                       actor=producer.instance_handle, reason="Incorrect grounding")
+            with pytest.raises(ContractViolation, match="RCA_REPORT_NOT_CITED_OR_DELIVERED"):
+                finish(tx, [ref])
+            # Replay the same original REPORT in the pre-correction storage format.
+            del event["claim_basis"][exact]["relations"]
+            monkeypatch.setattr("anthill.host.report_authority.formal_reports", lambda *_: [event])
             with pytest.raises(ContractViolation, match="RCA_REPORT_NOT_CITED_OR_DELIVERED"):
                 finish(tx, [ref])
 

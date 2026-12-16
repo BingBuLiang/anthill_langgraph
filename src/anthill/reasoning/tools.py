@@ -6,8 +6,8 @@ from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue, bind_delivered_version
 from anthill.evidence.anchors import span_bytes
 from anthill.host.history import assigned_hypotheses, delivered_messages, delivery_receipt, material_delivered
-from anthill.host.report_authority import current_reports
 from anthill.host.policy import bind_topology, require_current_basis
+from anthill.host.report_authority import current_reports
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.proposals import Proposal, ReviseHypothesis, compile_cognition, inline_sources, proposal_field
@@ -196,6 +196,8 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
             message=(f"{current} recorded. Reports bound to {previous_pin} do not transfer."
                      if current != previous_pin else f"{current} retained. No new version was created."),
         )
+    if any(edge.ref in state.retracted for edge in commit.relations):
+        receipt["message"] = "Previously retracted links remain inactive. " + receipt.get("message", "")
     return receipt
 
 

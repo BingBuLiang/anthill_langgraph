@@ -207,7 +207,11 @@ async def test_exact_identity_across_sources_search_and_failed_batch(tmp_path):
     other = await call("record_evidence", observation_id="O2", **selection)
     assert other["result"]["evidence_refs"] == ["E3", "E4"]
     repeated = await call("record_evidence", observation_id="O1", **selection)
-    assert repeated["result"] == result["result"]
+    assert result["result"]["status"] == "RECORDED"
+    assert repeated["result"] == {
+        **result["result"], "status": "UNCHANGED",
+        "message": "These spans already exist. No new evidence was created.",
+    }
     denied = await call("record_evidence", observation_id="O2", line_ranges=[[3, 3], [1, 3]])
     assert denied["reason_code"] == "BUDGET_EXHAUSTED"
     matches = await call("search_evidence", observation_id="O2", device="CE")

@@ -12,18 +12,10 @@ Verdict = Literal["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
 
 
 class Request(StrictModel):
-    """Ask another agent to investigate a specific question.
-
-    Ask Scoping to discover or clarify physical connectivity.
-
-    GDA can ask HVA to independently evaluate a testable causal
-    hypothesis, including when evidence is incomplete, necessary
-    conditions remain unresolved, or competing explanations exist.
-
-    HVA independently investigates supporting evidence and
-    counterevidence. The hypothesis does not need to be confirmed
-    before requesting verification. For reassessment, identify the
-    disputed relation in instruction and leave independent judgment open.
+    """Ask Scoping about physical connectivity or HVA to test a causal hypothesis
+    even with incomplete evidence or competing explanations. HVA investigates
+    support and counterevidence. For reassessment, name the disputed relation
+    in instruction and leave independent judgment open.
     """
 
     receiver: Text = Field(

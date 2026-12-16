@@ -134,11 +134,9 @@ class RecordHypotheses(StrictModel):
 
 
 class ReviseHypothesis(StrictModel):
-    """Revise an existing hypothesis when new findings change its mechanism, scope, or
-    supporting grounds. Use an existing hypothesis reference and preserve the continuity
-    of the investigation. Omit unchanged fields. Use the returned version for subsequent
-    references. Reports apply only to their exact version. Do not revise merely
-    to bypass an objection."""
+    """Revise when new findings change the mechanism, scope or grounds. Omit
+    unchanged fields. Use the returned version. Reports apply only to their
+    exact version. Do not revise merely to bypass an objection."""
 
     ref: Ref = Field(pattern=r"^hyp:", description=_HYPOTHESIS_REF)
     mechanism: Text | SkipJsonSchema[None] = Field(
