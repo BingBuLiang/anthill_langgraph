@@ -5,11 +5,12 @@ from hashlib import sha256
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue, bind_delivered_version
 from anthill.evidence.anchors import span_bytes
-from anthill.host.history import assigned_hypotheses, delivery_receipt, material_delivered
+from anthill.host.history import assigned_hypotheses, delivered_messages, delivery_receipt, material_delivered
+from anthill.host.report_authority import current_reports
 from anthill.host.policy import bind_topology, require_current_basis
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.graph import EpistemicState
-from anthill.reasoning.proposals import Proposal, compile_cognition, inline_sources, proposal_field
+from anthill.reasoning.proposals import Proposal, ReviseHypothesis, compile_cognition, inline_sources, proposal_field
 from anthill.reasoning.records import BoundRef, Producer
 from anthill.topology.pool import Edge, content
 from anthill.topology.versions import entity_ref, topology_ref, topology_version
@@ -166,12 +167,30 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
         event = next(e for e in events if e["kind"] == "cognition_committed"
                      and (e["payload"]["invocation"], e["payload"]["tool_call_id"]) == call)
         changed, relations_added = event["changed"], event.get("relations_added", 0)
-    return {
+    receipt = {
         "status": "RECORDED" if changed else "UNCHANGED",
         **({"relations_added": relations_added} if commit.claims or commit.relations else {}),
         "hypotheses": [f"{h.ref}@{h.version}" for h in commit.hypotheses],
         "claims": [f"{claim.ref}@{claim.version}" for claim in commit.claims],
     }
+    if isinstance(proposal, ReviseHypothesis):
+        [current] = receipt["hypotheses"]
+        [row] = commit.hypotheses
+        previous_pin = f"{row.ref}@{prior[row.ref].version}"
+        confirmed = dict(delivered_messages(tx, case_id, actor))
+        structure = topology_basis() if any(topology_ref(e.source.ref) for e in state.relations) else {}
+        reviews = current_reports(
+            tx, case_id, actor, state,
+            topology_version=lambda ref: topology_version(structure[ref]) if ref in structure else None,
+        )
+        receipt.update(
+            previous=previous_pin, current=current, relations_added=relations_added,
+            applicable_reports=[mid for mid, pin in reviews
+                                if pin == current and pin in confirmed.get(mid, ())],
+            message=(f"{current} recorded. Reports bound to {previous_pin} do not transfer."
+                     if current != previous_pin else f"{current} retained. No new version was created."),
+        )
+    return receipt
 
 
 def recover_cognition(tx, case_id):

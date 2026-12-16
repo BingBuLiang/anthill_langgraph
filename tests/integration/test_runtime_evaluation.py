@@ -344,6 +344,9 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                 assert feedback[0]["outcome"] == "EXECUTED", feedback
                 [new_ref] = feedback[0]["result"]["hypotheses"]
                 assert new_ref != targets[0] and new_ref.endswith("@2")
+                receipt = feedback[0]["result"]
+                assert (receipt["previous"], receipt["current"]) == (targets[0], new_ref)
+                assert receipt["applicable_reports"] == [] and "do not transfer" in receipt["message"]
                 reports = [
                     e["message"] for m in submitted[-1]["messages"][1:-1] if m["role"] == "user"
                     for e in json.loads(m["content"])["historical_events"]
