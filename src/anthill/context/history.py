@@ -323,8 +323,10 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
 
 def _project_skill_result(result, call, visible, turn, ordinal):
     """Project the recorded action only. Never substitute a newer library resource."""
-    if not isinstance(result, dict) or result.get("status") not in {"LOADED", "REUSED"}:
+    if not isinstance(result, dict):
         return result
+    if result.get("status") not in {"LOADED", "REUSED"}:
+        return {k: v for k, v in result.items() if k != "content_digest"}
     unavailable = {
         "status": "HISTORICAL_SOURCE_UNAVAILABLE",
         "skill_id": result.get("skill_id"), "section_id": result.get("section_id"),
@@ -359,7 +361,7 @@ def _project_skill_result(result, call, visible, turn, ordinal):
         return unavailable
     projected = {key: result[key] for key in (
         "status", "skill_id", "skill_version", "section_id", "reference_version", "references",
-        "applicability_status", "version_verified", "source_ref", "content_digest",
+        "applicability_status", "version_verified", "source_ref",
     ) if key in result}
     identity = skill_identity(result)
     if identity in visible:

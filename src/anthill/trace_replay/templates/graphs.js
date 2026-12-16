@@ -7,33 +7,126 @@ function label(c){
   if(v.relation)return v.relation+' → '+short(v.target.ref)
   return short(c.key)
 }
-function deviceLinks(){
-  const devices=new Map(group('node').filter(c=>c.value.type==='device'&&!c.value.retracted)
-    .map(c=>[c.value.id,c]))
-  const links=new Map()
-  for(const edge of group('edge')){
-    const {source,target,relation,retracted}=edge.value
-    if(retracted||relation!=='connected_to'||!devices.has(source)||!devices.has(target))continue
-    if(!links.has(source))links.set(source,new Map())
-    const neighbors=links.get(source)
-    if(!neighbors.has(target))neighbors.set(target,[])
-    neighbors.get(target).push(edge)
-  }
-  if(!links.size)return ''
-  const device=id=>keyButton(devices.get(id),id)
-  return '<h3>设备连线</h3>'+[...links].map(([source,neighbors])=>
-    '<div class="device-links">'+device(source)+'<div>'+[...neighbors].map(([target,edges])=>
-      '<div class="device-pair"><div>'+edges.map(c=>{
-        const {local_interface,neighbor_interface,aggregate}=c.value.properties||{}
-        return '<div class="cable">'+keyButton(c,[c.value.id,aggregate].filter(Boolean).join(' · '))+
-          '<small>'+esc(local_interface)+'</small><small>'+esc(neighbor_interface)+'</small></div>'
-      }).join('')+'</div>'+device(target)+'</div>'
-    ).join('')+'</div></div>'
-  ).join('')+'<h3>拓扑记录</h3>'
+let topologyLayer='all'
+const topologyLayers={
+  all:['全部','查看当前步骤已记录且未撤回的节点和边。同一条记录可以出现在多个视图中。'],
+  physical:['物理链路','看设备之间如何连接，查看链路两端的端口。物理连接本身不能证明流量可达。'],
+  l2:['L2 二层','数据链路层关注以太网帧如何在交换网络中转发。查看 VLAN 成员、Trunk 链路和生成树（STP）端口状态。'],
+  l3:['L3 三层','网络层关注 IP 报文如何跨网段转发。查看接口地址、子网、网关、路由和下一跳。'],
+  protocol:['协议拓扑','看设备通过哪些协议协作，例如 VRRP 网关主备、OSPF 邻居和生成树角色。边保留原始关系类型。'],
+  functional:['功能拓扑','看流量在哪里被处理，以及这些功能依赖哪些对象，例如地址转换（NAT）、访问控制（ACL）和 VPN。']
+}
+// Open property graph: match only stored types, relations and field names. Never parse CLI or device IDs.
+function topologyFields(c){
+  const {properties={}}=c.value
+  return Object.entries(properties).flatMap(([key,raw])=>{
+    const values=c.group==='node'?raw.map(r=>r.value):[raw]
+    return [...new Set(values.map(v=>typeof v==='string'?v:JSON.stringify(v)))].map(value=>({key,value}))
+  })
+}
+function inLayer(key,layer){
+  if(layer==='all')return true
+  const s=key.toLowerCase().replace(/[-. ]/g,'_')
+  if(layer==='protocol')return /(^|_)(protocol|vrrp|vrid|ospf|ospfv3|bgp|ibgp|ebgp|isis|is_is|rip|bfd|stp|mstp|rstp|lacp|lldp)(\d|_|$)/.test(s)
+  if(layer==='functional')return /(^|_)(functional|function|nat|snat|dnat|pat|acl|security_policy|firewall_policy|ha|hrp|vpn|ipsec|qos|load_balancer|load_balancing)(\d|_|$)/.test(s)
+  if(/(^|_)(l3|layer3|svi|vlanif|vrrp|vrid|ip|ipv4|ipv6|subnet|prefix|routed|route|routing|ospf|bgp|isis|vrf|gateway|loopback|next_hop)(\d|_|$)/.test(s))return layer==='l3'
+  if(/(^|_)(l2|layer2|vlan|pvid|dot1q|tagged|untagged|trunk|stp|mstp|rstp|lacp|eth_trunk|bridge|mac|aggregate)(\d|_|$)/.test(s))return layer==='l2'
+  if(/^(connected_to|physical_link|physical|port|cable|physical_interface|local_ports?|remote_ports?|local_interface|neighbor_interface)$/.test(s))return layer==='physical'
 }
 function topo(){
   const rows=[...group('node'),...group('edge')]
-  return (D.runtime?deviceLinks():'')+rows.map(c=>'<div>'+jump(c.step)+keyButton(c)+' '+esc(c.value.type||c.value.relation_type||'')+'</div>').join('')||empty('尚无拓扑写入')
+  if(!rows.length)return empty('尚无拓扑写入')
+  const records=list=>list.map(c=>'<div>'+jump(c.step)+keyButton(c)+' '+esc(c.value.type||c.value.relation_type||'')+
+    (c.value.retracted?' · 已撤回':'')+'</div>').join('')
+  if(!D.runtime)return records(rows)
+  const layer=topologyLayer
+  const specialized=layer==='protocol'||layer==='functional'
+  const typed=c=>inLayer(c.value.type||c.value.relation,layer)
+  const fieldsFor=c=>topologyFields(c).filter(({key,value})=>
+    inLayer(key,layer)||key==='layer'&&inLayer(value,layer)||
+    specialized&&typed(c))
+  const matches=c=>typed(c)||fieldsFor(c).length>0
+  const active=rows.filter(c=>!c.value.retracted)
+  const edges=active.filter(c=>c.group==='edge'&&matches(c))
+  const ends=new Set(edges.flatMap(c=>[c.value.source,c.value.target]))
+  const nodes=active.filter(c=>c.group==='node'&&(ends.has(c.value.id)||matches(c)))
+  const tiers=new Map()
+  for(const c of nodes){
+    const role=topologyFields(c).find(f=>f.key==='role')?.value||c.value.type
+    if(!tiers.has(role))tiers.set(role,[])
+    tiers.get(role).push(c)
+  }
+  const rank={firewall:0,router:1,core:2,aggregation:3,access:4}
+  const bands=[...tiers].sort(([a],[b])=>(rank[a]??5)-(rank[b]??5)).flatMap(([,items])=>{
+    const size=tiers.size===1&&items.length>2?Math.ceil(Math.sqrt(items.length)):4
+    return Array.from({length:Math.ceil(items.length/size)},(_,i)=>items.slice(i*size,(i+1)*size))
+  })
+  const width=Math.max(720,...bands.map(b=>b.length*180)), height=160+Math.max(0,bands.length-1)*178
+  const points=new Map(), cards=[]
+  bands.forEach((band,row)=>band.forEach((c,i)=>{
+    const v=c.value, x=width*(i+.5)/band.length, y=80+row*178
+    const fields=topologyFields(c)
+    const role=fields.find(f=>f.key==='role')?.value
+    const detail=layer==='all'?'':fieldsFor(c).map(f=>f.value).join(' · ')
+    const caption=detail||role||v.type
+    const icon=v.type==='firewall'?'<path d="M12 2 3 6v6q1 7 9 10 8-3 9-10V6Z M8 11l3 3 5-6"/>':
+      v.type==='switch'?'<rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 10h12l-3-3M18 14H6l3 3"/>':
+      '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/>'
+    points.set(v.id,{x,y})
+    cards.push(`<button class="ech-node topo-node" data-key="${esc(c.key)}" data-index="${esc(v.id)}"
+      data-kind="${esc(role||v.type)}" style="left:${100*x/width}%;top:${y}px;width:${14800/width}%"
+      title="${esc(v.id+' · '+caption)}"><svg viewBox="0 0 24 24">${icon}</svg>
+      <b>${esc(v.id)}</b><small>${esc(caption)}</small></button>`)
+  }))
+  const pairs=new Map()
+  const lines=edges.map(c=>{
+    const v=c.value,a=points.get(v.source),b=points.get(v.target)
+    if(!a||!b)return ''
+    const pair=JSON.stringify([v.source,v.target].sort()), index=pairs.get(pair)||0
+    pairs.set(pair,index+1)
+    const offset=(index%2?1:-1)*(26+Math.floor(index/2)*14)
+    let path,x,y
+    if(a.y===b.y){
+      const bend=a.y+offset*2
+      x=(a.x+b.x)/2
+      y=a.y+offset*1.5
+      path=`M${a.x} ${a.y} C${a.x} ${bend} ${b.x} ${bend} ${b.x} ${b.y}`
+    }else{
+      const start=a.x+Math.max(-50,Math.min(50,(b.x-a.x)/6))+index*10
+      const end=b.x+Math.max(-50,Math.min(50,(a.x-b.x)/6))+index*10
+      const mid=(a.y+b.y)/2
+      path=`M${start} ${a.y} C${start} ${mid} ${end} ${mid} ${end} ${b.y}`
+      const t=a.y<b.y ? .75 : .25
+      x=start+(end-start)*t*t*(3-2*t)
+      y=a.y+(b.y-a.y)*(.5*t*(3-3*t+2*t*t))
+    }
+    const fields=fieldsFor(c)
+    const info=[v.id,label(c),...fields.map(f=>f.key+' = '+f.value)].join(' · ')
+    const tag=[v.id,specialized?short(v.relation):layer!=='physical'&&v.properties.aggregate].filter(Boolean).join(' · ')
+    return `<g class="ech-edge topo-edge" data-key="${esc(c.key)}" data-from="${esc(v.source)}" data-to="${esc(v.target)}"
+      tabindex="0" role="button" aria-label="${esc(info)}"><path class="ech-hit" d="${path}"/><path d="${path}"/>
+      <text x="${x}" y="${y+4}">${esc(tag)}</text></g>`
+  })
+  const controls=Object.entries(topologyLayers).map(([id,[title,help]])=>
+    `<button data-layer="${id}" title="${esc(help)}" aria-pressed="${id===layer}">${title}</button>`).join('')
+  const hint=layer==='all'?'悬停查看连接属性，点击节点或边查看原始记录与来源。':
+    '按池内类型、关系和属性名筛选，保留匹配边的端点。'+(edges.length?'悬停查看属性。':'当前视图没有匹配的边。')
+  const detailRows=specialized?[...nodes,...edges]:
+    layer==='l3'||layer==='l2'?nodes:[]
+  const details=detailRows.map(c=>{
+    const fields=fieldsFor(c)
+    return fields.length?'<div>'+keyButton(c)+fields.map(f=>'<p><code>'+esc(f.key)+'</code> '+esc(f.value)+'</p>').join('')+'</div>':''
+  }).join('')
+  return `<section class="ech-map topo-map"><div class="ech-bar">${controls}
+    <small>${nodes.length} 节点 · ${edges.length} 边</small><button id="ech-expand">⛶ 放大</button></div>
+    <div class="topo-help" role="status">${esc(topologyLayers[layer][1])}</div>
+    <div class="ech-scroll">${nodes.length?`<div class="ech-canvas" style="min-width:${width*.88}px">
+      <div class="ech-plot" style="height:${height}px"><svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none">${lines.join('')}</svg>
+      ${cards.join('')}</div></div>`:empty('当前步骤没有匹配该层的拓扑记录。')}
+      ${details?'<div class="topo-fields">'+details+'</div>':''}</div>
+    <div class="ech-info">${hint}</div></section>
+    <details><summary>拓扑记录 · ${nodes.length+edges.length}</summary>${records([...nodes,...edges])}</details>`+
+    (layer==='all'&&rows.length>active.length?'<details><summary>已撤回</summary>'+records(rows.filter(c=>c.value.retracted))+'</details>':'')
 }
 function cognition(){
   const columns=[group('hyp'),group('claim'),[]], edges=[], missing=[]
@@ -113,6 +206,12 @@ function cognition(){
 function connectGraph(){
   const map=document.querySelector('.ech-map')
   if(!map)return
+  for(const button of map.querySelectorAll('[data-layer]'))button.onclick=()=>{
+    topologyLayer=button.dataset.layer
+    const expanded=map.classList.contains('expanded')
+    panel()
+    if(expanded)$('ech-expand').click()
+  }
   const info=map.querySelector('.ech-info'), hint=info.textContent
   const links=[...map.querySelectorAll('.ech-edge')], nodes=[...map.querySelectorAll('.ech-node')]
   function highlight(el){

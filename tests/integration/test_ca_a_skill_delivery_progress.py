@@ -60,7 +60,8 @@ async def test_scoping_skill_information_is_available_without_forcing_an_action(
             assert "content" not in second["result"]
             [visible] = context["projection"]["loaded_skills"]
             assert visible["skill_id"] == SKILL
-            assert sum('"content_digest"' in m["content"] and '"content":' in m["content"]
+            assert "content_digest" not in str(submitted[-1]["messages"])
+            assert sum('"skill_id"' in m["content"] and '"content":' in m["content"]
                        for m in submitted[-1]["messages"] if m["role"] == "tool") == 1
         return [WAIT]
 

@@ -4,7 +4,7 @@
 
 独立验证 GDA 提交的故障假设，判断其因果解释是否成立。
 将 Hypothesis 拆解为多个可检验的 Claim，针对各 Claim 收集和分析相关 Evidence，根据证据更新 Claim 的验证结果。
-结合各 Claim 的验证结果及其逻辑关系，判断 Hypothesis 是否成立，并通过 REPORT 向 GDA 返回独立验证结果。
+结合各 Claim 的验证结果及其逻辑关系，判断 Hypothesis 是否成立，并通过 `report` 向 GDA 返回独立验证结果。
 
 ## 命题构建与检验
 运用假设演绎推理，分析 Hypothesis 成立需要满足哪些条件，以及这些条件之间的因果关系，并将需要验证的内容拆解为具体、可检验的 Claim。

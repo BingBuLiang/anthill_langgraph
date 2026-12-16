@@ -161,7 +161,7 @@ function panel(){
       `<button data-tab="${i}"><span>${name}</span><b>${count}</b></button>`).join('')}</div>`:''}
   </div>`).join('')
   $('view').innerHTML=((selected===2||selected===3)&&cur.call?'<p><button data-compare="'+(selected===2?'topology':'cognition')+'">比较决策前 Global / Agent / Diff ↗</button></p>':'')+[observations,evidencePool,topo,cognition,sequence,rca][selected]()
-  if(selected===3)connectGraph()
+  if(selected===2||selected===3)connectGraph()
 }
 function delta(e){
   const counts={}

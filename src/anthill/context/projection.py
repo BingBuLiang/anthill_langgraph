@@ -89,7 +89,7 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
         "owner": owner,
         "task": (
             "\n".join(_ROOT_CAUSE_PHRASE.sub("", item.description).strip() for item in task.goal.symptoms)
-            if is_scoping else task.question
+            if row["capability"] != GENERAL else task.question
         ),
         "readable_devices": sorted(task.readable_devices),
         "excluded_fault_targets": sorted(task.excluded_fault_targets),
