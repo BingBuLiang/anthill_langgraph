@@ -65,7 +65,7 @@ async def test_denied_or_exhausted_read_does_not_fabricate_evidence(
             assert item["reason_code"] == error, item
             return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "No source was acquired."})]
         [item] = ctx["projection"]["feedback"]
-        return [("finish", {"note": "No evidence.", "results": [item["result"]]})]
+        return [("finish_diagnosis", {"note": "No evidence.", "results": [item["result"]]})]
 
     result, _ = await diagnose(
         store,

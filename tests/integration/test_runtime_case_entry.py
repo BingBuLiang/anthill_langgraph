@@ -91,7 +91,7 @@ def _run(monkeypatch, tmp_path, capsys, *, interruption=None, conclude=False, qu
                     from test_runtime_evaluation import feedback_from_wire
 
                     [proposal] = feedback_from_wire(context, body)
-                    name, args = "finish", {
+                    name, args = "finish_diagnosis", {
                         "note": "End without an asserted cause.",
                         "results": [proposal["result"]],
                     }

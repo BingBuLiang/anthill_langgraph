@@ -174,7 +174,7 @@ def check_selection(results, task):
     chosen = [canonical_ref(pin) for row in results if row.decision == DiagnosisDecision.CONCLUDE
               for pin in row.mechanisms]
     if len(set(chosen)) != len(chosen):
-        conflict("Select only one revision of each RCA in finish.results.")
+        conflict("Select only one revision of each RCA in finish_diagnosis.results.")
     selected = {canonical_ref(pin) for row in results for pin in row.mechanisms}
     if any(canonical_ref(pin) in selected for row in results for pin in row.alternatives):
         conflict("A selected RCA is also an alternative. Choose consistent Results.")

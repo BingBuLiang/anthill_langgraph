@@ -1172,10 +1172,13 @@ def terminal_setup(store):
         return {**project(tx, case, actor, turn_history), **view,
                 "material_refs": [item["result_ref"] for item in view.get("diagnostic_coverage", ())]}
 
+    def save(tx, case, actor, args):
+        return {"result": propose_result(tx, case, actor, args)}
+
     schema = {"type": "function", "function": {"name": "save_diagnosis", "parameters": {}}}
     return {
         "roles": AgentRoleRegistry([role("origin", ("save_diagnosis",)), role("worker")]),
-        "tools": {"save_diagnosis": (schema, propose_result)},
+        "tools": {"save_diagnosis": (schema, save)},
         "resolve": resolve, "admit_finish": admit_finish, "projection": terminal_projection,
     }
 
@@ -1199,7 +1202,7 @@ async def test_t21_finish_commit_survives_crash_before_cleanup(store, monkeypatc
             return [ask(), PROPOSE]
         proposal = ctx["projection"]["feedback"][-1]["result"]
         assert [row["result_ref"] for row in ctx["projection"]["diagnostic_coverage"]] == [proposal]
-        return [("finish", {"note": "Close with the stated uncertainty.", "results": [proposal]}), ask()]
+        return [("finish_diagnosis", {"note": "Close with the stated uncertainty.", "results": [proposal]}), ask()]
 
     monkeypatch.setattr(loop, "drain_cleanup", crash)
     with pytest.raises(RuntimeError, match="cleanup interrupted"):
@@ -1207,7 +1210,7 @@ async def test_t21_finish_commit_survives_crash_before_cleanup(store, monkeypatc
     rows, opened, log, ledger = snapshot(store)
     assert len(opened) == 1 and len(actions(log, "request")) == 1
     assert len([e for e in log if e["kind"] == "finished"]) == 1
-    assert len(actions(log, "finish")) == 1
+    assert len(actions(log, "finish_diagnosis")) == 1
     assert {r["status"] for r in rows.values()} == {"DONE", "SUSPENDED"}
     monkeypatch.setattr(loop, "drain_cleanup", cleanup)
     for _ in range(2):

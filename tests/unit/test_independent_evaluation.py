@@ -241,9 +241,9 @@ def commit_finish(tx, result):
 
     args = json.dumps({"results": [row.result_id for row in result.results]})
     tx.save_reply(CASE, "root-turn", {"tool_calls": [
-        {"id": "finish", "function": {"name": "finish", "arguments": args}}
+        {"id": "finish_diagnosis", "function": {"name": "finish_diagnosis", "arguments": args}}
     ]})
-    tx.complete(CASE, ROOT, result, ("root-turn", "finish"))
+    tx.complete(CASE, ROOT, result, ("root-turn", "finish_diagnosis"))
 
 
 @pytest.mark.parametrize("coverage", ["FULL_MECHANISM", "PARTIAL"])

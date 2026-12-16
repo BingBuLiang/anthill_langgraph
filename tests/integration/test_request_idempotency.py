@@ -56,7 +56,7 @@ async def test_public_question_and_same_batch_idempotency(tmp_path, monkeypatch)
         assert ctx["task"] == question
         assert not any(token in dumps(wire) for token in hidden)
         menu = {t["function"]["name"] for t in wire["tools"]}
-        assert ("finish" in menu) == (actor == GDA == ctx["owner"])
+        assert ("finish_diagnosis" in menu) == (actor == GDA == ctx["owner"])
         if actor == SCP:
             if n == 1:
                 append_observation(store)
@@ -72,7 +72,7 @@ async def test_public_question_and_same_batch_idempotency(tmp_path, monkeypatch)
             assert ctx["owner"] == GDA and private not in dumps(wire)
             assert len(ctx["events"]) == int(n == 1) and len(ctx["inbound"]) == 1
             if n == 1:
-                return [("finish", {"note": "Attempt", "results": ["R99"]})]
+                return [("finish_diagnosis", {"note": "Attempt", "results": ["R99"]})]
             return [WAIT]
         if n == 1:
             return [CANDIDATE, ("inform", {"receiver": SCP, "note": private})]
@@ -101,7 +101,7 @@ async def test_public_question_and_same_batch_idempotency(tmp_path, monkeypatch)
         assert pin in material_delivered(tx, CASE, SCP)
         assert all(pin not in material_delivered(tx, CASE, role) for role in (GDA, HVA))
         assert len(list(delivered_messages(tx, CASE, HVA))) == 1
-        [denied] = [e for e in log if e.get("name") == "finish"]
+        [denied] = [e for e in log if e.get("name") == "finish_diagnosis"]
         assert denied["outcome"] == "REJECTED"
         assert not any(e.get("outcome") == "REPORTED" for e in log)
 

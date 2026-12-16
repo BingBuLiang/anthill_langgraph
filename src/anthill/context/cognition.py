@@ -5,12 +5,15 @@ from collections.abc import Callable, Iterable, Mapping
 from functools import cache
 
 from anthill.agents.general_diagnosis.terminal import TerminalAction
-from anthill.case.tools import result_feedback
+from anthill.case.records import current_epochs
+from anthill.case.tools import result_feedback, saved_result_coverage
 from anthill.context.observation import Source, evidence_metadata
 from anthill.context.topology import topology_overview
 from anthill.contracts.errors import ContractViolation
 from anthill.host.history import delivered_messages, formal_reports, material_delivered
+from anthill.host.policy import authorized_stdout
 from anthill.host.report_authority import current_reports
+from anthill.host.results import valid_saved_results
 from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.records import BoundRef
 from anthill.topology.pool import TopologyPool
@@ -147,10 +150,35 @@ def public_locations(action):
     return rows
 
 
-def diagnosis_context(tx, case, actor, structure, *, state, graph_pins):
-    """Show saved Results and pending coverage feedback to their author."""
-    case_id = case.case_id
+def diagnosis_feedback(tx, case_id, actor, ref, snapshot, check_output):
+    """Only authorized, usable current captures count as device reads."""
+    case, graph, observations = snapshot(tx, case_id)
+    structure = graph.citation_basis()
     log = tx.diagnosis_events(case_id)
+    rows, _ = result_feedback(log, actor)
+    state = EpistemicState.from_events(case_id, log)
+    candidates = diagnosis_candidates(tx, case, actor, structure, state, set())
+    valid = {ref}
+    if len(rows) > 1:
+        valid.update(item.result_id for item in valid_saved_results(
+            tx, case, actor, (row for key, row in rows.items() if key != ref),
+            topology_basis=lambda _: structure, check_output=check_output,
+        ))
+    devices = {node["id"].upper() for key, node in structure.items()
+               if key.startswith("topology:node:") and node["id"].upper() in case.task.readable_devices}
+    reads = {}
+    current = current_epochs(tx, case_id)
+    for row in observations:
+        if authorized_stdout(case, row) and row.matches_epochs(current):
+            reads.setdefault(row.device.upper(), set()).add(row.request.command)
+    requests = [rid for rid, (sender, _) in tx.relations(case_id).items() if sender == actor]
+    return saved_result_coverage(
+        case, ref, rows, valid, candidates, requests, devices | reads.keys(), reads,
+    )
+
+
+def diagnosis_candidates(tx, case, actor, structure, state, graph_pins):
+    case_id = case.case_id
     delivered = material_delivered(tx, case_id, actor)
     candidates = {}
     for ref in state.hypothesis_refs:
@@ -179,6 +207,14 @@ def diagnosis_context(tx, case, actor, structure, *, state, graph_pins):
                     "applicable": (mid, target) in active,
                 })
 
+    return candidates
+
+
+def diagnosis_context(tx, case, actor, structure, *, state, graph_pins):
+    """Show saved Results and pending coverage feedback to their author."""
+    case_id = case.case_id
+    log = tx.diagnosis_events(case_id)
+    candidates = diagnosis_candidates(tx, case, actor, structure, state, graph_pins)
     saved, pending = result_feedback(log, actor)
     current = next(reversed(saved.values()), {})
     submitted = [{
@@ -200,7 +236,7 @@ def diagnosis_context(tx, case, actor, structure, *, state, graph_pins):
                if action["kind"] == "CONCLUDE" and selected else {"hypotheses": selected}),
             "not_selected": [pin for pin in candidates if pin not in selected_pins],
             "open_requests": [ref for ref, (sender, _) in tx.relations(case_id).items() if sender == actor],
-            "guidance": "Select saved Results in FINISH, continue investigation or submit a revision.",
+            "guidance": "Select saved Results in finish_diagnosis, continue investigation or submit a revision.",
         })
 
     selected = _selected(current.get("proposal", {}), candidates)

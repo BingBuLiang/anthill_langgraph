@@ -212,7 +212,7 @@ async def runtime_anchor(
                     transition(tx)
             return [
                 (
-                    "finish",
+                    "finish_diagnosis",
                     {
                         "note": "End using the configuration source and review.",
                         "results": [feedback[0]["result"]],
@@ -230,7 +230,7 @@ async def runtime_anchor(
             (ref in dict(delivered_messages(tx, runtime.CASE, root))) for ref in [refs["report"]]
         )
         assert tx.get(runtime.CASE).diagnosis_result == result.diagnosis_result
-        outcomes = [e for e in log if e["kind"] == "action" and e["name"] == "finish"]
+        outcomes = [e for e in log if e["kind"] == "action" and e["name"] == "finish_diagnosis"]
     rejected = [e for e in log if e.get("name") == "save_diagnosis" and e["outcome"] == "REJECTED"]
     if rejected and correct is None:
         assert not outcomes and not any(e["kind"] == "result_proposed" for e in log)

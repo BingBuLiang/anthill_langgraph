@@ -167,14 +167,14 @@ async def test_repeated_finish_rejections_warn_without_blocking_correction(tmp_p
         if n <= 2 or n == 7:
             assert feedback is None
         else:
-            assert feedback["tool"] == "finish" and feedback["count"] == n - 1
+            assert feedback["tool"] == "finish_diagnosis" and feedback["count"] == n - 1
         if 2 <= n <= 6:
             [rejected] = feedback_from_wire(ctx, wires[-1])
             [detail] = rejected["detail"]
             assert detail["field_path"] == "results"
             assert "save_diagnosis" in detail["message"]
         if n <= 5:
-            return [("finish", {"note": "First attempt." if n == 1 else "Missing proposal."})]
+            return [("finish_diagnosis", {"note": "First attempt." if n == 1 else "Missing proposal."})]
         if n == 6:
             return [ABSTAIN]
         return [finish(feedback_from_wire(ctx, wires[-1]))]
@@ -182,7 +182,7 @@ async def test_repeated_finish_rejections_warn_without_blocking_correction(tmp_p
     await diagnose(store, monkeypatch, respond, submitted=wires)
     with store.transaction(write=False) as tx:
         attempts = [e for e in tx.diagnosis_events(CASE)
-                    if e["kind"] == "action" and e["name"] == "finish"]
+                    if e["kind"] == "action" and e["name"] == "finish_diagnosis"]
     assert [e["outcome"] for e in attempts] == ["REJECTED"] * 5 + ["ACCEPTED"]
     assert all(e["reason_code"] == "FINISH_PROPOSAL_REQUIRED" for e in attempts[:-1])
 
@@ -423,7 +423,7 @@ def test_q37_exact_interleaved_history_and_terminal_error(tmp_path):
                 assert after(15) is None
                 for count in range(2, 12):
                     item = after(14 + count)
-                    assert item["tool"] == "finish" and item["count"] == count
+                    assert item["tool"] == "finish_diagnosis" and item["count"] == count
                     assert item["reason_code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED"
                     assert item["field_path"] == "basis[6]" and item["repair"] == "Result"
                     assert "unchanged" in item["reason"] and "save_diagnosis" in item["guidance"]
@@ -472,7 +472,7 @@ async def test_interleaving_on_actual_sdk_wire(tmp_path, monkeypatch):
 def test_only_referenced_changes_break_series_including_indirect_result_sources(field):
     actor = "diagnosis.general"
     code = "DIAGNOSIS_BASIS_NOT_DELIVERED"
-    history = [exchange(turn, "finish", {field: ["R99"]}, error=code)
+    history = [exchange(turn, "finish_diagnosis", {field: ["R99"]}, error=code)
                for turn in "abc"]
     actions = [dict(row, kind="action", actor=actor, ordinal=0) for _, [row] in history]
     saved = dict(kind="result_proposed", actor=actor, ref="R99",
@@ -493,7 +493,7 @@ def test_only_referenced_changes_break_series_including_indirect_result_sources(
     assert detect(delivery) is None
     assert detect(saved | {"ref": "R100"}) is None
     assert detect(dict(kind="invoked", actor=actor, basis={"execution": "changed-policy"})) is None
-    corrected = exchange("d", "finish", {field: ["R100"]}, error=code)
+    corrected = exchange("d", "finish_diagnosis", {field: ["R100"]}, error=code)
     assert repetition_feedback([*history, corrected]) is None
 
 
@@ -543,7 +543,7 @@ def test_same_permission_error_requires_same_admission_conditions():
 def test_invalid_legacy_fields_do_not_match_current_calls():
     for name, current, obsolete in (
         ("read_cli", {"device": "EXAMPLE"}, {"device": "EXAMPLE", "evidence_refs": []}),
-        ("finish", {"results": ["R1"]}, {"references": ["R1"]}),
+        ("finish_diagnosis", {"results": ["R1"]}, {"references": ["R1"]}),
     ):
         history = [exchange("a", name, obsolete, error="POLICY_DENIED"),
                    exchange("b", name, current, error="POLICY_DENIED")]

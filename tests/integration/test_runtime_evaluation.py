@@ -369,7 +369,7 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                         tx.record(CASE, kind="runtime_epochs", config_epoch="next", state_epoch="state")
                 return [
                     (
-                        "finish",
+                        "finish_diagnosis",
                         {
                             "note": "Conclude from the observed state.",
                             "results": [feedback[0]["result"]],
@@ -452,8 +452,8 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
             )
             if preflight:
                 assert not any(e["kind"] == "result_proposed" for e in log)
-                assert not any(e["name"] == "finish" for e in actions)
-            [finish] = [e for e in actions if e["name"] == ("save_diagnosis" if preflight else "finish")]
+                assert not any(e["name"] == "finish_diagnosis" for e in actions)
+            [finish] = [e for e in actions if e["name"] == ("save_diagnosis" if preflight else "finish_diagnosis")]
             assert finish["outcome"] == (
                 "ACCEPTED" if scenario in {"full", "missing"} else "REJECTED"
             ), finish

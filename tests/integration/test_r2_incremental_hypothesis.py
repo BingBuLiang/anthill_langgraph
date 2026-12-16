@@ -127,7 +127,7 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
             ]
         return [
             (
-                "finish",
+                "finish_diagnosis",
                 {
                     "note": "The complete mechanism is not established.",
                     "results": [feedback[0]["result"]],
@@ -218,7 +218,7 @@ async def test_invalid_candidate_target_or_source_does_not_commit(tmp_path, monk
             assert feedback[0]["outcome"] == "REJECTED", feedback
             assert not any(n["kind"]=="hypothesis" for n in ctx["projection"]["cognition"]["nodes"])
             return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "No authorized candidate."})]
-        return [("finish", {"note": "No candidate.", "results": [feedback[0]["result"]]})]
+        return [("finish_diagnosis", {"note": "No candidate.", "results": [feedback[0]["result"]]})]
 
     result, _ = await diagnose(
         store,

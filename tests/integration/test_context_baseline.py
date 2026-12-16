@@ -57,7 +57,7 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
         assert n == 10
         ids = [r["result_ref"] for r in view["submitted_results"]]
         assert ids == ["R1", "R2"] and "diagnostic_coverage" not in view
-        return [("finish", {"results": ids, "note": "Two partial findings."})]
+        return [("finish_diagnosis", {"results": ids, "note": "Two partial findings."})]
 
     result, _, reads = await run_captures(
         store, monkeypatch, respond, captures, submitted=wires,
@@ -180,7 +180,7 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
         if n == 8:
             return [("recall_context", {"ref": versions[0]})]
         if n == 10:
-            return [("finish", {"results": ["R1"]})]
+            return [("finish_diagnosis", {"results": ["R1"]})]
         [old] = ctx["projection"]["feedback"][0]["result"]["cognition_graph"]["nodes"]
         assert old["version_ref"] == versions[0] and old["mechanism"] == "Other candidate."
         return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "Mechanism unresolved."})]

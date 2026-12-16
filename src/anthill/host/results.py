@@ -218,6 +218,39 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
     return bind
 
 
+def _revalidate(candidate, bind, index):
+    ref = candidate["ref"]
+    try:
+        action = TERMINAL_PROPOSAL.validate_python(candidate["proposal"])
+    except ValidationError as error:
+        raise ReferenceIssue(
+            "RESULT", "INVALID_STRUCTURE", f"references[{index}]", "",
+            guidance="Resubmit each RCA separately with save_diagnosis and select the new Results.",
+            details={"repair": "Result", "result_ref": ref},
+        ) from error
+    _, fingerprint, snapshot, bindings = bind(action, ref)
+    if candidate.get("fingerprint") != fingerprint:
+        raise ReferenceIssue(
+            "RESULT", "SOURCE_IDENTITY_CHANGED", f"references[{index}]", "",
+            guidance="Sources for this saved Result changed or were not pinned. Submit a current Result.",
+            details={"repair": "Result", "result_ref": ref},
+        )
+    return RCAResult(result_id=ref, **snapshot), bindings
+
+
+def valid_saved_results(tx, case, actor, rows, *, topology_basis, check_output):
+    """Check individual snapshots without deciding which to select or combining them."""
+    bind = _result_binder(tx, case, actor, topology_basis, check_output)
+    for index, candidate in enumerate(rows):
+        if candidate["actor"] != actor:
+            continue
+        try:
+            result, _ = _revalidate(candidate, bind, index)
+        except DomainError:
+            continue
+        yield result
+
+
 def admit_finish(tx, case_id, actor, result_ids, *, topology_basis=None, check_output=None):
     """Revalidate each selected Result and its joint coverage on the terminal snapshot."""
     case = _active_case(tx, case_id, actor)
@@ -232,24 +265,10 @@ def admit_finish(tx, case_id, actor, result_ids, *, topology_basis=None, check_o
         if candidate is None or candidate["actor"] != actor or candidate["ref"] != ref:
             raise ReferenceIssue(
                 "FINISH", "PROPOSAL_REQUIRED", f"references[{index}]", "",
-                guidance="Use only your saved Result IDs in finish.results.",
+                guidance="Use only your saved Result IDs in finish_diagnosis.results.",
             )
-        try:
-            action = TERMINAL_PROPOSAL.validate_python(candidate["proposal"])
-        except ValidationError as error:
-            raise ReferenceIssue(
-                "RESULT", "INVALID_STRUCTURE", f"references[{index}]", "",
-                guidance="Resubmit each RCA separately with save_diagnosis and select the new Results.",
-                details={"repair": "Result", "result_ref": ref},
-            ) from error
-        _, fingerprint, snapshot, bindings = bind(action, ref)
-        if candidate.get("fingerprint") != fingerprint:
-            raise ReferenceIssue(
-                "RESULT", "SOURCE_IDENTITY_CHANGED", f"references[{index}]", "",
-                guidance="Sources for this saved Result changed or were not pinned. Submit a current Result.",
-                details={"repair": "Result", "result_ref": ref},
-            )
-        results.append(RCAResult(result_id=ref, **snapshot))
+        result, bindings = _revalidate(candidate, bind, index)
+        results.append(result)
         for key, source in bindings.items():
             sources[key] = merge_source(sources.get(key), source)
     if not results:

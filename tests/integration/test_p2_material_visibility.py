@@ -138,7 +138,7 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
         feedback = feedback_from_wire(wire_input, calls[-1])
         menu = {t["function"]["name"] for t in calls[-1]["tools"]}
         assert "list_commands" in menu
-        assert ("finish" in menu) == (role == GDA)
+        assert ("finish_diagnosis" in menu) == (role == GDA)
         assert ("cognition" in ctx["projection"]) == (role == GDA)
         if role == scoping:
             assert MARKER not in json.dumps(calls[-1])

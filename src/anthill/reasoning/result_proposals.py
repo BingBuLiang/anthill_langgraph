@@ -65,9 +65,9 @@ class SaveDiagnosis(StrictModel):
     """Save an established diagnosis or a partial diagnostic result without ending the
     investigation. A concluded fault mechanism must reference an existing hypothesis and
     the required independent verification. Saved results may be retained while investigating
-    other possible faults. Use finish to finalize the diagnosis. CONCLUDE requires independent
+    other possible faults. Use finish_diagnosis to finalize the diagnosis. CONCLUDE requires independent
     full support. Use PARTIAL for unresolved findings or ABSTAIN when no diagnosis is
-    justified. Success returns a Result ID. Rejection saves no result."""
+    justified. Success returns a Result ID and diagnostic progress. Rejection saves no result."""
 
     model_config = {
         "json_schema_extra": {
@@ -203,7 +203,8 @@ class Finish(StrictModel):
     model_config = {
         "json_schema_extra": {
             "description": (
-                "Finish the diagnosis by selecting previously saved Results. "
+                "End the Case by selecting still-valid saved Results. Select CONCLUDE IDs for confirmed faults, "
+                "include PARTIAL for unresolved findings, or select ABSTAIN alone. "
                 "Call in a later turn after receiving coverage feedback. Review unresolved conditions first."
             )
         }

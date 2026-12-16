@@ -13,7 +13,6 @@ from anthill.case.tools import (
     result_feedback,
     result_reference,
     result_rejection,
-    saved_result_coverage,
 )
 from anthill.communication.tools import (
     HandoffReferencesDenied,
@@ -110,7 +109,7 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
     if pending or any(call["function"]["name"] in RESULT_WRITE_EVENTS for call in reply["tool_calls"]):
         raise ReferenceIssue(
             "RESULT", "FEEDBACK_PENDING", "references", "",
-            guidance="Submit FINISH in a separate model turn after receiving coverage feedback for saved Results.",
+            guidance="Call finish_diagnosis in a separate model turn after receiving coverage feedback for saved Results.",
         )
     basis = tx.changes
     result = admit_finish(tx, case_id, actor, args["references"])
@@ -164,7 +163,9 @@ def dispatch(
             if name in ACTIONS:
                 if name == "wait":
                     result = {}
-                elif name == "finish":
+                elif name == "finish_diagnosis":
+                    if "save_diagnosis" not in tools:
+                        raise ValueError("POLICY_DENIED")
                     result = _finish(
                         tx, case_id, actor, args, (turn, call["id"]),
                         admit_finish, authorize,
@@ -177,16 +178,14 @@ def dispatch(
                 feedback = {"outcome": "ACCEPTED", **result}
             else:
                 tool = tools[name]
-                before = tx.changes if name == "save_diagnosis" else None
                 value = tool[1](tx, case_id, actor, args)
                 if tool[2:] == ("external",):
                     tx.record(case_id, kind="external_started", actor=actor, turn=turn,
                               ordinal=ordinal, name=name)
                     return value
-                feedback = {"outcome": "EXECUTED", "result": value}
-                if before is not None:
-                    feedback.update(status="SAVED" if tx.changes != before else "UNCHANGED",
-                                    **saved_result_coverage(tx, case_id, actor, value))
+                feedback = {"outcome": "EXECUTED", **(
+                    value if name == "save_diagnosis" else {"result": value}
+                )}
     except ValidationError as error:
         schema = tools[name][0]["function"]["parameters"] if name in tools else None
         feedback = {
@@ -202,7 +201,7 @@ def dispatch(
         elif error.detail:
             feedback["detail"] = error.detail
             # Keep existing repair guidance when a malformed pin fails before domain admission.
-            if name == "finish":
+            if name == "finish_diagnosis":
                 finish_validation(feedback, error)
     except CliCommandDenied as error:
         feedback = cli_rejection(error, args)
@@ -227,7 +226,7 @@ def dispatch(
                       "message": error.guidance[:480] or "Select an authorized, delivered reference."}
             if name in COGNITION_WRITE_TOOLS:
                 detail = cognition_reference(error)
-            elif name in {"save_diagnosis", "finish"}:
+            elif name in {"save_diagnosis", "finish_diagnosis"}:
                 detail = result_reference(tx, case_id, actor, name, args, error)
             feedback["detail"] = [detail]
     except (DomainError, RuntimeError):
@@ -244,7 +243,7 @@ def dispatch(
         feedback = {"outcome": "REJECTED", "reason_code": code}
     if name == "report" and feedback["outcome"] == "REJECTED":
         report_rejection(feedback)
-    if name in {"save_diagnosis", "finish"} and feedback["outcome"] == "REJECTED":
+    if name in {"save_diagnosis", "finish_diagnosis"} and feedback["outcome"] == "REJECTED":
         result_rejection(feedback)
     if name in {"read_cli", "cancel_request"} and feedback["outcome"] == "REJECTED":
         if "result" not in feedback:

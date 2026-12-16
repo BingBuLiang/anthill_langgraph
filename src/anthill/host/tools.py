@@ -175,7 +175,7 @@ class Wait(StrictModel):
     """Suspend this session until new input arrives. Open requests remain active."""
 
 
-ACTIONS = {**MESSAGE_TOOLS, "wait": Wait, "finish": Finish}
+ACTIONS = {**MESSAGE_TOOLS, "wait": Wait, "finish_diagnosis": Finish}
 
 
 def action_tools():

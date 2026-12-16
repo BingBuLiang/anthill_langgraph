@@ -11,7 +11,7 @@ const refButton=k=>state.has(k)?keyButton(state.get(k)):esc(short(k))
 const group=g=>[...state.values()].filter(c=>c.group===g&&(c.op!=='remove'||c.step===n))
 const historyOf=k=>changes.filter(c=>c.key===k)
 const names={node:'节点',edge:'边',obs:'观测',claim:'命题',hyp:'假设',eval:'评价',rel:'论证关系',span:'证据片段'}
-const tabs=['topology pool','观测回显','Evidence Pool','E-C-H graph','agent 通信','RCA']
+const tabs=['观测回显','Evidence Pool','topology pool','E-C-H graph','agent 通信','RCA']
 let n,cur,past,state,evidence,changes,selected=0,timer,filtered
 const title=e=>D.runtime?(e.read?.join(' · ')||e.tool?.name||e.message?.[0]||e.raw.name||e.kind):e.raw.payload.action_kind&&e.kind==='verification_action_result'?e.raw.payload.action_kind+' · '+e.result:e.read?.join(' · ')||e.tool?.name||e.message?.[0]||e.failure||
   (e.kind==='llm_finished'?'模型返回 · '+(e.attempts?.map(t=>t.name).join(' / ')||e.result):
@@ -23,8 +23,8 @@ function modal(html){
   document.querySelector('dialog').showModal()
   document.querySelector('dialog').scrollTop=0
 }
-function inspect(k){
-  const c=state.get(k), v=c.value
+function inspect(k,revision){
+  const c=revision?historyOf(k).findLast(a=>a.step===Number(revision)):state.get(k), v=c.value
   if(c.group==='span')return modal(evidenceCard(evidence.get(k),true))
   const versions=historyOf(k)
   const refs=group('span').filter(a=>a.value.observation_id===(v.observation_id||k))
@@ -33,6 +33,14 @@ function inspect(k){
     ids.has(a.value.source.ref)||ids.has(a.value.target.ref):
     ids.has(a.value.subject.ref)||a.value.basis.some(b=>ids.has(b.ref)))
   let html='<h2>'+names[c.group]+' · '+esc(label(c))+'</h2><code>'+esc(k)+'</code>'
+  if(c.group==='hyp'||c.group==='claim'){
+    html+=fold(names[c.group]+'原文 · v'+v.version,v.mechanism||v.statement,true)
+    if(v.rationale)html+=fold('理由',v.rationale,true)
+  }
+  if(c.group==='rel'){
+    html+='<p>'+esc(v.source.ref)+' → '+esc(v.relation)+' → '+esc(v.target.ref)+'</p>'
+    if(v.reason)html+=fold('关系理由',v.reason,true)
+  }
   if(c.group==='hyp'){
     html+=verification()+fold('原始故障',D.question)
     if(versions.length>1)html+='<div class="grid">'+versions.map(a=>'<div class="card">'+jump(a.step)+' '+esc(a.value.evidence_assessment||'未评价')+'<p>'+esc(a.value.mechanism)+'</p>'+esc(a.value.rationale)+'</div>').join('')+'</div>'
@@ -109,9 +117,12 @@ function evidenceCard({c,agents,links},detail=false){
   </div>`
 }
 function evidencePool(){
-  if(!evidence.size)return empty('截至第 '+n+' 步，尚无证据片段。')
-  return empty('截至第 '+n+' 步，按证据 ID 去重。交付显示各角色首次确认的步骤，图引用显示已提交的关系及目标版本。')+
-    [...evidence.values()].map(row=>evidenceCard(row)).join('')
+  const rows=[...evidence.values()]
+  const counts='<div class="delivery-counts">已确认交付 <b>'+rows.filter(r=>r.agents.size).length+
+    '</b>　图已引用 <b>'+rows.filter(r=>r.links.length).length+'</b></div>'
+  if(!rows.length)return counts+empty('截至第 '+n+' 步，尚无证据片段。')
+  return counts+empty('截至第 '+n+' 步，按证据 ID 去重。交付显示各角色首次确认的步骤，图引用显示已提交的关系及目标版本。')+
+    rows.map(row=>evidenceCard(row)).join('')
 }
 function verification(){
   if(D.runtime)return past.filter(e=>e.mail?.primitive==='REPORT').map(mailCard).join('')
@@ -138,8 +149,19 @@ function rca(){
     verification()+past.filter(e=>e.kind==='scoping_result'||e.kind==='verification_report').map(e=>'<h3>'+jump(e.step)+' 当时未决</h3>'+ (e.raw.payload.unresolved||e.raw.payload.unresolved_conditions||[]).map(x=>'<p>'+esc(x)+'</p>').join('')).join('')
 }
 function panel(){
-  $('tabs').innerHTML=tabs.map((s,i)=>'<button data-tab="'+i+'" class="'+(i===selected?'active':'')+'">'+s+'</button>').join('')
-  $('view').innerHTML=((selected===0||selected===3)&&cur.call?'<p><button data-compare="'+(selected===0?'topology':'cognition')+'">比较决策前 Global / Agent / Diff ↗</button></p>':'')+[topo,observations,evidencePool,cognition,sequence,rca][selected]()
+  const metrics=[
+    [['观测',group('obs').length]],
+    [[D.runtime?'已持久化片段':'交付窗口',evidence.size]],
+    [['节点',group('node').length],['边',group('edge').length]],
+    [['假设 Hypothesis',group('hyp').length],['命题 Claims',group('claim').length]]
+  ]
+  $('tabs').innerHTML=tabs.map((s,i)=>`<div class="tab-group">
+    <button data-tab="${i}" class="${i===selected?'active':''}">${s}</button>
+    ${metrics[i]?`<div class="metrics">${metrics[i].map(([name,count])=>
+      `<button data-tab="${i}"><span>${name}</span><b>${count}</b></button>`).join('')}</div>`:''}
+  </div>`).join('')
+  $('view').innerHTML=((selected===2||selected===3)&&cur.call?'<p><button data-compare="'+(selected===2?'topology':'cognition')+'">比较决策前 Global / Agent / Diff ↗</button></p>':'')+[observations,evidencePool,topo,cognition,sequence,rca][selected]()
+  if(selected===3)connectGraph()
 }
 function delta(e){
   const counts={}
@@ -189,12 +211,6 @@ function show(step){
   changes=past.flatMap(e=>e.changes.map(c=>({...c,step:e.step,agent:e.agent})))
   state=new Map(changes.map(c=>[c.key,c]))
   evidence=evidenceAt(past,group('span'),[...group('rel'),...group('eval')])
-  const rows=[...evidence.values()]
-  const metrics=[
-    ['节点',group('node').length,0],['边',group('edge').length,0],['观测',group('obs').length,1],
-    [D.runtime?'已持久化片段':'交付窗口',rows.length,2],['已确认交付',rows.filter(r=>r.agents.size).length,2],
-    ['图已引用',rows.filter(r=>r.links.length).length,2],['命题',group('claim').length,3],['假设',group('hyp').length,3]
-  ]
   $('step').value=$('seek').value=n
   filtered=E.filter(matches)
   $('list').innerHTML=(filtered.length?'':empty('没有匹配事件，保留当前步骤'))+E.filter(e=>e.step===n||matches(e)).map(e=>
@@ -202,8 +218,7 @@ function show(step){
   document.querySelector('.current').scrollIntoView({block:'nearest'})
   $('prev').disabled=!filtered.some(e=>e.step<n)
   $('next').disabled=!filtered.some(e=>e.step>n)
-  $('summary').innerHTML=badge(cur.agent)+' '+(cur.call?'本角色第 '+cur.turn+' 轮 · 全局调用 '+cur.call:'')+'　'+esc(cur.kind)+
-    '<div class="metrics">'+metrics.map(([name,count,tab])=>'<button data-tab="'+tab+'">'+name+'<b>'+count+'</b></button>').join('')+'</div>'
+  $('summary').innerHTML=badge(cur.agent)+' '+(cur.call?'本角色第 '+cur.turn+' 轮 · 全局调用 '+cur.call:'')+'　'+esc(cur.kind)
   if(!$('contextPane').hidden){contextPanel();$('contextPane').scrollTop=0;return}
   panel()
   $('inspector').innerHTML=inspector()
@@ -234,7 +249,7 @@ document.addEventListener('click',async e=>{
   const d=b.dataset
   if(d.step){pause();document.querySelector('dialog').close();show(d.step)}
   if(d.tab!==undefined){selected=+d.tab;panel();$('view').scrollTop=0}
-  if(d.key)inspect(d.key)
+  if(d.key)inspect(d.key,d.revision)
   if(d.copy!==undefined){
     const pre=b.closest('details').querySelector('pre')
     try{await navigator.clipboard.writeText(pre.textContent);b.textContent='已复制'}

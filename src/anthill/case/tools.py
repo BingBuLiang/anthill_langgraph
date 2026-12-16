@@ -3,7 +3,6 @@
 from re import fullmatch
 
 from anthill.contracts.references import ReferenceIssue
-from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.result_proposals import SaveDiagnosis, result_field
 
 RESULT_WRITE_EVENTS = frozenset({"propose_result", "save_diagnosis"})
@@ -28,31 +27,42 @@ def result_feedback(log, actor):
     return saved, list(pending.values())
 
 
-def saved_result_coverage(tx, case_id, actor, reference):
-    """Summarize only explicit symptom explanations, not diagnostic completeness."""
-    case = tx.get(case_id)
-    log = tx.diagnosis_events(case_id)
-    rows, _ = result_feedback(log, actor)
-    state = EpistemicState.from_events(case_id, log)
-
-    def symptoms(row):
+def saved_result_coverage(case, reference, rows, valid, candidates, requests, devices, reads):
+    """Describe the save-time snapshot. Reading a device makes no causal assertion."""
+    saved, selected, covered = [], set(), set()
+    for ref, row in rows.items():
         action = row["proposal"]
-        if pin := action.get("hypothesis"):
-            key, _, version = pin.rpartition("@")
-            current = state.hypothesis(key)
-            if current is None or str(current.version) != version:
-                return set()
-        return {item["symptom"] for item in action.get("explained_symptoms", ())}
-
-    selected = symptoms(rows[reference])
-    covered = {item for row in rows.values() for item in symptoms(row)}
-    missing = sorted({symptom.symptom_id for symptom in case.task.goal.symptoms} - covered)
+        pin = action.get("hypothesis")
+        saved.append({
+            "result_ref": ref, "kind": action["kind"], "valid": ref in valid,
+            "summary": (action.get("summary") or action.get("reason") or "")[:240],
+            **({"hypothesis": pin, "reports": action["reports"]} if pin else {}),
+        })
+        if ref in valid and pin:
+            selected.add(pin)
+            covered.update(item["symptom"] for item in action["explained_symptoms"])
+    action = rows[reference]["proposal"]
+    symptoms = {item.symptom_id for item in case.task.goal.symptoms}
     return {
-        "explained_symptoms": sorted(selected), "unexplained_symptoms": missing,
-        "guidance": (
-            "Continue investigating remaining symptoms, or save an explicit partial diagnosis."
-            if missing else "Review saved Results and finish when your investigation is complete."
-        ) + " FINISH revalidates the selected Results and their sources.",
+        "result": reference, "saved_results": saved,
+        "explained_symptoms": sorted(item["symptom"] for item in action.get("explained_symptoms", ())),
+        "unexplained_symptoms": sorted(symptoms - covered),
+        "diagnostic_progress": {
+            "known_devices": sorted(devices), "read_devices": sorted(reads),
+            "unread_devices": sorted(devices - reads.keys()),
+            "commands": {device: sorted(commands) for device, commands in reads.items()},
+            "open_hypotheses": sorted(candidates.keys() - selected),
+            "reviews": {pin: item["reports"] for pin, item in candidates.items() if item["reports"]},
+            "pending_requests": requests,
+        },
+        "checks": {
+            "result_admitted": True,
+            "task_output_valid": True if action["kind"] == "CONCLUDE" and case.task.output_spec
+            and case.task.output_spec.adapter_options else None,
+        },
+        "guidance": "Device reads do not establish diagnosis completeness. Review saved faults "
+                    "and unresolved symptoms. Continue investigating or use finish_diagnosis in "
+                    "a later turn. Selected Results and sources will be revalidated.",
     }
 
 
@@ -94,7 +104,7 @@ def finish_validation(feedback, error):
         for item in error.detail
     ):
         feedback["reason_code"] = "FINISH_PROPOSAL_REQUIRED"
-        guidance = "Select at least one Result saved by save_diagnosis in finish.results."
+        guidance = "Select at least one Result saved by save_diagnosis in finish_diagnosis.results."
         feedback["detail"] = [{
             "code": feedback["reason_code"], "field_path": first["field_path"],
             "message": guidance, "next_step": guidance, "repair": "FINISH",
@@ -102,12 +112,12 @@ def finish_validation(feedback, error):
 
 
 def result_reference(tx, case_id, actor, name, args, error):
-    field = finish_result_field(tx, case_id, actor, args, error) if name == "finish" else error.field
+    field = finish_result_field(tx, case_id, actor, args, error) if name == "finish_diagnosis" else error.field
     return {
         "stage": "REFERENCE_VALIDATION", "code": error.code, "field_path": field[:160],
         "message": str(error.details.get("message", error.guidance))[:1200],
         "next_step": error.guidance[:1200],
-        "repair": error.details.get("repair", "FINISH" if name == "finish" else "Result"),
+        "repair": error.details.get("repair", "FINISH" if name == "finish_diagnosis" else "Result"),
         **{key: error.details[key] for key in ("result_ref", "unexplained_symptoms")
            if key in error.details},
     }
@@ -139,7 +149,7 @@ def reject_result(error, field, result_ref, action, current, delivered, report_g
         code = "RESULT_ADMISSION_DENIED"
     kind, _, problem = code.partition("_")
     repair = "Result"
-    guidance = "Correct this Result field with save_diagnosis and select the saved Result in FINISH."
+    guidance = "Correct this Result field with save_diagnosis and select the saved Result in finish_diagnosis."
     if code == "CLAIM_SOURCE_NOT_DELIVERED":
         repair = "reasoning"
         guidance = "Check the Claim grounding or submit a different lawful basis with save_diagnosis."
@@ -147,10 +157,10 @@ def reject_result(error, field, result_ref, action, current, delivered, report_g
         message = "The cited evidence was not delivered to the current GDA."
         guidance = (
             "Obtain authorized delivery or submit a corrected save_diagnosis with a delivered basis. "
-            "Repeating FINISH or editing finish.results alone cannot repair this Result."
+            "Repeating finish_diagnosis or editing finish_diagnosis.results alone cannot repair this Result."
         )
     elif code == "CTBENCH_ANSWER_FIELDS":
-        guidance = "Correct the output selection with save_diagnosis. Changing finish.note cannot change it."
+        guidance = "Correct the output selection with save_diagnosis. Changing finish_diagnosis.note cannot change it."
     elif result_ref is None and action.kind == "CONCLUDE" and code in {
         "RCA_REPORT_TARGET_MISMATCH", "RCA_REPORT_NOT_CITED_OR_DELIVERED",
         "RCA_INDEPENDENT_HVA_REPORT_REQUIRED",

@@ -25,7 +25,7 @@ def sdk_menu(wire, ctx):
     assert len(menu) == len(functions)
     assert not menu.keys() & {
         "cancel", "read_network", "restore_evidence", "recall",
-        "assert_structure", "propose_result",
+        "assert_structure", "propose_result", "finish",
     }
     for fn in functions:
         assert fn["description"].strip()
@@ -37,7 +37,7 @@ def sdk_menu(wire, ctx):
     assert ("cognition" in ctx["projection"]) == (role != SCOPE)
     for name in ("record_topology", "correct_topology"):
         assert (name in menu) == (role == SCOPE)
-    for name in ("record_hypotheses", "revise_hypothesis", "save_diagnosis", "finish"):
+    for name in ("record_hypotheses", "revise_hypothesis", "save_diagnosis", "finish_diagnosis"):
         assert (name in menu) == (role == GDA)
     assert ("record_claims" in menu) == (role in {GDA, HVA})
     assert {"request", "wait", "inform",

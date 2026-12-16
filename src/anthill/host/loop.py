@@ -342,9 +342,9 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         if not context["outbound"]:
             hidden.add("cancel_request")
         if actor != owner:
-            hidden.update(("handoff", "save_diagnosis", "finish"))
+            hidden.update(("handoff", "save_diagnosis", "finish_diagnosis"))
         elif "save_diagnosis" not in tools:
-            hidden.add("finish")
+            hidden.add("finish_diagnosis")
         if notice and not handoff:
             context["stall_feedback"] = notice
         if handoff:
@@ -352,8 +352,8 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             context["handoff"] = {
                 **handoff, "receiver": GENERAL,
                 "remaining_corrections": HANDOFF_ATTEMPTS - handoff["attempt"],
-                "guidance": "Use handoff now. Select relevant topology references. "
-                            "If none are available, use an empty list.",
+                "guidance": "Use handoff now. Select only the minimal relevant physical topology references following your handoff instructions. "
+                           ,
             }
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
@@ -542,7 +542,7 @@ async def _turn(
         wait |= event["name"] == "wait" and event["outcome"] == "ACCEPTED"
         handed_off |= event["name"] == "handoff" and event["outcome"] == "ACCEPTED"
         reported |= event["name"] == "report" and event["outcome"] == "ACCEPTED"
-        finish_rejected |= event["name"] == "finish" and event["outcome"] == "REJECTED"
+        finish_rejected |= event["name"] == "finish_diagnosis" and event["outcome"] == "REJECTED"
     with store.transaction() as tx:
         if (handed_off or (actor == VERIFIER and reported)) and not any(
             actor in pair for pair in tx.relations(case_id).values()

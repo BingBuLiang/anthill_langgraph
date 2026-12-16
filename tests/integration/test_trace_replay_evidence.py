@@ -92,13 +92,24 @@ def test_evidence_timeline_in_chrome(tmp_path):
         errors = []
         page.on("pageerror", errors.append)
         page.goto(html.as_uri())
-        page.locator('#tabs [data-tab="2"]').click()
+        assert page.locator("#tabs .tab-group > button").all_text_contents() == [
+            "观测回显", "Evidence Pool", "topology pool", "E-C-H graph", "agent 通信", "RCA",
+        ]
+        assert page.locator("#tabs .active").inner_text() == "观测回显"
+        groups = page.locator("#tabs .tab-group")
+        assert [groups.nth(i).locator(".metrics span").all_text_contents() for i in range(6)] == [
+            ["观测"], ["已持久化片段"], ["节点", "边"], ["假设 Hypothesis", "命题 Claims"], [], [],
+        ]
+        page.locator(".metrics button").filter(has_text="节点").click()
+        assert page.locator("#tabs .active").inner_text() == "topology pool"
+        page.locator('#tabs .tab-group > [data-tab="1"]').click()
         counts = page.evaluate("""() => {
           const counts = []
           for (const step of [1,15,19,337,338,417,418,421,423]) {
             show(step)
-            counts.push([...document.querySelectorAll('.metrics b')]
-              .slice(2,6).map(b=>Number(b.textContent)))
+            counts.push([...document.querySelectorAll(
+              '.metrics [data-tab="0"] b, .metrics [data-tab="1"] b, .delivery-counts b'
+            )].map(b=>Number(b.textContent)))
           }
           return counts
         }""")
@@ -119,13 +130,20 @@ def test_evidence_timeline_in_chrome(tmp_path):
         assert "暂无回执" in page.locator('[data-span="E25"]').inner_text()
         texts = cards.evaluate_all("""cards=>Object.fromEntries(cards.map(
           c=>[c.dataset.span,c.querySelector('pre').textContent]))""")
+        grounded = cards.filter(has_text="GROUNDS").first.get_attribute("data-span")
+        unreferenced = cards.filter(has_text="暂无引用").first.get_attribute("data-span")
+        page.locator('#tabs .tab-group > [data-tab="3"]').click()
+        assert "已记录的证据窗口" not in page.locator("#view").inner_text()
+        assert page.locator(f'#view [data-key="{grounded}"]').count() > 0
+        assert page.locator(f'#view [data-key="{unreferenced}"]').count() == 0
+        page.locator('#tabs .tab-group > [data-tab="1"]').click()
         page.evaluate("show(19)")
         assert cards.count() == 1
         assert "HVA" not in cards.inner_text() and "暂无引用" in cards.inner_text()
         page.evaluate("show(1)")
         assert cards.count() == 0
         page.evaluate("show(423)")
-        page.locator('#tabs [data-tab="1"]').click()
+        page.locator('#tabs .tab-group > [data-tab="0"]').click()
         failed = page.locator("#view .card").filter(has_text="COMMAND_ERROR")
         assert failed.count() == 17 and failed.filter(has_text="暂无证据片段").count() == 17
         assert not errors
@@ -143,3 +161,57 @@ def test_evidence_timeline_in_chrome(tmp_path):
         part = raw[span["start_byte"]:span["end_byte"]]
         assert sha256(part).hexdigest() == span["slice_digest"]
         assert texts[span["span_id"]].encode() == part
+
+
+def test_argument_graph_in_chrome(tmp_path):
+    import re
+
+    from anthill.trace_replay.renderer import html_report
+
+    archive = ROOT.parent / "20261215-211718-Q1/trace_replay.html"
+    if not archive.exists():
+        pytest.skip("Local Q1 argument archive unavailable")
+    playwright = pytest.importorskip("playwright.sync_api")
+    # Reuse the historical replay payload without migrating its database.
+    payload = re.search(r'<script[^>]*id="data"[^>]*>(.*?)</script>', archive.read_text(), re.S)
+    data = json.loads(payload[1])
+    html = tmp_path / "arguments.html"
+    html.write_text(html_report(data))
+    with playwright.sync_playwright() as driver:
+        browser = driver.chromium.launch(channel="chrome", headless=True)
+        page = browser.new_page(offline=True)
+        page.set_default_timeout(3000)
+        errors = []
+        page.on("pageerror", errors.append)
+        page.goto(html.as_uri())
+        page.locator('#tabs .tab-group > [data-tab="3"]').click()
+        page.evaluate("show(160)")
+        assert page.locator(".ech-node.hyp").count() == 2
+        assert page.locator(".ech-node.claim").count() == 0
+        assert page.locator(".ech-edge.GROUNDS").count() == 6
+        page.evaluate("show(E.length)")
+        assert page.locator(".ech-edge").count() == 18
+        assert page.locator(".ech-node.span").count() == 4
+        assert page.locator(".ech-edge.REFUTES text").text_content() == "反驳"
+        page.locator("#ech-expand").click()
+        assert page.locator(".ech-map.expanded").is_visible()
+        page.locator(".ech-node.claim").first.hover()
+        assert page.locator(".ech-edge.lit.GROUNDS").count() == 4
+        assert page.locator(".ech-edge.lit.SUPPORTS").count() == 1
+        assert page.locator(".ech-node.lit.span").count() == 4
+        page.locator(".ech-edge.SUPPORTS text").hover()
+        assert page.locator(".ech-node.lit").count() == 2
+        assert "SUPPORTS" in page.locator(".ech-info").inner_text()
+        page.locator("#ech-expand").click()
+        for selector, field in [
+            (".ech-node.hyp", "mechanism"), (".ech-node.claim", "statement"),
+            (".ech-node.span", "text"), (".ech-edge.SUPPORTS", "reason"),
+            (".ech-edge.REFUTES", "reason"),
+        ]:
+            button = page.locator(selector).first
+            value = button.evaluate("(b,f)=>state.get(b.dataset.key).value[f]", field)
+            button.click()
+            assert not errors
+            assert page.locator("#detail details[open] pre").first.text_content() == value
+            page.locator("#close").click()
+        browser.close()

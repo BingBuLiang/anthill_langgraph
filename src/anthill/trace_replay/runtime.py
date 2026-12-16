@@ -77,7 +77,7 @@ def normalize(tx, case_id, trace, sdk_root):
                 if 0 <= ordinal < len(tools) and tools[ordinal]["name"] == raw["name"]:
                     e["tool"] = tools[ordinal]
                 result = raw.get("result")
-                if raw["name"] in ("save_diagnosis", "finish"):
+                if raw["name"] in ("save_diagnosis", "finish_diagnosis", "finish"):
                     e["submission"] = raw["outcome"]
                 if isinstance(result, dict):
                     e["result"] = result.get("status") or e["result"]

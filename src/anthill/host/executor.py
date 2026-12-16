@@ -5,6 +5,7 @@ from functools import partial
 from time import time
 
 from anthill.case.tools import submit_result
+from anthill.context.cognition import diagnosis_feedback
 from anthill.context.history import history_hooks
 from anthill.context.observation import deliver_stdout
 from anthill.context.projection import project_context, validate_projection
@@ -103,6 +104,16 @@ def runtime_hooks(
     cognition = partial(write_cognition, material=material, snapshot=snapshot)
     topology = partial(update_topology, epochs=epochs, allow_model_raw_output=allow_model_raw_output)
     evidence = partial(inspect, material=material, allow_text=allow_model_raw_output, epochs=epochs)
+
+    def save(tx, case_id, actor, action):
+        before = tx.changes
+        ref = submit_result(tx, case_id, actor, action, snapshot=snapshot,
+                            check_output=check_output, propose_result=propose_result)
+        status = "SAVED" if tx.changes != before else "UNCHANGED"
+        return {"status": status, **diagnosis_feedback(
+            tx, case_id, actor, ref, snapshot, check_output,
+        )}
+
     tools = dict([
         _tool("search_evidence", SearchEvidence, partial(search_evidence, material=material)),
         _tool("record_evidence", RecordEvidence, evidence),
@@ -112,9 +123,7 @@ def runtime_hooks(
         _tool("record_hypotheses", RecordHypotheses, cognition),
         _tool("revise_hypothesis", ReviseHypothesis, cognition),
         _tool("record_claims", RecordClaims, cognition),
-        _tool("save_diagnosis", SaveDiagnosis, partial(
-            submit_result, propose_result=propose_result, snapshot=snapshot, check_output=check_output,
-        )),
+        _tool("save_diagnosis", SaveDiagnosis, save),
         _tool("record_topology", RecordTopology, topology),
         _tool("correct_topology", CorrectTopology, topology),
         _tool("load_skill", SkillLoadProposal, partial(

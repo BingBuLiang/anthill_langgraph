@@ -30,7 +30,7 @@ async def test_recorded_response_is_replayed_only_for_its_committed_finish_actio
                 "unresolved": ["The cause of the missing entry."],
             })]
         [draft] = feedback
-        return [("finish", {
+        return [("finish_diagnosis", {
             "note": "Close without inferring a cause.",
             "results": [draft["result"]],
         })]

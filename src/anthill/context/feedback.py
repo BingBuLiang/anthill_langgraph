@@ -88,13 +88,15 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                 dependencies.setdefault(target, []).append(edge["source"]["ref"])
         elif kind == "result_proposed" and row["actor"] == actor:
             dependencies[row["ref"]] = [row["proposal"]]
-            changed["finish"] = pos
+            changed["finish_diagnosis"] = pos
         elif kind == "closed":
             changed[row["request_id"]] = pos
 
     def current_name(name):
         if name in CANCEL_EVENTS:
             return "cancel_request"
+        if name == "finish":
+            return "finish_diagnosis"
         if name == "propose_result":
             return "save_diagnosis"
         if name == "submit_claims":
@@ -149,7 +151,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                     pass  # Preserve the rejected payload's identity without treating it as executable.
             elif name in {"recall_context", "query_topology"}:
                 args = {k: v for k, v in args.items() if v is not None}
-            if name == "finish":
+            if name == "finish_diagnosis":
                 args.pop("note", None)  # FINISH selects immutable Results.
             if name in ACTIONS:
                 for field in ("references", "targets"):
@@ -273,12 +275,12 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             notice.setdefault("repair", name)
             advice = (detail.get("guidance") or detail.get("next_step") or detail.get("detail") or event.get("guidance")
                       or detail.get("message"))
-            if name == "finish" and (detail.get("repair") in {"Result", "reasoning"} or code in {
+            if name == "finish_diagnosis" and (detail.get("repair") in {"Result", "reasoning"} or code in {
                 "DIAGNOSIS_BASIS_NOT_DELIVERED", "CTBENCH_ANSWER_FIELDS",
             }):
                 notice.update(
                     repair=detail.get("repair", "Result"),
-                    reason="The Result is unchanged. Repeating FINISH cannot repair this error.",
+                    reason="The Result is unchanged. Repeating finish_diagnosis cannot repair this error.",
                 )
                 if not detail.get("repair"):
                     advice = "Correct the field with save_diagnosis and select the new Result."

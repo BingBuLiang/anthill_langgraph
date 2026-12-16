@@ -12,28 +12,66 @@ Verdict = Literal["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
 
 
 class Request(StrictModel):
-    """Request additional exploration from Scoping or independent verification from HVA
-    without blocking further investigation. For HVA, reference one existing hypothesis
-    using its returned versioned reference. Leave the independent judgment open."""
+    """Ask another agent to investigate a specific question.
+
+    Ask Scoping to discover or clarify physical connectivity.
+
+    GDA can ask HVA to independently evaluate a testable causal
+    hypothesis, including when evidence is incomplete, necessary
+    conditions remain unresolved, or competing explanations exist.
+
+    HVA independently investigates supporting evidence and
+    counterevidence. The hypothesis does not need to be confirmed
+    before requesting verification.
+    """
 
     receiver: Text = Field(
-        description="HVA requires one hypothesis from GDA. Scoping requires targets or instruction."
+        description=(
+            "Recipient role ID. Use diagnosis.verifier for independent "
+            "hypothesis verification by HVA, or diagnosis.scoping "
+            "for additional physical topology exploration."
+        )
     )
+
     hypothesis: Text | None = Field(
         None,
-        description="A current, delivered hypothesis reference authorized for sharing. Use the "
-        "version returned by record_hypotheses or revise_hypothesis. Required for HVA. "
-        "Do not construct a reference from a mechanism description. Omit for Scoping.",
+        description=(
+            "For HVA, provide exactly one current, delivered hypothesis "
+            "reference authorized for sharing. Use the versioned reference "
+            "returned by record_hypotheses or revise_hypothesis. "
+            "The hypothesis may still be uncertain or partially supported. "
+            "Do not construct a reference from a mechanism description. "
+            "Omit for Scoping."
+        ),
     )
+
     references: list[Text] = Field(
-        default_factory=list, description="Delivered E IDs to share with the recipient."
+        default_factory=list,
+        description=(
+            "Optional delivered Evidence IDs relevant to the investigation. "
+            "Share useful observations, including conflicting evidence "
+            "when relevant. The recipient can independently obtain "
+            "additional evidence."
+        ),
     )
+
     targets: list[Text] = Field(
-        default_factory=list, description="Topology focus, never access restrictions."
+        default_factory=list,
+        description=(
+            "Relevant topology references that help identify the "
+            "investigation focus. These do not restrict the recipient's "
+            "authorized exploration."
+        ),
     )
+
     instruction: Text | None = Field(
         None,
-        description="Question or purpose. For Scoping, supply targets or instruction.",
+        description=(
+            "Describe the investigation question, purpose, or unresolved "
+            "conditions. For HVA, leave the investigation method and "
+            "verdict open. Do not prescribe a desired conclusion. "
+            "For Scoping, provide targets or an instruction."
+        ),
     )
 
 
@@ -82,12 +120,20 @@ class Inform(StrictModel):
 
 
 class Handoff(StrictModel):
-    """Transfer ownership with selected relevant knowledge."""
+    """Transfer ownership with the minimum references needed for the receiving agent to continue its work."""
 
     receiver: Text = Field(description="Recipient role ID.")
     references: list[Text] = Field(
-        description="Select delivered E IDs or current node or edge IDs "
-                    "from the current topology overview or query_topology."
+        description="Select only the references necessary for the recipient "
+            "to continue its work. "
+            "For Scoping, select the minimal relevant physical topology "
+            "from the current topology overview or query_topology. "
+            "Prefer physical edge IDs. Include node IDs only when necessary "
+            "to represent devices not covered by the selected edges. "
+            "Topology records retain their supporting evidence. "
+            "Do not repeat Evidence IDs solely to preserve provenance. "
+            "Include delivered Evidence IDs only when indispensable "
+            "information cannot be represented by topology references."
     )
 
 

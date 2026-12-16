@@ -130,7 +130,7 @@ async def test_q1_handoff_select_by_command_and_diagnose(tmp_path, monkeypatch):
             return [("save_diagnosis", {"kind": "PARTIAL", "summary": "Local Master.",
                                         "sources": ["E1"], "unresolved": ["Peer reception."]})]
         assert n == 26
-        return [("finish", {"results": ["R1"]})]
+        return [("finish_diagnosis", {"results": ["R1"]})]
 
     result, _, reads = await run_captures(
         store, monkeypatch, respond, captures, root=SCOPING, submitted=wires,

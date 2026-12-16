@@ -271,8 +271,11 @@ class DomainTransaction:
     def finish_digest(self, result, identity):
         """Bind the immutable selection to the exact recorded native call, including its note."""
         actor, reply, _ = self.turn(result.case_id, identity[0])
+        names = {"finish_diagnosis"}
+        if self.get(result.case_id).diagnosis_result is not None:
+            names.add("finish")  # Audit pre-rename commits only.
         matches = [item for item in (reply or {}).get("tool_calls", ())
-                   if item["id"] == identity[1] and item["function"]["name"] == "finish"]
+                   if item["id"] == identity[1] and item["function"]["name"] in names]
         if len(matches) != 1:
             raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH")
         call = matches[0]

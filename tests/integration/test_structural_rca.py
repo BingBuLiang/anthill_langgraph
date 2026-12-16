@@ -131,7 +131,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
                 return [("request", {"receiver": SCOPING, "instruction": "Recheck.",
                                      "targets": [pins["node"]]}), WAIT]
         if n == 5 + int(withdraw):
-            return [("finish", {"note": "Conclude.", "results": [pins["proposal"]]})]
+            return [("finish_diagnosis", {"note": "Conclude.", "results": [pins["proposal"]]})]
         return [WAIT]
 
     result, _ = await diagnose(store, monkeypatch, respond, environment=StructuralEnvironment(), submitted=sdk,
@@ -148,7 +148,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
         assert tx.topology(CASE).nodes["EXAMPLE interface eth0"].retracted == withdraw
         assert tx.span(CASE, pins["source"])
         assert (pins["review"] in dict(delivered_messages(tx, CASE, tx.execution(CASE)[0])))
-        [finish] = [e for e in events if e["kind"] == "action" and e["name"] == "finish"]
+        [finish] = [e for e in events if e["kind"] == "action" and e["name"] == "finish_diagnosis"]
         assert tx.get(CASE).diagnosis_result == result.diagnosis_result
         if withdraw:
             assert finish["outcome"] == "REJECTED" and finish["reason_code"] == "RCA_STRUCTURE_STALE", finish

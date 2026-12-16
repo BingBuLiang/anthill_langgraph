@@ -4,7 +4,8 @@ from asyncio import timeout, to_thread
 from time import time
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.records import CaseRecord
+from anthill.case.records import CaseRecord, current_epochs
+from anthill.context.topology import topology_snapshot
 from anthill.contracts.errors import ContractViolation
 from anthill.ctbench.output import validate_outputs
 from anthill.entrypoints import task_admission
@@ -17,6 +18,7 @@ from anthill.entrypoints.presentation import (
 from anthill.evidence.observations import ContextEpochs
 from anthill.host import budget as resources
 from anthill.host.budget import CASE_MODEL_SECONDS
+from anthill.host.results import valid_saved_results
 from anthill.host.runtime import check_recovery, execution_limits, recovery_state, run_diagnosis
 from anthill.infrastructure.diagnosis_trace import (
     DiagnosisTrace,
@@ -104,7 +106,7 @@ class VerificationCaseApplication:
             trace=trace, allow_model_raw_output=self._allow_raw,
             read_seconds=self._read_seconds,
         )
-        return await to_thread(finalize_diagnosis, store, case_id)
+        return await to_thread(finalize_diagnosis, store, case_id, allow_model_raw_output=self._allow_raw)
 
     async def recover_diagnosis(self, case_id: str, *, execute: bool = True) -> dict:
         store = self._store
@@ -112,7 +114,7 @@ class VerificationCaseApplication:
             raise ContractViolation("diagnosis recovery requires a SQLite domain store")
         recovery = await to_thread(recovery_state, store, case_id, execute)
         if recovery is None:
-            return await to_thread(recover_diagnosis_trace, store, case_id)
+            return await to_thread(recover_diagnosis_trace, store, case_id, allow_model_raw_output=self._allow_raw)
         task, inventory, limits = recovery
         if self._model_factory is None:
             raise ContractViolation("ACTIVE_RECOVERY_REQUIRES_PROVIDER")
@@ -130,13 +132,34 @@ class VerificationCaseApplication:
             quotas=self._quotas, recover=True, trace=trace, read_seconds=self._read_seconds,
             allow_model_raw_output=self._allow_raw,
         )
-        return await to_thread(recover_diagnosis_trace, store, case_id)
+        return await to_thread(recover_diagnosis_trace, store, case_id, allow_model_raw_output=self._allow_raw)
 
 
-def recover_diagnosis_trace(store: SQLiteDomainStore, case_id: str) -> dict:
+def _snapshot(tx, case_id, allow_model_raw_output):
+    """Expose individually verified saved faults separately from a formal decision."""
+    snapshot = diagnosis_snapshot(tx, case_id)
+    investigation = snapshot["investigation_snapshot"]
+    if investigation and investigation.get("saved_results"):
+        case = tx.get(case_id)
+        owner, _ = tx.execution(case_id)
+        rows = (row for row in snapshot["events"] if row["kind"] == "result_proposed"
+                and row["proposal"]["kind"] == "CONCLUDE")
+        valid = valid_saved_results(
+            tx, case, owner, rows, check_output=validate_outputs,
+            topology_basis=lambda tx: topology_snapshot(
+                tx, case_id, current_epochs(tx, case_id), allow_model_raw_output,
+            )[1].citation_basis(),
+        )
+        investigation["verified_unselected_results"] = [
+            result.model_dump(mode="json") for result in valid
+        ]
+    return snapshot
+
+
+def recover_diagnosis_trace(store: SQLiteDomainStore, case_id: str, *, allow_model_raw_output=False) -> dict:
     with store.transaction(write=False) as tx:
         try:
-            snapshot = diagnosis_snapshot(tx, case_id)
+            snapshot = _snapshot(tx, case_id, allow_model_raw_output)
         except KeyError as exc:
             raise ContractViolation("DIAGNOSIS_CHECKPOINT_NOT_FOUND") from exc
         case = tx.get(case_id)
@@ -146,10 +169,10 @@ def recover_diagnosis_trace(store: SQLiteDomainStore, case_id: str) -> dict:
     return snapshot
 
 
-def finalize_diagnosis(store, case_id: str) -> CaseRunResult:
+def finalize_diagnosis(store, case_id: str, *, allow_model_raw_output=False) -> CaseRunResult:
     with store.transaction(write=False) as tx:
         case = tx.get(case_id)
-        snapshot = diagnosis_snapshot(tx, case_id)
+        snapshot = _snapshot(tx, case_id, allow_model_raw_output)
     result = case.diagnosis_result
     terminal = snapshot["termination"]
     rendered, error = present_case(case, terminal)

@@ -36,25 +36,107 @@ function topo(){
   return (D.runtime?deviceLinks():'')+rows.map(c=>'<div>'+jump(c.step)+keyButton(c)+' '+esc(c.value.type||c.value.relation_type||'')+'</div>').join('')||empty('尚无拓扑写入')
 }
 function cognition(){
-  const rel=group('rel'), hyp=group('hyp'), claims=group('claim')
-  const links=rel.map(c=>{
-    const v=c.value
-    return '<div class="row">'+refButton(v.source.ref)+'<button data-key="'+esc(c.key)+'">'+esc(v.relation)+' →</button>'+refButton(v.target.ref)+'</div>'
+  const columns=[group('hyp'),group('claim'),[]], edges=[], missing=[]
+  function endpoint({ref,version}){
+    const current=state.get(ref)
+    if(!current)return
+    const col=current.group==='hyp'?0:current.group==='claim'?1:2
+    const c=col<2&&version!=null?historyOf(ref).findLast(a=>a.value.version===version):current
+    if(c&&!columns[col].includes(c))columns[col].push(c)
+    return c
+  }
+  for(const c of group('rel')){
+    const from=endpoint(c.value.source), to=endpoint(c.value.target)
+    if(from&&to)edges.push({c,from,to})
+    else missing.push(keyButton(c)+' 对应版本未找到')
+  }
+  const evaluations=group('eval').map(a=>'<div class="row">'+refButton(a.value.subject.ref)+
+    keyButton(a,'评价依据 · '+a.value.status)+a.value.basis.map(b=>refButton(b.ref)).join('')+'</div>')
+  const reports=verification()
+  if(!columns.some(col=>col.length))return empty('尚无已提交的假设或命题')+missing.join('')+reports
+  const legend={SUPPORTS:'支持',REFUTES:'反驳',GROUNDS:'依据'}
+  const colors={SUPPORTS:'#00856d',REFUTES:'#d34861',GROUNDS:'#7792b3'}
+  const titles=['假设 Hypothesis','命题 Claim','证据 Evidence']
+  const pos=new Map(), nodes=[], headers=[]
+  const height=Math.max(290,...columns.map(col=>col.length*100))
+  const width=720, padding=42
+  columns.forEach((col,i)=>{
+    const x=92+268*i
+    headers.push(`<strong style="left:${x/width*100}%">${titles[i]} · ${col.length}</strong>`)
+    col.forEach((c,j)=>{
+      const y=padding+height*(j+.5)/col.length
+      const v=c.value, obs=state.get(v.observation_id)?.value
+      const text=c.group==='span'?[v.device??obs?.device,v.command??obs?.payload?.executed_command].filter(Boolean).join(' · '):
+        v.mechanism||v.statement||label(c)
+      const id=i===2?(c.group==='span'&&c.key.startsWith('span:')?'E · '+c.key.slice(5,10):short(c.key)):['H','C'][i]+(j+1)+' · v'+v.version
+      pos.set(c,{x,y,id,index:nodes.length})
+      nodes.push(`<button class="ech-node ${esc(c.group)}" data-key="${esc(c.key)}" data-revision="${c.step}" data-index="${nodes.length}"
+        style="left:${x/width*100}%;top:${y}px" title="${esc(c.key+' · '+text)}">
+        <b>${esc(id)}</b><small>${esc(c.agent)} · #${c.step}</small><span>${esc(text)}</span></button>`)
+    })
   })
-  const cards=[...hyp,...claims].map(c=>{
-    const v=c.value, h=c.group==='hyp'
-    const evals=group('eval').filter(a=>a.value.subject.ref===c.key)
-    return `<div class="card">${badge(c.agent)} ${keyButton(c)} ${jump(c.step)}
-      <b>${esc(v.evidence_assessment||evals.map(a=>a.value.status).join(' / ')||(D.runtime?'v'+v.version:'未评价'))}</b>
-      <p>${esc(v.mechanism||v.statement)}</p>
-      ${h?'目标 '+esc(v.fault_targets.join(', '))+' · 快照 '+historyOf(c.key).length+fold('故障原题',D.question):''}
-      ${evals.map(a=>keyButton(a,'评价依据')+a.value.basis.map(b=>refButton(b.ref)).join('')).join('')}
-      ${h?links.filter((_,i)=>rel[i].value.target.ref===c.key).join(''):''}</div>`
+  const h=height+padding*2
+  const markers=Object.entries(colors).map(([type,color])=>`<marker id="arrow-${type}" markerWidth="7" markerHeight="7"
+    refX="6" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path fill="${color}" d="M0 0 L7 3.5 L0 7Z"/></marker>`).join('')
+  // Keep direct Evidence → Hypothesis paths outside the Claim column.
+  edges.sort((a,b)=>Number(b.c.value.relation==='GROUNDS')-Number(a.c.value.relation==='GROUNDS'))
+  const paths=edges.map(({c,from,to},i)=>{
+    const a=pos.get(from), b=pos.get(to), dir=Math.sign(b.x-a.x)
+    const {relation,reason}=c.value
+    const x=a.x+(dir||1)*79, end=b.x-(dir||-1)*79
+    const mid=(x+end)/2
+    let d=`M${x} ${a.y} C${mid} ${a.y} ${mid} ${b.y} ${end} ${b.y}`
+    if(Math.abs(a.x-b.x)>268&&columns[1].length){
+      const lane=9+i%5*6, y=b.y<h/2?lane:h-lane
+      d=`M${x} ${a.y} C${x+dir*65} ${a.y} ${x+dir*28} ${y} ${x+dir*105} ${y}
+        H${end-dir*105} C${end-dir*28} ${y} ${end-dir*65} ${b.y} ${end} ${b.y}`
+    }else if(!dir){
+      d=`M${x} ${a.y} C${x+58} ${a.y} ${end+58} ${b.y} ${end} ${b.y}`
+    }
+    const info=`${a.id}  →  ${relation}  →  ${b.id} · ${c.agent} #${c.step}${reason?' · '+reason:''}`
+    return `<g class="ech-edge ${esc(relation)}" role="button" tabindex="0" data-key="${esc(c.key)}"
+      data-from="${a.index}" data-to="${b.index}" aria-label="${esc(info)}" style="color:${colors[relation]}">
+      <path d="${d}" class="ech-hit"/><path d="${d}" marker-end="url(#arrow-${esc(relation)})"/>
+      ${relation!=='GROUNDS'&&Math.abs(a.x-b.x)===268?`<text x="${mid}" y="${(a.y+b.y)/2+4}">${legend[relation]}</text>`:''}</g>`
   })
-  return verification()+'<p class="muted">GROUNDS 为事实依据。评价 basis 单列，未转换成正式支持边。局部命题的评价不代表完整机制成立。</p>'+
-    (cards.join('')||empty('尚无已提交的假设或命题'))+
-    links.filter((_,i)=>!hyp.some(h=>h.key===rel[i].value.target.ref)).join('')+
-    '<h3>已记录的证据窗口</h3>'+group('span').map(c=>keyButton(c)).join('')
+  return `<section class="ech-map">
+    <div class="ech-bar">${Object.entries(legend).map(([type,name])=>`<span style="color:${colors[type]}">← ${name} ${type}</span>`).join('')}
+      <button id="ech-expand">⛶ 放大</button></div>
+    <div class="ech-scroll"><div class="ech-canvas"><div class="ech-head">${headers.join('')}</div>
+      <div class="ech-plot" style="height:${h}px">
+        <svg viewBox="0 0 ${width} ${h}" preserveAspectRatio="none"><defs>${markers}</defs>${paths.join('')}</svg>
+        ${nodes.join('')}
+      </div></div></div>
+    <div class="ech-info">悬停高亮关联路径，点击节点查看原文，点击连线查看论证理由。</div>
+    </section>`+missing.join('')+evaluations.join('')+fold('故障原题',D.question)+reports
+}
+function connectGraph(){
+  const map=document.querySelector('.ech-map')
+  if(!map)return
+  const info=map.querySelector('.ech-info'), hint=info.textContent
+  const links=[...map.querySelectorAll('.ech-edge')], nodes=[...map.querySelectorAll('.ech-node')]
+  function highlight(el){
+    const edge=el?.closest('.ech-edge'), node=el?.closest('.ech-node')
+    const active=edge?[edge]:node?links.filter(l=>[l.dataset.from,l.dataset.to].includes(node.dataset.index)):[]
+    const refs=new Set(active.flatMap(l=>[l.dataset.from,l.dataset.to]))
+    for(const l of links)l.classList.toggle('lit',active.includes(l))
+    for(const n of nodes)n.classList.toggle('lit',n===node||refs.has(n.dataset.index))
+    map.classList.toggle('focused',!!(edge||node))
+    info.textContent=edge?.getAttribute('aria-label')||node?.title||hint
+  }
+  map.onmouseover=map.onfocusin=e=>highlight(e.target)
+  map.onmouseleave=map.onfocusout=()=>highlight()
+  map.onkeydown=e=>{
+    if(e.key==='Escape'&&map.classList.contains('expanded'))$('ech-expand').click()
+    if(['Enter',' '].includes(e.key)&&e.target.matches('.ech-edge')){
+      e.preventDefault()
+      inspect(e.target.dataset.key)
+    }
+  }
+  $('ech-expand').onclick=e=>{
+    pause()
+    e.currentTarget.textContent=map.classList.toggle('expanded')?'↙ 收起':'⛶ 放大'
+  }
 }
 function sequence(){
   const records=past.filter(e=>e.message)

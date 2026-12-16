@@ -141,7 +141,7 @@ async def _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, turn, re
     """Feed the recorded action through the real model boundary on the rewound SQLite branch."""
     def upstream(request):
         wire = loads(request.content)
-        [finish] = [t["function"] for t in wire["tools"] if t["function"]["name"] == "finish"]
+        [finish] = [t["function"] for t in wire["tools"] if t["function"]["name"] == "finish_diagnosis"]
         refs = finish["parameters"]["properties"]["results"]
         assert refs["minItems"] == 1 and refs["items"]["pattern"] == "^R[1-9][0-9]*$"
         context = loads(wire["messages"][-1]["content"])
@@ -248,7 +248,7 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
             assert repeat_at(1) is None
             for n in (2, 3, 39):
                 reminder = repeat_at(n)
-                assert reminder["tool"] == "finish" and "save_diagnosis" in reminder["guidance"]
+                assert reminder["tool"] == "finish_diagnosis" and "save_diagnosis" in reminder["guidance"]
             cutoff, basis_json = branch.execute(
                 """SELECT sequence,payload FROM diagnosis_events
                    WHERE json_extract(payload,'$.kind')='invoked' AND json_extract(payload,'$.turn')=?""",
@@ -295,13 +295,13 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
         assert sum(e["kind"] == "result_proposed" for e in tx.diagnosis_events(case)) == initial_results
 
     legacy = await act(
-        "replay-q1-turn32", "finish", {"note": finish["content"], "results": finish["references"][:1]},
+        "replay-q1-turn32", "finish_diagnosis", {"note": finish["content"], "results": finish["references"][:1]},
     )
     assert legacy["reason_code"] == "CTBENCH_ANSWER_FIELDS", legacy
     [detail] = legacy["detail"]
     assert detail["field_path"] == "locations[0].outputs[0].fault_reason"
     assert "category" in detail["message"]
-    assert "save_diagnosis" in detail["next_step"] and "finish.note" in detail["next_step"]
+    assert "save_diagnosis" in detail["next_step"] and "finish_diagnosis.note" in detail["next_step"]
 
     corrected = deepcopy(proposal)
     selection = corrected["locations"][0]["outputs"][0]
@@ -312,7 +312,7 @@ async def test_recorded_q1_proposal_and_finish(tmp_path, monkeypatch):
     selection["fault_port"] = "Vlanif120"
     admitted = await act("replay-q1-corrected-proposal", "save_diagnosis", corrected)
     assert admitted["outcome"] == "EXECUTED" and admitted["status"] == "SAVED", admitted
-    final = await act("replay-q1-corrected-finish", "finish", {
+    final = await act("replay-q1-corrected-finish", "finish_diagnosis", {
         "note": finish["content"], "results": [admitted["result"]],
     })
     assert final["outcome"] == "ACCEPTED", final
@@ -394,6 +394,7 @@ async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
 
     invalid = loads(first[1])
     function = invalid["tool_calls"][0]["function"]
+    function["name"] = "finish_diagnosis"
     function["arguments"] = dumps({"note": loads(function["arguments"])["content"], "results": bad})
     rejected = await _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, first[0], invalid)
     assert rejected["reason_code"] == "FINISH_PROPOSAL_REQUIRED"
@@ -405,6 +406,7 @@ async def test_q1_finish_resolves_only_bound_evaluations(tmp_path, monkeypatch):
     reply = loads(retry[1])
     function = reply["tool_calls"][0]["function"]
     content = loads(function["arguments"])["content"]
+    function["name"] = "finish_diagnosis"
     function["arguments"] = dumps({"note": content, "results": [result_ref]})
     accepted = await _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, retry[0], reply)
     assert accepted["outcome"] == "ACCEPTED", accepted
@@ -478,7 +480,7 @@ async def test_q37_undelivered_basis_rejected_before_result_save(tmp_path, monke
     [issue] = rejected["detail"]
     assert issue["field_path"] == "sources[6]" and issue["repair"] == "Result"
     assert "not delivered" in issue["message"] and "current GDA" in issue["message"]
-    assert "save_diagnosis" in issue["next_step"] and "finish.results" in issue["next_step"]
+    assert "save_diagnosis" in issue["next_step"] and "finish_diagnosis.results" in issue["next_step"]
     with store.transaction(write=False) as tx:
         assert tx.get(case).status is CaseStatus.RUNNING
         assert not any(e["kind"] == "result_proposed" for e in tx.diagnosis_events(case))

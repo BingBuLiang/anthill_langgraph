@@ -11,4 +11,4 @@ ABSTAIN = (
 
 
 def finish(feedback):
-    return "finish", {"note": "No complete diagnosis.", "results": [feedback[0]["result"]]}
+    return "finish_diagnosis", {"note": "No complete diagnosis.", "results": [feedback[0]["result"]]}

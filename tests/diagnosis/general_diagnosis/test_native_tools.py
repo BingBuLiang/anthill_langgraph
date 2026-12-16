@@ -34,7 +34,7 @@ def test_retired_role_tools_cannot_be_called(name):
     ("handoff", "receiver references", "receiver references"),
     ("cancel_request", "request_id reason", "request_id"),
     ("wait", "", ""),
-    ("finish", "results note", "results"),
+    ("finish_diagnosis", "results note", "results"),
 ])
 def test_static_action_contract(name, fields, required):
     menu = {t["function"]["name"]: t["function"]["parameters"] for t in action_tools()}
@@ -106,4 +106,4 @@ def test_report_rejects_extra_identity_and_invalid_values(bad):
 def test_finish_uses_saved_results_only():
     for refs in ([], ["m:report"], ["result:"], [1], None):
         with pytest.raises(ModelCallFailed):
-            native_action(call("finish", json.dumps({"results": refs})), {})
+            native_action(call("finish_diagnosis", json.dumps({"results": refs})), {})

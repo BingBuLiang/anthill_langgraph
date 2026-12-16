@@ -131,9 +131,28 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
                 for ref in materials)
     ):
         return False
-    notices = {item["result_ref"] for item in context["projection"].get("diagnostic_coverage", ())}
-    if any((pin.startswith("R") and pin[1:].isdigit()) and pin not in notices for pin in materials):
-        return False
+    results = {pin for pin in materials if pin.startswith("R") and pin[1:].isdigit()}
+    if results:
+        projection = context["projection"]
+        notices = {item["result_ref"] for item in projection.get("diagnostic_coverage", ())}
+        if not results <= notices:
+            return False
+        # A notice or ID alone cannot acknowledge a save. Match the latest tool payload
+        # even when the same ID was returned again by an idempotent submission.
+        def saves(items):
+            return {item["result"]: item for item in items
+                    if item.get("name") == "save_diagnosis" and item.get("outcome") == "EXECUTED"}
+
+        visible = saves(loads(msg["content"]) for msg in projection.get("native_history", ())
+                        if msg["role"] == "tool")
+        visible.update(saves(projection.get("feedback", ())))
+        saved = saves(row for _, row in tx.actor_events(case_id, actor, kinds=("action",)))
+        for ref in results:
+            if ref not in saved or ref not in visible or any(
+                visible[ref].get(key) != value for key, value in saved[ref].items()
+                if key not in {"actor", "kind", "ordinal", "turn"}
+            ):
+                return False
     receipts = [e["sequence"] for e in context["events"] if e["sequence"] in confirmed]
     tx.confirm(case_id, actor, turn, receipts)
     if selected:

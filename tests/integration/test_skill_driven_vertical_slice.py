@@ -115,7 +115,7 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
                 )
             ]
         return [
-            ("finish", {"note": "No established cause.", "results": [feedback[0]["result"]]})
+            ("finish_diagnosis", {"note": "No established cause.", "results": [feedback[0]["result"]]})
         ]
 
     result, _ = await diagnose(
