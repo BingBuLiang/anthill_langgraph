@@ -49,13 +49,26 @@ COGNITION_WRITE_TOOLS = frozenset({"record_claims", "record_hypotheses", "revise
 COGNITION_WRITE_EVENTS = COGNITION_WRITE_TOOLS | {"submit_claims", "propose_hypotheses"}
 
 
-def _confirmed_material(tx, case_id, projection, materials):
-    """Archive only exact delivered topology rows and mark actually present raw text."""
+def projected_results(projection):
     candidates = [event.get("result") for event in projection.get("feedback", ())]
     for item in projection.get("native_history", ()):
         if item["role"] == "tool":
             candidates.append(loads(item["content"]).get("result"))
     candidates.extend(projection.get("evidence_bodies", ()))
+    resident = iter(projection.get("resident_material", ()))
+    body = next(resident, None)
+    for record in projection.get("history_index", ()):
+        for action in record["actions"]:
+            value = action.get("result")
+            if body and isinstance(value, dict) and value.get("resident_body") and value.get("material_ref") == body["material_ref"]:
+                candidates.append({**value, **body})
+                body = next(resident, None)
+    return candidates
+
+
+def _confirmed_material(tx, case_id, projection, materials):
+    """Archive only exact delivered topology rows and mark actually present raw text."""
+    candidates = projected_results(projection)
     pending = {ref for ref in materials if ref.startswith("topology:")}
     if pending:
         for row in tx.diagnosis_events(case_id):
@@ -75,6 +88,11 @@ def _confirmed_material(tx, case_id, projection, materials):
                         entities[pin] = row
         if entities:
             tx.record(case_id, kind="topology_archived", entities=entities)
+    parts = raw_spans(tx, case_id, candidates, materials)
+    return covered_spans(tx, case_id, parts, materials)
+
+
+def raw_spans(tx, case_id, candidates, materials, *, expected=None):
     # A range may be represented by several non-overlapping, verified wire slices.
     parts, windows = {}, {}
     for result in candidates:
@@ -109,6 +127,26 @@ def _confirmed_material(tx, case_id, projection, materials):
             if start <= a < b <= end and len(data) == b - a:
                 parts.setdefault(key, []).append((a, b, data))
 
+    if expected is not None:
+        # Every candidate byte must already occur at these coordinates in the authorized view.
+        for key, pieces in parts.items():
+            for start, end, data in pieces:
+                cursor = start
+                for a, b, prior in sorted(expected.get(key, ())):
+                    if a <= cursor < b:
+                        stop = min(end, b)
+                        if prior[cursor-a:stop-a] != data[cursor-start:stop-start]:
+                            return {}, {}
+                        cursor = stop
+                    if cursor == end:
+                        break
+                if cursor != end:
+                    return {}, {}
+    return parts, windows
+
+
+def covered_spans(tx, case_id, slices, materials):
+    parts, windows = slices
     def covered(key, start, end, digest=None):
         actual = sha256()
         for a, b, data in sorted(parts.get(key, ())):
@@ -183,8 +221,10 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
             ) for e in context["events"]
             if e["sequence"] in receipts and "message" in e
         }
+        outstanding = {row["ref"]: row["reason"] for row in context["projection"].get("undelivered", ())}
         tx.record(case_id, kind="delivery", turn=turn, actor=actor,
-                  confirmed=receipts, references=references)
+                  confirmed=receipts, references=references,
+                  **({"outstanding": outstanding} if receipts and outstanding else {}))
     if materials:
         raw = _confirmed_material(tx, case_id, context["projection"], set(materials))
         bodies = context["projection"].get("evidence_bodies", ())
@@ -192,7 +232,10 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
                   and b["material_ref"].startswith("E")]
         prefixes = {b["material_ref"]: b["partial_for"] for b in bodies
                     if b["material_ref"] in raw and "partial_for" in b}
+        origins = [entry for entry in context["projection"].get("source_revision", {}).get("origins", ())
+                   if entry[2] in raw]
         tx.record(case_id, kind="material_delivered", actor=actor, turn=turn, refs=list(materials),
+                  **({"origins": origins} if origins else {}),
                   **({"evidence_prefixes": prefixes} if prefixes else {}),
                   **({"resident_evidence": shared} if shared else {}),
                   **({"raw_spans": raw} if raw else {}))

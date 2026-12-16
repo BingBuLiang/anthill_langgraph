@@ -29,10 +29,10 @@ function sectionName(field){
   if(['task','question','goal','diagnosis_goal','reported_symptoms','scoping_goal','task_constraints','exact_targets'].includes(field))return '任务与约束'
   if(['cognition','cognition_graph','diagnostic_hypotheses','epistemic_state','verification_reports'].includes(field))return '认识投影'
   if(field==='topology')return '拓扑投影'
-  if(['observation_summary','evidence_index'].includes(field))return '观测与证据'
-  if(['native_history','recent_interactions','feedback','events'].includes(field))return '交互历史'
+  if(['observation_summary','evidence_index','evidence_bodies','resident_material','undelivered'].includes(field))return '观测与证据'
+  if(['native_history','history_index','native_positions','recent_interactions','feedback','events'].includes(field))return '交互历史'
   if(['inbound','outbound','messages'].includes(field))return '通信'
-  if(['skill_catalog','knowledge_slices'].includes(field))return '领域知识'
+  if(['skill_catalog','loaded_skills','knowledge_slices'].includes(field))return '领域知识'
   return '其他上下文'
 }
 function subject(row){
@@ -57,16 +57,31 @@ function profile(e){
     parts.push(item)
     return item
   }
+  const residentSources=new Map()
   function windowText(row,path){
-    const ref=[row.observation_id,row.stream,row.start_byte,row.end_byte].join('/')
-    const part=add('原始回显',path+'.text',row.text,ref)
-    windows.push({row,ref,part})
-    const {text,...rest}=row
+    const source=residentSources.get(row?.material_ref)||row
+    if(!source?.observation_id)return row
+    function slice(text,range,at){
+      const [start_byte,end_byte]=range
+      const {observation_id,stream='stdout'}=source
+      const ref=[observation_id,stream,start_byte,end_byte].join('/')
+      const part=add('原始回显',at,text,ref)
+      windows.push({row:{...source,stream,start_byte,end_byte,byte_range:range,text},ref,part})
+    }
+    const {text,text_segments,...rest}=row
+    if(typeof text==='string')slice(text,source.byte_range||[source.start_byte,source.end_byte],path+'.text')
+    if(Array.isArray(text_segments))rest.text_segments=text_segments.map(({byte_range,text},i)=>{
+      slice(text,byte_range,path+'.text_segments['+i+'].text')
+      return {byte_range}
+    })
     return rest
   }
   function partition(field,value,path){
     const name=sectionName(field)
     if(field==='projection'&&value&&typeof value==='object'){
+      for(const item of value.history_index||[])for(const {result} of item.actions||[]){
+        if(result?.resident_body)residentSources.set(result.material_ref,result)
+      }
       for(const [k,v] of Object.entries(value))partition(k,v,path+'.'+k)
     }else if(['topology','cognition','cognition_graph'].includes(field)&&value){
       for(const [k,v] of Object.entries(value))rows(name,path+'.'+k,v)
@@ -77,7 +92,7 @@ function profile(e){
     value.forEach((row,i)=>{
       const at=path+'['+i+']'
       const key=path+' / '+(subject(row)??i)
-      const info=row?.observation_id&&typeof row.text==='string'?windowText(row,at):row
+      const info=windowText(row,at)
       add(name,at,info,key)
     })
   }
@@ -91,7 +106,7 @@ function profile(e){
       for(const [k,v] of Object.entries(content))partition(k,v,'input.'+k)
     }else{
       let data=message
-      if(message.role==='tool'&&content?.result?.observation_id&&typeof content.result.text==='string'){
+      if(message.role==='tool'&&content?.result?.observation_id){
         data={...message,content:{...content,result:windowText(content.result,path+'.content.result')}}
       }
       add('交互历史',path,data,subject(message)||message.role+' / '+message.content)

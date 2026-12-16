@@ -168,6 +168,11 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
     def available(resource):
         return budget.available(resource) + budget.reservations.get(turn, {}).get(resource, 0)
 
+    confirmed_prefixes = {
+        pin for _, receipt in tx.actor_events(case_id, actor, kinds=("material_delivered",))
+        for window, pin in receipt.get("evidence_prefixes", {}).items()
+        if window in receipt.get("raw_spans", ()) and pin in segments
+    } if segments else set()
     costs = {}
     for entry in output["evidence_index"]:
         pin = entry["version_ref"]
@@ -189,9 +194,12 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
         key = span.observation_id, raw.digest
         charge = {} if pin in prepaid else {
             BudgetResource.MODEL_RAW_BYTES: sum(b - a for a, b in range_gaps(interval, prior)),
-            BudgetResource.ARCHIVE_SCAN_BYTES: 0 if key in captures else raw.captured_bytes,
+            BudgetResource.ARCHIVE_SCAN_BYTES: (
+                0 if key in captures or pin in confirmed_prefixes else raw.captured_bytes
+            ),
         }
-        if any(costs.get(k, 0) + v > available(k) for k, v in charge.items()):
+        if any(costs.get(k, 0) + v > available(k) for k, v in charge.items()
+               if k != BudgetResource.MODEL_RAW_BYTES or pin not in segments):
             output.setdefault("undelivered", []).append({
                 "ref": pin, "reason": "BUDGET_BLOCKED", "inspect_evidence": {"ref": pin},
                 "byte_range": list(interval),
@@ -212,6 +220,12 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
             interval = tuple(body["byte_range"])
             if charge:
                 charge[BudgetResource.MODEL_RAW_BYTES] = sum(b - a for a, b in range_gaps(interval, prior))
+        if any(costs.get(k, 0) + v > available(k) for k, v in charge.items()):
+            output.setdefault("undelivered", []).append({
+                "ref": pin, "reason": "BUDGET_BLOCKED", "inspect_evidence": {"ref": pin},
+                "byte_range": [span.start_byte, span.end_byte],
+            })
+            continue
         for k, v in charge.items():
             if v:
                 costs[k] = costs.get(k, 0) + v
@@ -261,6 +275,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     )
     locators = output.pop("_locators", set())
     revision = source_revision(tx, case_id)
+    revision["origins"] = output.pop("_origins")
     if "_visible_skills" in output:
         revision["visible_skills"] = output.pop("_visible_skills")
     execution = (tx.execution(case_id)[0], case.task.revision, current_epochs(tx, case_id).model_dump())
@@ -375,10 +390,20 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     dependencies = _message_evidence(events, topology_pins, state, current, incoming)
     shared.update(dependencies)
     excluded.difference_update(dependencies)
-    if boundary["deferred"] and any(
-        item["sequence"] in boundary["deferred"] for item in events
-    ):
+    for pin, reason in boundary["pending"].items():
+        if pin not in shared | chosen | refs and material(tx, case_id, pin) == pin:
+            span = tx.span(case_id, pin)
+            source_refs.add(pin)
+            output.setdefault("undelivered", []).append({
+                "ref": pin, "reason": reason, "inspect_evidence": {"ref": pin},
+                "byte_range": [span.start_byte, span.end_byte],
+            })
+    if boundary["deferred"]:
+        sequences = {item["sequence"] for item in events}
         deferred = (dependencies | incoming_evidence) - delivered - chosen - refs
+        if not any(type(item) is int and item in sequences for item in boundary["deferred"]):
+            deferred.intersection_update(item[1] for item in boundary["deferred"]
+                                         if isinstance(item, list) and item[0] in sequences)
         for pin in sorted(deferred):
             if material(tx, case_id, pin) == pin:
                 span = tx.span(case_id, pin)

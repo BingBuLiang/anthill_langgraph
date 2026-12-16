@@ -37,6 +37,8 @@ async def run_diagnosis(
     store, case_id, *, check_output, network, epochs, roles, model, root, limits, quotas,
     trace, read_seconds, budget=None, recover=False, allow_model_raw_output=False, initial=None,
 ):
+    if not callable(getattr(model, "measure", None)):
+        raise ContractViolation("INPUT_COUNT_UNAVAILABLE")
     hooks = runtime_hooks(check_output=check_output,
         command_catalog=getattr(network, "command_catalog", None),
         store=store, roles=roles, epochs=epochs,
@@ -61,7 +63,7 @@ async def run_diagnosis(
         trace.events.clear()
     return await run_case(
         store, case_id, root=root, roles=roles, invoke=model.invoke,
-        measure=getattr(model, "measure", None), limits=limits, quotas=quotas,
+        measure=model.measure, limits=limits, quotas=quotas,
         budget=budget, recover=recover,
         admit_finish=partial(admit_finish, check_output=check_output, topology_basis=lambda tx: topology_snapshot(
             tx, case_id, epochs, allow_model_raw_output,

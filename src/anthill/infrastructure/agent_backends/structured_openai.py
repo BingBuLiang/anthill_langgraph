@@ -120,12 +120,12 @@ class OpenAIStructuredModel:
     def __init__(
         self, trace: ModelTrace, *, api_key: str | None, base_url: str | None,
         model: str | None, roles: AgentRoleRegistry, deepseek_thinking: bool = True,
-        context_limit_tokens: int | None = None,
+        context_limit_tokens: int | None = None, provider_context_tokens: int | None = None,
         max_input_bytes: int | None = None,
         provider_input_token_count: Callable[[list[dict], list[dict]], int] | None = None,
         validate_input: Callable[[dict], None] | None = None,
     ) -> None:
-        for value in (context_limit_tokens, max_input_bytes):
+        for value in (context_limit_tokens, provider_context_tokens, max_input_bytes):
             if value is not None and (type(value) is not int or value < 1):
                 raise ValueError("provider limits must be positive integers")
         self._trace = trace
@@ -136,7 +136,8 @@ class OpenAIStructuredModel:
         self._thinking = deepseek_thinking if is_deepseek_endpoint(base_url) else None
         self._max_output = THINKING_MAX_OUTPUT_TOKENS if self._thinking else MAX_OUTPUT_TOKENS
         self._input_limit = max_input_bytes or MAX_INPUT_BYTES
-        self._context_limit = context_limit_tokens
+        self._context_limit = min((v for v in (context_limit_tokens, provider_context_tokens)
+                                   if v is not None), default=None)
         self._count_input = provider_input_token_count
         self.validate_input = validate_input
 
@@ -278,7 +279,19 @@ class OpenAIStructuredModel:
                     raise _unsent("MODEL_WIRE_AUTHORITY_CHANGED") from None
             submitted = wire_context
             binding["wire_sha256"] = sha256(request.content).hexdigest()
+            manifest = {}
+            if revision and "presentation" in revision:
+                manifest = {
+                    "presentation": {**revision["presentation"], "units": revision["units"],
+                        "origins": revision["origins"],
+                        "refs": context["projection"]["material_refs"],
+                        "events": [event["sequence"] for event in context["events"]],
+                        "input_limit": cost.hard, "work_limit": cost.work, "byte_limit": cost.byte_limit,
+                        "input_digest": cost.wire_digest,
+                    }
+                }
             self._trace.append("provider_request", {
+                **manifest,
                 **binding, "request_bytes": len(request.content),
                 "input_tokens": cost.tokens, "count_method": cost.method,
                 "message_content_bytes": sum(

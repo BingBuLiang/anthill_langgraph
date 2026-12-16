@@ -413,12 +413,18 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
                     with store.transaction() as tx:
                         if exc.stage == "PROVIDER_REJECTED":
                             retry_key = f"{turn}:capacity"
-                            context["remaining_budget"] = reserve(
+                            ledger = tx.budget(case_id)[1]
+                            context["remaining_budget"] = {
+                                key: ledger.remaining(key) for key in sorted(ledger.limits)
+                            }
+                        context = prepare(tx, case_id, actor, context, project, cost, rejected=True)
+                        if exc.stage == "PROVIDER_REJECTED":
+                            remaining = reserve(
                                 tx, case_id, retry_key, limits["token_bound"], handoff=bool(handoff),
                                 delivery_cost=context["projection"]["source_revision"].get("delivery_cost"),
                             )
-                        context = prepare(tx, case_id, actor, context, project, cost, rejected=True)
-                        if exc.stage == "PROVIDER_REJECTED":
+                            if remaining != context["remaining_budget"]:
+                                raise ContractViolation("MODEL_INPUT_BUDGET_CHANGED")
                             settle(tx, case_id, turn, None)
                             tx.record(case_id, kind="retry", actor=actor, turn=turn,
                                       reason_code="LLM_INPUT_LIMIT", reservation=retry_key)

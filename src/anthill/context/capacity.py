@@ -74,6 +74,8 @@ def measure_request(body, capacity, maximum, byte_limit, count_input, *, plannin
         raise ModelCallFailed("NO_INPUT_CAPACITY", stage="BEFORE_DISPATCH", code="CONTEXT_BLOCKED")
     work = hard - min(2000, hard // 8)
     wire = encode()
+    if count_input is None:
+        tokens = ceil(len(wire) / 3)
     return Measurement(tokens, len(wire), hard, work, byte_limit, method, sha256(wire).hexdigest())
 
 

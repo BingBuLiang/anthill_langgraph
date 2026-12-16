@@ -5,7 +5,8 @@ from json import dumps
 
 from pydantic import ValidationError
 
-from anthill.context.recall import interaction_page
+from anthill.case.records import current_epochs
+from anthill.context.recall import interaction_page, observation_card
 from anthill.contracts.errors import DomainError, PermissionDenied
 from anthill.evidence.anchors import window_ref
 from anthill.evidence.coverage import range_gaps
@@ -46,7 +47,9 @@ def segment(result, limit):
         partial["after_window"] = result["continuation"]
     if result["material_ref"].startswith("E"):
         if end - stop > MAX_WINDOW_BYTES:
-            partial.pop("continuation")
+            tail = data[len(prefix.encode()):][:MAX_WINDOW_BYTES].decode("utf-8", errors="ignore")
+            partial["continuation"]["byte_range"][1] = stop + len(tail.encode())
+        partial["remaining_ranges"] = [[stop, end]]
         partial["inspect_evidence"] = {"ref": result["material_ref"]}
     return partial
 
@@ -66,6 +69,19 @@ def unique_text(result, coverage):
         ]
         del result["text"]
     spans.extend((a, b, result["material_ref"]) for a, b in gaps)
+
+
+def _delivery_ranges(tx, case_id, actor, event, result):
+    # Attribute receipts to the exact acquisition, never a later read at the same coordinates.
+    start, end = result["start_byte"], result["end_byte"]
+    through = start
+    for _, receipt in tx.actor_events(case_id, actor, kinds=("material_delivered",)):
+        for turn, ordinal, pin in receipt.get("origins", ()):
+            if (turn, ordinal) == (event["turn"], event["ordinal"]) and pin in receipt["raw_spans"]:
+                through = max(through, int(pin.rsplit(":", 1)[1]) if pin.startswith("window:") else end)
+    if through < end:
+        result["delivered_ranges"] = [[start, through]] if through > start else []
+        result["remaining_ranges"] = [[through, end]]
 
 
 def history_hooks(*, authorize, resolve, material, catalog, allow_text):
@@ -134,6 +150,18 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     safe = False
         return safe
 
+    def recall_result(tx, case_id, actor, event, structure, value):
+        result = event["result"]
+        ref = result["target"]["ref"]
+        if "_interaction_page" in result:
+            rows = interaction(tx, case_id, actor, ref, structure)
+            return interaction_page(case_id, actor, ref, rows, result["_interaction_page"])
+        if "observations" in value:
+            epochs = current_epochs(tx, case_id)
+            value["observations"] = [observation_card(tx.observation(case_id, item["observation_id"]), epochs)
+                                     for item in value["observations"]]
+        return value
+
     def interaction(tx, case_id, actor, turn, structure):
         """Only the actor's own public envelope and reauthorized public outcomes."""
         if turn == "history":
@@ -179,6 +207,13 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                                 if k not in {"actor", "kind", "call", "result"}})
                     result = value.get("result")
                     if isinstance(result, dict):
+                        if event["name"] == "recall_context":
+                            result = recall_result(tx, case_id, actor, event, structure, result)
+                            if ref := message_target(event):
+                                msg = recalled_message(tx, case_id, actor, ref)
+                                result = {**result, "messages": [message_view(msg)]} if msg else None
+                            if result is None:
+                                result = {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
                         if event["name"] == "load_skill":
                             result = _project_skill_result(
                                 result, event["call"], {}, turn, event["ordinal"],
@@ -186,6 +221,8 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         if "text" in result and event["name"] in _RAW_ACTIONS:
                             # Do not bypass raw access budgets/receipts via historical recall.
                             result.pop("text")
+                            if result.get("material_ref"):
+                                _delivery_ranges(tx, case_id, actor, event, result)
                             if event["name"] == "inspect_evidence":
                                 result["inspect_evidence"] = {"ref": result["evidence_id"]}
                             else:
@@ -226,7 +263,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     retained[result["material_ref"]] = event["turn"], event["ordinal"]
         for pin in state["exits"]:
             retained.pop(pin, None)
-        windows, coverage = [], {}
+        windows, coverage, origins = [], {}, []
         for pin, key in retained.items():
             if pin.startswith("window:") and _feedback_current(
                 actions[key], material, tx, case_id, structure, actor, allow_text,
@@ -236,6 +273,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                 windows.append(visible)
         locators, output_partial = set(), set()
         received_messages = []
+        historical = set()
         for entry in read(tx, case_id, actor, kinds=("delivery", "response")):
             if entry["kind"] == "delivery":
                 received = []
@@ -274,13 +312,8 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         value = {**value, "result": _project_skill_result(
                             value["result"], call, visible_bodies, event["turn"], ordinal,
                         )}
-                    if (safe and event["name"] == "recall_context"
-                            and isinstance(result, dict) and "_interaction_page" in result):
-                        ref = result["target"]["ref"]
-                        page = interaction_page(
-                            case_id, actor, ref, interaction(tx, case_id, actor, ref, structure),
-                            result["_interaction_page"],
-                        )
+                    if safe and event["name"] == "recall_context" and isinstance(result, dict):
+                        page = recall_result(tx, case_id, actor, event, structure, value["result"])
                         if page is None:
                             value = {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
                         else:
@@ -293,9 +326,15 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                             value = {**value, "result": {**value["result"], "in_historical_events": True}}
                         else:
                             value = {**value, "result": {**value["result"], "messages": [message_view(msg)]}}
-                    if (safe and result and isinstance(result, dict) and key not in latest
-                            and result.get("status") == "HISTORICAL_ONLY"):
-                        del value["result"]["text"]
+                    if safe and isinstance(result, dict) and result.get("status") == "HISTORICAL_ONLY":
+                        evidence = result["evidence_id"]
+                        if evidence in state["exits"]:
+                            del value["result"]["text"]
+                            value["result"]["inspect_evidence"] = {"ref": evidence}
+                        elif evidence in historical:
+                            del value["result"]["text"]
+                            value["result"]["text_in_history"] = evidence
+                        historical.add(evidence)
                     if safe and has_body and retained.get(result["material_ref"]) == key:
                         pin = result["material_ref"]
                         if pin in state["segments"]:
@@ -303,7 +342,9 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         if pin.startswith("E") and "partial_for" in value["result"]:
                             locators.add(pin)
                             output_partial.add(pin)
-                        refs.add(value["result"]["material_ref"])
+                        visible = value["result"]["material_ref"]
+                        refs.add(visible)
+                        origins.append([event["turn"], ordinal, visible])
                         if pin.startswith("E") and not range_gaps(
                             (result["start_byte"], result["end_byte"]),
                             [(w["start_byte"], w["end_byte"], "") for w in windows
@@ -316,6 +357,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         # Strip only after checking the exact archive, version and coordinates.
                         del value["result"]["text"]
                         value["result"].pop("raw_delivery", None)
+                        _delivery_ranges(tx, case_id, actor, event, value["result"])
                         if result["material_ref"].startswith("E"):
                             locators.add(result["material_ref"])
                             value["result"]["inspect_evidence"] = {"ref": result["material_ref"]}
@@ -395,6 +437,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                  **({"reference_version": ref} if ref else {})}
                 for skill, section, version, ref, _ in visible_bodies
             ]
+        output["_origins"] = origins
         output["_selected"] = selected
         output["_units"] = units
         output["_coverage"] = coverage
@@ -420,18 +463,9 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
         return allow_text and verified_restore(tx, case_id, result, material) is not None
     if event["name"] == "query_topology" or "_selection_version" in result:
         return result.get("_selection_version") == topology_version(structure)
-    if event["name"] == "assert_structure":
-        for operation_result in result["operations"]:
-            old = operation_result.get("old", [])
-            groups = old if isinstance(old, list) else list(old["supports"])
-            if isinstance(old, dict) and "type" in old:
-                groups.extend(v for values in old.get("properties", {}).values() for v in values)
-            for group in groups:
-                for ref in group["sources"]:
-                    if ref == "task:question":
-                        continue
-                    if not material(tx, case_id, ref):
-                        return False
+    if "operations" in result and any("old" in op for op in result["operations"]):
+        # Legacy mutation payloads have no currently verifiable public view.
+        return False
     if event["name"] in OBSERVATION_SEARCH_ACTIONS:
         return search_locator_current(tx, case_id, result)
     if event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"} and "text" in result:
@@ -464,20 +498,6 @@ def _project_skill_result(result, call, visible, turn, ordinal):
     if (request.skill_id != result.get("skill_id")
             or (request.section or "SKILL") != result.get("section_id")):
         return unavailable
-    # Older tool actions can contain multiple resources. Only their requested text
-    # is eligible for historical display. A prose-only reuse cannot prove identity.
-    if "knowledge_slices" in result:
-        rows = result["knowledge_slices"]
-        if not isinstance(rows, list):
-            return unavailable
-        matches = [
-            row for row in rows if isinstance(row, dict)
-            and row.get("skill_id") == request.skill_id
-            and row.get("section_id") == result["section_id"]
-        ]
-        if len(matches) != 1:
-            return unavailable
-        result = {"status": "LOADED", **matches[0]}
     body = result.get("content")
     digest = result.get("content_digest")
     if (result.get("truncated") or not isinstance(body, str) or not body
@@ -522,8 +542,10 @@ def _project_feedback(event):
         observation = result["observation_id"]
         value = {
             "status": result["status"], "observation": observation,
+            "scanned_range": result["scanned_range"], "matching": result["matching"],
+            "truncated": result["truncated"], "stream": result["stream"],
             "matches": [{
-                "line": row["restore"]["line"],
+                "match_range": row["match_range"], "line": row["restore"]["line"],
                 "read": {"observation": observation,
                          "lines": [max(1, row["restore"]["line"] - row["restore"]["before"]),
                                    row["restore"]["line"] + row["restore"]["after"]]},
@@ -537,11 +559,12 @@ def _project_feedback(event):
                 if result["next_cursor"] else
                 "Same page. No next page in this search. Use existing matches or change the query."
             )
-    if event["name"] == "assert_structure":
-        value["operations"] = [
-            {key: item for key, item in row.items() if key != "old"}
-            for row in result["operations"]
-        ]
+    if event["name"] in {"record_topology", "correct_topology"} and "_operations" in result:
+        value["changes"] = [{k: v for k, v in op.items()
+                             if k in {"path", "id", "ok", "changed", "code", "missing"}}
+                            for op in result["_operations"]]
+        if "_topology_transition" in result:
+            value["versions"] = result["_topology_transition"]
     return {**event, "result": value}
 
 

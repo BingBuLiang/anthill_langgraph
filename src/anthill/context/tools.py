@@ -27,12 +27,12 @@ class RecallContext(StrictModel):
     )
 
 
-def recall(tx, case_id, actor, selection: RecallContext, *, snapshot, recalled_message, interaction, epochs):
+def recall(tx, case_id, actor, selection: RecallContext, *, snapshot, recalled_message, interaction):
     charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
     pin = bind_topology(tx, case_id, actor, selection.ref, material_delivered(tx, case_id, actor), field="ref")
     graph = snapshot(tx, case_id)[1] if pin else None
     result = actor_recall(
-        tx, case_id, actor, selection, epochs=epochs,
+        tx, case_id, actor, selection,
         interaction=lambda ref: interaction(
             tx, case_id, actor, ref, snapshot(tx, case_id)[1].citation_basis(),
         ),

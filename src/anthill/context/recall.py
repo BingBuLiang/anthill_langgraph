@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints
 
+from anthill.case.records import current_epochs
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import PermissionDenied
 from anthill.evidence.observations import ContextEpochs, ObservationRecord
@@ -22,7 +23,7 @@ class RecallTarget(StrictModel):
     )
 
 
-def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, message=None, interaction=None):
+def actor_recall(tx, case_id, actor, selection, *, structure=None, message=None, interaction=None):
     """Project current actor-readable records; never replay native history or receipts."""
     ref = selection.ref
     case = tx.get(case_id)
@@ -67,7 +68,7 @@ def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, messa
             return
         ReadPermissionPolicy.for_task(case.task).check(case.task, row.request)
         if oid in observations:
-            put("observations", observation_card(row, epochs, has_capture=False))
+            put("observations", observation_card(row, current_epochs(tx, case_id)))
 
     if target.kind == "interaction":
         rows = interaction(ref)
@@ -124,6 +125,8 @@ def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, messa
     if not rows:
         raise PermissionDenied("RECALL_UNAVAILABLE")
 
+    rows = _bounded_rows(rows)
+
     def cursor(offset):
         return sha256(dumps((case_id, actor, target.model_dump(), rows, offset),
                             sort_keys=True).encode()).hexdigest()[:32]
@@ -138,22 +141,20 @@ def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, messa
         if not offset:
             raise PermissionDenied("RECALL_CURSOR_INVALID")
     result, following = recall_page(target, rows, offset)
+    end = following or len(rows)
+    result.update(item_range=[offset, end], remaining=len(rows) - end)
     if following is not None:
         result["next_cursor"] = cursor(following)
     return result
 
 
-def observation_card(row: ObservationRecord, epochs: ContextEpochs, *, has_capture: bool) -> dict:
-    ref = row.observation_id
+def observation_card(row: ObservationRecord, epochs: ContextEpochs) -> dict:
     return {
         "observation_id": row.observation_id, "device": row.device,
         "operation": row.operation, "status": row.status.value,
         **({"cli_status": row.payload["cli_status"]} if "cli_status" in row.payload else {}),
         "collected_at": row.collected_at.isoformat() if row.collected_at else None,
         "epoch_match": "CURRENT" if row.matches_epochs(epochs) else "HISTORICAL_OR_UNKNOWN",
-        **({"capture_ref": ref, "restore_with": "read_observation"}
-           if has_capture
-           else {}),
     }
 
 
@@ -164,9 +165,6 @@ def recall_page(target: RecallTarget, rows: list[dict], offset: int) -> tuple[di
     for source in rows[offset:offset + 8]:
         row = source
         size = len(dumps(row, ensure_ascii=False).encode())
-        if size > 12000:
-            row = {"section": "gap", "value": {"code": "RECALL_ITEM_EXCEEDS_PAGE"}}
-            size = len(dumps(row).encode())
         if page_bytes + size > 12000:
             break
         selected.append(row)
@@ -193,20 +191,25 @@ def _page_key(case_id, actor, ref, rows, offset):
     return sha256(dumps([case_id, actor, ref, rows, offset], sort_keys=True).encode()).hexdigest()[:32]
 
 
-def _interaction_rows(rows):
+def _bounded_rows(rows):
     pages = []
-    for i, row in enumerate(rows):
-        encoded = dumps(row, ensure_ascii=False)
-        if len(encoded.encode()) <= 11000:
-            pages.append({"section": "interactions", "value": row})
+    for i, entry in enumerate(rows):
+        if len(dumps(entry, ensure_ascii=False).encode()) <= 12000:
+            pages.append(entry)
             continue
-        # Character offsets keep UTF-8 intact, even when splitting a long JSON argument.
+        row = entry["value"]
+        encoded = dumps(row, ensure_ascii=False)
+        section = entry["section"]
+        identity = {"turn": row["turn"]} if section == "interactions" else {"section": section}
         for start in range(0, len(encoded), 1600):
-            pages.append({"section": "interactions", "value": {
-                "turn": row["turn"], "item": i, "offset": start, "length": len(encoded),
-                "json_fragment": encoded[start:start + 1600],
-            }})
+            pages.append({"section": "interactions" if section == "interactions" else "fragments",
+                          "value": {**identity, "item": i, "offset": start, "length": len(encoded),
+                                    "json_fragment": encoded[start:start + 1600]}})
     return pages
+
+
+def _interaction_rows(rows):
+    return _bounded_rows([{"section": "interactions", "value": row} for row in rows])
 
 
 def interaction_page(case_id, actor, ref, rows, locator):

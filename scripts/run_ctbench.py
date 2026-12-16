@@ -125,7 +125,7 @@ async def _probe(
 async def _diagnose(
     args: argparse.Namespace, case: CTBenchCase, store: SQLiteDomainStore,
     config: dict[str, str | None], environment: CTBenchEnvironment, case_prefix: str,
-    *, quotas=DEFAULT_QUOTAS, case_timeout_seconds=None, roles=None,
+    *, quotas=DEFAULT_QUOTAS, case_timeout_seconds=None, roles=None, provider_input_token_count=None,
 ) -> CaseRunResult:
     api_key = config.get("OPENAI_API_KEY")
     if not api_key:
@@ -147,6 +147,8 @@ async def _diagnose(
         return OpenAIStructuredModel(
             trace, api_key=api_key, base_url=base_url, model=args.model, deepseek_thinking=thinking,
             roles=roles, context_limit_tokens=context_limit,
+            provider_context_tokens=_positive_int(config, "ANTHILL_PROVIDER_CONTEXT_TOKENS", 0) or None,
+            provider_input_token_count=provider_input_token_count,
             max_input_bytes=int(app_input_limit) if app_input_limit is not None else None,
         )
 

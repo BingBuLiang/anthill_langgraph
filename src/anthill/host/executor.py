@@ -131,7 +131,7 @@ def runtime_hooks(
         )),
         _tool("recall_context", RecallContext, partial(
             recall, snapshot=snapshot, recalled_message=recalled_message,
-            interaction=interaction, epochs=epochs,
+            interaction=interaction,
         )),
         _tool("search_observations", SearchObservations, partial(
             prepare_archive_search, store=store, allow_text=allow_model_raw_output, epochs=epochs,

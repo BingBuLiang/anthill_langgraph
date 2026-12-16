@@ -36,7 +36,9 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
             outcome = feedback["result"]
             assert outcome["observation"] == saved[0].observation_id
             assert outcome["status"] == "OK"
-            assert not {"observation_id", "match_locations", "scanned_range", "blob_digest"} & outcome.keys()
+            assert not {"observation_id", "match_locations", "blob_digest"} & outcome.keys()
+            assert outcome["scanned_range"] == [0, len((MARKER + "\n").encode())]
+            assert not outcome["truncated"]
             assert "not a citation or absence" in outcome["meaning"]
             assert "text" not in outcome and "material_ref" not in outcome
             if query in MARKER:
