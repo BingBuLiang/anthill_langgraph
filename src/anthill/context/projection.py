@@ -13,7 +13,8 @@ from anthill.context.observation import evidence_metadata, observation_index
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.anchors import capture_for, verify_slice
 from anthill.evidence.coverage import range_gaps
-from anthill.evidence.sources import delivered_archive_ranges, evidence_source
+from anthill.evidence.sources import evidence_source, outstanding_ranges
+from anthill.evidence.windows import metered_ranges
 from anthill.host.budget import BudgetResource
 from anthill.host.history import (
     GENERAL,
@@ -182,12 +183,11 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
             continue
         row = tx.observation(case_id, span.observation_id)
         raw = capture_for(row, span)
-        if span.observation_id not in ranges:
-            ranges[span.observation_id] = delivered_archive_ranges(
-                tx, case_id, actor, span.observation_id, span.stream, span.blob_digest)
-        prior = ranges[span.observation_id]
+        key = span.observation_id, span.stream, raw.digest
+        if key not in ranges:
+            ranges[key] = metered_ranges(tx, case_id, actor, span.observation_id, raw)
+        prior = ranges[key]
         interval = (span.start_byte, span.end_byte)
-        key = span.observation_id, raw.digest
         charge = {} if pin in prepaid else {
             BudgetResource.MODEL_RAW_BYTES: sum(b - a for a, b in range_gaps(interval, prior)),
             BudgetResource.ARCHIVE_SCAN_BYTES: (
@@ -196,10 +196,7 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
         }
         if any(costs.get(k, 0) + v > available(k) for k, v in charge.items()
                if k != BudgetResource.MODEL_RAW_BYTES or pin not in segments):
-            output.setdefault("undelivered", []).append({
-                "ref": pin, "reason": "BUDGET_BLOCKED", "inspect_evidence": {"ref": pin},
-                "byte_range": list(interval),
-            })
+            output.setdefault("_pending", {})[pin] = "BUDGET_BLOCKED"
             continue
         if key not in captures:
             captures[key] = tx.raw_outputs(case_id).read_capture(
@@ -217,10 +214,7 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
             if charge:
                 charge[BudgetResource.MODEL_RAW_BYTES] = sum(b - a for a, b in range_gaps(interval, prior))
         if any(costs.get(k, 0) + v > available(k) for k, v in charge.items()):
-            output.setdefault("undelivered", []).append({
-                "ref": pin, "reason": "BUDGET_BLOCKED", "inspect_evidence": {"ref": pin},
-                "byte_range": [span.start_byte, span.end_byte],
-            })
+            output.setdefault("_pending", {})[pin] = "BUDGET_BLOCKED"
             continue
         for k, v in charge.items():
             if v:
@@ -257,6 +251,14 @@ def _project_evidence(tx, case_id, actor, output, refs, material, delivered, sou
         coverage = output["_coverage"].get((span.observation_id, span.stream), ())
         if not range_gaps((span.start_byte, span.end_byte), coverage):
             refs.add(pin)
+
+    for pin, reason in output.pop("_pending", {}).items():
+        span = tx.span(case_id, pin)
+        for gap in outstanding_ranges(tx, case_id, actor, span, output["_coverage"]):
+            output.setdefault("undelivered", []).append({
+                "ref": pin, "reason": reason, "inspect_evidence": {"ref": pin},
+                "byte_range": list(gap),
+            })
 
 
 def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, project_history,
@@ -396,16 +398,8 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     excluded.difference_update(dependencies)
     for pin, reason in boundary["pending"].items():
         if pin not in shared | chosen | refs and material(tx, case_id, pin) == pin:
-            span = tx.span(case_id, pin)
             source_refs.add(pin)
-            prior = delivered_archive_ranges(tx, case_id, actor, span.observation_id,
-                                             span.stream, span.blob_digest)
-            visible = output["_coverage"].get((span.observation_id, span.stream), ())
-            for gap in range_gaps((span.start_byte, span.end_byte), [*prior, *visible]):
-                output.setdefault("undelivered", []).append({
-                    "ref": pin, "reason": reason, "inspect_evidence": {"ref": pin},
-                    "byte_range": list(gap),
-                })
+            output.setdefault("_pending", {})[pin] = reason
     if boundary["deferred"]:
         sequences = {item["sequence"] for item in events}
         deferred = (dependencies | incoming_evidence) - delivered - chosen - refs
@@ -414,11 +408,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                                          if isinstance(item, list) and item[0] in sequences)
         for pin in sorted(deferred):
             if material(tx, case_id, pin) == pin:
-                span = tx.span(case_id, pin)
-                output.setdefault("undelivered", []).append({
-                    "ref": pin, "reason": "CONTEXT_LIMIT", "inspect_evidence": {"ref": pin},
-                    "byte_range": [span.start_byte, span.end_byte],
-                })
+                output.setdefault("_pending", {})[pin] = "CONTEXT_LIMIT"
                 excluded.add(pin)
     source_refs.update(locators)
     view = project_knowledge(

@@ -10,6 +10,7 @@ from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.evidence.anchors import (
     capture_for, span_bytes, stdout_source, verify_slice, verify_source, window_ref,
 )
+from anthill.evidence.coverage import range_gaps
 from anthill.evidence.raw_outputs import MAX_CAPTURE_BYTES, RawOutputError
 from anthill.evidence.read_reuse import observation_fresh
 from anthill.host.budget import BudgetResource
@@ -87,6 +88,14 @@ def validation_sources(tx, case_id, epochs):
         return evidence_source(tx, case_id, pin, epochs=epochs, read_capture=read_capture)
 
     return lookup, read_capture
+
+
+def outstanding_ranges(tx, case_id, actor, span, visible):
+    """Unfulfilled bytes after confirmed receipts and this candidate's exact slices."""
+    prior = delivered_archive_ranges(tx, case_id, actor, span.observation_id,
+                                     span.stream, span.blob_digest)
+    prior.extend((a, b, "") for a, b, _ in visible.get((span.observation_id, span.stream), ()))
+    return range_gaps((span.start_byte, span.end_byte), prior)
 
 
 def delivered_archive_ranges(tx, case_id, actor, observation_id, stream, blob_digest, *,

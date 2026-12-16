@@ -292,6 +292,7 @@ class OpenAIStructuredModel:
                         "events": [event["sequence"] for event in context["events"]],
                         "input_limit": cost.hard, "work_limit": cost.work, "byte_limit": cost.byte_limit,
                         "input_digest": cost.wire_digest,
+                        "output_reserve": max_tokens, "safety_reserve": cost.safety,
                     }
                 }
             self._trace.append("provider_request", {

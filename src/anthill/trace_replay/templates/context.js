@@ -134,10 +134,14 @@ function presentationView(request){
   return '<h3>本次请求的呈现记录</h3><div class="ctx-numbers">'+
     metric('原生交互',p.native?.length??'未知')+metric('结构化交互',p.folded.length)+
     metric('驻留区间',p.resident.length)+metric('未覆盖区间',p.outstanding.length)+'</div>'+
+    fold('请求计量与预留',{model:request.raw.payload.model,method:request.raw.payload.count_method,
+      input:request.raw.payload.input_tokens,bytes:request.raw.payload.request_bytes,
+      output_reserve:p.output_reserve,safety_reserve:p.safety_reserve,
+      input_limit:p.input_limit,work_limit:p.work_limit,byte_limit:p.byte_limit})+
     (checkpoint?fold('本次整理前后用量',{method:checkpoint.method,tokens:[checkpoint.before_tokens,checkpoint.tokens],
       bytes:[checkpoint.before_bytes,checkpoint.request_bytes],attempts:checkpoint.attempts}):'')+
     fold('检查点与交互顺序',{checkpoint:p.checkpoint_ref,boundary:p.boundary,units:p.units,folded:p.folded,compact:p.compact})+
-    fold('正文范围与退出记录',{resident:p.resident,historical:p.historical,closed:p.closed,exits:p.exits,unavailable:p.unavailable,outstanding:p.outstanding})+
+    fold('正文范围与退出记录',{resident:p.resident,origins:p.origins,historical:p.historical,closed:p.closed,exits:p.exits,unavailable:p.unavailable,outstanding:p.outstanding})+
     fold('消息依赖与本次交付费用',{events:p.events,dependencies:p.dependencies,delivery_cost:p.delivery_cost})+
     empty('记录反映发送时的内容。交付确认和实际用量以对应回执为准。')
 }

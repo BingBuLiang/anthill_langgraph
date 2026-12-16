@@ -162,9 +162,9 @@ def recall_page(target: RecallTarget, rows: list[dict], offset: int) -> tuple[di
     """Render the existing bounded recall page without granting a continuation."""
     selected = []
     page_bytes = 0
-    for source in rows[offset:offset + 8]:
-        row = source
-        size = len(dumps(row, ensure_ascii=False).encode())
+    for row in rows[offset:offset + 8]:
+        measured = row.get("_largest", {"section": row["section"], "value": row["value"]})
+        size = len(dumps(measured, ensure_ascii=False).encode())
         if page_bytes + size > 12000:
             break
         selected.append(row)
@@ -187,44 +187,85 @@ def recall_page(target: RecallTarget, rows: list[dict], offset: int) -> tuple[di
     return result, end if end < len(rows) else None
 
 
-def _page_key(case_id, actor, ref, rows, offset):
-    # Applicability is recomputed at projection time. Bind every other field, including
-    # the observation identity and all original arguments, to the authorized page.
-    def stable(row):
-        if row.get("name") != "recall_context" or not isinstance(row.get("result"), dict):
-            return row
-        result = row["result"]
-        if "observations" in result:
-            result = {**result, "observations": [
-                {k: v for k, v in card.items() if k != "epoch_match"}
-                for card in result["observations"]]}
-        if "interactions" in result:
-            result = {**result, "interactions": [stable(item) for item in result["interactions"]]}
-        return {**row, "result": result}
+def _stable_interaction(row, *, largest=False):
+    if row.get("name") != "recall_context" or not isinstance(row.get("result"), dict):
+        return row
+    result = row["result"]
+    if "observations" in result:
+        result = {
+            **result,
+            "observations": [
+                {**card, "epoch_match": "HISTORICAL_OR_UNKNOWN"}
+                if largest
+                else {k: v for k, v in card.items() if k != "epoch_match"}
+                for card in result["observations"]
+            ],
+        }
+    if "interactions" in result:
+        result = {
+            **result,
+            "interactions": [
+                _stable_interaction(item, largest=largest) for item in result["interactions"]
+            ],
+        }
+    return {**row, "result": result}
 
-    bound = [{**entry, "value": stable(entry["value"])} for entry in rows]
-    return sha256(dumps([case_id, actor, ref, bound, offset], sort_keys=True).encode()).hexdigest()[:32]
+
+def _page_key(case_id, actor, ref, rows, offset):
+    # Bind immutable values before fragmentation, including all assistant arguments.
+    bound = [entry.get("_binding", entry) for entry in rows]
+    return sha256(dumps([case_id, actor, ref, bound, offset], sort_keys=True).encode()).hexdigest()[
+        :32
+    ]
 
 
 def _bounded_rows(rows):
     pages = []
     for i, entry in enumerate(rows):
-        if len(dumps(entry, ensure_ascii=False).encode()) <= 12000:
+        if len(dumps(entry.get("_largest", entry), ensure_ascii=False).encode()) <= 12000:
             pages.append(entry)
             continue
         row = entry["value"]
         encoded = dumps(row, ensure_ascii=False)
         section = entry["section"]
+        if "_binding" in entry:
+            # JSON whitespace keeps offsets fixed across applicability changes.
+            current = '"epoch_match": "CURRENT"'
+            encoded = encoded.replace(
+                current, current.ljust(len('"epoch_match": "HISTORICAL_OR_UNKNOWN"'))
+            )
         identity = {"turn": row["turn"]} if section == "interactions" else {"section": section}
         for start in range(0, len(encoded), 1600):
-            pages.append({"section": "interactions" if section == "interactions" else "fragments",
-                          "value": {**identity, "item": i, "offset": start, "length": len(encoded),
-                                    "json_fragment": encoded[start:start + 1600]}})
+            pages.append(
+                {
+                    "section": "interactions" if section == "interactions" else "fragments",
+                    "value": {
+                        **identity,
+                        "item": i,
+                        "offset": start,
+                        "length": len(encoded),
+                        "json_fragment": encoded[start : start + 1600],
+                    },
+                }
+            )
+            if "_binding" in entry:
+                pages[-1]["_binding"] = [i, start, entry["_binding"] if not start else None]
     return pages
 
 
 def _interaction_rows(rows):
-    return _bounded_rows([{"section": "interactions", "value": row} for row in rows])
+    entries = []
+    for row in rows:
+        entry = {"section": "interactions", "value": row}
+        stable = _stable_interaction(row)
+        if stable != row:
+            entry["_binding"] = {"section": "interactions", "value": stable}
+            entry["_largest"] = {
+                "section": "interactions",
+                "value": _stable_interaction(row, largest=True),
+            }
+        entries.append(entry)
+    return _bounded_rows(entries)
 
 
 def interaction_page(case_id, actor, ref, rows, locator):

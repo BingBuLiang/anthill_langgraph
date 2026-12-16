@@ -417,8 +417,16 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
                             context["remaining_budget"] = {
                                 key: ledger.remaining(key) for key in sorted(ledger.limits)
                             }
-                        context = prepare(tx, case_id, actor, context, project, cost, rejected=True)
-                        if exc.stage == "PROVIDER_REJECTED":
+                        # A rejected candidate has no checkpoint or receipts. Commit its
+                        # diagnostic before propagating the original provider rejection.
+                        blocked = False
+                        try:
+                            context = prepare(
+                                tx, case_id, actor, context, project, cost, rejected=True,
+                            )
+                        except ModelCallFailed:
+                            blocked = True
+                        if not blocked and exc.stage == "PROVIDER_REJECTED":
                             remaining = reserve(
                                 tx, case_id, retry_key, limits["token_bound"], handoff=bool(handoff),
                                 delivery_cost=context["projection"]["source_revision"].get("delivery_cost"),
@@ -429,6 +437,8 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
                             tx.record(case_id, kind="retry", actor=actor, turn=turn,
                                       reason_code="LLM_INPUT_LIMIT", reservation=retry_key)
                 except (ModelCallFailed, ContractViolation, PermissionDenied):
+                    raise exc from None
+                if blocked:
                     raise exc from None
                 if exc.stage == "PROVIDER_REJECTED":
                     reservation = retry_key

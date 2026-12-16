@@ -19,6 +19,7 @@ class Measurement:
     byte_limit: int
     method: str
     wire_digest: str = ""
+    safety: int = 0
 
     @property
     def blocked(self):
@@ -82,7 +83,9 @@ def measure_request(body, capacity, maximum, byte_limit, count_input, *, plannin
     wire = encode()
     if count_input is None:
         tokens = ceil(len(wire) / 3)
-    return Measurement(tokens, len(wire), hard, work, byte_limit, method, sha256(wire).hexdigest())
+    return Measurement(
+        tokens, len(wire), hard, work, byte_limit, method, sha256(wire).hexdigest(), safety
+    )
 
 
 def check_wire_size(body: bytes, limit: int) -> None:

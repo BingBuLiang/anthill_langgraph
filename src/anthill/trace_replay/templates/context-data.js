@@ -33,6 +33,7 @@ function sectionName(field){
   if(['cognition','cognition_graph','diagnostic_hypotheses','epistemic_state','verification_reports'].includes(field))return '认识投影'
   if(field==='topology')return '拓扑投影'
   if(['observation_summary','evidence_index','evidence_bodies','resident_material','undelivered'].includes(field))return '观测与证据'
+  // Older SDK archives use recent_interactions and knowledge_slices.
   if(['native_history','history_index','native_positions','recent_interactions','feedback','events'].includes(field))return '交互历史'
   if(['inbound','outbound','messages'].includes(field))return '通信'
   if(['skill_catalog','loaded_skills','knowledge_slices'].includes(field))return '领域知识'
@@ -83,7 +84,8 @@ function profile(e){
     const name=sectionName(field)
     if(field==='projection'&&value&&typeof value==='object'){
       for(const item of value.history_index||[])(item.actions||[]).forEach(({result},i)=>{
-        if(result?.resident_body)residentSources.set(result.material_ref??[item.sequence,i].join('/'),result)
+        const source=result?.interactions?.find(r=>r.resident_body)??result
+        if(source?.resident_body)residentSources.set(source.material_ref??[item.sequence,i].join('/'),source)
       })
       for(const [k,v] of Object.entries(value))partition(k,v,path+'.'+k)
     }else if(['topology','cognition','cognition_graph'].includes(field)&&value){
@@ -109,7 +111,11 @@ function profile(e){
       for(const [k,v] of Object.entries(content))partition(k,v,'input.'+k)
     }else{
       let data=message
-      if(message.role==='tool'&&content?.result?.observation_id){
+      if(message.role==='tool'&&content?.result?.interactions){
+        const interactions=content.result.interactions.map((row,i)=>row.status==='HISTORICAL_ONLY'?
+          windowText(row,path+'.content.result.interactions['+i+']'):row)
+        data={...message,content:{...content,result:{...content.result,interactions}}}
+      }else if(message.role==='tool'&&content?.result?.observation_id){
         data={...message,content:{...content,result:windowText(content.result,path+'.content.result')}}
       }
       add('交互历史',path,data,subject(message)||message.role+' / '+message.content)

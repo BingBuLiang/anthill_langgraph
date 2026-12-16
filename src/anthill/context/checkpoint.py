@@ -4,10 +4,17 @@ from dataclasses import asdict
 from hashlib import sha256
 from json import dumps, loads
 
+from anthill.context.history import (
+    acquisition,
+    historical_item,
+    historical_sources,
+    historical_views,
+)
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.coverage import range_gaps
-from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
+from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES, RawOutputError
+from anthill.evidence.sources import outstanding_ranges
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.history import (
     covered_spans,
@@ -64,6 +71,7 @@ def _valid_boundary(tx, case_id, actor, events, state, units):
     if not set(state["compact"]) <= set(state["folded"]):
         return False
     turns, ranges, recorded = set(), {}, []
+    first_bytes = {}
     last = 0
     for sequence, event in events:
         if event["kind"] in {"response", "action", "delivery"}:
@@ -96,20 +104,26 @@ def _valid_boundary(tx, case_id, actor, events, state, units):
         if event["kind"] == "action" and isinstance(result := event.get("result"), dict):
             if "text" in result and (pin := result.get("material_ref")):
                 ranges[pin] = len(result["text"].encode())
+                first_bytes[pin] = len(result["text"][:1].encode())
             if result.get("status") == "HISTORICAL_ONLY":
                 ranges["historical:" + result["evidence_id"]] = len(result["text"].encode())
+    for key, row in historical_sources(events).items():
+        ranges[acquisition(*key)] = len(row["text"].encode())
+        first_bytes[acquisition(*key)] = len(row["text"][:1].encode())
     if units is not None and units != recorded:
         return False
     if boundary != last or turns != set(state["folded"]) or len(turns) != len(state["folded"]):
         return False
     for pin in set(state["exits"]) | state["segments"].keys() | state["pending"].keys():
+        if not isinstance(pin, str):
+            return False
         if pin.startswith("E") and (span := tx.span(case_id, pin)):
             ranges[pin] = span.end_byte - span.start_byte
         if pin not in ranges:
             return False
         if pin in state["segments"]:
             size = state["segments"][pin]
-            if type(size) is not int or not 0 < size < ranges[pin]:
+            if type(size) is not int or not first_bytes.get(pin, 1) <= size < ranges[pin]:
                 return False
     for entry in state["deferred"]:
         if type(entry) is int:  # Earlier snapshots deferred a whole message.
@@ -172,6 +186,9 @@ def checkpoint(tx, case_id, actor):
         ):
             continue
         if "checkpoint_ref" in saved and "before_tokens" in row:
+            boundary_state = {k: v for k, v in saved.items() if k != "checkpoint_ref"}
+            if saved["checkpoint_ref"] != _digest(case_id, actor, boundary_state)[:24]:
+                continue
             if not isinstance(saved.get("deferred"), list) or not isinstance(
                 source.get("dependencies"), list
             ):
@@ -189,6 +206,16 @@ def checkpoint(tx, case_id, actor):
     else:
         if invalid:
             raise ContractViolation("CONTEXT_CHECKPOINT_INVALID")
+    # Translate pre-instance checkpoints once at the read boundary.
+    for key, item in reversed(historical_sources(events[:cursor]).items()):
+        if "turn" in item:
+            continue
+        old = "historical:" + item["evidence_id"]
+        if old in state["segments"]:
+            state["segments"][acquisition(*key)] = state["segments"].pop(old)
+        if item["evidence_id"] in state["exits"]:
+            state["exits"].remove(item["evidence_id"])
+            state["exits"].append(acquisition(*key))
     for _, row in events[cursor:]:
         if row["kind"] == "delivery":
             state["deferred"] = [
@@ -213,9 +240,6 @@ def checkpoint(tx, case_id, actor):
             result = row.get("result")
             if isinstance(result, dict):
                 restored = set(result.get("evidence_refs", ()))
-                if result.get("status") == "HISTORICAL_ONLY":
-                    restored.add(result["evidence_id"])
-                    restored.add("historical:" + result["evidence_id"])
                 if "text" in result and result.get("material_ref"):
                     restored.add(result["material_ref"])
                 if restored:
@@ -225,17 +249,40 @@ def checkpoint(tx, case_id, actor):
     return state
 
 
-def _compact(record):
+def _compact(record, index=()):
     """Only externalize fields with an exact replay path. Keep all failed proposals."""
     actions = []
     for action in record["actions"]:
         value = action.get("result")
         name = action["name"]
         if action["outcome"] == "EXECUTED" and isinstance(value, dict):
+            if name in {"query_topology", "search_observations", "search_evidence"}:
+                # Only exact, still visible results of the same tool may be shared.
+                origin = next(
+                    (
+                        [prior["sequence"], i]
+                        for prior in index
+                        if prior["sequence"] < record["sequence"]
+                        for i, item in enumerate(prior["actions"])
+                        if item["name"] == name
+                        and item.get("result") == value
+                        and item["outcome"] == action["outcome"]
+                    ),
+                    None,
+                )
+                if origin:
+                    actions.append(
+                        {**{k: v for k, v in action.items() if k != "result"}, "result_in": origin}
+                    )
+                    continue
             if name == "list_commands" and "commands" in value:
                 value = {**value, "command_count": len(value["commands"])}
                 del value["commands"]
-            elif name == "recall_context" and "item_range" in value:
+            elif (
+                name == "recall_context"
+                and "item_range" in value
+                and historical_item(value) is None
+            ):
                 value = {
                     k: v
                     for k, v in value.items()
@@ -304,15 +351,13 @@ def _record(turn, sequence, batch):
             if name == "load_skill" and "content" in value:
                 bodies.append({"action": [sequence, len(actions)], "content": value.pop("content")})
                 value["resident_body"] = True
-            elif value.get("status") == "HISTORICAL_ONLY" and "text" in value:
-                bodies.append(
-                    {
-                        "action": [sequence, len(actions)],
-                        "text": value.pop("text"),
-                        "current_citation": False,
-                    }
-                )
-                value["resident_body"] = True
+            elif (item := historical_item(value)) is not None:
+                body = {k: item.pop(k) for k in ("text", "text_segments") if k in item}
+                if body:
+                    bodies.append(
+                        {"action": [sequence, len(actions)], **body, "current_citation": False}
+                    )
+                    item["resident_body"] = True
             elif "text" in value or "text_segments" in value:
                 if not value.get("material_ref"):
                     return None
@@ -351,6 +396,11 @@ def _pending_saves(messages, units, notices):
     return protected
 
 
+def _continuation(oid, start, data):
+    chunk = data[:MAX_WINDOW_BYTES].decode(errors="ignore")
+    return {"observation": oid, "byte_range": [start, start + len(chunk.encode())]}
+
+
 def _finish_segments(output, coverage):
     """Expose only the first uncovered UTF-8 range, after all bodies have been deduplicated."""
     from anthill.host.tools import tool_result
@@ -370,12 +420,10 @@ def _finish_segments(output, coverage):
         body["remaining_ranges"] = [list(gap) for gap in gaps]
         if gaps:
             a, b = gaps[0]
-            chunk = raw[a - base : min(b, a + MAX_WINDOW_BYTES) - base].decode(errors="ignore")
             body["next_byte"] = a
-            body["continuation"] = {
-                "observation": key[0],
-                "byte_range": [a, a + len(chunk.encode())],
-            }
+            body["continuation"] = _continuation(
+                key[0], a, raw[a - base : min(b, a + MAX_WINDOW_BYTES) - base]
+            )
             outstanding.extend(
                 {"ref": pin, "byte_range": list(gap), "reason": "CONTEXT_LIMIT"} for gap in gaps
             )
@@ -408,7 +456,7 @@ def present(output, units, state):
         record = _record(turn, sequence, batch) if turn in folded else None
         if record and turn not in pending:
             item, resident = record
-            index.append(_compact(item) if turn in state["compact"] else item)
+            index.append(_compact(item, index) if turn in state["compact"] else item)
             bodies.extend(resident)
         else:
             if folded:
@@ -535,21 +583,29 @@ def _actions(view):
             yield turn, ordinal, action
 
 
-def _historical_ranges(view):
+def _historical_rows(view):
+    sequences = dict(view["source_revision"]["units"])
+    bodies = {
+        tuple(row["action"]): row for row in view.get("resident_material", ()) if "action" in row
+    }
     for turn, ordinal, action in _actions(view):
-        result = action.get("result")
-        if not isinstance(result, dict):
+        item = historical_item(action.get("result"))
+        if item is None:
             continue
-        rows = (
-            result.get("interactions", ()) if action.get("name") == "recall_context" else (result,)
-        )
-        for row in rows:
-            if (
-                isinstance(row, dict)
-                and row.get("status") == "HISTORICAL_ONLY"
-                and ("text" in row or row.get("resident_body"))
-            ):
-                yield [turn, ordinal, row["evidence_id"], *row["byte_range"]]
+        row = item.copy()
+        if row.pop("resident_body", False):
+            body = bodies.get((sequences[turn], ordinal), {})
+            row.update(
+                {k: body[k] for k in ("text", "text_segments", "current_citation") if k in body}
+            )
+        yield (turn, ordinal), row
+
+
+def _historical_ranges(view):
+    for (turn, ordinal), row in _historical_rows(view):
+        pieces = (row,) if "text" in row else row.get("text_segments", ())
+        for piece in pieces:
+            yield [turn, ordinal, row["evidence_id"], *piece["byte_range"]]
 
 
 def _origins(view):
@@ -566,7 +622,157 @@ def _origins(view):
             yield [turn, ordinal, result["material_ref"]]
 
 
-def _preserves(tx, case_id, before, after, change):
+def _valid_bodies(before, after):
+    """Bind each detached payload to exactly one displayed action."""
+
+    def skills(view):
+        return [r for r in view.get("resident_material", ()) if "content" in r]
+
+    if skills(before) != skills(after):
+        return False
+    bodies = iter(after.get("resident_material", ()))
+    for item in after.get("history_index", ()):
+        for ordinal, action in enumerate(item["actions"]):
+            result = action.get("result")
+            row = historical_item(result) or result
+            if not isinstance(row, dict) or not row.get("resident_body"):
+                continue
+            body = next(bodies, None)
+            if not body:
+                return False
+            if pin := row.get("material_ref"):
+                if body.get("material_ref") != pin:
+                    return False
+            elif body.get("action") != [item["sequence"], ordinal]:
+                return False
+            elif (
+                row.get("status") == "HISTORICAL_ONLY" and body.get("current_citation") is not False
+            ):
+                return False
+    return next(bodies, None) is None
+
+
+def _preserves_material(tx, case_id, actor, before, after, change, candidate, journal):
+    manifest = after["source_revision"]["presentation"]
+    expected = historical_sources(journal)
+    keys = dict(_historical_rows(before))
+    if not keys.keys() <= expected.keys():
+        return False
+    rows = {key: expected[key] for key in keys}
+    historical_views(rows, candidate)
+    if rows != dict(_historical_rows(after)):
+        return False
+    prior, proposed = projected_results(before), projected_results(after)
+    originals, _ = raw_spans(tx, case_id, prior, before["material_refs"])
+    pins = {p for p in after["material_refs"] if p.startswith(("window:", "E"))}
+    resident_ranges = []
+    outstanding = list(after.get("undelivered", ()))
+    for row in proposed:
+        if not isinstance(row, dict) or row.get("material_ref") not in pins:
+            continue
+        if row.get("partial_for"):
+            outstanding.extend(
+                {"ref": row["partial_for"], "byte_range": gap, "reason": "CONTEXT_LIMIT"}
+                for gap in row.get("remaining_ranges", ())
+            )
+        pieces = row.get("text_segments", ())
+        if "text" in row:
+            pieces = (row,)
+        for piece in pieces:
+            bounds = piece.get("byte_range") or [row["start_byte"], row["end_byte"]]
+            resident_ranges.append(
+                [
+                    row["observation_id"],
+                    row.get("stream", "stdout"),
+                    *bounds,
+                    row["material_ref"],
+                ]
+            )
+    if sorted(resident_ranges) != sorted(manifest["resident"]) or sorted(
+        outstanding, key=repr
+    ) != sorted(manifest["outstanding"], key=repr):
+        return False
+
+    if not _valid_bodies(before, after):
+        return False
+    slices = raw_spans(tx, case_id, proposed, pins, expected=originals)
+    parts, _ = slices
+    if set(covered_spans(tx, case_id, slices, pins)) != pins:
+        return False
+    # A shortened window has a new pin, but keeps its acquisition and restore target.
+    parents = {
+        r["material_ref"]: r["partial_for"]
+        for r in prior
+        if isinstance(r, dict) and r.get("partial_for")
+    }
+    allowed = set(change.get("exits", ()))
+    pending = {}
+    for row in after.get("undelivered", ()):
+        pin = row["ref"]
+        if row.get("inspect_evidence") != {"ref": pin}:
+            return False
+        pending.setdefault(pin, []).append(tuple(row["byte_range"]))
+    for pin, ranges in pending.items():
+        span = tx.span(case_id, pin)
+        if not span or ranges != outstanding_ranges(tx, case_id, actor, span, parts):
+            return False
+        allowed.add(pin)
+    for row in proposed:
+        if not isinstance(row, dict) or not (pin := row.get("partial_for")):
+            continue
+        if row.get("material_ref") not in pins:
+            return False
+        if pin.startswith("E"):
+            span = tx.span(case_id, pin)
+            oid, start, end = span.observation_id, span.start_byte, span.end_byte
+        else:
+            _, oid, first, last = pin.split(":")
+            start, end = int(first), int(last)
+        if (
+            row["observation_id"] != oid
+            or row["start_byte"] != start
+            or not start < row["end_byte"] < end
+        ):
+            return False
+        key = oid, row.get("stream", "stdout")
+        gaps = range_gaps((start, end), parts.get(key, ()))
+        if row.get("remaining_ranges") != [list(gap) for gap in gaps]:
+            return False
+        if gaps:
+            a, b = gaps[0]
+            raw = next(
+                (
+                    ref
+                    for ref in tx.observation(case_id, oid).raw_output_refs
+                    if ref.stream == key[1]
+                ),
+                None,
+            )
+            if not raw:
+                return False
+            try:
+                data = (
+                    tx.raw_outputs(case_id)
+                    .read_range(raw.digest, raw.captured_bytes, a, min(b, a + MAX_WINDOW_BYTES))
+                    .data
+                )
+            except RawOutputError:
+                return False
+            if row.get("next_byte") != a or row.get("continuation") != _continuation(oid, a, data):
+                return False
+        elif "continuation" in row or "next_byte" in row:
+            return False
+        if pin in change.get("segments", {}):
+            allowed.add(pin)
+    if any(
+        parents.get(pin, pin) not in allowed
+        for pin in set(before["material_refs"]) - set(after["material_refs"])
+    ):
+        return False
+    return True
+
+
+def _preserves(tx, case_id, actor, before, after, change, candidate, journal):
     if _protected(before) != _protected(after):
         return False
     revision = after["source_revision"]
@@ -586,99 +792,10 @@ def _preserves(tx, case_id, before, after, change):
         for key in ("material_refs", "undelivered", "evidence_bodies")
     ):
         return False
-    if material_change:
-        prior, proposed = projected_results(before), projected_results(after)
-        originals, _ = raw_spans(tx, case_id, prior, before["material_refs"])
-        pins = {p for p in after["material_refs"] if p.startswith(("window:", "E"))}
-        resident_ranges = []
-        outstanding = list(after.get("undelivered", ()))
-        for row in proposed:
-            if not isinstance(row, dict) or row.get("material_ref") not in pins:
-                continue
-            if row.get("partial_for"):
-                outstanding.extend(
-                    {"ref": row["partial_for"], "byte_range": gap, "reason": "CONTEXT_LIMIT"}
-                    for gap in row.get("remaining_ranges", ())
-                )
-            pieces = row.get("text_segments", ())
-            if "text" in row:
-                pieces = (row,)
-            for piece in pieces:
-                bounds = piece.get("byte_range") or [row["start_byte"], row["end_byte"]]
-                resident_ranges.append(
-                    [
-                        row["observation_id"],
-                        row.get("stream", "stdout"),
-                        *bounds,
-                        row["material_ref"],
-                    ]
-                )
-        if sorted(resident_ranges) != sorted(manifest["resident"]) or sorted(
-            outstanding, key=repr
-        ) != sorted(manifest["outstanding"], key=repr):
-            return False
-
-        def skills(view):
-            return [r for r in view.get("resident_material", ()) if "content" in r]
-
-        if skills(before) != skills(after):
-            return False
-        slices = raw_spans(tx, case_id, proposed, pins, expected=originals)
-        parts, _ = slices
-        if set(covered_spans(tx, case_id, slices, pins)) != pins:
-            return False
-        # A shortened window has a new pin, but keeps its acquisition and restore target.
-        parents = {
-            r["material_ref"]: r["partial_for"]
-            for r in prior
-            if isinstance(r, dict) and r.get("partial_for")
-        }
-        allowed = set(change.get("exits", ()))
-        for row in after.get("undelivered", ()):
-            if row.get("inspect_evidence") == {"ref": row["ref"]}:
-                allowed.add(row["ref"])
-        for row in proposed:
-            if not isinstance(row, dict) or not (pin := row.get("partial_for")):
-                continue
-            if row.get("material_ref") not in pins:
-                return False
-            if pin.startswith("E"):
-                span = tx.span(case_id, pin)
-                oid, start, end = span.observation_id, span.start_byte, span.end_byte
-            else:
-                _, oid, first, last = pin.split(":")
-                start, end = int(first), int(last)
-            if (
-                row["observation_id"] != oid
-                or row["start_byte"] != start
-                or not start < row["end_byte"] < end
-            ):
-                return False
-            key = oid, row.get("stream", "stdout")
-            gaps = range_gaps((start, end), parts.get(key, ()))
-            if row.get("remaining_ranges") != [list(gap) for gap in gaps]:
-                return False
-            continuation = row.get("continuation", {})
-            bounds = continuation.get("byte_range", [])
-            if gaps:
-                a, b = gaps[0]
-                if (
-                    continuation.get("observation") != oid
-                    or row.get("next_byte") != a
-                    or len(bounds) != 2
-                    or bounds[0] != a
-                    or not a < bounds[1] <= min(b, a + MAX_WINDOW_BYTES)
-                ):
-                    return False
-            elif continuation:
-                return False
-            if pin in change.get("segments", {}):
-                allowed.add(pin)
-        if any(
-            parents.get(pin, pin) not in allowed
-            for pin in set(before["material_refs"]) - set(after["material_refs"])
-        ):
-            return False
+    if material_change and not _preserves_material(
+        tx, case_id, actor, before, after, change, candidate, journal
+    ):
+        return False
     resident = list(before.get("resident_material", ()))
     for (turn, sequence, old), (_, _, new) in zip(_units(before), _units(after), strict=True):
         if old == new:
@@ -690,7 +807,9 @@ def _preserves(tx, case_id, before, after, change):
             resident.extend(record[1])
             continue
         if isinstance(old, dict) and isinstance(new, dict):
-            if turn in change.get("compact", ()) and new == _compact(old):
+            if turn in change.get("compact", ()) and new == _compact(
+                old, after.get("history_index", ())
+            ):
                 continue
             if not material_change:
                 return False
@@ -703,7 +822,7 @@ def _preserves(tx, case_id, before, after, change):
             return False
         if len(left) != len(right):
             return False
-        for ordinal, (prior, proposed) in enumerate(zip(left, right, strict=True)):
+        for prior, proposed in zip(left, right, strict=True):
             if prior == proposed:
                 continue
             a, b = prior.copy(), proposed.copy()
@@ -722,35 +841,12 @@ def _preserves(tx, case_id, before, after, change):
                 ):
                     if x.get(field) != y.get(field):
                         return False
-                if (
-                    a == b
-                    and x.get("status") == "HISTORICAL_ONLY"
-                    and x["evidence_id"] in change.get("exits", ())
-                ):
-                    expected = {
-                        k: v
-                        for k, v in x.items()
-                        if k
-                        not in {
-                            "text",
-                            "resident_body",
-                            "text_in_history",
-                            "original_range",
-                            "recall_context",
-                        }
-                    }
-                    expected["byte_range"] = x.get("original_range", x["byte_range"])
-                    if "original_lines" in expected:
-                        expected["lines_read"] = expected.pop("original_lines")
-                    if y == {**expected, "inspect_evidence": {"ref": x["evidence_id"]}}:
-                        continue
-                if a == b and x.get("status") == "HISTORICAL_ONLY" and "text" in x:
-                    if "historical:" + x["evidence_id"] in change.get("segments", {}):
-                        from anthill.context.history import historical_page
-
-                        limit = change["segments"]["historical:" + x["evidence_id"]]
-                        if y == historical_page(x, turn, ordinal, x["byte_range"][0], limit):
-                            continue
+                if a == b and historical_item(x) is not None and historical_item(y) is not None:
+                    if x.get("interactions") and {
+                        k: v for k, v in x.items() if k != "interactions"
+                    } != {k: v for k, v in y.items() if k != "interactions"}:
+                        return False
+                    continue
                 if "restore" in y:
                     original = x.get("partial_for", x.get("material_ref", ""))
                     locator = y["restore"]
@@ -852,7 +948,9 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             return False
         if manifest.get("folded") != [item["turn"] for item in view.get("history_index", ())]:
             return False
-        if not _preserves(tx, case_id, context["projection"], view, change):
+        if not _preserves(
+            tx, case_id, actor, context["projection"], view, change, candidate, journal
+        ):
             return False
         measured = measure(proposed)
         attempts += 1
@@ -878,7 +976,10 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
         for item in context["projection"].get("history_index", ()):
             if target_met():
                 break
-            if item["turn"] not in state["compact"] and _compact(item) != item:
+            if (
+                item["turn"] not in state["compact"]
+                and _compact(item, context["projection"]["history_index"]) != item
+            ):
                 trial(compact=[*state["compact"], item["turn"]])
 
     compact_history()
@@ -904,15 +1005,20 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
         delivered = material_delivered(tx, case_id, actor)
         outstanding = set(context["projection"]["material_refs"]) - delivered
         # Map each shortened receipt back to its original action, even after restart.
-        latest, order, instances, historical = set(), {}, {}, set()
+        latest, order, instances = set(), {}, {}
+        historical = {
+            acquisition(turn, ordinal): end - start
+            for turn, ordinal, _, start, end in context["projection"]["source_revision"][
+                "presentation"
+            ].get("historical", ())
+        }
         for _, event in journal:
             result = event.get("result")
             if not isinstance(result, dict):
                 continue
             pins = list(result.get("evidence_refs", ()))
-            if result.get("status") == "HISTORICAL_ONLY":
-                historical.add(result["evidence_id"])
-                pins.append(result["evidence_id"])
+            if (key := acquisition(event["turn"], event["ordinal"])) in historical:
+                pins.append(key)
             if "text" in result and result.get("material_ref"):
                 pins.append(result["material_ref"])
                 instances[event["turn"], event["ordinal"]] = result["material_ref"]
@@ -940,11 +1046,13 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
         for pin, visible in order.items():
             if not needs_space():
                 break
-            if pin in historical and pin in latest:
-                pin = "historical:" + pin
+            if pin in historical:
+                if pin in state["exits"]:
+                    continue
+                length = historical[pin]
             elif visible not in context["projection"]["material_refs"]:
                 continue
-            if visible.startswith("window:"):
+            elif visible.startswith("window:"):
                 _, _, start, end = visible.split(":")
                 length = int(end) - int(start)
             elif visible.startswith("E"):
