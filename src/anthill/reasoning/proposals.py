@@ -81,10 +81,10 @@ class RelationProposal(StrictModel):
 
 
 class RecordClaims(StrictModel):
-    """Record grounded diagnostic findings as they emerge, together with their supporting
-    or refuting relationships. A finding may be recorded before the complete fault
-    mechanism is established. Use evidence references to ground claims and relate them
-    to existing claims or hypotheses. RECORDED or UNCHANGED returns references.
+    """Record evidence-grounded claims independently before the complete fault
+    mechanism is known. SUPPORTS gives grounds for the specified proposition.
+    REFUTES gives grounds against it. Ruling out a competing explanation does
+    not refute the hypothesis under investigation. Links are optional.
     Correct rejected items before resubmitting the batch."""
 
     claims: tuple[ClaimProposal, ...] = Field(
@@ -137,7 +137,8 @@ class ReviseHypothesis(StrictModel):
     """Revise an existing hypothesis when new findings change its mechanism, scope, or
     supporting grounds. Use an existing hypothesis reference and preserve the continuity
     of the investigation. Omit unchanged fields. Use the returned version for subsequent
-    references."""
+    references. Reports apply only to their exact version. Do not revise merely
+    to bypass an objection."""
 
     ref: Ref = Field(pattern=r"^hyp:", description=_HYPOTHESIS_REF)
     mechanism: Text | SkipJsonSchema[None] = Field(

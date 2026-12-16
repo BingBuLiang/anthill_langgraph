@@ -184,7 +184,8 @@ def search_evidence(tx, case_id, actor, args: SearchEvidence, *, material):
 
 
 class InspectEvidenceAction(StrictModel):
-    """Read the original text of an authorized E ID, including shared evidence not yet read."""
+    """Read the original text of an authorized E ID. Index entries alone do not grant
+    citation. Retrieve needed evidence when referenceable is false."""
 
     ref: Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")] = Field(description="Evidence ID, e.g. E7.")
 
@@ -248,7 +249,7 @@ def inspect(tx, case_id, actor, args: InspectEvidenceAction | RecordEvidence, *,
         pins = [register_span(tx, case_id, oid, raw, start, data[start:end]).span_id
                 for start, end in bounds]
         receipt = {"status": "RECORDED", "observation_id": oid, "evidence_refs": pins}
-        if tx.changes == before:
+        if pins and tx.changes == before:
             receipt.update(status="UNCHANGED", message="These spans already exist. No new evidence was created.")
         return receipt
 

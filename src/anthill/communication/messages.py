@@ -22,14 +22,15 @@ class Request(StrictModel):
 
     HVA independently investigates supporting evidence and
     counterevidence. The hypothesis does not need to be confirmed
-    before requesting verification.
+    before requesting verification. For reassessment, identify the
+    disputed relation in instruction and leave independent judgment open.
     """
 
     receiver: Text = Field(
         description=(
             "Recipient role ID. Use diagnosis.verifier for independent "
             "hypothesis verification by HVA, or diagnosis.scoping "
-            "for additional physical topology exploration."
+            "for additional physical topology exploration with targets or instruction."
         )
     )
 
@@ -59,8 +60,7 @@ class Request(StrictModel):
         default_factory=list,
         description=(
             "Relevant topology references that help identify the "
-            "investigation focus. These do not restrict the recipient's "
-            "authorized exploration."
+            "investigation focus. These are never access restrictions."
         ),
     )
 
