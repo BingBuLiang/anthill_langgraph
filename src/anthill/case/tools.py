@@ -111,12 +111,13 @@ def finish_validation(feedback, error):
         }]
 
 
-_RESULT_DETAILS = ("target", "conflicts", "report_targets", "reference", "current_ref", "required")
+_RESULT_DETAILS = ("target", "conflicts", "report_targets", "reference", "current_ref", "required", "referenceable")
 
 
 def result_reference(tx, case_id, actor, name, args, error):
     field = finish_result_field(tx, case_id, actor, args, error) if name == "finish_diagnosis" else error.field
     return {
+        **({"reference": error.ref} if error.ref else {}),
         "stage": "REFERENCE_VALIDATION", "code": error.code, "field_path": field[:160],
         "message": str(error.details.get("message", error.guidance))[:1200],
         "next_step": error.guidance[:1200],
@@ -188,6 +189,8 @@ def reject_result(error, field, result_ref, action, current, delivered, report_g
     details = {}
     if isinstance(error, ReferenceIssue):
         details.update(error.details)
+        if code == "DIAGNOSIS_BASIS_NOT_DELIVERED":
+            details["referenceable"] = False
         if error.ref and error.ref != details.get("target"):
             details["reference"] = error.ref
         if code == "RCA_CONTESTED_MECHANISM":

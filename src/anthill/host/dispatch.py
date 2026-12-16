@@ -211,6 +211,8 @@ def dispatch(
         feedback = {"outcome": "REJECTED", "reason_code": code if guidance else "POLICY_DENIED"}
         if guidance:
             feedback["guidance"] = guidance
+            if name == "inspect_evidence":
+                feedback["detail"] = [{"field_path": "ref", "reference": args["ref"], "message": guidance}]
     except BudgetExceeded:
         feedback = {"outcome": "REJECTED", "reason_code": "BUDGET_EXHAUSTED"}
     except ContractViolation as error:

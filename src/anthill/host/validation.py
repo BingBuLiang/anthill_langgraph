@@ -197,6 +197,8 @@ def validation_detail(
                 direction = "at most" if upper else "at least"
                 constraint = f"{bound}={limit}"
                 message = f"Supply {direction} {limit} {unit}."
+                if isinstance(actual, (list, tuple, str)):
+                    message += f" Received {len(actual)}."
         else:
             message = {
                 "json_invalid": "Return one syntactically valid JSON object.",

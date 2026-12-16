@@ -51,7 +51,12 @@ def _version_binder(received):
     def bind_version(ref, field, version, kind):
         key = ref.rsplit("@", 1)[0]
         if ref != f"{key}@{version}" or ref not in received:
-            raise ContractViolation(f"{kind}_VERSION_NOT_CURRENT_OR_DELIVERED")
+            current = f"{key}@{version}"
+            raise ReferenceIssue(
+                kind, "VERSION_NOT_CURRENT_OR_DELIVERED", field, ref,
+                guidance="Use the current delivered version.",
+                details={"current_ref": current} if current in received else {},
+            )
         return key
 
     return bind_version
@@ -208,6 +213,7 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                     field = "decisive_counterevidence"
                     raise ContractViolation("RCA_DECISIVE_CONTRADICTION")
                 if action.relation_refs:
+                    supplied = action.relation_refs
                     ids = state.relation_ids()
                     action = action.model_copy(update={
                         "relation_refs": tuple(ids.get(ref, ref) for ref in action.relation_refs),
@@ -216,7 +222,10 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                     for i, ref in enumerate(action.relation_refs):
                         field = f"relation_refs[{i}]"
                         if ref not in valid:
-                            raise ContractViolation("RCA_RELATION_NOT_CURRENT_OR_DELIVERED")
+                            raise ReferenceIssue(
+                                "RCA", "RELATION_NOT_CURRENT_OR_DELIVERED", field,
+                                supplied[i], guidance="Use a current delivered relation.",
+                            )
             field = "reports"
             adopted = [(ref, target) for target, refs in reports.items() for ref in refs]
             if len(adopted) > 16 or len(set(adopted)) != len(adopted):
@@ -286,7 +295,7 @@ def admit_finish(tx, case_id, actor, result_ids, *, topology_basis=None, check_o
         candidate = tx.saved_result(case_id, ref) if fullmatch(r"R[1-9][0-9]*", ref) else None
         if candidate is None or candidate["actor"] != actor or candidate["ref"] != ref:
             raise ReferenceIssue(
-                "FINISH", "PROPOSAL_REQUIRED", f"references[{index}]", "",
+                "FINISH", "PROPOSAL_REQUIRED", f"references[{index}]", ref,
                 guidance="Use only your saved Result IDs in finish_diagnosis.results.",
             )
         result, bindings = _revalidate(candidate, bind, index)
