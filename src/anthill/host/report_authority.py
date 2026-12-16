@@ -137,13 +137,24 @@ def require_selected_reports(target, refs, field, *, current, delivered):
             )
             raise ReferenceIssue(
                 "RCA", "REPORT_TARGET_MISMATCH" if mismatch else "REPORT_NOT_CITED_OR_DELIVERED",
-                f"{field}[{i}]", "", guidance="Use a delivered, applicable REPORT for this exact mechanism.",
+                f"{field}[{i}]", ref, guidance="Use a delivered, applicable REPORT for this exact mechanism.",
+                details={"target": target, "report_targets": [
+                    pin for pin in delivered.get(ref, ()) if pin.startswith("hyp:")
+                ]},
             )
         candidates.append(current[ref, target])
-    if any(
-        item["hypothesis"] == target and item["verdict"] == "REFUTED" for item in current.values()
-    ):
-        raise ContractViolation("RCA_CONTESTED_MECHANISM")
+    conflicts = [
+        {"verdict": "REFUTED", "target": target, **(
+            {"report": mid} if target in delivered.get(mid, ()) else {"withheld": True}
+        )}
+        for (mid, pin), item in current.items() if pin == target and item["verdict"] == "REFUTED"
+    ]
+    if conflicts:
+        raise ReferenceIssue(
+            "RCA", "CONTESTED_MECHANISM", field, target,
+            guidance="Review the independent REFUTED REPORT for this version.",
+            details={"target": target, "conflicts": conflicts},
+        )
     if not candidates or not all(full_support(item) for item in candidates):
         raise ContractViolation("RCA_INDEPENDENT_HVA_REPORT_REQUIRED")
 

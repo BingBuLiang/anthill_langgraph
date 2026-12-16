@@ -29,7 +29,7 @@ from anthill.host.report_authority import (
     select_support,
 )
 from anthill.reasoning.graph import EpistemicState
-from anthill.reasoning.provenance import contested, result_hypothesis
+from anthill.reasoning.provenance import active_refutations, result_hypothesis
 from anthill.reasoning.records import BoundRef
 from anthill.topology.versions import topology_ref, topology_version
 
@@ -149,8 +149,26 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                 require_selected_reports(
                     target, action.reports, field, current=current, delivered=delivered,
                 )
-                if contested(state, target, material):
-                    raise ContractViolation("RCA_CONTESTED_MECHANISM")
+                conflicts = list(active_refutations(state, target, material))
+                if conflicts:
+                    ids = {ref: name for name, ref in state.relation_ids().items()}
+                    rows = []
+                    for edge in conflicts:
+                        source = edge.source.ref
+                        if not source.startswith("E"):
+                            source += f"@{edge.source.version}"
+                        row = {"relation": "REFUTES", "target": target}
+                        if edge.ref in received:
+                            row.update(relation_ref=ids[edge.ref], source=source,
+                                       owner=edge.producer.instance_handle)
+                        else:
+                            row["withheld"] = True
+                        rows.append(row)
+                    raise ReferenceIssue(
+                        "RCA", "CONTESTED_MECHANISM", "hypothesis", target,
+                        guidance="Review the active REFUTES relations and their sources.",
+                        details={"target": target, "conflicts": rows},
+                    )
                 reports[target] = action.reports
             elif action.kind == "PARTIAL":
                 for i, ref in enumerate(action.hypotheses):

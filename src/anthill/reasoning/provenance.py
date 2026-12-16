@@ -58,7 +58,7 @@ def trace(state, root: BoundRef, *, material=None, historical=False, include_ref
     return Trace(tuple(claims), tuple(evidence), tuple(edges))
 
 
-def contested(state, target, material):
+def active_refutations(state, target, material):
     """Retain current objections unless their sole historical grounding was withdrawn."""
     for edge in state.relations:
         if edge.relation != "REFUTES" or f"{edge.target.ref}@{edge.target.version}" != target:
@@ -73,9 +73,7 @@ def contested(state, target, material):
             # objections, including ungrounded objections and hidden REPORTs.
             if historical.evidence and not live.evidence:
                 continue
-        return True
-
-    return False
+        yield edge
 
 
 def claim_ancestry(state, root, topology_version, field, reference):

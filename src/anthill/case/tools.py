@@ -111,6 +111,9 @@ def finish_validation(feedback, error):
         }]
 
 
+_RESULT_DETAILS = ("target", "conflicts", "report_targets", "reference", "current_ref", "required")
+
+
 def result_reference(tx, case_id, actor, name, args, error):
     field = finish_result_field(tx, case_id, actor, args, error) if name == "finish_diagnosis" else error.field
     return {
@@ -118,7 +121,7 @@ def result_reference(tx, case_id, actor, name, args, error):
         "message": str(error.details.get("message", error.guidance))[:1200],
         "next_step": error.guidance[:1200],
         "repair": error.details.get("repair", "FINISH" if name == "finish_diagnosis" else "Result"),
-        **{key: error.details[key] for key in ("result_ref", "unexplained_symptoms")
+        **{key: error.details[key] for key in ("result_ref", "unexplained_symptoms", *_RESULT_DETAILS)
            if key in error.details},
     }
 
@@ -136,6 +139,7 @@ def result_rejection(feedback):
             item["result"] = issue["result_ref"]
         if issue.get("unexplained_symptoms"):
             item["unexplained_symptoms"] = issue["unexplained_symptoms"]
+        item.update({k: issue[k] for k in _RESULT_DETAILS if k in issue})
         errors.append(item)
     feedback["result"] = {"status": "REJECTED", "errors": errors}
 
@@ -181,7 +185,16 @@ def reject_result(error, field, result_ref, action, current, delivered, report_g
             "Review current versions, evidence, independent REPORTs and objections. "
             "Resolve the indicated issue before resubmitting with save_diagnosis or select a valid Result."
         )
+    details = {}
+    if isinstance(error, ReferenceIssue):
+        details.update(error.details)
+        if error.ref and error.ref != details.get("target"):
+            details["reference"] = error.ref
+        if code == "RCA_CONTESTED_MECHANISM":
+            guidance = error.guidance
+    if code == "RCA_INDEPENDENT_HVA_REPORT_REQUIRED":
+        details.update(target=action.hypothesis, required="Delivered FULL_MECHANISM SUPPORTED HVA REPORT")
     raise ReferenceIssue(
         kind, problem, field, "", guidance=guidance,
-        details={"message": message, "repair": repair, **({"result_ref": result_ref} if result_ref else {})},
+        details={**details, "message": message, "repair": repair, **({"result_ref": result_ref} if result_ref else {})},
     )
