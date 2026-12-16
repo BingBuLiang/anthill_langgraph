@@ -244,9 +244,13 @@ def inspect(tx, case_id, actor, args: InspectEvidenceAction | RecordEvidence, *,
         if cost:
             reserve_tool(tx, case_id, {BudgetResource.MODEL_RAW_BYTES: cost}, uuid4().hex, settle=True)
         # Host dispatch wraps the entire action and its resource changes in one savepoint.
+        before = tx.changes
         pins = [register_span(tx, case_id, oid, raw, start, data[start:end]).span_id
                 for start, end in bounds]
-        return {"status": "RECORDED", "observation_id": oid, "evidence_refs": pins}
+        receipt = {"status": "RECORDED", "observation_id": oid, "evidence_refs": pins}
+        if tx.changes == before:
+            receipt.update(status="UNCHANGED", message="These spans already exist. No new evidence was created.")
+        return receipt
 
     start, end = span.start_byte, span.end_byte
     verify_slice(source, raw, span, data[start:end])
@@ -386,6 +390,7 @@ def read_observation(
         )):
             return {
                 "status": "ALREADY_VISIBLE",
+                "message": "This range is already visible in the current context.",
                 "material_ref": pin,
                 "observation_id": observation_id,
                 "stream": stream,

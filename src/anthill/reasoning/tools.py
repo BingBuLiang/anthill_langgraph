@@ -173,6 +173,8 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
         "hypotheses": [f"{h.ref}@{h.version}" for h in commit.hypotheses],
         "claims": [f"{claim.ref}@{claim.version}" for claim in commit.claims],
     }
+    if not changed:
+        receipt.update(relations_added=0, message="Already recorded. No new knowledge was created.")
     if isinstance(proposal, ReviseHypothesis):
         [current] = receipt["hypotheses"]
         [row] = commit.hypotheses
