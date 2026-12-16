@@ -17,7 +17,8 @@ class RecallContext(StrictModel):
 
     ref: Annotated[str, StringConstraints(min_length=1, max_length=400)] = Field(
         description=(
-            "Message or request ID, own turn ID, symptom ID, observation ID or exact delivered "
+            "Use 'history' to list your completed turns, or a turn ID for original calls and outcomes. "
+            "Also accepts message or request ID, symptom ID, observation ID or exact delivered "
             "version of a claim or hypothesis, or a delivered topology node or edge ID."
         ),
     )
@@ -26,12 +27,15 @@ class RecallContext(StrictModel):
     )
 
 
-def recall(tx, case_id, actor, selection: RecallContext, *, snapshot, recalled_message, epochs):
+def recall(tx, case_id, actor, selection: RecallContext, *, snapshot, recalled_message, interaction, epochs):
     charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
     pin = bind_topology(tx, case_id, actor, selection.ref, material_delivered(tx, case_id, actor), field="ref")
     graph = snapshot(tx, case_id)[1] if pin else None
     result = actor_recall(
         tx, case_id, actor, selection, epochs=epochs,
+        interaction=lambda ref: interaction(
+            tx, case_id, actor, ref, snapshot(tx, case_id)[1].citation_basis(),
+        ),
         message=lambda ref: recalled_message(tx, case_id, actor, ref),
         structure=(lambda ref: recalled_structure(graph, pin)) if graph is not None else None,
     )

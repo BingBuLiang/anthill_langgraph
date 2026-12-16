@@ -47,6 +47,7 @@ def install_transport(monkeypatch, handler, *, alter=None):
 
 
 def assemble(trace, **options):
+    options.setdefault("provider_input_token_count", lambda messages, tools: 40)
     roles = AgentRoleRegistry.from_package()
     return OpenAIStructuredModel(
         trace, api_key=KEY, base_url="https://provider.invalid/v1", model="local-fixture",

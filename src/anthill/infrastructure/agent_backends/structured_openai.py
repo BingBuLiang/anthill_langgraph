@@ -11,7 +11,7 @@ from pydantic import BaseModel, ValidationError
 
 from anthill.agents.models import AgentBlueprint
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.context.capacity import MAX_INPUT_BYTES, check_wire_size, output_budget
+from anthill.context.capacity import MAX_INPUT_BYTES, check_wire_size, measure_request
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.exceptions import AgentBackendUnavailable, ModelCallFailed
@@ -193,18 +193,10 @@ class OpenAIStructuredModel:
             return None, tokens
         return proposal, tokens
 
-    async def _call(self, definition, instructions, context, tools, bound, *, intake=False):
-        try:
-            from httpx import AsyncClient, Timeout
-            from openai import APIError, AsyncOpenAI
-        except ImportError as exc:
-            raise AgentBackendUnavailable("Install the agents extra for the provider") from exc
-        if not self._api_key:
-            raise _unsent("PROVIDER_CREDENTIAL_REQUIRED")
-        if type(bound) is not int or bound < 1 or (
-            self.token_bound is not None and bound < self.token_bound
-        ):
-            raise _unsent("COST_BOUND_UNAVAILABLE")
+    def measure(self, definition, context, tools, bound):
+        return self._render(definition, definition.instructions, context, tools, bound)[0]
+
+    def _render(self, definition, instructions, context, tools, bound, *, intake=False):
         history, omitted = _wire_history(context.get("projection", {}).get("native_history", ()))
         # The Host checks this revision at dispatch. It is not Agent-visible material.
         revision = context.get("projection", {}).get("source_revision")
@@ -220,17 +212,43 @@ class OpenAIStructuredModel:
             {"role": "user", "content": dumps(context, ensure_ascii=False, allow_nan=False)},
         ]
         model = self._model or definition.model
-        max_tokens = output_budget(
-            messages, tools, capacity=self.token_bound or bound, maximum=self._max_output,
-            count_input=self._count_input,
+        expected = {
+            "messages": messages, "tools": tools, "max_tokens": self._max_output,
+            "model": model, "tool_choice": "required" if intake and not self._thinking else "auto",
+        }
+        settings = {}
+        if self._thinking is not None:
+            expected["thinking"] = {"type": "enabled" if self._thinking else "disabled"}
+            settings["extra_body"] = {"thinking": expected["thinking"]}
+        if not self._thinking:
+            settings["temperature"] = expected["temperature"] = 0
+        cost = measure_request(
+            expected, min(bound, self.token_bound or bound), self._max_output,
+            self._input_limit, self._count_input, planning=bool(revision) and not intake,
         )
+        return cost, loads(dumps(expected, allow_nan=False)), settings, history, omitted, revision
+
+    async def _call(self, definition, instructions, context, tools, bound, *, intake=False):
+        try:
+            from httpx import AsyncClient, Timeout
+            from openai import APIError, AsyncOpenAI
+        except ImportError as exc:
+            raise AgentBackendUnavailable("Install the agents extra for the provider") from exc
+        if not self._api_key:
+            raise _unsent("PROVIDER_CREDENTIAL_REQUIRED")
+        if type(bound) is not int or bound < 1 or (
+            self.token_bound is not None and bound < self.token_bound
+        ):
+            raise _unsent("COST_BOUND_UNAVAILABLE")
+        cost, expected, settings, history, omitted, revision = self._render(
+            definition, instructions, context, tools, bound, intake=intake,
+        )
+        if cost.blocked:
+            raise _unsent("LLM_INPUT_LIMIT")
+        messages, model = expected["messages"], expected["model"]
+        max_tokens, tool_choice = expected["max_tokens"], expected["tool_choice"]
         submitted = None
         binding = {"actor": context.get("instance_handle"), "role": definition.definition_id}
-        tool_choice = "required" if intake and not self._thinking else "auto"
-        expected = loads(dumps({
-            "messages": messages, "tools": tools, "max_tokens": max_tokens, "model": model,
-            "tool_choice": tool_choice,
-        }, allow_nan=False))
 
         async def check_wire(request):
             nonlocal submitted
@@ -238,7 +256,7 @@ class OpenAIStructuredModel:
                 actual = strict_json(request.content)
             except (ValueError, RecursionError, TypeError):
                 raise _unsent("SDK_WIRE_CONTENT_CHANGED") from None
-            if not isinstance(actual, dict) or any(actual.get(k) != v for k, v in expected.items()):
+            if actual != expected:
                 raise _unsent("SDK_WIRE_CONTENT_CHANGED")
             check_wire_size(request.content, self._input_limit)
             if self._api_key.encode() in request.content:
@@ -262,18 +280,12 @@ class OpenAIStructuredModel:
             binding["wire_sha256"] = sha256(request.content).hexdigest()
             self._trace.append("provider_request", {
                 **binding, "request_bytes": len(request.content),
+                "input_tokens": cost.tokens, "count_method": cost.method,
                 "message_content_bytes": sum(
                     len((message.get("content") or "").encode()) for message in actual["messages"]
                 ),
             })
 
-        settings = {}
-        if self._thinking is not None:
-            settings["extra_body"] = {
-                "thinking": {"type": "enabled" if self._thinking else "disabled"},
-            }
-        if not self._thinking:
-            settings["temperature"] = 0
         try:
             # The enclosing Case bounds the full call; the transport also bounds connect.
             async with AsyncOpenAI(

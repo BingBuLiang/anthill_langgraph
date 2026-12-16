@@ -53,6 +53,7 @@ async def diagnose(tmp_path, monkeypatch, environment, scenario, mock):
         return OpenAIStructuredModel(
             trace, roles=roles, model="mock", api_key="offline-unshared-credential",
             base_url="https://offline.invalid/v1", context_limit_tokens=8192,
+            provider_input_token_count=lambda *_: 100,
         )
 
     devices = frozenset(environment.command_catalog)

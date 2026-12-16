@@ -219,7 +219,7 @@ def test_finite_ctbench_limits_apply_independently(tmp_path, monkeypatch, bounda
     monkeypatch.setattr(httpx, "AsyncClient", OfflineClient)
     monkeypatch.setattr(run_ctbench, "load_pipeline_config", lambda _: {
         "OPENAI_API_KEY": "offline-cost-fixture", "OPENAI_BASE_URL": "https://api.deepseek.com",
-        "ANTHILL_MODEL_CONTEXT_TOKENS": "8192", "CTBENCH_CASE_TIMEOUT_SECONDS": "60",
+        "ANTHILL_MODEL_CONTEXT_TOKENS": "65536", "CTBENCH_CASE_TIMEOUT_SECONDS": "60",
         "CTBENCH_CASE_CALL_LIMIT": "1" if boundary == "calls" else "10",
         "CTBENCH_MAX_MODEL_COST_USD": "0.01" if boundary == "cost" else "1",
         "CTBENCH_INPUT_USD_PER_MTOK": "0.30", "CTBENCH_OUTPUT_USD_PER_MTOK": "1.20",

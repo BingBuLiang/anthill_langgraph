@@ -101,7 +101,7 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
     for key, value in {
         "OPENAI_API_KEY": "offline-only-key",
         "OPENAI_BASE_URL": "https://offline.invalid/v1",
-        "ANTHILL_MODEL_CONTEXT_TOKENS": "4096",
+        "ANTHILL_MODEL_CONTEXT_TOKENS": "65536",
         "ANTHILL_DIAGNOSE": "true",
     }.items():
         monkeypatch.setenv(key, value)
@@ -140,7 +140,7 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
         else:
             name = "interpret_task"
         return httpx.Response(200, json={
-            "id": "offline", "created": 1, "object": "chat.completion", "model": "offline",
+            "id": "offline", "created": 1, "object": "chat.completion", "model": "deepseek-flash",
             "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
                 "role": "assistant", "tool_calls": [{
                     "id": "offline-tool", "type": "function",
@@ -160,7 +160,7 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
     code = runner.main([
         str(task), "--dotenv", str(env), "--run-dir", str(directory), "--topology-show",
         "--archive-sdk",
-        "--model", "offline",
+        "--model", "deepseek-flash",
     ])
     output = capsys.readouterr()
     assert code == 0, output.err

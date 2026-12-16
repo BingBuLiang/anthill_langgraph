@@ -1,6 +1,6 @@
 """Offline regression through the same journal, tool dispatcher and SQLite archive."""
 
-from anthill.context.projection import fold_for_capacity
+from anthill.context.checkpoint import checkpoint
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from tests.archive_fixture import archive_case
 
@@ -46,7 +46,12 @@ async def test_historical_inspection_is_not_a_current_grant(tmp_path):
     await call("query_topology")
     # A locator-only wire still cannot turn an unconfirmed read into a grant.
     with store.transaction(write=False) as tx:
-        folded = fold_for_capacity(tx, row.case_id, actor, context(), hooks["project"])
+        state = checkpoint(tx, row.case_id, actor)
+        state["exits"] = ["E1"]
+        folded = context()
+        folded["projection"] = hooks["project"](
+            tx, row.case_id, actor, tx.history(row.case_id, actor), events=[], state=state,
+        )
     assert "old config" not in str(folded)
     assert (await call("inspect_evidence", ref="E1", presented=folded))["result"]["text"] == "old config"
     with store.transaction(write=False) as tx:

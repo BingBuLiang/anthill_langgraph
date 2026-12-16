@@ -128,7 +128,7 @@ def _production_mock(monkeypatch, mock, store, roles, hooks):
     return OpenAIStructuredModel(
         DiagnosisTrace(case_id=CASE, store=store), api_key="fixture-key-not-on-wire",
         base_url="https://offline.invalid/v1", model="offline",
-        roles=roles, context_limit_tokens=1000,
+        roles=roles, provider_input_token_count=lambda *_: 100, context_limit_tokens=1000,
         validate_input=lambda wire: validate_runtime_input(
             store, CASE, wire, hooks["resolve"], hooks["authorize"], project=hooks["project"],
         ),

@@ -75,40 +75,58 @@ def _confirmed_material(tx, case_id, projection, materials):
                         entities[pin] = row
         if entities:
             tx.record(case_id, kind="topology_archived", entities=entities)
-    spans = set()
-    selected = {pin: tx.span(case_id, pin) for pin in materials if pin.startswith("E")}
+    # A range may be represented by several non-overlapping, verified wire slices.
+    parts, windows = {}, {}
     for result in candidates:
-        if not isinstance(result, dict) or not isinstance(text := result.get("text"), str):
-            continue
-        if result.get("status") == "HISTORICAL_ONLY":
+        if not isinstance(result, dict) or result.get("status") == "HISTORICAL_ONLY":
             continue
         pin = result.get("material_ref") or result.get("evidence_ref")
-        if not pin or pin not in materials:
+        if pin not in materials or not pin.startswith(("window:", "E")):
             continue
-        data = text.encode()
+        if "text" not in result and "text_segments" not in result:
+            continue
+        oid = result.get("observation_id")
+        key = oid, result.get("stream", "stdout")
         if pin.startswith("window:"):
-            start = result["start_byte"]
-            if (pin != window_ref(result["observation_id"], start, result["end_byte"])
-                    or start + len(data) != result["end_byte"]):
+            start, end = result["start_byte"], result["end_byte"]
+            if pin != window_ref(oid, start, end):
                 continue
-            spans.add(pin)
-        # A selected E may already be contained in an exact visible observation window.
-        for ref, span in selected.items():
-            if not span or ref in spans:
+            windows[pin] = key, start, end
+        else:
+            span = tx.span(case_id, pin)
+            if not span or (span.observation_id, span.stream) != key:
                 continue
-            if ref == pin and result.get("observation_id") == span.observation_id and (
-                result.get("byte_range") == [span.start_byte, span.end_byte]
-            ):
-                part = data
-            elif (pin.startswith("window:") and span.observation_id == result.get("observation_id")
-                  and span.stream == result.get("stream")
-                  and result["start_byte"] <= span.start_byte < span.end_byte <= result["end_byte"]):
-                start = result["start_byte"]
-                part = data[span.start_byte-start:span.end_byte-start]
-            else:
+            start, end = span.start_byte, span.end_byte
+            if result.get("byte_range") != [start, end]:
                 continue
-            if sha256(part).hexdigest() == span.slice_digest:
-                spans.add(ref)
+        if isinstance(result.get("text"), str):
+            data = result["text"].encode()
+            if len(data) == end - start:
+                parts.setdefault(key, []).append((start, end, data))
+        for piece in result.get("text_segments", ()):
+            a, b = piece["byte_range"]
+            data = piece["text"].encode()
+            if start <= a < b <= end and len(data) == b - a:
+                parts.setdefault(key, []).append((a, b, data))
+
+    def covered(key, start, end, digest=None):
+        actual = sha256()
+        for a, b, data in sorted(parts.get(key, ())):
+            if a > start:
+                break
+            if b > start:
+                actual.update(data[start-a:min(end, b)-a])
+                start = min(end, b)
+            if start == end:
+                return digest is None or actual.hexdigest() == digest
+        return False
+
+    spans = {pin for pin, args in windows.items() if covered(*args)}
+    for pin in materials:
+        if pin.startswith("E") and (span := tx.span(case_id, pin)):
+            if covered((span.observation_id, span.stream), span.start_byte,
+                       span.end_byte, span.slice_digest):
+                spans.add(pin)
     return sorted(spans)
 
 
@@ -169,10 +187,14 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
                   confirmed=receipts, references=references)
     if materials:
         raw = _confirmed_material(tx, case_id, context["projection"], set(materials))
-        shared = [b["material_ref"] for b in context["projection"].get("evidence_bodies", ())
-                  if b["material_ref"] in raw]
+        bodies = context["projection"].get("evidence_bodies", ())
+        shared = [b["material_ref"] for b in bodies if b["material_ref"] in raw
+                  and b["material_ref"].startswith("E")]
+        prefixes = {b["material_ref"]: b["partial_for"] for b in bodies
+                    if b["material_ref"] in raw and "partial_for" in b}
         tx.record(case_id, kind="material_delivered", actor=actor, turn=turn, refs=list(materials),
-                  **({"shared_spans": shared} if shared else {}),
+                  **({"evidence_prefixes": prefixes} if prefixes else {}),
+                  **({"resident_evidence": shared} if shared else {}),
                   **({"raw_spans": raw} if raw else {}))
     return True
 

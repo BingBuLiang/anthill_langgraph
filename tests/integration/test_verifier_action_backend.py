@@ -34,7 +34,7 @@ async def test_structured_model_thinking_request(monkeypatch, role, base_url, th
     requests = []
     model = OpenAIStructuredModel(
         trace, api_key=KEY, base_url=base_url, model="mock", roles=roles,
-        context_limit_tokens=32768, deepseek_thinking=thinking,
+        context_limit_tokens=32768, deepseek_thinking=thinking, provider_input_token_count=lambda *_: 100,
     )
 
     async def mock(request):
@@ -65,7 +65,7 @@ async def test_transport_retry_is_metered_and_bounded(monkeypatch):
     install_transport(monkeypatch, timeout_response)
     backend = OpenAIStructuredModel(
         trace, api_key=KEY, base_url="https://offline.invalid/v1", model="mock",
-        roles=roles, context_limit_tokens=1000,
+        roles=roles, provider_input_token_count=lambda *_: 100, context_limit_tokens=1000,
     )
     with pytest.raises(RuntimeError, match="^PROVIDER_ERROR$"):
         await backend.invoke(roles.get("diagnosis.scoping"), {"instance_handle": "i:scoping"}, WAIT, 1000)
@@ -161,7 +161,7 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     install_transport(monkeypatch, mock)
     model = OpenAIStructuredModel(
         trace, roles=roles, api_key=KEY, base_url="https://offline.invalid/v1",
-        model="mock", context_limit_tokens=1000,
+        model="mock", provider_input_token_count=lambda *_: 100, context_limit_tokens=1000,
     )
     response, finish, _, _, _ = await model.invoke(
         definition, {"instance_handle": "i:verifier"}, [declaration], 1000,

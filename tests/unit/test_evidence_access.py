@@ -40,7 +40,16 @@ async def test_unconfirmed_retry_overlap_and_exact_coverage(tmp_path):
             assert hooks["resolve"](tx, CASE, actor, pin) is None
         prepared = context()["projection"]
         assert pin in prepared["material_refs"] and "private diagnostics" not in str(prepared)
-        assert loads(prepared["native_history"][-1]["content"])["result"]["text"] == result["text"]
+        parts = {}
+        for msg in prepared["native_history"]:
+            if msg["role"] != "tool":
+                continue
+            value = loads(msg["content"])["result"]
+            for piece in ([value] if "text" in value else value.get("text_segments", ())):
+                start, end = piece["byte_range"]
+                assert not parts.keys() & set(range(start, end))
+                parts.update(enumerate(piece["text"].encode(), start))
+        assert bytes(parts[i] for i in range(*bounds)) == result["text"].encode()
     assert (await call(byte_range=(11, 13)))["reason_code"] == "BUDGET_EXHAUSTED"
     with store.transaction(write=False) as tx:
         assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 4 * 16
@@ -111,10 +120,15 @@ async def test_exact_native_restore_replays_trace_without_repeating_visible_raw(
     assert visible == context()
     assert loads(visible["projection"]["native_history"][1]["content"])["result"]["text"] == first["text"]
     await call("query_topology", presented=visible)
-    from anthill.context.projection import fold_for_capacity
+    from anthill.context.checkpoint import checkpoint
 
     with store.transaction(write=False) as tx:
-        visible = fold_for_capacity(tx, CASE, actor, context(), hooks["project"])
+        state = checkpoint(tx, CASE, actor)
+        state["exits"] = [first["material_ref"]]
+        visible = context()
+        visible["projection"] = hooks["project"](
+            tx, CASE, actor, tx.history(CASE, actor), events=[], state=state,
+        )
     past = loads(visible["projection"]["native_history"][1]["content"])["result"]
     assert "text" not in past and past["restore"] == {
         "observation": first["observation_id"], "byte_range": [first["start_byte"], first["end_byte"]],

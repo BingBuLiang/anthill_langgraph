@@ -124,7 +124,8 @@ def _run(monkeypatch, tmp_path, capsys, *, interruption=None, conclude=False, qu
     monkeypatch.setattr(httpx, "AsyncClient", MockClient)
     def model(trace,roles):
         return OpenAIStructuredModel(trace,api_key="unused-offline-key",base_url="https://offline.invalid/v1",
-                                      model=None,roles=roles,context_limit_tokens=8192)
+                                      model=None,roles=roles,context_limit_tokens=8192,
+                                      provider_input_token_count=lambda *_: 100)
     def app():
         return VerificationCaseApplication(environment=OfflineNetwork(),domain_store=SQLiteDomainStore(state),
                                            model_factory=model,allow_model_raw_output=True)

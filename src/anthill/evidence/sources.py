@@ -92,17 +92,30 @@ def validation_sources(tx, case_id, epochs):
 def delivered_archive_ranges(tx, case_id, actor, observation_id, stream, blob_digest, *,
                              visible_only=False):
     shown = material_delivered(tx, case_id, actor)
-    windows = [
-        (result["start_byte"], result["end_byte"], result["_slice_digest"])
-        for event in tx.diagnosis_events(case_id)
-        if event["kind"] == "action" and event["actor"] == actor
-        and isinstance(result := event.get("result"), dict)
-        and (pin := result.get("material_ref", "")).startswith("window:")
-        and pin in shown and "_slice_digest" in result
-        and result.get("observation_id") == observation_id
-        and result.get("stream") == stream and result.get("_archive_digest") == blob_digest
-        and (not visible_only or raw_span_visible(tx, case_id, actor, pin))
-    ]
+    # A bounded wire may have delivered just a prefix of a larger tool result.
+    # Bind the receipt to the original stream and digest, never the unsent tail.
+    captures = {}
+    for _, event in tx.actor_events(case_id, actor, kinds=("action", "material_delivered")):
+        for pin, ref in event.get("evidence_prefixes", {}).items():
+            span = tx.span(case_id, ref)
+            if (pin in shown and span and span.observation_id == observation_id
+                    and span.stream == stream and span.blob_digest == blob_digest):
+                captures[span.start_byte] = max(captures.get(span.start_byte, 0), span.end_byte)
+        result = event.get("result")
+        if (isinstance(result, dict) and result.get("observation_id") == observation_id
+                and result.get("stream") == stream and result.get("_archive_digest") == blob_digest
+                and result.get("material_ref") and "text" in result):
+            start = result["start_byte"]
+            captures[start] = max(captures.get(start, 0), result["end_byte"])
+    windows = []
+    for pin in shown:
+        if not pin.startswith(f"window:{observation_id}:"):
+            continue
+        if visible_only and not raw_span_visible(tx, case_id, actor, pin):
+            continue
+        start, end = map(int, pin.split(":")[2:])
+        if 0 <= start < end <= captures.get(start, 0):
+            windows.append((start, end, ""))
     return windows + [
         (span.start_byte, span.end_byte, span.slice_digest)
         for pin in shown

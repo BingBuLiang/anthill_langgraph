@@ -6,7 +6,6 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints
 
-from anthill.context.history import read
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import PermissionDenied
 from anthill.evidence.observations import ContextEpochs, ObservationRecord
@@ -23,7 +22,7 @@ class RecallTarget(StrictModel):
     )
 
 
-def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, message=None):
+def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, message=None, interaction=None):
     """Project current actor-readable records; never replay native history or receipts."""
     ref = selection.ref
     case = tx.get(case_id)
@@ -41,7 +40,10 @@ def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, messa
         kinds.append("structure")
     if any(row.symptom_id == ref for row in case.task.goal.symptoms):
         kinds.append("symptom")
-    if any(row.get("turn") == ref for row in read(tx, case_id, actor, kinds=("delivery", "response"))):
+    if interaction and (ref == "history" or any(
+        row.get("turn") == ref
+        for _, row in tx.actor_events(case_id, actor, kinds=("delivery", "response"))
+    )):
         kinds.append("interaction")
     if ref in observations:
         kinds.append("observation")
@@ -68,17 +70,32 @@ def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, messa
             put("observations", observation_card(row, epochs, has_capture=False))
 
     if target.kind == "interaction":
-        for delivery in read(tx, case_id, actor, kinds=("delivery",)):
-            if delivery["turn"] == ref:
-                for item in delivery["received"]:
-                    if "message_id" in item and message and message(item["message_id"]):
-                        put("interactions", {"turn": ref, "message_id": item["message_id"]})
-        for _, actions in history:
-            for item in actions:
-                if item["turn"] == ref:
-                    fields = ("turn", "name", "ordinal", "outcome", "reason_code",
-                              "message_id", "request_id")
-                    put("interactions", {key: item[key] for key in fields if key in item})
+        rows = interaction(ref)
+        if not rows:
+            raise PermissionDenied("RECALL_UNAVAILABLE")
+        count = len(rows)
+        offset = 0
+        if selection.cursor is not None:
+            issued = next((r for _, batch in reversed(history) for action in batch
+                           if action["name"] == "recall_context"
+                           and isinstance(r := action.get("result"), dict)
+                           and r.get("next_cursor") == selection.cursor
+                           and r.get("target") == target.model_dump()), None)
+            if not issued:
+                raise PermissionDenied("RECALL_CURSOR_INVALID")
+            offset = issued["_next_offset"]
+            count = issued["_interaction_page"][2]
+        pages = _interaction_rows(rows[:count])
+        if selection.cursor and _page_key(case_id, actor, ref, pages, offset) != selection.cursor:
+            raise PermissionDenied("RECALL_CURSOR_INVALID")
+        # Store only the locator. The wire must revalidate even a previously accepted page.
+        _, following = recall_page(target, pages, offset)
+        result = {"target": target.model_dump(), "new_knowledge": False,
+                  "_interaction_page": [offset, _page_key(case_id, actor, ref, pages, offset), count]}
+        if following is not None:
+            result.update(next_cursor=_page_key(case_id, actor, ref, pages, following),
+                          _next_offset=following)
+        return result
     elif target.kind == "observation":
         observation(ref)
     elif target.kind == "symptom":
@@ -170,3 +187,36 @@ def recall_page(target: RecallTarget, rows: list[dict], offset: int) -> tuple[di
             result.setdefault(section, []).append(value)
     end = offset + len(selected)
     return result, end if end < len(rows) else None
+
+
+def _page_key(case_id, actor, ref, rows, offset):
+    return sha256(dumps([case_id, actor, ref, rows, offset], sort_keys=True).encode()).hexdigest()[:32]
+
+
+def _interaction_rows(rows):
+    pages = []
+    for i, row in enumerate(rows):
+        encoded = dumps(row, ensure_ascii=False)
+        if len(encoded.encode()) <= 11000:
+            pages.append({"section": "interactions", "value": row})
+            continue
+        # Character offsets keep UTF-8 intact, even when splitting a long JSON argument.
+        for start in range(0, len(encoded), 1600):
+            pages.append({"section": "interactions", "value": {
+                "turn": row["turn"], "item": i, "offset": start, "length": len(encoded),
+                "json_fragment": encoded[start:start + 1600],
+            }})
+    return pages
+
+
+def interaction_page(case_id, actor, ref, rows, locator):
+    offset, digest, count = locator
+    pages = _interaction_rows(rows[:count])
+    if digest != _page_key(case_id, actor, ref, pages, offset):
+        return None
+    page, following = recall_page(RecallTarget(kind="interaction", ref=ref), pages, offset)
+    end = following or len(pages)
+    page.update(item_range=[offset, end], remaining=len(pages) - end)
+    if following is not None:
+        page["next_cursor"] = _page_key(case_id, actor, ref, pages, following)
+    return page

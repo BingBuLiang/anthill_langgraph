@@ -84,7 +84,7 @@ def runtime_hooks(
             fields.pop("hypothesis_refs", None)
         return {**available, "read_cli": (wire, *binders)}
 
-    project_history, recalled_message = history_hooks(
+    project_history, recalled_message, interaction = history_hooks(
         authorize=authorize, resolve=resolve, material=material, catalog=catalog,
         allow_text=allow_model_raw_output,
     )
@@ -130,7 +130,8 @@ def runtime_hooks(
             load_skill, skills=skills, read_gateway=read_gateway,
         )),
         _tool("recall_context", RecallContext, partial(
-            recall, snapshot=snapshot, recalled_message=recalled_message, epochs=epochs,
+            recall, snapshot=snapshot, recalled_message=recalled_message,
+            interaction=interaction, epochs=epochs,
         )),
         _tool("search_observations", SearchObservations, partial(
             prepare_archive_search, store=store, allow_text=allow_model_raw_output, epochs=epochs,

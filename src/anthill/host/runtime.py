@@ -60,7 +60,8 @@ async def run_diagnosis(
         trace.store = store
         trace.events.clear()
     return await run_case(
-        store, case_id, root=root, roles=roles, invoke=model.invoke, limits=limits, quotas=quotas,
+        store, case_id, root=root, roles=roles, invoke=model.invoke,
+        measure=getattr(model, "measure", None), limits=limits, quotas=quotas,
         budget=budget, recover=recover,
         admit_finish=partial(admit_finish, check_output=check_output, topology_basis=lambda tx: topology_snapshot(
             tx, case_id, epochs, allow_model_raw_output,

@@ -5,8 +5,12 @@ from json import dumps
 
 from pydantic import ValidationError
 
+from anthill.context.recall import interaction_page
 from anthill.contracts.errors import DomainError, PermissionDenied
+from anthill.evidence.anchors import window_ref
+from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
+from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 from anthill.evidence.search import search_locator_current
 from anthill.evidence.sources import inspection_visible, source_is_current, verified_restore
 from anthill.host.history import COGNITION_WRITE_EVENTS, material_delivered, source_only_refs
@@ -17,13 +21,51 @@ from anthill.topology.versions import topology_id, topology_rows, topology_versi
 _RAW_ACTIONS = OBSERVATION_READ_ACTIONS | {"read_cli", "inspect_evidence"}
 
 
-def _line_hint(line):
-    """Keep both the keyword and trailing value without duplicating the complete line."""
-    line = line.strip()
-    if len(line) < 2:
-        return line
-    middle = len(line) // 2
-    return line[:min(middle, 12)] + "…" + line[max(middle, len(line) - 8):]
+def segment(result, limit):
+    if limit is None:
+        return result
+    data = result["text"].encode()
+    prefix = data[:min(limit, MAX_WINDOW_BYTES)].decode("utf-8", errors="ignore")
+    if not prefix:
+        return result
+    start, end = result["start_byte"], result["end_byte"]
+    stop = start + len(prefix.encode())
+    if stop == end:
+        return result
+    partial = {
+        **result, "text": prefix, "end_byte": stop, "next_byte": stop,
+        "material_ref": window_ref(result["observation_id"], start, stop),
+        "byte_range": [start, stop], "window_truncated": True,
+        "continuation": {"observation": result["observation_id"], "byte_range": [stop, end]},
+    }
+    if "lines_read" in result:
+        first = result["lines_read"][0]
+        partial["lines_read"] = [first, first + prefix.count("\n") - int(prefix.endswith("\n"))]
+    partial["partial_for"] = result["material_ref"]
+    if "continuation" in result:
+        partial["after_window"] = result["continuation"]
+    if result["material_ref"].startswith("E"):
+        if end - stop > MAX_WINDOW_BYTES:
+            partial.pop("continuation")
+        partial["inspect_evidence"] = {"ref": result["material_ref"]}
+    return partial
+
+
+def unique_text(result, coverage):
+    """Only already verified bytes of one immutable Observation and stream can overlap."""
+    data = result["text"].encode()
+    start, end = result.get("byte_range") or (result["start_byte"], result["end_byte"])
+    key = result["observation_id"], result.get("stream", "stdout")
+    spans = coverage.setdefault(key, [])
+    gaps = range_gaps((start, end), spans)
+    if gaps != [(start, end)]:
+        result["covered_by"] = [ref for a, b, ref in spans if a < end and b > start]
+        result["text_segments"] = [
+            {"byte_range": [a, b], "text": data[a-start:b-start].decode()}
+            for a, b in gaps
+        ]
+        del result["text"]
+    spans.extend((a, b, result["material_ref"]) for a, b in gaps)
 
 
 def history_hooks(*, authorize, resolve, material, catalog, allow_text):
@@ -71,7 +113,92 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                 return target["ref"]
         return None
 
-    def project_history(tx, case_id, actor, history, structure, *, pressure=False):
+    def can_replay(tx, case_id, actor, event, structure):
+        safe = _feedback_current(event, material, tx, case_id, structure, actor, allow_text)
+        if event["name"] == "list_commands" and "result" in event:
+            row = event["result"]
+            try:
+                safe = set(row["commands"]) <= set(catalog(tx, case_id, actor, row["device"]))
+            except DomainError:
+                safe = False
+        if issue := cli_denial(event):
+            task = tx.get(case_id).task
+            device = issue["device"]
+            safe = safe and (device in task.readable_devices) and (
+                cli_allowed(task)
+            )
+            if safe and issue["allowed_commands"]:
+                try:
+                    safe = set(issue["allowed_commands"]) <= set(catalog(tx, case_id, actor, device))
+                except DomainError:
+                    safe = False
+        return safe
+
+    def interaction(tx, case_id, actor, turn, structure):
+        """Only the actor's own public envelope and reauthorized public outcomes."""
+        if turn == "history":
+            directory = {}
+            for sequence, entry in tx.actor_events(case_id, actor, kinds=("response", "action")):
+                key = entry["turn"]
+                if entry["kind"] == "response" and tx.turn(case_id, key)[2]:
+                    directory[key] = {"turn": key, "sequence": sequence, "actions": []}
+                elif key in directory and entry["kind"] == "action":
+                    action = {k: entry[k] for k in ("name", "outcome")}
+                    if can_replay(tx, case_id, actor, entry, structure):
+                        result = entry.get("result")
+                        if isinstance(result, dict):
+                            for field in ("observation_id", "material_ref", "message_id", "request_id",
+                                          "evidence_refs", "hypotheses", "claims"):
+                                if result.get(field):
+                                    action[field] = result[field]
+                    directory[key]["actions"].append(action)
+            return list(directory.values())
+        rows = []
+        for event in read(tx, case_id, actor, kinds=("delivery", "response", "action")):
+            if event["turn"] != turn:
+                continue
+            if event["kind"] == "delivery":
+                for item in event["received"]:
+                    mid = item.get("message_id")
+                    if mid and recalled_message(tx, case_id, actor, mid):
+                        rows.append({"turn": turn, "message_id": mid})
+                    elif not mid:
+                        rows.append({"turn": turn, "system": item})
+            elif event["kind"] == "response":
+                if not event["finished"]:
+                    raise PermissionDenied("RECALL_UNAVAILABLE")
+                rows.append({"turn": turn, "sequence": event["sequence"],
+                             "assistant": event["message"]})
+            else:
+                row = {k: event[k] for k in ("turn", "sequence", "ordinal", "name", "outcome")}
+                if not can_replay(tx, case_id, actor, event, structure):
+                    row["status"] = "HISTORICAL_SOURCE_UNAVAILABLE"
+                else:
+                    value = _project_feedback(event)
+                    row.update({k: v for k, v in value.items()
+                                if k not in {"actor", "kind", "call", "result"}})
+                    result = value.get("result")
+                    if isinstance(result, dict):
+                        if event["name"] == "load_skill":
+                            result = _project_skill_result(
+                                result, event["call"], {}, turn, event["ordinal"],
+                            )
+                        if "text" in result and event["name"] in _RAW_ACTIONS:
+                            # Do not bypass raw access budgets/receipts via historical recall.
+                            result.pop("text")
+                            if event["name"] == "inspect_evidence":
+                                result["inspect_evidence"] = {"ref": result["evidence_id"]}
+                            else:
+                                result["read_observation"] = {
+                                    "observation": result["observation_id"],
+                                    "byte_range": [result["start_byte"], result["end_byte"]],
+                                }
+                    if result is not None:
+                        row["result"] = result
+                rows.append(row)
+        return rows
+
+    def project_history(tx, case_id, actor, history, structure, *, state):
         from anthill.host.tools import tool_result
 
         messages, replayed, refs = [], {}, set()
@@ -82,7 +209,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
         actions = {(e["turn"], e["ordinal"]): e for _, batch in history for e in batch}
         # A selection closes earlier windows of this actor only. Reads in the same
         # model response have not yet been shown, so they start a new visibility period.
-        retained, selected, newest = {}, set(), set()
+        retained, selected, units = {}, set(), []
         for _, batch in history:
             for event in batch:
                 if event["name"] != "record_evidence" or event["outcome"] != "EXECUTED":
@@ -92,26 +219,22 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                 retained = {pin: key for pin, key in retained.items()
                             if not pin.startswith(f"window:{oid}:")}
                 selected.update(result["evidence_refs"])
-                if (event["turn"], event["ordinal"]) in latest:
-                    newest.update(result["evidence_refs"])
             for event in batch:
                 result = event.get("result")
                 if (event["name"] in _RAW_ACTIONS and isinstance(result, dict)
                         and "text" in result and result.get("material_ref")):
                     retained[result["material_ref"]] = event["turn"], event["ordinal"]
-        if pressure:
-            # Preserve the latest reads, including repeats pointing at an older body.
-            retained = {
-                pin: retained[pin] for key in latest
-                if isinstance(result := actions[key].get("result"), dict)
-                and (pin := result.get("material_ref")) in retained
-            }
-        windows = [
-            actions[key]["result"] for pin, key in retained.items()
+        for pin in state["exits"]:
+            retained.pop(pin, None)
+        windows, coverage = [], {}
+        for pin, key in retained.items():
             if pin.startswith("window:") and _feedback_current(
-                actions[key], material, tx, case_id, structure, actor, allow_text)
-        ]
-        locators = set()
+                actions[key], material, tx, case_id, structure, actor, allow_text,
+            ):
+                result = actions[key]["result"]
+                visible = segment(result, state["segments"].get(pin))
+                windows.append(visible)
+        locators, output_partial = set(), set()
         received_messages = []
         for entry in read(tx, case_id, actor, kinds=("delivery", "response")):
             if entry["kind"] == "delivery":
@@ -134,6 +257,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
             calls = reply.get("tool_calls", ())
             if not calls and not reply.get("content"):
                 continue
+            first = len(messages)
             messages.append(reply)
             for ordinal, call in enumerate(calls):
                 event = actions.get((entry["turn"], ordinal))
@@ -144,29 +268,23 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     raw = event["name"] in _RAW_ACTIONS
                     result = event.get("result")
                     has_body = raw and isinstance(result, dict) and "text" in result and "material_ref" in result
-                    safe = _feedback_current(event, material, tx, case_id, structure, actor, allow_text)
-                    if event["name"] == "list_commands" and "result" in event:
-                        row = event["result"]
-                        try:
-                            safe = set(row["commands"]) <= set(catalog(tx, case_id, actor, row["device"]))
-                        except DomainError:
-                            safe = False
-                    if issue := cli_denial(event):
-                        task = tx.get(case_id).task
-                        device = issue["device"]
-                        safe = safe and (device in task.readable_devices) and (
-                            cli_allowed(task)
-                        )
-                        if safe and issue["allowed_commands"]:
-                            try:
-                                safe = set(issue["allowed_commands"]) <= set(catalog(tx, case_id, actor, device))
-                            except DomainError:
-                                safe = False
+                    safe = can_replay(tx, case_id, actor, event, structure)
                     value = _project_feedback(event) if safe else {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
                     if safe and event["name"] == "load_skill" and "result" in value:
                         value = {**value, "result": _project_skill_result(
                             value["result"], call, visible_bodies, event["turn"], ordinal,
                         )}
+                    if (safe and event["name"] == "recall_context"
+                            and isinstance(result, dict) and "_interaction_page" in result):
+                        ref = result["target"]["ref"]
+                        page = interaction_page(
+                            case_id, actor, ref, interaction(tx, case_id, actor, ref, structure),
+                            result["_interaction_page"],
+                        )
+                        if page is None:
+                            value = {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
+                        else:
+                            value = {**value, "result": page}
                     if safe and (ref := message_target(event)):
                         msg = recalled_message(tx, case_id, actor, ref)
                         if msg is None:
@@ -180,11 +298,17 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         del value["result"]["text"]
                     if safe and has_body and retained.get(result["material_ref"]) == key:
                         pin = result["material_ref"]
-                        refs.add(pin)
-                        if pin.startswith("E") and any(
-                            w["observation_id"] == result["observation_id"]
-                            and w["start_byte"] <= result["start_byte"]
-                            and w["end_byte"] >= result["end_byte"] for w in windows
+                        if pin in state["segments"]:
+                            value["result"] = segment(value["result"], state["segments"][pin])
+                        if pin.startswith("E") and "partial_for" in value["result"]:
+                            locators.add(pin)
+                            output_partial.add(pin)
+                        refs.add(value["result"]["material_ref"])
+                        if pin.startswith("E") and not range_gaps(
+                            (result["start_byte"], result["end_byte"]),
+                            [(w["start_byte"], w["end_byte"], "") for w in windows
+                             if w["observation_id"] == result["observation_id"]
+                             and w["stream"] == result["stream"]],
                         ):
                             del value["result"]["text"]
                             value["result"]["text_in_observation"] = True
@@ -202,21 +326,20 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                                 "observation": result["observation_id"],
                                 "byte_range": [result["start_byte"], result["end_byte"]],
                             }
-                    if (safe and raw and "text" in value.get("result", {})
-                            and result.get("material_ref", "").startswith("window:")):
-                        # Number short locators separately so the archived text remains byte-exact.
-                        lines = result["text"].removesuffix("\n").split("\n")
-                        if len(lines) > 1:
-                            value["result"]["line_hints"] = {
-                                str(i): _line_hint(line)
-                                for i, line in enumerate(lines, result["lines_read"][0])
-                            }
+                            if result["material_ref"] in state["exits"]:
+                                # restore already carries the exact observation and coordinates.
+                                for field in ("material_ref", "start_byte", "end_byte",
+                                              "byte_range", "observation_id"):
+                                    value["result"].pop(field, None)
+                    if safe and has_body and "text" in value["result"]:
+                        unique_text(value["result"], coverage)
                     if safe and key in latest:
                         replayed[key] = call["id"]
                 messages.append(tool_result(call["id"], {
                     key: val for key, val in value.items()
                     if key not in {"actor", "kind", "ordinal", "turn"}
                 }))
+            units.append((entry["turn"], entry["sequence"], first, len(messages)))
         topology_pins = {ref: f"{ref}@{topology_version(basis)}" for ref, basis in structure.items()}
         feedback = []
         for _, events in history[-1:]:
@@ -273,11 +396,13 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                 for skill, section, version, ref, _ in visible_bodies
             ]
         output["_selected"] = selected
-        output["_newest"] = newest
+        output["_units"] = units
+        output["_coverage"] = coverage
         output["_locators"] = locators
+        output["_partial"] = output_partial
         return output, refs, received_messages
 
-    return project_history, recalled_message
+    return project_history, recalled_message, interaction
 
 
 def _feedback_current(event, material, tx, case_id, structure, actor, allow_text):

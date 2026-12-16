@@ -41,7 +41,8 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
                 assert view["loaded_skills"][0]["skill_id"] == "diagnostic.l3_reachability"
                 assert not view["evidence_index"]
                 assert feedback[0]["result"]["lines_read"] == [1, 4]
-                assert feedback[0]["result"]["line_hints"]["2"] == "beta…-down"
+                assert "line_hints" not in feedback[0]["result"]
+                assert feedback[0]["result"]["text"].splitlines()[1] == "beta-down"
                 return [("record_evidence", {"observation_id": "O1", "line_ranges": [[i, i]]})
                         for i in range(1, 5)]
             if n == 3:

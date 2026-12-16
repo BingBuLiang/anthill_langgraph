@@ -194,7 +194,7 @@ async def diagnose(
             roles=roles,
             base_url="https://mock.invalid/v1",
             context_limit_tokens=8192,
-            **(provider_options or {}),
+            **{"provider_input_token_count": lambda messages, tools: 100, **(provider_options or {})},
         ),
     )
     try:

@@ -379,7 +379,11 @@ def read_observation(
 
     def visible_feedback(current_tx, result):
         pin = result.get("material_ref")
-        if pin and raw_span_visible(current_tx, case_id, actor, pin):
+        if pin and (raw_span_visible(current_tx, case_id, actor, pin) or not range_gaps(
+            (result["start_byte"], result["end_byte"]),
+            delivered_archive_ranges(current_tx, case_id, actor, observation_id, stream,
+                                     ref.digest, visible_only=True),
+        )):
             return {
                 "status": "ALREADY_VISIBLE",
                 "material_ref": pin,

@@ -6,7 +6,8 @@ from json import dumps
 from time import time
 from uuid import uuid4
 
-from anthill.context.projection import fold_for_capacity, load_context, model_input
+from anthill.context.checkpoint import prepare
+from anthill.context.projection import load_context, model_input
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
@@ -274,7 +275,7 @@ def _quiescence(tx, case_id, owner, limits):
     tx.enqueue(case_id, owner, sequence)
 
 
-async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, project, tools, retry):
+async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, project, tools, retry, measure):
     turn = uuid4().hex
     with store.transaction() as tx:
         owner, limits = tx.execution(case_id)
@@ -294,7 +295,11 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             return
         try:
             context = load_context(tx, case_id, actor, roles, authorize, resolve, project)
-        except (ContractViolation, PermissionDenied):
+        except (ContractViolation, PermissionDenied) as exc:
+            if str(exc) == "CONTEXT_CHECKPOINT_INVALID":
+                tx.record(case_id, kind="context_blocked", actor=actor, reason_code=str(exc))
+                terminate(tx, case_id, owner, "CONTEXT_BLOCKED")
+                return
             terminate(tx, case_id, actor, "POLICY_DENIED")
             return
         try:
@@ -304,6 +309,8 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             )
         except BudgetExceeded:
             reason = "COST_BOUND_UNAVAILABLE" if not limits["token_bound"] else "BUDGET_EXHAUSTED"
+            tx.record(case_id, kind="budget_blocked", actor=actor, reason_code="BUDGET_BLOCKED",
+                      cause=reason)
             if handoff:
                 tx.record(case_id, kind="handoff_blocked", actor=actor, reason_code=reason,
                           attempts_left=HANDOFF_ATTEMPTS + 1 - handoff["attempt"])
@@ -355,6 +362,27 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
                 "guidance": "Use handoff now. Select only the minimal relevant physical topology references following your handoff instructions. "
                            ,
             }
+        menu = action_tools()
+        if handoff:
+            menu = [item for item in menu if item["function"]["name"] == "handoff"]
+        else:
+            menu = [item for item in menu if item["function"]["name"] not in hidden]
+            menu.extend(t[0] for name, t in tools.items() if name not in hidden)
+
+        def cost(candidate):
+            return measure(definition, model_input(candidate), menu, limits["token_bound"])
+
+        if measure and project:
+            try:
+                context = prepare(tx, case_id, actor, context, project, cost)
+            except (ModelCallFailed, ContractViolation, PermissionDenied) as error:
+                settle(tx, case_id, turn, None, dispatched=False)
+                tx.end_turn(case_id, turn)
+                reason = error.code if isinstance(error, ModelCallFailed) else "CONTEXT_BLOCKED"
+                if str(error) in {"INPUT_COUNT_UNAVAILABLE", "INVALID_INPUT_COUNT", "NO_INPUT_CAPACITY"}:
+                    tx.record(case_id, kind="context_blocked", actor=actor, reason_code=str(error))
+                terminate(tx, case_id, owner, reason)
+                return
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
             **({"handoff": handoff} if handoff else {}),
@@ -369,12 +397,6 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
     confirmed = materials = ()
     error = None
     try:
-        menu = action_tools()
-        if handoff:
-            menu = [item for item in menu if item["function"]["name"] == "handoff"]
-        else:
-            menu = [item for item in menu if item["function"]["name"] not in hidden]
-            menu.extend(t[0] for name, t in tools.items() if name not in hidden)
         async with asyncio.timeout(limits["deadline"] - time()):
             try:
                 visible = model_input(context)
@@ -384,22 +406,26 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
                     "BEFORE_DISPATCH", "PROVIDER_REJECTED",
                 ):
                     raise
-                with store.transaction(write=False) as tx:
-                    folded = fold_for_capacity(tx, case_id, actor, context, project)
-                if folded is None:
+                if not measure or not project:
                     raise
-                if exc.stage == "PROVIDER_REJECTED":
-                    # The rejected request went over the wire. Its usage is unknown.
-                    retry_key = f"{turn}:capacity"
+                # Rejection may consume the first reservation even when no retry fits.
+                try:
                     with store.transaction() as tx:
-                        folded["remaining_budget"] = reserve(
-                            tx, case_id, retry_key, limits["token_bound"], handoff=bool(handoff),
-                        )
-                        settle(tx, case_id, turn, None)
-                        tx.record(case_id, kind="retry", actor=actor, turn=turn,
-                                  reason_code="LLM_INPUT_LIMIT", reservation=retry_key)
+                        if exc.stage == "PROVIDER_REJECTED":
+                            retry_key = f"{turn}:capacity"
+                            context["remaining_budget"] = reserve(
+                                tx, case_id, retry_key, limits["token_bound"], handoff=bool(handoff),
+                                delivery_cost=context["projection"]["source_revision"].get("delivery_cost"),
+                            )
+                        context = prepare(tx, case_id, actor, context, project, cost, rejected=True)
+                        if exc.stage == "PROVIDER_REJECTED":
+                            settle(tx, case_id, turn, None)
+                            tx.record(case_id, kind="retry", actor=actor, turn=turn,
+                                      reason_code="LLM_INPUT_LIMIT", reservation=retry_key)
+                except (ModelCallFailed, ContractViolation, PermissionDenied):
+                    raise exc from None
+                if exc.stage == "PROVIDER_REJECTED":
                     reservation = retry_key
-                context = folded
                 visible = model_input(context)
                 reply = await invoke(definition, visible, menu, limits["token_bound"])
             message, finish, tokens, confirmed, materials = reply
@@ -493,7 +519,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
 
 async def _turn(
     store, case_id, actor, row, roles, invoke, authorize, resolve, project, tools, retry,
-    validate_report, admit_finish, select_tools=None,
+    validate_report, admit_finish, select_tools=None, measure=None,
 ):
     """Resume from the committed action prefix, never by issuing a second model request."""
     definition = roles.get(row["capability"])
@@ -505,7 +531,7 @@ async def _turn(
             if select_tools:
                 available = select_tools(tx, case_id, actor, available)
     turn = row["turn"] or await _invoke(
-        store, case_id, actor, roles, invoke, authorize, resolve, project, available, retry,
+        store, case_id, actor, roles, invoke, authorize, resolve, project, available, retry, measure,
     )
     if not turn:
         return
@@ -607,7 +633,7 @@ def recover_terminal(store, case_id):
 async def run_case(
     store, case_id, *, root, roles, invoke, authorize, resolve, project, limits, quotas,
     tools=None, retry=None, validate_report=None, admit_finish=None, budget=None,
-    recover=False, recover_context=None, select_tools=None,
+    recover=False, recover_context=None, select_tools=None, measure=None,
 ):
     """Run one Case; an explicit restart safely continues its durable execution."""
     for role in roles.ids():
@@ -644,7 +670,7 @@ async def run_case(
                         continue
                 await _turn(
                     store, case_id, actor, rows[actor], roles, invoke, authorize, resolve, project,
-                    tools or {}, retry, validate_report, admit_finish, select_tools,
+                    tools or {}, retry, validate_report, admit_finish, select_tools, measure,
                 )
         except asyncio.CancelledError:
             with store.transaction() as tx:

@@ -54,7 +54,7 @@ async def test_common_native_assertion_menu_and_provider_argument_identity(monke
     monkeypatch.setattr(httpx, "AsyncClient", OfflineClient)
     backend = OpenAIStructuredModel(
         trace, roles=roles, api_key="offline-test-key", base_url="https://offline.invalid/v1",
-        model="offline", context_limit_tokens=1000,
+        model="offline", context_limit_tokens=1000, provider_input_token_count=lambda *_: 100,
     )
     for actor in ("i:one", "i:two"):
         answer, finish, _, _, _ = await backend.invoke(role, {"instance_handle": actor}, tools, 1000)
