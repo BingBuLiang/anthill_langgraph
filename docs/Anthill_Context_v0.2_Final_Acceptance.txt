@@ -1,0 +1,60 @@
+Anthill Context v0.2 核心算法离线收敛验收
+
+候选范围
+  feat/repair 的 c220f265 加本次 projection.py 和 test_context_fourth_pass.py 差异。
+  git diff -- src tests 的 SHA-256 为
+  716de1661152e11b158545fea07ad6e0531919673072a74988d92275dacdde0e
+  仅适用于新建 Case、独立运行目录、SQLite schema 30 和现行消息及结果契约。
+  保留 C01–C24。未调用真实模型或设备，未验证真实诊断质量。
+
+机制核查
+  1. 获取与计费。历史获取按 turn 和 ordinal 区分，归档扫描按 observation、
+     stream 和摘要区分。覆盖相同字节的不同 observation 不共用额度。
+     本轮发现并修复一处漏计。原文 4000 字节，正文余额 500，首段切至 1000
+     字节后仍被拒绝，另两段各 200 字节。原先拒绝在前时扫描费为 0，反序
+     为 4000。_share_bodies 现在仅在最终预算检查通过后认可同源扫描。
+     两种顺序均计正文 400 和扫描 4000，拒绝段保留定位，投影不写交付回执。
+  2. 交付与历史。核查重叠范围、预算差一字节、延期与重新获取。历史折叠
+     候选须保持 resident、outstanding、引用、未交付项与正文；材料变更另验
+     来源和区间。连续读取 21000 字节多字节文本，首段结束于 5250，续读
+     边界为 6849、8448、10047。折叠后重取同一证据，三次缩容所得新前缀
+     分别为 5475、2736、684 字节，跨 SQLite 事务重建一致。
+  3. 检查点与保护。错配获取实例、截断 UTF-8、短读、正文篡改、额外正文
+     均有反例覆盖。prepare.trial 在评估收益前核验清单及 _preserves。
+     嵌套恢复保留来源，重复调用保留各次尝试。未发现需继续阻断新 Case 的缺陷。
+  4. 清理。未发现旧压力折叠或共享正文回弹仍作为生产策略执行。旧字段
+     recent_interactions 和 knowledge_slices 供历史回放识别。检查点旧键转换
+     用于恢复，候选生成和接纳检查承担不同职责，保留。未做额外重构。
+
+原有失败按首个失败点分组（25 项）
+  新建 Case 需观察的 11 项
+  · 8 项提示词和工具文案。agent_roles 5、communication_v2 1、k5_b_prompt_wire 1、
+    scoping_topology_discovery_feedback 1。未显示启动失败。首批实验应观察
+    Scoping 范围、交接、HVA 独立验证和结论证据支撑，文案差异无法证明质量等价。
+  · 3 项 Task。ctbench_runner 1、request_idempotency 2。旧断言期待所有角色
+    收到原题，现行契约仅 GDA 收到原题。runner 返回码为 0。中止断言之后的
+    行为没有由这些用例证明，尤其是重复请求交付次数，保留验证缺口。
+  仅阻塞对应旧数据路径的 14 项
+  · 6 项旧库。function_calling_convergence 的 False 组 3、trace_replay 3。
+    schema 25 被当前 30 拒绝，不能直接续跑或按当前链路回放。
+  · 3 项旧消息。interaction_history_completion 的 Q37 三条样本移入新库后
+    content 为旧纯文本，按 JSON 读取失败。不能直接拼接为当前历史。
+  · 3 项旧诊断引用。function_calling_convergence 的 True 组旧 span 引用
+    未通过 SaveDiagnosis 校验，阻塞复用旧提交载荷。
+  · 2 项旧报告。q1_result_contract 的 Q1、Q37 在构造测试输入时不满足
+    单条独立评估或 claim 引用假设，未走到预期结果断言。
+  这些问题不通过放宽生产校验或修改冻结策略解决。
+
+保留事项
+  长历史索引分页、逐工具压缩效率、真实 tokenizer 匹配、非必要回放细节延后。
+  离线容量结果受配置计量器限制，无法保证提供商实际 token 边界。
+  首次真实实验需另获用户确认。旧数据迁移和全仓转绿不在本次验收结论内。
+
+离线结果与裁决
+  定向 96 通过，恢复矩阵 54 通过，两组与全仓有重叠，不累加。
+  全仓 pytest -q -p no:cacheprovider --tb=line tests 使用本地归档和
+  20261214-042309-Q37 缓存。第四轮 1300 通过、25 失败、13 跳过。
+  本次 1302 通过、25 失败、13 跳过。新增通过为上述两种顺序。
+  失败用例集合一致。跳过项不算验收通过。git diff --check 及改动文件的
+  Ruff 检查通过（生产文件仅检查 F 类）。
+  结论为新建 Case 的离线候选基线通过，未授权启动真实实验。

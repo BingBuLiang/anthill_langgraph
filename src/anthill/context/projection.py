@@ -171,6 +171,7 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
         if window in receipt.get("raw_spans", ()) and pin in segments
     } if segments else set()
     costs = {}
+    admitted = set()
     for entry in output["evidence_index"]:
         pin = entry["version_ref"]
         if pin not in pins or pin in refs:
@@ -191,7 +192,7 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
         charge = {} if pin in prepaid else {
             BudgetResource.MODEL_RAW_BYTES: sum(b - a for a, b in range_gaps(interval, prior)),
             BudgetResource.ARCHIVE_SCAN_BYTES: (
-                0 if key in captures or pin in confirmed_prefixes else raw.captured_bytes
+                0 if key in admitted or pin in confirmed_prefixes else raw.captured_bytes
             ),
         }
         if any(costs.get(k, 0) + v > available(k) for k, v in charge.items()
@@ -216,6 +217,8 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
         if any(costs.get(k, 0) + v > available(k) for k, v in charge.items()):
             output.setdefault("_pending", {})[pin] = "BUDGET_BLOCKED"
             continue
+        # A cached but rejected prefix cannot cover the scan for another span.
+        admitted.add(key)
         for k, v in charge.items():
             if v:
                 costs[k] = costs.get(k, 0) + v

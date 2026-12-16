@@ -378,3 +378,30 @@ def test_replay_keeps_attempts_and_historical_sources_separate():
         text=True,
         check=True,
     )
+
+
+@pytest.mark.parametrize("large_first", [True, False])
+def test_blocked_prefix_cannot_pay_for_sibling_capture(tmp_path, large_first):
+    store = SQLiteDomainStore(tmp_path / "scan.db")
+    record, _, _, actor, hooks = archive_case(store, quotas={Budget.MODEL_RAW_BYTES: 500})
+    data = b"a" * 4000
+    row = record(data=data)
+    case = row.case_id
+    ranges = [(0, 3000), (3000, 3200), (3200, 3400)]
+    with store.transaction() as tx:
+        pins = {}
+        for a, b in ranges if large_first else reversed(ranges):
+            pins[a] = register_span(tx, case, "O1", row.raw_output_refs[0], a, data[a:b]).span_id
+        state = checkpoint(tx, case, actor)
+        state["segments"][pins[0]] = 1000
+        message = {"primitive": "REQUEST", "references": list(pins.values())}
+        view = hooks["project"](
+            tx, case, actor, [], events=[{"sequence": 11, "message": message}], state=state
+        )
+        assert set(view["material_refs"]) == {pins[3000], pins[3200]}
+        assert [r["ref"] for r in view["undelivered"]] == [pins[0]]
+        assert view["source_revision"]["delivery_cost"] == {
+            Budget.MODEL_RAW_BYTES: 400,
+            Budget.ARCHIVE_SCAN_BYTES: len(data),
+        }
+        assert not material_delivered(tx, case, actor)
