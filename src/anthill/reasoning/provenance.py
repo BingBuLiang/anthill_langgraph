@@ -36,7 +36,7 @@ def trace(state, root: BoundRef, *, material=None, historical=False, include_ref
     if not historical and (material is None or root.version != current.version):
         raise ContractViolation("CURRENT_PROPOSITION_AND_MATERIAL_REQUIRED")
     incoming = defaultdict(list)
-    for row in state.relations if historical else state.current_relations(material):
+    for row in state.active_relations if historical else state.current_relations(material):
         if include_refutations or row.relation != "REFUTES":
             incoming[row.target].append(row)
     pending = [root]
@@ -60,7 +60,7 @@ def trace(state, root: BoundRef, *, material=None, historical=False, include_ref
 
 def active_refutations(state, target, material):
     """Retain current objections unless their sole historical grounding was withdrawn."""
-    for edge in state.relations:
+    for edge in state.active_relations:
         if edge.relation != "REFUTES" or f"{edge.target.ref}@{edge.target.version}" != target:
             continue
         source = state.claims.get(edge.source.ref)

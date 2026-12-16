@@ -39,9 +39,9 @@ from anthill.network.tools import (
 )
 from anthill.network.tools import catalog as command_catalog_for
 from anthill.reasoning.investigation import associate_read
-from anthill.reasoning.proposals import RecordClaims, RecordHypotheses, ReviseHypothesis
+from anthill.reasoning.proposals import RecordClaims, RecordHypotheses, RetractRelation, ReviseHypothesis
 from anthill.reasoning.result_proposals import SaveDiagnosis
-from anthill.reasoning.tools import write_cognition
+from anthill.reasoning.tools import retract_relation, write_cognition
 from anthill.topology.pool import Query
 from anthill.topology.proposals import (
     CorrectTopology,
@@ -122,6 +122,7 @@ def runtime_hooks(
         _tool("query_topology", Query, partial(query_structure, snapshot=snapshot)),
         _tool("record_hypotheses", RecordHypotheses, cognition),
         _tool("revise_hypothesis", ReviseHypothesis, cognition),
+        _tool("retract_relation", RetractRelation, retract_relation),
         _tool("record_claims", RecordClaims, cognition),
         _tool("save_diagnosis", SaveDiagnosis, save),
         _tool("record_topology", RecordTopology, topology),

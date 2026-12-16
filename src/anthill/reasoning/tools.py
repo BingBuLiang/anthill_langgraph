@@ -15,6 +15,28 @@ from anthill.topology.pool import Edge, content
 from anthill.topology.versions import entity_ref, topology_ref, topology_version
 
 
+def retract_relation(tx, case_id, actor, proposal):
+    require_current_basis(tx, case_id, actor)
+    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    alias = proposal.relation_ref
+    ref = state.relation_ids().get(alias)
+    if ref not in material_delivered(tx, case_id, actor):
+        raise ReferenceIssue("RELATION", "NOT_FOUND", "relation_ref", alias,
+                             guidance=f"{alias} is not a delivered relation.")
+    edge = next(r for r in state.relations if r.ref == ref)
+    owner = edge.producer.instance_handle
+    if owner != actor:
+        status = tx.instances(case_id)[owner]["status"]
+        raise ReferenceIssue("RELATION", "OWNER_REQUIRED", "relation_ref", alias,
+                             guidance=f"Only {owner} (status {status}) can retract {alias}.")
+    changed = state.retract(ref, actor, proposal.reason)
+    if changed:
+        tx.record(case_id, kind="relation_retracted", actor=actor, relation_ref=ref,
+                  reason=proposal.reason, turn=tx.instances(case_id)[actor]["turn"])
+    return {"status": "RETRACTED" if changed else "UNCHANGED", "relation_ref": alias,
+            "active": False, "message": "Relation retracted." if changed else "Already retracted."}
+
+
 def write_cognition(tx, case_id, actor, proposal: Proposal, *, snapshot, material):
     require_current_basis(tx, case_id, actor)
     return commit_cognition(

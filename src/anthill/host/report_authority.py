@@ -38,7 +38,7 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
         if ref != f"{canonical_ref(ref)}@{version}" or ref not in delivered_material:
             raise ContractViolation("REPORT_EVIDENCE_DENIED")
 
-    from anthill.reasoning.provenance import structural_dependencies
+    from anthill.reasoning.provenance import structural_dependencies, trace
     from anthill.reasoning.records import BoundRef
     from anthill.topology.versions import topology_version
 
@@ -59,11 +59,14 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
             except DomainError:
                 raise ContractViolation("REPORT_EVIDENCE_DENIED") from None
             ref, version = pin.rsplit("@", 1)
-            dependencies = structural_dependencies(state, BoundRef(ref=ref, version=int(version)))
+            root = BoundRef(ref=ref, version=int(version))
+            dependencies = structural_dependencies(state, root)
+            ancestry = trace(state, root, historical=True, include_refutations=False)
             closure[pin] = {
                 **({"structure": {p.ref: p.version for p in dependencies}} if dependencies else {}),
                 "claims": [f"{claim.ref}@{claim.version}" for claim in decision.claims],
                 "evidence": sources,
+                "relations": [edge.ref for edge in ancestry.relations],
             }
         return closure
 
@@ -107,7 +110,8 @@ def current_reports(
         closure = msg["claim_basis"]
         proofs = [closure.get(pin) for pin in msg["references"]]
         if any(
-            not proof or any(topology_version(ref) != v for ref, v in proof.get("structure", {}).items())
+            not proof or state.retracted.intersection(proof.get("relations", ()))
+            or any(topology_version(ref) != v for ref, v in proof.get("structure", {}).items())
             or any((obj := state.claims.get(canonical_ref(pin))) is None or f"{obj.ref}@{obj.version}" != pin
                    for pin in proof["claims"])
             for proof in proofs

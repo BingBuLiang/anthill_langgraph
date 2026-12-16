@@ -22,6 +22,14 @@ _MAX_RELATIONS = 16
 FaultTargets = Annotated[tuple[Ref, ...], Field(max_length=10)]
 
 
+class RetractRelation(StrictModel):
+    """Retract your own incorrect relation. Preserve valid counterevidence even if it
+    blocks diagnosis. Both endpoints, evidence and the historical record remain."""
+
+    relation_ref: Ref = Field(pattern=r"^rel:[1-9][0-9]*$", description="Delivered relation ID.")
+    reason: Text = Field(description="Explain the error in this relation.")
+
+
 class Direction(StrictModel):
     target: Ref = Field(description=_TARGET)
     reason: Text = Field(description="Explain how this finding bears on the target.")

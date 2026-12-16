@@ -29,7 +29,7 @@ def _pin(binding: BoundRef) -> str:
 
 def incoming_relations(state):
     incoming = defaultdict(list)
-    for edge in state.relations:
+    for edge in state.active_relations:
         incoming[_pin(edge.target)].append(edge)
     return incoming
 

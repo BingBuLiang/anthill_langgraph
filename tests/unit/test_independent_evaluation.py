@@ -651,7 +651,13 @@ def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
             assert result.evidence_ids == (FACT,)
             event = tx.message(CASE, ref, include_basis=True)
             assert event["references"] == [exact]
-            assert event["claim_basis"][exact] == {"claims": [exact], "evidence": [evidence]}
+            assert event["claim_basis"][exact] == {
+                "claims": [exact], "evidence": [evidence], "relations": [commit.relations[0].ref],
+            }
+            tx.record(CASE, kind="relation_retracted", relation_ref=commit.relations[0].ref,
+                      actor=producer.instance_handle, reason="Incorrect grounding")
+            with pytest.raises(ContractViolation, match="RCA_REPORT_NOT_CITED_OR_DELIVERED"):
+                finish(tx, [ref])
 
 
 def test_t48_host_commit_delivery_and_replay(authority):

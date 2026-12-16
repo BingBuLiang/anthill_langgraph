@@ -14,6 +14,7 @@ class EpistemicState:
         self._hypotheses: dict[str, Hypothesis] = {}
         self._history: dict[BoundRef, Claim | Hypothesis] = {}
         self._edges: dict[tuple, Relation] = {}
+        self.retracted: set[str] = set()
         self._calls: dict[tuple[str, str], CognitionCommit] = {}
 
     @classmethod
@@ -24,7 +25,23 @@ class EpistemicState:
                 if event["payload"].get("schema_version") != 3:
                     raise ContractViolation("UNSUPPORTED_COGNITION_SCHEMA")
                 state.record_cognition(CognitionCommit.model_validate(event["payload"]))
+            elif event["kind"] == "relation_retracted":
+                if not state.retract(event["relation_ref"], event["actor"], event["reason"]):
+                    raise ContractViolation("DUPLICATE_RETRACTION")
         return state
+
+    def retract(self, ref, actor, reason):
+        edge = next((r for r in self._edges.values() if r.ref == ref), None)
+        if not edge or edge.producer.instance_handle != actor or not reason.strip():
+            raise ContractViolation("INVALID_RELATION_RETRACTION")
+        if ref in self.retracted:
+            return False
+        self.retracted.add(ref)
+        return True
+
+    @property
+    def active_relations(self):
+        return tuple(r for r in self.relations if r.ref not in self.retracted)
 
     @property
     def claims(self):
@@ -63,7 +80,7 @@ class EpistemicState:
             node = self._claims.get(pin.ref) or self.hypothesis(pin.ref)
             return (node.version if node else material(pin.ref)) == pin.version
 
-        return tuple(r for r in self._edges.values() if current(r.target) and current(r.source))
+        return tuple(r for r in self.active_relations if current(r.target) and current(r.source))
 
     def explanation(self, ref, version):
         for commit in reversed(self._calls.values()):
