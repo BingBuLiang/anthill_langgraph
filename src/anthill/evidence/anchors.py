@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from hashlib import sha256
 from typing import TYPE_CHECKING
 
 from anthill.contracts.errors import ContractViolation
@@ -48,6 +47,12 @@ def capture_for(source: ObservationRecord, span: EvidenceSpan):
     return raw
 
 
+def span_bytes(archive, raw, span):
+    """Evidence can span several observation pages. Verify the entire blob before slicing."""
+    data = archive.read_capture(raw.digest, raw.captured_bytes, account=lambda _: None)
+    return data[span.start_byte:span.end_byte]
+
+
 def verify_slice(
     source: ObservationRecord, raw: RawOutputRef, span: EvidenceSpan, data: bytes
 ) -> None:
@@ -60,23 +65,9 @@ def substantive_text(text: str) -> bool:
     return any(not char.isspace() and char not in '[]{},:"' for char in text)
 
 
-def verified_restore(tx, case_id, result, material):
-    """Bind cached text to its exact current archive slice before any projection."""
-    pin = result.get("material_ref")
-    if not pin or material(tx, case_id, pin) != pin:
-        return None
-    span = tx.span(case_id, pin)
-    if not span or (
-        span.observation_id != result.get("observation_id")
-        or span.stream != result.get("stream")
-        or span.start_byte != result.get("start_byte")
-        or span.end_byte != result.get("end_byte")
-        or span.blob_digest != result.get("_archive_digest")
-        or not isinstance(result.get("text"), str)
-        or sha256(result["text"].encode()).hexdigest() != span.slice_digest
-    ):
-        raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
-    return span
+def window_ref(oid, start, end):
+    """Private read receipt identity. Never a citation or a pool entry."""
+    return f"window:{oid}:{start}:{end}"
 
 
 def stdout_source(tx, case_id, ref):
@@ -98,9 +89,7 @@ def verify_source(tx, case_id, source, span, *, verify_archive, read_capture):
     if verify_archive:
         if read_capture is None:
             archive = tx.raw_outputs(case_id)
-            data = archive.read_range(
-                raw.digest, raw.captured_bytes, span.start_byte, span.end_byte
-            ).data
+            data = span_bytes(archive, raw, span)
         else:
             data = read_capture(raw.digest, raw.captured_bytes)[span.start_byte:span.end_byte]
         verify_slice(source, raw, span, data)

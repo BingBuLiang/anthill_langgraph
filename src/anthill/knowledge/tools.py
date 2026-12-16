@@ -30,11 +30,31 @@ class SkillLoadProposal(StrictModel):
         return self
 
 
+def skill_identity(result):
+    return (result["skill_id"], result["section_id"], result["skill_version"],
+            result.get("reference_version"), result["content_digest"])
+
+
 def load_skill(tx, case_id, actor, request: SkillLoadProposal, *, skills, read_gateway) -> dict:
+    def feedback(resource):
+        result = resource.model_dump(mode="json", exclude_unset=True)
+        if result.get("status") == "LOADED" and not result.get("truncated"):
+            turn = tx.instances(case_id)[actor]["turn"]
+            basis = tx.turn_basis(case_id, turn) if turn else None
+            if list(skill_identity(result)) in (basis or {}).get("visible_skills", ()):
+                return {
+                    "status": "ALREADY_VISIBLE", "guidance": "Already loaded. Use the visible skill.",
+                    **{k: result[k] for k in (
+                        "skill_id", "section_id", "skill_version", "reference_version",
+                        "content_digest", "applicability_status", "version_verified",
+                    ) if k in result},
+                }
+        return result
+
     if request.skill_id is not None:
         result = skills.load(request.skill_id, request.section)
         if result.applicability_status != "PLATFORM_UNKNOWN" or read_gateway is None:
-            return result.model_dump(mode="json", exclude_unset=True)
+            return feedback(result)
 
     # Only platform-specific text and discovery need deployment metadata.
     case = tx.get(case_id)
@@ -43,9 +63,9 @@ def load_skill(tx, case_id, actor, request: SkillLoadProposal, *, skills, read_g
                  if (device in case.task.readable_devices) and platform]
     versions = getattr(gateway, "platform_versions", None)
     if request.skill_id is not None:
-        return skills.load(
+        return feedback(skills.load(
             request.skill_id, request.section, platforms=platforms, platform_versions=versions,
-        ).model_dump(mode="json", exclude_unset=True)
+        ))
 
     query = " ".join(request.query.casefold().split())
     key = sha256(dumps([

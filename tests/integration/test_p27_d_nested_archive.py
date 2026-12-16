@@ -83,7 +83,7 @@ async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_pa
                 assert set(requests) == set(BYTES)
                 assert set(ctx["inbound"]) == set(requests.values())
                 assert all(raw.decode() not in wire for raw in BYTES.values())
-                return [("read_observation", {"observation": oid}) for oid in BYTES]
+                return [("record_evidence", {"observation_id": oid, "line_ranges": [[1,1]]}) for oid in BYTES]
             first, second = feedback_from_wire(ctx, submitted[-1])
             if limited:
                 assert first["outcome"] == "REJECTED" and first["reason_code"] == "BUDGET_EXHAUSTED"
@@ -93,7 +93,9 @@ async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_pa
                     continue
                 raw = feedback["result"]
                 assert raw["observation_id"] == oid and wire.count(BYTES[oid].decode()) == 1
-                assert raw["text"].encode() == BYTES[oid]
+                [body] = [b for b in ctx["projection"]["evidence_bodies"]
+                          if b["material_ref"] in raw["evidence_refs"]]
+                assert body["text"].encode() == BYTES[oid]
             return [("report", {"request_id": ref, "reason": "Archive check closed."})
                     for ref in requests.values()] + [WAIT]
         return [WAIT]

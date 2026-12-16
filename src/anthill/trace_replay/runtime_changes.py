@@ -94,6 +94,9 @@ def project(case_id, events, observations, spans, notes):
         if raw["kind"] == "material_delivered":
             delivered[actor].update(raw.get("raw_spans", []))
         if raw["kind"] == "action" and isinstance(result, dict):
+            if raw["name"] == "record_evidence" and raw["outcome"] == "EXECUTED":
+                for ref in result["evidence_refs"]:
+                    window(ref)
             if raw["name"] in {"read_cli", "read_observation"} and raw["outcome"] == "EXECUTED":
                 window(result.get("material_ref"))
             if "_topology_transition" in result:

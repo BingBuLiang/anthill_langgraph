@@ -24,6 +24,13 @@ def _pin(binding: BoundRef) -> str:
     return f"{binding.ref}@{binding.version}"
 
 
+def incoming_relations(state):
+    incoming = defaultdict(list)
+    for edge in state.relations:
+        incoming[_pin(edge.target)].append(edge)
+    return incoming
+
+
 def project_knowledge(
     role: str, *, topology: TopologyPool, state: EpistemicState,
     can_view: Callable[[str], bool],
@@ -31,6 +38,7 @@ def project_knowledge(
     evaluations: Mapping[tuple[str, str], dict] | None = None,
     results: Mapping[str, TerminalAction] | None = None,
     targets: Iterable[str] = (),
+    incoming=None,
 ) -> dict:
     """Project the authorized current Case graph independently of request focus.
 
@@ -61,9 +69,9 @@ def project_knowledge(
     if verification and not visible.issuperset(targets):
         raise ContractViolation("REQUEST_TARGET_UNAVAILABLE")
 
-    incoming, evaluations_by_target = defaultdict(list), defaultdict(list)
-    for edge in state.relations:
-        incoming[_pin(edge.target)].append(edge)
+    evaluations_by_target = defaultdict(list)
+    if incoming is None:
+        incoming = incoming_relations(state)
     for (message, target), review in sorted((evaluations or {}).items()):
         if review["hypothesis"] == target:
             evaluations_by_target[target].append((message, review))

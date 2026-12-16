@@ -4,6 +4,7 @@ import json
 from collections import Counter
 
 from test_ca_a_structural_discovery import query, read, run_captures
+from test_runtime_evaluation import RECORD_SAMPLE
 from test_runtime_evaluation import CANDIDATE, CASE, GDA, HVA, WAIT, inconclusive
 from test_structural_assertions_k4 import SCOPING, interface, record_nodes
 
@@ -43,14 +44,17 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
             assert result["text"] == "sample-EXAMPLE\n" and result["reused"]
             assert not {"request", "physical_reads", "raw_delivery"} & result.keys()
             assert wire.count("sample-EXAMPLE") == 1 and "sample-OTHER" not in wire
-        if n in (5, 6):
+            return [RECORD_SAMPLE]
+        if n == 6:
+            return [("record_evidence", {"observation_id": "O2", "line_ranges": [[1, 1]]})]
+        if n in (7, 8):
             return [("save_diagnosis", {
-                "kind": "PARTIAL", "summary": f"Observed sample {n - 4}.",
-                "sources": [f"E{n - 4}"], "unresolved": ["Cause remains unknown."],
+                "kind": "PARTIAL", "summary": f"Observed sample {n - 6}.",
+                "sources": [f"E{n - 6}"], "unresolved": ["Cause remains unknown."],
             })]
-        if n == 7:
+        if n == 9:
             return [query()]
-        assert n == 8
+        assert n == 10
         ids = [r["result_ref"] for r in view["submitted_results"]]
         assert ids == ["R1", "R2"] and "diagnostic_coverage" not in view
         return [("finish", {"results": ids, "note": "Two partial findings."})]
@@ -63,7 +67,7 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
     assert [r.result_id for r in result.diagnosis_result.results] == ["R1", "R2"]
 
 
-async def test_message_focus_survives_followup_without_raw_receipts(tmp_path, monkeypatch):
+async def test_message_focus_survives_followup_with_scoped_receipts(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "focus.db")
     turns, wires = Counter(), []
 
@@ -76,19 +80,21 @@ async def test_message_focus_survives_followup_without_raw_receipts(tmp_path, mo
             if n == 1:
                 return [read("ip addr")]
             if n == 2:
-                return [record_nodes(["E1"], interface("N"))]
+                return [RECORD_SAMPLE]
             if n == 3:
+                return [record_nodes(["E1"], interface("N"))]
+            if n == 4:
                 return [query(node="N")]
-            assert n == 4
+            assert n == 5
             return [("inform", {"receiver": GDA, "note": "Inspect attachment."}),
                     ("handoff", {"receiver": GDA, "references": ["N"]}), WAIT]
         wire = json.dumps(wires[-1])
-        assert "private-stdout" not in wire
+        assert wire.count("private-stdout") == int(role == GDA)
         [node] = view["topology"]["nodes"]
         assert node["supports"][0]["sources"] == ["E1"]
         [locator] = view["evidence_index"]
         assert locator["version_ref"] == "E1" and locator["observation_id"] == "O1"
-        assert "E1" not in view["material_refs"]
+        assert ("E1" in view["material_refs"]) == (role == GDA)
         if role == HVA:
             assert view["cognition"]["nodes"][0]["communication_id"] == "H1"
             if n == 1:
@@ -112,7 +118,7 @@ async def test_message_focus_survives_followup_without_raw_receipts(tmp_path, mo
     assert turns[GDA] >= 4 and turns[HVA] == 2
     with store.transaction(write=False) as tx:
         for actor in (GDA, HVA):
-            assert "E1" not in material_delivered(tx, CASE, actor)
+            assert ("E1" in material_delivered(tx, CASE, actor)) == (actor == GDA)
 
 
 async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, monkeypatch):
@@ -120,7 +126,9 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
     wires, versions = [], []
 
     def respond(ctx):
-        n = len(wires)
+        if len(wires) == 2:
+            return [RECORD_SAMPLE]
+        n = len(wires) - int(len(wires) > 2) - int(len(wires) > 7)
         view = json.loads(wires[-1]["messages"][-1]["content"])["projection"]
         graph = view["cognition"]
         nodes = {row["communication_id"]: row for row in graph["nodes"]}
@@ -135,8 +143,8 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
             return [("request", {"receiver": HVA, "hypothesis": "H1"}), WAIT]
         if ctx["capability"] == HVA:
             assert ctx["inbound"] == ["Q1"]
-            assert "private-owner-output" not in json.dumps(wires[-1])
-            assert "E1" not in view["material_refs"]
+            assert json.dumps(wires[-1]).count("private-owner-output") == int(n > 4)
+            assert ("E1" in view["material_refs"]) == (n > 4)
             assert {"H1", "H2", "C1"} <= nodes.keys()
             assert nodes["H2"]["version_ref"] == versions[0]
             assert any(r["source"]["ref"] == "E1" for r in graph["relations"])
@@ -152,8 +160,10 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
                 ]
             if n == 5:
                 inspect, write, _ = ctx["projection"]["feedback"]
-                assert inspect["reason_code"] == "EVIDENCE_NOT_DELIVERED"
+                assert inspect["result"]["text"] == "private-owner-output"
                 assert "HYPOTHESIS_OUTSIDE_SCOPE" in str(write)
+                return [("record_evidence", {"observation_id": "O2", "line_ranges": [[1, 1]]})]
+            if n == 6 and "C2" not in nodes:
                 claim = {"statement": "Peer fact.", "sources": ["E2"]}
                 return [("record_claims", {"claims": [claim]})]
             assert n == 6 and "C2" in nodes
@@ -178,9 +188,9 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
     await run_captures(store, monkeypatch, respond, {"EXAMPLE": {
         "ip addr": "private-owner-output", "ip route": "private-verifier-output",
     }}, submitted=wires)
-    assert len(wires) == 10
+    assert len(wires) == 12
     with store.transaction(write=False) as tx:
-        assert "E1" not in material_delivered(tx, CASE, HVA)
+        assert "E1" in material_delivered(tx, CASE, HVA)
         assert "E2" not in material_delivered(tx, CASE, GDA)
 
 

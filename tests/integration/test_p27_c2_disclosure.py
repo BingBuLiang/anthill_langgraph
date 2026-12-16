@@ -40,7 +40,7 @@ async def test_report_ref_revalidated_for_its_actual_recipient(tmp_path, monkeyp
         assert cap == HVA
         if counts[cap] == 1:
             append_observation(store)
-            return [("read_observation", {"observation":"O1"})]
+            return [("record_evidence", {"observation_id":"O1", "line_ranges": [[1,1]]})]
         if counts[cap] == 2:
             return [("record_claims", {"claims": [{"name": "state", "statement": "Observed state.", "sources": [FACT]}]})]
         [pin] = ctx["projection"]["feedback"][0]["result"]["claims"]
@@ -104,7 +104,7 @@ async def test_plaintext_without_citations_does_not_bypass_recipient_policy(tmp_
 
 async def test_revoked_body_is_absent_from_history_and_explicit_recall(tmp_path, monkeypatch):
     from test_interaction_history_completion import historical_messages, recall
-    from test_runtime_evaluation import INSPECT, feedback_from_wire
+    from test_runtime_evaluation import RECORD_SAMPLE, feedback_from_wire
 
     store = SQLiteDomainStore(tmp_path / "recall.db")
     private = "The previously observed state is confidential."
@@ -119,7 +119,7 @@ async def test_revoked_body_is_absent_from_history_and_explicit_recall(tmp_path,
         if role == GDA:
             if n == 1:
                 append_observation(store)
-                return [INSPECT]
+                return [RECORD_SAMPLE]
             if n == 2:
                 return [("inform", {"receiver": HVA, "note": private, "references": [FACT]}), WAIT]
             return [WAIT]

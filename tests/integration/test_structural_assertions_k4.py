@@ -56,7 +56,7 @@ def archive_raw(
 
 
 def restore(ref):
-    return "read_observation", {"observation": ref}
+    return "record_evidence", {"observation_id": ref, "line_ranges": [[1, 1]]}
 
 
 def record_nodes(sources, *nodes, basis="observed", **extra):
@@ -99,7 +99,7 @@ async def test_per_item_admission_preserves_real_prefix_and_actual_sdk_span(
             return [restore(archive_raw(store))]
         if turns == 2:
             [read] = context["projection"]["feedback"]
-            pin = read["result"]["material_ref"]
+            pin = read["result"]["evidence_refs"][0]
             assert pin in context["projection"]["material_refs"]
             if forged:
                 return [record_nodes([pin], interface()), record_nodes(["span:forged"], interface("other"))]
@@ -146,7 +146,7 @@ async def test_structural_fault_rolls_back_same_action_not_an_earlier_native_act
             return [restore(archive_raw(store, text="Local interface eth0 and interface eth1.\n"))]
         if turns == 2:
             [read] = context["projection"]["feedback"]
-            pin = read["result"]["material_ref"]
+            pin = read["result"]["evidence_refs"][0]
             return [record_nodes([pin], interface()), record_nodes([pin], interface("EXAMPLE interface eth1"))]
         return [WAIT]
 
@@ -172,7 +172,7 @@ async def test_handoff_transfers_task_not_sender_capture_receipts(tmp_path, monk
             return [restore(archive_raw(store))]
         if actor == SCOPING and n == 2:
             [read] = context["projection"]["feedback"]
-            pin = read["result"]["material_ref"]
+            pin = read["result"]["evidence_refs"][0]
             return [("inform", {"receiver": GDA,
                                   "references": [pin]}), WAIT]
         if "handoff" in context:
@@ -207,7 +207,7 @@ async def test_invalidated_source_filters_whole_group_and_exact_delivery(tmp_pat
             observed.extend(archive_raw(store, sample=sample, text=sample) for sample in ("one", "two"))
             return [restore(key) for key in observed]
         if n == 2:
-            one, two = [row["result"]["material_ref"] for row in feedback]
+            one, two = [row["result"]["evidence_refs"][0] for row in feedback]
             return [
                 record_nodes([one, two], interface("N", properties={"exclusive": "withdrawn"})),
                 record_nodes([two], interface("N", properties={"retained": None}), basis="inferred"),

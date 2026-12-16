@@ -20,7 +20,7 @@ from anthill.evidence.observations import (
     RawOutputRef,
     VersionAnchor,
 )
-from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
+from anthill.evidence.raw_outputs import MAX_CAPTURE_BYTES
 
 
 class EvidenceOrigin(StrEnum):
@@ -60,7 +60,7 @@ class EvidenceSpan(StrictModel):
             or not capture_matches_request(source)
             or raw not in source.raw_output_refs
             or raw.stream != "stdout"
-            or not 0 < len(data) <= MAX_WINDOW_BYTES
+            or not 0 < len(data) <= MAX_CAPTURE_BYTES
             or start < 0
             or start + len(data) > raw.captured_bytes
         ):
@@ -123,7 +123,7 @@ class EvidenceSpan(StrictModel):
     @model_validator(mode="after")
     def check_span(self) -> Self:
         # Each anchor represents one verifiable archive window.
-        if not 0 < self.end_byte - self.start_byte <= MAX_WINDOW_BYTES:
+        if not 0 < self.end_byte - self.start_byte <= MAX_CAPTURE_BYTES:
             raise ValueError("invalid evidence span byte range")
         if self.end_byte > self.captured_bytes or (self.truncated and self.capture_complete):
             raise ValueError("inconsistent evidence capture")
@@ -138,6 +138,9 @@ def register_span(
     if source is None or source.case_id != case_id or source.observation_id != observation_id:
         raise ContractViolation("EVIDENCE_SPAN_INVALID")
     end = start + len(data)
+    # Case observations are immutable. Coordinates locate a candidate, never prove
+    # equality. retain_span checks every field (version, provenance, coverage and
+    # digests) against the reconstructed candidate before it returns an existing ID.
     for span in tx.observation_spans(case_id, observation_id):
         if (span.stream, span.start_byte, span.end_byte) == (raw.stream, start, end):
             span_id = span.span_id

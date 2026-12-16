@@ -14,7 +14,7 @@ from anthill.host.budget import BudgetResource as Budget
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
-async def test_shared_budget_and_scoped_restore_hint(tmp_path, monkeypatch):
+async def test_shared_budget_and_direct_inspection(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "shared.db")
     wires = []
 
@@ -29,25 +29,23 @@ async def test_shared_budget_and_scoped_restore_hint(tmp_path, monkeypatch):
         if n == 1:
             return [read("ip addr")]
         if n == 2:
-            return [record_nodes(["E1"], interface("N"))]
+            return [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})]
         if n == 3:
-            return [("handoff", {"receiver": GDA, "references": ["N"]})]
+            return [record_nodes(["E1"], interface("N"))]
         if n == 4:
+            return [("handoff", {"receiver": GDA, "references": ["N"]})]
+        if n == 5:
             assert ctx["capability"] == GDA
             [row] = view["observation_summary"]
             assert row["command"] == "ip addr" and row["device"] == "EXAMPLE"
             assert row["raw_archive_status"] == "AVAILABLE" and row["collected_at"]
+            assert view["evidence_bodies"][0]["text"] == "N up\n"
             return [("inspect_evidence", {"ref": ref}) for ref in ("E1", "E999")]
-        if n == 5:
-            known, unknown = view["feedback"]
-            assert known["reason_code"] == unknown["reason_code"] == "EVIDENCE_NOT_DELIVERED"
-            assert "read_observation" in known["guidance"]
-            assert known["read"] == {"observation": "O1", "byte_range": [0, 5]}
-            assert "read" not in unknown and "O1" not in str(unknown)
-            assert "E1" not in view["material_refs"]
-            return [("read_observation", known["read"])]
         if n == 6:
-            assert view["feedback"][0]["result"]["text"] == "N up\n"
+            known, unknown = view["feedback"]
+            assert known["result"]["text"] == "N up\n"
+            assert unknown["outcome"] == "REJECTED" and "O1" not in str(unknown)
+            assert json.dumps(wires[-1]).count("N up") == 1
             return [("record_hypotheses", {"hypotheses": [{"mechanism": "A link may fail."}]})]
         if n == 7:
             return [("request", {"receiver": HVA, "hypothesis": "H1"}), WAIT]
@@ -55,9 +53,8 @@ async def test_shared_budget_and_scoped_restore_hint(tmp_path, monkeypatch):
             assert ctx["capability"] == HVA and not view["observation_summary"]
             return [("inspect_evidence", {"ref": "E1"})]
         if n == 9:
-            [denied] = view["feedback"]
-            assert denied["reason_code"] == "EVIDENCE_NOT_DELIVERED"
-            assert "read" not in denied and "O1" not in str(denied)
+            [inspection] = view["feedback"]
+            assert inspection["result"]["text"] == "N up\n"
             return [inconclusive(ctx["inbound"][0], "Insufficient data."), WAIT]
         assert n == 10 and ctx["capability"] == GDA
         assert ctx["events"][0]["message"]["primitive"] == "REPORT"
@@ -91,6 +88,13 @@ async def test_q1_handoff_select_by_command_and_diagnose(tmp_path, monkeypatch):
     def respond(ctx):
         n = len(wires)
         assert ctx["remaining_budget"]["LLM_CALL"] == 31 - n
+        # Replay the old topology actions after explicit selections in original O order.
+        if n in (4, 15):
+            chosen = range(1, 4) if n == 4 else range(4, 15)
+            return [("record_evidence", {"observation_id": f"O{i}", "line_ranges": [[
+                1, len(captures[rows[i-1]["device"]][rows[i-1]["request"]["command"]].splitlines())
+            ]]}) for i in chosen]
+        n -= int(n > 4) + int(n > 15)
         if n <= 21:
             if n == 20:
                 assert ctx["handoff"]["reason_code"] == "SCOPING_STALLED"
@@ -104,30 +108,28 @@ async def test_q1_handoff_select_by_command_and_diagnose(tmp_path, monkeypatch):
                      for r in view["observation_summary"]}
             assert index == {r["observation_id"]: (r["device"], r["request"]["command"])
                              for r in rows}
-            failure = view["feedback"][1]
-            assert failure["reason_code"] == "EVIDENCE_NOT_DELIVERED"
-            assert failure["read"]["observation"] == "O1"
-            return [("read_observation", failure["read"])]
-        if n == 23:
-            assert "Vlanif120" in view["feedback"][0]["result"]["text"]
+            assert "Vlanif120" in view["feedback"][1]["result"]["text"]
+            assert "E1" in view["material_refs"]
             return [
                 ("record_claims", {"claims": [{"name": "role", "statement": "Local Master."}],
                                    "relations": [{"source": "E1", "target": "local:role",
                                                   "relation": "GROUNDS"}]}),
-                ("record_hypotheses", {"hypotheses": [{"mechanism": "Advertisements may be lost."}]}),
+                ("record_hypotheses", {"hypotheses": [{"mechanism": "Advertisements may be lost.", "sources": ["E1"]}]}),
             ]
-        if n == 24:
+        if n == 23:
             assert all(e["outcome"] == "EXECUTED" for e in view["feedback"])
             return [("request", {"receiver": HVA, "hypothesis": "H1"}), WAIT]
-        if n == 25:
+        if n == 24:
             assert ctx["capability"] == HVA
+            assert [b["material_ref"] for b in view["evidence_bodies"]] == ["E1"]
+            assert "Vlanif120" in view["evidence_bodies"][0]["text"]
             return [inconclusive(ctx["inbound"][0], "Peer reception is unknown."), WAIT]
-        if n == 26:
+        if n == 25:
             assert ctx["events"][0]["message"]["primitive"] == "REPORT"
             assert "E1" in view["material_refs"]
             return [("save_diagnosis", {"kind": "PARTIAL", "summary": "Local Master.",
                                         "sources": ["E1"], "unresolved": ["Peer reception."]})]
-        assert n == 27
+        assert n == 26
         return [("finish", {"results": ["R1"]})]
 
     result, _, reads = await run_captures(
@@ -135,7 +137,7 @@ async def test_q1_handoff_select_by_command_and_diagnose(tmp_path, monkeypatch):
         question=json.loads((root / "public_question.json").read_text())["question"],
         quotas={Budget.LLM_CALL: 30, Budget.NETWORK_READ: 30},
     )
-    assert len(reads) == len(rows) and len(wires) == 27
+    assert len(reads) == len(rows) and len(wires) == 28
     assert result.diagnosis_result.results[0].result_id == "R1"
 
 
@@ -153,11 +155,18 @@ async def test_cli_and_restored_windows_share_capture_metadata(tmp_path, monkeyp
             return [read(command) for command in captures]
         if len(wires) == 2:
             return [("read_observation", {"observation": "O2", "byte_range": [9000, 9012]})]
-        assert ctx["projection"]["feedback"][0]["result"]["text"] == log[9000:9012]
+        if len(wires) == 3:
+            result = ctx["projection"]["feedback"][0]["result"]
+            assert result["text"] == log[9000:9012] and result["lines_read"] == [1501, 1502]
+            with store.transaction(write=False) as tx:
+                assert not tx.spans(CASE)
+            return [("record_evidence", {"observation_id": oid, "line_ranges": [lines]})
+                    for oid, lines in [("O1", [1, 1]), ("O2", [1, 2]), ("O3", [1, 2]),
+                                       ("O2", result["lines_read"])]]
         return [WAIT]
 
     await run_captures(store, monkeypatch, respond, {"EXAMPLE": captures},
-                       submitted=wires, quotas={Budget.LLM_CALL: 3, Budget.NETWORK_READ: 3})
+                       submitted=wires, quotas={Budget.LLM_CALL: 4, Budget.NETWORK_READ: 3})
     with store.transaction(write=False) as tx:
         state, first, config, later = reversed(tx.spans(CASE, limit=-1))
         assert state.origin == "OBSERVED_STATE" and state.coverage.completeness == "UNKNOWN"

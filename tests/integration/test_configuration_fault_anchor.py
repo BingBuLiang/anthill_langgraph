@@ -94,10 +94,8 @@ async def runtime_anchor(
     spans = []
 
     def request_window(bounds=None):
-        arguments = {"observation": OBS}
-        if bounds is not None:
-            arguments["byte_range"] = bounds
-        return "read_observation", arguments
+        first, last = bounds or [1, len(data.splitlines())]
+        return "record_evidence", {"observation_id": OBS, "line_ranges": [[first, last]]}
 
     def respond(ctx):
         for event in ctx["events"]:
@@ -110,12 +108,12 @@ async def runtime_anchor(
         if capability == runtime.HVA:
             if n == 1:
                 if claim_coverage == "split":
-                    return [request_window([10, len(data)])]
+                    return [request_window([2, len(data.splitlines())])]
                 if claim_coverage == "original":
-                    return [request_window([0, 10]), request_window([10, len(data)])]
+                    return [request_window([1, 1]), request_window([2, len(data.splitlines())])]
                 return [request_window()]
             if n == 2:
-                refs["claim_spans"] = [row["result"]["material_ref"] for row in feedback]
+                refs["claim_spans"] = [row["result"]["evidence_refs"][0] for row in feedback]
                 return [("record_claims", {"claims": [{
                     "name": "omission",
                     "statement": "The observed configuration supports the stated missing property.",
@@ -163,7 +161,7 @@ async def runtime_anchor(
         if n == 2:
             assert all(e["outcome"] == "EXECUTED" for e in feedback), feedback
             refs["hypothesis"] = feedback[0]["result"]["hypotheses"][0]
-            spans.extend(row["result"]["material_ref"] for row in feedback[1:])
+            spans.extend(row["result"]["evidence_refs"][0] for row in feedback[1:])
             return [
                 (
                     "request",
@@ -245,13 +243,13 @@ async def runtime_anchor(
     "data,alter,command,complete,windows,error",
     [
         (CONFIG, {}, "show running-config", True, None, None),
-        (CONFIG, {}, "show running-config", True, [[0, 10], [10, len(CONFIG)]], None),
+        (CONFIG, {}, "show running-config", True, [[1, 1], [2, 5]], None),
         (
             CONFIG,
             {},
             "show running-config",
             True,
-            [[0, 10]],
+            [[1, 1]],
             "FAULT_LOCATION_SCOPE_INCOMPLETE",
         ),
         (
@@ -259,7 +257,7 @@ async def runtime_anchor(
             {},
             "show running-config",
             True,
-            [[0, 10], [11, len(CONFIG)]],
+            [[1, 1], [3, 5]],
             "FAULT_LOCATION_SCOPE_INCOMPLETE",
         ),
         (
@@ -458,7 +456,7 @@ async def test_positive_location_keeps_agent_object_and_exact_span_not_host_gram
     result, [outcome], spans = await runtime_anchor(
         store, monkeypatch,
         data=b"\tdescription label\ninterface EXAMPLE1\n description label\nend",
-        windows=[[0, len(b"\tdescription label\n")]],
+        windows=[[1, 1]],
         alter={"fault_kind": "INCORRECT", "object": "不正确的链路说明"},
     )
     assert outcome["outcome"] == "ACCEPTED"
@@ -477,12 +475,12 @@ async def test_claim_location_uses_original_reader_without_grafting_cross_reader
     store = SQLiteDomainStore(tmp_path / "claim-location.db")
     result, [outcome], spans = await runtime_anchor(
         store, monkeypatch, claim_coverage="split" if split else "original",
-        windows=[[0, 10]] if split else [],
+        windows=[[1, 1]] if split else [],
         alter={"object": "上游链路欠缺配置属性"},
     )
     with store.transaction(write=False) as tx:
         gda_pins = material_delivered(tx, runtime.CASE, runtime.GDA)
-        assert not set(spans).intersection(gda_pins)
+        assert set(spans) <= gda_pins  # Exact frozen REPORT sources were delivered.
     if split:
         assert outcome["reason_code"] == "FAULT_LOCATION_SCOPE_INCOMPLETE"
         assert result.diagnosis_result is None
@@ -496,7 +494,7 @@ async def test_claim_location_uses_original_reader_without_grafting_cross_reader
         index = next(slot for slot in saved.results[0].basis_bindings if slot.reference == claim)
         assert set(index.source_refs) == set(spans)
         assert all(saved.source_bindings[span].citation_receipt_ids for span in spans)
-        assert not any(pin.startswith("E") for pin in gda_pins)
+        assert {pin for pin in gda_pins if pin.startswith("E")} == set(spans)
 
 
 async def test_two_locations_freeze_one_shared_source(tmp_path, monkeypatch):

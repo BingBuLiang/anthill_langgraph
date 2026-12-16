@@ -10,15 +10,15 @@ async def test_exact_anchor_reused_across_restart(tmp_path):
     store = SQLiteDomainStore(path)
     record, call, context, actor, hooks = archive_case(store)
     row = record("O1", b"first\nsecond\nthird\n")
-    first = (await call(observation="O1", lines=[2, 2]))["result"]
-    assert first["text"] == "second\n"
-    assert first["material_ref"] == "E1"
+    first = (await call("record_evidence", observation_id="O1", line_ranges=[[2, 2]]))["result"]
+    assert context()["projection"]["evidence_bodies"][0]["text"] == "second\n"
+    assert first["evidence_refs"][0] == "E1"
     with SQLiteDomainStore(path).transaction(write=False) as tx:
         assert tx.observation(row.case_id, "O1") == row
         assert tx.span(row.case_id, "E1").start_byte == 6
         assert hooks["resolve"](tx, row.case_id, actor, "E1") is None
-    same = (await call(presented=context(), observation="O1", byte_range=[6, 13]))["result"]
-    assert same["material_ref"] == "E1"
+    same = (await call("record_evidence", presented=context(), observation_id="O1", line_ranges=[[2, 2]]))["result"]
+    assert same["evidence_refs"][0] == "E1"
     with store.transaction(write=False) as tx:
         assert len(tx.spans(row.case_id)) == 1
         assert hooks["resolve"](tx, row.case_id, actor, "E1") == "E1"
@@ -42,13 +42,15 @@ async def test_historical_inspection_is_not_a_current_grant(tmp_path):
     store = SQLiteDomainStore(tmp_path / "history.db")
     record, call, context, actor, hooks = archive_case(store)
     row = record(data=b"old config")
-    await call()
-    assert (await call("inspect_evidence", ref="E1"))["outcome"] == "REJECTED"
+    await call("record_evidence", observation_id="O1", line_ranges=[[1, 1]])
+    await call("query_topology")
     # A locator-only wire still cannot turn an unconfirmed read into a grant.
     with store.transaction(write=False) as tx:
         folded = fold_for_capacity(tx, row.case_id, actor, context(), hooks["project"])
     assert "old config" not in str(folded)
-    assert (await call("inspect_evidence", ref="E1", presented=folded))["outcome"] == "REJECTED"
+    assert (await call("inspect_evidence", ref="E1", presented=folded))["result"]["text"] == "old config"
+    with store.transaction(write=False) as tx:
+        assert hooks["resolve"](tx, row.case_id, actor, "E1") is None
     await call(byte_range=[0, 10])
     result = await call("inspect_evidence", presented=context(), ref="E1")
     assert result["result"]["status"] == "CURRENT"
@@ -162,3 +164,49 @@ def test_unclassified_truncated_and_ineligible_sources(tmp_path):
             with pytest.raises(ContractViolation, match="EVIDENCE_SPAN_INVALID"):
                 register_span(tx, case, oid, raw, 0, b"partial")
         assert tx.spans(case) == (part,)
+
+
+async def test_global_lines_and_explicit_large_selection(tmp_path):
+    store = SQLiteDomainStore(tmp_path / "lines.db")
+    record, call, context, *_ = archive_case(store)
+    middle = "接口\r\n" + "x" * 9000 + "\n"
+    row = record("O1", ("头\n" + middle + "tail").encode())
+    await call(lines=[2, 2])
+    with store.transaction(write=False) as tx:
+        assert not tx.spans(row.case_id)
+    for bad in ([0, 1], [4, 3], [4, 5], [True, 2]):
+        result = await call("record_evidence", observation_id="O1", line_ranges=[bad])
+        assert result["outcome"] == "REJECTED"
+    result = await call("record_evidence", observation_id="O1", line_ranges=[[2, 3]])
+    assert context()["projection"]["evidence_bodies"][0]["text"] == middle
+    assert context()["projection"]["evidence_bodies"][0]["byte_range"] == [4, 4 + len(middle.encode())]
+    restored = await call("inspect_evidence", ref="E1")
+    assert restored["result"]["text"] == middle
+    with store.transaction(write=False) as tx:
+        assert len(tx.spans(row.case_id)) == 1
+        assert not any(e["kind"] == "cognition_committed" for e in tx.diagnosis_events(row.case_id))
+
+
+async def test_exact_identity_across_sources_search_and_failed_batch(tmp_path):
+    from anthill.host.budget import BudgetResource
+
+    store = SQLiteDomainStore(tmp_path / "identity.db")
+    record, call, context, *_ = archive_case(store, quotas={BudgetResource.MODEL_RAW_BYTES: 8})
+    first = record("O1", b"x\nx\ny\n", truncated=True)
+    record("O2", b"x\nx\ny\n")
+    selection = {"line_ranges": [[1, 1], [2, 2], [1, 1]]}
+    result = await call("record_evidence", observation_id="O1", **selection)
+    assert result["result"]["evidence_refs"] == ["E1", "E2"]
+    assert all(r["truncated"] and r["coverage"] == "PARTIAL"
+               for r in context()["projection"]["evidence_index"])
+    other = await call("record_evidence", observation_id="O2", **selection)
+    assert other["result"]["evidence_refs"] == ["E3", "E4"]
+    repeated = await call("record_evidence", observation_id="O1", **selection)
+    assert repeated["result"] == result["result"]
+    denied = await call("record_evidence", observation_id="O2", line_ranges=[[3, 3], [1, 3]])
+    assert denied["reason_code"] == "BUDGET_EXHAUSTED"
+    matches = await call("search_evidence", observation_id="O2", device="CE")
+    assert [m["ref"] for m in matches["result"]["matches"]] == ["E3", "E4"]
+    with store.transaction(write=False) as tx:
+        assert len(tx.spans(first.case_id)) == 4
+        assert len({s.slice_digest for s in tx.spans(first.case_id)}) == 1

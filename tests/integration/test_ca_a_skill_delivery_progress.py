@@ -57,6 +57,11 @@ async def test_scoping_skill_information_is_available_without_forcing_an_action(
         if kind == "repeated" and turns == 3:
             [second] = feedback_from_wire(context, submitted[-1])
             assert second["result"]["status"] == "ALREADY_VISIBLE"
+            assert "content" not in second["result"]
+            [visible] = context["projection"]["loaded_skills"]
+            assert visible["skill_id"] == SKILL
+            assert sum('"content_digest"' in m["content"] and '"content":' in m["content"]
+                       for m in submitted[-1]["messages"] if m["role"] == "tool") == 1
         return [WAIT]
 
     result, _ = await diagnose(
@@ -75,7 +80,7 @@ async def test_scoping_skill_information_is_available_without_forcing_an_action(
             for event in tx.diagnosis_events(CASE)
             if event.get("name") == "load_skill" and event["result"]["status"] == "LOADED"
         ]
-        assert len(loaded) == {"catalog": 0, "load": 1, "repeated": 2}[kind]
+        assert len(loaded) == {"catalog": 0, "load": 1, "repeated": 1}[kind]
 
 
 async def test_thirteen_resources_and_large_section_on_wire(tmp_path, monkeypatch):
@@ -219,3 +224,39 @@ async def test_vendor_match_uses_authorized_metadata_and_checks_version(
         assert value["status"] == "LOADED" and value["content"]
         assert value["version_verified"] == (version == "8.4")
         assert value["skill_version"] == "1.2.0" and value["reference_version"] == "1.1.0"
+
+
+async def test_skill_load_recovers_when_original_body_cannot_be_projected(tmp_path, monkeypatch):
+    from anthill.context import history
+
+    original = history._project_skill_result
+    hidden = set()
+
+    def withhold_first(result, call, visible, turn, ordinal):
+        if not hidden:
+            hidden.add(turn)
+        if turn in hidden:
+            return {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
+        return original(result, call, visible, turn, ordinal)
+
+    monkeypatch.setattr(history, "_project_skill_result", withhold_first)
+    submitted = []
+    store = SQLiteDomainStore(tmp_path / "restore.db")
+    load = ("load_skill", {"skill_id": SKILL})
+
+    def respond(ctx):
+        view = ctx["projection"]
+        if len(submitted) == 1:
+            return [load]
+        if len(submitted) == 2:
+            assert not view.get("loaded_skills")
+            assert view["feedback"][0]["result"]["status"] == "HISTORICAL_SOURCE_UNAVAILABLE"
+            return [load]
+        if len(submitted) == 3:
+            result = view["feedback"][0]["result"]
+            assert result["status"] == "LOADED" and result["content"]
+            assert view["loaded_skills"][0]["skill_id"] == SKILL
+        return [WAIT]
+
+    await diagnose(store, monkeypatch, respond, submitted=submitted, environment=AdvisoryEnvironment())
+    assert len(submitted) >= 3

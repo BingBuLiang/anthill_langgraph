@@ -24,7 +24,7 @@ def sdk_menu(wire, ctx):
     menu = {fn["name"]: fn["parameters"] for fn in functions}
     assert len(menu) == len(functions)
     assert not menu.keys() & {
-        "cancel", "read_network", "restore_evidence", "search_evidence", "recall",
+        "cancel", "read_network", "restore_evidence", "recall",
         "assert_structure", "propose_result",
     }
     for fn in functions:
@@ -42,7 +42,7 @@ def sdk_menu(wire, ctx):
     assert ("record_claims" in menu) == (role in {GDA, HVA})
     assert {"request", "wait", "inform",
             "query_topology", "load_skill", "inspect_evidence", "read_observation",
-            "search_observations", "recall_context"} <= menu.keys()
+            "search_observations", "search_evidence", "record_evidence", "recall_context"} <= menu.keys()
     assert not menu["wait"]["properties"]
     assert ("report" in menu) == bool(ctx["inbound"])
     assert ("cancel_request" in menu) == bool(ctx["outbound"])
@@ -207,3 +207,42 @@ async def test_hva_read_association_never_decides_truth_and_only_the_caller_canc
         assert {str(row["request_id"]) for row in closures} == set(requests)
         assert all(row["outcome"] == "CANCELLED" and row["reason"] == reason for row in closures)
         assert not tx.relations(CASE)
+
+
+async def test_evidence_writers_cannot_invoke_scoping_topology_writes(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "topology-permissions.db")
+    submitted, turns = [], Counter()
+    writes = {"record_topology", "correct_topology"}
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        menu = sdk_menu(submitted[-1], ctx)
+        assert not writes.intersection(menu)
+        if turns[role] == 1:
+            return [
+                ("record_topology", {"nodes": [{"id": "boundary", "type": "unknown"}],
+                                     "basis": "unresolved", "sources": ["task:question"],
+                                     "note": "Unknown boundary."}),
+                ("correct_topology", {}),
+            ]
+        if turns[role] == 2:
+            rejected = ctx["projection"]["feedback"]
+            assert {row["name"] for row in rejected} == writes
+            for row in rejected:
+                assert row["outcome"] == "REJECTED"
+                assert row["detail"][0]["field_path"] == "function.name"
+            if role == HVA:
+                return [inconclusive(ctx["inbound"][0], "No independent evidence."), WAIT]
+            return [CANDIDATE]
+        if role == GDA and turns[role] == 3:
+            return [("request", {"receiver": HVA, "hypothesis": "H1"}), WAIT]
+        return [WAIT]
+
+    await run_captures(store, monkeypatch, respond, CAPTURES, submitted=submitted)
+    assert turns[GDA] >= 3 and turns[HVA] >= 2
+    with store.transaction(write=False) as tx:
+        topology = tx.topology(CASE)
+        assert not topology.nodes and not topology.edges
+        assert not any("_topology_transition" in e.get("result", {})
+                       for e in tx.diagnosis_events(CASE) if e["kind"] == "action")

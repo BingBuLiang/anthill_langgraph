@@ -22,7 +22,7 @@ GDA = "diagnosis.general"
 HVA = "diagnosis.verifier"
 FACT = "E1"
 WAIT = ("wait", {})
-INSPECT = ("read_observation", {"observation": "O1"})
+RECORD_SAMPLE = ("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})
 
 
 class OfflineEnvironment:
@@ -279,7 +279,7 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                             "fault_targets": ["EXAMPLE"],
                         }
                     )
-                return [("record_hypotheses", {"hypotheses": hypotheses}), INSPECT]
+                return [("record_hypotheses", {"hypotheses": hypotheses}), RECORD_SAMPLE]
             if n == 2:
                 assert feedback[0]["outcome"] == feedback[1]["outcome"] == "EXECUTED", feedback
                 targets.extend(feedback[0]["result"]["hypotheses"])
@@ -397,9 +397,9 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
             if scenario == "missing":
                 return [
                     ("report", {"request_id": ctx["inbound"][0], "reason": "Assessment omitted."}),
-                    INSPECT,
+                    RECORD_SAMPLE,
                 ]
-            return [INSPECT]
+            return [RECORD_SAMPLE]
         if n == 2:
             if scenario == "missing":
                 assert feedback[0]["reason_code"] == "COVERAGE_REQUIRED"
@@ -485,7 +485,7 @@ async def test_two_claims_bind_one_confirmed_span_after_replay(tmp_path, monkeyp
         turns += 1
         if turns == 1:
             append_observation(store)
-            return [INSPECT]
+            return [RECORD_SAMPLE]
         if turns == 2:
             return [("record_claims", {"claims": [
                 {"name":"a","statement":"The sample shows closed state.","sources":["E1"]},

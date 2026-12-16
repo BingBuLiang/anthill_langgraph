@@ -20,7 +20,7 @@ def test_independent_hva_menu_reuses_four_primitive_shapes_without_identity_fiel
         row["function"]["name"]: row["function"]["parameters"] for row in action_tools()
     }
     assert {"request", "report", "inform", "handoff"} <= tools.keys()
-    assert set(tools["request"]["properties"]) == {"receiver", "hypothesis", "instruction", "targets"}
+    assert set(tools["request"]["properties"]) == {"receiver", "hypothesis", "instruction", "targets", "references"}
     assert set(tools["report"]["properties"]) == {"request_id", "reason", "coverage", "verdict", "references"}
     assert set(tools["report"]["required"]) == {"request_id"}
     assert tools["request"]["additionalProperties"] is False

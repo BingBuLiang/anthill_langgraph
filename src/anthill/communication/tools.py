@@ -85,7 +85,13 @@ def _request(tx, case_id, actor, target, args, resolve):
         resolve,
         kind="topology" if target in {VERIFIER, SCOPING} else None,
     )
+    references = args.get("references", ())
+    if any(not ref.startswith("E") or not ref[1:].isdigit() for ref in references):
+        raise ContractViolation("REFERENCE_DENIED")
     return {
+        **({"references": list(dict.fromkeys(message_pins(
+            tx, case_id, actor, references, resolve
+        )))} if references else {}),
         "hypothesis": hypothesis,
         "targets": list(dict.fromkeys(targets)),
         "instruction": args.get("instruction"),
@@ -126,6 +132,7 @@ def _reuse(tx, case_id, actor, target, payload, relations):
         if (
             prior.get("hypothesis") == payload["hypothesis"]
             and prior.get("instruction") == payload["instruction"]
+            and set(prior.get("references", ())) == set(payload.get("references", ()))
             and set(prior["targets"]) == set(payload["targets"])
         ):
             confirmed = rid in dict(delivered_messages(tx, case_id, target))

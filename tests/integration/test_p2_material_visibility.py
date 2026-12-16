@@ -65,7 +65,7 @@ async def test_archive_locator_differs_from_authorized_restored_material(
             if allow_raw:
                 assert first["raw_delivery"] == "ATTACHED"
                 pin = first["material_ref"]
-                assert pin.startswith("E") and pin in ctx["projection"]["material_refs"]
+                assert pin.startswith("window:") and pin in ctx["projection"]["material_refs"]
                 refs.append(pin)
             else:
                 assert "material_ref" not in first
@@ -108,8 +108,8 @@ async def test_archive_locator_differs_from_authorized_restored_material(
     assert len(calls) >= (5 if allow_raw else 3) and replay.reads == 1 and bool(refs) == allow_raw
     actor = wires[0]["instance_handle"]
     with store.transaction(write=False) as tx:
-        assert {ref for ref in material_delivered(tx, CASE, actor) if ref.startswith("E")} == set(refs)
-        assert [span.span_id for span in tx.spans(CASE)] == refs
+        assert {ref for ref in material_delivered(tx, CASE, actor) if ref.startswith("window:")} == set(refs)
+        assert not tx.spans(CASE)
         ledger = tx.budget(CASE)[1]
         assert ledger.used[BudgetResource.NETWORK_READ] == 1 and not ledger.reservations
         size = len((MARKER + "\n").encode()) if allow_raw else 0
@@ -166,6 +166,10 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
             assert repeated["material_ref"] == pins[0] and json.dumps(calls[-1]).count(MARKER) == 1
             past = json.loads(calls[-1]["messages"][2]["content"])["result"]
             assert past["text"] == MARKER + "\n"
+            return [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})]
+        n -= 1
+        if n == 3:
+            pins[0] = feedback[0]["result"]["evidence_refs"][0]
             return [("record_claims", {"claims": [{
                 "name": "c", "statement": "Report available.", "sources": pins,
             }]})]
@@ -328,7 +332,9 @@ async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path
                 return [READ]
             if "handoff" in ctx:
                 return [("handoff", {"receiver": GDA, "references": []})]
-            source.update(feedback[0]["result"])
+            if n == 2:
+                return [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})]
+            source["material_ref"] = feedback[0]["result"]["evidence_refs"][0]
             return [("inform", {
                 "receiver": GDA,
                 "references": [source["material_ref"]],
@@ -351,7 +357,7 @@ async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path
             with store.transaction(write=False) as tx:
                 assert not any(e["kind"] == "result_proposed" for e in tx.diagnosis_events(CASE))
                 assert source["material_ref"] not in material_delivered(tx, CASE, GDA)
-            return [("read_observation", {"observation": source["observation_id"]})]
+            return [("inspect_evidence", {"ref": source["material_ref"]})]
         if n == 4:
             assert MARKER in json.dumps(calls[-1])
             return [draft()]

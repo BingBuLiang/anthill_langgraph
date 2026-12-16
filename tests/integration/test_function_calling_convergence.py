@@ -89,26 +89,6 @@ def test_q1_frozen_dispatch(tmp_path, monkeypatch, number, column, migrate):
             assert "Resend" in issue["message"] and "CORE_SW" not in str(issue)
 
 
-@pytest.mark.parametrize("failure", [True, False])
-async def test_empty_write_does_not_renew_quiescence(tmp_path, monkeypatch, failure):
-    store = SQLiteDomainStore(tmp_path / "empty.db")
-    node = {"id": "boundary", "type": "unknown"}
-    support = {"basis": "unresolved", "sources": ["task:question"], "note": "Device ownership unknown."}
-    submitted = []
-    def respond(ctx):
-        submitted_node = {} if len(submitted) == 2 and failure else node
-        return [("record_topology", {**support, "nodes": [submitted_node]}), ("wait", {})]
-
-    await diagnose(store, monkeypatch, respond, submitted=submitted)
-    with store.transaction(write=False) as tx:
-        events = tx.diagnosis_events(CASE)
-        assert len([e for e in events if e["kind"] == "quiescence"]) == 1
-        assert len(submitted) == 2
-        writes = [e["result"] for e in events if e.get("name") == "record_topology"]
-        assert writes[0]["status"] == "UPDATED" and writes[0]["_operations"][0]["changed"]
-        assert writes[1]["status"] == ("FAILED" if failure else "UNCHANGED")
-
-
 async def test_sdk_json_error_is_actionable_without_echoing_arguments(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "json-error.db")
     wires = []

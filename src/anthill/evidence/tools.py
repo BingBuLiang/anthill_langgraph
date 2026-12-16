@@ -12,11 +12,18 @@ from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.anchors import capture_for, verify_slice
 from anthill.evidence.coverage import range_gaps
+from anthill.evidence.pool import register_span
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 from anthill.evidence.read_reuse import observation_fresh
 from anthill.evidence.search import prepare_search
 from anthill.evidence.sources import delivered_archive_ranges
-from anthill.evidence.windows import cached_window, new_bytes, public_window, retain_window
+from anthill.evidence.windows import (
+    cached_window,
+    metered_ranges,
+    new_bytes,
+    public_window,
+    retain_window,
+)
 from anthill.host.budget import BudgetResource, charge, reserve_tool, settle_tool
 from anthill.host.history import delivery_receipt, raw_span_visible
 from anthill.host.policy import authorized_stdout
@@ -28,7 +35,7 @@ Offset = Annotated[int, Field(strict=True, ge=0)]
 class SearchObservations(StrictModel):
     """Locate literal text in archived stdout. Each page covers at most one observation. Follow
     next_cursor for more. Empty matches apply only to this page. Use read_observation
-    for citations."""
+    for context and record_evidence to select citable lines."""
 
     observations: tuple[ObservationId, ...] = Field(
         min_length=1,
@@ -68,7 +75,8 @@ Line = Annotated[int, Field(strict=True, ge=1)]
 
 class ReadObservation(StrictModel):
     """Read archived stdout by observation. Omit ranges for unseen text, then folded text. Follow
-    continuation for truncated text. ALREADY_VISIBLE returns no new text. Reuse the delivered material_ref or specify a range to restore it."""
+    continuation for truncated text. ALREADY_VISIBLE returns no new text. Use record_evidence
+    with global line numbers to cite a selection."""
 
     model_config = {
         "json_schema_extra": {
@@ -130,70 +138,142 @@ class ReadObservation(StrictModel):
         return self
 
 
-class InspectEvidenceAction(StrictModel):
-    """Look up a delivered E reference. Returns its exact observation range. For a historical
-    version, restores the original text for audit only. Never grants current citation rights."""
+class RecordEvidence(StrictModel):
+    """Select shared evidence and release this agent's prior visible windows of this observation.
+    Use global line numbers. [] releases without selecting or proving absence. Restore with
+    read_observation. Use returned E IDs for citations after delivery."""
 
-    ref: Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")] = Field(
-        description="An evidence ID previously delivered to you (e.g. E1). Use read_observation for O IDs.",
+    observation_id: ObservationId = Field(description="Authorized observation ID, e.g. O7.")
+    line_ranges: list[tuple[Line, Line]] = Field(
+        description="Inclusive [first, last] pairs in the full observation, starting at 1."
     )
 
 
-def inspect(tx, case_id, actor, args: InspectEvidenceAction, *, material, allow_text):
-    """Restore only the actor's own previously confirmed range under current read rights."""
-    span = tx.span(case_id, args.ref)
-    if not allow_text or not span or not delivery_receipt(tx, case_id, actor, args.ref):
-        raise PermissionDenied("EVIDENCE_NOT_DELIVERED")
-    source = tx.observation(case_id, span.observation_id)
-    if not authorized_stdout(tx.get(case_id), source):
-        raise PermissionDenied("EVIDENCE_UNAVAILABLE")
-    raw = capture_for(source, span)
+class SearchEvidence(StrictModel):
+    """Find authorized shared E IDs in this case. Filters are exact and optional.
+    Use next_after as after with identical filters. Read a result with inspect_evidence."""
+
+    observation_id: ObservationId | None = Field(None, description="Exact source observation ID.")
+    device: str | None = Field(None, description="Exact device name.")
+    command: str | None = Field(None, description="Exact source command.")
+    after: Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")] | None = Field(
+        None, description="Use next_after from the previous page with the same filters."
+    )
+
+
+def search_evidence(tx, case_id, actor, args: SearchEvidence, *, material):
     charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
-    result = {
-        "evidence_id": args.ref,
-        "observation_id": span.observation_id,
-        "stream": span.stream,
-        "byte_range": [span.start_byte, span.end_byte],
-    }
-    if material(tx, case_id, args.ref):
-        return {
-            **result,
-            "status": "CURRENT",
-            "read": {
-                "observation": span.observation_id,
-                "byte_range": result["byte_range"],
-            },
-        }
-    if source.matches_epochs(current_epochs(tx, case_id)) and observation_fresh(
-        source, datetime.now(UTC)
-    ):
+    rows = tx.spans(case_id, limit=-1, device=args.device, command=args.command)
+    matches = []
+    for span in reversed(rows):
+        if args.after and int(span.span_id[1:]) <= int(args.after[1:]):
+            continue
+        if args.observation_id and args.observation_id != span.observation_id:
+            continue
+        if material(tx, case_id, span.span_id) != span.span_id:
+            continue
+        if len(matches) == 12:
+            return {"matches": matches, "next_after": matches[-1]["ref"]}
+        matches.append({
+            "ref": span.span_id, "observation_id": span.observation_id,
+            "device": span.device, "command": span.command,
+            "byte_range": [span.start_byte, span.end_byte],
+            "coverage": span.coverage.completeness.value,
+        })
+    return {"matches": matches, "next_after": None}
+
+
+class InspectEvidenceAction(StrictModel):
+    """Read the original text of an authorized E ID, including shared evidence not yet read."""
+
+    ref: Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")] = Field(description="Evidence ID, e.g. E7.")
+
+
+def _line_bounds(data, selections):
+    """Resolve all inclusive LF line pairs before any write. Preserve CRLF and final bytes."""
+    if not selections:
+        return []
+    starts = [0]
+    while (pos := data.find(b"\n", starts[-1])) >= 0:
+        starts.append(pos + 1)
+    if starts[-1] != len(data):
+        starts.append(len(data))
+    ranges = []
+    for first, last in dict.fromkeys(selections):
+        if not first <= last < len(starts):
+            raise ContractViolation("EVIDENCE_LINE_RANGE_INVALID")
+        start, end = starts[first - 1], starts[last]
+        try:
+            data[start:end].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ContractViolation("ARCHIVE_INVALID_UTF8_RANGE") from exc
+        ranges.append((start, end))
+    return ranges
+
+
+def inspect(tx, case_id, actor, args: InspectEvidenceAction | RecordEvidence, *,
+            material, allow_text, epochs=None):
+    """Select or restore exact bytes. Only subsequent wire confirmation grants citation."""
+    creating = isinstance(args, RecordEvidence)
+    span = None if creating else tx.span(case_id, args.ref)
+    if not allow_text or (not creating and (not span or span.span_id != args.ref)):
         raise PermissionDenied("EVIDENCE_UNAVAILABLE")
-    # Previously read bytes have no new model-raw charge. Archive verification is metered.
-    revision, budget = tx.budget(case_id)
-    key = f"historical:{uuid4().hex}"
-    cost = {BudgetResource.ARCHIVE_SCAN_BYTES: raw.captured_bytes}
-    budget.reserve(key, cost)
-    data = (
-        tx.raw_outputs(case_id)
-        .read_range(
-            raw.digest,
-            raw.captured_bytes,
-            span.start_byte,
-            span.end_byte,
-            account=lambda _: None,
-        )
-        .data
-    )
-    verify_slice(source, raw, span, data)
-    budget.commit(key, cost)
-    tx.replace_budget(case_id, budget, expected_revision=revision)
-    return {
-        **result,
-        "status": "HISTORICAL_ONLY",
-        "text": data.decode(),
-        "collected_at": source.collected_at.isoformat(),
-        "current_citation": False,
+    oid = args.observation_id if creating else span.observation_id
+    source = tx.observation(case_id, oid)
+    if not authorized_stdout(tx.get(case_id), source) or source.observation_id != oid:
+        raise PermissionDenied("EVIDENCE_UNAVAILABLE")
+    current = (source.matches_epochs(current_epochs(tx, case_id))
+               and (not epochs or source.matches_epochs(epochs))
+               and observation_fresh(source, datetime.now(UTC)))
+    if not current and (creating or not delivery_receipt(tx, case_id, actor, args.ref)):
+        raise PermissionDenied("EVIDENCE_VERSION_MISMATCH")
+    raw = next(r for r in source.raw_output_refs if r.stream == "stdout")
+    if span and capture_for(source, span) != raw:
+        raise PermissionDenied("EVIDENCE_UNAVAILABLE")
+    reserve_tool(tx, case_id, {
+        BudgetResource.EVIDENCE_ACCESS: 1, BudgetResource.ARCHIVE_SCAN_BYTES: raw.captured_bytes,
+    }, uuid4().hex, settle=True)
+    data = tx.raw_outputs(case_id).read_capture(raw.digest, raw.captured_bytes, account=lambda _: None)
+    if creating:
+        bounds = _line_bounds(data, args.line_ranges)
+        prior = metered_ranges(tx, case_id, actor, oid, raw)
+        cost = 0
+        for start, end in bounds:
+            cost += sum(b - a for a, b in range_gaps((start, end), prior))
+            prior.append((start, end, ""))
+        if cost:
+            reserve_tool(tx, case_id, {BudgetResource.MODEL_RAW_BYTES: cost}, uuid4().hex, settle=True)
+        # Host dispatch wraps the entire action and its resource changes in one savepoint.
+        pins = [register_span(tx, case_id, oid, raw, start, data[start:end]).span_id
+                for start, end in bounds]
+        return {"status": "RECORDED", "observation_id": oid, "evidence_refs": pins}
+
+    start, end = span.start_byte, span.end_byte
+    verify_slice(source, raw, span, data[start:end])
+    try:
+        text = data[start:end].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ContractViolation("ARCHIVE_INVALID_UTF8_RANGE") from exc
+    result = {
+        "evidence_id": span.span_id, "observation_id": oid, "device": span.device,
+        "command": span.command, "stream": span.stream, "byte_range": [start, end],
+        "lines_read": [data.count(b"\n", 0, start) + 1, data.count(b"\n", 0, end - 1) + 1],
+        "coverage": span.coverage.completeness.value, "truncated": source.truncated or span.truncated,
+        "coverage_domain": span.coverage.domain, "negative_proof": span.coverage.negative_proof.value,
+        "version": span.version.model_dump(mode="json", exclude_none=True),
+        "capture_complete": span.capture_complete, "collected_at": source.collected_at.isoformat(),
+        "text": text,
     }
+    if not current:
+        return {**result, "status": "HISTORICAL_ONLY", "current_citation": False}
+    if material(tx, case_id, span.span_id) != span.span_id:
+        raise PermissionDenied("EVIDENCE_UNAVAILABLE")
+    cost = new_bytes(tx, case_id, actor, oid, raw, (start, end))
+    if cost:
+        reserve_tool(tx, case_id, {BudgetResource.MODEL_RAW_BYTES: cost}, uuid4().hex, settle=True)
+    return {**result, "status": "CURRENT",
+            "material_ref": span.span_id, "start_byte": start, "end_byte": end,
+            "_archive_digest": raw.digest}
 
 
 def read_observation(
@@ -430,9 +510,6 @@ PERMISSION_GUIDANCE = {
     "ARCHIVE_SOURCE_STALE": "Obtain current authorized evidence before restoring this text.",
     "ARCHIVE_SOURCE_UNAVAILABLE": "Use another authorized observation or obtain current evidence.",
     "ARCHIVE_TEXT_DISABLED": "Raw archive text is unavailable; use authorized structured evidence.",
-    "EVIDENCE_NOT_DELIVERED": (
-        "The evidence text has not been delivered to you. Use read_observation with the "
-        "read arguments in feedback if available, or select an authorized observation."
-    ),
+    "EVIDENCE_VERSION_MISMATCH": "Use a current authorized observation.",
     "EVIDENCE_UNAVAILABLE": "Use a current evidence reference available to you.",
 }

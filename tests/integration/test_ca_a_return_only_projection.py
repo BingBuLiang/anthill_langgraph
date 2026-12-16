@@ -56,11 +56,11 @@ async def test_scoping_restore_remains_private_after_followup_and_handoff(tmp_pa
             if n == 1:
                 store_capture(store)
                 refs["producer"] = context["instance_handle"]
-                return [("read_observation", {"observation": OBS})]
+                return [("record_evidence", {"observation_id": OBS, "line_ranges": [[1, 1]]})]
             if n == 2:
                 [action] = projection["feedback"]
-                refs["span"] = action["result"]["material_ref"]
-                assert action["result"]["text"] == RAW.decode()
+                refs["span"] = action["result"]["evidence_refs"][0]
+                assert projection["evidence_bodies"][0]["text"] == RAW.decode()
                 return [("query_topology", {})]
             if "handoff" in context:
                 return [("handoff", {"receiver": GDA, "references": []})]

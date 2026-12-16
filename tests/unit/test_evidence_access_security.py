@@ -134,12 +134,33 @@ async def test_archived_blob_tampering_is_not_consumable(tmp_path):
     store = SQLiteDomainStore(tmp_path / "tamper.db")
     record, call, _, actor, _ = archive_case(store)
     row = record()
-    first = (await call())["result"]
+    first = (await call("record_evidence", observation_id="O1", line_ranges=[[1, 1]]))["result"]
     [blob] = tmp_path.rglob(row.raw_output_refs[0].digest)
     blob.write_bytes(b"ALPHA beta gamma")
     event = await call()
     assert event["outcome"] == "FAILED" and "result" not in event
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-        assert tx.span(CASE, first["material_ref"]).slice_digest == row.raw_output_refs[0].digest
+        assert tx.span(CASE, first["evidence_refs"][0]).slice_digest == row.raw_output_refs[0].digest
         assert not material_delivered(tx, CASE, actor)
-        assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == len(first["text"])
+        assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == row.raw_output_refs[0].captured_bytes
+
+
+@pytest.mark.parametrize("change", ["scope", "epoch", "digest"])
+async def test_shared_span_revalidated_before_first_inspection(tmp_path, change):
+    store = SQLiteDomainStore(tmp_path / "shared.db")
+    record, call, _, actor, _ = archive_case(store)
+    row = record()
+    created = await call("record_evidence", observation_id="O1", line_ranges=[[1, 1]])
+    assert created["result"]["evidence_refs"][0] == "E1"
+    if change == "scope":
+        replace_observation(store, row.model_copy(update={"device": "OTHER"}))
+    elif change == "epoch":
+        with store.transaction() as tx:
+            tx.record(CASE, kind="runtime_epochs", config_epoch="new", state_epoch="state")
+    else:
+        [blob] = tmp_path.rglob(row.raw_output_refs[0].digest)
+        blob.write_bytes(b"ALPHA beta gamma")
+    result = await call("inspect_evidence", ref="E1")
+    assert result["outcome"] in {"FAILED", "REJECTED"} and "result" not in result
+    with store.transaction(write=False) as tx:
+        assert not material_delivered(tx, CASE, actor)

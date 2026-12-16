@@ -1,16 +1,57 @@
 """Check authorized observations and verify immutable source ranges."""
 
+from datetime import UTC, datetime
 from functools import cache, lru_cache
+from hashlib import sha256
 
 from anthill.case.records import current_epochs
 from anthill.case.result import SourceBinding
 from anthill.contracts.errors import ContractViolation, DomainError
-from anthill.evidence.anchors import capture_for, stdout_source, verify_slice, verify_source
-from anthill.evidence.raw_outputs import MAX_CAPTURE_BYTES, MAX_WINDOW_BYTES, RawOutputError
+from anthill.evidence.anchors import (
+    capture_for, span_bytes, stdout_source, verify_slice, verify_source, window_ref,
+)
+from anthill.evidence.raw_outputs import MAX_CAPTURE_BYTES, RawOutputError
+from anthill.evidence.read_reuse import observation_fresh
 from anthill.host.budget import BudgetResource
 from anthill.host.exceptions import BudgetExceeded
 from anthill.host.history import delivery_receipt, material_delivered, raw_span_visible
 from anthill.host.policy import authorized_stdout
+
+
+def verified_restore(tx, case_id, result, material):
+    """Bind cached text to its exact current archive slice before any projection."""
+    pin = result.get("material_ref")
+    if pin and pin.startswith("window:"):
+        oid = result["observation_id"]
+        source = tx.observation(case_id, oid)
+        if (not authorized_stdout(tx.get(case_id), source)
+                or not source.matches_epochs(current_epochs(tx, case_id))
+                or not observation_fresh(source, datetime.now(UTC))
+                or result.get("_source_digest") != sha256(source.model_dump_json().encode()).hexdigest()):
+            return None
+        raw = next(r for r in source.raw_output_refs if r.stream == "stdout")
+        start, end = result["start_byte"], result["end_byte"]
+        if (pin != window_ref(oid, start, end) or result["stream"] != "stdout"
+                or result["_archive_digest"] != raw.digest):
+            return None
+        data = tx.raw_outputs(case_id).read_range(raw.digest, raw.captured_bytes, start, end).data
+        if data != result["text"].encode():
+            raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
+        return raw
+    if not pin or material(tx, case_id, pin) != pin:
+        return None
+    span = tx.span(case_id, pin)
+    if not span or (
+        span.observation_id != result.get("observation_id")
+        or span.stream != result.get("stream")
+        or span.start_byte != result.get("start_byte")
+        or span.end_byte != result.get("end_byte")
+        or span.blob_digest != result.get("_archive_digest")
+        or not isinstance(result.get("text"), str)
+        or sha256(result["text"].encode()).hexdigest() != span.slice_digest
+    ):
+        raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
+    return span
 
 
 def evidence_source(tx, case_id, ref, *, epochs=None, verify_archive=True, read_capture=None):
@@ -50,9 +91,21 @@ def validation_sources(tx, case_id, epochs):
 
 def delivered_archive_ranges(tx, case_id, actor, observation_id, stream, blob_digest, *,
                              visible_only=False):
-    return [
+    shown = material_delivered(tx, case_id, actor)
+    windows = [
+        (result["start_byte"], result["end_byte"], result["_slice_digest"])
+        for event in tx.diagnosis_events(case_id)
+        if event["kind"] == "action" and event["actor"] == actor
+        and isinstance(result := event.get("result"), dict)
+        and (pin := result.get("material_ref", "")).startswith("window:")
+        and pin in shown and "_slice_digest" in result
+        and result.get("observation_id") == observation_id
+        and result.get("stream") == stream and result.get("_archive_digest") == blob_digest
+        and (not visible_only or raw_span_visible(tx, case_id, actor, pin))
+    ]
+    return windows + [
         (span.start_byte, span.end_byte, span.slice_digest)
-        for pin in material_delivered(tx, case_id, actor)
+        for pin in shown
         if pin.startswith("E")
         for span in (tx.span(case_id, pin),)
         if (
@@ -83,7 +136,7 @@ def inspection_visible(tx, case_id, actor, result, allow_text):
     try:
         raw = capture_for(row, span)
         archive = tx.raw_outputs(case_id)
-        data = archive.read_range(raw.digest, raw.captured_bytes, span.start_byte, span.end_byte).data
+        data = span_bytes(archive, raw, span)
         verify_slice(row, raw, span, data)
         return data == result["text"].encode()
     except (DomainError, RawOutputError):
@@ -102,8 +155,6 @@ def bounded_lookup(tx, case, epochs, allow_text, reserve=None):
             return None
         try:
             row, span = evidence_source(tx, case_id, ref, epochs=epochs, verify_archive=False)
-            if span.end_byte - span.start_byte > MAX_WINDOW_BYTES:
-                return None
             raw = capture_for(row, span)
             key = raw.digest, raw.captured_bytes
             if remaining is None:

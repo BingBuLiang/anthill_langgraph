@@ -246,7 +246,7 @@ class RawOutputStore:
         ):
             raise RawOutputError("RAW_OUTPUT_INVALID_RANGE")
         data = self._verified(digest, size, account)
-        return RawOutputWindow(start, data[start:end], len(data))
+        return RawOutputWindow(start, data[start:end], len(data), data.count(b"\n", 0, start) + 1)
 
     def read_lines(
         self, digest: str, size: int, line: int, *, before: int = 0, after: int = 0,

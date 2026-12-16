@@ -2,7 +2,7 @@
 
 
 from anthill.case.records import current_epochs
-from anthill.evidence.anchors import verified_restore
+from anthill.evidence.sources import verified_restore
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, ObservationRecord
 from anthill.evidence.pool import EvidenceSpan
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
@@ -22,7 +22,13 @@ def evidence_metadata(case_id: str, pin: str, source: Source) -> dict | None:
         "version_ref": pin, "observation_id": span.observation_id,
         "stream": span.stream, "byte_range": [span.start_byte, span.end_byte],
         "operation": observation.operation, "device": observation.device,
-        "truncated": observation.truncated,
+        "command": span.command, "origin": span.origin.value,
+        "coverage": span.coverage.completeness.value, "coverage_domain": span.coverage.domain,
+        "negative_proof": span.coverage.negative_proof.value,
+        "capture_complete": span.capture_complete,
+        "truncated": observation.truncated or span.truncated,
+        "collected_at": observation.collected_at.isoformat(),
+        "version": span.version.model_dump(mode="json", exclude_none=True),
     }
 
 
@@ -54,7 +60,7 @@ def deliver_stdout(
     epochs,
     material,
 ) -> dict:
-    """Publish an authorized first stdout window using the existing span contract."""
+    """Publish an authorized first stdout window without creating an evidence span."""
     if cli_status := observation.payload.get("cli_status"):
         result = {**result, "cli_status": cli_status}
     if not allow_model_raw_output or store is None:
@@ -87,9 +93,9 @@ def deliver_stdout(
                 continue
             if "text" in old and verified_restore(tx, case_id, old, material) is not None:
                 visible = raw_span_visible(tx, case_id, actor, old["material_ref"])
-                fields = ("stream", "start_byte", "end_byte", "material_ref")
+                fields = ("stream", "start_byte", "end_byte", "material_ref", "lines_read")
                 if not visible:
-                    fields += ("text", "_archive_digest", "_archive_stamp")
+                    fields += ("text", "_archive_digest", "_archive_stamp", "_source_digest", "_slice_digest")
                 return {
                     **result,
                     **{key: old[key] for key in fields},

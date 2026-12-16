@@ -15,7 +15,7 @@ from test_runtime_evaluation import (
     CASE,
     GDA,
     HVA,
-    INSPECT,
+    RECORD_SAMPLE,
     WAIT,
     append_observation,
     diagnose,
@@ -60,13 +60,13 @@ async def test_public_question_and_same_batch_idempotency(tmp_path, monkeypatch)
         if actor == SCP:
             if n == 1:
                 append_observation(store)
-                return [INSPECT]
+                return [RECORD_SAMPLE]
             if "handoff" in ctx:
                 return [("handoff", {"receiver": GDA, "references": []})]
             if n > 2:
                 return [WAIT]
             [result] = feedback_from_wire(ctx, wire)
-            pins.append(result["result"]["material_ref"])
+            pins.append(result["result"]["evidence_refs"][0])
             return [WAIT]
         if actor == HVA:
             assert ctx["owner"] == GDA and private not in dumps(wire)

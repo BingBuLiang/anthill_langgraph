@@ -43,7 +43,7 @@ class ListCommands(StrictModel):
 
 class CliReadProposal(StrictModel):
     """Read authorized CLI output. Check raw_delivery for stdout availability. Command errors
-    and empty responses leave network state unknown."""
+    and empty responses leave network state unknown. Select citable lines with record_evidence."""
 
     device: _Device
     command: Text = Field(description="One permitted read-only command for this device.")
@@ -107,7 +107,7 @@ STATIC_CLI_DESCRIPTION = (
     "Read a static CLI capture from the authorized replay catalog. Repeating the same device and "
     "command returns the same captured state, not a newer network state. Use read_observation to "
     "retrieve previously captured material when needed. Failed or incomplete output "
-    "cannot establish absence."
+    "cannot establish absence. Use record_evidence to save relevant lines by observation ID."
 )
 
 

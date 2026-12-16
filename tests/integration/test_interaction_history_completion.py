@@ -245,9 +245,9 @@ async def test_receipt_limits_history_and_recall_after_authority_changes(tmp_pat
             if n == 1:
                 for fact in (FACT, other):
                     append_observation(store, fact)
-                return [("read_observation", {"observation": oid}) for oid in ("O1","O2")]
+                return [("record_evidence", {"observation_id": oid, "line_ranges": [[1,1]]}) for oid in ("O1","O2")]
             if n == 2:
-                pins.extend(row["result"]["material_ref"] for row in feedback)
+                pins.extend(row["result"]["evidence_refs"][0] for row in feedback)
                 return [("inform", {"receiver": HVA, "note": "Compare.", "references": pins}), WAIT]
             return [WAIT]
         history = historical_messages(wires[-1])

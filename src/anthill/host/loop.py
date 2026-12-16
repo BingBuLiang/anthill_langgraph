@@ -93,8 +93,12 @@ def scoping_handoff(journal, *, observations=(), notice=None):
                     seen.add(ref)
             elif name in TOPOLOGY_WRITE_EVENTS and structure_changed(result):
                 idle = 0
+            elif name == "record_evidence":
+                if set(result["evidence_refs"]) - seen:
+                    idle = 0
+                    seen.update(result["evidence_refs"])
             elif name in OBSERVATION_READ_ACTIONS | {"inspect_evidence", "load_skill"}:
-                # Skill actions keep the original body even when the wire says ALREADY_VISIBLE.
+                # Repeated skill loads retain the identity digest without another body.
                 ref = result.get("content_digest" if name == "load_skill" else "material_ref")
                 observation = by_id.get(result.get("observation_id"))
                 if observation and observation.payload.get("cli_status") not in {None, "OUTPUT_PRESENT"}:
@@ -296,6 +300,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         try:
             context["remaining_budget"] = reserve(
                 tx, case_id, turn, limits["token_bound"], handoff=bool(handoff),
+                delivery_cost=context["projection"].get("source_revision", {}).get("delivery_cost"),
             )
         except BudgetExceeded:
             reason = "COST_BOUND_UNAVAILABLE" if not limits["token_bound"] else "BUDGET_EXHAUSTED"
@@ -421,7 +426,8 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             terminate(tx, case_id, owner, "COST_BOUND_EXCEEDED")
         voluntary = initial and not error and not handoff and _voluntary_handoff(calls)
         settle(tx, case_id, reservation, tokens, dispatched=dispatched,
-               handoff=bool(handoff) or voluntary)
+               handoff=bool(handoff) or voluntary,
+               delivery_cost=context["projection"].get("source_revision", {}).get("delivery_cost"))
         instances = tx.instances(case_id)
         if instances[owner]["status"] == "DONE" or instances[actor]["status"] == "DONE":
             tx.record(case_id, kind="late_return", turn=turn, actor=actor)

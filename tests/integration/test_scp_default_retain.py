@@ -27,7 +27,7 @@ async def test_scp_keeps_authorized_capture_without_recharging_and_drops_revocat
             return [("query_topology", {})]
         if stage == 3:
             assert wire.count(MARKER) == 1
-            assert "E1" in ctx["projection"]["material_refs"]
+            assert "window:O1:0:38" in ctx["projection"]["material_refs"]
             return [("read_observation", {"observation": "O1"})]
         if stage == 4:
             assert wire.count(MARKER) == 1
@@ -35,7 +35,7 @@ async def test_scp_keeps_authorized_capture_without_recharging_and_drops_revocat
                 tx.record(CASE, kind="runtime_epochs", config_epoch="new", state_epoch="new")
             return [("read_observation", {"observation": "O1"})]
         assert MARKER not in wire
-        assert "E1" not in ctx["projection"]["material_refs"]
+        assert "window:O1:0:38" not in ctx["projection"]["material_refs"]
         assert not ctx["projection"]["evidence_index"]
         if stage == 5:
             assert ctx["projection"]["feedback"][0]["reason_code"] == "ARCHIVE_SOURCE_STALE"

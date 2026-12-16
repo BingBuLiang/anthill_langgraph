@@ -75,7 +75,9 @@ async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(
     assert result.status == CaseStatus.ABSTAINED and replay.reads == 1
     assert charges == [(10, SIZE), (10, SIZE), (20, 2 * SIZE), (20, 2 * SIZE)]
     with store.transaction(write=False) as tx:
-        assert {(s.start_byte, s.end_byte) for s in tx.spans(CASE)} == {(0, 10), (0, 20)}
+        assert not tx.spans(CASE)
+        assert {(r["start_byte"], r["end_byte"]) for e in tx.diagnosis_events(CASE)
+                if e.get("name") == "read_observation" and (r := e.get("result"))} == {(0, 10), (0, 20)}
         used = tx.budget(CASE)[1].used
         assert used[Budget.EVIDENCE_ACCESS] == 4 and used[Budget.NETWORK_READ] == 1
 
@@ -194,13 +196,15 @@ async def test_restore_denial_does_not_publish_or_charge_raw_bytes(tmp_path, mon
                 with sqlite3.connect(store.path) as db:
                     db.execute("UPDATE evidence_spans SET payload=json_set(payload,'$.slice_digest',?) "
                                "WHERE case_id=? AND span_id='E2'", ("f" * 64, CASE))
+            if failure == "collision":
+                return [("inspect_evidence", {"ref": "E2"})]
             return [restore(store, (0, 20))]
         [feedback] = ctx["projection"]["feedback"]
         if len(calls) == 3:
             if failure == "invalidated":
                 assert feedback["outcome"] == "REJECTED" and feedback["reason_code"] == "ARCHIVE_SOURCE_STALE"
             else:
-                assert feedback["result"] == {"status": "FAILED", "reason_code": "SPAN_CONTENT_CONFLICT"}
+                assert feedback["reason_code"] == "EVIDENCE_ARCHIVE_INTEGRITY"
             return [ABSTAIN]
         return [finish([feedback])]
 
@@ -213,4 +217,4 @@ async def test_restore_denial_does_not_publish_or_charge_raw_bytes(tmp_path, mon
         assert not any(pin.startswith("E") for pin in material_delivered(tx, CASE, wires[0]["instance_handle"]))
         ledger = tx.budget(CASE)[1]
         assert ledger.used.get(Budget.MODEL_RAW_BYTES, 0) == 0 and not ledger.reservations
-        assert ledger.used.get(Budget.ARCHIVE_SCAN_BYTES, 0) == (SIZE if failure == "collision" else 0)
+        assert ledger.used.get(Budget.ARCHIVE_SCAN_BYTES, 0) == 0

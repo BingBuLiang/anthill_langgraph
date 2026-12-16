@@ -1,13 +1,12 @@
-"""Exact window selection, reuse and span retention."""
+"""Exact observation window selection, reuse and delivery metadata."""
 
 from hashlib import sha256
 from uuid import uuid4
 
 from anthill.contracts.errors import ContractViolation, DomainError
-from anthill.evidence.anchors import substantive_text
+from anthill.evidence.anchors import substantive_text, window_ref
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS
-from anthill.evidence.pool import register_span
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 from anthill.evidence.sources import delivered_archive_ranges
 from anthill.host.budget import BudgetResource
@@ -23,7 +22,6 @@ def public_window(result: dict, proposal, ref) -> dict:
     projected.pop("continuation", None)
     projected.pop("window_truncated", None)
     projected.pop("requested_lines", None)
-    projected.pop("lines_read", None)
     if proposal.lines is not None:
         first, last = proposal.lines
         body = result["text"]
@@ -84,20 +82,27 @@ def cached_window(tx, case_id, actor, observation_id, ref, bounds, selectors, st
         )
         if hit is None:
             continue
-        span = tx.span(case_id, hit["material_ref"])
-        if (
-            span is None
-            or span.blob_digest != ref.digest
-            or sha256(hit["text"].encode()).hexdigest() != span.slice_digest
-        ):
+        source = tx.observation(case_id, observation_id)
+        if (hit.get("_source_digest") != sha256(source.model_dump_json().encode()).hexdigest()
+                or hit.get("_slice_digest") != sha256(hit["text"].encode()).hexdigest()):
             raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
         # A first CLI window includes the original network execution metadata.
         # An archive restore reuses only its verified window, never that request.
         return {key: value for key, value in hit.items() if key.startswith("_") or key in {
             "text", "observation_id", "stream", "start_byte", "end_byte", "material_ref",
-            "captured_bytes", "next_byte",
+            "captured_bytes", "next_byte", "lines_read",
         }}
     return None
+
+
+def window_metadata(tx, case_id, oid, data, start, first):
+    source = tx.observation(case_id, oid)
+    return {
+        "material_ref": window_ref(oid, start, start + len(data)),
+        "_source_digest": sha256(source.model_dump_json().encode()).hexdigest(),
+        "_slice_digest": sha256(data).hexdigest(),
+        "lines_read": [first, first + data.count(b"\n") - int(data.endswith(b"\n"))],
+    }
 
 
 def retain_window(tx, case, proposal, value, ref, selectors, stamp) -> dict:
@@ -142,13 +147,8 @@ def retain_window(tx, case, proposal, value, ref, selectors, stamp) -> dict:
     }
     if len(data) > MAX_WINDOW_BYTES or text.encode() != data or not substantive_text(text):
         return {"status": "ARCHIVE_NO_SUBSTANTIVE_TEXT"}
-    try:
-        span = register_span(tx, case.case_id, observation_id, ref, value.start_byte, data)
-    except ContractViolation as exc:
-        if str(exc) == "SPAN_CONTENT_CONFLICT":
-            return {"status": "FAILED", "reason_code": "SPAN_CONTENT_CONFLICT"}
-        raise
-    feedback["material_ref"] = span.span_id
+    feedback.update(window_metadata(tx, case.case_id, observation_id, data, value.start_byte,
+                                    value.start_line or 1))
     feedback.update(
         captured_bytes=ref.captured_bytes,
         next_byte=feedback["end_byte"] if feedback["end_byte"] < ref.captured_bytes else None,
@@ -195,16 +195,13 @@ def first_window(tx, case_id, actor, oid, raw, end, store, material):
                 return {"raw_delivery": "ARCHIVE_INVALID_UTF8_RANGE"}
         if not substantive_text(text):
             return {"raw_delivery": "ARCHIVE_NO_SUBSTANTIVE_TEXT"}
-        span = register_span(tx, case_id, oid, raw, 0, data)
-        if material(tx, case_id, span.span_id) != span.span_id:
-            return {"raw_delivery": "ARCHIVE_SOURCE_UNAVAILABLE"}
         delivered = sum(b - a for a, b in range_gaps((0, end), prior))
         return {
             "text": text,
             "stream": "stdout",
             "start_byte": 0,
             "end_byte": end,
-            "material_ref": span.span_id,
+            **window_metadata(tx, case_id, oid, data, 0, 1),
             "_archive_digest": raw.digest,
             "_archive_stamp": list(stamp),
             "raw_delivery": "ATTACHED",
@@ -224,18 +221,28 @@ def first_window(tx, case_id, actor, oid, raw, end, store, material):
         tx.replace_budget(case_id, budget, expected_revision=revision)
 
 
-def new_bytes(current_tx, case_id, actor, observation_id, ref, interval):
-    # Include earlier actions of this still-open turn, even before SDK delivery.
-    restored = [
-        (result["start_byte"], result["end_byte"], "")
-        for event in current_tx.diagnosis_events(case_id)
-        if event["kind"] == "action"
-        and event["actor"] == actor
-        and event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}
-        and event["outcome"] == "EXECUTED"
-        and isinstance(result := event.get("result"), dict)
-        and result.get("_archive_digest") == ref.digest
-        and result.get("observation_id") == observation_id
-        and result.get("stream") == ref.stream
-    ]
-    return sum(b - a for a, b in range_gaps(interval, restored))
+def metered_ranges(tx, case_id, actor, observation_id, ref):
+    """Account for earlier reserved bytes, including this turn. Never grant delivery."""
+    prior = delivered_archive_ranges(tx, case_id, actor, observation_id, ref.stream, ref.digest)
+    selected = set()
+    for _, event in tx.actor_events(case_id, actor, kinds=("action",)):
+        result = event.get("result")
+        if (event["outcome"] != "EXECUTED" or not isinstance(result, dict)
+                or result.get("observation_id") != observation_id):
+            continue
+        if event["name"] == "record_evidence":
+            selected.update(result["evidence_refs"])
+        elif (event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli", "inspect_evidence"}
+              and result.get("_archive_digest") == ref.digest and result.get("stream") == ref.stream):
+            prior.append((result["start_byte"], result["end_byte"], ""))
+    for pin in selected:
+        span = tx.span(case_id, pin)
+        if (span and span.observation_id == observation_id
+                and span.stream == ref.stream and span.blob_digest == ref.digest):
+            prior.append((span.start_byte, span.end_byte, span.slice_digest))
+    return prior
+
+
+def new_bytes(tx, case_id, actor, observation_id, ref, interval):
+    prior = metered_ranges(tx, case_id, actor, observation_id, ref)
+    return sum(b - a for a, b in range_gaps(interval, prior))

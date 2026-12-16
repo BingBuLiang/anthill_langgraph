@@ -314,7 +314,7 @@ def authorize(
     if op in {"menu", "dispatch"}:
         if target == "read_cli":
             return read_access(tx, case_id, actor)[0]
-        if target in {"read_observation", "search_observations"}:
+        if target in {"read_observation", "search_observations", "search_evidence", "record_evidence", "inspect_evidence"}:
             if not allow_model_raw_output or store is None:
                 if op == "dispatch":
                     raise PermissionDenied("ARCHIVE_TEXT_DISABLED")
@@ -359,6 +359,10 @@ def handoff_pins(tx, case_id, actor, target, refs, authorize):
     candidates = material_delivered(tx, case_id, actor) | overview
     pins, excluded = [], []
     for i, ref in enumerate(refs):
+        if (ref.startswith("E") and ref[1:].isdigit() and ref in candidates
+                and authorize(tx, case_id, actor, "disclose", (target, ref))):
+            pins.append(ref)
+            continue
         keys = {ref, entity_ref("node", ref), entity_ref("edge", ref)}
         matches = []
         problem = "NOT_IN_VISIBLE_OR_DELIVERED_TOPOLOGY"

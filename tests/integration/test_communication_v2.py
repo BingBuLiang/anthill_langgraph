@@ -3,6 +3,7 @@
 from collections import Counter
 
 from test_ca_a_structural_discovery import query, read, run_captures
+from test_runtime_evaluation import RECORD_SAMPLE
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose, inconclusive
 from test_structural_assertions_k4 import SCOPING, interface, record_nodes
 
@@ -28,10 +29,12 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
         view = ctx["projection"]
         feedback = view["feedback"]
         if actor == SCOPING:
+            if n == 2:
+                return [RECORD_SAMPLE]
             if n == 1:
                 return [read(command, "A")]
-            if n == 2:
-                source = feedback[0]["result"]["material_ref"]
+            if n == 3:
+                source = feedback[0]["result"]["evidence_refs"][0]
                 return [
                     record_nodes(
                         [source],
@@ -41,10 +44,10 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
                         ],
                     )
                 ]
-            if n == 3:
+            if n == 4:
                 assert feedback[0]["result"]["status"] == "UPDATED", feedback
                 return [query()]
-            if n == 4:
+            if n == 5:
                 assert "handoff" not in ctx
                 return [("handoff", {"receiver": "GDA", "references": ["A", "B"]})]
             assert ctx["owner"] == GDA and ctx["inbound"] == ["Q2"]
@@ -76,10 +79,12 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
                 assert ctx["events"][0]["message"]["request_id"] == "Q2"
             return [WAIT]
         assert actor == HVA
+        if n == 2:
+            return [("record_evidence", {"observation_id": "O2", "line_ranges": [[1, 1]]})]
         if n == 1:
             assert view["cognition"]["nodes"][0]["communication_id"] == "H1"
             return [read(command, "C")]
-        if n == 2:
+        if n == 3:
             return [
                 (
                     "record_claims",
@@ -88,13 +93,13 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
                             {
                                 "name": "port",
                                 "statement": "C port is down.",
-                                "sources": [feedback[0]["result"]["material_ref"]],
+                                "sources": [feedback[0]["result"]["evidence_refs"][0]],
                             }
                         ]
                     },
                 )
             ]
-        assert n == 3, feedback
+        assert n == 4, feedback
         return [
             (
                 "report",
@@ -156,14 +161,14 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
     for key in ("coverage", "verdict"):
         assert all(value in report[key]["description"] for value in report[key]["anyOf"][0]["enum"])
     assert "unless the verdict is UNDETERMINED" in report["references"]["description"]
-    assert turns[SCOPING] == 5 and turns[GDA] >= 4
+    assert turns[SCOPING] == 6 and turns[GDA] >= 4
     with store.transaction(write=False) as tx:
         assert not tx.relations(CASE) and tx.handoff_count(CASE) == 1
         [report] = formal_reports(tx, CASE)
         [claim] = report["references"]
         [span] = report["claim_basis"][claim]["evidence"]
         assert delivery_receipt(tx, CASE, HVA, span)
-        assert not delivery_receipt(tx, CASE, GDA, span)
+        assert delivery_receipt(tx, CASE, GDA, span)
 
 
 async def test_separate_requests_invalid_reports_and_inform(tmp_path, monkeypatch):

@@ -26,7 +26,7 @@ from anthill.case.records import CaseRecord, CaseStatus
 from anthill.case.result import DiagnosisDecision
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.anchors import RawOutputWindow, capture_for, verify_slice
+from anthill.evidence.anchors import RawOutputWindow, capture_for, span_bytes, verify_slice
 from anthill.evidence.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.evidence.pool import EvidenceSpan
 from anthill.evidence.raw_outputs import (
@@ -403,9 +403,7 @@ class DomainTransaction:
         if source is None or source.case_id != case_id:
             raise ContractViolation("EVIDENCE_SPAN_INVALID")
         raw = capture_for(source, span)
-        data = self.raw_outputs(case_id).read_range(
-            raw.digest, raw.captured_bytes, span.start_byte, span.end_byte
-        ).data
+        data = span_bytes(self.raw_outputs(case_id), raw, span)
         verify_slice(source, raw, span, data)
         if existing is not None:
             return existing, False

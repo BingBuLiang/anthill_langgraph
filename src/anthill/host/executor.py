@@ -15,10 +15,13 @@ from anthill.evidence.sources import material as resolve_material
 from anthill.evidence.tools import (
     InspectEvidenceAction,
     ReadObservation,
+    RecordEvidence,
+    SearchEvidence,
     SearchObservations,
     inspect,
     prepare_archive_search,
     read_observation,
+    search_evidence,
 )
 from anthill.host import policy
 from anthill.host.report_authority import admit_report
@@ -99,10 +102,11 @@ def runtime_hooks(
     )
     cognition = partial(write_cognition, material=material, snapshot=snapshot)
     topology = partial(update_topology, epochs=epochs, allow_model_raw_output=allow_model_raw_output)
+    evidence = partial(inspect, material=material, allow_text=allow_model_raw_output, epochs=epochs)
     tools = dict([
-        _tool("inspect_evidence", InspectEvidenceAction, partial(
-            inspect, material=material, allow_text=allow_model_raw_output,
-        )),
+        _tool("search_evidence", SearchEvidence, partial(search_evidence, material=material)),
+        _tool("record_evidence", RecordEvidence, evidence),
+        _tool("inspect_evidence", InspectEvidenceAction, evidence),
         _tool("list_commands", ListCommands, partial(commands, catalog=catalog)),
         _tool("query_topology", Query, partial(query_structure, snapshot=snapshot)),
         _tool("record_hypotheses", RecordHypotheses, cognition),

@@ -293,13 +293,13 @@ def diagnosis_budget(
 
 
 def reserve(
-    tx, case_id: str, turn: str, token_bound: int | None, *, handoff=False,
+    tx, case_id: str, turn: str, token_bound: int | None, *, handoff=False, delivery_cost=None,
 ) -> dict[BudgetResource, int | None]:
     """Reserve the call and return the shared balance including this call."""
     if type(token_bound) is not int or token_bound <= 0:
         raise BudgetExceeded("COST_BOUND_UNAVAILABLE")
     revision, ledger = tx.budget(case_id)
-    request = {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: token_bound}
+    request = {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: token_bound, **(delivery_cost or {})}
     if not handoff and BudgetResource.LLM_REGULAR_CALL in ledger.limits:
         request[BudgetResource.LLM_REGULAR_CALL] = 1
     remaining = {resource: ledger.remaining(resource) for resource in sorted(ledger.limits)}
@@ -309,7 +309,7 @@ def reserve(
 
 
 def settle(
-    tx, case_id: str, turn: str, tokens: int | None, *, dispatched: bool = True, handoff=False,
+    tx, case_id: str, turn: str, tokens: int | None, *, dispatched: bool = True, handoff=False, delivery_cost=None,
 ) -> None:
     """Release only proven pre-dispatch rejections; uncertain charges stay reserved."""
     revision, ledger = tx.budget(case_id)
@@ -320,7 +320,7 @@ def settle(
         tx.record(case_id, kind="usage_uncertain", turn=turn)
         return
     else:
-        actual = {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: tokens}
+        actual = {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: tokens, **(delivery_cost or {})}
         # A voluntary handoff is recognizable only after a complete model reply.
         if not handoff and BudgetResource.LLM_REGULAR_CALL in ledger.planned[turn]:
             actual[BudgetResource.LLM_REGULAR_CALL] = 1

@@ -30,10 +30,10 @@ async def test_unconfirmed_retry_overlap_and_exact_coverage(tmp_path):
             assert result["reused"] and pin == pins[bounds]
         pins[bounds] = pin
         with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-            span = tx.span(CASE, pin)
-            assert (span.start_byte, span.end_byte) == bounds
-            assert span.slice_digest == sha256(result["text"].encode()).hexdigest()
-            assert span.blob_digest == row.raw_output_refs[0].digest and span.stream == "stdout"
+            assert not tx.spans(CASE)
+            assert (result["start_byte"], result["end_byte"]) == bounds
+            assert result["_slice_digest"] == sha256(result["text"].encode()).hexdigest()
+            assert result["_archive_digest"] == row.raw_output_refs[0].digest and result["stream"] == "stdout"
             ledger = tx.budget(CASE)[1]
             assert ledger.used[Budget.MODEL_RAW_BYTES] == cost and not ledger.reservations
             assert not material_delivered(tx, CASE, actor)
@@ -44,7 +44,7 @@ async def test_unconfirmed_retry_overlap_and_exact_coverage(tmp_path):
     assert (await call(byte_range=(11, 13)))["reason_code"] == "BUDGET_EXHAUSTED"
     with store.transaction(write=False) as tx:
         assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 4 * 16
-        assert len(tx.spans(CASE)) == 4
+        assert not tx.spans(CASE)
         assert not material_delivered(tx, CASE, actor)
 
 
@@ -144,7 +144,7 @@ async def test_same_blob_different_observations_and_cases_are_independent(tmp_pa
             pins.add((case_id, pin))
         with store.transaction(write=False) as tx:
             assert tx.budget(case_id)[1].used[Budget.MODEL_RAW_BYTES] == 32
-            assert len(tx.spans(case_id)) == 2
+            assert not tx.spans(case_id)
             assert all(hooks["resolve"](tx, case_id, actor, ref) is None for case, ref in pins if case == case_id)
 
 
@@ -203,9 +203,10 @@ async def test_many_windows_are_durable_but_do_not_grant_delivery(tmp_path):
     record, call, _, actor, _ = archive_case(store)
     record(data=b"a" * 12)
     for i in range(12):
-        assert (await call(byte_range=[i, i + 1]))["result"]["material_ref"] == f"E{i+1}"
+        assert (await call(byte_range=[i, i + 1]))["result"]["material_ref"] == f"window:O1:{i}:{i+1}"
     with store.transaction(write=False) as tx:
-        assert len(tx.observation_spans(CASE, "O1")) == 12
+        assert not tx.observation_spans(CASE, "O1")
+        assert len(tx.history(CASE, actor)) == 12
         assert not material_delivered(tx, CASE, actor)
         ledger = tx.budget(CASE)[1]
         assert ledger.used[Budget.MODEL_RAW_BYTES] == 12 and not ledger.reservations
@@ -245,12 +246,12 @@ def test_span_storage_preserves_limits_per_window_and_case(tmp_path):
             tx.retain_span(CASE, span.model_copy(update={"slice_digest": "f" * 64}))
         with pytest.raises(ContractViolation, match="EVIDENCE_SPAN_INVALID"):
             tx.retain_span("foreign", span)
-        with pytest.raises(ContractViolation, match="EVIDENCE_SPAN_INVALID"):
-            register_span(tx, CASE, "O1", raw, 0, data[:MAX_WINDOW_BYTES + 1])
+        large = register_span(tx, CASE, "O1", raw, 0, data[:MAX_WINDOW_BYTES + 1])
+        assert large.end_byte == MAX_WINDOW_BYTES + 1
         with pytest.raises(ContractViolation, match="EVIDENCE_SPAN_INVALID"):
             register_span(tx, CASE, "O1", raw, len(data), b"x")
     with store.transaction(write=False) as tx:
-        assert len(tx.observation_spans(CASE, "O1")) == 9
+        assert len(tx.observation_spans(CASE, "O1")) == 10
 
 
 async def test_empty_first_search_page_preserves_later_hit(tmp_path):

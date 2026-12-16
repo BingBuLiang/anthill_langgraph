@@ -1,15 +1,18 @@
 """Single temporary Case projection. Full v2 windowing and view selection are pending."""
 
 from hashlib import sha256
-from json import dumps, loads
+from json import dumps
 
 from anthill.case.records import current_epochs
-from anthill.context.cognition import diagnosis_context, project_knowledge
+from anthill.context.cognition import diagnosis_context, incoming_relations, project_knowledge
 from anthill.context.feedback import repetition_feedback, topology_discovery_feedback
 from anthill.context.history import project_message
-from anthill.context.observation import observation_index
+from anthill.context.observation import evidence_metadata, observation_index
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
-from anthill.evidence.sources import evidence_source
+from anthill.evidence.anchors import capture_for, verify_slice
+from anthill.evidence.coverage import range_gaps
+from anthill.evidence.sources import delivered_archive_ranges, evidence_source
+from anthill.host.budget import BudgetResource
 from anthill.host.history import (
     GENERAL,
     SCOPING,
@@ -98,6 +101,103 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
     return context
 
 
+def _message_evidence(events, topology, state, current, incoming):
+    """Use only the selected objects and one incoming Claim hop of an open assignment."""
+    pins, hypotheses = set(), set()
+    for event in events:
+        msg = event.get("message", {})
+        if msg.get("primitive") not in {"HANDOFF", "REQUEST"}:
+            continue
+        for ref in msg.get("references", ()):
+            if msg["primitive"] == "HANDOFF" and ref in topology:
+                row = topology[ref]
+                supports = list(row.get("supports", ()))
+                for values in row.get("properties", {}).values():
+                    if isinstance(values, list):
+                        supports.extend(value for value in values if isinstance(value, dict))
+                pins.update(p for s in supports for p in s.get("sources", ()) if p.startswith("E"))
+        if msg.get("hypothesis") in current:
+            hypotheses.add(msg["hypothesis"])
+    for target in hypotheses:
+        for edge in incoming.get(target, ()):
+            src = edge.source
+            if src.ref.startswith("E"):
+                pins.add(src.ref)
+            elif (claim := state.claims.get(src.ref)) and claim.version == src.version:
+                pins.update(e.source.ref for e in incoming.get(f"{src.ref}@{src.version}", ())
+                            if e.source.ref.startswith("E"))
+    return pins
+
+
+def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid):
+    """Stage exact text once. Keep locators when delivery would exceed remaining resources."""
+    bodies, ranges, captures = [], {}, {}
+    budget = tx.budget(case_id)[1]
+    turn = tx.instances(case_id)[actor]["turn"]
+
+    def available(resource):
+        return budget.available(resource) + budget.reservations.get(turn, {}).get(resource, 0)
+
+    costs = {}
+    for entry in output["evidence_index"]:
+        pin = entry["version_ref"]
+        if pin not in pins or pin in refs:
+            continue
+        span = tx.span(case_id, pin)
+        if any(ref.startswith("window:" + span.observation_id + ":")
+               and int(ref.split(":")[2]) <= span.start_byte and int(ref.split(":")[3]) >= span.end_byte
+               for ref in refs):
+            refs.add(pin)
+            continue
+        row = tx.observation(case_id, span.observation_id)
+        raw = capture_for(row, span)
+        if span.observation_id not in ranges:
+            ranges[span.observation_id] = delivered_archive_ranges(
+                tx, case_id, actor, span.observation_id, span.stream, span.blob_digest)
+        prior = ranges[span.observation_id]
+        interval = (span.start_byte, span.end_byte)
+        key = span.observation_id, raw.digest
+        charge = {} if pin in prepaid else {
+            BudgetResource.MODEL_RAW_BYTES: sum(b - a for a, b in range_gaps(interval, prior)),
+            BudgetResource.ARCHIVE_SCAN_BYTES: 0 if key in captures else raw.captured_bytes,
+        }
+        if any(costs.get(k, 0) + v > available(k) for k, v in charge.items()):
+            continue
+        if key not in captures:
+            captures[key] = tx.raw_outputs(case_id).read_capture(
+                raw.digest, raw.captured_bytes, account=lambda _: None,
+            )
+        data = captures[key][span.start_byte:span.end_byte]
+        verify_slice(row, raw, span, data)
+        for k, v in charge.items():
+            if v:
+                costs[k] = costs.get(k, 0) + v
+        prior.append((*interval, span.slice_digest))
+        bodies.append({"material_ref": pin, "device": span.device, "command": span.command,
+                       "observation_id": span.observation_id, "byte_range": list(interval),
+                       "text": data.decode("utf-8")})
+        refs.add(pin)
+    if bodies:
+        output["evidence_bodies"] = bodies
+    if costs:
+        output["source_revision"]["delivery_cost"] = costs
+
+
+def _project_evidence(tx, case_id, actor, output, refs, material, delivered, source_refs,
+                      shared, chosen, newest, pressure):
+    source_refs = source_refs | shared | chosen
+    # Additional visible spans are locators only and never grant another actor a receipt.
+    index = output.setdefault("evidence_index", [])
+    indexed = {item["version_ref"] for item in index}
+    for pin in sorted(delivered | refs | source_refs):
+        if pin.startswith("E") and pin not in indexed and material(tx, case_id, pin) == pin:
+            span = tx.span(case_id, pin)
+            index.append(evidence_metadata(case_id, pin, (tx.observation(case_id, span.observation_id), span)))
+    pins = newest if pressure else shared | chosen
+    if pins:
+        _share_bodies(tx, case_id, actor, output, pins, refs, delivered | chosen)
+
+
 def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, project_history,
                     material, skills, roles, epochs, pressure=False) -> dict:
     """Read existing stores and return only references eligible for wire confirmation."""
@@ -107,7 +207,10 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     output, refs, received = project_history(
         tx, case_id, actor, history, structure, pressure=pressure,
     )
+    locators = output.pop("_locators", set())
     revision = source_revision(tx, case_id)
+    if "_visible_skills" in output:
+        revision["visible_skills"] = output.pop("_visible_skills")
     execution = (tx.execution(case_id)[0], case.task.revision, current_epochs(tx, case_id).model_dump())
     revision["execution"] = sha256(dumps(execution).encode()).hexdigest()
     if pressure:
@@ -115,13 +218,35 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     output["source_revision"] = revision
     if "load_skill" in roles.get(role).tool_tags:
         output["skill_catalog"] = skills.catalog()
+    chosen = output.pop("_selected")
+    newest = output.pop("_newest")
+    delivered = material_delivered(tx, case_id, actor)
+    shared = {pin for _, entry in tx.actor_events(case_id, actor, kinds=("material_delivered",))
+              for pin in entry.get("shared_spans", ())}
+    for event in events:
+        msg = event.get("message", {})
+        if msg.get("primitive") not in {"REQUEST", "HANDOFF", "REPORT"}:
+            continue
+        if msg.get("primitive") == "REPORT" and msg.get("body_withheld"):
+            continue
+        shared.update(ref for ref in msg.get("references", ()) if ref.startswith("E"))
+        if msg.get("verdict"):
+            basis = tx.message(case_id, msg["message_id"], include_basis=True)["claim_basis"]
+            for pin in msg.get("references", ()):
+                shared.update(basis.get(pin, {}).get("evidence", ()))
     if role not in {SCOPING, GENERAL, VERIFIER}:
+        if "read_observation" in roles.get(role).tool_tags:
+            output["observation_summary"] = observation_index(
+                observations, actor=actor, verification=False,
+            )
+        if "inspect_evidence" in roles.get(role).tool_tags or chosen:
+            _project_evidence(tx, case_id, actor, output, refs, material, delivered, locators,
+                              shared, chosen, newest, pressure)
         output["material_refs"] = sorted(refs)
         return output
 
     verification = role == VERIFIER
     output["observation_summary"] = observation_index(observations, actor=actor, verification=verification)
-    delivered = material_delivered(tx, case_id, actor)
     state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
     targets = assigned_hypotheses(tx, case_id, actor) if verification else set()
     requests = tx.relations(case_id)
@@ -141,6 +266,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         if message["primitive"] == "REQUEST":
             if message["message_id"] in requests:
                 focus.update(message.get("targets", ()))
+                focus.update(message.get("references", ()))
         else:
             focus.update(message.get("references", ()))
     handoff = any(event.get("message", {}).get("primitive") == "HANDOFF" for event in events)
@@ -189,9 +315,12 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         row = state.hypothesis(key) or state.claims.get(key)
         if row and pin == f"{key}@{row.version}":
             current.add(pin)
+    incoming = incoming_relations(state) if role != SCOPING else {}
+    shared.update(_message_evidence(events, topology_pins, state, current, incoming))
+    source_refs.update(locators)
     view = project_knowledge(
         role, topology=selection, state=state, can_view=can_view, targets=current,
-        evidence_index=evidence_index,
+        evidence_index=evidence_index, incoming=incoming,
     )
     output.update(view)
     if selected or handoff:
@@ -221,25 +350,8 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         diagnostic = diagnosis_context(tx, case, actor, structure, state=state, graph_pins=graph_pins)
         output.update(diagnostic)
         refs.update(row["result_ref"] for row in diagnostic.get("diagnostic_coverage", ()))
-    # Additional visible spans are locators only and never grant another actor a receipt.
-    index = output.setdefault("evidence_index", [])
-    indexed = {item["version_ref"] for item in index}
-    for pin in sorted(delivered | refs | source_refs):
-        if pin.startswith("E") and pin not in indexed and material(tx, case_id, pin) == pin:
-            span = tx.span(case_id, pin)
-            index.append({"version_ref": pin, "observation_id": span.observation_id,
-                          "stream": span.stream, "byte_range": [span.start_byte, span.end_byte]})
-    # Only suggest a range already discoverable in this actor's current view.
-    for feedback in output["feedback"]:
-        if feedback.get("reason_code") != "EVIDENCE_NOT_DELIVERED":
-            continue
-        call = history[-1][0]["tool_calls"][feedback["ordinal"]]
-        ref = loads(call["function"]["arguments"])["ref"]
-        locator = next((item for item in index if item["version_ref"] == ref), None)
-        if locator:
-            feedback["read"] = {
-                "observation": locator["observation_id"], "byte_range": locator["byte_range"],
-            }
+    _project_evidence(tx, case_id, actor, output, refs, material, delivered, source_refs,
+                      shared, chosen, newest, pressure)
     output["material_refs"] = sorted(refs)
     return output
 
@@ -247,15 +359,23 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
 def fold_for_capacity(tx, case_id, actor, context, project):
     """Retry only an unsent, oversized request. Preserve the original task and inbox."""
     original = context["projection"]
-    if not project or not any(ref.startswith("E") for ref in original.get("material_refs", ())):
+    if not project or not any(ref.startswith(("E", "window:")) for ref in original.get("material_refs", ())):
         return None
     folded = project(tx, case_id, actor, tx.history(case_id, actor),
                      events=context["events"], pressure=True)
+    revision = dict(original["source_revision"])
+    revision.pop("delivery_cost", None)
     if (folded.pop("skill_catalog", None) != context.get("skill_catalog")
-            or folded["source_revision"] != {**original["source_revision"], "capacity_pressure": True}
+            or folded["source_revision"] != {**revision, "capacity_pressure": True}
             or folded["material_refs"] == original["material_refs"]):
         return None
-    return {**context, "projection": folded}
+    received = material_delivered(tx, case_id, actor) | set(folded["material_refs"])
+    events = [dict(item) for item in context["events"]]
+    for item in events:
+        if message := item.get("message"):
+            if indirect := source_only_refs(message.get("references", ()), received):
+                item["source_only_refs"] = indirect
+    return {**context, "projection": folded, "events": events}
 
 
 def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, project):

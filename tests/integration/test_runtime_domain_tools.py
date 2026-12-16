@@ -212,7 +212,7 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
             raw = restore["result"]
             assert raw["text"] == data.decode()
             pin = raw["material_ref"]
-            assert tx.span(CASE, pin).observation_id == observation.observation_id
+            assert not tx.spans(CASE) and raw["observation_id"] == observation.observation_id
             context = json.loads(wires[1]["messages"][-1]["content"])
             assert pin in context["projection"]["material_refs"]
             assert receipt["result"]["material_ref"] == pin

@@ -138,12 +138,10 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
             for e in logs
             if e.get("name") == "load_skill" and e.get("result", {}).get("status") == "LOADED"
         ]
-        assert [e["result"]["skill_id"] for e in loads] == ["diagnostic.ospf"] * 2
+        assert [e["result"]["skill_id"] for e in loads] == ["diagnostic.ospf"]
         [observation] = tx.observations(CASE)
-        [evidence] = tx.spans(CASE)
         assert observation.operation == READ_CLI
-        assert evidence.observation_id == observation.observation_id
-        assert evidence.span_id == "E1"
+        assert not tx.spans(CASE)
         assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1
 
 

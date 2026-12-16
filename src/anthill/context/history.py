@@ -6,14 +6,24 @@ from json import dumps
 from pydantic import ValidationError
 
 from anthill.contracts.errors import DomainError, PermissionDenied
-from anthill.evidence.anchors import verified_restore
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.search import search_locator_current
-from anthill.evidence.sources import inspection_visible, source_is_current
+from anthill.evidence.sources import inspection_visible, source_is_current, verified_restore
 from anthill.host.history import COGNITION_WRITE_EVENTS, material_delivered, source_only_refs
 from anthill.host.policy import cli_allowed
-from anthill.knowledge.tools import SkillLoadProposal
+from anthill.knowledge.tools import SkillLoadProposal, skill_identity
 from anthill.topology.versions import topology_rows, topology_version
+
+_RAW_ACTIONS = OBSERVATION_READ_ACTIONS | {"read_cli", "inspect_evidence"}
+
+
+def _line_hint(line):
+    """Keep both the keyword and trailing value without duplicating the complete line."""
+    line = line.strip()
+    if len(line) < 2:
+        return line
+    middle = len(line) // 2
+    return line[:min(middle, 12)] + "…" + line[max(middle, len(line) - 8):]
 
 
 def history_hooks(*, authorize, resolve, material, catalog, allow_text):
@@ -70,12 +80,25 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
         visible_bodies = {}
         visible_reports = {}
         actions = {(e["turn"], e["ordinal"]): e for _, batch in history for e in batch}
-        # Keep one exact body per authorized span across turns, including restores.
-        retained = {
-            result["material_ref"]: key for key, event in actions.items()
-            if isinstance(result := event.get("result"), dict) and "text" in result
-            and result.get("material_ref") and event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}
-        }
+        # A selection closes earlier windows of this actor only. Reads in the same
+        # model response have not yet been shown, so they start a new visibility period.
+        retained, selected, newest = {}, set(), set()
+        for _, batch in history:
+            for event in batch:
+                if event["name"] != "record_evidence" or event["outcome"] != "EXECUTED":
+                    continue
+                result = event["result"]
+                oid = result["observation_id"]
+                retained = {pin: key for pin, key in retained.items()
+                            if not pin.startswith(f"window:{oid}:")}
+                selected.update(result["evidence_refs"])
+                if (event["turn"], event["ordinal"]) in latest:
+                    newest.update(result["evidence_refs"])
+            for event in batch:
+                result = event.get("result")
+                if (event["name"] in _RAW_ACTIONS and isinstance(result, dict)
+                        and "text" in result and result.get("material_ref")):
+                    retained[result["material_ref"]] = event["turn"], event["ordinal"]
         if pressure:
             # Preserve the latest reads, including repeats pointing at an older body.
             retained = {
@@ -83,6 +106,12 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                 if isinstance(result := actions[key].get("result"), dict)
                 and (pin := result.get("material_ref")) in retained
             }
+        windows = [
+            actions[key]["result"] for pin, key in retained.items()
+            if pin.startswith("window:") and _feedback_current(
+                actions[key], material, tx, case_id, structure, actor, allow_text)
+        ]
+        locators = set()
         received_messages = []
         for entry in read(tx, case_id, actor, kinds=("delivery", "response")):
             if entry["kind"] == "delivery":
@@ -112,9 +141,9 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     value = {"status": "HISTORICAL_OUTCOME_UNAVAILABLE"}
                 else:
                     key = entry["turn"], ordinal
-                    raw = event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}
+                    raw = event["name"] in _RAW_ACTIONS
                     result = event.get("result")
-                    has_body = raw and isinstance(result, dict) and "text" in result
+                    has_body = raw and isinstance(result, dict) and "text" in result and "material_ref" in result
                     safe = _feedback_current(event, material, tx, case_id, structure, actor, allow_text)
                     if event["name"] == "list_commands" and "result" in event:
                         row = event["result"]
@@ -146,19 +175,42 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                             value = {**value, "result": {**value["result"], "in_historical_events": True}}
                         else:
                             value = {**value, "result": {**value["result"], "messages": [msg]}}
-                    if (safe and event["name"] == "inspect_evidence" and key not in latest
-                            and isinstance(result, dict) and "text" in result):
+                    if (safe and result and isinstance(result, dict) and key not in latest
+                            and result.get("status") == "HISTORICAL_ONLY"):
                         del value["result"]["text"]
                     if safe and has_body and retained.get(result["material_ref"]) == key:
-                        refs.add(result["material_ref"])
+                        pin = result["material_ref"]
+                        refs.add(pin)
+                        if pin.startswith("E") and any(
+                            w["observation_id"] == result["observation_id"]
+                            and w["start_byte"] <= result["start_byte"]
+                            and w["end_byte"] >= result["end_byte"] for w in windows
+                        ):
+                            del value["result"]["text"]
+                            value["result"]["text_in_observation"] = True
                     elif safe and has_body:
                         # Strip only after checking the exact archive, version and coordinates.
                         del value["result"]["text"]
                         value["result"].pop("raw_delivery", None)
-                        value["result"]["restore"] = {
-                            "observation": result["observation_id"],
-                            "byte_range": [result["start_byte"], result["end_byte"]],
-                        }
+                        if result["material_ref"].startswith("E"):
+                            locators.add(result["material_ref"])
+                            value["result"]["inspect_evidence"] = {"ref": result["material_ref"]}
+                        else:
+                            row = tx.observation(case_id, result["observation_id"])
+                            value["result"].update(device=row.device, command=row.request.command)
+                            value["result"]["restore"] = {
+                                "observation": result["observation_id"],
+                                "byte_range": [result["start_byte"], result["end_byte"]],
+                            }
+                    if (safe and raw and "text" in value.get("result", {})
+                            and result.get("material_ref", "").startswith("window:")):
+                        # Number short locators separately so the archived text remains byte-exact.
+                        lines = result["text"].removesuffix("\n").split("\n")
+                        if len(lines) > 1:
+                            value["result"]["line_hints"] = {
+                                str(i): _line_hint(line)
+                                for i, line in enumerate(lines, result["lines_read"][0])
+                            }
                     if safe and key in latest:
                         replayed[key] = call["id"]
                 messages.append(tool_result(call["id"], {
@@ -206,12 +258,24 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
         for event in feedback:
             result = event.get("result")
             if isinstance(result, dict) and "material_ref" in result:
-                refs.add(result["material_ref"])
+                if not result["material_ref"].startswith(("window:", "E")):
+                    refs.add(result["material_ref"])
             if event["name"] == "query_topology" and isinstance(result, dict):
                 refs.update(topology_pins[key] for key in topology_rows(result) if key in topology_pins)
             if event["name"] in COGNITION_WRITE_EVENTS and isinstance(result, dict):
                 refs.update(pin for key in ("claims", "hypotheses") for pin in result.get(key, ()))
-        return {"native_history": messages, "feedback": index}, refs, received_messages
+        output = {"native_history": messages, "feedback": index}
+        if visible_bodies:
+            output["_visible_skills"] = [list(key) for key in visible_bodies]
+            output["loaded_skills"] = [
+                {"skill_id": skill, "section_id": section, "skill_version": version,
+                 **({"reference_version": ref} if ref else {})}
+                for skill, section, version, ref, _ in visible_bodies
+            ]
+        output["_selected"] = selected
+        output["_newest"] = newest
+        output["_locators"] = locators
+        return output, refs, received_messages
 
     return project_history, recalled_message
 
@@ -220,10 +284,15 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
     result = event.get("result")
     if not isinstance(result, dict):
         return True
+    if event["name"] == "search_evidence":
+        return allow_text and all(material(tx, case_id, m["ref"]) == m["ref"]
+                                  for m in result["matches"])
+    if event["name"] == "record_evidence":
+        return allow_text and all(material(tx, case_id, p) == p for p in result["evidence_refs"])
     if event["name"] == "inspect_evidence":
         if result.get("status") == "HISTORICAL_ONLY":
             return inspection_visible(tx, case_id, actor, result, allow_text)
-        return material(tx, case_id, result["evidence_id"]) == result["evidence_id"]
+        return allow_text and verified_restore(tx, case_id, result, material) is not None
     if event["name"] == "query_topology" or "_selection_version" in result:
         return result.get("_selection_version") == topology_version(structure)
     if event["name"] == "assert_structure":
@@ -241,8 +310,10 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
     if event["name"] in OBSERVATION_SEARCH_ACTIONS:
         return search_locator_current(tx, case_id, result)
     if event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"} and "text" in result:
-        return verified_restore(tx, case_id, result, material) is not None
+        return allow_text and verified_restore(tx, case_id, result, material) is not None
     if pin := result.get("material_ref"):
+        if pin.startswith("window:"):
+            return allow_text
         return material(tx, case_id, pin) == pin
     if "text" in result and "observation_id" in result:
         # Text with no substantive durable source cannot be republished after a later turn.
@@ -290,10 +361,12 @@ def _project_skill_result(result, call, visible, turn, ordinal):
         "status", "skill_id", "skill_version", "section_id", "reference_version", "references",
         "applicability_status", "version_verified", "source_ref", "content_digest",
     ) if key in result}
-    if digest in visible:
-        return {**projected, "status": "ALREADY_VISIBLE", "content_in": visible[digest],
-                "guidance": "Use the currently available skill content."}
-    visible[digest] = {"turn": turn, "ordinal": ordinal}
+    identity = skill_identity(result)
+    if identity in visible:
+        return {"status": "ALREADY_VISIBLE", "skill_id": request.skill_id,
+                "section_id": result["section_id"], "skill_version": result["skill_version"],
+                "content_in": visible[identity], "guidance": "Already loaded. Use the visible skill."}
+    visible[identity] = {"turn": turn, "ordinal": ordinal}
     return {**projected, "content": body}
 
 

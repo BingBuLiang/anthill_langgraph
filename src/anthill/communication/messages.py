@@ -25,6 +25,9 @@ class Request(StrictModel):
         "version returned by record_hypotheses or revise_hypothesis. Required for HVA. "
         "Do not construct a reference from a mechanism description. Omit for Scoping.",
     )
+    references: list[Text] = Field(
+        default_factory=list, description="Delivered E IDs to share with the recipient."
+    )
     targets: list[Text] = Field(
         default_factory=list, description="Topology focus, never access restrictions."
     )
@@ -83,7 +86,7 @@ class Handoff(StrictModel):
 
     receiver: Text = Field(description="Recipient role ID.")
     references: list[Text] = Field(
-        description="Select relevant references. Scoping selects node or edge IDs "
+        description="Select delivered E IDs or current node or edge IDs "
                     "from the current topology overview or query_topology."
     )
 

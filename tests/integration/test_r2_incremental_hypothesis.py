@@ -8,7 +8,7 @@ from test_runtime_evaluation import (
     CASE,
     FACT,
     HVA,
-    INSPECT,
+    RECORD_SAMPLE,
     WAIT,
     append_observation,
     diagnose,
@@ -43,7 +43,7 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
         feedback = ctx["projection"]["feedback"]
         if cap == HVA:
             if n == 1:
-                return [INSPECT]
+                return [RECORD_SAMPLE]
             if n == 2:
                 return [
                     (
@@ -97,7 +97,7 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
                         ]
                     },
                 ),
-                INSPECT,
+                RECORD_SAMPLE,
             ]
         if n == 2:
             refs["target"] = feedback[0]["result"]["hypotheses"][0]

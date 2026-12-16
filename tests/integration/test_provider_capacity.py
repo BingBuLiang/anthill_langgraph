@@ -42,12 +42,12 @@ async def test_capacity_retry(tmp_path, monkeypatch, status, error, outcome):
         if n == 2:
             return [query()]
         if n == 3:
-            assert [r["material_ref"] for r in bodies(wires[-1])] == ["E1"]
+            assert [r["material_ref"] for r in bodies(wires[-1])] == ["window:O1:0:13"]
             if error:
                 return httpx.Response(status, json={"error": error})
         if n == 4 and error:
             assert not bodies(wires[-1])
-            assert "E1" not in ctx["projection"]["material_refs"]
+            assert "window:O1:0:13" not in ctx["projection"]["material_refs"]
             assert wires[-1]["max_tokens"] == wires[-2]["max_tokens"] == 6000
             assert wires[-1]["tools"] == wires[-2]["tools"]
             if outcome == "twice":

@@ -4,6 +4,7 @@ from hashlib import sha256
 from json import loads
 
 from anthill.contracts.errors import ContractViolation
+from anthill.evidence.anchors import window_ref
 from anthill.topology.versions import entity_ref, topology_version
 
 GENERAL = "diagnosis.general"
@@ -18,7 +19,7 @@ def material_delivered(tx, case_id, actor):
         for event in tx.diagnosis_events(case_id)
         if event["kind"] == "material_delivered" and event["actor"] == actor
         for ref in event["refs"]
-        if not ref.startswith("E") or ref in event.get("raw_spans", ())
+        if not ref.startswith(("E", "window:")) or ref in event.get("raw_spans", ())
     } | {
         pin for _, pins in delivered_messages(tx, case_id, actor) for pin in pins
         if pin.startswith(("claim:", "hyp:", "topology:"))
@@ -54,6 +55,7 @@ def _confirmed_material(tx, case_id, projection, materials):
     for item in projection.get("native_history", ()):
         if item["role"] == "tool":
             candidates.append(loads(item["content"]).get("result"))
+    candidates.extend(projection.get("evidence_bodies", ()))
     pending = {ref for ref in materials if ref.startswith("topology:")}
     if pending:
         for row in tx.diagnosis_events(case_id):
@@ -74,15 +76,39 @@ def _confirmed_material(tx, case_id, projection, materials):
         if entities:
             tx.record(case_id, kind="topology_archived", entities=entities)
     spans = set()
+    selected = {pin: tx.span(case_id, pin) for pin in materials if pin.startswith("E")}
     for result in candidates:
         if not isinstance(result, dict) or not isinstance(text := result.get("text"), str):
             continue
-        pin = result.get("material_ref") or result.get("evidence_ref")
-        if pin not in materials or pin in spans or not pin.startswith("E"):
+        if result.get("status") == "HISTORICAL_ONLY":
             continue
-        span = tx.span(case_id, pin)
-        if span and sha256(text.encode()).hexdigest() == span.slice_digest:
+        pin = result.get("material_ref") or result.get("evidence_ref")
+        if not pin or pin not in materials:
+            continue
+        data = text.encode()
+        if pin.startswith("window:"):
+            start = result["start_byte"]
+            if (pin != window_ref(result["observation_id"], start, result["end_byte"])
+                    or start + len(data) != result["end_byte"]):
+                continue
             spans.add(pin)
+        # A selected E may already be contained in an exact visible observation window.
+        for ref, span in selected.items():
+            if not span or ref in spans:
+                continue
+            if ref == pin and result.get("observation_id") == span.observation_id and (
+                result.get("byte_range") == [span.start_byte, span.end_byte]
+            ):
+                part = data
+            elif (pin.startswith("window:") and span.observation_id == result.get("observation_id")
+                  and span.stream == result.get("stream")
+                  and result["start_byte"] <= span.start_byte < span.end_byte <= result["end_byte"]):
+                start = result["start_byte"]
+                part = data[span.start_byte-start:span.end_byte-start]
+            else:
+                continue
+            if sha256(part).hexdigest() == span.slice_digest:
+                spans.add(ref)
     return sorted(spans)
 
 
@@ -124,7 +150,10 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
                   confirmed=receipts, references=references)
     if materials:
         raw = _confirmed_material(tx, case_id, context["projection"], set(materials))
+        shared = [b["material_ref"] for b in context["projection"].get("evidence_bodies", ())
+                  if b["material_ref"] in raw]
         tx.record(case_id, kind="material_delivered", actor=actor, turn=turn, refs=list(materials),
+                  **({"shared_spans": shared} if shared else {}),
                   **({"raw_spans": raw} if raw else {}))
     return True
 

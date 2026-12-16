@@ -4,6 +4,7 @@ from hashlib import sha256
 
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue, bind_delivered_version
+from anthill.evidence.anchors import span_bytes
 from anthill.host.history import assigned_hypotheses, delivery_receipt, material_delivered
 from anthill.host.policy import require_current_basis
 from anthill.reasoning.cognition import stage_cognition
@@ -197,10 +198,8 @@ def recover_cognition(tx, case_id):
             valid = (raw and ref == version and delivery_receipt(tx, case_id, edge.producer.instance_handle, ref) in edge.citation_receipt_ids
                      and span.end_byte <= raw.captured_bytes)
             if valid:
-                window = tx.raw_outputs(case_id).read_range(
-                    raw.digest, raw.captured_bytes, span.start_byte, span.end_byte, account=lambda _: None,
-                )
-                valid = sha256(window.data).hexdigest() == span.slice_digest
+                data = span_bytes(tx.raw_outputs(case_id), raw, span)
+                valid = sha256(data).hexdigest() == span.slice_digest
         if not valid:
             raise ContractViolation("COGNITION_SOURCE_CORRUPT")
     return state

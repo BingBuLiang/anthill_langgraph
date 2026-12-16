@@ -8,7 +8,7 @@ from test_runtime_evaluation import (
     CASE,
     GDA,
     HVA,
-    INSPECT,
+    RECORD_SAMPLE,
     WAIT,
     append_observation,
     diagnose,
@@ -21,7 +21,6 @@ from test_structural_assertions_k4 import (
     StructuralEnvironment,
     interface,
     record_nodes,
-    restore,
 )
 
 from anthill.case.records import CaseStatus
@@ -50,7 +49,7 @@ def capture(store, name, text):
             raw_output_refs=(RawOutputRef(stream="stdout", digest=digest,
                                            captured_bytes=len(data), capture_complete=True),),
         ))
-    return restore(row.observation_id)
+    return "record_evidence", {"observation_id": row.observation_id, "line_ranges": [[1, 3]]}
 
 
 @pytest.mark.parametrize("withdraw", [False, True])
@@ -72,7 +71,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
                 pins["scoping"] = ctx["inbound"][0]
                 return [capture(store, "old", "interface eth0\n!\nend\n")]
             if n == 2:
-                pins["source"] = feedback[0]["result"]["material_ref"]
+                pins["source"] = feedback[0]["result"]["evidence_refs"][0]
                 return [record_nodes([pins["source"]], interface())]
             if n == 3:
                 assert feedback[0]["result"]["status"] == "UPDATED"
@@ -97,7 +96,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
             if n == 1:
                 assert ctx["events"][0]["message"]["hypothesis"] == pins["hyp"]
                 pins["hva"] = ctx["inbound"][0]
-                return [INSPECT]
+                return [RECORD_SAMPLE]
             if n == 2:
                 return [("record_claims", {"claims": [{"name":"state", "statement":"Closed.", "sources":[pins["state"]]}]})]
             if n == 3:
@@ -114,9 +113,9 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
             return [("record_hypotheses", {"hypotheses": [{
                 "mechanism": "A closed state on eth0 prevents the operation.",
                 "rationale": "Check state.", "fault_targets": ["EXAMPLE"], "sources": [pins["node"]],
-            }]}), INSPECT]
+            }]}), RECORD_SAMPLE]
         if n == 3:
-            pins["state"] = feedback[1]["result"]["material_ref"]
+            pins["state"] = feedback[1]["result"]["evidence_refs"][0]
             [pins["hyp"]] = feedback[0]["result"]["hypotheses"]
             return [("request", {"receiver": HVA, "instruction": "Check mechanism.",
                                  "hypothesis": pins["hyp"]}), WAIT]

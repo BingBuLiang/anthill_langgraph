@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from test_ca_a_structural_discovery import read, run_captures
+from test_runtime_evaluation import RECORD_SAMPLE
 from test_runtime_evaluation import CASE, GDA, WAIT
 from test_structural_assertions_k4 import SCOPING, interface, record_nodes
 
@@ -43,7 +44,12 @@ async def test_archived_overview_handoff(tmp_path, monkeypatch, last):
     def respond(ctx):
         if ctx["capability"] == GDA:
             return [WAIT]
-        n = len(menus)
+        if len(menus) == 4:
+            return [("record_evidence", {
+                "observation_id": row["observation_id"],
+                "line_ranges": [[1, len(captures[row["device"]][row["request"]["command"]].splitlines())]],
+            }) for row in rows[:3]]
+        n = len(menus) - int(len(menus) > 4)
         if n == 5:
             graph = ctx["projection"]["topology"]
             assert len(graph["nodes"]) == len(graph["edges"]) == 8
@@ -53,8 +59,12 @@ async def test_archived_overview_handoff(tmp_path, monkeypatch, last):
             for item in feedback:
                 result = item["result"]
                 assert result["reused"] and result["physical_reads"] == 0
-                assert result["raw_delivery"] == "ALREADY_VISIBLE"
-                assert "No new" in result["guidance"]
+                if result["raw_delivery"] == "ATTACHED":
+                    assert result["observation_id"] in {"O1", "O2", "O3"}
+                    assert result["text"]
+                else:
+                    assert result["raw_delivery"] == "ALREADY_VISIBLE"
+                    assert "No new" in result["guidance"]
         if n in (16, 17):
             assert ctx["stall_feedback"]["idle_rounds"] == n - 13
             assert "read_cli" in menus[-1]
@@ -69,13 +79,13 @@ async def test_archived_overview_handoff(tmp_path, monkeypatch, last):
         question="Destination 192.0.2.10 is unreachable from CORE_SW_01.",
     )
     assert len(reads) == len(rows)
-    assert wires[19]["capability"] == GDA
-    message = wires[19]["events"][0]["message"]
+    assert wires[20]["capability"] == GDA
+    message = wires[20]["events"][0]["message"]
     expected = actions(last)[0][1]["references"]
     assert [p.split("@")[0] for p in message["references"]] == [
         f"topology:edge:{ref}" for ref in expected
     ]
-    graph = wires[19]["projection"]["topology"]
+    graph = wires[20]["projection"]["topology"]
     assert len(graph["nodes"]) == (8 if last == 19 else 2)
     assert [row["id"] for row in graph["edges"]] == expected
     with store.transaction(write=False) as tx:
@@ -93,23 +103,25 @@ async def test_filter_handoff_references(tmp_path, monkeypatch, valid):
         if len(menus) == 1:
             return [read("ip addr")]
         if len(menus) == 2:
+            return [RECORD_SAMPLE]
+        if len(menus) == 3:
             return [record_nodes(["E1"], interface("N"), interface("other"))]
         refs = ["missing", "topology:node:N@obsolete"]
         if valid:
             refs.insert(1, "N")
-        if len(menus) == 4:
+        if len(menus) == 5:
             assert not valid and ctx["handoff"]["reason_code"] == "HANDOFF_REJECTED"
             [error] = ctx["projection"]["feedback"]
             assert error["reason_code"] == "REFERENCE_DENIED"
             assert "missing" in str(error["detail"])
-        assert len(menus) <= 4
+        assert len(menus) <= 5
         return [("handoff", {"receiver": GDA, "references": refs})]
 
     _, wires, _ = await run_captures(
         store, monkeypatch, respond, {"EXAMPLE": {"ip addr": "N and other up\n"}},
         root=SCOPING, menus=menus,
     )
-    received = wires[3 if valid else 4]
+    received = wires[4 if valid else 5]
     assert received["capability"] == GDA
     pins = received["events"][0]["message"]["references"]
     assert [p.split("@")[0] for p in pins] == (["topology:node:N"] if valid else [])
@@ -129,7 +141,9 @@ async def test_overview_does_not_grant_inform_or_change_recipient(tmp_path, monk
     def respond(ctx):
         if ctx["capability"] == GDA:
             return [WAIT]
-        n = len(menus)
+        if len(menus) == 2:
+            return [RECORD_SAMPLE]
+        n = len(menus) - int(len(menus) > 2)
         if n == 1:
             return [read("ip addr")]
         if n == 2:
@@ -148,5 +162,5 @@ async def test_overview_does_not_grant_inform_or_change_recipient(tmp_path, monk
         store, monkeypatch, respond, {"EXAMPLE": {"ip addr": "N up\n"}},
         root=SCOPING, menus=menus,
     )
-    assert wires[5]["capability"] == GDA
-    assert len(wires[5]["events"][0]["message"]["references"]) == 1
+    assert wires[6]["capability"] == GDA
+    assert len(wires[6]["events"][0]["message"]["references"]) == 1

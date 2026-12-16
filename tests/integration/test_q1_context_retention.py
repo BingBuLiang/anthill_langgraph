@@ -58,7 +58,7 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path
         commands[args["command"]] = outputs.read_capture(
             raw["digest"], raw["captured_bytes"], account=lambda _: None,
         ).decode()
-    expected = dict(zip(("E1", "E2", "E3", "E4"), commands.values(), strict=True))
+    expected = dict(zip(("O1", "O2", "O3", "O4"), commands.values(), strict=True))
     # Call 9 was rejected in the archive. Supply explicitly synthetic replies.
     for _, args in actions(9):
         commands[args["command"]] = "Mock physical interface example0 up\n"
@@ -71,8 +71,9 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path
         n = turns[role]
         wire = wires[-1]
         menu = {tool["function"]["name"] for tool in wire["tools"]}
-        current = {r["material_ref"]: r["text"] for r in bodies(wire)}
-        assert len(current) == len(bodies(wire))
+        current = {r["observation_id"]: r["text"] for r in bodies(wire)
+                   if r["start_byte"] == 0 and r["end_byte"] == r["captured_bytes"]}
+        assert len({r["material_ref"] for r in bodies(wire)}) == len(bodies(wire))
         if role == SCOPING:
             if n <= 4:
                 return actions(n)
@@ -87,7 +88,10 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path
             if n == 10:
                 assert all(r["outcome"] == "EXECUTED" for r in ctx["projection"]["feedback"])
                 assert "stall_feedback" not in ctx
-                source = ctx["projection"]["feedback"][0]["result"]["material_ref"]
+                return [("record_evidence", {"observation_id": ctx["projection"]["feedback"][0]["result"]["observation_id"], "line_ranges": [[1, 1]]})]
+            n -= 1
+            if n == 10:
+                source = ctx["projection"]["feedback"][0]["result"]["evidence_refs"][0]
                 return [record_nodes([source], interface("example0"))]
             if n == 11:
                 return [query(node="example0")]
@@ -98,15 +102,21 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path
             assert not current
             return actions(11)
         if n == 2:
-            assert set(current) == {"E1", "E2"}
+            assert set(current) == {"O1", "O2"}
             return actions(12)
-        assert expected.items() <= current.items()
+        if n <= 21:
+            assert expected.items() <= current.items()
+        else:
+            assert current == {k: expected[k] for k in ("O3", "O4")}
         if n <= 20:
             return actions(n + 10)
         if n == 21:
+            return [("record_evidence", {"observation_id": oid, "line_ranges": [[1, 1]]})
+                    for oid in ("O1", "O2")]
+        if n == 22:
             return [("record_claims", {"claims": [{
                 "name": "comparison", "statement": "Both records describe this device.",
-                "sources": ["E1", "E2"],
+                "sources": ["E2", "E3"],
             }]}), ("record_hypotheses", {"hypotheses": [{
                 "mechanism": "A local condition could interrupt forwarding.",
             }]})]
@@ -122,7 +132,7 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path
         assert "example0" in tx.topology(CASE).nodes
         state = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE))
         assert len(state.claims) == len(state.hypothesis_refs) == 1
-        assert {"E1", "E2", "E3", "E4"} <= material_delivered(tx, CASE, GDA)
+        assert {"E1", "E2", "E3"} <= material_delivered(tx, CASE, GDA)
 
 
 async def test_implicit_restore_after_pressure_uses_current_wire(tmp_path, monkeypatch):
@@ -142,18 +152,18 @@ async def test_implicit_restore_after_pressure_uses_current_wire(tmp_path, monke
         if n == 1:
             return [read("ip addr")]
         if n == 2:
-            assert shown == {"E1"}
+            assert shown == {"window:O1:0:13"}
             return [query()]
         if n == 3:
             assert not shown
-            assert ctx["projection"]["evidence_index"][0]["version_ref"] == "E1"
+            assert not ctx["projection"]["evidence_index"]
             return [("read_observation", {"observation": "O1"})]
         if n == 4:
             restored = ctx["projection"]["feedback"][0]["result"]
             assert restored["text"] == "first record\n" and restored["reused"]
-            assert shown == {"E1"}
+            assert shown == {"window:O1:0:13"}
             return [read("ip route")]
-        assert shown == {"E1", "E2"}
+        assert shown == {"window:O1:0:13", "window:O2:0:14"}
         if n == 5:
             return [("read_observation", {"observation": "O1", "byte_range": [0, 13]})]
         if n == 6:
@@ -171,7 +181,7 @@ async def test_implicit_restore_after_pressure_uses_current_wire(tmp_path, monke
         assert len(turns) == len(wires)
         assert not any(e["kind"] == "material_delivered" and e["turn"] == turns[2]
                        for e in events)
-        assert len(tx.spans(CASE)) == 2
+        assert not tx.spans(CASE)
 
 
 async def test_empty_topology_requires_forced_handoff(tmp_path, monkeypatch):
@@ -207,11 +217,11 @@ async def test_sdk_body_limit_folds_only_before_transport(tmp_path, monkeypatch)
         if n == 1:
             return [read("ip addr")]
         if n == 2:
-            assert [r["material_ref"] for r in bodies(wires[-1])] == ["E1"]
+            assert [r["material_ref"] for r in bodies(wires[-1])] == ["window:O1:0:7800"]
             return [read("ip route")]
         if n == 3:
-            assert [r["material_ref"] for r in bodies(wires[-1])] == ["E2"]
-            assert ctx["projection"]["material_refs"] == ["E2"]
+            assert [r["material_ref"] for r in bodies(wires[-1])] == ["window:O2:0:7800"]
+            assert ctx["projection"]["material_refs"] == ["window:O2:0:7800"]
         return [WAIT]
 
     result, _, _ = await run_captures(

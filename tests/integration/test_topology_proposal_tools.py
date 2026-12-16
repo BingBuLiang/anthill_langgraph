@@ -41,7 +41,7 @@ async def test_topology_tool_feedback_correction_and_handoff(tmp_path, monkeypat
         if n == 1:
             return [restore(archive_raw(store, text="A test capture shows two connected interfaces.\n"))]
         if n == 2:
-            notes["pin"] = feedback[0]["material_ref"]
+            notes["pin"] = feedback[0]["evidence_refs"][0]
             return [record(nodes=[{"id": left, "type": "interface"}], relations=[relation])]
         if n == 3:
             last, = feedback

@@ -28,7 +28,7 @@ def test_retired_role_tools_cannot_be_called(name):
 
 
 @pytest.mark.parametrize("name,fields,required", [
-    ("request", "receiver hypothesis targets instruction", "receiver"),
+    ("request", "receiver hypothesis references targets instruction", "receiver"),
     ("report", "request_id references coverage verdict reason", "request_id"),
     ("inform", "receiver references note", "receiver"),
     ("handoff", "receiver references", "receiver references"),
