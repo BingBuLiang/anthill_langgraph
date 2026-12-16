@@ -845,6 +845,12 @@ def test_relation_adoption_and_counterevidence(authority, relation):
                 admit_finish(tx, CASE, ROOT, [saved])
             assert rejected.value.details["repair"] == "reasoning"
             assert rejected.value.details["result_ref"] == saved
+            assert rejected.value.field == "hypothesis"
+            assert rejected.value.details["conflicts"] == [
+                {"target": TARGET, "relation": "REFUTES", "withheld": True}
+            ]
+            assert tx.get(CASE).status == CaseStatus.RUNNING
+            assert tx.get(CASE).diagnosis_result is None
         else:
             # E11. Even a current SUPPORTS edge cannot confer independent support.
             with pytest.raises(ContractViolation, match="RCA_REPORT_NOT_CITED_OR_DELIVERED"):

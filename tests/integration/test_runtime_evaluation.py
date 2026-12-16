@@ -365,8 +365,21 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                     return [WAIT]
                 if preflight:
                     assert feedback[0]["outcome"] == "REJECTED", feedback
+                    if scenario in {"refuted", "conflict"}:
+                        [issue] = feedback[0]["result"]["errors"]
+                        assert issue["field"] == "reports"
+                        assert issue["conflicts"] == [
+                            {"report": refs[-1], "verdict": "REFUTED", "target": targets[0]}
+                        ]
+                    if scenario == "stale":
+                        [issue] = feedback[0]["result"]["errors"]
+                        assert issue["report_targets"] == [targets[0]]
+                        assert issue["target"].endswith("@2") and issue["reference"] == refs[0]
                     return [WAIT]
                 assert feedback[0]["outcome"] == "EXECUTED", feedback
+                with store.transaction(write=False) as tx:
+                    assert tx.get(CASE).status == CaseStatus.RUNNING
+                    assert tx.saved_result(CASE, feedback[0]["result"])
                 if scenario == "invalidated":
                     with store.transaction() as tx:
                         tx.record(CASE, kind="runtime_epochs", config_epoch="next", state_epoch="state")
