@@ -238,6 +238,9 @@ async def test_no_gain_cache_and_durable_eviction(tmp_path):
 
     with store.transaction() as tx:
         compact = prepare(tx, case, actor, initial, hooks["project"], hard_limit)
+    from anthill.context.projection import model_input
+    [entry] = model_input(compact)["projection"]["evidence_index"]
+    assert entry["consumption"] == "PREVIOUSLY_DELIVERED" and entry["referenceable"]
     assert "original-value" not in str(compact)
     assert context() == compact
     await call("query_topology", presented=compact)

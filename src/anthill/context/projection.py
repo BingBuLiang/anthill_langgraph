@@ -21,6 +21,9 @@ from anthill.host.history import (
     SCOPING,
     VERIFIER,
     assigned_hypotheses,
+    covered_spans,
+    projected_results,
+    raw_spans,
     delivered_requests,
     formal_request,
     material_delivered,
@@ -42,6 +45,12 @@ def model_input(context):
 
 def _model_projection(original):
     projection = original.copy()
+    if original.get("evidence_index"):
+        states = original["source_revision"]["presentation"]["evidence_states"]
+        projection["evidence_index"] = [
+            dict(row, consumption=state, referenceable=state != "INDEX_ONLY")
+            for row, state in zip(original["evidence_index"], states, strict=True)
+        ]
     graph = original.get("cognition", {})
     aliases = {}
     if graph.get("relations"):
@@ -292,6 +301,19 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     shared = {pin for _, entry in tx.actor_events(case_id, actor, kinds=("material_delivered",))
               for pin in (*entry.get("resident_evidence", ()), *entry.get("evidence_prefixes", {}).values())
               if pin not in excluded}
+    def presentation():
+        view = present(output, units, boundary)
+        if view.get("evidence_index"):
+            pins = set(view["material_refs"])
+            slices = raw_spans(tx, case_id, projected_results(view), pins)
+            resident = set(covered_spans(tx, case_id, slices, pins))
+            view["source_revision"]["presentation"]["evidence_states"] = [
+                "RESIDENT" if pin in resident else
+                "PREVIOUSLY_DELIVERED" if pin in delivered else "INDEX_ONLY"
+                for pin in (row["version_ref"] for row in view["evidence_index"])
+            ]
+        return view
+
     incoming_evidence, by_message = set(), {}
     for event in events:
         msg = event.get("message", {})
@@ -317,7 +339,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             _project_evidence(tx, case_id, actor, output, refs, material, delivered, locators,
                               shared, chosen, excluded, boundary["segments"])
         output["material_refs"] = sorted(refs)
-        return present(output, units, boundary)
+        return presentation()
 
     verification = role == VERIFIER
     output["observation_summary"] = observation_index(observations, actor=actor, verification=verification)
@@ -362,7 +384,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     if role == SCOPING:
         # Scoping has no graph projection. Keep locators for explicitly shared claims.
         source_refs.update(
-            edge.source.ref for edge in state.relations
+            edge.source.ref for edge in state.active_relations
             if edge.source.ref.startswith("E")
             and f"{edge.target.ref}@{edge.target.version}" in focus
         )
@@ -453,7 +475,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     _project_evidence(tx, case_id, actor, output, refs, material, delivered, source_refs,
                       shared, chosen, excluded, boundary["segments"])
     output["material_refs"] = sorted(refs)
-    return present(output, units, boundary)
+    return presentation()
 
 
 def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, project):

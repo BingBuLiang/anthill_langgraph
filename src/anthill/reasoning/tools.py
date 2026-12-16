@@ -49,8 +49,9 @@ def write_cognition(tx, case_id, actor, proposal: Proposal, *, snapshot, materia
 def cognition_reference(error):
     return {
         "stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
+        **({"reference": error.ref} if error.ref else {}),
         "message": error.guidance[:480], **{key: error.details[key] for key in (
-            "allowed_fault_targets", "current_ref",
+            "allowed_fault_targets", "current_ref", "referenceable",
         ) if key in error.details},
     }
 
@@ -70,7 +71,7 @@ def cognition_rejection(feedback):
         elif code == "COGNITION_MATERIAL_NOT_DELIVERED":
             code = "SOURCE_UNAVAILABLE"
         errors.append({"field": field, "code": code, "guidance": guidance, **{
-            key: issue[key] for key in ("allowed_fault_targets", "current_ref") if key in issue
+            key: issue[key] for key in ("allowed_fault_targets", "current_ref", "reference", "referenceable") if key in issue
         }})
     feedback["result"] = {"status": "REJECTED", "committed": False, "errors": errors}
 
@@ -116,7 +117,10 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
         if pin is None or pin not in delivered:
             raise ReferenceIssue(
                 "COGNITION_MATERIAL", "NOT_DELIVERED", field, ref,
-                guidance="Use a delivered evidence, observation span or grounded claim reference.",
+                guidance=(f"{ref} has not been delivered to this agent. Use inspect_evidence before citing it."
+                          if pin and ref.startswith("E") else
+                          f"{ref} is unavailable. Use a current, delivered source."),
+                details={"referenceable": False},
             )
         return BoundRef(ref=ref, version=pin)
 

@@ -155,9 +155,12 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
             assert any(r["source"]["ref"] == "E1" for r in graph["relations"])
             assert any(r["ref"] == "rel:1" and r["source"]["ref"] == "E1" for r in graph["relations"])
             assert "rel:1" in view["material_refs"]
-            assert any(e["version_ref"] == "E1" for e in view["evidence_index"])
+            entry = next(e for e in view["evidence_index"] if e["version_ref"] == "E1")
+            assert entry["referenceable"] == (n > 4)
+            assert entry["consumption"] == ("RESIDENT" if n > 4 else "INDEX_ONLY")
             if n == 4:
                 return [
+                    ("record_claims", {"claims": [{"statement": "Premature.", "sources": ["E1"]}]}),
                     ("inspect_evidence", {"ref": "E1"}),
                     ("record_claims", {"relations": [{
                         "source": nodes["C1"]["version_ref"], "target": versions[0],
@@ -166,7 +169,10 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
                     read("ip route"),
                 ]
             if n == 5:
-                inspect, write, _ = ctx["projection"]["feedback"]
+                rejected, inspect, write, _ = ctx["projection"]["feedback"]
+                [issue] = rejected["result"]["errors"]
+                assert issue["field"] == "claims[0].sources[0]" and issue["reference"] == "E1"
+                assert not issue["referenceable"]
                 assert inspect["result"]["text"] == "private-owner-output"
                 assert "HYPOTHESIS_OUTSIDE_SCOPE" in str(write)
                 return [("record_evidence", {"observation_id": "O2", "line_ranges": [[1, 1]]})]
