@@ -6,7 +6,7 @@ from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue, bind_delivered_version
 from anthill.evidence.anchors import span_bytes
 from anthill.host.history import assigned_hypotheses, delivery_receipt, material_delivered
-from anthill.host.policy import require_current_basis
+from anthill.host.policy import bind_topology, require_current_basis
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.proposals import Proposal, compile_cognition, inline_sources, proposal_field
@@ -82,26 +82,20 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
             raise
 
     def bound(ref, field):
-        actual = ref
-        key = actual.rsplit("@", 1)[0]
-        if topology_ref(key):
+        pin = bind_topology(tx, case_id, actor, ref, delivered, field=field)
+        if pin:
+            key, _, version = pin.rpartition("@")
             basis = topology_basis().get(key)
-            pin = f"{key}@{topology_version(basis)}" if basis else None
-            if "@" in actual and pin != actual:
+            if not basis or topology_version(basis) != version:
                 raise ReferenceIssue("STRUCTURE", "STALE", field, ref)
-        else:
-            pin = material(tx, case_id, actual)
-        if "@" not in actual and len([v for v in delivered if v.startswith(key + "@")]) > 1:
-            raise ReferenceIssue(
-                "COGNITION_MATERIAL", "AMBIGUOUS", field, ref,
-                guidance="Use an exact version of the material already delivered to you.",
-            )
+            return BoundRef(ref=key, version=version)
+        pin = material(tx, case_id, ref)
         if pin is None or pin not in delivered:
             raise ReferenceIssue(
                 "COGNITION_MATERIAL", "NOT_DELIVERED", field, ref,
                 guidance="Use a delivered evidence, observation span or grounded claim reference.",
             )
-        return BoundRef(ref=key, version=pin.rsplit("@", 1)[-1])
+        return BoundRef(ref=ref, version=pin)
 
     def receipts(ref, field):
         if ref.startswith("E"):

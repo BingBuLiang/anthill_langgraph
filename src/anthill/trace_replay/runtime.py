@@ -3,6 +3,7 @@
 import json
 from collections import Counter
 
+from anthill.context.history import message_view
 from anthill.entrypoints.presentation import present_case
 from anthill.evidence.raw_outputs import RawOutputError
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -92,7 +93,7 @@ def normalize(tx, case_id, trace, sdk_root):
         if kind in ("sent", "closed") and raw.get("message_id"):
             msg = tx.message(case_id, raw["message_id"], include_basis=True)
             messages[step] = msg
-            e["mail"] = msg
+            e["mail"] = message_view(msg)
             e["message"] = [
                 msg["primitive"],
                 *[ROLES.get(msg[k], msg[k]) for k in ("sender", "receiver")],

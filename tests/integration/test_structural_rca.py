@@ -78,7 +78,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
                 assert feedback[0]["result"]["nodes_changed"] == 1
                 return [("query_topology", {"node": interface()["id"]})]
             if n == 4:
-                [pins["node"]] = [p for p in ctx["projection"]["material_refs"] if p.startswith("topology:node:")]
+                pins["node"] = interface()["id"]
                 assert pins["node"] in ctx["projection"]["material_refs"]
                 return [("report", {"request_id": pins["scoping"], "reason": "Interface recorded.", "references": [pins["node"]]}), WAIT]
             if n == 5:
@@ -122,6 +122,10 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
         if n == 4:
             pins["review"] = ctx["events"][0]["message"]["message_id"]
             name, body = proposal(pins["hyp"], [pins["review"]])
+            [edge] = [row for row in ctx["projection"]["cognition"]["relations"]
+                      if row["source"] == {"ref": pins["node"]}]
+            assert edge["ref"] == "rel:1"
+            body["relation_refs"] = [edge["ref"]]
             body["sources"] = body["locations"][0]["sources"] = [pins["state"]]
             return [(name, body)]
         if n == 5:
@@ -142,9 +146,9 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
         state = EpistemicState.from_events(CASE, events)
-        node, version = pins["node"].split("@")
-        assert any(r.source.ref == node and r.source.version == version for r in state.relations)
-        assert tx.topology_at(CASE, pins["node"]).id == "EXAMPLE interface eth0"
+        [source] = [r.source for r in state.relations if r.source.ref.startswith("topology:node:")]
+        assert len(source.version) == 64
+        assert tx.topology_at(CASE, f"{source.ref}@{source.version}").id == pins["node"]
         assert tx.topology(CASE).nodes["EXAMPLE interface eth0"].retracted == withdraw
         assert tx.span(CASE, pins["source"])
         assert (pins["review"] in dict(delivered_messages(tx, CASE, tx.execution(CASE)[0])))

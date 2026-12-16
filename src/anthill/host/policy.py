@@ -9,6 +9,7 @@ from pydantic import Field, model_validator
 from anthill.case.records import CaseRecord, TaskContract, UserTaskConstraints
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
+from anthill.contracts.references import ReferenceIssue
 from anthill.evidence.capture import capture_matches_request
 from anthill.evidence.observations import (
     InMemoryObservationStore,
@@ -22,7 +23,7 @@ from anthill.network.cli_policy import configuration_scope
 from anthill.network.errors import UnsupportedRead
 from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.reasoning.graph import EpistemicState, resolve_target
-from anthill.topology.versions import entity_ref, topology_version
+from anthill.topology.versions import topology_id, topology_ref, topology_version
 
 
 def _normalize(devices: Iterable[str]) -> frozenset[str]:
@@ -353,35 +354,54 @@ def _overview_pins(tx, case_id, actor):
     return set((basis or {}).get("handoff_pins", ()))
 
 
+def bind_topology(tx, case_id, actor, ref, delivered, *, overview=(), field="references"):
+    """Select an exact receipt before the caller checks currency and operation permissions."""
+    matches = {p for p in (*delivered, *overview) if topology_ref(p) and topology_id(p) == ref}
+    if not matches:
+        return None
+    # A turn may disambiguate versions of one entity, never two entities with the same ID.
+    if len(matches) > 1 and len({p.rpartition("@")[0] for p in matches}) == 1:
+        turn = tx.instances(case_id)[actor]["turn"]
+        shown = set(overview)
+        for _, event in tx.actor_events(case_id, actor, kinds=("material_delivered", "delivery")):
+            if event["turn"] == turn:
+                shown.update(event.get("refs", ()))
+                for refs in event.get("references", {}).values():
+                    shown.update(refs)
+        matches &= shown
+    if len(matches) == 1 and ref not in delivered:
+        return matches.pop()
+    raise ReferenceIssue("TOPOLOGY", "AMBIGUOUS", field, ref,
+                         guidance="Use a unique delivered node or edge ID or query the current item.")
+
+
 def handoff_pins(tx, case_id, actor, target, refs, authorize):
     """Only the selected, currently disclosable Scoping references may cross ownership."""
     overview = _overview_pins(tx, case_id, actor)
-    candidates = material_delivered(tx, case_id, actor) | overview
+    candidates = material_delivered(tx, case_id, actor)
     pins, excluded = [], []
     for i, ref in enumerate(refs):
         if (ref.startswith("E") and ref[1:].isdigit() and ref in candidates
                 and authorize(tx, case_id, actor, "disclose", (target, ref))):
             pins.append(ref)
             continue
-        keys = {ref, entity_ref("node", ref), entity_ref("edge", ref)}
-        matches = []
-        problem = "NOT_IN_VISIBLE_OR_DELIVERED_TOPOLOGY"
-        for pin in candidates:
-            if not pin.startswith("topology:") or (pin != ref and pin.rpartition("@")[0] not in keys):
-                continue
-            problem = "STALE_OR_DISCLOSURE_DENIED"
-            recipient = (target, pin, "handoff") if pin in overview else (target, pin)
-            if authorize(tx, case_id, actor, "disclose", recipient):
-                matches.append(pin)
-        if len(matches) == 1:
-            pins.append(matches[0])
+        try:
+            pin = bind_topology(tx, case_id, actor, ref, candidates, overview=overview)
+        except ReferenceIssue:
+            problem = "AMBIGUOUS_REFERENCE"
         else:
-            excluded.append({
-                "field_path": f"references[{i}]", "invalid_refs": [ref],
-                "code": "AMBIGUOUS_REFERENCE" if matches else problem,
-                "next_step": "Select a unique current node or edge ID from the visible topology "
-                             "or query_topology, or omit this reference.",
-            })
+            problem = "NOT_IN_VISIBLE_OR_DELIVERED_TOPOLOGY"
+            if pin:
+                recipient = (target, pin, "handoff") if pin in overview else (target, pin)
+                if authorize(tx, case_id, actor, "disclose", recipient):
+                    pins.append(pin)
+                    continue
+                problem = "STALE_OR_DISCLOSURE_DENIED"
+        excluded.append({
+            "field_path": f"references[{i}]", "invalid_refs": [ref], "code": problem,
+            "next_step": "Select a unique current node or edge ID from the visible topology "
+                         "or query_topology, or omit this reference.",
+        })
     return pins, excluded
 
 
@@ -405,13 +425,10 @@ def message_pins(tx, case_id, actor, refs, resolve, *, kind=None):
         elif kind in {"hyp", "claim"}:
             raise ContractViolation("REQUEST_TARGET_UNAVAILABLE" if kind == "hyp" else "REPORT_EVIDENCE_DENIED")
         else:
-            keys = {ref, entity_ref("node", ref), entity_ref("edge", ref)}
-            matches = [p for p in delivered if p.startswith("topology:")
-                       and (p == ref or p.rpartition("@")[0] in keys)
-                       and resolve(tx, case_id, actor, p) == p]
-            if len(matches) > 1:
-                raise ContractViolation("AMBIGUOUS_REFERENCE")
-            pin = matches[0] if matches else ref
+            try:
+                pin = bind_topology(tx, case_id, actor, ref, delivered) or ref
+            except ReferenceIssue as exc:
+                raise ContractViolation("AMBIGUOUS_REFERENCE") from exc
         if kind == "claim" and not pin.startswith("claim:"):
             raise ContractViolation("REPORT_EVIDENCE_DENIED")
         if kind and not pin.startswith(kind + ":"):

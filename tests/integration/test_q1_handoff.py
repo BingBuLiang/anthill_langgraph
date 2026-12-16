@@ -82,9 +82,9 @@ async def test_archived_overview_handoff(tmp_path, monkeypatch, last):
     assert wires[20]["capability"] == GDA
     message = wires[20]["events"][0]["message"]
     expected = actions(last)[0][1]["references"]
-    assert [p.split("@")[0] for p in message["references"]] == [
-        f"topology:edge:{ref}" for ref in expected
-    ]
+    assert message["references"] == expected
+    assert set(expected) <= set(wires[20]["projection"]["material_refs"])
+    assert "topology:edge:" not in str(wires[20])
     graph = wires[20]["projection"]["topology"]
     assert len(graph["nodes"]) == (8 if last == 19 else 2)
     assert [row["id"] for row in graph["edges"]] == expected
@@ -124,7 +124,7 @@ async def test_filter_handoff_references(tmp_path, monkeypatch, valid):
     received = wires[4 if valid else 5]
     assert received["capability"] == GDA
     pins = received["events"][0]["message"]["references"]
-    assert [p.split("@")[0] for p in pins] == (["topology:node:N"] if valid else [])
+    assert pins == (["N"] if valid else [])
     with store.transaction(write=False) as tx:
         [action] = [e for e in tx.diagnosis_events(CASE)
                     if e.get("name") == "handoff" and e["outcome"] == "ACCEPTED"]
@@ -164,3 +164,72 @@ async def test_overview_does_not_grant_inform_or_change_recipient(tmp_path, monk
     )
     assert wires[6]["capability"] == GDA
     assert len(wires[6]["events"][0]["message"]["references"]) == 1
+
+
+def test_short_id_requires_unique_identity_and_confirmed_version():
+    from types import SimpleNamespace
+
+    from anthill.contracts.references import ReferenceIssue
+    from anthill.host.policy import bind_topology
+
+    old = "topology:edge:e1@" + "a" * 64
+    current = "topology:edge:e1@" + "b" * 64
+    node = "topology:node:e1@" + "c" * 64
+    events = []
+    tx = SimpleNamespace(
+        instances=lambda case: {GDA: {"turn": "now"}},
+        actor_events=lambda *args, **kwargs: enumerate(events),
+    )
+
+    def bind(*pins):
+        return bind_topology(tx, CASE, GDA, "e1", set(pins))
+
+    assert bind() is None
+    assert bind(old) == old
+    with pytest.raises(ReferenceIssue, match="AMBIGUOUS"):
+        bind(old, current)
+    events.append(dict(kind="material_delivered", turn="earlier", refs=[current]))
+    with pytest.raises(ReferenceIssue, match="AMBIGUOUS"):
+        bind(old, current)
+    events.append(dict(kind="material_delivered", turn="now", refs=[current]))
+    assert bind(old, current) == current
+    with pytest.raises(ReferenceIssue, match="AMBIGUOUS"):
+        bind(node, current)
+
+
+async def test_topology_update_requires_current_delivery_before_sharing(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "versions.db")
+    n = 0
+
+    def respond(ctx):
+        if ctx["capability"] == GDA:
+            return [WAIT]
+        nonlocal n
+        n += 1
+        if n == 1:
+            return [read("ip addr")]
+        if n == 2:
+            return [RECORD_SAMPLE]
+        if n in (3, 5):
+            return [record_nodes(["E1"], interface("N", properties={"label": str(n)}))]
+        if n == 4:
+            return [("query_topology", {"node": "N"})]
+        if n == 6:
+            return [("inform", {"receiver": GDA, "references": ["N"]})]
+        if n == 7:
+            assert ctx["projection"]["feedback"][0]["outcome"] == "REJECTED"
+            return [("query_topology", {"node": "N"})]
+        if n == 8:
+            assert "N" in ctx["projection"]["material_refs"]
+            return [("inform", {"receiver": GDA, "references": ["N"]})]
+        assert n == 9 and ctx["projection"]["feedback"][0]["outcome"] == "ACCEPTED"
+        return [("handoff", {"receiver": GDA, "references": ["N"]})]
+
+    _, wires, _ = await run_captures(store, monkeypatch, respond, {"EXAMPLE": {"ip addr": "N up\n"}},
+                                     root=SCOPING)
+    assert any(e.get("message", {}).get("references") == ["N"] for w in wires for e in w["events"])
+    with store.transaction(write=False) as tx:
+        pins = {p for p in material_delivered(tx, CASE, SCOPING) if p.startswith("topology:node:N@")}
+        assert len(pins) == 2
+        [received] = pins & material_delivered(tx, CASE, GDA)
+        assert tx.topology_at(CASE, received) == tx.topology(CASE).nodes["N"]

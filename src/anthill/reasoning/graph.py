@@ -39,6 +39,10 @@ class EpistemicState:
         return {f"{prefix}{i}": ref for prefix, rows in (("H", self._hypotheses), ("C", self._claims))
                 for i, ref in enumerate(rows, 1)}
 
+    def relation_ids(self):
+        """Keep IDs stable across filtering and revisions by using first commit order."""
+        return {f"rel:{i}": edge.ref for i, edge in enumerate(self._edges.values(), 1)}
+
     def hypothesis(self, ref):
         return self._hypotheses.get(ref)
 

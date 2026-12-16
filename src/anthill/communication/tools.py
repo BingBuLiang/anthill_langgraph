@@ -44,7 +44,7 @@ _REPORT_ERRORS = {
     "UNEXPECTED_VERDICT": ("verdict", "Omit coverage and verdict for Scoping."),
     "REPORT_CONTENT_REQUIRED": ("reason", "Provide a reason or topology references for Scoping."),
     "REFERENCE_DENIED": ("references", "Use current delivered references authorized for sharing."),
-    "AMBIGUOUS_REFERENCE": ("references", "Use an exact delivered topology version."),
+    "AMBIGUOUS_REFERENCE": ("references", "Select a unique delivered topology node or edge ID."),
 }
 
 

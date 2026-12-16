@@ -410,3 +410,48 @@ async def test_empty_placeholders_do_not_create_actions_on_stop(monkeypatch):
     message, finish, *_ = await replay_response(monkeypatch, body)
     assert native_actions(message, finish) == []
     assert message["content"] == choice["message"]["content"]
+
+
+@pytest.mark.parametrize("tamper", [False, True])
+async def test_short_topology_ids_confirm_only_the_bound_wire(monkeypatch, tamper):
+    from anthill.context.projection import model_input
+
+    edge = "topology:edge:e1@" + "a" * 64
+    node = "topology:node:core%3Aeth0@" + "b" * 64
+    context = {
+        "instance_handle": "i:reader",
+        "events": [{"sequence": 7, "message": {"references": [edge], "targets": [node]}}],
+        "projection": {
+            "material_refs": [edge, node, "E1"],
+            "evidence_bodies": [{"text": edge}],
+        },
+    }
+    validated = []
+
+    async def alter(request):
+        payload = json.loads(request.content)
+        visible = json.loads(payload["messages"][-1]["content"])
+        visible["events"][0]["message"]["references"] = ["e2"]
+        payload["messages"][-1]["content"] = json.dumps(visible, ensure_ascii=False)
+        request._content = json.dumps(payload).encode()
+
+    async def receive(request):
+        assert not tamper
+        visible = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        assert visible["events"][0]["message"] == {"references": ["e1"], "targets": ["core:eth0"]}
+        projection = visible["projection"]
+        assert projection["material_refs"] == ["e1", "core:eth0", "E1"]
+        assert projection["evidence_bodies"][0]["text"] == edge
+        return completion(request)
+
+    install_transport(monkeypatch, receive, alter=alter if tamper else None)
+    model, definition = assemble(Trace(), validate_input=validated.append)
+    visible = model_input(context)
+    if tamper:
+        with pytest.raises(ModelCallFailed, match="SDK_WIRE_CONTENT_CHANGED"):
+            await model.invoke(definition, visible, WAIT, 500)
+        assert not validated
+    else:
+        *_, events, refs = await model.invoke(definition, visible, WAIT, 500)
+        assert validated == [visible] and context["projection"]["material_refs"] == [edge, node, "E1"]
+        assert events == (7,) and refs == ("e1", "core:eth0", "E1")

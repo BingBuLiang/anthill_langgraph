@@ -17,7 +17,7 @@ from anthill.host.results import valid_saved_results
 from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.records import BoundRef
 from anthill.topology.pool import TopologyPool
-from anthill.topology.versions import topology_version
+from anthill.topology.versions import topology_id, topology_ref, topology_version
 
 
 def _pin(binding: BoundRef) -> str:
@@ -104,6 +104,8 @@ def project_knowledge(
                 limited.add(target)
                 continue
             item = edge.model_dump(mode="json", exclude={"citation_receipt_ids"})
+            if topology_ref(edge.source.ref):
+                item["source"] = {"ref": topology_id(edge.source.ref)}
             relations.append(dict(item, ref=edge.ref))
         for mid, review in evaluations_by_target[target]:
             if not can_view(mid):

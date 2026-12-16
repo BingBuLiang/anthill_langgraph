@@ -5,6 +5,8 @@ from pydantic import Field, StringConstraints
 from anthill.context.recall import actor_recall
 from anthill.contracts.base import StrictModel
 from anthill.host.budget import BudgetResource, charge
+from anthill.host.history import material_delivered
+from anthill.host.policy import bind_topology
 from anthill.topology.query import recalled_structure
 from anthill.topology.versions import topology_version
 
@@ -16,7 +18,7 @@ class RecallContext(StrictModel):
     ref: Annotated[str, StringConstraints(min_length=1, max_length=400)] = Field(
         description=(
             "Message or request ID, own turn ID, symptom ID, observation ID or exact delivered "
-            "version of a claim, hypothesis or topology item."
+            "version of a claim or hypothesis, or a delivered topology node or edge ID."
         ),
     )
     cursor: Annotated[str, StringConstraints(min_length=32, max_length=32)] | None = Field(
@@ -26,11 +28,12 @@ class RecallContext(StrictModel):
 
 def recall(tx, case_id, actor, selection: RecallContext, *, snapshot, recalled_message, epochs):
     charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
-    graph = snapshot(tx, case_id)[1] if selection.ref.startswith("topology:") else None
+    pin = bind_topology(tx, case_id, actor, selection.ref, material_delivered(tx, case_id, actor), field="ref")
+    graph = snapshot(tx, case_id)[1] if pin else None
     result = actor_recall(
         tx, case_id, actor, selection, epochs=epochs,
         message=lambda ref: recalled_message(tx, case_id, actor, ref),
-        structure=lambda ref: recalled_structure(graph, ref),
+        structure=(lambda ref: recalled_structure(graph, pin)) if graph is not None else None,
     )
     if graph is not None:
         result["_selection_version"] = topology_version(graph.citation_basis())

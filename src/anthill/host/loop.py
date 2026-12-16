@@ -6,7 +6,7 @@ from json import dumps
 from time import time
 from uuid import uuid4
 
-from anthill.context.projection import fold_for_capacity, load_context
+from anthill.context.projection import fold_for_capacity, load_context, model_input
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
@@ -377,7 +377,8 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             menu.extend(t[0] for name, t in tools.items() if name not in hidden)
         async with asyncio.timeout(limits["deadline"] - time()):
             try:
-                reply = await invoke(definition, context, menu, limits["token_bound"])
+                visible = model_input(context)
+                reply = await invoke(definition, visible, menu, limits["token_bound"])
             except ModelCallFailed as exc:
                 if exc.code != "LLM_INPUT_LIMIT" or exc.stage not in (
                     "BEFORE_DISPATCH", "PROVIDER_REJECTED",
@@ -399,8 +400,13 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
                                   reason_code="LLM_INPUT_LIMIT", reservation=retry_key)
                     reservation = retry_key
                 context = folded
-                reply = await invoke(definition, context, menu, limits["token_bound"])
+                visible = model_input(context)
+                reply = await invoke(definition, visible, menu, limits["token_bound"])
             message, finish, tokens, confirmed, materials = reply
+        # Bind only the confirmed list from the final attempt, never the pre-fold selection.
+        if materials:
+            shown = visible["projection"].get("material_refs", ())
+            materials = context["projection"]["material_refs"] if materials == tuple(shown) or materials == shown else None
         calls = native_actions(message, finish)
         message = {**message, "tool_calls": calls}
     except asyncio.CancelledError:

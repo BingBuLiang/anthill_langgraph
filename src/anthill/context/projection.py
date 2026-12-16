@@ -6,7 +6,7 @@ from json import dumps
 from anthill.case.records import current_epochs
 from anthill.context.cognition import diagnosis_context, incoming_relations, project_knowledge
 from anthill.context.feedback import repetition_feedback, topology_discovery_feedback
-from anthill.context.history import project_message
+from anthill.context.history import message_view, project_message
 from anthill.context.observation import evidence_metadata, observation_index
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.anchors import capture_for, verify_slice
@@ -25,7 +25,30 @@ from anthill.host.history import (
     source_revision,
 )
 from anthill.reasoning.graph import EpistemicState, resolve_target
-from anthill.topology.versions import entity_ref, topology_version
+from anthill.topology.versions import entity_ref, topology_id, topology_version
+
+
+def model_input(context):
+    """Expose IDs from the authorized selection. Leave its receipt order and pins with Host."""
+    events = [{**item, "message": message_view(item["message"])} if "message" in item else item
+              for item in context["events"]]
+    return {**context, "events": events, "projection": _model_projection(context["projection"])}
+
+
+def _model_projection(original):
+    projection = original.copy()
+    graph = original.get("cognition", {})
+    aliases = {}
+    if graph.get("relations"):
+        rows = []
+        for edge in graph["relations"]:
+            row = edge.copy()
+            aliases[edge["ref"]] = row["ref"] = row.pop("communication_id")
+            rows.append(row)
+        projection["cognition"] = {**graph, "relations": rows}
+    if "material_refs" in original:
+        projection["material_refs"] = [aliases.get(pin, topology_id(pin)) for pin in original["material_refs"]]
+    return projection
 
 
 def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, project) -> dict:
@@ -345,7 +368,11 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         node["communication_id"] = aliases[node["ref"]]
     graph_pins = {node["version_ref"] for node in graph.get("nodes", ())}
     refs.update(graph_pins)
-    refs.update(edge["ref"] for edge in graph.get("relations", ()))
+    if graph.get("relations"):
+        ids = {ref: name for name, ref in state.relation_ids().items()}
+        for edge in graph["relations"]:
+            refs.add(edge["ref"])
+            edge["communication_id"] = ids[edge["ref"]]
     if role == GENERAL:
         diagnostic = diagnosis_context(tx, case, actor, structure, state=state, graph_pins=graph_pins)
         output.update(diagnostic)
@@ -380,6 +407,7 @@ def fold_for_capacity(tx, case_id, actor, context, project):
 
 def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, project):
     pending = dict(tx.pending(case_id, actor))
+    events = []
     for item in context["events"]:
         if item["sequence"] not in pending:
             raise PermissionDenied("MODEL_INPUT_CHANGED")
@@ -388,11 +416,13 @@ def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, 
             expected = project_message(
                 tx, case_id, stored, lambda ref: resolve(tx, case_id, actor, ref), resolve,
             )
-            if expected != message:
+            if message_view(expected) != message:
                 raise PermissionDenied("MODEL_INPUT_REPORT_CHANGED" if stored.get("verdict")
                                        else "MODEL_INPUT_REFERENCE_CHANGED")
             if not authorize(tx, case_id, actor, "receive", message["sender"]):
                 raise PermissionDenied("MODEL_INPUT_POLICY_CHANGED")
+            item = {**item, "message": expected}
+        events.append(item)
     if context["owner"] != owner or any(
         not authorize(tx, case_id, actor, "discover", role) for role in context["capabilities"]
     ):
@@ -400,14 +430,14 @@ def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, 
     projection = context["projection"]
     if project:
         current = project(
-            tx, case_id, actor, tx.history(case_id, actor), events=context["events"],
+            tx, case_id, actor, tx.history(case_id, actor), events=events,
             pressure=projection.get("source_revision", {}).get("capacity_pressure", False),
         )
         if current.pop("skill_catalog", None) != context.get("skill_catalog"):
             raise PermissionDenied("MODEL_INPUT_SKILLS_CHANGED")
-        if current != projection:
+        if _model_projection(current) != projection:
             raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
-    for pin in projection.get("material_refs", ()):
+    for pin in (current if project else projection).get("material_refs", ()):
         if pin.startswith("E"):
             try:
                 evidence_source(tx, case_id, pin)

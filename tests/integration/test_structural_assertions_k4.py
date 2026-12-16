@@ -197,7 +197,6 @@ async def test_invalidated_source_filters_whole_group_and_exact_delivery(tmp_pat
     from test_runtime_evaluation import feedback_from_wire
     store = SQLiteDomainStore(tmp_path / "groups.db")
     submitted = []
-    snapshots = []
     observed = []
 
     def respond(ctx):
@@ -235,12 +234,13 @@ async def test_invalidated_source_filters_whole_group_and_exact_delivery(tmp_pat
             assert list(row["properties"]) == ["retained"]
             assert row["properties"]["retained"][0]["value"] is None
             assert [group["basis"] for group in row["supports"]] == ["inferred"]
-            snapshots.extend(p for p in ctx["projection"]["material_refs"] if p.startswith("topology:node:N@"))
+            assert "N" in ctx["projection"]["material_refs"]
         return [WAIT]
 
     await structural_case(store, monkeypatch, respond, submitted=submitted)
-    [pin] = snapshots
     with store.transaction(write=False) as tx:
+        [pin] = [pin for event in tx.diagnosis_events(CASE) if event["kind"] == "material_delivered"
+                 for pin in event["refs"] if pin.startswith("topology:node:N@")]
         archived = tx.topology_at(CASE, pin)
         assert list(archived.properties) == ["retained"]
         assert len(tx.topology(CASE).nodes["N"].supports) == 2

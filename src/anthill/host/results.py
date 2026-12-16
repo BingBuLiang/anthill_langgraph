@@ -190,6 +190,10 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                     field = "decisive_counterevidence"
                     raise ContractViolation("RCA_DECISIVE_CONTRADICTION")
                 if action.relation_refs:
+                    ids = state.relation_ids()
+                    action = action.model_copy(update={
+                        "relation_refs": tuple(ids.get(ref, ref) for ref in action.relation_refs),
+                    })
                     valid = {edge.ref for edge in state.current_relations(material)} & received
                     for i, ref in enumerate(action.relation_refs):
                         field = f"relation_refs[{i}]"

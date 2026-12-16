@@ -89,6 +89,8 @@ async def test_message_focus_survives_followup_with_scoped_receipts(tmp_path, mo
             return [("inform", {"receiver": GDA, "note": "Inspect attachment."}),
                     ("handoff", {"receiver": GDA, "references": ["N"]}), WAIT]
         wire = json.dumps(wires[-1])
+        assert "topology:node:" not in wire
+        assert "N" in view["material_refs"]
         assert wire.count("private-stdout") == int(role == GDA)
         [node] = view["topology"]["nodes"]
         assert node["supports"][0]["sources"] == ["E1"]
@@ -103,8 +105,11 @@ async def test_message_focus_survives_followup_with_scoped_receipts(tmp_path, mo
             return [inconclusive(ctx["inbound"][0], "Attachment uncertain."), WAIT]
         assert "Inspect attachment." in wire
         if n == 1:
-            return [CANDIDATE]
+            return [CANDIDATE, ("recall_context", {"ref": "N"})]
         if n == 2:
+            recall = view["feedback"][1]["result"]
+            assert recall["target"] == {"kind": "structure", "ref": "N"}
+            assert recall["structure"][0]["nodes"][0]["id"] == "N"
             return [("request", {"receiver": HVA, "hypothesis": "H1", "targets": ["N"]}), WAIT]
         if n == 3:
             assert ctx["events"][0]["message"]["primitive"] == "REPORT"
@@ -148,6 +153,8 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
             assert {"H1", "H2", "C1"} <= nodes.keys()
             assert nodes["H2"]["version_ref"] == versions[0]
             assert any(r["source"]["ref"] == "E1" for r in graph["relations"])
+            assert any(r["ref"] == "rel:1" and r["source"]["ref"] == "E1" for r in graph["relations"])
+            assert "rel:1" in view["material_refs"]
             assert any(e["version_ref"] == "E1" for e in view["evidence_index"])
             if n == 4:
                 return [

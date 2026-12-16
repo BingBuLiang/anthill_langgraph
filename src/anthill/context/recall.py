@@ -37,7 +37,7 @@ def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None, messa
         kinds.append("message")
     if ref.startswith(("claim:", "hyp:")) and ref in material_delivered(tx, case_id, actor):
         kinds.append("cognition")
-    if structure and ref.startswith("topology:") and structure(ref):
+    if structure and structure(ref):
         kinds.append("structure")
     if any(row.symptom_id == ref for row in case.task.goal.symptoms):
         kinds.append("symptom")

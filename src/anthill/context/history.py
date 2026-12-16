@@ -12,7 +12,7 @@ from anthill.evidence.sources import inspection_visible, source_is_current, veri
 from anthill.host.history import COGNITION_WRITE_EVENTS, material_delivered, source_only_refs
 from anthill.host.policy import cli_allowed
 from anthill.knowledge.tools import SkillLoadProposal, skill_identity
-from anthill.topology.versions import topology_rows, topology_version
+from anthill.topology.versions import topology_id, topology_rows, topology_version
 
 _RAW_ACTIONS = OBSERVATION_READ_ACTIONS | {"read_cli", "inspect_evidence"}
 
@@ -120,7 +120,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     if "message_id" not in item:
                         received.append({"system": item})
                     elif visible := historical_message(tx, case_id, actor, item):
-                        received.append({"message": visible})
+                        received.append({"message": message_view(visible)})
                         received_messages.append(visible)
                         if visible.get("verdict"):
                             visible_reports[visible["message_id"]] = visible
@@ -174,7 +174,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         elif visible_reports.get(ref) == msg:
                             value = {**value, "result": {**value["result"], "in_historical_events": True}}
                         else:
-                            value = {**value, "result": {**value["result"], "messages": [msg]}}
+                            value = {**value, "result": {**value["result"], "messages": [message_view(msg)]}}
                     if (safe and result and isinstance(result, dict) and key not in latest
                             and result.get("status") == "HISTORICAL_ONLY"):
                         del value["result"]["text"]
@@ -440,6 +440,14 @@ def visible_message(message, resolve):
         for field in ("reason", "instruction", "note", "coverage", "verdict"):
             visible.pop(field, None)
     return visible
+
+
+def message_view(message):
+    """Only message reference fields contain Host topology pins."""
+    return {**message, **{
+        field: [topology_id(ref) for ref in message[field]]
+        for field in ("references", "targets") if field in message
+    }}
 
 
 def project_message(tx, case_id, message, pin, resolve):
