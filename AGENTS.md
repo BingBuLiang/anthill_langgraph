@@ -55,6 +55,8 @@ Anthill 是面向网络故障诊断及未来自动修复的 evidence-guided mult
 | GDA     | 形成、调查、修订候选机制；组织独立验证；综合 RCA             | 不伪造独立 HVA 评价；保留全局 Hypothesis 的所有权  |
 | HVA     | 自主检验目标机制、调查支持与反证、提交有价值的 Claim/Relation 和独立 REPORT | 不覆盖 GDA 全局假设状态或代替 GDA 决定最终 RCA     |
 
+- **角色任务投影属于架构不变量。** 每轮 Scoping 的 `task` 只按原顺序逐行传入 `task.goal.symptoms` 的症状描述，禁止回填完整题干、故障分类、作答格式或示例。GDA 的 `task` 保留完整的 `task.question`。设备读取权限和故障归因排除条件独立传递。
+- 仅在 Scoping 的症状投影中忽略大小写移除完整短语 `root cause`、`root analysis` 和 `root cause analysis`。不得单独删除 `root`，须保留 `root server`、`root bridge` 等原意，不得改写原始题干或已存症状。重构上下文时须保留并运行 `tests/integration/test_runtime_case_entry.py::test_only_scoping_receives_ordered_symptoms_as_task`。
 - 所有角色复用同一执行循环；每个 Case 的各角色有稳定逻辑身份、独立 Session、真实历史和 Workbench。初始默认激活 Scoping，后续 GDA/HVA 可直接请求 Scoping 补充探索。HANDOFF/REPORT 结束协作，不清空会话；等待不消耗模型调用。
 - 保留 Python asyncio、native Function Calling、SQLite 和第一版顺序 `await`。不引入新编排框架、并行调度体系或角色专属 Loop。保留必要的执行授权、资源、请求关联和防止不安全重入的检查。
 - REQUEST 是协作需求的权威表达；REPORT 是真实 Agent 评价；HANDOFF 是认识交接。不得重复创建认知 Goal、占位任务或中间工单。执行身份、授权、租约与消息关联仍须真实可核查。Host 执行失败不得冒充 Agent REPORT。

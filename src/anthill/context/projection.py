@@ -1,5 +1,6 @@
 """Single temporary Case projection. Full v2 windowing and view selection are pending."""
 
+import re
 from hashlib import sha256
 from json import dumps
 
@@ -26,6 +27,8 @@ from anthill.host.history import (
 )
 from anthill.reasoning.graph import EpistemicState, resolve_target
 from anthill.topology.versions import entity_ref, topology_id, topology_version
+
+_ROOT_CAUSE_PHRASE = re.compile(r"[ \t]*\broot[ \t]+(?:cause(?:[ \t]+analysis)?|analysis)\b", re.I)
 
 
 def model_input(context):
@@ -84,7 +87,10 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
             cap for cap in roles.ids() if authorize(tx, case_id, actor, "discover", cap)
         ],
         "owner": owner,
-        "task": task.question,
+        "task": (
+            "\n".join(_ROOT_CAUSE_PHRASE.sub("", item.description).strip() for item in task.goal.symptoms)
+            if is_scoping else task.question
+        ),
         "readable_devices": sorted(task.readable_devices),
         "excluded_fault_targets": sorted(task.excluded_fault_targets),
         "fault_attribution_note": "Attribution exclusions do not prohibit authorized comparison reads.",
