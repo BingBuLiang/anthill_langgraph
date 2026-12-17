@@ -10,7 +10,7 @@ This module creates a graph that connects all agents in the following order:
 
 from __future__ import annotations
 from typing import TypedDict, List, Dict, Any, Optional, Annotated, Literal
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime
 import os
 import logging
@@ -24,14 +24,16 @@ from netmiko import ConnectHandler
 from pydantic import BaseModel, Field
 from utils.netmiko_utils import parse_device_facts, get_interface_list
 from langgraph.types import interrupt, Command
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import MemorySaver
 from httpx import AsyncClient
 
 # CTBench replay adapter (only used when ctbench_mode is enabled).
 # Imported lazily at module scope: defining the class does no IO.
-from ctbench_driver import CTBenchResolver, split_device
+from ctbench_driver import CTBenchResolver, replay_source_paths, split_device
 import ctbench_prompts
+from ctbench_trace import emit as trace_event, model_observation, observe_node, observe_replay, safe as trace_safe
 
 # Import agents
 from agents.fault_summary import run as run_fault_summary
@@ -219,20 +221,24 @@ def load_test_data(test_name: str) -> Dict[str, Any]:
 
 # ---- CTBench replay support -------------------------------------------------
 _CTBENCH_RESOLVER = None
+_CTBENCH_RESOLVER_KEY = None
 
 
 def get_ctbench_resolver(settings: Dict[str, Any]) -> CTBenchResolver:
-    """Lazily build (and cache) the CTBench replay resolver from settings."""
-    global _CTBENCH_RESOLVER
-    if _CTBENCH_RESOLVER is None:
-        _CTBENCH_RESOLVER = CTBenchResolver(
-            question=int(settings.get("ctbench_question", 1)),
-            data_root=settings.get("ctbench_data_root"),
-            server_source=settings.get("ctbench_server_source"),
-        )
+    """Cache only the same question and effective (including env) source paths."""
+    global _CTBENCH_RESOLVER, _CTBENCH_RESOLVER_KEY
+    root, server = replay_source_paths(
+        settings.get("ctbench_data_root"), settings.get("ctbench_server_source")
+    )
+    question = int(settings.get("ctbench_question", 1))
+    key = (question, os.path.normcase(str(root)), os.path.normcase(str(server)))
+    if _CTBENCH_RESOLVER is None or _CTBENCH_RESOLVER_KEY != key:
+        resolver = CTBenchResolver(question=question, data_root=root, server_source=server)
+        _CTBENCH_RESOLVER, _CTBENCH_RESOLVER_KEY = resolver, key
     return _CTBENCH_RESOLVER
 
 # Function to run the fault summary agent
+@observe_node("fault_summary")
 async def run_fault_summary_node(state: NetworkTroubleshootingState, writer) -> NetworkTroubleshootingState:
     """Run the fault summary agent to analyze and summarize a network fault."""
     logger.info("Running fault summary agent")
@@ -259,7 +265,8 @@ async def run_fault_summary_node(state: NetworkTroubleshootingState, writer) -> 
         logger=logger
     )
       # Run the fault summary agent with dependencies
-    result = await run_fault_summary(alert_raw_data, deps=fault_summary_deps)
+    with model_observation("fault_summary"):
+        result = await run_fault_summary(alert_raw_data, deps=fault_summary_deps)
     fault_summary = result.output
 
     # Generate output showing the raw alert that was received and display fault summary
@@ -289,6 +296,7 @@ The following alert has been received:
     }
 
 # Function to run the init_deps node for dependency initialization
+@observe_node("init_deps")
 async def run_init_deps_node(state: NetworkTroubleshootingState, writer) -> NetworkTroubleshootingState:
     """Initialize device dependencies before running the action planner."""
     logger.info("Running init_deps node")
@@ -307,7 +315,7 @@ async def run_init_deps_node(state: NetworkTroubleshootingState, writer) -> Netw
     global NETMIKO_CONNECTION
     
     # Only perform actual device connection when not in simulation or test mode
-    if not settings.get("simulation_mode", True) and not settings.get("test_mode", False):
+    if not settings.get("ctbench_mode", False) and not settings.get("simulation_mode", True) and not settings.get("test_mode", False):
         try:
             # Get hostname from fault summary
             hostname = fault_summary.hostname
@@ -411,12 +419,6 @@ async def run_init_deps_node(state: NetworkTroubleshootingState, writer) -> Netw
             # CTBench mode: device facts come from the replay resolver (no SSH).
             try:
                 resolver = get_ctbench_resolver(settings)
-                if hostname not in resolver.devices:
-                    logger.warning(
-                        f"Device {hostname} not in CTBench Q{settings.get('ctbench_question', 1)}; "
-                        f"falling back to primary device"
-                    )
-                    hostname = settings.get("ctbench_primary_device", "Core_SW_01")
                 device_facts = resolver.facts(hostname)
             except Exception as e:
                 logger.error(f"CTBench device facts error: {str(e)}")
@@ -474,6 +476,7 @@ async def run_init_deps_node(state: NetworkTroubleshootingState, writer) -> Netw
     }
 
 # Function to run the action planner agent
+@observe_node("action_planner")
 async def run_action_planner_node(state: NetworkTroubleshootingState, writer) -> NetworkTroubleshootingState:
     """Run the action planner agent to create a troubleshooting plan."""
     logger.info("Running action planner agent")
@@ -506,7 +509,8 @@ async def run_action_planner_node(state: NetworkTroubleshootingState, writer) ->
     )
     
     # Run the action planner agent with the dependencies
-    result = await run_action_planner("", deps=deps)
+    with model_observation("action_planner"):
+        result = await run_action_planner("", deps=deps)
     action_plan = result.output    # Generate human-readable output for the writer with Markdown formatting
     steps_markdown = []
     for i, step in enumerate(action_plan):
@@ -554,6 +558,7 @@ The following custom instructions have been identified for this fault and integr
         "current_step_index": 0,
     }
 
+@observe_node("action_router")
 async def run_action_router_node(state: NetworkTroubleshootingState, writer) -> NetworkTroubleshootingState | Command[Literal["action_executor", "result_summary"]]:
     """Router node that manages action plan workflow and handles approval requirements."""
     logger.info("Running action router node")
@@ -760,6 +765,7 @@ async def run_action_router_node(state: NetworkTroubleshootingState, writer) -> 
     )
 
 # Function to run the action executor agent
+@observe_node("action_executor")
 async def run_action_executor_node(state: NetworkTroubleshootingState, writer) -> NetworkTroubleshootingState:
     """Run the action executor agent to execute the current step in the action plan."""
     logger.info("Running action executor agent")    # Get the action plan and current step index from the state
@@ -797,28 +803,30 @@ async def run_action_executor_node(state: NetworkTroubleshootingState, writer) -
             "errors": errors
         }
     elif settings.get("ctbench_mode", False):
-        # CTBench mode: resolve each command against the offline replay data.
-        # The planner may pin a command to another device with 'Hostname::command'.
+        # No live execution and no implicit device substitution.
         resolver = get_ctbench_resolver(settings)
-        primary = (device_facts or {}).get("hostname") or settings.get("ctbench_primary_device", "Core_SW_01")
+        primary = (
+            device_facts["hostname"] if device_facts is not None and "hostname" in device_facts
+            else settings.get("ctbench_primary_device", "")
+        )
         simulated_output = []
+        errors = []
         for command in current_step.commands:
             device, cmd = split_device(command, primary)
-            if device not in resolver.devices:
-                logger.warning(f"Device {device} not found in CTBench; using {primary}")
-                device = primary
-            output = resolver.resolve(device, cmd)
-            if device != primary:
-                output = f"<executed on {device}>\n" + output
-            simulated_output.append({"cmd": command, "output": output})
+            replay = observe_replay(resolver.resolve_result, device, cmd)
+            output = replay.raw_output
+            if replay.status == "missing_capture":
+                output += "\n[CTBench replay: missing_capture; this is missing recorded data, not proof the resource is absent.]"
+            simulated_output.append({"cmd": command, "output": output, "replay": replay.to_dict()})
+            if not replay.success:
+                errors.append(f"{device}::{cmd} [{replay.status}]: {replay.error}")
         execution_result = ActionExecutorOutput(
             description=current_step.description,
             command_outputs=simulated_output,
-            errors=[],
+            errors=errors,
         )
         description = current_step.description
         command_outputs = simulated_output
-        errors = []
     else:        # Access the global Netmiko connection
         global NETMIKO_CONNECTION
         
@@ -894,6 +902,7 @@ async def run_action_executor_node(state: NetworkTroubleshootingState, writer) -
 
 
 # Function to run the action analyzer agent
+@observe_node("action_analyzer")
 async def run_action_analyzer_node(state: NetworkTroubleshootingState, writer) -> NetworkTroubleshootingState:
     """Run the action analyzer agent to analyze the output of the executed step."""
     logger.info("Running action analyzer agent")
@@ -922,7 +931,8 @@ async def run_action_analyzer_node(state: NetworkTroubleshootingState, writer) -
     )
     
     # Run the action analyzer agent
-    result = await run_action_analyzer(deps=deps)
+    with model_observation("action_analyzer"):
+        result = await run_action_analyzer(deps=deps)
     analysis_report = result.output
     
     # Format findings and analysis with Markdown
@@ -997,7 +1007,8 @@ async def run_action_analyzer_node(state: NetworkTroubleshootingState, writer) -
         "action_plan_remaining": action_plan_remaining
     }
 
-async def run_result_summary_node(state: NetworkTroubleshootingState, writer) -> NetworkTroubleshootingState:
+@observe_node("result_summary")
+async def run_result_summary_node(state: NetworkTroubleshootingState, writer, config: RunnableConfig = None) -> NetworkTroubleshootingState:
     """Generate a summary of troubleshooting results."""
     logger.info("Running result summary node")
     
@@ -1035,7 +1046,8 @@ async def run_result_summary_node(state: NetworkTroubleshootingState, writer) ->
         logger=logger
     )
       # Run the result summary agent
-    result = await run_result_summary(deps=deps)
+    with model_observation("result_summary"):
+        result = await run_result_summary(deps=deps)
     summary = result.output
     
     # Prepare numbered lists for key sections
@@ -1100,34 +1112,53 @@ Steps Executed: {summary.time_metrics.get('steps_executed', 0)}
         "action_plan_remaining": [step.model_dump() for step in action_plan_remaining] if action_plan_remaining else [],
         "current_step_index": current_step_index,
         "current_step": current_step.model_dump() if current_step else None,
-        "action_executor_history": action_executor_history,
+        "action_executor_history": (
+            [asdict(entry) if is_dataclass(entry) and not isinstance(entry, type) else entry
+             for entry in action_executor_history]
+            if settings.get("ctbench_mode", False) else action_executor_history
+        ),
         "device_facts": device_facts,
         "settings": {k: v for k, v in settings.items() if k != "logger"},  # Exclude non-serializable logger
         "result_summary": summary.model_dump()  # Add the result_summary output
-    }    # Generate filename with current datetime
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    results_filename = f"results_{timestamp}.json"
-    workbench_path = Path("workbench")  # Using Path from pathlib for cross-platform compatibility
-    static_path = Path("static")  # Path for static file serving
+    }
+    ctbench_result_path = (config or {}).get("configurable", {}).get("ctbench_result_path")
+    if settings.get("ctbench_mode", False) and ctbench_result_path:
+        full_path = Path(ctbench_result_path)
+        if not full_path.is_absolute():
+            raise ValueError("ctbench_result_path must be absolute")
+        full_path.parent.mkdir(parents=True, exist_ok=True)
+        # Exclusive create: never overwrite a result or silently score an old one.
+        with full_path.open("x", encoding="utf-8") as handle:
+            json.dump(results_payload, handle, indent=2, ensure_ascii=False, default=str)
+        trace_event("diagnosis_completed", resolution_status=summary.resolution_status,
+                    root_cause=trace_safe(summary.root_cause), result_file="workbench/results.json")
+        logger.info("CTBench results saved to %s", full_path)
+        writer(f"CTBench results JSON: {full_path}")
+    else:
+        # Generate filename with current datetime
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        results_filename = f"results_{timestamp}.json"
+        workbench_path = Path("workbench")  # Using Path from pathlib for cross-platform compatibility
+        static_path = Path("static")  # Path for static file serving
     
-    try:
-        # Ensure directories exist
-        workbench_path.mkdir(exist_ok=True)
-        static_path.mkdir(exist_ok=True)
+        try:
+            # Ensure directories exist
+            workbench_path.mkdir(exist_ok=True)
+            static_path.mkdir(exist_ok=True)
         
-        # Save the JSON payload to file in the workbench folder
-        full_path = workbench_path / results_filename
-        with open(full_path, 'w') as f:
-            json.dump(results_payload, f, indent=2, default=str)  # Use default=str to handle any datetime objects
+            # Save the JSON payload to file in the workbench folder
+            full_path = workbench_path / results_filename
+            with open(full_path, 'w') as f:
+                json.dump(results_payload, f, indent=2, default=str)  # Use default=str to handle any datetime objects
         
-        # Save a copy to the static folder for direct URL access
-        static_full_path = static_path / results_filename
-        with open(static_full_path, 'w') as f:
-            json.dump(results_payload, f, indent=2, default=str)
+            # Save a copy to the static folder for direct URL access
+            static_full_path = static_path / results_filename
+            with open(static_full_path, 'w') as f:
+                json.dump(results_payload, f, indent=2, default=str)
             
-        logger.info(f"Results saved to {full_path} and {static_full_path}")
-          # Add the URL link to the results file in the writer output
-        writer(f"""
+            logger.info(f"Results saved to {full_path} and {static_full_path}")
+              # Add the URL link to the results file in the writer output
+            writer(f"""
 ### 📊 Results JSON Data
 
 The complete troubleshooting results are available as a JSON file.
@@ -1147,8 +1178,8 @@ The complete troubleshooting session log is available for reference.
 
 *This file contains the entire troubleshooting workflow and can be used for documentation or review purposes.*
 """)
-    except Exception as e:
-        logger.error(f"Error saving results to file: {str(e)}")
+        except Exception as e:
+            logger.error(f"Error saving results to file: {str(e)}")
     
     return {
         **state,

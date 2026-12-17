@@ -1,6 +1,6 @@
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Any, List, Dict, Optional, TypedDict, Literal
+from typing import Any, List, Dict, Optional, TypedDict, Literal, NotRequired
 from pydantic import BaseModel, Field
 from datetime import datetime
 
@@ -95,6 +95,7 @@ class ActionExecutorDeps:
 class CommandOutput(TypedDict):
     cmd: str
     output: str
+    replay: NotRequired[Dict[str, Any]]  # CTBench provenance; absent for native ADAPT.
 
 # ActionExecutorOutput
 @dataclass
