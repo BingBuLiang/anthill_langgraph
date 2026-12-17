@@ -10,6 +10,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from pydantic import BaseModel
+
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.policies.resolution import HostPolicy
@@ -22,12 +24,56 @@ from anthill.ctbench.case import CTBenchCase
 from anthill.ctbench.indexed_replay import load_indexed_case, require_checked_transport
 from anthill.ctbench.sdk_audit import archive_sdk_http
 from anthill.ctbench.session import CTBenchEnvironment
-from anthill.diagnosis.agents.structured import StructuredModel
+from anthill.diagnosis.agents.structured import StructuredModel, verification_model_call
 from anthill.entrypoints.pipeline import load_pipeline_config
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.knowledge.paper_kb.delivery import PaperPlan, load_paper_plan
 from anthill.knowledge.skills import builtin_diagnostic_skills
 from anthill.network.capabilities import CapabilityRegistry
+
+
+DEFAULT_REPLAY_GUIDANCE = (
+    "\nThese are static CTBench captures. For device acquisition, use authorized READ_CLI requests "
+    "from the public replay command catalog. A capture missing for a device leaves a knowledge gap. "
+    "Revisit archived stdout with look. Keep causal claims within what the "
+    "captured configuration and runtime output directly support."
+)
+CONCLUDE_GUIDANCE = (
+    " For respond with complete, fill each anchor with the fields required by the public question."
+)
+
+
+class StaticReplayModel(OpenAIStructuredModel):
+    """Describe the replay interface without using the case, corpus, or answer."""
+
+    async def propose[T: BaseModel](
+        self, role: str, instructions: str, payload: object, schema: type[T],
+    ) -> T:
+        return await super().propose(
+            role, self._with_replay_context(role, instructions), payload, schema,
+        )
+
+    async def propose_tools(
+        self, role: str, instructions: str, messages: list[dict], tools: list[dict],
+    ) -> dict:
+        call = verification_model_call.get() if role == "diagnosis.verifier" else None
+        if call is None:
+            return await super().propose_tools(
+                role, self._with_replay_context(role, instructions), messages, tools,
+            )
+        # Verifier requests rebuild the instructions lazily, after its budget is reserved.
+        original = call.instructions
+        call.instructions = lambda: self._with_replay_context(role, original())
+        try:
+            return await super().propose_tools(role, instructions, messages, tools)
+        finally:
+            call.instructions = original
+
+    @staticmethod
+    def _with_replay_context(role: str, instructions: str) -> str:
+        final = CONCLUDE_GUIDANCE if role == "diagnosis.general" else ""
+        return instructions + DEFAULT_REPLAY_GUIDANCE + final
+
 
 
 def output_spec(question: str) -> OutputSpec:
@@ -129,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     context_limit = config.get("ANTHILL_MODEL_CONTEXT_TOKENS")
 
     def backend(trace: DiagnosisTrace) -> OpenAIStructuredModel:
-        return OpenAIStructuredModel(
+        return StaticReplayModel(
             trace, api_key=api_key, base_url=base_url, model=args.model,
             deepseek_thinking=False,
             context_limit_tokens=int(context_limit) if context_limit else None,

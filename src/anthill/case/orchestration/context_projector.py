@@ -16,6 +16,7 @@ from anthill.case.orchestration.decision_admission import (
     evidence_version,
 )
 from anthill.case.orchestration.progress import ProgressAndStallTracker
+from anthill.case.orchestration.report_fact_handoff import project_report_facts
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.report_admission import (
     applicable_reports,
@@ -1134,6 +1135,16 @@ class DiagnosisContextProjector:
             for report in reports
             if report.report_ref in recent_refs and self.can_disclose_report(report)
         ]
+        # A report pointer does not transfer evidence authority to its recipient.
+        transferable = (
+            row for row in reversed(reports)
+            if row.report_ref in explicit_reports and self.can_disclose_report(row)
+            and report_is_current(
+                row, session.epistemic, session.scope.revision,
+                session.case.task.revision, self.cognition_material,
+            )
+        )
+        view["evidence_summary"] = project_report_facts(session, view["evidence_summary"], transferable)
         current_stalls = [
             record
             for (scope_key, _), record in self.progress.stalled_actions.items()

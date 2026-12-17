@@ -72,7 +72,10 @@ class DiagnosisBasisBinding(StrictModel):
 class ResponseAnchor(StrictModel):
     device: Text
     object: Text = Field(description="Configuration object or observed-state subject on device.")
-    entry: Text = Field(description="Specific entry or state. For a raw span, quote the exact line.")
+    entry: Text = Field(description=(
+        "Specific entry or state. For a raw span, quote the exact line. For structured interface "
+        "state, use the exact reported field=value from the cited fact."
+    ))
     evidence: Text = Field(description="One delivered Span or substantive Evidence ID covering the entry.")
     kind: Literal["CONFIGURATION", "NON_CONFIGURATION"] = "CONFIGURATION"
     destination: Text | None = None

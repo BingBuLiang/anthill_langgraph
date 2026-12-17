@@ -38,6 +38,7 @@ from anthill.case.orchestration.read_coordinator import (
 )
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.budget import protected_resources
+from anthill.case.orchestration.report_fact_handoff import report_fact_is_current
 from anthill.case.orchestration.report_admission import (
     delivered_report_refs, report_matches_delivery, report_wire, require_independent_reports,
 )
@@ -1091,9 +1092,7 @@ class TurnAdmissionService:
             if row.get("active", True) and row.get("epoch_match") != "MISMATCH" and row.get("fact")
             and (
                 row["fact"].get("kind") != VRP_TOPOLOGY_FACT
-                or session.access is not None and session.access.confirmed_topology_fact(
-                    row["evidence_id"], row["fact"],
-                )
+                or report_fact_is_current(session, row["evidence_id"], row["fact"])
             )
         }
         if session.access:

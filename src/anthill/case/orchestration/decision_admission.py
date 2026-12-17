@@ -42,6 +42,7 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     PartialAction,
 )
 from anthill.network.capabilities import READ_DEVICE_CONFIG
+from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 from anthill.network.raw_outputs import RawOutputError
 
 
@@ -215,6 +216,41 @@ def config_object_matches(name: str, header: str) -> bool:
     return family in {"interface", "route-map"} and bool(identifier) and name == identifier.split()[0]
 
 
+_INTERFACE_STATE_FIELDS = frozenset({"physical_state", "protocol_state", "reported_ip_prefix"})
+
+
+def bind_structured_interface_state(anchor: ResponseAnchor, field: str, fact: dict) -> str:
+    """Bind a reported interface value, not a configuration or causal inference."""
+    subject = fact.get("object")
+    identity = subject.get("identity") if isinstance(subject, dict) else None
+    name = identity.get("name") if isinstance(identity, dict) else None
+    device = identity.get("device") if isinstance(identity, dict) else None
+    if (
+        not isinstance(name, str) or not isinstance(device, str)
+        or subject.get("object_type") != "INTERFACE"
+        or device.casefold() != anchor.device.casefold()
+        or not config_object_matches(anchor.object.casefold(), f"interface {name.casefold()}")
+    ):
+        raise ReferenceIssue(
+            "STATE_ANCHOR", "OBJECT_MISMATCH", f"{field}.object", anchor.evidence,
+            guidance="Use the interface identity of the cited structured state on this device.",
+        )
+    key, op, value = anchor.entry.partition("=")
+    attributes = fact.get("attributes")
+    witnessed = attributes.get(key) if isinstance(attributes, dict) else None
+    if not op or key not in _INTERFACE_STATE_FIELDS or not isinstance(witnessed, str) or value != witnessed:
+        raise ReferenceIssue(
+            "STATE_ANCHOR", "ENTRY_MISMATCH", f"{field}.entry", anchor.evidence,
+            guidance="Use a delivered interface field and its exact recorded value as field=value.",
+        )
+    if anchor.fault_port is not None and anchor.fault_port.casefold() != name.casefold():
+        raise ReferenceIssue(
+            "STATE_ANCHOR", "LOCATOR_MISMATCH", f"{field}.fault_port", anchor.evidence,
+            guidance="Use the interface identified by this same state observation.",
+        )
+    return name
+
+
 def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, field: str):
     """Resolve one selected source and verify that it actually covers the stated anchor."""
     session = projector.session
@@ -315,6 +351,12 @@ def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, fie
             [block] = matched
             if block.casefold().startswith("interface ") and block != anchor.entry:
                 interface = block.split()[1]
+    else:
+        record = session.resolve_general_evidence(
+            binding.evidence_id, f"{field}.evidence", strict_epochs=True, require_delivery=True,
+        )
+        if record.fact.get("kind") == VRP_TOPOLOGY_FACT:
+            interface = bind_structured_interface_state(anchor, field, record.fact)
     output = session.case.task.output_spec
     if output is not None and output.fault_reasons_by_locator:
         locators = scoring_locators(output, anchor.fault_reason)

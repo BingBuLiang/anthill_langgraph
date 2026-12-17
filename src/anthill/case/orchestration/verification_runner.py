@@ -116,6 +116,7 @@ from anthill.network.capabilities import (
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.topology_query import TopologySelection
+from anthill.network.vrp_topology import FACT as VRP_FACT
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 
 def _goal_reference_issue(
@@ -815,6 +816,9 @@ class _VerificationAssignmentSession:
             session.case.case_id, field, ref, record, source, epochs=session.epochs,
             active=(not session.ledger.invalidations(ref) and source is not None
                     and self.observation_is_fresh(source)
+                    and (record is None or record.fact.get("kind") != VRP_FACT
+                         or self.verifier_access is not None
+                         and self.verifier_access.confirmed_topology_fact(ref, record.fact))
                     and (record is None or record.fact.get("kind") not in ROUTE_PROJECTION_KINDS
                          or self.verifier_access is not None
                          and self.verifier_access.projection_is_current(record))),
@@ -1413,6 +1417,16 @@ class _VerificationAssignmentSession:
                 ),
             ),
         )
+        # Deliver a bounded, whole fact only through this verifier's existing authority.
+        # A catalog entry or topology URI is not delivery of the fact's contents.
+        if self.verifier_access is not None:
+            summaries = list(result.evidence_summary)
+            for index, summary in enumerate(summaries):
+                record = material.get(summary.evidence_id)
+                if (record is not None and record.fact.get("kind") == VRP_FACT
+                        and self.verifier_access.confirmed_topology_fact(record.evidence_id, record.fact)):
+                    summaries[index] = summary.model_copy(update={"fact": dict(record.fact), "omitted_fact_items": 0})
+            result = result.model_copy(update={"evidence_summary": tuple(summaries)})
         raw_sources = {
             row.observation_id for row in observations
             if self.verifier_access and self.verifier_access.archived_stdout_hint(
