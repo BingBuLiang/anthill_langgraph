@@ -74,8 +74,9 @@ Line = Annotated[int, Field(strict=True, ge=1)]
 
 
 class ReadObservation(StrictModel):
-    """Read archived stdout by observation. Omit ranges for unseen text, then folded text. Follow
-    continuation for truncated text. ALREADY_VISIBLE returns no new text. Use record_evidence
+    """Read archived stdout. To continue after read_cli or read_observation, pass only observation
+    (e.g. {"observation": "O1"}). Omitting lines and byte_range retrieves unseen text first,
+    then folded text. Use a range for a specific excerpt. ALREADY_VISIBLE returns no new text. Use record_evidence
     with global line numbers to cite a selection."""
 
     model_config = {
@@ -136,16 +137,24 @@ class ReadObservation(StrictModel):
                 {"field": "byte_range"},
             )
         return self
-
-
 class RecordEvidence(StrictModel):
-    """Select shared evidence and release this agent's prior visible windows of this observation.
-    Use global line numbers. [] releases without selecting or proving absence. Restore with
-    read_observation. Use returned E IDs for citations after delivery."""
+    """Select evidence from an observation for the shared Evidence Pool.
+    Select the minimal sufficient excerpts that preserve the relevant facts
+    and their necessary context. Use multiple ranges to exclude unrelated
+    content. Retain the full observation only when its entirety is necessary.
+
+    Recording releases this agent's prior visible windows of this observation.
+    The original observation remains accessible via read_observation.
+    [] releases without selecting or proving absence.
+    Use returned E IDs for citations after delivery."""
 
     observation_id: ObservationId = Field(description="Authorized observation ID, e.g. O7.")
     line_ranges: list[tuple[Line, Line]] = Field(
-        description="Inclusive [first, last] pairs in the full observation, starting at 1."
+        description=(
+            "Inclusive [first, last] pairs using global line numbers starting at 1. "
+            "Select only relevant lines and necessary context. "
+            "Use separate ranges for non-contiguous excerpts."
+        )
     )
 
 

@@ -6,10 +6,44 @@ from collections import Counter
 from test_ca_a_structural_discovery import query, read, run_captures
 from test_runtime_evaluation import RECORD_SAMPLE
 from test_runtime_evaluation import CANDIDATE, CASE, GDA, HVA, WAIT, inconclusive
+from test_runtime_p2a import ABSTAIN, finish
 from test_structural_assertions_k4 import SCOPING, interface, record_nodes
 
 from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+
+
+async def test_repeated_first_window_guides_range_free_continuation(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "continuation.db")
+    wires = []
+    tail = "rule name to_internet\n"
+    captures = {"EXAMPLE": {"ip addr": "x" * 8191 + "\n" + tail}}
+
+    def respond(ctx):
+        n = len(wires)
+        if n == 1:
+            return [read("ip addr")]
+        if n == 5:
+            return [finish(ctx["projection"]["feedback"])]
+        result = ctx["projection"]["feedback"][0]["result"]
+        if n == 2:
+            assert result["next_byte"] == 8192 and result["truncated"] is False
+            assert tail not in result["text"]
+            return [read("ip addr")]
+        if n == 3:
+            assert result["raw_delivery"] == "ALREADY_VISIBLE" and "text" not in result
+            assert "first window" in result["guidance"]
+            assert "read_observation" in result["guidance"] and "O1" in result["guidance"]
+            return [("read_observation", {"observation": "O1"})]
+        assert n == 4
+        assert result["start_byte"] == 8192 and result["text"] == tail
+        return [ABSTAIN]
+
+    _, _, reads = await run_captures(store, monkeypatch, respond, captures, submitted=wires)
+    assert reads == [("EXAMPLE", "ip addr")]
+    descriptions = {t["function"]["name"]: t["function"]["description"] for t in wires[0]["tools"]}
+    assert "first window" in descriptions["read_cli"] and "next_byte" in descriptions["read_cli"]
+    assert "only observation" in descriptions["read_observation"]
 
 
 async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeypatch):
@@ -33,6 +67,7 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
             return [read("ip addr")]
         if n == 3:
             assert view["feedback"][0]["result"]["raw_delivery"] == "ALREADY_VISIBLE"
+            assert "read_observation" not in view["feedback"][0]["result"]["guidance"]
             assert wire.count("sample-EXAMPLE") == 1
             return [read("ip addr", "OTHER")]
         if n == 4:

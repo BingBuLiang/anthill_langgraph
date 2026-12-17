@@ -116,16 +116,15 @@ class Handoff(StrictModel):
 
     receiver: Text = Field(description="Recipient role ID.")
     references: list[Text] = Field(
-        description="Select only the references necessary for the recipient "
-            "to continue its work. "
-            "For Scoping, select the minimal relevant physical topology "
-            "from the current topology overview or query_topology. "
-            "Prefer physical edge IDs. Include node IDs only when necessary "
-            "to represent devices not covered by the selected edges. "
-            "Topology records retain their supporting evidence. "
-            "Do not repeat Evidence IDs solely to preserve provenance. "
-            "Include delivered Evidence IDs only when indispensable "
-            "information cannot be represented by topology references."
+        description="Transfer responsibility for the next stage of work to another agent."
+                    "For Scoping, hand off to GDA when the known physical structure"
+                    "is sufficient to begin diagnosis. The fault cause, configuration"
+                    "correctness, protocol behavior, and traffic reachability may"
+                    "remain unresolved."
+                    ""
+                    "Select the smallest relevant physical subgraph needed to"
+                    "understand the devices and their physical interconnections."
+                    "Other recorded topology remains available for later queries."
     )
 
 

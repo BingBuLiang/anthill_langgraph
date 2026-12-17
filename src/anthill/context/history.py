@@ -668,7 +668,14 @@ def _project_feedback(event):
         if value.get(key) == []:
             del value[key]
     if event["name"] == "read_cli" and result.get("raw_delivery") == "ALREADY_VISIBLE":
-        value["guidance"] = "No new information. The same observation is already visible. Use its existing text."
+        if value.get("next_byte") is not None:
+            value["guidance"] = (
+                "The first window is already visible. The capture extends beyond it. "
+                f"For unseen text, call read_observation with observation={value['observation_id']} "
+                "and omit lines and byte_range."
+            )
+        else:
+            value["guidance"] = "No new information. The same observation is already visible. Use its existing text."
     if event["name"] == "search_observations" and "match_locations" in result:
         observation = result["observation_id"]
         value = {

@@ -104,15 +104,19 @@ _HypothesisRefs = Annotated[
 
 
 STATIC_CLI_DESCRIPTION = (
-    "Read a static CLI capture from the authorized replay catalog. Repeating the same device and "
-    "command returns the same captured state, not a newer network state. Use read_observation to "
-    "retrieve previously captured material when needed. Failed or incomplete output "
+    "Read the first window of a static CLI capture from the authorized replay catalog. "
+    "Repeating the same device and command reuses the capture and never advances the window, "
+    "even if purpose changes. next_byte means the capture extends beyond this window even when "
+    "truncated is false. For unseen text, call read_observation with only the observation ID. "
+    "Failed or incomplete output "
     "cannot establish absence. Use record_evidence to save relevant lines by observation ID."
 )
 
 
 class AttributedRead(CliReadProposal):
-    """Read authorized CLI output. Failed or incomplete output cannot establish absence."""
+    """Read the first window of authorized CLI output. To continue beyond this window
+    when next_byte is present, call read_observation with only the observation ID.
+    Repeating read_cli does not advance the window. Failed or incomplete output cannot establish absence."""
 
     hypothesis_refs: _HypothesisRefs = ()
 
