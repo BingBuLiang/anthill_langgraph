@@ -82,6 +82,17 @@ class _QueryPath(Protocol):
     ) -> PathResult: ...
 
 
+@dataclass(frozen=True)
+class CommittedObserveBatch:
+    """Successful Host-issued observation IDs, not a delivery grant."""
+
+    case_id: str
+    task_revision: int
+    scope_revision: int
+    epochs: ContextEpochs
+    observation_ids: tuple[str, ...]
+
+
 @dataclass
 class DiagnosisSession:
     case: CaseRecord
@@ -112,6 +123,7 @@ class DiagnosisSession:
     approved_turn: DiagnosisTurn | None = None
     decision_conflict: bool = False
     read_feedback: ReadFeedback | None = None
+    observe_batch: CommittedObserveBatch | None = None
     uncommitted_read: ReadFeedback | None = None
     pending_read: tuple[DiagnosisReadProposal, AdmittedDiagnosisRead] | None = None
     pending_cli_read: tuple[CliReadProposal, AdmittedDiagnosisRead] | None = None

@@ -36,7 +36,7 @@ from anthill.case.orchestration.read_coordinator import (
 from anthill.case.orchestration.read_coordinator import (
     _cli_admission_issue as _cli_admission_issue,
 )
-from anthill.case.orchestration.session import DiagnosisSession
+from anthill.case.orchestration.session import CommittedObserveBatch, DiagnosisSession
 from anthill.case.budget import protected_resources
 from anthill.case.orchestration.report_fact_handoff import report_fact_is_current
 from anthill.case.orchestration.report_admission import (
@@ -946,6 +946,24 @@ class TurnAdmissionService:
     def finish_action_batch(self, invocation: str, results: list[dict]) -> None:
         """Classify one logical response; each actual tool outcome is recorded independently."""
         self.progress.round_invocation = invocation
+        session = self.session
+        # Every completed action batch replaces the previous candidates. Only
+        # trusted observe outcomes from this coordinator's execution qualify.
+        session.observe_batch = None
+        if invocation in self.processed_observe_batches:
+            observation_ids = tuple(dict.fromkeys(
+                oid for row in results
+                if row.get("tool") == "observe"
+                and row.get("status") == "OK"
+                and row.get("executed") is True
+                and row.get("execution_status") == ObservationStatus.SUCCEEDED.value
+                and isinstance(oid := row.get("observation_id"), str)
+            ))
+            if observation_ids:
+                session.observe_batch = CommittedObserveBatch(
+                    session.case.case_id, session.case.task.revision, session.scope.revision,
+                    session.epochs, observation_ids,
+                )
         batch_feedback = {
             call: (state[0], novel) for call, (origin, state, novel) in self.pool_feedback.items()
             if origin == invocation

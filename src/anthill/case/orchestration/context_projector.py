@@ -869,6 +869,24 @@ class DiagnosisContextProjector:
                     and row.observation_id in handoff_observations
                     and row.fact.get("kind") == VRP_TOPOLOGY_FACT
                 ))
+        batch_cli_fact_refs: tuple[str, ...] = ()
+        batch = session.observe_batch
+        if (
+            include_current_cli_facts and batch is not None
+            and (scope is None or scope == session.scope)
+            and batch.case_id == session.case.case_id
+            and batch.task_revision == session.case.task.revision
+            and batch.scope_revision == session.scope.revision
+            and batch.epochs == session.epochs
+        ):
+            # Use only this batch's successful observations in the recipient's
+            # current view. ContextPack still checks sealed bytes and epochs.
+            batch_observations = set(batch.observation_ids) & scoped_observations.keys()
+            batch_cli_fact_refs = tuple(
+                row.evidence_id for row in active
+                if row.observation_id in batch_observations
+                and row.fact.get("kind") == VRP_TOPOLOGY_FACT
+            )
         result = build_context_pack(
             case=session.case,
             scope=scope or session.scope,
@@ -888,6 +906,7 @@ class DiagnosisContextProjector:
             permitted_context_material=context_material_visible,
             include_current_cli_facts=include_current_cli_facts,
             scoping_cli_fact_refs=scoping_cli_fact_refs,
+            batch_cli_fact_refs=batch_cli_fact_refs,
             skill_catalog=skill_catalog,
             omitted_skills=omitted_skills,
             knowledge_slices=knowledge_slices,

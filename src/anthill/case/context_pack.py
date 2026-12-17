@@ -85,6 +85,7 @@ def build_context_pack(
     scoped_operations: frozenset[str] | None = None,
     include_current_cli_facts: bool = False,
     scoping_cli_fact_refs: tuple[str, ...] = (),
+    batch_cli_fact_refs: tuple[str, ...] = (),
     permitted_context_material: Callable[[str], bool] | None = None,
 ) -> ContextPack:
     """只读投影同一个 Case 的已提交状态，并用对象线索和条目上限控制材料范围。
@@ -181,7 +182,9 @@ def build_context_pack(
     # Independently authorize the same whole facts before rendering them for GDA.
     candidate_cli_facts = shown_sources
     if include_current_cli_facts:
-        candidate_cli_facts = shown_sources | recent_read_refs | set(scoping_cli_fact_refs)
+        candidate_cli_facts = (
+            shown_sources | recent_read_refs | set(scoping_cli_fact_refs) | set(batch_cli_fact_refs)
+        )
     scoped_facts = {
         ref for ref in candidate_cli_facts
         if (scoped_operations is not None or include_current_cli_facts)
