@@ -194,9 +194,24 @@ async def test_saved_faults_on_wire_and_at_exit(tmp_path, monkeypatch, mode):
             assert saved["saved_results"][0]["hypothesis"] == pins[0]
             progress = saved["diagnostic_progress"]
             assert progress["open_hypotheses"] == pins[1:]
+            if mode == "multi":
+                # The first result already explains the symptom, but another cause can still be verified.
+                assert saved["explained_symptoms"] and not saved["unexplained_symptoms"]
+                guidance = saved["guidance"]
+                assert "additional independent causes" in guidance
+                assert "observation availability" in guidance and "causal role" in guidance
+                assert "only identified mechanisms" in guidance
+                assert "all confirmed faults" in guidance
+                prompt = next(m["content"] for m in wires[-1]["messages"] if m["role"] == "system")
+                assert "相关设备承担的网络功能" in prompt and "因果作用" in prompt
+                assert "当前状态与预期状态" in prompt and "故障的结果" in prompt
             [review] = progress["reviews"][pins[0]]
             assert review["verdict"] == "SUPPORTED" and review["applicable"]
             if mode == "single":
+                [notice] = ctx["projection"]["diagnostic_coverage"]
+                assert not notice["not_selected"] and not notice["open_requests"]
+                assert "recorded candidates and requests only" in notice["guidance"]
+                assert "review the overall diagnosis" in notice["guidance"]
                 return [close("R1")]
             if mode == "conflict":
                 action = proposal(pins[0], saved["saved_results"][0]["reports"])
@@ -235,6 +250,10 @@ async def test_saved_faults_on_wire_and_at_exit(tmp_path, monkeypatch, mode):
             ]
         assert n == 6
         assert [r["result_ref"] for r in feedback[0]["saved_results"]] == ["R1", "R2"]
+        if mode == "multi":
+            prompt = next(m["content"] for m in wires[-1]["messages"] if m["role"] == "system")
+            assert "联合反事实推理" in prompt and "所有已确认的故障同时消除" in prompt
+            assert "结案前进行全局复核" in prompt and "尚未解释的重要异常" in prompt
         return [close("R1", "R2", "R1")]
 
     options = {"quotas": {BudgetResource.LLM_CALL: 6}} if mode == "budget" else {}

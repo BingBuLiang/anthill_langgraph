@@ -238,7 +238,9 @@ def diagnosis_context(tx, case, actor, structure, *, state, graph_pins):
                if action["kind"] == "CONCLUDE" and selected else {"hypotheses": selected}),
             "not_selected": [pin for pin in candidates if pin not in selected_pins],
             "open_requests": [ref for ref, (sender, _) in tx.relations(case_id).items() if sender == actor],
-            "guidance": "Select saved Results in finish_diagnosis, continue investigation or submit a revision.",
+            "guidance": "These lists cover recorded candidates and requests only. Even if both are empty, "
+                        "review the overall diagnosis before finishing. Continue investigating, revise "
+                        "saved Results or use finish_diagnosis as warranted.",
         })
 
     selected = _selected(current.get("proposal", {}), candidates)

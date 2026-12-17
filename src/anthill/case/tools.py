@@ -60,9 +60,14 @@ def saved_result_coverage(case, reference, rows, valid, candidates, requests, de
             "task_output_valid": True if action["kind"] == "CONCLUDE" and case.task.output_spec
             and case.task.output_spec.adapter_options else None,
         },
-        "guidance": "Device reads do not establish diagnosis completeness. Review saved faults "
-                    "and unresolved symptoms. Continue investigating or use finish_diagnosis in "
-                    "a later turn. Selected Results and sources will be revalidated.",
+        "guidance": "Explained symptoms may have additional independent causes. Device reads show "
+                    "observation availability. Assess each relevant device's causal role separately. "
+                    "Hypotheses and reviews cover only identified mechanisms. Empty lists do not "
+                    "establish that all causes have been found. Before finishing, review unexplained "
+                    "anomalies and consider whether service would recover if all confirmed faults "
+                    "were absent. Investigate gaps that could change the diagnosis or preserve material "
+                    "uncertainty in a partial result. Use finish_diagnosis in a later turn when "
+                    "justified. Selected Results and sources will be revalidated.",
     }
 
 

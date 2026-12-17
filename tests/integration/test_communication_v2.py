@@ -174,6 +174,8 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
 async def test_separate_requests_invalid_reports_and_inform(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "two.db")
     turns = Counter()
+    submitted = []
+    note = "The upstream interface changed state twice. Its effect on this flow is still unclear."
 
     def respond(ctx):
         actor = ctx["capability"]
@@ -200,11 +202,14 @@ async def test_separate_requests_invalid_reports_and_inform(tmp_path, monkeypatc
         assert actor == HVA
         if n == 1:
             assert ctx["inbound"] == ["Q1", "Q2"]
+            prompt = next(m["content"] for m in submitted[-1]["messages"] if m["role"] == "system")
+            assert "独立识别已有观测" in prompt and "重要异常" in prompt
+            assert "通过 `inform` 通知 GDA" in prompt and "无需先确定根因" in prompt
             _, reply = inconclusive("Q1", "Awaiting data.")
             return [
                 ("report", {k: v for k, v in reply.items() if k != missing})
                 for missing in ("coverage", "verdict", "reason")
-            ] + [("inform", {"receiver": GDA, "note": "Another dependency might matter."})]
+            ] + [("inform", {"receiver": GDA, "note": note})]
         if n == 2:
             assert ctx["inbound"] == ["Q1", "Q2"]
             assert [row["reason_code"] for row in ctx["projection"]["feedback"][:3]] == [
@@ -216,9 +221,10 @@ async def test_separate_requests_invalid_reports_and_inform(tmp_path, monkeypatc
         assert n == 3 and ctx["inbound"] == ["Q2"]
         return [inconclusive("Q2", "No applicable observation."), WAIT]
 
-    _, wires = await diagnose(store, monkeypatch, respond)
+    _, wires = await diagnose(store, monkeypatch, respond, submitted=submitted)
     assert any(
         e.get("message", {}).get("primitive") == "INFORM"
+        and e["message"]["note"] == note
         for wire in wires
         if wire["capability"] == GDA
         for e in wire["events"]
