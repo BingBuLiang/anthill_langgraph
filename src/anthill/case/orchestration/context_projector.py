@@ -776,6 +776,40 @@ class DiagnosisContextProjector:
                     ),
                 }
             )
+        include_current_cli_facts = goal is None and permitted is None and READ_CLI in (
+            session.case.task.allowed_operations - session.case.task.denied_operations
+        )
+        scoping_cli_fact_refs: tuple[str, ...] = ()
+        if (
+            include_current_cli_facts and handoff is not None
+            and (scope is None or scope == session.scope)
+            and handoff.scope_revision == session.scope.revision
+            and handoff.case_revision <= session.case.revision
+            and session.trace.case_id == session.case.case_id
+        ):
+            # This in-process handoff must correspond to a committed Host snapshot,
+            # not old scope/epoch data or IDs named by a model in prose.
+            commit = next((
+                event["payload"] for event in reversed(session.trace.events)
+                if event["kind"] == "scoping_result"
+                and event["payload"].get("delegation_id") == handoff.delegation_id
+            ), None)
+            if (
+                commit is not None
+                and commit.get("case_revision") == handoff.case_revision
+                and commit.get("scope_revision") == handoff.scope_revision
+                and commit.get("task_revision") == session.case.task.revision
+                and commit.get("epochs") == session.epochs.model_dump(mode="json")
+                and tuple(commit.get("evidence_refs", ())) == handoff.evidence_refs
+                and tuple(commit.get("observation_refs", ())) == handoff.observation_refs
+            ):
+                handoff_observations = set(handoff.observation_refs)
+                scoping_cli_fact_refs = tuple(dict.fromkeys(
+                    ref for ref in handoff.evidence_refs
+                    if (row := ledger.get(ref)) is not None
+                    and row.observation_id in handoff_observations
+                    and row.fact.get("kind") == VRP_TOPOLOGY_FACT
+                ))
         result = build_context_pack(
             case=session.case,
             scope=scope or session.scope,
@@ -793,9 +827,8 @@ class DiagnosisContextProjector:
             observations=observations,
             relation_projection=projection,
             permitted_context_material=context_material_visible,
-            include_current_cli_facts=goal is None and permitted is None and READ_CLI in (
-                session.case.task.allowed_operations - session.case.task.denied_operations
-            ),
+            include_current_cli_facts=include_current_cli_facts,
+            scoping_cli_fact_refs=scoping_cli_fact_refs,
             skill_catalog=skill_catalog,
             omitted_skills=omitted_skills,
             knowledge_slices=knowledge_slices,

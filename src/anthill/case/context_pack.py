@@ -84,6 +84,7 @@ def build_context_pack(
     retained_spans: Sequence[EvidenceSpan] = (),
     scoped_operations: frozenset[str] | None = None,
     include_current_cli_facts: bool = False,
+    scoping_cli_fact_refs: tuple[str, ...] = (),
     permitted_context_material: Callable[[str], bool] | None = None,
 ) -> ContextPack:
     """只读投影同一个 Case 的已提交状态，并用对象线索和条目上限控制材料范围。
@@ -176,9 +177,11 @@ def build_context_pack(
             ref for key in node.attributes for source in node.attribute_sources.get(key, ())
             if source.origin is RelationOrigin.OBSERVATION_DERIVED for ref in source.refs
         )
-    # General diagnosis may see current byte-verified interface table facts from
-    # this read or the shown topology. A receipt or catalog ID alone stays non-citable.
-    candidate_cli_facts = shown_sources | recent_read_refs if include_current_cli_facts else shown_sources
+    # A completed Scoping handoff carries candidate IDs, not citation rights.
+    # Independently authorize the same whole facts before rendering them for GDA.
+    candidate_cli_facts = shown_sources
+    if include_current_cli_facts:
+        candidate_cli_facts = shown_sources | recent_read_refs | set(scoping_cli_fact_refs)
     scoped_facts = {
         ref for ref in candidate_cli_facts
         if (scoped_operations is not None or include_current_cli_facts)
