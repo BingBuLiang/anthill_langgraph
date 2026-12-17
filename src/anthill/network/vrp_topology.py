@@ -1,9 +1,11 @@
 """Positive local topology facts from a bounded, already admitted VRP stdout."""
-from collections.abc import Iterator, Sequence
+import re
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, ip_address, ip_interface
 from itertools import pairwise
-import re
 from typing import Literal
 
 from pydantic import JsonValue, ValidationError
@@ -13,8 +15,8 @@ from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import EvidenceOrigin, ObjectType
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.observations import ObservationRecord, RawOutputRef
 from anthill.contracts.network import READ_CLI
+from anthill.contracts.observations import ObservationRecord, RawOutputRef
 from anthill.network.capabilities import VrrpInstanceEntry
 from anthill.network.context import canonical_object
 
@@ -239,6 +241,41 @@ def _interface_config(device: str, name: str, lines: Sequence[Line]) -> Iterator
                           attributes={"configured_priority": priority}, configured=True)
 
 
+@dataclass(frozen=True)
+class _ReplayParser:
+    parse: Callable[[str, Sequence[Line]], Iterator[VrpFact]]
+    seals_local_facts: bool = False
+
+
+# One parser registry drives selection, current fact sealing, and the preview.
+_REPLAY_PARSERS = {
+    "display interface brief": _ReplayParser(partial(_interface_table, ip_table=False), True),
+    "display ip interface brief": _ReplayParser(partial(_interface_table, ip_table=True), True),
+    "display vlan": _ReplayParser(_vlan_table),
+    "display vrrp verbose": _ReplayParser(_vrrp_blocks),
+}
+
+
+def seals_local_vrp_facts(command: object) -> bool:
+    parser = _REPLAY_PARSERS.get(command) if isinstance(command, str) else None
+    return parser is not None and parser.seals_local_facts
+
+
+def vrp_replay_projection(
+    platform: str | None, command: str,
+) -> Literal[
+    "NORMALIZED_FACTS_POSSIBLE", "STRUCTURE_ONLY_POSSIBLE", "ARCHIVE_ONLY", "UNATTESTED_PLATFORM",
+]:
+    """Describe parser eligibility, without opening captures or making factual claims."""
+    if platform != PLATFORM:
+        return "UNATTESTED_PLATFORM"
+    if seals_local_vrp_facts(command):
+        return "NORMALIZED_FACTS_POSSIBLE"
+    if command in _REPLAY_PARSERS or _CONFIG.fullmatch(command):
+        return "STRUCTURE_ONLY_POSSIBLE"
+    return "ARCHIVE_ONLY"
+
+
 def parse_vrp_topology(device: str, command: str, stdout: bytes) -> tuple[VrpFact, ...]:
     """Parse explicit local fields and bindings, using offsets into the supplied bytes."""
     if not 0 < len(stdout) <= _MAX_STDOUT:
@@ -252,12 +289,8 @@ def parse_vrp_topology(device: str, command: str, stdout: bytes) -> tuple[VrpFac
         except UnicodeDecodeError:
             return ()
         offset = end
-    if command in {"display interface brief", "display ip interface brief"}:
-        return tuple(_interface_table(device, lines, ip_table=command == "display ip interface brief"))
-    if command == "display vlan":
-        return tuple(_vlan_table(device, lines))
-    if command == "display vrrp verbose":
-        return tuple(_vrrp_blocks(device, lines))
+    if parser := _REPLAY_PARSERS.get(command):
+        return tuple(parser.parse(device, lines))
     if match := _CONFIG.fullmatch(command):
         if any(line.strip() and not line.startswith((b" ", b"\t"))
                for line in stdout.splitlines()[1:]):

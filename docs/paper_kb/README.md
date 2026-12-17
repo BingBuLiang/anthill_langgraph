@@ -84,3 +84,18 @@ python -B -m scripts.paper_kb verify --source "$OUT/anthill_papers.sqlite3" \
 
 迁移需分别检查：离线检索是否等价、Host 是否送达、是否转成真实验证、
 最终诊断是否可引用并提交。测试时应明确代码版本、已生效预算、旧预取状态和实际终止原因。
+
+
+### 静态回放的解析能力标记
+
+Host 在原有的 `commands_by_device` 旁给出 `projection_by_device`，不改变已授权的
+命令、顺序或目录上限。每个已显示的命令使用设备的默认值，有同名例外时采用例外值：
+
+- `NORMALIZED_FACTS_POSSIBLE`：当前注册的解析路径在录制字节完整、来源通过校验时
+  可能生成可送达的结构化事实。
+- `STRUCTURE_ONLY_POSSIBLE`：可能生成用于调查导航的结构信息，不是直接结案证据。
+- `ARCHIVE_ONLY`：对已证明平台，此命令没有注册的解析投影。
+- `UNATTESTED_PLATFORM`：缺少可信的平台绑定，不预报解析结果。
+
+标记由平台绑定和既有解析器注册表计算，不打开命令输出，不承诺有记录或解析成功，
+也不授予新读权限；模型引用时仍须有实际交付并确认的事实。

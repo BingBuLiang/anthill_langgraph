@@ -115,6 +115,7 @@ def test_indexed_evidence_citations(tmp_path, monkeypatch, variant):
     store = SQLiteDomainStore(tmp_path / "fixture.sqlite3")
     refs, errors, packets = {}, set(), []
     provider_faults = []
+    preview_seen = []
     general_turns = 0
     paper = (
         PaperPlan(
@@ -133,6 +134,19 @@ def test_indexed_evidence_citations(tmp_path, monkeypatch, variant):
         ))
         packet = json.loads(request.content)
         packets.append(packet)
+        workbench = json.loads(packet["messages"][-1]["content"])
+        replay_catalog = workbench.get("context_pack", {}).get(
+            "authorized_investigation", {},
+        ).get("static_replay")
+        if replay_catalog:
+            assert replay_catalog["commands_by_device"] == {DEVICE: [COMMAND]}
+            assert replay_catalog["projection_by_device"] == {
+                DEVICE: {
+                    "default": "ARCHIVE_ONLY",
+                    "exceptions": {COMMAND: "NORMALIZED_FACTS_POSSIBLE"},
+                },
+            }
+            preview_seen.append(True)
         guided = [row[GUIDANCE_FIELD] for row in dictionaries(packet) if GUIDANCE_FIELD in row]
         if guided:
             assert not packet["messages"][0]["content"].startswith("# Scoping Agent")
@@ -197,7 +211,7 @@ def test_indexed_evidence_citations(tmp_path, monkeypatch, variant):
     ), paper_plan=paper))
     if provider_faults:
         raise provider_faults[0]
-    assert packets and client.count == 1
+    assert packets and client.count == 1 and preview_seen
     recorded = [
         row for row in result.diagnosis_trace if row["kind"] == "paper_retrieval_confirmed"
     ]

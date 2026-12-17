@@ -6,11 +6,15 @@ from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.observations import ObservationRecord
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 from anthill.network.vrp_topology import (
-    FACT, PARSER_VERSION, SEMANTIC_VERSION, parse_vrp_topology, vrp_facts, vrp_stdout,
+    FACT,
+    PARSER_VERSION,
+    SEMANTIC_VERSION,
+    parse_vrp_topology,
+    seals_local_vrp_facts,
+    vrp_facts,
+    vrp_stdout,
 )
 
-# This first adapter deliberately excludes configuration files and cross-device inferences.
-_LOCAL_TABLES = frozenset({"display interface brief", "display ip interface brief"})
 _MAX_FACTS = 32
 
 
@@ -21,7 +25,7 @@ def seal_interface_facts(
     raw = vrp_stdout(observation)
     request = observation.request
     if (
-        raw is None or request is None or request.args.get("command") not in _LOCAL_TABLES
+        raw is None or request is None or not seals_local_vrp_facts(request.args.get("command"))
         or case_id != observation.case_id or raw_record.case_id != observation.case_id
         or raw_record.observation_id != observation.observation_id
         or raw_record.evidence_id != f"ev:{observation.observation_id}:raw-cli"

@@ -21,7 +21,14 @@ from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
 from anthill.network.containerlab import LabSnapshot
 from anthill.network.output_session import OutputSession
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
-from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT, PLATFORM, parse_vrp_topology
+from anthill.network.vrp_topology import (
+    FACT as VRP_TOPOLOGY_FACT,
+)
+from anthill.network.vrp_topology import (
+    PLATFORM,
+    parse_vrp_topology,
+    vrp_replay_projection,
+)
 
 CONFIG_CAPTURE = "display current-configuration"
 SCOPED_INTERFACE = "Vlanif120"
@@ -156,6 +163,12 @@ class CTBenchSession:
             )
             for device, commands in self.command_catalog.items()
         }
+
+    def replay_projection(self, device: str, command: str) -> str:
+        """Preview only parser support for an attested device's existing catalog entry."""
+        if command not in self.command_catalog.get(device, ()):
+            raise ValueError("preview requested for a command outside the replay catalog")
+        return vrp_replay_projection(self.observed_platforms.get(device), command)
 
     def with_raw_outputs(self, raw_outputs: RawOutputStore) -> "CTBenchSession":
         return replace(self, raw_outputs=raw_outputs)

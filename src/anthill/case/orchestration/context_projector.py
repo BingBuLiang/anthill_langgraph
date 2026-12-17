@@ -624,8 +624,33 @@ class DiagnosisContextProjector:
         )
         selected = eligible[:12]
         commands = {device: list(catalog[device][:32]) for device in selected}
+        preview = getattr(adapter, "replay_projection", None)
+        projection = {}
+        if callable(preview):
+            for device, entries in commands.items():
+                modes = {command: preview(device, command) for command in entries}
+                default = "ARCHIVE_ONLY" if any(
+                    mode != "UNATTESTED_PLATFORM" for mode in modes.values()
+                ) else "UNATTESTED_PLATFORM"
+                projection[device] = {
+                    "default": default,
+                    "exceptions": {
+                        command: mode for command, mode in modes.items() if mode != default
+                    },
+                }
         return {
             "commands_by_device": commands,
+            **({
+                "projection_by_device": projection,
+                "projection_legend": (
+                    "For each listed command, use its exception or the device default. "
+                    "Parser eligibility is not evidence or a guarantee. "
+                    "NORMALIZED_FACTS_POSSIBLE: can return byte-verified fact rows. "
+                    "STRUCTURE_ONLY_POSSIBLE: can return navigation context, not direct facts. "
+                    "ARCHIVE_ONLY: no registered parser projection. "
+                    "UNATTESTED_PLATFORM: no trusted preview."
+                ),
+            } if callable(preview) else {}),
             "omitted_devices": len(eligible) - len(selected),
             "omitted_commands_by_device": {
                 device: len(catalog[device]) - len(commands[device]) for device in selected
