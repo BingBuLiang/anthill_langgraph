@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+# public_revision 公开 RCA 批量/单题测试入口（WSL / Linux）。
+#
+# 每题流程：准备运行视图 → 自动起 replay server → 真实 Agent 诊断（开启 --archive-sdk）
+# → 追加一行到 results.csv → 自动进入下一题。所有产物按会话目录归档。
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PY="${PYTHON:-$ROOT/.venv/bin/python}"
+
+usage() {
+  cat <<'EOF'
+用法:
+  bash scripts/run_public_revision.sh [题号选择器]
+
+题号选择器:
+  （留空）   单题，默认第 1 题
+  5          单题，第 5 题
+  1-20       范围，第 1~20 题（按顺序逐题跑）
+  all        全部公开 RCA 题（共 99 题）
+  1,3,5-7    逗号混写（可选）
+
+每题流程:
+  .venv/bin/python scripts/run_public_revision.py --question N --serve --run-dir <run-dir>
+  · 开启 CTBENCH_ARCHIVE_SDK=1（= --archive-sdk，记录 SDK 请求/响应全文到 <run-dir>/sdk/）
+  · 运行目录命名为 YYYYMMDD-HHmmss-Q<N>（同 ctbench 命名），不同题目各自独立文件夹
+  · 结束后追加一行到 results.csv：题目编号,诊断结果,开始时间,结束时间,case_id,agent_trajectory
+  · 诊断结果取 rendered_answer；多个根因换行时用 " | " 连接为一行
+  · 完整终端输出保存为 <run-dir>.log
+
+输出目录（每次运行一个会话目录）:
+  ~/anthill_runs/session-YYYYMMDD-HHMMSS/
+    results.csv                 6 列：题目编号,诊断结果,开始时间,结束时间,case_id,agent_trajectory
+    session.log                 进度日志（开始/结束/耗时/结果摘要）
+    YYYYMMDD-HHmmss-Q<N>/       该题运行目录（sdk/、state.sqlite3、结果 JSON、轨迹等）
+    YYYYMMDD-HHmmss-Q<N>.log    该题完整 stdout+stderr
+
+可选环境变量:
+  MAX_COST_USD        每题费用守护上限（美元，写入 CTBENCH_MAX_MODEL_COST_USD）
+  QUESTION_TIMEOUT    每题超时秒数（默认 900；0 表示不限制）
+  SESSION_DIR         指定会话输出目录（已有目录可继续追加 CSV，方便断点续跑）
+  CTBENCH_ARCHIVE_SDK 1/0，是否记录 SDK 轨迹（默认 1）
+  SERVER              replay server 地址（默认 http://127.0.0.1:8030）
+
+示例:
+  bash scripts/run_public_revision.sh                 # 仅第 1 题
+  bash scripts/run_public_revision.sh 7               # 仅第 7 题
+  bash scripts/run_public_revision.sh 1-10            # 第 1~10 题
+  bash scripts/run_public_revision.sh all             # 全部 99 题
+  MAX_COST_USD=2 bash scripts/run_public_revision.sh all
+
+看进度:
+  tail -f ~/anthill_runs/session-*/session.log
+  （离线 probe 仍可直接用 .venv/bin/python scripts/run_public_revision.py --help）
+EOF
+}
+
+log() {
+  local line="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+  if [[ -n "${SESSION_LOG:-}" ]]; then
+    printf '%s\n' "$line" | tee -a "$SESSION_LOG"
+  else
+    printf '%s\n' "$line"
+  fi
+}
+
+rca_numbers() {
+  "$PY" - <<'PY'
+import json
+
+with open("public_revision/public/index.json", encoding="utf-8") as f:
+    data = json.load(f)
+nums = sorted(q["question_number"] for q in data["questions"] if q["task_type"] == "RCA")
+print(" ".join(str(n) for n in nums))
+PY
+}
+
+parse_selection() {
+  local spec="$1"
+  if [[ "$spec" == "all" || "$spec" == "ALL" ]]; then
+    local all
+    if ! all="$(rca_numbers)"; then
+      echo "读取 public/index.json 的 RCA 题号失败" >&2
+      return 2
+    fi
+    printf '%s\n' $all
+    return 0
+  fi
+
+  local cleaned="${spec//,/ }"
+  local token a b i
+  local -a raw=()
+  for token in $cleaned; do
+    if [[ "$token" =~ ^[0-9]+$ ]]; then
+      raw+=("$((10#$token))")
+    elif [[ "$token" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      a=$((10#${BASH_REMATCH[1]}))
+      b=$((10#${BASH_REMATCH[2]}))
+      if (( a < 1 || a > b )); then
+        echo "范围无效: $token" >&2
+        return 2
+      fi
+      for ((i = a; i <= b; i++)); do raw+=("$i"); done
+    else
+      echo "无法识别的题号选择器: $token（支持: 题号 / 起-止 / 逗号组合 / all）" >&2
+      return 2
+    fi
+  done
+
+  local -A seen=()
+  for token in "${raw[@]}"; do
+    if [[ -z "${seen[$token]:-}" ]]; then
+      seen[$token]=1
+      echo "$token"
+    fi
+  done
+}
+
+validate_numbers() {
+  "$PY" - "$@" <<'PY'
+import json
+import sys
+
+numbers = [int(x) for x in sys.argv[1:]]
+with open("public_revision/public/index.json", encoding="utf-8") as f:
+    data = json.load(f)
+valid = {q["question_number"] for q in data["questions"] if q["task_type"] == "RCA"}
+bad = [n for n in numbers if n not in valid]
+if bad:
+    print("不属于公开 RCA 题号: " + ", ".join(str(n) for n in bad), file=sys.stderr)
+    raise SystemExit(1)
+PY
+}
+
+record_result() {
+  local csv="$1" num="$2" run_dir="$3" exit_code="$4" start="$5" end="$6"
+  "$PY" - "$csv" "$num" "$run_dir" "$exit_code" "$start" "$end" <<'PY'
+import csv
+import json
+import sys
+from pathlib import Path
+
+def flatten_answer(answer: str) -> str:
+    """多个根因会分多行输出，统一把换行折成一行（用 " | " 分隔）。"""
+    lines = answer.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return " | ".join(line.strip() for line in lines if line.strip())
+
+csv_path, num, run_dir, exit_code, start, end = sys.argv[1:7]
+run_path = Path(run_dir)
+result_path = run_path / f"{run_path.name}.json"
+
+answer = None
+presentation_error = None
+case_id = ""
+trajectory = ""
+try:
+    data = json.loads(result_path.read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    result = f"无诊断结果（无结果文件，exit={exit_code}）"
+    summary = result
+    ok = False
+else:
+    case_id = str(data.get("case_id") or "")
+    trace_path = run_path / "multi_agent_trace.json"
+    trajectory = str(trace_path.resolve()) if trace_path.is_file() else ""
+    status = data.get("status")
+    decision = data.get("diagnostic_decision")
+    answer = data.get("rendered_answer")
+    presentation_error = data.get("presentation_error")
+    if decision == "complete" and answer:
+        result = flatten_answer(answer) or answer.strip()
+        summary = f"case_id={case_id} status={status} decision=complete（诊断答案已写入 CSV）"
+        ok = True
+    else:
+        note = f"status={status} decision={decision}"
+        if presentation_error:
+            note += " presentation_error"
+        result = f"无诊断结果（{note}）"
+        summary = (f"case_id={case_id} " if case_id else "") + result
+        ok = False
+
+with open(csv_path, "a", encoding="utf-8", newline="") as f:
+    csv.writer(f).writerow([num, result, start, end, case_id, trajectory])
+
+print(summary)
+raise SystemExit(0 if ok else 3)
+PY
+}
+
+cleanup_view() {
+  local n="$1"
+  local view="$ROOT/.anthill/public_run/$n"
+  if [[ -L "$view" ]]; then
+    echo "警告: $view 是符号链接/联接，跳过删除" >&2
+  elif [[ -d "$view" ]]; then
+    rm -rf -- "$view"
+  fi
+  rm -f -- "$ROOT/.anthill/public_run/q$n.json"
+}
+
+purge_old_views() {
+  local base="$ROOT/.anthill/public_run"
+  [[ -d "$base" ]] || return 0
+  local d name
+  for d in "$base"/*/; do
+    [[ -d "$d" ]] || continue
+    name="$(basename "$d")"
+    [[ "$name" =~ ^[0-9]+$ ]] || continue
+    if [[ -L "${d%/}" ]]; then
+      echo "警告: ${d%/} 是符号链接/联接，跳过删除" >&2
+      continue
+    fi
+    rm -rf -- "${d%/}"
+  done
+  rm -f -- "$base"/q[0-9]*.json
+}
+
+main() {
+  local selector="${1:-1}"
+  case "$selector" in
+    -h | --help)
+      usage
+      return 0
+      ;;
+  esac
+
+  if ! command -v "$PY" >/dev/null 2>&1; then
+    echo "找不到可执行的解释器: $PY" >&2
+    echo "请在 WSL 中先用 Python >= 3.13 创建 .venv 并安装依赖。" >&2
+    return 1
+  fi
+
+  cd "$ROOT" || return 1
+
+  local selected
+  if ! selected="$(parse_selection "$selector")"; then
+    return 2
+  fi
+  local -a numbers=()
+  mapfile -t numbers <<<"$selected"
+  if ((${#numbers[@]} == 0)); then
+    echo "没有可运行的题号" >&2
+    return 2
+  fi
+  if ! validate_numbers "${numbers[@]}"; then
+    return 2
+  fi
+
+  QUESTION_TIMEOUT="${QUESTION_TIMEOUT:-900}"
+  if [[ ! "$QUESTION_TIMEOUT" =~ ^[0-9]+$ ]]; then
+    echo "QUESTION_TIMEOUT 必须是非负整数秒: $QUESTION_TIMEOUT" >&2
+    return 2
+  fi
+  local use_timeout=0
+  if ((QUESTION_TIMEOUT > 0)); then
+    if command -v timeout >/dev/null 2>&1; then
+      use_timeout=1
+    else
+      echo "警告: 找不到 timeout 命令，每题超时限制不生效" >&2
+    fi
+  fi
+
+  CTBENCH_ARCHIVE_SDK="${CTBENCH_ARCHIVE_SDK:-1}"
+  export CTBENCH_ARCHIVE_SDK
+  if [[ -n "${MAX_COST_USD:-}" ]]; then
+    export CTBENCH_MAX_MODEL_COST_USD="$MAX_COST_USD"
+  fi
+
+  SESSION_DIR="${SESSION_DIR:-$HOME/anthill_runs/session-$(date +%Y%m%d-%H%M%S)}"
+  mkdir -p "$SESSION_DIR" || return 1
+  SESSION_LOG="$SESSION_DIR/session.log"
+  CSV_FILE="$SESSION_DIR/results.csv"
+
+  "$PY" - "$CSV_FILE" <<'PY' || return 1
+import csv
+import sys
+from pathlib import Path
+
+HEADER = ["题目编号", "诊断结果", "开始时间", "结束时间", "case_id", "agent_trajectory"]
+path = Path(sys.argv[1])
+if not path.is_file() or path.stat().st_size == 0:
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        csv.writer(f).writerow(HEADER)
+else:
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.reader(f))
+    if not rows:
+        rows, changed = [HEADER], True
+    elif rows[0] == HEADER:
+        changed = False
+    elif rows[0] == HEADER[:4]:
+        # 旧版 4 列 CSV 自动补齐 case_id / agent_trajectory 两列
+        rows[0] = HEADER
+        rows[1:] = [
+            row + [""] * (len(HEADER) - len(row)) if len(row) < len(HEADER) else row
+            for row in rows[1:]
+        ]
+        changed = True
+    else:
+        raise SystemExit("results.csv 表头无法识别，已停止以免写入错列")
+    if changed:
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            csv.writer(f).writerows(rows)
+PY
+
+  purge_old_views
+
+  log "会话目录: $SESSION_DIR"
+  log "题目列表(${#numbers[@]} 题): ${numbers[*]}"
+  log "结果 CSV: $CSV_FILE"
+  log "SDK 轨迹归档: CTBENCH_ARCHIVE_SDK=$CTBENCH_ARCHIVE_SDK"
+  if [[ -n "${MAX_COST_USD:-}" ]]; then
+    log "每题费用上限: $MAX_COST_USD USD"
+  fi
+  if ((use_timeout)); then
+    log "每题超时: ${QUESTION_TIMEOUT}s"
+  fi
+
+  local total=${#numbers[@]} idx=0 n status rc duration
+  local start_time end_time start_epoch stamp run_name run_dir qlog
+  local completed=0 noresult=0
+  local summary
+  local -a cmd
+
+  for n in "${numbers[@]}"; do
+    idx=$((idx + 1))
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    run_name="${stamp}-Q${n}"
+    run_dir="$SESSION_DIR/$run_name"
+    qlog="$SESSION_DIR/${run_name}.log"
+    start_time="$(date '+%Y-%m-%d %H:%M:%S')"
+    start_epoch="$(date +%s)"
+
+    log "[$idx/$total] 开始 第 $n 题 -> $run_dir"
+
+    cmd=("$PY" -u scripts/run_public_revision.py --question "$n" --serve --run-dir "$run_dir")
+    if [[ -n "${SERVER:-}" ]]; then
+      cmd+=(--server "$SERVER")
+    fi
+    if ((use_timeout)); then
+      cmd=(timeout --kill-after=10s "${QUESTION_TIMEOUT}s" "${cmd[@]}")
+    fi
+
+    "${cmd[@]}" 2>&1 | tee "$qlog"
+    status=${PIPESTATUS[0]}
+    end_time="$(date '+%Y-%m-%d %H:%M:%S')"
+    duration=$(($(date +%s) - start_epoch))
+
+    summary=""
+    rc=0
+    summary="$(record_result "$CSV_FILE" "$n" "$run_dir" "$status" "$start_time" "$end_time")" || rc=$?
+    if ((rc == 0)); then
+      completed=$((completed + 1))
+    else
+      noresult=$((noresult + 1))
+    fi
+    [[ -n "$summary" ]] || summary="结果提取失败（见上方输出）"
+
+    cleanup_view "$n"
+
+    if ((status == 124 || status == 137)); then
+      # 超时后兜底：清理可能残留的 replay server，避免下一题端口冲突
+      pkill -f "scripts/run_ctbench_server.py" 2>/dev/null || true
+    fi
+
+    log "[$idx/$total] 结束 第 $n 题: exit=$status 用时=${duration}s $summary"
+  done
+
+  log "全部结束: 共 $total 题，已写入诊断结果 $completed 题，无诊断结果 $noresult 题"
+  log "结果 CSV: $CSV_FILE"
+  log "会话目录: $SESSION_DIR"
+  return 0
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
