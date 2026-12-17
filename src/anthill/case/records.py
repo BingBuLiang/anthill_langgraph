@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from enum import StrEnum
-from typing import Annotated, Self
+from typing import Self
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field, model_validator
 
 from anthill.case.result import DiagnosisResult
 from anthill.contracts.base import Ref, StrictModel
@@ -40,7 +40,8 @@ class Symptom(StrictModel):
     """User-reported behavior. Hints grant no access and establish no facts."""
 
     symptom_id: Ref
-    description: Annotated[str, StringConstraints(min_length=1, max_length=2000)] = Field(
+    description: str = Field(
+        min_length=1,
         description="Reported behavior in the original problem.",
     )
     object_hints: tuple[Ref, ...] = Field(

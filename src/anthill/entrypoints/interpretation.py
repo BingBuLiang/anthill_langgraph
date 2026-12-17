@@ -377,14 +377,13 @@ def _symptoms(sentences: Iterable[str]) -> list[Symptom]:
             marker in sentence.casefold() for marker in _SYMPTOM_MARKERS
         ):
             continue
-        description = sentence[:500]
-        if description in seen:
+        if sentence in seen:
             continue
-        seen.add(description)
+        seen.add(sentence)
         symptoms.append(
             Symptom(
                 symptom_id=f"symptom-{len(symptoms) + 1}",
-                description=description,
+                description=sentence,
                 object_hints=object_hints(sentence),
             )
         )
