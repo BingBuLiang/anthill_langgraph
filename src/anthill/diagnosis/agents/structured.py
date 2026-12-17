@@ -193,6 +193,33 @@ def _historical_tool_data(value: object) -> object:
 
 
 @dataclass(frozen=True)
+class ReadOnlyHistoryProof:
+    """Ordered, independently bound source checks that do not grant or mutate authority."""
+
+    checks: tuple[Callable[[], None], ...]
+
+    def __call__(self) -> None:
+        self.verify(set())
+
+    def verify(self, checked: set[int]) -> None:
+        for check in self.checks:
+            # A descendant exchange often points to an identical upstream proof.
+            # Share successful checks only within this synchronous validation pass.
+            key = id(check)
+            if key not in checked:
+                check()
+                checked.add(key)
+
+
+def _recheck_history_proof(check: Callable[[], None], checked: set[int]) -> None:
+    if isinstance(check, ReadOnlyHistoryProof):
+        check.verify(checked)
+    else:
+        # Do not coalesce arbitrary callback code: only explicitly read-only proofs.
+        check()
+
+
+@dataclass(frozen=True)
 class NativeHistoryBatch:
     """One role's original interaction and the live proof required to disclose it."""
 
@@ -305,11 +332,12 @@ class ModelDelivery:
         self._sent_batches = ()
         self._rendered_wire = ()
         eligible = []
+        checked: set[int] = set()
         for batch in self.history:
             if self.actor is None or batch.actor != self.actor or batch.authorize is None:
                 continue
             try:
-                batch.authorize()
+                _recheck_history_proof(batch.authorize, checked)
             except DomainError:
                 continue
             eligible.append(batch)
@@ -321,7 +349,7 @@ class ModelDelivery:
         if not withheld:
             try:
                 assert self.authorize_current is not None
-                self.authorize_current()
+                _recheck_history_proof(self.authorize_current, checked)
             except DomainError:
                 withheld = True
         if withheld:
@@ -465,14 +493,16 @@ class ModelDelivery:
             if self.authorize_wire is not None:
                 self.authorize_wire()
             if self.history is not None:
+                # A new pass for each preflight, exact SDK wire check or retry.
+                checked: set[int] = set()
                 for batch in self.sent_history(messages):
                     if self.actor is None or batch.actor != self.actor or batch.authorize is None:
                         raise ContractViolation("MODEL_WIRE_HISTORY_AUTHORITY_REQUIRED")
-                    batch.authorize()
+                    _recheck_history_proof(batch.authorize, checked)
                 if self.current_tool_ids and not self._current_withheld:
                     if self.authorize_current is None:
                         raise ContractViolation("MODEL_WIRE_HISTORY_AUTHORITY_REQUIRED")
-                    self.authorize_current()
+                    _recheck_history_proof(self.authorize_current, checked)
                 if self.validate_material is not None:
                     for user in messages[:-1]:
                         if user.get("role") == "user":

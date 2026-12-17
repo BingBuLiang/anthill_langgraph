@@ -50,7 +50,11 @@ from anthill.diagnosis.agents.native_tools import error_result, project_workbenc
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.knowledge.paper_kb.delivery import GUIDANCE_FIELD
 from anthill.diagnosis.agents.structured import (
-    ModelDelivery, NativeHistoryBatch, StructuredModel, invoke_with_delivery,
+    ModelDelivery,
+    NativeHistoryBatch,
+    ReadOnlyHistoryProof,
+    StructuredModel,
+    invoke_with_delivery,
 )
 from anthill.network.capabilities import CapabilityRegistry
 
@@ -519,9 +523,6 @@ class GeneralDiagnosisAgent:
                 )
             return record
 
-        def verify_dependencies(dependencies: dict[tuple[str, str], Callable[[], None]]) -> None:
-            for check in dependencies.values():
-                check()
         feedback: str | None = None
         admission_feedback: JsonValue | None = None
         correction: dict[str, JsonValue] | None = None
@@ -939,7 +940,7 @@ class GeneralDiagnosisAgent:
                         history_dependencies[previous_invocation] = dependencies
                         history.append(NativeHistoryBatch(
                             previous_invocation, frames,
-                            lambda dependencies=dependencies: verify_dependencies(dependencies),
+                            ReadOnlyHistoryProof(tuple(dependencies.values())),
                             actor=delivery_actor,
                         ))
                     sent = current.get("feedback")
@@ -1012,7 +1013,7 @@ class GeneralDiagnosisAgent:
                     ),
                     current_tool_ids=tuple(item["tool_call_id"] for item in previous[1:]) if native else None,
                     authorize_current=(
-                        (lambda: verify_dependencies(previous_dependencies)) if previous else None
+                        ReadOnlyHistoryProof(tuple(previous_dependencies.values())) if previous else None
                     ),
                     on_response=on_response if native else None,
                     on_sent=on_sent if native else None,
