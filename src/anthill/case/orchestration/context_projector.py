@@ -612,7 +612,13 @@ class DiagnosisContextProjector:
             if report.target_ref == canonical and report.report_ref:
                 self._recall_cognition(report.report_ref, put)
 
-    def replay_commands(self, devices: Collection[str], *, cli_allowed: bool) -> dict[str, JsonValue] | None:
+    def replay_commands(
+        self,
+        devices: Collection[str],
+        *,
+        cli_allowed: bool,
+        recovery_observations: bool = False,
+    ) -> dict[str, JsonValue] | None:
         adapter = getattr(self.probe_gw, "_adapter", None)
         catalog = getattr(adapter, "command_catalog", None)
         if catalog is None:
@@ -638,8 +644,36 @@ class DiagnosisContextProjector:
                         command: mode for command, mode in modes.items() if mode != default
                     },
                 }
+        observed_commands = {}
+        if recovery_observations:
+            session = self.session
+            epochs = session.epochs.model_dump()
+            observed = {
+                (row.device, command)
+                for row in session.committed_observations
+                if row.device in commands
+                and row.operation == READ_CLI
+                and row.status is ObservationStatus.SUCCEEDED
+                and row.request is not None
+                and isinstance(command := row.request.args.get("command"), str)
+                and all(epoch is not None and row.payload.get(name) == epoch
+                        for name, epoch in epochs.items())
+                and session.permits_relation_source(row)
+            }
+            # Keep exactly the existing visible catalog order and device boundary.
+            observed_commands = {
+                device: [command for command in entries if (device, command) in observed]
+                for device, entries in commands.items()
+            }
         return {
             "commands_by_device": commands,
+            **({
+                "observed_commands_by_device": observed_commands,
+                "observation_legend": (
+                    "These listed commands already have successful reads from the fixed snapshot. "
+                    "Rerunning one is not an independent sample. A prior read may lack a citable fact."
+                ),
+            } if recovery_observations else {}),
             **({
                 "projection_by_device": projection,
                 "projection_legend": (
@@ -884,6 +918,10 @@ class DiagnosisContextProjector:
             replay = self.replay_commands(
                 set(visible_devices),
                 cli_allowed=READ_CLI in allowed,
+                recovery_observations=(
+                    self.progress.required_stop() == "NO_PROGRESS"
+                    and not self.progress.replanning_used
+                ),
             )
             summaries = tuple(row for row in result.available_capabilities if row.operation in allowed)
             if READ_CLI in allowed:
@@ -1287,6 +1325,7 @@ class DiagnosisContextProjector:
         if self.progress.replanning_used or self.progress.hard_stop() or session.read_seconds() <= 0:
             return {}
         paths = {}
+        static_replay = "static_replay" in context.authorized_investigation
         material = any(
             row.active and row.epoch_match is EpochMatch.MATCH
             and row.fact.get("kind") not in {"raw_cli", *ROUTE_PROJECTION_KINDS}
@@ -1331,6 +1370,11 @@ class DiagnosisContextProjector:
             and self.action_availability(context)["verify"]["available"]
         ):
             paths["verify"] = (
+                "Use verify when an independent check can distinguish the registered candidate from a "
+                "competing explanation. Name one unresolved precondition and what contrasting "
+                "observations would favor each explanation. Use a different authorized source "
+                "or an untested condition; if none can distinguish them, say so."
+                if static_replay else
                 "A candidate mechanism is registered. Use verify if an independent check of an unresolved "
                 "condition or a competing explanation would change your assessment."
             )
@@ -1343,7 +1387,13 @@ class DiagnosisContextProjector:
         if archive:
             paths["look"] = "Inspect a different authorized archive window if it can resolve a gap."
         if collection:
-            paths["observe"] = "Collect a materially different authorized observation if it can resolve a gap."
+            paths["observe"] = (
+                "If collecting more, choose an authorized device and command outside "
+                "observed_commands_by_device. Say which missing observation it can supply; "
+                "do not repeat a static capture to obtain the same state."
+                if static_replay else
+                "Collect a materially different authorized observation if it can resolve a gap."
+            )
         return paths
 
     def _recovery_can_collect(self, context: ContextPack) -> bool:
