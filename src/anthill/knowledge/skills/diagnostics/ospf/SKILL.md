@@ -1,8 +1,8 @@
 ---
 skill_id: diagnostic.ospf
-version: 1.1.0
+version: 1.3.0
 kind: diagnostic
-summary: Vendor-agnostic OSPF adjacency, LSDB, and route-installation diagnostic guide.
+summary: OSPF adjacency, LSDB, and route-installation mechanism knowledge.
 applicability:
   protocols:
     - ospf
@@ -18,19 +18,28 @@ references:
   - adjacency
 ---
 
-# OSPF Diagnostic Skill (Vendor-Agnostic)
+# OSPF Mechanism Knowledge
 
-## Purpose
+OSPF neighbors progress through discovery (`Init`), bidirectional Hello (`2-Way`),
+database negotiation (`ExStart`/`Exchange`), and synchronization (`Full`). Each
+state records a different condition. An empty neighbor table or a failed command
+does not prove that the remote peer is down.
 
-Guide systematic OSPF fault localization from observed symptoms to candidate mechanisms and configuration causes without assuming a specific vendor CLI.
+Adjacency formation depends on matching area, network type, Hello/Dead timers,
+authentication, and compatible MTU, plus a working control-plane path for OSPF
+packets. `Broadcast` and `Point-to-Point` network types have different DR/BDR
+expectations. `passive-interface` prevents neighbor formation on that interface.
+Mask and connected-prefix differences can change which peers are expected on a
+segment.
 
-## Core Diagnostic Dimensions
+A `Full` adjacency means the LSDB conversation completed. It does not mean a
+particular prefix is installed in the RIB. Route installation still depends on
+LSA type, area type, filtering, and administrative distance.
 
-1. **Adjacency Formation**: Check whether neighbors are discovered (`Init`), bidirectional (`2-Way`), negotiating MTU/DBD (`ExStart`/`Exchange`), or synchronized (`Full`).
-2. **Interface & Link Parameters**: Verify area ID, subnet mask, Hello/Dead timers, network type (`Broadcast` vs `Point-to-Point`), passive-interface, and MTU.
-3. **Authentication & Security**: Check area/interface authentication type and key mismatch.
-4. **Epistemic Discipline**:
-   - An empty neighbor table or command failure does **not** prove the remote peer is down without checking interface state and daemon status.
-   - Raw CLI observations support **candidate hypotheses** and `EvidenceSpan` citations; without a registered deterministic OSPF Checker, retain `UNKNOWN` / `ABSTAIN` rather than fabricating `TRUE`/`FALSE`.
-
-Load section `adjacency` (`load_skill(skill_id="diagnostic.ospf", section="adjacency")`) for state-by-state troubleshooting leads.
+Raw observations support candidate interpretations. Without a matching
+registered analysis tool, retain uncertainty rather than treating modeled OSPF
+behavior as proven operation. Load section `adjacency` for neighbor-state
+meanings. Load `diagnostic.observation_planes` when adjacency and route
+installation are conflated, `diagnostic.interface_address` for mask and
+connected-prefix effects, and `diagnostic.l2_adjacency` when Hello delivery
+depends on VLAN or link state.

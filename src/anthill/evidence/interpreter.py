@@ -27,7 +27,11 @@ from pydantic import ValidationError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.enums import (
-    CoverageCompleteness, EvidenceOrigin, EvidenceReadStatus, NegativeProofStatus, ObservationStatus,
+    CoverageCompleteness,
+    EvidenceOrigin,
+    EvidenceReadStatus,
+    NegativeProofStatus,
+    ObservationStatus,
 )
 from anthill.contracts.errors import (
     ContractViolation,
@@ -52,6 +56,9 @@ __all__ = [
     "InterpretationResult",
     "ObservationInterpreter",
 ]
+
+
+RAW_CLI_PARSER_VERSION = "raw-cli-v1"
 
 
 class InterpretationResult(StrictModel):
@@ -112,8 +119,7 @@ class ObservationInterpreter:
     **职责边界**
 
     - 能力回答“这次回显意味着什么事实”；
-    - 解释器回答“这条事实来自哪次观测、属于哪个 Case、绑定哪个版本”；
-    - Checker 回答“这条事实是否足以裁决 Claim”。
+    - 解释器回答“这条事实来自哪次观测、属于哪个 Case、绑定哪个版本”。
     """
 
     def __init__(self, capabilities: CapabilityRegistry) -> None:
@@ -155,8 +161,8 @@ class ObservationInterpreter:
                 status=EvidenceReadStatus.ERROR, error_code=observation.raw_archive_error,
             )
         unparsed = (
-            request.operation == READ_CLI
-            or observation.normalization_status == "NOT_ATTEMPTED"
+            observation.normalization_status == "NOT_ATTEMPTED"
+            or (request.operation == READ_CLI and observation.normalization_error in {None, "RAW_CLI_UNPARSED"})
         )
         if unparsed:
             if observation.status is not ObservationStatus.SUCCEEDED:
@@ -182,6 +188,8 @@ class ObservationInterpreter:
                       "command": request.args.get("command") or observation.payload.get("command"),
                       **({"source_operation": request.operation}
                          if request.operation != READ_CLI else {}),
+                      **({"capture_scope": observation.payload["capture_scope"]}
+                         if "capture_scope" in observation.payload else {}),
                       "raw_output_refs": [ref.model_dump(mode="json")
                                           for ref in observation.raw_output_refs]},
                 coverage=coverage,
@@ -195,7 +203,7 @@ class ObservationInterpreter:
                 ),
                 origin=EvidenceOrigin.OBSERVED_STATE,
                 capability=READ_CLI,
-                parser_version="raw-cli-v1",
+                parser_version=RAW_CLI_PARSER_VERSION,
                 initiator=observation.initiator, executor=observation.executor,
                 task_ref=observation.task_ref,
             )

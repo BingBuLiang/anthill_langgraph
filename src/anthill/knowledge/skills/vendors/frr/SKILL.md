@@ -1,8 +1,8 @@
 ---
 skill_id: vendor.frr
-version: 1.0.0
+version: 1.2.0
 kind: vendor
-summary: FRRouting (FRR) vtysh read-only CLI conventions, daemon views, and available protocol references.
+summary: FRRouting vtysh observation conventions, daemon views, and command meaning.
 applicability:
   vendor: frrouting
   os_family: frr
@@ -26,17 +26,28 @@ references:
   - ospf
 ---
 
-# FRRouting (FRR) Vendor Observation Guide
+# FRRouting Observation Semantics
 
-## Platform Scope and Boundaries
+FRRouting is typically observed through `vtysh -c "<command>"`. Structured
+capabilities (`READ_BGP_PEER_STATUS`, `READ_BGP_ROUTE`, `READ_IP_ROUTE`, and
+related reads) return normalized views when they apply. Protocols without a
+registered capability are observed through authorized `read_cli`.
 
-- **Target OS**: FRRouting (`frr`), typically executed via `vtysh -c "<command>"` inside Containerlab.
-- **Version Note**: When `platform_version` is unknown (`None`), treat version-specific JSON keys as unverified until observed in actual `read_cli` output.
-- **Structured Shortcuts**: For BGP and IP RIB verification, prefer `read_network` with registered capabilities (`READ_BGP_PEER_STATUS`, `READ_BGP_ROUTE`, `READ_IP_ROUTE`) when deterministic verification is needed.
-- **Unregistered Protocols**: For OSPF and other protocols without registered business capabilities, use `read_cli` within the reviewed `CommandSafetyPolicy` grammar.
+Most `show ... json` commands return JSON. Empty output or a `% ...` banner is
+an execution or parser result, not proof that an object is absent. When
+`platform_version` is unknown, treat version-specific keys as unverified until
+they appear in actual output.
 
-## General Output Conventions
+Daemon configuration slices (`show running-config ospfd`, `bgpd`, `zebra`) are
+narrower than a full running-config. A capability result and a raw CLI dump of
+the same object are not automatically equivalent.
 
-- Most FRR `show ... json` commands return structured JSON, but empty output or `% ...` error banners are **not** negative existence proofs.
-- Daemon-specific config slices (`show running-config ospfd`, `show running-config bgpd`, `show running-config zebra`) are permitted; full `show running-config` is restricted.
-- Load the `ospf` reference (`load_skill(skill_id="vendor.frr", section="ospf")`) for FRR OSPF commands and field meanings.
+Load the `ospf` reference for FRR OSPF command and field meanings. Skill text
+never grants extra CLI permission.
+
+Use structured `READ_BGP_ROUTE` for an exact BGP prefix when available. Its
+Loc-RIB projection describes exact entry presence in the named VRF and
+address family. FRR 8.4's bounded prefix query can also collect more-specific
+routes, which do not establish exact entry presence. Covering routes and
+longest-prefix matches answer other questions. Loc-RIB absence alone gives
+no verdict about the IP RIB, forwarding, reachability, or policy causation.

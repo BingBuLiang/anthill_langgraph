@@ -16,21 +16,107 @@ r"""把 Scoping Agent 的补齐结果并入确定性解释。
 
 from __future__ import annotations
 
+from pydantic import Field, model_validator
+
 from anthill.case.interpretation import (
     TaskInterpretation,
     TaskInterpretationDraft,
     UserTaskConstraints,
     accept_symptom_type,
 )
-from anthill.contracts.case import DiagnosisGoal, ReportedContextItem, ReportedSymptom
+from anthill.contracts.base import StrictModel
+from anthill.contracts.case import (
+    DiagnosisGoal, OutputSpec, ReportedContextItem, ReportedSymptom, SymptomType,
+)
 from anthill.contracts.errors import TaskInterpretationError
-from anthill.diagnosis.scoping.agent import ScopingAgentProposal
+from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.scoping.gaps import InterpretationGap
+
+
+class SymptomTypeAssignment(StrictModel):
+    r"""给某个**已存在**的报告症状补充语义标签。
+
+    **为什么按 ID 而不是按原文匹配**
+
+    `symptom_id` 在 `DiagnosisGoal` 内唯一且由解释器生成，用它指认症状不会因为
+    重新表述而错配。若 Agent 连 ID 都引不对（症状不存在），Host 会拒绝这条补充，
+    而不是猜它指的是哪一句。
+
+    **Host 的接受规则**
+
+    确定性规则优先：规则能从描述里判定类型时，提议被忽略（见
+    `anthill.case.interpretation.accept_symptom_type`）。Agent 只能填
+    `UNCLASSIFIED`，不能改写已判定的 $g$；要改 $g$ 只能走 TaskContract 修订。
+
+    Attributes:
+        symptom_id: 目标症状的标识；必须已存在于当前目标。
+        symptom_type: 提议的语义标签；`UNCLASSIFIED` 等于没有补充。
+    """
+
+    symptom_id: str = Field(min_length=1)
+    symptom_type: SymptomType
+
+
+class TaskInterpretationProposal(StrictModel):
+    """Candidate interpretation of the operator input."""
+
+    goal: DiagnosisGoal | None = None
+    symptom_types: tuple[SymptomTypeAssignment, ...] = ()
+    requested_constraints: UserTaskConstraints | None = None
+    constraint_source_quotes: tuple[str, ...] = ()
+    unresolved_constraint_quotes: tuple[str, ...] = Field(
+        default=(), max_length=8,
+        description=(
+            "Exact clauses with observation or attribution restrictions that need clarification."
+        ),
+    )
+    output_spec: OutputSpec | None = None
+    reported_context: tuple[ReportedContextItem, ...] = ()
+    seed_hints: tuple[str, ...] = Field(default=(), max_length=32)
+    confidence_notes: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def unique_symptom_assignments(self) -> TaskInterpretationProposal:
+        ids = [assignment.symptom_id for assignment in self.symptom_types]
+        if len(set(ids)) != len(ids):
+            raise ValueError("symptom_types must not repeat a symptom_id")
+        return self
+
+
+_INTERPRET_TASK = """# Task Interpretation
+
+Resolve the reported task interpretation gaps and suggest authorized starting devices in seed_hints.
+Use requested_devices for explicit restrictions on where investigation may read,
+denied_read_devices for explicit read prohibitions, and excluded_fault_targets for
+explicit attribution exclusions. An authorized device excluded from attribution can
+still supply comparison evidence. A device mentioned only as topology is context.
+Quote exact clauses for restrictions and put ambiguous clauses in
+unresolved_constraint_quotes. The Host determines access. Treat reported information
+as leads pending observation. Leave environment investigation to the discovery stage."""
+
+
+async def propose_task_interpretation(
+    model: StructuredModel,
+    draft: TaskInterpretationDraft,
+    gaps: tuple[InterpretationGap, ...],
+    readable_devices: frozenset[str],
+) -> TaskInterpretationProposal:
+    return await model.propose(
+        "diagnosis.scoping",
+        _INTERPRET_TASK,
+        {
+            "question": draft.question,
+            "draft": draft.model_dump(mode="json", exclude_defaults=True, exclude={"question"}),
+            "gaps": [gap.value for gap in gaps],
+            "readable_devices": sorted(readable_devices),
+        },
+        TaskInterpretationProposal,
+    )
 
 
 def merge_interpretation(
     draft: TaskInterpretationDraft,
-    proposal: ScopingAgentProposal,
+    proposal: TaskInterpretationProposal,
     *,
     gaps: tuple[InterpretationGap, ...] = (),
 ) -> TaskInterpretation:
@@ -95,7 +181,7 @@ def merge_interpretation(
 
 def _apply_symptom_types(
     symptoms: list[ReportedSymptom],
-    proposal: ScopingAgentProposal,
+    proposal: TaskInterpretationProposal,
     notes: list[str],
 ) -> list[ReportedSymptom]:
     r"""按 ID 应用 Agent 的症状类型补充，并保留“规则优先”。

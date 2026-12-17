@@ -9,23 +9,18 @@ r"""CLI：解析参数、校验输入、调用应用、展示结果。
  ``diagnose`` 默认只预览：把将要提交的 `StartDiagnosisCommand` 与任务解释结果
 打印成 JSON，不连接任何 Engine。加 ``--execute`` 才真正调用 `DiagnosisApplication.start()`。
 
- ``--plan`` 是可选的 **L3 开发测试入口**：给了它会额外跑一次 Verification Agent，
-不给也能启动——那种情况下只完成“解释 → 核定 → 建范围”，这是 Symptom-Driven RCA
-的正常起点。
+ 执行模式默认初始化 Case。使用 ``--live-agents`` 启动开放式诊断与验证委派。
 
- ``--scoping-agent module:factory`` 注入自然语言兜底实现。确定性解释处理不了的部分
-（缺症状、对象绑定不上、格式缺字段等）由该 Agent 补齐；它只返回候选，
-授权仍由 Host 核定。
+ 启用模型时，Application 用独立的结构化调用补充确定性解释仍缺少的任务信息。
+模型返回候选，Host 核定任务与授权。
 
- ``--case-id`` 只为**新 Case**指定标识，不表示恢复历史 Case；恢复使用独立的
- ``resume --case-id``。
+ 诊断时 ``--case-id`` 指定新 Case，恢复诊断使用 ``resume --case-id``。
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import importlib
 import json
 import sys
 from importlib.metadata import PackageNotFoundError, version
@@ -35,50 +30,55 @@ from uuid import uuid4
 
 from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
-from anthill.case.discovery_recovery import recover_discovery
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import DomainError
-from anthill.diagnosis.scoping import ScopingAgent
+from anthill.diagnosis.agents.structured import CASE_MODEL_CALL_LIMIT
 from anthill.entrypoints.bootstrap import build_application
 from anthill.entrypoints.input import (
     ScenarioInput,
     interpret_scenario,
     read_scenario,
-    read_verification_plans,
     scenario_gaps,
+)
+from anthill.entrypoints.pipeline import (
+    load_pipeline_config,
+    diagnosis_enabled,
 )
 
 
 def build_parser() -> argparse.ArgumentParser:
     r"""构造命令行解析器（标准库 argparse，不额外引入 CLI 框架）。"""
-    parser = argparse.ArgumentParser(prog="anthill", description="anthill RCA CLI")
+    parser = argparse.ArgumentParser(
+        prog="anthill",
+        description="Anthill diagnosis CLI",
+        epilog="Pass pipeline options directly, e.g. anthill --input scenario.json --execute.",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
 
     commands.add_parser("doctor", help="Show Python and installed package versions")
 
     diagnose = commands.add_parser("diagnose", help="Start or preview an RCA Case")
     diagnose.add_argument("--input", type=Path, required=True, help="Scenario JSON path")
-    agents = diagnose.add_mutually_exclusive_group()
-    agents.add_argument(
-        "--plan",
-        type=Path,
-        default=None,
-        help=(
-            "Optional development-only verification plan JSON. "
-            "Use --live-agents for model-backed diagnosis or omit both to initialize only"
-        ),
-    )
-    agents.add_argument(
+    diagnose.add_argument(
         "--live-agents", action="store_true",
         help="Run the model-backed supervisor, scoping and verifier (requires --state-db)",
     )
     diagnose.add_argument(
-        "--no-initial-scoping", action="store_true",
-        help="Skip the bounded pre-diagnosis model investigation in live agent mode",
+        "--scoping-only", action="store_true",
+        help="Stop after production Scoping and persist its handoff (requires --live-agents)",
     )
     diagnose.add_argument("--model", help="Override the configured role model for --live-agents")
+    diagnose.add_argument(
+        "--llm-call-limit", type=int, choices=(28, CASE_MODEL_CALL_LIMIT),
+        help=f"Case-wide model call budget for live diagnosis (default: {CASE_MODEL_CALL_LIMIT})",
+    )
+    diagnose.add_argument(
+        "--strict-single-action", action="store_true",
+        help="Reject all multi-call GDA/HVA responses for single-action ablation",
+    )
     diagnose.add_argument(
         "--request-device",
         action="append",
@@ -102,18 +102,9 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     diagnose.add_argument(
-        "--scoping-agent",
-        default=None,
-        metavar="MODULE:FACTORY",
-        help=(
-            "Import path of a factory returning a ScopingAgent; it fills the natural-language "
-            "gaps the deterministic interpreter leaves"
-        ),
-    )
-    diagnose.add_argument(
         "--case-id",
         default=None,
-        help="Optional explicit ID for a NEW Case (not for resuming a Case)",
+        help="Case ID for a new diagnosis",
     )
     diagnose.add_argument(
         "--dotenv",
@@ -140,12 +131,9 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--case-id", required=True)
     resume.add_argument("--state-db", type=Path, required=True)
     resume.add_argument("--dotenv", type=Path, default=Path(".env"))
-    recovery = resume.add_mutually_exclusive_group()
+    recovery = resume.add_mutually_exclusive_group(required=True)
     recovery.add_argument(
         "--diagnosis", action="store_true", help="Export a diagnosis checkpoint and audit trace"
-    )
-    recovery.add_argument(
-        "--execute", action="store_true", help="Continue open needs against the original lab"
     )
     recovery.add_argument(
         "--project-diagnosis", action="store_true",
@@ -164,7 +152,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _doctor() -> int:
     r"""打印 Python 与关键依赖版本，用于快速确认环境。"""
     print(f"Python: {sys.version.split()[0]}")
-    for name in ("pydantic", "langgraph", "python-dotenv"):
+    for name in ("pydantic", "openai", "python-dotenv"):
         try:
             print(f"{name}: {version(name)}")
         except PackageNotFoundError:
@@ -184,35 +172,7 @@ def _command_from_args(args: argparse.Namespace, scenario: ScenarioInput) -> Sta
     )
 
 
-def _load_scoping_agent(target: str) -> ScopingAgent:
-    r"""按 ``module:factory`` 加载自然语言兜底实现。
-
-    组合根不把具体模型写死在这里：谁实现 `ScopingAgent`，谁提供工厂。
-    加载失败是输入错误，由 CLI 以退出码 2 报告，不静默降级。
-
-    Args:
-        target: ``module:factory`` 形式的目标；工厂无参数，返回 `ScopingAgent`。
-
-    Returns:
-        校验过接口形状的 Agent 实例。
-
-    Raises:
-        ValueError: 格式不对、模块/属性不存在，或返回值没有 `interpret`。
-    """
-    module_name, separator, attribute = target.partition(":")
-    if not separator or not module_name.strip() or not attribute.strip():
-        raise ValueError("--scoping-agent must look like 'module:factory'")
-    module = importlib.import_module(module_name.strip())
-    factory = getattr(module, attribute.strip(), None)
-    if factory is None or not callable(factory):
-        raise ValueError(f"--scoping-agent target {target!r} is not a callable factory")
-    agent = factory()
-    if not isinstance(agent, ScopingAgent):
-        raise ValueError(f"--scoping-agent target {target!r} did not build a ScopingAgent")
-    return agent
-
-
-def _preview(command: StartDiagnosisCommand, plans, draft, gaps) -> str:
+def _preview(command: StartDiagnosisCommand, draft, gaps) -> str:
     r"""预览输出：命令 + 确定性解释 + 缺口，不连接任何 Engine。
 
     预览里没有生效策略 $\pi$，因为它只能在连接实验、取得可信节点清单后核定。
@@ -220,7 +180,6 @@ def _preview(command: StartDiagnosisCommand, plans, draft, gaps) -> str:
 
     Args:
         command: 将要提交的启动请求。
-        plans: 可选的开发用验证提案。
         draft: 确定性解释结果（可能留下缺口）。
         gaps: 预览阶段能判定的缺口；执行时会连同节点清单一起重新判定。
     """
@@ -237,34 +196,36 @@ def _preview(command: StartDiagnosisCommand, plans, draft, gaps) -> str:
             "on --execute these gaps are handed to the configured scoping agent; "
             "without one, only a missing symptom blocks the task"
         )
-    if plans:
-        payload["verification_plan"] = [plan.model_dump(mode="json") for plan in plans]
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 async def _diagnose(args: argparse.Namespace) -> int:
     r"""预览或执行一次诊断启动。"""
     scenario = read_scenario(args.input)
-    command = _command_from_args(args, scenario)
-    plans = read_verification_plans(args.plan) if args.plan is not None else ()
-    draft = interpret_scenario(scenario)
     if not args.execute:
-        print(_preview(command, plans, draft, scenario_gaps(scenario, draft)))
+        command = _command_from_args(args, scenario)
+        draft = interpret_scenario(scenario)
+        print(_preview(command, draft, scenario_gaps(scenario, draft)))
         return 0
 
-    agent = _load_scoping_agent(args.scoping_agent) if args.scoping_agent else None
+    if not diagnosis_enabled(load_pipeline_config(args.dotenv)):
+        print("Anthill diagnosis is disabled.")
+        return 0
+
+    command = _command_from_args(args, scenario)
     app = build_application(
-        plans=plans, dotenv_path=args.dotenv, scoping_agent=agent, state_db=args.state_db,
-        live_agents=args.live_agents, model=args.model, initial_scoping=not args.no_initial_scoping,
+        dotenv_path=args.dotenv, state_db=args.state_db,
+        live_agents=args.live_agents, model=args.model, scoping_only=args.scoping_only,
+        llm_call_limit=args.llm_call_limit, first_action_batch=not args.strict_single_action,
     )
     outcome = await app.start(command)
-    if args.state_db and any(
+    if args.state_db and (outcome.diagnosis_result is not None or any(
         event.get("kind") in {"diagnosis_stopped", "diagnosis_failed"}
         for event in outcome.diagnosis_trace
-    ):
+    )):
         await asyncio.to_thread(_export_graphs, args, outcome.case_id)
     print(outcome.model_dump_json(indent=2))
-    return 0
+    return 2 if outcome.status is CaseStatus.FAILED else 0
 
 
 def _export_graphs(args: argparse.Namespace, case_id: str) -> bool:
@@ -296,18 +257,9 @@ async def _resume(args: argparse.Namespace) -> int:
         )
         print(json.dumps(snapshot, ensure_ascii=False, indent=2))
         return 0
-    if args.diagnosis:
-        store = SQLiteDomainStore(args.state_db)
-        snapshot = await asyncio.to_thread(recover_diagnosis_trace, store, args.case_id)
-        print(json.dumps(snapshot, ensure_ascii=False, indent=2))
-        return 0
-    if args.execute:
-        app = build_application(dotenv_path=args.dotenv, state_db=args.state_db)
-        result = await app.resume_discovery(args.case_id)
-    else:
-        store = SQLiteDomainStore(args.state_db)
-        result = await asyncio.to_thread(recover_discovery, store, args.case_id)
-    print(result.model_dump_json(indent=2))
+    store = SQLiteDomainStore(args.state_db, read_only=True)
+    snapshot = await asyncio.to_thread(recover_diagnosis_trace, store, args.case_id)
+    print(json.dumps(snapshot, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -320,11 +272,16 @@ def main(argv: list[str] | None = None) -> int:
     Returns:
         进程退出码：0 成功，2 输入/配置/领域错误，130 中断。
     """
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0].startswith("--") and argv[0] != "--help":
+        # Pipeline options may be used directly without selecting the legacy entry point.
+        argv = ["diagnose", *argv]
     args = build_parser().parse_args(argv)
     if args.command == "doctor":
         return _doctor()
     try:
-        return asyncio.run(_resume(args) if args.command == "resume" else _diagnose(args))
+        handlers = {"diagnose": _diagnose, "resume": _resume}
+        return asyncio.run(handlers[args.command](args))
     except KeyboardInterrupt:
         print("anthill: interrupted", file=sys.stderr)
         return 130

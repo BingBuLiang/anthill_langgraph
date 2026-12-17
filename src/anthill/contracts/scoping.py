@@ -3,158 +3,142 @@
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, RootModel, model_validator
-from pydantic_core import PydanticCustomError
+from pydantic import Field, JsonValue, RootModel, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
-from anthill.contracts.evidence import VersionAnchor
-from anthill.contracts.evidence_access import EvidenceAction
+from anthill.contracts.relations import (
+    RELATION_SPECS,
+    OpenTopologyRelation,
+    TopologyObjectRef,
+    TopologyRelationType,
+    TopologySource,
+)
+from anthill.contracts.evidence_access import (
+    QueryTopologyAction,
+    ReadEvidenceAction,
+    SearchEvidenceAction,
+)
 from anthill.contracts.goals import ProposalText
-from anthill.contracts.paths import PathGoal, PathResult
-from anthill.contracts.relations import NetworkRelation, RelationOrigin
+from anthill.contracts.network import ReadScope
+from anthill.contracts.relations import RelationOrigin
 from anthill.contracts.relations import PremiseStatus as PremiseStatus
 from anthill.contracts.relations import RelationPremise as RelationPremise
+from anthill.contracts.topology_update import TopologyUpdate
+
+
+ScopingReturnTrigger = Literal["NO_PROGRESS", "MODEL_BUDGET"]
 
 
 class ScopingGoal(StrictModel):
     mode: Literal["INITIAL_SCOPE", "SCOPE_REVISIT", "SCOPE_PIVOT"] = "SCOPE_REVISIT"
-    path_goal: PathGoal | None = None
     objective: ProposalText = Field(max_length=600)
-    known_objects: tuple[ObjectRef, ...] = Field(min_length=1, max_length=12)
+    known_objects: tuple[ObjectRef, ...] = Field()
     structural_unknowns: tuple[ProposalText, ...] = Field(min_length=1, max_length=8)
     expected_result: ProposalText = Field(max_length=600)
-    boundary_devices: tuple[ProposalText, ...] = Field(min_length=1, max_length=12)
+    boundary_devices: tuple[ProposalText, ...]
     hypothesis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=4)
     evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
     span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
     observation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
     relation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
 
-
-class StructuralCandidate(StrictModel):
-    """A source-backed interpretation with explicit conditions and no relation authority."""
-
-    source_object: ObjectRef
-    target_object: ObjectRef
-    relation_type: ProposalText = Field(default="STRUCTURAL_CANDIDATE", max_length=100)
-    revises: ProposalText | None = Field(default=None, max_length=160)
-    interpretation: ProposalText = Field(max_length=600)
-    conditions: tuple[ProposalText, ...] = Field(min_length=1, max_length=6)
-    evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-    span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-
     @model_validator(mode="after")
-    def require_support(self) -> Self:
-        if not (self.evidence_refs or self.span_refs):
-            raise PydanticCustomError(
-                "scoping_candidate_sources_required",
-                "A structural candidate requires evidence_refs or span_refs.",
-            )
-        if self.source_object == self.target_object:
-            raise PydanticCustomError(
-                "scoping_candidate_distinct_endpoints",
-                "A structural candidate requires two distinct endpoints.",
-            )
+    def validate_anchors(self) -> Self:
+        if self.mode != "INITIAL_SCOPE" and (
+            not 1 <= len(self.known_objects) <= 12 or not 1 <= len(self.boundary_devices) <= 12
+        ):
+            raise ValueError("Delegation requires 1–12 anchors and boundary devices")
         return self
 
 
-class ScopingFindings(StrictModel):
-    summary: ProposalText = Field(max_length=1000)
-    relation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
-    evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
-    span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
-    observation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
-    candidates: tuple[StructuralCandidate, ...] = Field(default=(), max_length=6)
-    answered: bool = False
-    unresolved: tuple[ProposalText, ...] = Field(max_length=8)
+class ScopingReturnResult(StrictModel):
+    """The agent's decision to end the current discovery pass."""
+
+    kind: Literal["RETURN_RESULT"]
+    summary: ProposalText | None = None
+    sufficiency: Literal["SUFFICIENT", "PARTIAL"] = "PARTIAL"
+    use_committed_only: bool = False
+    unresolved: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-    suggested_next_steps: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-
-    @model_validator(mode="after")
-    def require_answer_or_unknown(self) -> Self:
-        supported = (
-            self.relation_refs or self.evidence_refs or self.observation_refs or self.span_refs
-        )
-        if self.answered and (not supported or self.unresolved):
-            raise PydanticCustomError(
-                "scoping_answered_requires_sources",
-                "answered=true requires supporting refs (relation_refs/evidence_refs/observation_refs/span_refs) and an empty unresolved list.",
-            )
-        if not (supported or self.unresolved):
-            raise PydanticCustomError(
-                "scoping_findings_empty",
-                "Report applicable source refs or retain at least one unresolved question.",
-            )
-        return self
 
 
-class ScopingReadNetwork(DiagnosisReadProposal):
+class ScopingTopologyUpdate(TopologyUpdate):
+    kind: Literal["SUBMIT_TOPOLOGY_UPDATE"]
+
+
+class ScopingReadNetwork(StrictModel):
     kind: Literal["READ_NETWORK"]
+    device: ProposalText
+    operation: ProposalText
+    scope: ReadScope = ReadScope()
+    args: dict[str, JsonValue] = Field(default_factory=dict, max_length=16)
+    purpose: ProposalText
+    refresh_reason: ProposalText | None = None
 
 
-class ScopingReadCli(CliReadProposal):
+class ScopingReadCli(StrictModel):
     kind: Literal["READ_CLI"]
+    device: ProposalText
+    command: ProposalText
+    purpose: ProposalText
+    refresh_reason: ProposalText | None = None
 
 
-class ScopingLoadSkill(SkillLoadProposal):
+class ScopingLoadSkill(StrictModel):
     kind: Literal["LOAD_SKILL"]
+    skill_id: ProposalText | None = None
+    section: ProposalText | None = None
+    query: ProposalText | None = None
+
+
+class ScopingEvidenceRequest(RootModel[Annotated[
+    SearchEvidenceAction | ReadEvidenceAction | QueryTopologyAction,
+    Field(discriminator="operation"),
+]]):
+    @property
+    def operation(self) -> str:
+        return self.root.operation
 
 
 class ScopingInspectEvidence(StrictModel):
     kind: Literal["INSPECT_EVIDENCE"]
-    request: EvidenceAction
+    request: ScopingEvidenceRequest
 
 
-class ScopingReturnResult(ScopingFindings):
-    kind: Literal["RETURN_RESULT"]
+class ScopingRawCoverage(StrictModel):
+    """Archive coordinates still unread by Scoping, in half-open byte ranges."""
 
-
-ScopingAction = Annotated[
-    ScopingReadNetwork | ScopingReadCli | ScopingLoadSkill
-    | ScopingInspectEvidence | ScopingReturnResult,
-    Field(discriminator="kind"),
-]
-
-
-class ScopingTurn(RootModel[ScopingAction]):
-    """Exactly one kind-discriminated action per investigation turn."""
+    observation_id: str
+    captured_bytes: int
+    capture_complete: bool
+    unread_ranges: tuple[tuple[int, int], ...]
 
 
 class ScopingResult(StrictModel):
     """Host-bound snapshot of one investigation and its committed sources."""
 
     delegation_id: str
+    parent_assignment_ref: str | None = None
     goal: ScopingGoal
     outcome: Literal["ANSWERED", "PARTIAL", "BLOCKED"]
     stop_reason: str
+    return_trigger: ScopingReturnTrigger | None = None
     case_revision: int
     scope_revision: int
-    path_result: PathResult | None = None
-    network_revision: int
     model_calls: int
+    topology_refs: tuple[str, ...] = ()
+    agent_sufficiency: Literal["SUFFICIENT", "PARTIAL"] | None = None
     physical_reads: int
     evidence_accesses: int
     budget_used: dict[str, int] = Field(default_factory=dict)
     observation_refs: tuple[str, ...] = ()
+    scoping_raw_coverage: tuple[ScopingRawCoverage, ...] = ()
     evidence_refs: tuple[str, ...] = ()
     span_refs: tuple[str, ...] = ()
-    relations: tuple[NetworkRelation, ...] = ()
-    discovered_objects: tuple[ObjectRef, ...] = ()
-    omitted_relations: int = 0
-    findings: ScopingFindings | None = None
+    summary: str | None = None
     unresolved: tuple[str, ...] = ()
     limitations: tuple[str, ...] = ()
-
-
-def result_candidates(result: ScopingResult) -> tuple[tuple[str, StructuralCandidate], ...]:
-    if result.findings is None:
-        return ()
-    return tuple(
-        (f"candidate:{result.delegation_id}:{i}", candidate)
-        for i, candidate in enumerate(result.findings.candidates)
-    )
 
 
 class RelationApplicability(StrEnum):
@@ -162,13 +146,6 @@ class RelationApplicability(StrEnum):
     SUPERSEDED = "SUPERSEDED"
     STALE = "STALE"
     INVALIDATED = "INVALIDATED"
-
-
-class CandidateDisposition(StrEnum):
-    UNVERIFIED = "UNVERIFIED"
-    CONFIRMED = "CONFIRMED"
-    DISPUTED = "DISPUTED"
-    CONTRADICTED = "CONTRADICTED"
 
 
 class RelationComposition(StrictModel):
@@ -189,39 +166,47 @@ class RelationComposition(StrictModel):
         return self
 
 
-class RelationSource(StrictModel):
-    record_ref: str
+class TopologySupport(StrictModel):
+    edge_ref: str
     origin: RelationOrigin
     applicability: RelationApplicability
     reasons: tuple[str, ...] = ()
     observation_refs: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
-    span_refs: tuple[str, ...] = ()
     alias_refs: tuple[str, ...] = ()
-    version_anchor: VersionAnchor | None = None
-    delegation_id: str | None = None
-    case_revision: int | None = None
-    disposition: CandidateDisposition | None = None
-    authority_refs: tuple[str, ...] = ()
     declared_source_refs: tuple[str, ...] = ()
-    required_premises: tuple[RelationPremise, ...] = ()
-    omitted_authority_refs: int = 0
-    candidate: StructuralCandidate | None = None
+    material_refs: tuple[str, ...] = ()
+    validation_rule: str | None = None
+    validated_fields: tuple[str, ...] = ()
 
 
-class StructuralRelationGroup(StrictModel):
-    relation_type: str
-    source_object: ObjectRef
-    target_object: ObjectRef
-    sources: tuple[RelationSource, ...]
-    record_count: int
-    root_observation_count: int
-    current_root_observation_count: int
-    historical_count: int
-    omitted_adverse_sources: int = 0
+class TopologyEdgeDetail(StrictModel):
+    id: str
+    relation_type: TopologyRelationType
+    open_semantics: OpenTopologyRelation | None = None
+    source_object: TopologyObjectRef
+    target_object: TopologyObjectRef
+    attributes: dict[str, JsonValue] = Field(default_factory=dict)
+    attribute_sources: dict[str, tuple[TopologySource, ...]] = Field(default_factory=dict)
+    sources: tuple[TopologySupport, ...]
+    omitted_sources: int = 0
     conflicting_relation_refs: tuple[str, ...] = ()
     omitted_conflicts: int = 0
     compositions: tuple[RelationComposition, ...] = ()
     omitted_compositions: int = 0
-    selected_authority_refs: tuple[str, ...] = ()
-    omitted_selected_authority_refs: int = 0
+
+    @model_validator(mode="after")
+    def tagged_semantics(self) -> Self:
+        if (self.relation_type == "OPEN") != (self.open_semantics is not None):
+            raise ValueError("only OPEN edge details require open semantics")
+        return self
+
+    @property
+    def directed(self) -> bool:
+        return self.open_semantics is not None or RELATION_SPECS[self.relation_type].directed
+
+    @property
+    def relation_label(self) -> str:
+        if self.open_semantics is not None:
+            return f"open:{self.open_semantics.label}"
+        return self.relation_type

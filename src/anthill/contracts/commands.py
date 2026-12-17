@@ -10,12 +10,14 @@ r"""应用命令与运行结果（入口与 Case Application 之间的边界模�
   渲染，而不是 CLI 拼接模型字符串。
 
 一个 Scenario 可以启动多个 Case；`case_id` 只用于新建 Case，恢复必须走独立的
-``resume --case-id``，不能用 ``start`` 冒充恢复。
+``resume --diagnosis``，不能用 ``start`` 冒充恢复。
 """
 
 from pydantic import Field, JsonValue
+from typing import Literal
 
 from anthill.contracts.base import StrictModel
+from anthill.contracts.case import OutputSpec
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import CaseStatus
@@ -43,8 +45,7 @@ class StartDiagnosisCommand(StrictModel):
             为空时采用当前环境的 Host 授权基线。
         excluded_fault_targets: 不作为故障定位目标的设备；不自动禁止读取。
         protocol_domains: 操作者显式指定的协议域提示（例如 `bgp`）。
-            它是**方向**而不是事实，也不是授权：仍需经 `ScopePrior` 核定才进入
-            范围，且不改变 `CanRead`。
+            Host 将其规范化后并入调查范围的协议元数据。
     """
 
     case_id: str = Field(min_length=1)
@@ -53,6 +54,7 @@ class StartDiagnosisCommand(StrictModel):
     requested_read_devices: set[str] = Field(default_factory=set)
     excluded_fault_targets: set[str] = Field(default_factory=set)
     protocol_domains: frozenset[str] = Field(default_factory=frozenset)
+    output_spec: OutputSpec | None = None
 
 
 class CaseRunResult(StrictModel):
@@ -72,6 +74,9 @@ class CaseRunResult(StrictModel):
     diagnosis_ref: str | None = None
     rendered_answer: str | None = None
     diagnosis_result: DiagnosisResult | None = None
-    partial_diagnosis: dict[str, JsonValue] | None = None
+    diagnostic_decision: Literal["complete", "partial", "abstain"] | None = None
+    presentation_error: str | None = None
+    termination: dict[str, JsonValue] | None = None
+    investigation_snapshot: dict[str, JsonValue] | None = None
     context_pack: ContextPack | None = None
     diagnosis_trace: tuple[dict[str, JsonValue], ...] = ()

@@ -1,0 +1,10 @@
+id = "repair.synthesis"
+version = 4
+name = "Repair Synthesis Agent"
+description = "Determine the local configuration changes needed to resolve the diagnosed failure"
+model = "deepseek-flash"
+capabilities = ["repair_synthesis"]
+tool_tags = []
+max_turns = 8
+max_seconds = 90
+prompt_file = "synthesis.md"

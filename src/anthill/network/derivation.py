@@ -9,8 +9,8 @@ r"""P2-B3 / P3-C 关系派生：从 $\eta$、观测与证据得到可追溯的�
 - `READ_BGP_PEER_STATUS` 的证据 → `OBSERVATION_DERIVED` 的
   `BGP_PEER_ON_DEVICE`，来源引用是真实 `evidence_id`。
 
-派生结果交给 `anthill.network.context.register_relations` 就得到 $\widehat T_t$。
-本模块不持有视图、不改 `ContextNeed.status`、不产生任何结论。
+派生结果通过 `TopologyPool.ingest()` 写入当前图。
+本模块从输入材料推导局部网络关系及其来源。
 
 **派生不是解释**
 
@@ -109,14 +109,15 @@ from anthill.contracts.case import ReportedContextItem, ReportedContextKind
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import EvidenceOrigin, ObjectType, ObservationStatus
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import EvidenceRecord, VersionAnchor
+from anthill.contracts.evidence import EvidenceRecord
+from anthill.contracts.network import READ_CLI
 from anthill.contracts.relations import (
-    NetworkRelation,
-    NetworkRelationKind,
+    RelationInput,
     NetworkRelationType,
     RelationOrigin,
+    TopologySource,
 )
-from anthill.evidence.observations import ObservationRecord, observation_version_scope
+from anthill.evidence.observations import ObservationRecord
 from anthill.network.capabilities import (
     CONFIG_SEMANTIC_MODEL_VERSION,
     READ_BGP_PEER_STATUS,
@@ -127,7 +128,10 @@ from anthill.network.capabilities import (
     ConfigSnapshotResponse,
     VrrpStatusResponse,
 )
+from anthill.network.cli_topology import archived_cli_source
 from anthill.network.config_slicer import json_domain
+from anthill.network.context import ObservedAttributes
+from anthill.network.vrp_topology import vrp_facts, vrp_stdout
 
 ADJACENCY_PAYLOAD_KEY = "adjacencies"
 r"""假观测载荷中邻接条目的键名；缺这个键说明载荷不是邻接格式。"""
@@ -223,8 +227,9 @@ class RelationDerivation:
         gaps: 没有派生出关系的输入及其原因。
     """
 
-    relations: tuple[NetworkRelation, ...] = ()
+    relations: tuple[RelationInput, ...] = ()
     gaps: tuple[DerivationGap, ...] = ()
+    attributes: tuple[ObservedAttributes, ...] = ()
 
 
 class ObservedAdjacency(StrictModel):
@@ -300,7 +305,7 @@ def relations_from_reported_context(
     """
     if not case_id.strip():
         raise ContractViolation("CASE_REQUIRED: reported relations need a case id")
-    relations: list[NetworkRelation] = []
+    relations: list[RelationInput] = []
     gaps: list[DerivationGap] = []
     for index, item in enumerate(reported_context):
         if item.kind is not ReportedContextKind.TOPOLOGY_HINT:
@@ -319,17 +324,14 @@ def relations_from_reported_context(
                 )
             )
             continue
-        for ordinal, (left, right) in enumerate(pairs):
+        for left, right in pairs:
             relations.append(
-                NetworkRelation(
-                    relation_id=f"relation:reported:{index}:{ordinal}",
+                RelationInput(
                     case_id=case_id,
-                    kind=NetworkRelationKind.UNSPECIFIED,
                     relation_type=NetworkRelationType.REPORTED_CONNECTIVITY,
                     source_object=_device_endpoint(left),
                     target_object=_device_endpoint(right),
-                    origin=RelationOrigin.USER_REPORTED,
-                    source_refs=(source_ref,),
+                    material=TopologySource(origin=RelationOrigin.USER_REPORTED, refs=(source_ref,)),
                 )
             )
     return RelationDerivation(relations=tuple(relations), gaps=tuple(gaps))
@@ -369,14 +371,14 @@ def relations_from_observation(
     **记录身份**
 
     `relation:observation:<observation_id>:<i>`：观测记录不可变，因此同一条观测
-    重放会得到相同的记录身份，`register_relations()` 视为幂等；不同观测即使描述
+    重放同一来源幂等；来自不同观测的同一结构保留来源引用。不同观测即使描述
     同一条邻接，也会各自留下记录（语义键相同，来源不同）。
 
     Args:
         observation: 已归档的观测记录。
         source_refs: 关系的来源引用；省略时用 `observation:<id>`。P3-C 会传入
             真实 `evidence_id`，让关系可以被需求评估当作可信材料；只给观测 ID
-            时关系仍可展示，但不能单独回答需要证据的 Context Need。
+            时关系仍可以按来源和适用性展示。
 
     Returns:
         派生结果；失败观测只产出缺口，空邻接列表只产出空关系。
@@ -418,8 +420,7 @@ def relations_from_observation(
                 ),
             )
         )
-    anchor = _observation_anchor(observation)
-    relations: list[NetworkRelation] = []
+    relations: list[RelationInput] = []
     gaps: list[DerivationGap] = []
     lldp = observation.operation == READ_LLDP_NEIGHBORS
     for ordinal, entry in enumerate(entries):
@@ -433,10 +434,8 @@ def relations_from_observation(
             remote = _interface_endpoint(adjacency.remote_device, adjacency.remote_interface)
             if lldp:
                 remote = unresolved_neighbor(remote, observation)
-            relation = NetworkRelation(
-                relation_id=f"relation:observation:{observation.observation_id}:{ordinal}",
+            relation = RelationInput(
                 case_id=observation.case_id,
-                kind=NetworkRelationKind.PHYSICAL,
                 relation_type=(
                     NetworkRelationType.NEIGHBOR_REPORTED if lldp
                     else NetworkRelationType.PHYSICAL_LINK
@@ -445,9 +444,7 @@ def relations_from_observation(
                     adjacency.local_device, adjacency.local_interface
                 ),
                 target_object=remote,
-                origin=RelationOrigin.OBSERVATION_DERIVED,
-                source_refs=refs,
-                version_anchor=anchor,
+                material=TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=refs),
             )
         except ValueError as exc:
             gaps.append(
@@ -501,19 +498,13 @@ def relations_from_vrrp_observation(
             )
         )
     device = observation.device.strip().upper()
-    anchor = _observation_anchor(observation)
-    relations: list[NetworkRelation] = []
-    for ordinal, entry in enumerate(body.instances):
+    relations: list[RelationInput] = []
+    for entry in body.instances:
         interface = entry.interface.strip()
         relations.append(
-            NetworkRelation(
-                relation_id=(
-                    f"relation:vrrp-instance:{observation.observation_id}:{ordinal}"
-                ),
-                case_id=observation.case_id,
-                kind=NetworkRelationKind.LOGICAL,
-                relation_type=NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
-                source_object=ObjectRef(
+            _vrrp_interface_binding(
+                observation.case_id,
+                ObjectRef(
                     object_type=ObjectType.VRRP_INSTANCE,
                     identity={
                         "device": device,
@@ -522,13 +513,48 @@ def relations_from_vrrp_observation(
                         "family": entry.family,
                     },
                 ),
-                target_object=_interface_endpoint(device, interface),
-                origin=RelationOrigin.OBSERVATION_DERIVED,
-                source_refs=refs,
-                version_anchor=anchor,
+                interface,
+                TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=refs),
             )
         )
     return RelationDerivation(relations=tuple(relations))
+
+
+def _vrrp_interface_binding(
+    case_id: str, instance: ObjectRef, interface: str, material: TopologySource,
+) -> RelationInput:
+    return RelationInput(
+        case_id=case_id, relation_type=NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
+        source_object=instance, target_object=_interface_endpoint(instance.identity["device"], interface),
+        material=material,
+    )
+
+
+def _derive_vrp_topology(observation: ObservationRecord) -> RelationDerivation | None:
+    raw = vrp_stdout(observation)
+    if raw is None:
+        return None
+    facts = vrp_facts(observation)
+    if not facts:
+        return None
+    relations = []
+    attributes: list[ObservedAttributes] = []
+    for fact in facts.values():
+        source = archived_cli_source(observation.observation_id, raw.digest, fact.ranges)
+        target = fact.object
+        if fact.interface is not None and fact.binding == "vrrp_interface":
+            relations.append(_vrrp_interface_binding(observation.case_id, target, fact.interface, source))
+        elif fact.interface is not None and fact.binding == "vlan_interface":
+            edge = RelationInput(
+                case_id=observation.case_id, relation_type=NetworkRelationType.VLAN_CONFIGURED_ON_INTERFACE,
+                source_object=target, target_object=_interface_endpoint(observation.device, fact.interface),
+                material=source,
+            )
+            relations.append(edge)
+            attributes.append((edge, fact.attributes, source))
+            continue
+        attributes.append((target, fact.attributes, source))
+    return RelationDerivation(relations=tuple(relations), attributes=tuple(attributes))
 
 
 _VLAN_SUBINTERFACE = re.compile(r"^([0-9A-Za-z_-]+)\.([1-9][0-9]{0,3})$")
@@ -646,31 +672,24 @@ def relations_from_config_observation(
         )
     bindings = _explicit_vlan_bindings(body.raw_lines)
     device = observation.device.strip().upper()
-    anchor = _observation_anchor(observation)
-    relations: list[NetworkRelation] = []
-    for ordinal, (interface, vlan_id) in enumerate(bindings):
+    relations: list[RelationInput] = []
+    for interface, vlan_id in bindings:
         relations.append(
-            NetworkRelation(
-                relation_id=(
-                    f"relation:vlan-on-interface:{observation.observation_id}:{ordinal}"
-                ),
+            RelationInput(
                 case_id=observation.case_id,
-                kind=NetworkRelationKind.LOGICAL,
                 relation_type=NetworkRelationType.VLAN_CONFIGURED_ON_INTERFACE,
                 source_object=ObjectRef(
                     object_type=ObjectType.VLAN,
                     identity={"device": device, "vlan_id": str(vlan_id)},
                 ),
                 target_object=_interface_endpoint(device, interface),
-                origin=RelationOrigin.OBSERVATION_DERIVED,
-                source_refs=refs,
-                version_anchor=anchor,
+                material=TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=refs),
             )
         )
     return RelationDerivation(relations=tuple(relations))
 
 
-def policy_binding_relation(record: EvidenceRecord) -> NetworkRelation | None:
+def policy_binding_relation(record: EvidenceRecord) -> RelationInput | None:
     """Interpret the source-backed endpoints of one explicit config binding."""
     fact = record.fact
     if (
@@ -697,10 +716,8 @@ def policy_binding_relation(record: EvidenceRecord) -> NetworkRelation | None:
         or record.subject_key != json_domain(["BGP_PEER", device, vrf, family, peer])
     ):
         return None
-    return NetworkRelation(
-        relation_id=f"relation:route-map-binding:{record.evidence_id}",
+    return RelationInput(
         case_id=record.case_id,
-        kind=NetworkRelationKind.CONFIG_DEPENDENCY,
         relation_type=NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER,
         source_object=ObjectRef(
             object_type=ObjectType.ROUTING_POLICY,
@@ -713,15 +730,13 @@ def policy_binding_relation(record: EvidenceRecord) -> NetworkRelation | None:
             },
         ),
         target_object=_bgp_peer_endpoint(device=device, vrf=vrf, afi_safi=family, peer=peer),
-        origin=RelationOrigin.OBSERVATION_DERIVED,
-        source_refs=(record.evidence_id,),
-        version_anchor=record.version,
+        material=TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=(record.evidence_id,)),
     )
 
 
 def _policy_bindings_from_config(
     observation: ObservationRecord, evidence: Sequence[EvidenceRecord],
-) -> tuple[NetworkRelation, ...]:
+) -> tuple[RelationInput, ...]:
     """Project each explicit binding statement using its own evidence and anchor."""
     return tuple(
         relation for record in evidence
@@ -759,7 +774,7 @@ def relations_from_bgp_peer_evidence(
 
     `source_refs` 只接受调用方给出的 `evidence_id`。没有证据记录时返回
     `NO_EVIDENCE` 缺口，而不是退回到 `observation:<id>`：观测 ID 可以展示，
-    但不能单独回答需要证据的 Context Need。关系版本锚点直接取证据的
+    具体的关系适用性仍取决于其来源。关系版本锚点直接取证据的
     `VersionAnchor`，确保关系与证据使用同一观测时间与 Epoch。
 
     **空列表不产生关系**
@@ -850,17 +865,12 @@ def relations_from_bgp_peer_evidence(
                 ),
             )
         )
-    anchor = evidence[0].version
     device = observation.device.strip().upper()
-    relations: list[NetworkRelation] = []
-    for ordinal, entry in enumerate(body.peers):
+    relations: list[RelationInput] = []
+    for entry in body.peers:
         relations.append(
-            NetworkRelation(
-                relation_id=(
-                    f"relation:bgp-peer:{observation.observation_id}:{ordinal}"
-                ),
+            RelationInput(
                 case_id=observation.case_id,
-                kind=NetworkRelationKind.LOGICAL,
                 relation_type=NetworkRelationType.BGP_PEER_ON_DEVICE,
                 source_object=_bgp_peer_endpoint(
                     device=device,
@@ -869,9 +879,7 @@ def relations_from_bgp_peer_evidence(
                     peer=str(entry.peer),
                 ),
                 target_object=_device_endpoint(device),
-                origin=RelationOrigin.OBSERVATION_DERIVED,
-                source_refs=refs,
-                version_anchor=anchor,
+                material=TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=refs),
             )
         )
     return RelationDerivation(relations=tuple(relations))
@@ -936,6 +944,8 @@ def relations_from_observation_evidence(
         )
     if observation.operation == READ_BGP_PEER_STATUS:
         return relations_from_bgp_peer_evidence(observation, evidence)
+    if observation.operation == READ_CLI and (derived := _derive_vrp_topology(observation)) is not None:
+        return derived
     if ADJACENCY_PAYLOAD_KEY in observation.payload:
         return relations_from_observation(observation, source_refs=refs)
     if observation.operation == READ_VRRP_STATUS:
@@ -1073,7 +1083,6 @@ def unresolved_neighbor(ref: ObjectRef, observation: ObservationRecord) -> Objec
             "reported_device": ref.identity.get("reported_device", ref.identity.get("device", "")),
             "name": ref.identity["name"],
             "reporter": observation.device.strip().upper(),
-            "observation": observation.observation_id,
         },
     )
 
@@ -1097,33 +1106,6 @@ def _bgp_peer_endpoint(
             "peer": peer.strip(),
         },
     )
-
-
-def _observation_anchor(observation: ObservationRecord) -> VersionAnchor:
-    r"""从观测载荷取版本锚点：观测时间总是保留，Epoch 缺失即该维度未知。
-
-    不做“缺一个 Epoch 就不要锚点”的丢弃：那会把已知的观测时间也一起丢掉，
-    让下游无法判断这条关系是“旧观测”还是“没有时间信息”。返回的锚点里
-    `None` 只表示该维度未声明，`co_temporal()` 仍会因为缺少 Epoch 而拒绝
-    跨记录组合。查询窗口与版本作用域一并与 `ObservationInterpreter` 保持
-    一致，避免关系锚点与证据锚点同源不同形。
-    """
-    return VersionAnchor(
-        config_epoch=_payload_epoch(observation, CONFIG_EPOCH_KEY),
-        state_epoch=_payload_epoch(observation, STATE_EPOCH_KEY),
-        observed_at=observation.collected_at,
-        collection_started_at=observation.collection_started_at,
-        collection_ended_at=observation.collection_ended_at,
-        version_scope=observation_version_scope(observation),
-    )
-
-
-def _payload_epoch(observation: ObservationRecord, key: str) -> str | None:
-    r"""取载荷中的一个 Epoch；非字符串、空白或缺失都归一为 `None`。"""
-    value = observation.payload.get(key)
-    if isinstance(value, str) and value.strip():
-        return value
-    return None
 
 
 def _first_error(exc: ValidationError) -> str:

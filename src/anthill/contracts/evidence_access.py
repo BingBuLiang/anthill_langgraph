@@ -7,10 +7,18 @@ from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.observations import OutputStream
-from anthill.contracts.paths import PathGoal
+from anthill.contracts.paths import PathQuery
 
 ObservationId = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 Offset = Annotated[int, Field(strict=True, ge=0)]
+
+
+class EvidenceQuote(StrictModel):
+    """An exact excerpt of confirmed stdout from one visible observation or raw Evidence."""
+
+    source: ObservationId
+    quote: str = Field(min_length=1, max_length=2048)
+    stream: Literal["stdout"] = "stdout"
 
 
 def _validate_byte_range(byte_range: tuple[int, int] | None) -> None:
@@ -22,24 +30,13 @@ def _validate_byte_range(byte_range: tuple[int, int] | None) -> None:
         )
 
 
-class ListObservationsAction(StrictModel):
-    operation: Literal["list_observations"] = "list_observations"
-    device: str | None = Field(default=None, max_length=120)
-    capability: str | None = Field(default=None, max_length=120)
-    vrf: str | None = Field(default=None, max_length=120)
-    afi_safi: str | None = Field(default=None, max_length=120)
-    table: str | None = Field(default=None, max_length=120)
-    section: str | None = Field(default=None, max_length=120)
-    archive_status: str | None = Field(default=None, max_length=30)
-    stream: OutputStream | None = None
-    cursor: str | None = Field(default=None, max_length=80)
-
-
 class SearchEvidenceAction(StrictModel):
+    """Find matching bounded windows in the Evidence Pool without reading a device."""
+
     operation: Literal["search"] = "search"
     observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=4)
-    stream: OutputStream
-    query: str = Field(min_length=1, max_length=256)
+    stream: OutputStream | None = None
+    query: str = Field(min_length=1, max_length=256, description="Search archived text for a literal term relevant to the current question.")
     byte_range: tuple[Offset, Offset] | None = None
     cursor: str | None = Field(default=None, max_length=80)
 
@@ -62,11 +59,21 @@ class SearchEvidenceAction(StrictModel):
 
 
 class ReadEvidenceAction(StrictModel):
-    operation: Literal["read"] = "read"
+    """Restore a capture. Omit byte and line selectors to let the Host deliver it in windows."""
+
+    model_config = {"json_schema_extra": {
+        "not": {"required": ["line", "byte_range"],
+                "properties": {"line": {"type": "integer"}, "byte_range": {"type": "array"}}},
+    }}
+
+    operation: Literal["restore"] = "restore"
     observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=1)
-    stream: OutputStream
-    byte_range: tuple[Offset, Offset] | None = None
-    line: int | None = Field(default=None, ge=1)
+    stream: OutputStream | None = None
+    byte_range: tuple[Offset, Offset] | None = Field(
+        default=None,
+        description="Optional half-open byte interval of at most 4096 bytes for an exact excerpt.",
+    )
+    line: int | None = Field(default=None, ge=1, description="One-based location. Omit when using byte_range.")
     before: int = Field(default=0, ge=0, le=100)
     after: int = Field(default=0, ge=0, le=100)
 
@@ -78,12 +85,6 @@ class ReadEvidenceAction(StrictModel):
                 "Provide either byte_range or line (not both) when reading an observation.",
                 {"field": "byte_range"},
             )
-        if self.byte_range is None and self.line is None:
-            raise PydanticCustomError(
-                "evidence_read_window_missing",
-                "Provide either byte_range ([start, end)) or line (>= 1) for read.",
-                {"field": "byte_range"},
-            )
         if self.line is None and (self.before or self.after):
             raise PydanticCustomError(
                 "evidence_read_context_requires_line",
@@ -93,55 +94,87 @@ class ReadEvidenceAction(StrictModel):
         return self
 
 
-class RetainEvidenceAction(StrictModel):
-    operation: Literal["retain"] = "retain"
-    receipt_id: str = Field(min_length=1, max_length=80)
-    byte_range: tuple[Offset, Offset] | None = None
+class QueryTopologyAction(StrictModel):
+    """Look up committed or reported structural knowledge within the current scope."""
+    operation: Literal["query_topology"] = "query_topology"
+    mode: Literal[
+        "LIST_DEVICES", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES",
+        "FIND_PATH", "GET_RELATION_DETAIL", "GET_NODE", "FIND_ADDRESS",
+    ]
+    device: str | None = Field(default=None, max_length=120)
+    relation_type: str | None = Field(default=None, max_length=100)
+    relation_ref: str | None = Field(default=None, max_length=400)
+    path_query: PathQuery | None = None
+    cursor: str | None = Field(default=None, max_length=80)
+    node_ref: str | None = Field(default=None, max_length=400)
+    address: str | None = Field(default=None, max_length=80, description="Exact IP or colon-separated MAC.")
+    routing_context: str | None = Field(default=None, max_length=120, description="Match explicitly sourced context.")
 
     @model_validator(mode="after")
-    def check_retain(self) -> Self:
-        _validate_byte_range(self.byte_range)
+    def validate_query(self) -> "QueryTopologyAction":
+        if (self.mode == "FIND_ADDRESS") != bool(self.address) or (
+            self.routing_context is not None and self.mode != "FIND_ADDRESS"
+        ):
+            raise ValueError("Supply address for FIND_ADDRESS. Omit address and routing_context for other modes.")
+        if (self.mode == "GET_NODE") != bool(self.node_ref):
+            raise ValueError("Supply node_ref for GET_NODE. Omit it for other modes.")
+        if (self.mode == "GET_RELATION_DETAIL") != bool(self.relation_ref):
+            raise PydanticCustomError(
+                "evidence_topology_relation_selector",
+                "Supply relation_ref for GET_RELATION_DETAIL. Omit it for other modes.",
+                {"field": "relation_ref"},
+            )
+        if (self.mode == "FIND_PATH") != (self.path_query is not None):
+            raise PydanticCustomError(
+                "evidence_topology_path_selector",
+                "Supply path_query for FIND_PATH. Omit it for other modes.",
+                {"field": "path_query"},
+            )
+        if self.mode == "GET_NEIGHBORS" and not self.device:
+            raise PydanticCustomError(
+                "evidence_topology_neighbor_selector",
+                "Supply device for GET_NEIGHBORS.",
+                {"field": "device"},
+            )
+        if self.mode in {"FIND_PATH", "GET_RELATION_DETAIL", "GET_NODE"} and (self.device or self.relation_type):
+            raise PydanticCustomError(
+                "evidence_topology_exclusive_selector",
+                "For FIND_PATH or GET_RELATION_DETAIL, use its selector and omit extra filters.",
+                {"field": "mode"},
+            )
+        if self.mode == "FIND_PATH" and self.cursor:
+            raise PydanticCustomError(
+                "evidence_topology_path_scope",
+                "FIND_PATH searches current structural relationships. Omit cursor.",
+                {"field": "mode"},
+            )
+        if self.mode in {"LIST_DEVICES", "FIND_ADDRESS"} and self.relation_type:
+            raise PydanticCustomError(
+                "evidence_topology_inventory_filter",
+                "Use GET_RELATIONS to filter by relation_type.",
+                {"field": "mode"},
+            )
         return self
 
 
-class SelectedEvidenceAction(StrictModel):
-    operation: Literal["selected"] = "selected"
-    span_id: str = Field(min_length=1, max_length=100)
+class RecallTarget(StrictModel):
+    kind: Literal["cognition", "observation", "structure", "symptom", "interaction"]
+    ref: Annotated[str, StringConstraints(min_length=1, max_length=400)]
 
 
-class GetEvidenceAction(StrictModel):
-    operation: Literal["get_evidence"] = "get_evidence"
-    evidence_id: str = Field(min_length=1, max_length=400)
+class RecallEvidenceAction(StrictModel):
+    """Revisit existing authorized knowledge or a real prior interaction, without rereading a device."""
 
-
-class GetRelationAction(StrictModel):
-    operation: Literal["get_relation"] = "get_relation"
-    relation_ref: str = Field(min_length=1, max_length=400)
-    cursor: str | None = Field(default=None, max_length=80)
-
-
-class ListRelationsAction(StrictModel):
-    operation: Literal["list_relations"] = "list_relations"
-    device: str | None = Field(default=None, max_length=120)
-    relation_type: str | None = Field(default=None, max_length=100)
-    cursor: str | None = Field(default=None, max_length=80)
-
-
-class ReconstructPathAction(StrictModel):
-    operation: Literal["reconstruct_path"] = "reconstruct_path"
-    path_goal: PathGoal | None = None
+    operation: Literal["recall"] = "recall"
+    target: RecallTarget
+    cursor: Annotated[str, StringConstraints(min_length=32, max_length=32)] | None = None
 
 
 EvidenceActionUnion = Annotated[
-    ListObservationsAction
-    | SearchEvidenceAction
+    SearchEvidenceAction
     | ReadEvidenceAction
-    | RetainEvidenceAction
-    | SelectedEvidenceAction
-    | GetEvidenceAction
-    | GetRelationAction
-    | ListRelationsAction
-    | ReconstructPathAction,
+    | QueryTopologyAction
+    | RecallEvidenceAction,
     Field(discriminator="operation"),
 ]
 
@@ -155,7 +188,7 @@ class EvidenceAction(RootModel[EvidenceActionUnion]):
 
 
 class EvidenceSpan(StrictModel):
-    """A retained raw slice. Semantic evidence continues to use EvidenceRecord."""
+    """Coordinates of an exact retained slice or a previously delivered raw window."""
 
     span_id: str
     observation_id: str
@@ -167,8 +200,18 @@ class EvidenceSpan(StrictModel):
     retained_by: str
     receipt_id: str
 
+    def overlaps(self, other: "EvidenceSpan") -> bool:
+        """Compare spans within one case; spans do not carry a case identifier."""
+        return (
+            self.observation_id == other.observation_id
+            and self.stream == other.stream
+            and self.blob_digest == other.blob_digest
+            and self.start_byte < other.end_byte
+            and other.start_byte < self.end_byte
+        )
+
     @model_validator(mode="after")
     def check_span(self) -> Self:
-        if not 0 < self.end_byte - self.start_byte <= 2048:
-            raise ValueError("invalid retained byte range")
+        if self.end_byte <= self.start_byte:
+            raise ValueError("invalid evidence span byte range")
         return self

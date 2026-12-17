@@ -1,7 +1,7 @@
 id = "diagnosis.general"
-version = 26
+version = 43
 name = "General Diagnosis Agent"
-description = "Develop scoped configuration hypotheses, counterevidence and discriminating evidence needs"
+description = "Generate and refine fault hypotheses through evidence-grounded causal reasoning and progressive fault localization"
 model = "deepseek-flash"
 capabilities = ["general_diagnosis"]
 tool_tags = []

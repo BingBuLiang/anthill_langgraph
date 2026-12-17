@@ -13,8 +13,6 @@ from anthill.contracts.observations import ObservationRecord
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 
-INLINE_OUTPUT_BYTES = 16 * 1024
-
 
 class OutputSession(GatekeepingReadGateway):
     """One session owns request identities; observations retain independent identities."""
@@ -104,25 +102,3 @@ class OutputSession(GatekeepingReadGateway):
         )
         self._observations.append_once(record)
         return record
-
-    async def _read_adapter(self, request: ReadRequest) -> ObservationRecord:
-        record = await super()._read_adapter(request)
-        if record.raw_output_refs:
-            payload = {**record.payload, "output": self.describe_output(record)}
-            record = record.model_copy(deep=True, update={"payload": payload})
-        return record
-
-    def describe_output(self, record: ObservationRecord) -> dict:
-        """Return bounded display material while keeping the archive authoritative."""
-        result = {}
-        for ref in record.raw_output_refs:
-            description = ref.model_dump()
-            if self._output_store is not None and ref.captured_bytes < INLINE_OUTPUT_BYTES:
-                try:
-                    data = self._output_store._verified(ref.digest, ref.captured_bytes)
-                except RawOutputError:
-                    description["available"] = False
-                else:
-                    description["text"] = data.decode("utf-8", errors="replace")
-            result[ref.stream] = description
-        return result

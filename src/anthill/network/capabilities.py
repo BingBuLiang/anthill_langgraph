@@ -1,19 +1,5 @@
-r"""只读网络能力契约与能力注册表（L2 Gateway Capability Registry）。
+"""Read-only network operation schemas, normalization and evidence projections."""
 
-本模块回答的是“系统当前有哪些受支持的只读网络读操作”，而不是
-“哪些命题可以被可靠检查”。后者属于 L3 的 Predicate Registry 与
-Evidence Requirement Contract。两者的职责边界是：
-
-- **Capability Registry**：声明操作的参数/作用域 Schema、解析器与语义模型版本，
-  以及适配器承诺的结果语义（例如是否具备闭域负向证明能力）；
-- **Predicate Registry / $\Gamma$**：声明某类命题需要哪些证据条件、正反证明
-  条件是否可满足，以及当前缺口；
-- **Gateway**：执行授权后的只读 I/O，并把执行结果记录为 `ObservationRecord`。
-
-因此，注册了某个能力不等于该能力当前已被授权，也不等于查询已经执行或
-结果覆盖完整。能力声明只是“可以怎样读”的契约，不是观测事实，更不是
-Claim 的真值。
-"""
 
 import json
 from collections.abc import Collection, Iterable, Mapping
@@ -30,7 +16,6 @@ from pydantic import (
 
 from anthill.contracts.addressing import RoutePrefix as RoutePrefix
 from anthill.contracts.base import StrictModel
-from anthill.contracts.discovery import DiscoveryIntent
 from anthill.contracts.enums import (
     BgpPeerState,
     ConfigSection,
@@ -215,23 +200,12 @@ class ReadCapability(Protocol):
     evidence_kind: ClassVar[str]
     # 由该能力生成的证据种类后缀；用于构造稳定、可区分的 evidence_id。
 
-    discovery_intents: ClassVar[frozenset[DiscoveryIntent]]
-    # 该能力能提供的观测种类；空集合表示“不能用于发现”。
-    # 必须显式声明：一项只能检验已知对象的能力（如按前缀查路由）不应被当成
-    # 对象发现能力，缺省为空比默认“什么都能发现”安全。
-
     protocol_domains: ClassVar[frozenset[str]]
     # 该能力产出的证据描述哪个协议 / 功能域，取值与
     # `InvestigationScope.protocol_domains` 同一词汇表（小写，如 `bgp`、`vrrp`）。
-    # 发现规划要求它与当前范围**已确立**的协议域相交，因此：
-    # - 空集表示“没有声明”，不能证明与任何已确立协议域相关，会被排除；
-    # - 声明了协议域的能力只在任务确实指向该协议时才会被调用，
-    #   避免“某处不通”就默认去读 BGP 表这类替换问题。
-    # 这不是权限，也不是能力可用性：注册与授权仍由 Registry 与策略回答。
-
     required_parameters: ClassVar[tuple[str, ...]]
     # 执行前必须补齐的操作参数名（不含设备与作用域）。
-    # 规划层据此判断能否发出请求；缺参数时不得猜测取值。
+    # Agent 据此构造请求，Host 校验必填参数。
 
     @property
     def parser_version(self) -> str:
@@ -717,12 +691,8 @@ class BgpRouteCapability(StrictModel):
     operation: ClassVar[str] = READ_BGP_ROUTE
     response_model: ClassVar[type[StrictModel]] = BgpRouteResponse
     evidence_kind: ClassVar[str] = "bgp-route"
-    # 证据描述 BGP Loc-RIB；发现规划据此只在任务指向 BGP 时才考虑本能力。
+    # 证据描述 BGP Loc-RIB。
     protocol_domains: ClassVar[frozenset[str]] = frozenset({"bgp"})
-    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
-    # 本能力不能用于发现：它必须知道精确前缀才能发出请求。
-    # 因此“CE 上有哪些 BGP 邻居”不能靠重复调用 READ_BGP_ROUTE 来回答，
-    # 也不能解释为“没有邻居”——那需要另一项枚举能力（P3-B）。
     required_parameters: ClassVar[tuple[str, ...]] = ("prefix", "semantics")
     # 当前能力声明的查询语义集合：宿主/网络/整表查询都能回答。若未来某能力
     # 只支持精确前缀（例如不支持整表读回），收窄此集合即可，需求层会据此把
@@ -892,6 +862,31 @@ class BgpRouteCapability(StrictModel):
         self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
     ) -> FactSummary:
         """Expose the query selector and the separately observed NLRIs."""
+        kind = fact.get("kind")
+        if kind == "bgp_loc_rib_prefix_projection":
+            fields = {
+                key: fact[key] for key in (
+                    "kind", "device", "vrf", "afi_safi", "safi", "view", "requested_prefix",
+                    "requested_semantics", "presence", "present",
+                ) if key in fact
+            }
+            return FactSummary(
+                fields=fields,
+                match_tokens=tuple(value for key in ("device", "requested_prefix")
+                                   if isinstance(value := fact.get(key), str)),
+            )
+        if kind == "bgp_peer_prefix_projection":
+            selection, paths = fact.get("selection"), fact.get("paths")
+            if isinstance(selection, dict) and isinstance(paths, list):
+                return FactSummary(
+                    fields={
+                        "kind": kind, "selection": selection, "presence": fact.get("presence"),
+                        "paths": paths[:limit], "path_count": len(paths),
+                    },
+                    omitted=max(0, len(paths) - limit),
+                    match_tokens=tuple(value for key in ("device", "prefix", "peer")
+                                       if isinstance(value := selection.get(key), str)),
+                )
         fields: dict[str, JsonValue] = {}
         prefix = fact.get("prefix")
         if isinstance(prefix, str):
@@ -1034,10 +1029,8 @@ class IpRouteCapability(StrictModel):
     selection: ClassVar[str] = "selected"
     response_model: ClassVar[type[StrictModel]] = IpRouteResponse
     evidence_kind: ClassVar[str] = "ip-route"
-    # 证据描述 IP 路由表；路由取证（含 BGP）共用 bgp 协议域，使发现规划在指向
-    # 路由问题时考虑本能力。
+    # IP 路由取证沿用 bgp 协议域声明。
     protocol_domains: ClassVar[frozenset[str]] = frozenset({"bgp"})
-    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
     required_parameters: ClassVar[tuple[str, ...]] = ("prefix", "semantics")
     supported_semantics: ClassVar[frozenset[PrefixQuerySemantics]] = frozenset(
         {PrefixQuerySemantics.EXACT_PREFIX, PrefixQuerySemantics.FULL_TABLE}
@@ -1402,9 +1395,8 @@ class BgpPeerDetailResponse(StrictModel):
         return _PEER_AFI_SAFI[self.afi_safi]
 
 
-
 class BgpPeerStatusCapability(StrictModel):
-    r"""BGP 邻居枚举能力（`READ_BGP_PEER_STATUS`，P3-B 的第一项发现能力）。
+    r"""BGP 邻居枚举能力（`READ_BGP_PEER_STATUS`）。
 
     **它回答什么**
 
@@ -1418,12 +1410,7 @@ class BgpPeerStatusCapability(StrictModel):
     枚举的成功去回答“某条特定会话建立了”会把“邻居集合里有它”偷换成“它现在是
     Established”。
 
-    **为什么声明两种观测种类**
-
-    - `LOGICAL_BINDING_LISTING`：邻居集合是逻辑邻接（谁与谁建会话）的枚举；
-    - `PROTOCOL_STATE_LISTING`：回显同时给出每条会话的状态。
-
-    两者都不表示物理直连：`Established` 只说明会话层可用，路由可达性与转发平面
+    邻居集合和会话状态都不表示物理直连：`Established` 只说明会话层可用，路由可达性与转发平面
     连通性仍要另行取证。
 
     Attributes:
@@ -1438,9 +1425,6 @@ class BgpPeerStatusCapability(StrictModel):
     evidence_kind: ClassVar[str] = "bgp-peer"
     # 邻居摘要是 BGP 的会话视图；VRRP / VLAN 类症状不该因此去读 BGP 邻居表。
     protocol_domains: ClassVar[frozenset[str]] = frozenset({"bgp"})
-    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset(
-        {DiscoveryIntent.LOGICAL_BINDING_LISTING, DiscoveryIntent.PROTOCOL_STATE_LISTING}
-    )
     # 枚举已有的邻居，不需要任何操作参数；设备与作用域由请求本身确定。
     required_parameters: ClassVar[tuple[str, ...]] = ()
     parser_version: str = Field(min_length=1)
@@ -1623,7 +1607,6 @@ class BgpPeerStatusCapability(StrictModel):
 #: `Deleted` 不在其中：它是观测域里“邻居正在消失”的短暂标记，不是 FSM 状态。
 #: 断言“状态等于 Deleted”没有意义；把一次删除过程写成状态事实，会让后续
 #: 判定建立在一个本就不属于状态机的取值上。该集合与 L3 的
-#: `anthill.verification.objects.BgpSessionState` 等值（有测试守护）。
 _ASSERTABLE_PEER_STATES: frozenset[str] = frozenset(
     state.value for state in BgpPeerState if state is not BgpPeerState.DELETED
 )
@@ -1666,7 +1649,6 @@ class BgpPeerReadCapability(StrictModel):
     protocol_domains: ClassVar[frozenset[str]] = frozenset({"bgp"})
     #: 需要先知道具体 Peer 才能读取，因此不是发现工具。空集合是故意声明，
     #: 不是“忘了填”：允许它参与发现会让规划层以为可以靠它枚举邻居。
-    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
     required_parameters: ClassVar[tuple[str, ...]] = ("peer",)
     #: 单对象读取不能证明对象不存在；这是能力语义，不是可调开关。
     negative_proof: ClassVar[NegativeProofStatus] = NegativeProofStatus.OPEN_WORLD
@@ -1881,9 +1863,6 @@ class LldpNeighborsCapability(StrictModel):
     # LLDP 报告的是二层邻接（物理/直连意义上），归入 l2 协议域而不是单独注册
     # 一个 lldp 域：协议知识模型里 LLDP 是 l2 域的关键词之一（acronyms）。
     protocol_domains: ClassVar[frozenset[str]] = frozenset({"l2"})
-    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset(
-        {DiscoveryIntent.ADJACENCY_LISTING}
-    )
     required_parameters: ClassVar[tuple[str, ...]] = ()
     parser_version: str = Field(min_length=1)
     semantic_model_version: str = Field(min_length=1)
@@ -2078,12 +2057,6 @@ class VrrpStatusCapability(StrictModel):
     response_model: ClassVar[type[StrictModel]] = VrrpStatusResponse
     evidence_kind: ClassVar[str] = "vrrp-status"
     protocol_domains: ClassVar[frozenset[str]] = frozenset({"vrrp"})
-    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset(
-        {
-            DiscoveryIntent.LOGICAL_BINDING_LISTING,
-            DiscoveryIntent.PROTOCOL_STATE_LISTING,
-        }
-    )
     required_parameters: ClassVar[tuple[str, ...]] = ()
     parser_version: str = Field(min_length=1)
     semantic_model_version: str = Field(min_length=1)
@@ -2277,7 +2250,6 @@ class DeviceConfigCapability(StrictModel):
     response_model: ClassVar[type[StrictModel]] = ConfigSnapshotResponse
     evidence_kind: ClassVar[str] = "device-config"
     protocol_domains: ClassVar[frozenset[str]] = frozenset({"config", "bgp"})
-    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
     required_parameters: ClassVar[tuple[str, ...]] = ("section",)
     negative_proof: ClassVar[NegativeProofStatus] = NegativeProofStatus.OPEN_WORLD
     parser_version: str = Field(min_length=1)

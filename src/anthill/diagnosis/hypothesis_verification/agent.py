@@ -2,47 +2,36 @@
 
 from asyncio import timeout
 from collections.abc import Awaitable, Callable
-from json import dumps
 from re import fullmatch
-from time import perf_counter
 
 from pydantic import JsonValue
 
-from anthill.case.orchestration.assessment_stop import assessment_stop, finish_assessment
-from anthill.case.orchestration.verification_admission import PlanAdmissionResult
+from anthill.case.orchestration.report_admission import report_fingerprint
 from anthill.case.orchestration.verification_host import VerificationHost
-from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context_pack import ReadFeedback
-from anthill.contracts.enums import ObservationStatus, TruthValue
+from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import (
     BudgetExceeded,
     ContractViolation,
-    ObservationProcessingError,
     PermissionDenied,
     UnsupportedCapability,
 )
-from anthill.contracts.evidence import Coverage, EvaluationContext
+from anthill.contracts.evidence import Coverage
 from anthill.contracts.evidence_access import EvidenceAction
-from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
-    AssessmentStop,
-    DiscoverBindingAction,
-    EvaluateAction,
-    GoalAssessment,
-    GoalResolutionStatus,
     InspectEvidenceAction,
     LoadSkillAction,
-    ObligationStatus,
     ReadCliAction,
     ReadNetworkAction,
-    RetryObligationAction,
-    StopAction,
+    ReportVerification,
+    RequestDiscoveryAction,
+    RequestVerificationScope,
     VerificationAssignment,
-    VerificationObligation,
     VerificationReferenceIssue,
     VerificationReport,
 )
-from anthill.contracts.network import ReadRequest
+from anthill.contracts.cognition import SubmitClaims
+from anthill.contracts.scoping import ScopingResult
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.hypothesis_verification.investigation import InvestigationProgressTracker
 from anthill.diagnosis.hypothesis_verification.planner import (
@@ -50,8 +39,7 @@ from anthill.diagnosis.hypothesis_verification.planner import (
     VerificationPlanner,
     VerificationProgress,
 )
-from anthill.evidence.interpreter import ObservationInterpreter
-from anthill.network.gateway import ReadGateway
+from anthill.evidence.ledger import InMemoryEvidenceLedger
 
 
 class HypothesisVerificationAgent:
@@ -60,53 +48,56 @@ class HypothesisVerificationAgent:
         *,
         planner: VerificationPlanner,
         host: VerificationHost,
-        gateway: ReadGateway,
-        interpreter: ObservationInterpreter,
+        ledger: InMemoryEvidenceLedger,
         max_rounds: int = 24,
-        retry_rejected_claims: bool = False,
         inspect_evidence: Callable[[EvidenceAction], bool | str] | None = None,
+        confirmed_material_deliveries: Callable[[], int] = lambda: 0,
         investigate: (
             Callable[
                 [ReadNetworkAction | ReadCliAction | LoadSkillAction], Awaitable[ReadFeedback | str]
             ]
             | None
         ) = None,
-        publish_observation: Callable[[], None] | None = None,
-        formal_requested: bool = False,
         no_progress_limit: int = 3,
         investigation_chain_limit: int = 8,
         material_identity: Callable[[str, str], str] = lambda ref, origin: origin,
-        commit_verification_progress: Callable[[], None] = lambda: None,
+        prepare_report: Callable[[ReportVerification, int], VerificationReport] | None = None,
+        submit_claims: Callable[[SubmitClaims], tuple[bool, dict[str, str]]] | None = None,
+        request_scope: Callable[[RequestVerificationScope], tuple[str, ...]] | None = None,
         record_action: Callable[[str, dict[str, JsonValue]], None] | None = None,
         check_action_context: Callable[[], None] = lambda: None,
         close_evidence: Callable[[], None] = lambda: None,
+        request_discovery: Callable[[RequestDiscoveryAction], Awaitable[ScopingResult]] | None = None,
+        started: Callable[[], None] = lambda: None,
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be positive")
         if min(no_progress_limit, investigation_chain_limit) < 1:
             raise ValueError("investigation limits must be positive")
-        self._formal_requested = formal_requested
         self._no_progress_limit = no_progress_limit
         self._chain_limit = investigation_chain_limit
         self._material_identity = material_identity
-        self._commit_verification_progress = commit_verification_progress
+        self._prepare_report = prepare_report
+        self._submit_claims = submit_claims
+        self._request_scope = request_scope
         self._record_action = record_action
         self._check_action_context = check_action_context
         self._close_evidence = close_evidence
+        self._request_discovery = request_discovery
+        self._started = started
         self._planner = planner
         self._host = host
-        self._gateway = gateway
-        self._interpreter = interpreter
+        self._ledger = ledger
         self._max_rounds = max_rounds
         self._inspect_evidence = inspect_evidence
+        self._confirmed_material_deliveries = confirmed_material_deliveries
         self._investigate = investigate
-        self._publish_observation = publish_observation
-        self._retry_rejected_claims = retry_rejected_claims
 
     async def run(self, assignment: VerificationAssignment) -> VerificationReport:
         self._host.begin(assignment)
         failure: BaseException | None = None
         try:
+            self._started()
             report = await self._run(assignment)
         except BaseException as exc:
             failure = exc
@@ -129,21 +120,20 @@ class HypothesisVerificationAgent:
     async def _investigation_action(
         self, assignment: VerificationAssignment,
         action: ReadNetworkAction | ReadCliAction | LoadSkillAction | InspectEvidenceAction,
-        *, open_stopped: bool,
     ) -> tuple[ReadFeedback | str | None, str | None, bool, bool]:
         try:
             if isinstance(action, (ReadNetworkAction, ReadCliAction)):
-                self._host.admit_investigation(assignment, action)
-                if open_stopped:
-                    raise ContractViolation("OPEN_ACQUISITION_STOPPED_USE_FORMAL_REQUIREMENTS")
+                self._host.authorize_turn(assignment)
             if isinstance(action, InspectEvidenceAction):
                 if self._inspect_evidence is None:
                     raise ContractViolation("EVIDENCE_ACCESS_UNAVAILABLE")
                 result = self._inspect_evidence(action.request)
+                if result == "REUSED":
+                    return None, None, True, False
+                if result == "RESTORED_FOLDED":
+                    return result, None, False, False
                 if isinstance(result, str):
-                    resource = result.endswith("_EXHAUSTED") or result in {
-                        "MODEL_RAW_OUTPUT_NOT_AUTHORIZED", "OBSERVATION_OUTSIDE_ASSIGNMENT",
-                    }
+                    resource = result.endswith("_EXHAUSTED")
                     return None, result, False, resource
                 return None, None, not result, False
             if self._investigate is None:
@@ -151,357 +141,64 @@ class HypothesisVerificationAgent:
             async with timeout(self._host.remaining_seconds(assignment)):
                 return await self._investigate(action), None, False, False
         except (BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
-            return None, str(exc), False, isinstance(exc, (BudgetExceeded, PermissionDenied))
+            return None, str(exc), False, isinstance(exc, BudgetExceeded)
 
-    def _evaluation_without_read(
-        self, admission: PlanAdmissionResult, action: EvaluateAction,
-        reason: str | None, obligations: tuple[VerificationObligation, ...], gaps: set[str],
-        rejected_batches: set[frozenset[str]], stalled_plans: set[str],
-    ) -> tuple[str, bool]:
-        if (
-            self._retry_rejected_claims
-            and admission.rejected_assessments
-            and not admission.accepted
-            and not admission.accepted_assessments
-            and not admission.rejected
-        ):
-            stop = "ASSESSMENTS_REJECTED"
-            assess_batch = frozenset(
-                dumps(
-                    (
-                        issue.code,
-                        issue.reason,
-                        action.assessments[issue.index].model_dump(mode="json"),
-                    ),
-                    sort_keys=True,
-                )
-                for issue in admission.rejected_assessments
-                if issue.index is not None
-            )
-            if assess_batch in rejected_batches:
-                gaps.add("Planner repeated the same rejected assessments.")
-                return stop, False
-            rejected_batches.add(assess_batch)
-            return stop, True
-        if (
-            self._retry_rejected_claims
-            and admission.rejected
-            and not admission.accepted
-        ):
-            stop = "CLAIMS_REJECTED"
-            # Rewording relevance does not change the claim or its dependencies.
-            batch = frozenset(
-                dumps(
-                    (
-                        issue.code,
-                        issue.reason,
-                        item.claim.model_dump(mode="json"),
-                        sorted(item.addresses_refs),
-                        sorted(item.requires_true),
-                    ),
-                    sort_keys=True,
-                )
-                for issue in admission.rejected
-                if issue.index is not None
-                for item in (action.claims[issue.index],)
-            )
-            if batch in rejected_batches:
-                gaps.add("Planner repeated the same rejected claims.")
-                return stop, False
-            rejected_batches.add(batch)
-            return stop, True
-        stop = reason or "NO_ELIGIBLE_NEXT_READ"
-        if self._retry_rejected_claims and obligations:
-            gaps.add(stop)
-            signature = dumps(
-                [
-                    stop,
-                    action.model_dump(
-                        mode="json", exclude={"claims": {"__all__": {"relevance"}}},
-                    ),
-                    [(item.obligation_id, item.status, item.reason_code)
-                     for item in obligations],
-                ],
-                sort_keys=True,
-            )
-            if signature in stalled_plans:
-                gaps.add("Planner repeated a plan with no executable next read.")
-                return stop, False
-            stalled_plans.add(signature)
-            return stop, True
-        return stop, False
 
     async def _run(self, assignment: VerificationAssignment) -> VerificationReport:
         goal = assignment.goal
-        ledger = self._host.runtime.ledger
-        findings: dict[str, VerificationFinding] = {}
-        latest: dict[str, tuple[AtomicClaim, VerificationFinding]] = {}
-        evaluations: dict[tuple[str, EvaluationContext, tuple[str, ...]], VerificationFinding] = {}
+        ledger = self._ledger
         observations: list[str] = []
         statuses: list[str] = []
         coverages: list[Coverage | None] = []
         collected_ids: set[str] = set()
         gaps: set[str] = set()
-        evaluation_rejection_gaps: set[str] = set()
-        admission_codes: set[str] = set()
         acquisition_gaps: set[str] = set()
-        # P2-3+ 失败事件幂等键：(finding_id, status, error_code)。
-        # 同一失效事件对同一条 Finding 只注解一次（幂等重放），但**不同**的失败事件
-        # （如先 TIMEOUT 再 PERMISSION_DENIED）会各自落一条，不会因“该 Claim 已注解过”
-        # 而被整段丢弃（Phase 3 §6.3）。
-        annotated_events: set[tuple[str, str, str]] = set()
         reference_issues: list[VerificationReferenceIssue] = []
         latest_reference_issues: tuple[VerificationReferenceIssue, ...] = ()
-        rejected_assessment_issues: list[VerificationReferenceIssue] = []
-        rejected_batches: set[frozenset[str]] = set()
-        stalled_plans: set[str] = set()
         tracker = InvestigationProgressTracker(
-            self._no_progress_limit, self._chain_limit, self._material_identity,
+            self._no_progress_limit, self._chain_limit,
         )
-        assessment: GoalAssessment | None = None
-        assessed = False
-        aggregate_seconds = 0.0
-        open_stop: AssessmentStop | None = None
-        formal_answered = False
-        formal_stalls = 0
-        formal_boundary: str | None = None
         stalled_access = 0
         rejected_evaluations = 0
         rounds = 0
-        new_evidence = False
         stop = "ROUND_LIMIT"
-
-        def evaluate(admission: PlanAdmissionResult, *, internal: bool = False) -> None:
-            nonlocal latest_reference_issues, formal_boundary
-            if not internal:
-                claim_issues = tuple(
-                    item.reference_issue
-                    for item in admission.rejected
-                    if item.reference_issue is not None
-                )
-                assess_issues = tuple(
-                    item.reference_issue
-                    if item.reference_issue is not None
-                    else VerificationReferenceIssue(
-                        field=(
-                            f"action.assessments[{item.index}]"
-                            if item.index is not None
-                            else "action.assessments"
-                        ),
-                        code=item.code,
-                        invalid_refs=(),
-                        reference_source=item.reason,
-                    )
-                    for item in admission.rejected_assessments
-                )
-                latest_reference_issues = claim_issues + assess_issues
-                reference_issues.extend(latest_reference_issues)
-                rejected_assessment_issues.extend(assess_issues)
-            admission_codes.update(item.code for item in admission.blocked)
-            gaps.update(
-                f"{item.code}: {item.reason}"
-                for item in admission.rejected + admission.blocked + admission.rejected_assessments
-            )
-            version = tuple(
-                sorted(item.evidence_id for item in ledger.active_for_case(goal.case_id))
-            )
-            for item in admission.accepted:
-                if not self._host.ready_to_verify(assignment, item):
-                    continue
-                key = (item.claim_id, item.evaluation, version)
-                finding = evaluations.get(key)
-                if finding is None or not self._host.current_findings(
-                    assignment, ((item.proposal.claim, finding),)
-                ):
-                    try:
-                        finding = self._host.verify(assignment, item)
-                    except BudgetExceeded as exc:
-                        if assessment is None and not admission.accepted_assessments:
-                            raise
-                        formal_boundary = f"FORMAL_{exc}_EXHAUSTED"
-                        gaps.add(formal_boundary)
-                        break
-                    evaluations[key] = finding
-                findings[finding.finding_id] = finding
-                latest[finding.claim_id] = (item.proposal.claim, finding)
-                self._commit_verification_progress()
-
-        def annotate_acquisition_failure(
-            status: ObservationStatus | None,
-            error_code: str,
-            claim_ids: frozenset[str],
-        ) -> None:
-            r"""P2-3/Phase 3：把取证失败的结构化原因追加进**真正依赖这条查询**的 UNKNOWN Finding。
-
-            当一条被准入的只读查询**没有拿到证据**（超时、被拒、解析失败等），
-            相关 Claim 的 Finding 仍会以 `UNKNOWN` 出现，但其 `unresolved_reason`
-            只来自需求层（“缺乏覆盖该命题的证据”），诊断侧看不到**为什么**没拿到。
-            这里把来源观测的 `error_code` 与执行状态追加进去，格式为
-            ``ACQUISITION_FAILED[<status>]: <error_code>``。
-
-            安全边界（Phase 3 §6.2 / §6.3 / §6.6）：
-
-            - **精确归属**：只注解 `claim_ids`（本次失败的查询所服务的被准入 Claim，
-              由 Host 在请求获准时记录）。同一
-              轮里依赖**其它查询**的 UNKNOWN Claim 不会被串上无关失败原因；Discovery
-              读取（不服务任何 Claim 义务）传空集，不注解任何 Claim。
-            - 只接受**被准入**的 Claim，且只在 `UNKNOWN` Finding 上追加，
-              **绝不把 UNKNOWN 改写成 FALSE**（无证据 ≠ 命题为假）；
-            - 只追加原因文本，不伪造任何负向证据、不碰 `evidence_refs`；
-            - **按失败事件幂等**（`(finding_id, tag, error_code)`）：同一失效事件对
-              同一条 Finding 只注解一次（重放不重复）；**不同**失败事件（先 TIMEOUT
-              后 PERMISSION_DENIED）各自落条，不因“该 Claim 已注解过”被整段丢弃。
-              后续成功取证会替换出新的确定性 Finding，历史注解随旧 Finding 保留。
-            """
-            tag = status.value if status is not None else "ERROR"
-            reason = f"ACQUISITION_FAILED[{tag}]: {error_code}"
-            for claim_id, (claim, finding) in tuple(latest.items()):
-                if claim_id not in claim_ids:
-                    continue
-                if finding.assertion_truth is not TruthValue.UNKNOWN:
-                    continue
-                event_key = (finding.finding_id, tag, error_code)
-                if event_key in annotated_events:
-                    continue
-                base = finding.unresolved_reason
-                updated = finding.model_copy(
-                    update={
-                        "unresolved_reason": f"{base}; {reason}" if base else reason
-                    }
-                )
-                try:
-                    updated = self._host.annotate_finding(updated)
-                except ContractViolation:
-                    acquisition_gaps.add("FINDING_ANNOTATION_REJECTED")
-                    continue
-                latest[claim_id] = (claim, updated)
-                findings[updated.finding_id] = updated
-                annotated_events.add(event_key)
-                for key, cached in tuple(evaluations.items()):
-                    if cached.claim_id == claim_id and cached.finding_id == updated.finding_id:
-                        evaluations[key] = updated
-                self._commit_verification_progress()
-
-        async def acquire_formal_read(request: ReadRequest) -> tuple[bool, str | None]:
-            async with timeout(self._host.remaining_seconds(assignment)):
-                observation = await self._gateway.read(request)
-            observations.append(observation.observation_id)
-            tracker.reads += int(observation.query_dispatched is True)
-            tracker.unknown_reads += int(
-                observation.query_dispatched is None and observation.executor is not None
-            )
-            served = self._host.read_claims(assignment, request)
-            try:
-                interpreted = self._interpreter.interpret_result(request, observation)
-            except ObservationProcessingError as exc:
-                acquisition_gaps.add(str(exc))
-                self._host.finish_read(
-                    assignment, request, observation, interpretation_failed=True,
-                )
-                annotate_acquisition_failure(
-                    None,
-                    f"INTERPRETATION_ERROR: {exc}",
-                    served,
-                )
-                statuses.append("ERROR")
-                coverages.append(None)
-                return False, None
-            self._host.finish_read(assignment, request, observation)
-            if issue := observation.raw_archive_error or observation.normalization_error:
-                acquisition_gaps.add(issue)
-                annotate_acquisition_failure(None, issue, served)
-            elif (observation.status is not ObservationStatus.SUCCEEDED
-                  and not observation.has_partial_normalization):
-                failure = observation.error_code or observation.status.value
-                acquisition_gaps.add(f"READ_FAILED: {failure}")
-                annotate_acquisition_failure(observation.status, failure, served)
-            statuses.append(interpreted.status.value)
-            coverages.append(interpreted.coverage)
-            if observation.raw_archive_status == "FAILED":
-                return False, "RAW_OUTPUT_ARCHIVE_FAILED"
-            new_evidence = self._host.record_observation(observation, interpreted.records)
-            if self._publish_observation is not None:
-                self._publish_observation()
-            if new_evidence:
-                tracker.reopen_for_material()
-                rejected_batches.clear()
-                stalled_plans.clear()
-            collected_ids.update(record.evidence_id for record in interpreted.records)
-
-            return new_evidence, None
-
-        def current_findings() -> tuple[VerificationFinding, ...]:
-            return self._host.current_findings(assignment, tuple(latest.values()))
-
-        def checkpoint(*, adjudicated: bool = False) -> None:
-            nonlocal assessment, aggregate_seconds, open_stop, assessed
-            started = perf_counter()
-            assessment = self._host.aggregate(assignment)
-            aggregate_seconds += perf_counter() - started
-            if assessment is not None:
-                assessed = True
-                tracker.checkpoint(assessment, self._host.assessments(assignment),
-                                   adjudicated=adjudicated)
-            open_stop = assessment_stop(assessment) or tracker.stop
-
-        def formal_pending() -> bool:
-            if formal_stalls >= self._no_progress_limit or formal_boundary:
-                return False
-            obligations = self._host.obligations(assignment)
-            return any(
-                item.status in {
-                    ObligationStatus.OPEN, ObligationStatus.RUNNING, ObligationStatus.INVALIDATED,
-                } for item in obligations
-            ) or (self._formal_requested and not obligations and not formal_answered)
-
-        def termination() -> str | None:
-            if assessment is None:
-                return "GOAL_ANSWERED" if formal_answered else None
-            if open_stop is None or formal_pending():
-                return None
-            if formal_answered:
-                return "GOAL_ANSWERED"
-            return open_stop.reason_code
+        closing_reason: str | None = None
+        interaction_error: str | None = None
+        decision_impact = goal.expected_decision_impact
+        committed_cognition = False
+        verified_report: VerificationReport | None = None
+        local_refs: dict[str, str] = {}
+        take_pending = getattr(self._planner, "take_pending_action", lambda: None)
+        finish_batch = getattr(self._planner, "finish_batch", lambda *_: None)
 
         def progress(seconds: float) -> VerificationProgress:
-            current = current_findings()
-            assessments = self._host.current_assessments(assignment)
-            projected = assessments[-48:]
+            resources = self._host.remaining_budget(assignment)
             return VerificationProgress(
-                rounds,
-                tuple(item.model_copy(deep=True) for item in current),
-                tuple(sorted(gaps | acquisition_gaps | _finding_gaps(current))),
-                tuple(
-                    record
-                    for record in ledger.active_for_case(goal.case_id)
-                    if record.evidence_id in collected_ids
-                ),
-                tuple(statuses),
-                latest_reference_issues,
-                self._host.obligations(assignment),
-                self._host.remaining_budget(assignment),
-                self._host.planning_requirements(assignment),
-                projected,
-                tuple(rejected_assessment_issues[-16:]),
-                self._host.conflicting_premises(assignment),
-                len(assessments) - len(projected),
-                assessment.model_copy(deep=True) if assessment else None,
-                tracker.snapshot(assessment, {}, seconds=aggregate_seconds) if assessment else None,
-                formal_answered,
-                seconds,
-                self._host.goal_analysis(assignment),
+                rounds=rounds,
+                gaps=tuple(sorted(gaps | acquisition_gaps)),
+                read_statuses=tuple(statuses),
+                reference_issues=latest_reference_issues,
+                remaining_budget=resources,
+                investigation=tracker.snapshot(self._host.resource_usage(assignment)),
+                remaining_seconds=seconds,
+                closing_reason=closing_reason,
             )
 
         async def investigate_turn(
             action: ReadNetworkAction | ReadCliAction | LoadSkillAction | InspectEvidenceAction,
+            result_payload: dict[str, JsonValue],
         ) -> tuple[str, str | None, str | None, str | None]:
-            nonlocal formal_stalls, stalled_access
+            nonlocal stalled_access
             feedback, issue, repeated, resource = await self._investigation_action(
-                assignment, action, open_stopped=open_stop is not None,
+                assignment, action,
             )
+            if feedback == "RESTORED_FOLDED":
+                return "EXECUTED", None, None, None
             if issue:
                 gaps.add(issue)
             if isinstance(feedback, ReadFeedback):
+                result_payload.update(feedback.model_dump(mode="json", exclude={"request", "archived_stdout"}))
+                result_payload["observation_status"] = result_payload.pop("status")
                 observations.append(feedback.observation_id)
                 statuses.append(feedback.evidence_status.value)
                 coverages.append(feedback.coverage)
@@ -513,7 +210,7 @@ class HypothesisVerificationAgent:
                     acquisition_gaps.add(feedback.error_code)
                 if feedback.status is not ObservationStatus.SUCCEEDED:
                     issue = feedback.error_code or feedback.status.value
-                    resource = feedback.status is ObservationStatus.PERMISSION_DENIED
+                    resource = False
             elif isinstance(feedback, str):
                 tracker.skill_loads += int(feedback == "LOADED")
                 tracker.skill_reuses += int(feedback == "REUSED")
@@ -530,317 +227,269 @@ class HypothesisVerificationAgent:
                 ) else "EXECUTED"
             )
             boundary = None
-            if assessment is not None:
-                key = action.kind + ":" + action.request.model_dump_json(exclude={
-                    "purpose", "refresh_reason", "hypothesis_refs", "evidence_refs",
-                })
-                tracker.action(action, key, issue, repeated=repeated, resource=resource)
-                if open_stop is not None and (repeated or issue):
-                    formal_stalls += 1
-                checkpoint()
-            elif isinstance(action, InspectEvidenceAction):
+            key = action.kind + ":" + action.request.model_dump_json(exclude={
+                "purpose", "refresh_reason", "hypothesis_refs", "evidence_refs",
+            })
+            tracker.action(action, key, issue, repeated=repeated, resource=resource)
+            if isinstance(action, InspectEvidenceAction):
                 stalled_access = stalled_access + 1 if (repeated or issue) else 0
                 if issue == "EVIDENCE_ACCESS_UNAVAILABLE" or stalled_access >= 3:
                     boundary = (
                         issue if issue == "EVIDENCE_ACCESS_UNAVAILABLE"
-                        else "EVIDENCE_ACCESS_NO_PROGRESS"
+                        else "INVESTIGATION_NO_PROGRESS"
                     )
             return outcome, acquisition_status, issue, boundary
 
         def action_refs() -> dict[str, set[str]]:
             return {
                 "observation_refs": set(observations),
-                "evidence_refs": collected_ids
-                | {ref for item in findings.values() for ref in item.evidence_refs},
-                "finding_refs": set(findings),
-                "assessment_refs": {
-                    row.assessment_id for row in self._host.assessments(assignment)
-                },
+                "evidence_refs": collected_ids,
                 "span_refs": set(self._host.report_spans(assignment)),
             }
 
-        def material_progress() -> tuple[frozenset[str], frozenset[tuple[str, str]], int]:
+        def material_progress() -> tuple[frozenset[str], int]:
             return (
                 frozenset(
                     self._material_identity(item.evidence_id, item.observation_id)
                     for item in ledger.active_for_case(goal.case_id)
                 ),
-                frozenset((item.claim_id, item.assertion_truth.value) for item in current_findings()),
-                tracker.snapshot(assessment, {}).material_progress_cycles if assessment else 0,
+                tracker.snapshot({}).material_progress_cycles,
             )
 
         try:
-            checkpoint()
-            while rounds < self._max_rounds:
+            while True:
+                if getattr(self._planner, "interaction_archive_failed", False):
+                    stop = interaction_error = "VERIFICATION_INTERACTION_ARCHIVE_FAILED"
+                    gaps.add(stop)
+                    break
+                if closing_reason is not None:
+                    # A boundary reached by one action ends its investigation batch.
+                    # The next model turn can use the report-only menu.
+                    finish_batch(closing_reason)
+                pending = take_pending()
+                if pending is None and rounds >= self._max_rounds:
+                    break
                 seconds = self._host.remaining_seconds(assignment)
                 if seconds <= 0:
                     stop = "DEADLINE_REACHED"
                     break
-                if rejected_evaluations >= 3:
-                    stop = "EVALUATE_REJECTIONS_NO_PROGRESS"
-                    break
-                if end := termination():
-                    stop = end
-                    break
-                rounds += 1
-                open_was_stopped = open_stop is not None
+                calls = self._host.remaining_budget(assignment).get("LLM_CALL")
                 usage_before = self._host.resource_usage(assignment)
-                try:
-                    async with timeout(seconds):
-                        model_progress = progress(seconds)
-                        proposal = await self._planner.propose_next(
-                            goal.model_copy(deep=True), model_progress,
+                deliveries_before = self._confirmed_material_deliveries()
+                if pending is not None:
+                    proposal = pending
+                    model_progress = progress(seconds)
+                else:
+                    local_refs = {}
+                    if closing_reason == "EVALUATE_REJECTIONS_NO_PROGRESS":
+                        stop = closing_reason
+                        break
+                    if calls == 0:
+                        stop = closing_reason or "BUDGET_EXCEEDED"
+                        break
+                    if rejected_evaluations >= 3:
+                        closing_reason = "EVALUATE_REJECTIONS_NO_PROGRESS"
+                    if end := tracker.stop:
+                        if end != "INVESTIGATION_NO_PROGRESS" or calls is None:
+                            stop = end
+                            break
+                        closing_reason = closing_reason or end
+                    if calls == 1 and closing_reason is None:
+                        closing_reason = "BUDGET_EXCEEDED"
+                    rounds += 1
+                    try:
+                        async with timeout(seconds):
+                            model_progress = progress(seconds)
+                            proposal = await self._planner.propose_next(
+                                goal.model_copy(deep=True), model_progress,
+                            )
+                    except PlannerExhausted:
+                        rounds -= 1
+                        stop = "PLANNER_EXHAUSTED"
+                        break
+                    except ModelCallFailed as exc:
+                        closing_reason = getattr(self._planner, "closing_reason", None) or closing_reason
+                        gaps.add(exc.code)
+                        interaction_error = exc.code
+                        if exc.stage == "HOST_ADMISSION":
+                            reference_issues.extend(
+                                VerificationReferenceIssue.model_validate({
+                                    "field": issue["field_path"], "code": exc.code,
+                                    "invalid_refs": issue.get("invalid_refs", ()),
+                                    "reference_source": issue["message"],
+                                })
+                                for issue in exc.detail
+                            )
+                            stop = closing_reason or exc.code
+                            break
+                        if (
+                            closing_reason is None
+                            and exc.stage in {"TOOL_ARGUMENT_VALIDATION", "TOOL_PROTOCOL"}
+                            and self._host.remaining_budget(assignment).get("LLM_CALL", 0) > 0
+                            and rounds < self._max_rounds
+                        ):
+                            closing_reason = exc.code
+                            continue
+                        stop = (
+                            closing_reason or "BUDGET_EXCEEDED"
+                            if self._host.remaining_budget(assignment).get("LLM_CALL") == 0
+                            else exc.code
                         )
-                except PlannerExhausted:
-                    rounds -= 1
-                    stop = "NO_PROGRESS" if statuses and not new_evidence else "PLANNER_EXHAUSTED"
-                    break
-                except ModelCallFailed as exc:
-                    gaps.add(exc.code)
-                    stop = "PLANNER_MODEL_FAILED"
-                    break
-                except ValueError as exc:
-                    gaps.add(str(exc))
-                    stop = "INVALID_PLAN"
-                    break
+                        break
+                    except ValueError as exc:
+                        gaps.add(str(exc))
+                        stop = "INVALID_PLAN"
+                        break
 
-                action = proposal.action
+                action = proposal
+                if self._confirmed_material_deliveries() > deliveries_before:
+                    tracker.consume_material()
+                    stalled_access = 0
+                closing_reason = getattr(self._planner, "closing_reason", None) or closing_reason
+                invocation = getattr(self._planner, "last_invocation", None)
                 outcome = "INTERRUPTED"
                 acquisition_status = None
+                discovery_report = None
+                failure_stage = None
+                result_payload: dict[str, JsonValue] = {}
                 action_codes: set[str] = set()
                 material_before = material_progress()
-                rejects_before = rejected_evaluations
-                admission = PlanAdmissionResult(goal_id=goal.goal_id)
-                analysis_before = self._host.goal_analysis(assignment)
-                analysis_outcome = None
-                analysis_error = None
-                prior_gaps = set(gaps)
+                rejects_before = rejected_evaluations + stalled_access
                 prior_refs = action_refs() if self._record_action is not None else {}
-                prior_obligations = (
-                    {item.obligation_id: item for item in model_progress.obligations}
-                    if self._record_action is not None else {}
-                )
                 try:
                     self._host.authorize_turn(assignment)
                     self._check_action_context()
-                    if proposal.goal_analysis is not None:
+                    if isinstance(action, VerificationReport):
+                        verified_report = action
+                        outcome = "STOPPED"
+                        interaction_error = None
+                        break
+                    if isinstance(action, SubmitClaims):
                         try:
-                            self._host.admit_goal_analysis(assignment, proposal.goal_analysis)
-                        except ContractViolation as exc:
-                            analysis_outcome = "REJECTED"
-                            analysis_error = str(exc)
-                            gaps.add(analysis_error)
-                            action_codes.add(analysis_error)
-                            if not isinstance(action, EvaluateAction):
-                                outcome = "REJECTED"
-                                continue
-                        else:
-                            analysis_outcome = (
-                                "REPLAY" if analysis_before == self._host.goal_analysis(assignment)
-                                else "ADMITTED"
+                            if self._submit_claims is None:
+                                raise ContractViolation("VERIFICATION_UPDATE_UNAVAILABLE")
+                            changed, local_refs = self._submit_claims(action)
+                        except (BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
+                            code, _, detail = str(exc).partition(":")
+                            outcome = "REJECTED"
+                            action_codes.add(code)
+                            result_payload["committed"] = False
+                            field, _, guidance = detail.strip().partition(": ")
+                            if hasattr(exc, "field"):
+                                result_payload["field_path"] = exc.field
+                            elif field:
+                                result_payload["field_path"] = field
+                            issue = VerificationReferenceIssue(
+                                field=str(result_payload.get("field_path") or "verification_update"),
+                                code=code,
+                                invalid_refs=(exc.ref,) if hasattr(exc, "ref") else (),
+                                reference_source=getattr(exc, "guidance", guidance or str(exc)),
                             )
-                            self._commit_verification_progress()
-                            checkpoint()
+                            reference_issues.append(issue)
+                            latest_reference_issues = (issue,)
+                            rejected_evaluations += 1
+                        except RuntimeError as exc:
+                            if str(exc) != "VERIFICATION_PERSISTENCE_ERROR":
+                                raise
+                            outcome = "REJECTED"
+                            action_codes.add(str(exc))
+                        else:
+                            if changed:
+                                rejected_evaluations = 0
+                                latest_reference_issues = ()
+                                committed_cognition = True
+                                tracker.note_cognition_commit()
+                            else:
+                                tracker.action(action, action.kind, repeated=True)
+                            result_payload.update(committed=changed, refs=local_refs)
+                            outcome = "COMMITTED" if changed else "NO_CHANGE"
+                        continue
+
+                    if isinstance(action, RequestVerificationScope):
+                        try:
+                            if self._request_scope is None:
+                                raise PermissionDenied("VERIFICATION_SCOPE_REQUEST_UNAVAILABLE")
+                            devices = self._request_scope(action)
+                        except (BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
+                            outcome = "REJECTED"
+                            action_codes.add(str(exc))
+                        else:
+                            outcome = "GRANTED" if devices else "ALREADY_AUTHORIZED"
+                            result_payload["authorized_devices"] = list(devices)
+                        continue
+
+                    if isinstance(action, ReportVerification):
+                        try:
+                            if self._prepare_report is None:
+                                raise ContractViolation("VERIFICATION_REPORT_UNAVAILABLE")
+                            verified_report = self._prepare_report(action, rounds)
+                        except (ContractViolation, PermissionDenied) as exc:
+                            outcome = "REJECTED"
+                            interaction_error = str(exc).split(":", 1)[0]
+                            action_codes.add(interaction_error)
+                            result_payload["committed"] = False
+                            result_payload["field_path"] = getattr(exc, "field", "report")
+                            latest_reference_issues = (VerificationReferenceIssue(
+                                field=getattr(exc, "field", "report"),
+                                code=interaction_error,
+                                invalid_refs=(ref,) if (ref := getattr(exc, "ref", None)) else (),
+                                reference_source=getattr(exc, "guidance", str(exc)),
+                            ),)
+                            reference_issues.extend(latest_reference_issues)
+                            rejected_evaluations += 1
+                            if closing_reason:
+                                stop = closing_reason
+                                break
+                            continue
+                        outcome = "STOPPED"
+                        interaction_error = None
+                        break
+
                     if isinstance(action, (
                         ReadNetworkAction, ReadCliAction, LoadSkillAction, InspectEvidenceAction,
                     )):
                         outcome, acquisition_status, issue, boundary = await investigate_turn(
-                            action,
+                            action, result_payload,
                         )
                         if issue:
                             action_codes.add(issue)
+                            failure_stage = (
+                                "TOOL_EXECUTION" if acquisition_status else
+                                "RESOURCE_EXHAUSTION" if issue.endswith("_EXHAUSTED") else
+                                "HOST_ADMISSION"
+                            )
                         if boundary:
-                            stop = boundary
-                            break
+                            if closing_reason or calls is None:
+                                stop = issue or boundary
+                                break
+                            closing_reason = boundary
                         continue
 
-                    if isinstance(action, DiscoverBindingAction):
-                        resource = False
+                    if isinstance(action, RequestDiscoveryAction):
                         try:
-                            request, reason = self._host.discover_binding(assignment, action)
-                        except BudgetExceeded as exc:
-                            if assessment is None:
-                                raise
-                            resource = True
-                            request, reason = None, f"FORMAL_{exc}_EXHAUSTED"
-                        if request is None:
-                            if reason:
-                                gaps.add(reason)
-                                action_codes.add(reason)
+                            if self._request_discovery is None:
+                                raise PermissionDenied("DISCOVER_UNAVAILABLE")
+                            report = await self._request_discovery(action)
+                        except (BudgetExceeded, ContractViolation, PermissionDenied) as exc:
+                            action_codes.add(str(exc))
+                            failure_stage = (
+                                "RESOURCE_EXHAUSTION" if isinstance(exc, BudgetExceeded)
+                                else "DELEGATION_ADMISSION"
+                            )
                             outcome = "REJECTED"
-                            if assessment is not None:
-                                tracker.action(
-                                    action, action.kind, reason, repeated=True, resource=resource,
-                                )
-                                checkpoint()
-                            elif not self._host.obligations(assignment):
-                                stop = reason or "DISCOVERY_UNAVAILABLE"
-                                break
-                            continue
-                        new_evidence, error = await acquire_formal_read(request)
-                        acquisition_status = statuses[-1]
-                        outcome = "EXECUTED" if error is None else "FAILED"
-                        if error:
-                            action_codes.add(error)
-                            stop = error
-                            break
-                        if assessment is not None:
-                            tracker.action(action, action.kind)
-                        checkpoint()
+                        else:
+                            outcome = "EXECUTED"
+                            discovery_report = {
+                                "primitive": "REPORT", "task_type": "DISCOVER",
+                                "delegation_id": report.delegation_id,
+                                "outcome": report.outcome, "stop_reason": report.stop_reason,
+                                "summary": report.summary, "unresolved": report.unresolved,
+                                "limitations": report.limitations,
+                                "topology_refs": report.topology_refs,
+                                "observation_refs": report.observation_refs,
+                            }
                         continue
 
-                    retry_refs = None
-                    adjudicated = False
-                    if isinstance(action, EvaluateAction):
-                        admission = self._host.admit(assignment, action)
-                        self._commit_verification_progress()
-                        if admission.plan_error is not None:
-                            action_codes.add(admission.plan_error.code)
-                            outcome = "REJECTED"
-                            gaps.add(admission.plan_error.reason)
-                            stop = admission.plan_error.code
-                            break
-                        gaps.clear()
-                        if analysis_error:
-                            gaps.add(analysis_error)
-                        if admission.accepted:
-                            formal_boundary = None
-                        elif admission.blocked and not self._host.obligations(assignment):
-                            formal_boundary = admission.blocked[0].code
-                        issues = (
-                            admission.rejected + admission.blocked + admission.rejected_assessments
-                        )
-                        action_codes.update(item.code for item in issues)
-                        accepted = bool(admission.accepted or admission.accepted_assessments)
-                        had_rejection = bool(issues or analysis_error)
-                        outcome = "PARTIALLY_ADMITTED" if accepted and had_rejection else (
-                            "ADMITTED" if accepted else "REJECTED"
-                        )
-                        evaluate(admission)
-                        formal_answered = self._host.goal_answered(assignment, current_findings())
-                        adjudicated = bool(admission.accepted_assessments)
-                        checkpoint(adjudicated=adjudicated)
-                        if end := termination():
-                            stop = end
-                            break
-                    elif isinstance(action, RetryObligationAction):
-                        retry_refs, rejected = self._host.request_retries(assignment, action)
-                        gaps.update(f"{item.code}: {item.reason}" for item in rejected)
-                        action_codes.update(item.code for item in rejected)
-                        outcome = "PARTIALLY_ADMITTED" if retry_refs and rejected else (
-                            "ADMITTED" if retry_refs else "REJECTED"
-                        )
-                        if not retry_refs:
-                            if assessment is not None:
-                                tracker.action(
-                                    action, action.kind, "RETRY_NOT_ELIGIBLE", repeated=True,
-                                )
-                                checkpoint()
-                            continue
-                    elif isinstance(action, StopAction):
-                        outcome = "STOP_SUGGESTED"
-                        gaps.add(action.reason)
-                        if assessment is None:
-                            stop = "PLANNER_STOP_SUGGESTED"
-                            break
-                        if open_stop is None:
-                            tracker.stop = tracker.boundary_stop(
-                                "PLANNER_NO_EFFECTIVE_INVESTIGATION"
-                            )
-                            open_stop = tracker.stop
-                        if not formal_pending():
-                            stop = "GOAL_ANSWERED" if formal_answered else "PLANNER_STOP_SUGGESTED"
-                            break
-
-                    ready = admission.accepted
-                    # The planner may omit previously admitted responsibilities from a revision.
-                    # Recompute their executable plans through the same authority boundary.
-                    if self._host.obligations(assignment):
-                        refreshed = self._host.refresh(assignment, obligation_refs=retry_refs)
-                        if refreshed.plan_error is not None:
-                            stop = refreshed.plan_error.code
-                            gaps.add(refreshed.plan_error.reason)
-                            break
-                        evaluate(refreshed, internal=True)
-                        ready = refreshed.accepted or ready
-                        formal_answered = self._host.goal_answered(assignment, current_findings())
-                        checkpoint()
-                        if end := termination():
-                            stop = end
-                            break
-
-                    try:
-                        request, reason = self._host.next_authorized_read(
-                            assignment, ready, retry_refs=retry_refs,
-                        )
-                    except BudgetExceeded as exc:
-                        if assessment is None:
-                            raise
-                        formal_boundary = f"FORMAL_{exc}_EXHAUSTED"
-                        request, reason = None, formal_boundary
-                    if request is None:
-                        if reason:
-                            action_codes.add(reason)
-                        if isinstance(action, RetryObligationAction):
-                            outcome = "REJECTED"
-                        if assessment is not None:
-                            if outcome != "REJECTED" or not isinstance(action, EvaluateAction):
-                                if not adjudicated and not formal_answered:
-                                    tracker.action(action, action.kind, reason, repeated=True)
-                                elif not adjudicated and not open_stop:
-                                    tracker.action(action, action.kind, repeated=True)
-                            if open_stop is not None or tracker.stop is not None:
-                                formal_stalls += 1
-                            checkpoint()
-                            if end := termination():
-                                stop = end
-                                break
-                            if isinstance(action, StopAction):
-                                if not open_was_stopped and formal_pending():
-                                    continue
-                                formal_boundary = reason
-                                stop = (
-                                    "GOAL_ANSWERED" if formal_answered else "PLANNER_STOP_SUGGESTED"
-                                )
-                                break
-                            if reason and not formal_answered and (
-                                retry_refs or isinstance(action, EvaluateAction) and action.claims
-                            ):
-                                gaps.add(reason)
-                            continue
-                        if isinstance(action, EvaluateAction):
-                            stop, retry = self._evaluation_without_read(
-                                admission, action, reason, self._host.obligations(assignment),
-                                gaps, rejected_batches, stalled_plans,
-                            )
-                            if retry:
-                                continue
-                            break
-                        if reason:
-                            gaps.add(reason)
-                        continue
-
-                    new_evidence, error = await acquire_formal_read(request)
-                    formal_stalls = 0
-                    acquisition_status = statuses[-1]
-                    if error:
-                        action_codes.add(error)
-                        stop = error
-                        break
-                    checkpoint()
-                    if new_evidence and ready:
-                        # Readmission refreshes authority and requirements against the new evidence.
-                        refreshed = self._host.refresh(assignment, obligation_refs=retry_refs)
-                        if refreshed.plan_error is not None:
-                            gaps.add(refreshed.plan_error.reason)
-                            stop = refreshed.plan_error.code
-                            break
-                        evaluate(refreshed, internal=True)
-                        formal_answered = self._host.goal_answered(assignment, current_findings())
-                        checkpoint()
-                        if end := termination():
-                            stop = end
-                            break
                 except (BudgetExceeded, ContractViolation, PermissionDenied) as exc:
                     outcome = "REJECTED"
                     action_codes.add(str(exc))
@@ -852,82 +501,59 @@ class HypothesisVerificationAgent:
                     material_after = material_progress()
                     advanced = bool(
                         material_after[0] - material_before[0]
-                        or material_after[1] - material_before[1]
-                        or material_after[2] > material_before[2]
+                        or material_after[1] > material_before[1]
                     )
-                    if advanced:
+                    if advanced and not isinstance(action, (SubmitClaims, ReportVerification)):
+                        # A productive investigation gets room to continue. Keep the last
+                        # rejected reference visible until the Agent corrects its submission.
                         rejected_evaluations = 0
-                    if isinstance(action, EvaluateAction) and outcome in {
-                        "REJECTED", "PARTIALLY_ADMITTED",
-                    }:
-                        if not advanced:
-                            rejected_evaluations += 1
-                        evaluation_rejection_gaps.update(gaps - prior_gaps)
-                        evaluation_rejection_gaps.update(action_codes)
+                    if note_result := getattr(self._planner, "note_action_result", None):
+                        note_result({
+                            "status": outcome,
+                            "acquisition_status": acquisition_status,
+                            **({"stage": failure_stage or "HOST_ADMISSION",
+                                "retryable": failure_stage != "RESOURCE_EXHAUSTION"}
+                               if outcome == "REJECTED" else {}),
+                            **({"discovery_report": discovery_report} if discovery_report else {}),
+                            **result_payload,
+                            "codes": sorted({
+                                code for value in action_codes
+                                if fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code := value.split(":")[0])
+                            }),
+                        })
                     if self._record_action is not None:
                         codes = {
                             code for issue in action_codes
                             if fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code := issue.split(":")[0])
                         }
                         reason_codes: list[JsonValue] = [code for code in sorted(codes)[:16]]
-                        obligation_refs: list[JsonValue] = [
-                            item.obligation_id for item in self._host.obligations(assignment)
-                            if item != prior_obligations.get(item.obligation_id)
-                        ]
                         payload: dict[str, JsonValue] = {
                             "case_id": goal.case_id,
                             "goal_id": goal.goal_id,
                             "assignment_ref": assignment.assignment_ref,
                             "round": rounds,
-                            "call_id": proposal._model_call_id,
-                            "action_kind": action.kind,
+                            "call_id": invocation,
+                            "action_kind": (
+                                "REPORT_VERIFICATION" if isinstance(action, VerificationReport)
+                                else action.kind
+                            ),
+                            **({"report_digest": report_fingerprint(verified_report),
+                                "native_invocation": verified_report.native_invocation,
+                                "native_call_id": verified_report.native_call_id}
+                               if isinstance(action, (ReportVerification, VerificationReport))
+                               and verified_report is not None else {}),
                             "outcome": outcome,
                             "acquisition_status": acquisition_status,
-                            "goal_analysis_outcome": analysis_outcome,
-                            "goal_analysis_revision": len(
-                                self._host.goal_analysis_history(assignment)
-                            ),
-                            "plan_revision": assessment.plan_revision if assessment else 0,
-                            "aggregation_status": assessment.status if assessment else None,
-                            "aggregation_gaps": list(assessment.reason_codes) if assessment else [],
                             "material_progress": advanced,
                             "rejections_before": rejects_before,
-                            "rejections_after": rejected_evaluations,
-                            "claim_admission": [
-                                {"index": item.index, "code": "ADMITTED", "ref": item.claim_id}
-                                for item in admission.accepted
-                            ] + [
-                                {"index": item.index, "code": item.code, "ref": item.claim_id}
-                                for item in admission.deduplicated
-                            ] + [
-                                {"index": item.index, "code": item.code,
-                                 "field": item.reference_issue.field if item.reference_issue else None,
-                                 "reason": item.reason if item.code in {
-                                     "CAPABILITY_UNAVAILABLE", "ROUTE_SELECTION_UNSUPPORTED",
-                                     "CHECKER_UNAVAILABLE",
-                                 } else None}
-                                for item in (*admission.rejected, *admission.blocked)
-                            ],
-                            "assessment_admission": [
-                                {"index": index, "ref": item.assessment_id,
-                                 "code": "REPLAY" if item.assessment_id in prior_refs["assessment_refs"]
-                                 else "ADMITTED"}
-                                for index, item in zip(
-                                    admission.accepted_assessment_indices,
-                                    admission.accepted_assessments, strict=True,
-                                )
-                            ] + [
-                                {"index": item.index, "code": item.code,
-                                 "field": item.reference_issue.field if item.reference_issue else None}
-                                for item in admission.rejected_assessments
-                            ],
+                            "rejections_after": rejected_evaluations + stalled_access,
+                            "access_stalls": stalled_access,
                             "reason_codes": reason_codes,
                             "resources": {
                                 name: value - usage_before.get(name, 0)
                                 for name, value in self._host.resource_usage(assignment).items()
                                 if value > usage_before.get(name, 0)
                             },
-                            "obligation_refs": obligation_refs[:32],
                         }
                         for field, refs in action_refs().items():
                             new_refs: list[JsonValue] = [
@@ -944,103 +570,34 @@ class HypothesisVerificationAgent:
         except TimeoutError:
             stop = "DEADLINE_REACHED"
 
-        checkpoint()
-        current = current_findings()
-        if stop != "GOAL_ANSWERED" or assessment is not None:
-            self._host.stop_unfinished(assignment, formal_boundary or stop)
-        # Preserve a real simultaneous budget/deadline stop and an already answered
-        # formal lane. receive_report independently rechecks formal discharge.
-        answered = False
-        if formal_answered:
-            try:
-                answered = self._host.goal_answered(assignment, current)
-            except PermissionDenied:
-                pass
-        investigation = None
-        if assessed and assessment is not None:
-            investigation = tracker.snapshot(
-                assessment, self._host.resource_usage(assignment), seconds=aggregate_seconds,
-            ).model_copy(update={
-                "assessment_stop": finish_assessment(assessment, open_stop, stop),
-            })
-        if len(current) != len(latest):
-            gaps.add("FINDING_CONTEXT_CHANGED")
-        contradictions = tuple(
-            item.finding_id for item in current if item.assertion_truth is TruthValue.INCONSISTENT
-        )
-        admitted_assessments = self._host.assessments(assignment)
-        open_assessment_status = (
-            "ADMITTED"
-            if admitted_assessments
-            else "REJECTED"
-            if rejected_assessment_issues
-            else "NONE"
-        )
-        if answered:
-            status = GoalResolutionStatus.ANSWERED
-        elif contradictions:
-            status = GoalResolutionStatus.CONTRADICTORY
-        elif any(item.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE} for item in current):
-            status = GoalResolutionStatus.PARTIALLY_ANSWERED
-        elif gaps and not findings and not admitted_assessments:
-            status = GoalResolutionStatus.BLOCKED
+        finish_batch(stop)
+        investigation = tracker.snapshot(self._host.resource_usage(assignment))
+        if verified_report is not None:
+            return verified_report.model_copy(update={"investigation": investigation})
+        if observations or committed_cognition:
+            execution = "PARTIAL"
+        elif interaction_error:
+            execution = "FAILED"
         else:
-            status = GoalResolutionStatus.UNRESOLVED
-        finding_codes = {item.reason_code for item in current if item.reason_code is not None}
+            execution = "BLOCKED"
         return VerificationReport(
             goal_id=goal.goal_id,
             case_id=goal.case_id,
             assignment_ref=assignment.assignment_ref,
-            status=status,
             answer=stop,
-            decision_impact=goal.expected_decision_impact,
-            reason_codes=(stop, *sorted((admission_codes | finding_codes) - {stop})),
+            agent_reported=False,
+            execution_outcome=execution,
+            investigation=investigation,
+            decision_impact=decision_impact,
+            reason_codes=(stop,),
             stop_reason=stop,
+            closing_reason=closing_reason,
+            interaction_error=interaction_error,
             rounds=rounds,
-            finding_refs=tuple(findings),
-            current_finding_refs=tuple(item.finding_id for item in current),
-            obligations=self._host.obligations(assignment),
-            evidence_refs=tuple(
-                sorted({ref for item in findings.values() for ref in item.evidence_refs})
-            ),
-            unresolved_unknown_refs=(() if answered else goal.critical_unknown_refs),
-            unresolved_conditions=tuple(sorted(
-                gaps | (evaluation_rejection_gaps if stop == "EVALUATE_REJECTIONS_NO_PROGRESS"
-                        else set())
-                | (acquisition_gaps if stop != "GOAL_ANSWERED" else set())
-                | _finding_gaps(current)
-            )),
-            contradiction_refs=contradictions,
+            unresolved_conditions=tuple(sorted(gaps | acquisition_gaps)),
             observation_refs=tuple(dict.fromkeys(observations)),
             span_refs=self._host.report_spans(assignment),
             read_statuses=tuple(statuses),
             read_coverages=tuple(coverages),
             reference_issues=tuple(reference_issues),
-            evidence_reason_codes=tuple(sorted({
-                code for item in current for code in item.evidence_reasons.values()
-            })),
-            accepted_assessments=admitted_assessments,
-            current_assessment_refs=tuple(
-                row.assessment_id for row in self._host.current_assessments(assignment)
-            ),
-            conflicting_premise_refs=self._host.conflicting_premises(assignment),
-            rejected_assessments=tuple(rejected_assessment_issues),
-            open_assessment_status=open_assessment_status,
-            investigation=investigation,
-            formal_stop_reason=(
-                "GOAL_ANSWERED" if answered else formal_boundary
-                or ("FORMAL_NO_PROGRESS" if formal_stalls >= self._no_progress_limit else None)
-                or ("NO_FORMAL_OBLIGATION_PROPOSED" if assessment is not None
-                    and not self._formal_requested and not self._host.obligations(assignment)
-                    and not admission_codes else stop)
-            ),
         )
-
-
-def _finding_gaps(findings: tuple[VerificationFinding, ...]) -> set[str]:
-    return {
-        gap
-        for item in findings
-        for gap in (*item.missing_requirements, *item.missing_facts, item.unresolved_reason)
-        if gap is not None
-    }

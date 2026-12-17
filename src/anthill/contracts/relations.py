@@ -1,69 +1,25 @@
-r"""局部网络关系视图 $\widehat T_t$ 的关系记录（P2-B1）。
-
-**$\widehat T_t$ 不是拓扑真值**
-
-P2-B 要给系统一种新能力：在来源不同、可能矛盾、并且一定不完整的网络信息里，
-构建一个可追溯的局部关系视图。因此必须先把两条等式写清楚：
-
-\[
-\widehat T_t\neq T,
-\qquad
-(u,v)\notin\widehat T_t \;\not\Rightarrow\; (u,v)\notin T .
-\]
-
-第一条说“视图不是全网拓扑”，第二条说“视图里没有某条边，不等于网络里不存在这条边”。
-局部视图没有负向覆盖保证：节点清单里有 CE 和 ISP，只说明两台设备都在跑，
-不说明它们相连；一次查询没看到某个邻居，只说明这次没看到。
-
-**一条关系记录由四个要素构成**
-
-\[
-\boxed{
-\text{NetworkRelation}
-=\text{Typed Relation}
-+\text{Object Identity}
-+\text{Provenance}
-+\text{Validity Context}
-}
-\]
-
-对应本模块的字段：
-
-| 要素 | 字段 | 缺了会怎样 |
-| --- | --- | --- |
-| 类型化关系 | `relation_type`（+ `kind`） | 只剩“两点之间有事”，无法判断方向与语义 |
-| 对象身份 | `source_object` / `target_object` | 关系挂在自由文本上，无法与 Claim 对齐 |
-| 来源 | `origin` / `source_refs` | 推断与观测混为一谈，无法追溯 |
-| 有效期 | `version_anchor` | 不同网络状态版本的关系被拼成一条“路径” |
-
-**特别不能混同的事**
-
-- 关系不是因果：`ROUTE_MAP_BOUND_TO_PEER` 只说明“这条策略绑在这个邻居上”，
-  不说明它拒绝或放行了任何前缀；
-- 关系不是 Claim 真值：一条关系记录没有 `TRUE/FALSE`，只有“谁在什么版本下这样记录”；
-- 关系不是 Finding：没有 Checker 参与，`CHECKER_DERIVED` 也只表示“某 Checker 判过”，
-  判定内容仍在 Finding 里；
-- `AGENT_PROPOSED` 的关系可以进视图供推理参考，但**不能**被升级成观测事实：
-  来源是记录的一部分，不是可以随手改写的元数据。
-
-**本模块的边界**
-
-只定义关系记录自身的一致性（类型 / 方向 / 端点 / 来源）。登记、去重、聚合与
-查询属于 `anthill.network.context`（P2-B2）；从 $\eta$ 或观测生成关系属于 P2-B3。
-"""
+"""Relationship types, endpoint rules, and topology material contracts."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Self
+from ipaddress import ip_address, ip_network
+from json import dumps
+from re import fullmatch
+from typing import Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import (
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import ObjectType
-from anthill.contracts.evidence import VersionAnchor
 
 type ObjectFingerprint = tuple[str, tuple[tuple[str, str], ...]]
 r"""对象引用的规范化指纹 $(\tau,\operatorname{sorted}(\iota))$。
@@ -128,8 +84,7 @@ class RelationOrigin(StrEnum):
     | `USER_REPORTED` | 用户 / 工单描述“A 与 B 相连” | 不证明链路当前 UP |
     | `LAB_DECLARED` | 实验拓扑声明存在这条连接 | 不证明链路当前 UP，也不证明配置一致 |
     | `OBSERVATION_DERIVED` | 由设备观测解析得到 | 受时间、解析器与覆盖范围限制 |
-    | `CHECKER_DERIVED` | 某个已注册 Checker 在特定模型与证据下判定 | 不证明该判定在此后仍成立 |
-    | `AGENT_PROPOSED` | Agent 依据上下文推测 | 不是可供 Checker 使用的网络事实 |
+    | `AGENT_PROPOSED` | Agent 依据上下文推测 | 需要材料支撑才能作为确定结构 |
 
     **为什么不用 `VERIFIED / UNVERIFIED`**
 
@@ -147,7 +102,6 @@ class RelationOrigin(StrEnum):
     USER_REPORTED = "USER_REPORTED"
     LAB_DECLARED = "LAB_DECLARED"
     OBSERVATION_DERIVED = "OBSERVATION_DERIVED"
-    CHECKER_DERIVED = "CHECKER_DERIVED"
     AGENT_PROPOSED = "AGENT_PROPOSED"
 
     @property
@@ -262,6 +216,12 @@ class RelationSpec:
     target_types: frozenset[ObjectType]
     caveat: str
 
+    def endpoint_signature(self) -> str:
+        source = "/".join(sorted(kind.value for kind in self.source_types))
+        target = "/".join(sorted(kind.value for kind in self.target_types))
+        arrow = "->" if self.directed else "<->"
+        return f"{source} {arrow} {target}"
+
 
 RELATION_SPECS: dict[NetworkRelationType, RelationSpec] = {
     NetworkRelationType.REPORTED_CONNECTIVITY: RelationSpec(
@@ -340,140 +300,277 @@ def relation_spec(relation_type: NetworkRelationType) -> RelationSpec:
     return RELATION_SPECS[relation_type]
 
 
-def object_fingerprint(ref: ObjectRef) -> ObjectFingerprint:
-    r"""对象引用的规范化指纹：$(\tau,\operatorname{sorted}(\iota))$。
-
-    只忠实反映记录里已有的身份键，**不**补齐缺失键：一个缺少 `vrid` 的
-    `VRRP_INSTANCE` 引用与一个补了 `vrid` 的引用得到不同指纹，因此不会被
-    悄悄合并成“唯一对象”。
-    """
-    return (ref.object_type.value, tuple(sorted(ref.identity.items())))
+def topology_domain_label(value: str) -> str:
+    """Normalize a bounded domain label; the public adapter resolves known aliases first."""
+    label = value.strip().lower().replace("-", "_")
+    if not fullmatch(r"[a-z][a-z0-9_]{0,63}", label) or label == "open":
+        raise ValueError("invalid topology domain label")
+    return label
 
 
-class NetworkRelation(StrictModel):
-    r"""一条有明确语义、来源与适用版本的关系记录 $r$。
+_SCOPE_AUTHORITY = {
+    "device", "reporter", "reported_device", "source_device", "target_device", "owner",
+}
+_TOPOLOGY_LABEL = r"[A-Za-z0-9_][A-Za-z0-9_.:/@-]{0,159}"
 
-    **形式化定义**
 
-    \[
-    r=(\mathrm{rid},c,\kappa,\tau,u,v,\omega,A,a),
-    \]
+def _topology_scope(scope: dict[str, str]) -> dict[str, str]:
+    normalized: dict[str, str] = {}
+    for key, value in scope.items():
+        name = topology_domain_label(key)
+        if name in normalized or name in _SCOPE_AUTHORITY or not fullmatch(_TOPOLOGY_LABEL, value):
+            raise ValueError("invalid or duplicate topology scope qualifier")
+        normalized[name] = value
+    return normalized
 
-    其中：
 
-    - $\mathrm{rid}$ 是**关系记录**身份（某个来源、某个版本下的这一次记录）；
-    - $c$ 是所属 Case；
-    - $\kappa$ 是关系类别（`kind`）；
-    - $\tau$ 是具体关系类型（`relation_type`）；
-    - $u,v$ 是两端对象引用（`source_object` / `target_object`）；
-    - $\omega$ 是来源（`origin`）；
-    - $A$ 是来源引用集合（`source_refs`），必须非空；
-    - $a$ 是版本锚点（`version_anchor`），可以为空——用户报告的关系通常没有 Epoch。
+class OpenTopologyObject(StrictModel):
+    """A real, device-anchored domain object not represented in ObjectType."""
 
-    **语义键与记录身份是两件事**
-
-    \[
-    \operatorname{key}(r)=
-    \begin{cases}
-    (\tau,\operatorname{fp}(u),\operatorname{fp}(v)), & \tau\ \text{有向},\\
-    (\tau,\min\{\operatorname{fp}(u),\operatorname{fp}(v)\},
-    \max\{\operatorname{fp}(u),\operatorname{fp}(v)\}), & \tau\ \text{无向}.
-    \end{cases}
-    \]
-
-    $\operatorname{key}$ 用于聚合显示，$\mathrm{rid}$ 用于保留各自的来源：
-    “用户说 A—B 相连”和“LLDP 观测到 A—B 相连”是同一个语义键下的两条记录，
-    不能因为去重而丢掉其中任何一条的 Provenance。
-
-    **不变量**
-
-    1. **类别与类型一致**：$\kappa=\operatorname{kind}(\tau)$；
-    2. **端点类型受类型约束**：$u.\tau\in\operatorname{src}(\tau)$、
-       $v.\tau\in\operatorname{tgt}(\tau)$（无向关系两端都需在两侧允许集合内）；
-    3. **端点必须不同**：$u\neq v$，自环在诊断上没有意义；
-    4. **来源可追溯**：$|A|\ge1$，元素非空且不重复；
-    5. **身份值非空**：端点身份中的任何值都不能是空白字符串。
-
-    **刻意没有的字段**
-
-    - 没有 `verified` / `confidence`：那是下游的判断，不是关系记录的一部分；
-    - 没有 `target_kind` 这类限定条件袋：`ROUTE_MAP_BOUND_TO_PEER` 需要区分
-      `IMPORT` / `EXPORT`，应通过端点身份（`ROUTING_POLICY.stage`）表达，
-      而不是往无约束的 `dict` 里塞参数；
-    - 没有 `epoch_consistent`：跨记录的时间一致性要靠视图比较锚点，
-      不是单条记录能声明的性质。
-
-    Attributes:
-        relation_id: 关系记录身份 $\mathrm{rid}$；同一语义可以有多条记录。
-        case_id: 所属 Case。
-        kind: 关系类别 $\kappa$；必须与 `relation_type` 的声明一致。
-        relation_type: 具体关系类型 $\tau$。
-        source_object: 起点对象引用 $u$（无向关系中只是记录时的一端）。
-        target_object: 终点对象引用 $v$（无向关系中只是记录时的一端）。
-        origin: 来源 $\omega$。
-        source_refs: 来源引用 $A$：报告、观测、Finding 或配置快照的身份。
-        version_anchor: 版本锚点 $a$；`None` 表示这条关系没有可信的版本信息，
-            不是“与所有版本兼容”。
-    """
-
-    relation_id: str = Field(min_length=1)
-    case_id: str = Field(min_length=1)
-    kind: NetworkRelationKind
-    relation_type: NetworkRelationType
-    source_object: ObjectRef
-    target_object: ObjectRef
-    origin: RelationOrigin
-    source_refs: tuple[str, ...] = Field(min_length=1)
-    version_anchor: VersionAnchor | None = None
+    object_type: Literal["OPEN"]
+    domain_type: str
+    identity: dict[str, str]
+    scope: dict[str, str] = Field(default_factory=dict, max_length=8)
 
     @model_validator(mode="after")
-    def endpoints_follow_spec(self) -> Self:
-        r"""类型、方向与端点必须与 `RELATION_SPECS` 一致（见类文档不变量 1–5）。"""
-        spec = RELATION_SPECS[self.relation_type]
-        if self.kind is not spec.kind:
-            raise ValueError(
-                f"{self.relation_type.value} is a {spec.kind.value} relation, "
-                f"not {self.kind.value}"
-            )
-        for role, endpoint, allowed in (
-            ("source", self.source_object, spec.source_types),
-            ("target", self.target_object, spec.target_types),
+    def normalize(self) -> Self:
+        label = topology_domain_label(self.domain_type)
+        if label.upper() in ObjectType.__members__:
+            raise ValueError("known object type requires its canonical identity")
+        if set(self.identity) != {"device", "local_id"}:
+            raise ValueError("open object requires device and local_id")
+        device = self.identity["device"].strip().upper()
+        local_id = self.identity["local_id"].strip()
+        if (
+            not fullmatch(_TOPOLOGY_LABEL, device) or not fullmatch(_TOPOLOGY_LABEL, local_id)
+            or device in {"UNRESOLVED", "UNKNOWN"} or device.startswith("UNRESOLVED_")
         ):
-            if endpoint.object_type not in allowed:
-                names = ", ".join(sorted(item.value for item in allowed))
-                raise ValueError(
-                    f"{self.relation_type.value} cannot use {endpoint.object_type.value} "
-                    f"as {role}; expected one of {names}"
-                )
-            if any(not value.strip() for value in endpoint.identity.values()):
-                raise ValueError(f"{role} object identity values must not be blank")
-        if object_fingerprint(self.source_object) == object_fingerprint(self.target_object):
-            raise ValueError("a network relation needs two distinct endpoints")
-        if any(not ref.strip() for ref in self.source_refs):
-            raise ValueError("source_refs must be non-blank")
-        if len(set(self.source_refs)) != len(self.source_refs):
-            raise ValueError("source_refs must be unique")
+            raise ValueError("open object requires a real device anchor and bounded local identity")
+        try:
+            ip_address(device)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("an address is not an open object's device identity")
+        object.__setattr__(self, "domain_type", label)
+        object.__setattr__(self, "identity", {"device": device, "local_id": local_id})
+        object.__setattr__(self, "scope", _topology_scope(self.scope))
+        return self
+
+
+type TopologyObjectRef = ObjectRef | OpenTopologyObject
+type TopologyRelationType = NetworkRelationType | Literal["OPEN"]
+
+
+class OpenTopologyRelation(StrictModel):
+    """An ordered domain association with no implied algorithmic meaning."""
+
+    label: str
+    scope: dict[str, str] = Field(default_factory=dict, max_length=8)
+
+    @model_validator(mode="after")
+    def normalize(self) -> Self:
+        label = topology_domain_label(self.label)
+        if label.upper() in NetworkRelationType.__members__:
+            raise ValueError("known relation type requires its canonical endpoint contract")
+        object.__setattr__(self, "label", label)
+        object.__setattr__(self, "scope", _topology_scope(self.scope))
         return self
 
     @property
-    def spec(self) -> RelationSpec:
-        """这条关系类型的方向与端点约束。"""
-        return RELATION_SPECS[self.relation_type]
+    def semantic_key(self) -> str:
+        return f"open:{self.label}:" + dumps(self.scope, sort_keys=True, separators=(",", ":"))
+
+
+def object_fingerprint(ref: TopologyObjectRef) -> ObjectFingerprint:
+    """Use exact canonical or open identity; never guess or fill missing keys."""
+    if isinstance(ref, OpenTopologyObject):
+        return ("open:" + ref.domain_type, tuple(sorted((
+            *ref.identity.items(), *((f"$scope.{key}", value) for key, value in ref.scope.items()),
+        ))))
+    return (ref.object_type.value, tuple(sorted(ref.identity.items())))
+
+
+class TopologyProducer(StrictModel):
+    """Stable reference to the actual private assertion record, not the model's narrative."""
+
+    actor: str = Field(min_length=1, max_length=200, pattern=r"^\S+$")
+    delegation_id: str = Field(min_length=1, max_length=200, pattern=r"^\S+$")
+    invocation: str = Field(min_length=1, max_length=240, pattern=r"^\S+$")
+    tool_call_id: str = Field(min_length=1, max_length=200, pattern=r"^\S+$")
+    index: int = Field(ge=0, le=3)
+
+
+class TopologyValidation(StrictModel):
+    """Bounded scope of a rule actually exercised by the Host."""
+
+    rule: str = Field(min_length=1, max_length=80, pattern=r"^[a-z][a-z0-9_:.-]*$")
+    fields: tuple[str, ...] = Field(min_length=1, max_length=12)
+    locators: tuple[str, ...] = Field(min_length=1, max_length=8)
+
+    @model_validator(mode="after")
+    def bounded_ranges(self) -> Self:
+        if len(set(self.fields)) != len(self.fields) or any(
+            not fullmatch(r"[a-z][a-z0-9_:.]{0,63}", field) for field in self.fields
+        ):
+            raise ValueError("invalid topology validation fields")
+        if len(set(self.locators)) != len(self.locators):
+            raise ValueError("duplicate validation locators")
+        for locator in self.locators:
+            match = fullmatch(
+                r"cli-topology-v1:obs:[^:\s]+:[a-f0-9]{64}:(\d{1,8}):(\d{1,8})", locator,
+            )
+            if match is None or int(match[1]) >= int(match[2]):
+                raise ValueError("topology validation requires exact source ranges")
+        return self
+
+
+class TopologySource(StrictModel):
+    """Actual origin/material plus independent optional Host validation."""
+
+    origin: RelationOrigin
+    refs: tuple[str, ...] = Field(min_length=1)
+    producer: TopologyProducer | None = None
+    validation: TopologyValidation | None = None
+
+    @model_validator(mode="after")
+    def distinct_refs(self) -> Self:
+        if len(set(self.refs)) != len(self.refs) or any(not ref.strip() for ref in self.refs):
+            raise ValueError("topology source references must be unique and non-blank")
+        if self.producer is not None and self.origin is not RelationOrigin.AGENT_PROPOSED:
+            raise ValueError("assertion producer must preserve Agent origin")
+        if self.validation is not None and self.producer is None:
+            raise ValueError("scoped validation requires an actual assertion producer")
+        return self
+
+    @model_serializer(mode="wrap")
+    def omit_absent_details(self, serialize: SerializerFunctionWrapHandler) -> dict[str, object]:
+        result = serialize(self)
+        if self.producer is None:
+            result.pop("producer", None)
+        if self.validation is None:
+            result.pop("validation", None)
+        return result
+
+
+ROUTE_HINT_PREFIX = "route_hints:"
+
+
+class RouteHintValue(StrictModel):
+    """The normalized meaning of one observed route, independent of its sources."""
+
+    prefix: str = Field(min_length=1, max_length=64)
+    routing_context: str = Field(min_length=1, max_length=160)
+    next_hop: str | None = Field(default=None, max_length=160)
+    out_interface: str | None = Field(default=None, max_length=80)
+
+    @model_validator(mode="after")
+    def normalize(self) -> Self:
+        if self.next_hop is None and self.out_interface is None:
+            raise ValueError("route hint must report a next hop or interface")
+        if not fullmatch(_TOPOLOGY_LABEL, self.routing_context) or (
+            self.out_interface is not None and not fullmatch(_TOPOLOGY_LABEL, self.out_interface)
+        ):
+            raise ValueError("invalid route context or interface")
+        prefix = ip_network(self.prefix, strict=False)
+        object.__setattr__(self, "prefix", str(prefix))
+        if self.next_hop is not None:
+            address = ip_address(self.next_hop)
+            if address.version != prefix.version:
+                raise ValueError("route prefix and next hop address families differ")
+            object.__setattr__(self, "next_hop", str(address))
+        return self
+
+
+class RouteHintItem(StrictModel):
+    """One row and the independent, alternative supports of that row."""
+
+    value: RouteHintValue
+    sources: tuple[TopologySource, ...] = Field(min_length=1)
+
+
+class TopologyNode(StrictModel):
+    id: str
+    object: TopologyObjectRef
+    attributes: dict[str, JsonValue] = Field(default_factory=dict)
+    sources: tuple[TopologySource, ...] = Field(min_length=1)
+    attribute_sources: dict[str, tuple[TopologySource, ...]] = Field(default_factory=dict)
+
+
+class TopologyEdge(StrictModel):
+    id: str
+    source: str
+    target: str
+    relation_type: TopologyRelationType
+    open_semantics: OpenTopologyRelation | None = None
+    attributes: dict[str, JsonValue] = Field(default_factory=dict)
+    sources: tuple[TopologySource, ...] = Field(min_length=1)
+    attribute_sources: dict[str, tuple[TopologySource, ...]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def tagged_semantics(self) -> Self:
+        if (self.relation_type == "OPEN") != (self.open_semantics is not None):
+            raise ValueError("only OPEN relationships require an open semantics descriptor")
+        return self
+
+    @model_serializer(mode="wrap")
+    def omit_absent_details(self, serialize: SerializerFunctionWrapHandler) -> dict[str, object]:
+        result = serialize(self)
+        if self.open_semantics is None:
+            result.pop("open_semantics", None)
+        return result
 
     @property
     def directed(self) -> bool:
-        r"""$\tau$ 是否区分方向；无向关系的两端可对称查询。"""
-        return self.spec.directed
+        return self.relation_type == "OPEN" or RELATION_SPECS[self.relation_type].directed
 
     @property
-    def semantic_key(self) -> RelationSemanticKey:
-        r"""聚合用的语义键 $\operatorname{key}(r)$；不参与记录身份。"""
-        left = object_fingerprint(self.source_object)
-        right = object_fingerprint(self.target_object)
-        if self.directed:
-            return (self.relation_type.value, left, right)
-        first, second = sorted((left, right))
-        return (self.relation_type.value, first, second)
+    def semantic_relation(self) -> str:
+        if self.open_semantics is not None:
+            return self.open_semantics.semantic_key
+        assert isinstance(self.relation_type, NetworkRelationType)
+        return self.relation_type.value
+
+    @property
+    def relation_label(self) -> str:
+        if self.open_semantics is not None:
+            return f"open:{self.open_semantics.label}"
+        assert isinstance(self.relation_type, NetworkRelationType)
+        return self.relation_type.value
+
+
+def require_relation_endpoints(
+    relation_type: NetworkRelationType, source: ObjectRef, target: ObjectRef,
+) -> None:
+    spec = RELATION_SPECS[relation_type]
+    if source.object_type not in spec.source_types or target.object_type not in spec.target_types:
+        raise ValueError(f"{relation_type.value} requires {spec.endpoint_signature()}")
+    if "reported_device" in source.identity or (
+        "reported_device" in target.identity and (
+            relation_type is not NetworkRelationType.NEIGHBOR_REPORTED
+            or target.identity.get("reporter") != source.identity.get("device")
+        )
+    ):
+        raise ValueError("a report-local endpoint requires its reporting interface")
+    if object_fingerprint(source) == object_fingerprint(target):
+        raise ValueError("a topology edge requires distinct endpoints")
+    if any(not value.strip() for obj in (source, target) for value in obj.identity.values()):
+        raise ValueError("topology endpoint identities must be non-blank")
+
+
+class RelationInput(StrictModel):
+    """A deterministic producer's update before the Host assigns graph identities."""
+
+    case_id: str
+    relation_type: NetworkRelationType
+    source_object: ObjectRef
+    target_object: ObjectRef
+    material: TopologySource
+
+    @model_validator(mode="after")
+    def valid_endpoints(self) -> Self:
+        require_relation_endpoints(self.relation_type, self.source_object, self.target_object)
+        return self
 
 
 class PremiseStatus(StrEnum):
@@ -489,4 +586,3 @@ class RelationPremise(StrictModel):
     observation_refs: tuple[str, ...] = ()
     relation_refs: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
-    finding_refs: tuple[str, ...] = ()

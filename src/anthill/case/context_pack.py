@@ -1,73 +1,56 @@
-"""从已提交的 Case 材料构造 General Diagnosis 所需的上下文与发现反馈。"""
+"""从已提交的 Case 材料构造 General Diagnosis 所需的上下文。"""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
 from typing import Literal, Protocol
 
 from pydantic import JsonValue
 
 from anthill.case.budget import BudgetLedger
-from anthill.case.discovery import (
-    DiscoveryExecution,
-    DiscoveryIncrement,
-    DiscoveryPass,
-    DiscoverySkip,
-)
-from anthill.case.discovery_progress import DiscoveryProgress
 from anthill.case.intent import derive_network_intents
-from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.claims import AtomicClaim, ObjectRef
-from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatus
+from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import (
     CapabilitySummary,
     ContextEpochs,
     ContextPack,
     ContextPackFocus,
-    DiscoveryFeedback,
     EpochMatch,
     EvidenceLineage,
     EvidenceSourceGroup,
     EvidenceSummary,
-    FindingSummary,
-    HypothesisLineage,
     KnowledgeSlice,
     ObservationSummary,
     PackCapabilityTransparency,
-    PackContextNeeds,
-    PackForensicLead,
-    PackGap,
-    PackNetworkContext,
-    PackProtocolKnowledge,
+    PackTopology,
     PackScope,
     PackTaskConstraints,
     ReadFeedback,
-    RelationSummary,
     SkillCatalogEntry,
     SkillLoadFeedback,
 )
-from anthill.contracts.enums import ObservationStatus, TruthValue
+from anthill.contracts.enums import EvidenceOrigin
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.relations import RELATION_SPECS, NetworkRelationType, RelationOrigin
-from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.scoping import CandidateDisposition, PremiseStatus, RelationApplicability
-from anthill.evidence.ledger import source_observation_ids
-from anthill.knowledge import knowledge_for_domains
-from anthill.network.capabilities import CapabilityRegistry, ReadCapability, capability_parameters
-from anthill.network.context import NetworkContextView
-from anthill.network.relation_projection import (
-    ProjectedGroup,
-    RelationProjection,
-    project_relations,
-    summarize_group,
+from anthill.contracts.relations import (
+    RELATION_SPECS, OpenTopologyObject, RelationOrigin, TopologyObjectRef, object_fingerprint,
 )
+from anthill.contracts.scopes import InvestigationScope
+from anthill.contracts.scoping import PremiseStatus, RelationApplicability, TopologySupport
+from anthill.evidence.ledger import source_observation_ids
+from anthill.network.capabilities import CapabilityRegistry, ReadCapability, capability_parameters
+from anthill.network.context import TopologyPool
+from anthill.network.topology_query import (
+    EdgeQuery,
+    TopologySelection,
+    select_topology,
+    edge_detail,
+)
+from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 # P0-2 按需明细的条目上限：比默认 `limit` 更宽，但仍是有界投影，绝不整块塞进 Pack。
 EVIDENCE_DETAIL_LIMIT = 200
@@ -79,94 +62,56 @@ class ContextPackEvidence(Protocol):
     def get(self, evidence_id: str) -> EvidenceRecord | None: ...
 
 
-@dataclass(frozen=True, slots=True)
-class RecoveredDiscoveryFeedback:
-    """Projection inputs available even when the discovery round did not finish."""
-
-    case_id: str
-    round_number: int
-    progress: DiscoveryProgress
-    executions: tuple[DiscoveryExecution, ...]
-    increments: tuple[DiscoveryIncrement, ...]
-    skips: tuple[DiscoverySkip, ...]
-    deferred: tuple[str, ...]
-    resolved_need_ids: tuple[str, ...]
-
-    @property
-    def reads(self) -> int:
-        return len(self.executions)
-
-
 def build_context_pack(
     *,
     case: CaseRecord,
     scope: InvestigationScope,
-    context: CaseContext,
-    network_view: NetworkContextView,
+    network_view: TopologyPool,
     ledger: ContextPackEvidence,
     capabilities: CapabilityRegistry,
     budget: BudgetLedger,
-    budget_stage: Literal["DISCOVERY", "VERIFICATION"],
+    budget_stage: Literal["INITIALIZATION", "VERIFICATION"],
     epochs: ContextEpochs | None = None,
     focus: ContextPackFocus | None = None,
-    discovery: DiscoveryPass | RecoveredDiscoveryFeedback | None = None,
-    findings: Sequence[tuple[AtomicClaim, VerificationFinding]] = (),
-    hypotheses: Mapping[str, Sequence[str]] | None = None,
     read_feedback: ReadFeedback | None = None,
     observations: Sequence[ObservationRecord] = (),
-    relation_projection: RelationProjection | None = None,
+    relation_projection: TopologySelection | None = None,
     skill_catalog: tuple[SkillCatalogEntry, ...] = (),
     omitted_skills: int = 0,
     knowledge_slices: tuple[KnowledgeSlice, ...] = (),
     omitted_knowledge_slices: int = 0,
     skill_feedback: SkillLoadFeedback | None = None,
     retained_spans: Sequence[EvidenceSpan] = (),
+    scoped_operations: frozenset[str] | None = None,
+    include_current_cli_facts: bool = False,
+    permitted_context_material: Callable[[str], bool] | None = None,
 ) -> ContextPack:
     """只读投影同一个 Case 的已提交状态，并用对象线索和条目上限控制材料范围。
 
-    默认沿用活动范围和报告对象线索。调用方可指定需求身份或确切对象线索来提取
+    默认沿用活动范围和报告对象线索。调用方可指定确切对象线索来提取
     更窄的视图。已有版本、来源和覆盖声明原样保留；Epoch 匹配只用于提示时效。
-    可见 Finding 携带裁决时的逐证据原因，投影不会为历史记录重新生成原因。
+
 
     **协议无关**：证据事实里哪些字段可见、列表怎么裁剪、哪些标识可用于相关性
     匹配，全部由产出该事实的能力（`ReadCapability.summarize_fact`）决定。
     本模块只按 `EvidenceRecord.capability` 分派，新增协议不需要改这里；
     找不到能力时退化为不依赖协议的安全摘要。
     """
-    if not scope.case_id == context.case_id == network_view.case_id == case.case_id:
+    if not scope.case_id == network_view.case_id == case.case_id:
         raise ContractViolation("CASE_MISMATCH: context pack inputs belong to different cases")
     if scope.task_contract_revision != case.task.revision:
         raise ContractViolation("TASK_REVISION_MISMATCH: context pack scope has a different task")
     if read_feedback is not None and read_feedback.request.case_id != case.case_id:
         raise ContractViolation("READ_FEEDBACK_CASE_MISMATCH")
-    if discovery is not None and discovery.case_id != case.case_id:
-        raise ContractViolation("DISCOVERY_SNAPSHOT_MISMATCH: feedback belongs to another Case")
-    if isinstance(discovery, DiscoveryPass) and (
-        discovery.context != context
-        or discovery.network_view != network_view
-        or (discovery.scope is not None and discovery.scope != scope)
-    ):
-        raise ContractViolation("DISCOVERY_SNAPSHOT_MISMATCH: feedback needs its committed state")
-
     target = epochs or ContextEpochs()
     selection = focus or ContextPackFocus()
     limit = selection.max_items
-    selected_needs, hints = _select_needs(case, scope, context, selection, discovery)
-    needs = selected_needs[:limit]
-    context_needs = PackContextNeeds(
-        revision=context.revision,
-        open=tuple(
-            need
-            for need in needs
-            if need.status
-            in (
-                ContextNeedStatus.PENDING,
-                ContextNeedStatus.ACTIVE,
-            )
-        ),
-        resolved=tuple(need for need in needs if need.status is ContextNeedStatus.RESOLVED),
-        blocked=tuple(need for need in needs if need.status is ContextNeedStatus.BLOCKED),
-        omitted=len(selected_needs) - len(needs),
+    symptom_hints = _normalized(tuple(
+        hint for symptom in case.task.goal.symptoms for hint in symptom.object_hints
+    ))
+    hints = (
+        _normalized(selection.object_hints) if selection.object_hints
+        else _normalized(tuple(scope.observation_targets)) | symptom_hints
     )
 
     active = {record.evidence_id: record for record in ledger.active_for_case(case.case_id)}
@@ -178,97 +123,98 @@ def build_context_pack(
         raise ContractViolation(
             "UNKNOWN_EVIDENCE_DETAIL: " + ", ".join(sorted(unknown_detail))
         )
-    new_relations = set(() if discovery is None else discovery.progress.new_relation_refs)
-    requested_relations = set(selection.relation_refs)
+    requested_relations = set(selection.topology_refs)
     recent_read_refs = set(read_feedback.evidence_refs) if read_feedback else set()
-    projection = relation_projection or project_relations(
-        view=network_view, results=(), spans=(),
+    projection = relation_projection or select_topology(
+        topology=network_view,
         observations=observations, ledger=ledger, capabilities=capabilities, epochs=target,
-        findings=findings, invalidations=getattr(ledger, "invalidations", None),
+        invalidations=getattr(ledger, "invalidations", None),
     )
+    specific_topology_hints = (hints | symptom_hints) - _normalized(tuple(case.task.readable_devices))
     selected_groups = _select_relation_groups(
-        projection, hints, requested_relations, recent_read_refs, new_relations,
+        projection, hints, requested_relations, recent_read_refs, specific_topology_hints,
     )
-    visible_groups = selected_groups[:limit]
-    relation_summaries: list[RelationSummary] = []
-    for group in visible_groups:
-        if group.summary.conflicting_relation_refs:
-            continue
-        records = sorted(group.rows, key=lambda row: (
-            row.source.record_ref not in requested_relations,
-            row.source.applicability is not RelationApplicability.CURRENT,
-            not recent_read_refs.intersection(row.source.evidence_refs),
-            row.source.record_ref not in new_relations,
-        ))
-        visible = [
-            row for row in records if row.record is not None and (
-                row.source.applicability is RelationApplicability.CURRENT
-                or row.source.record_ref in requested_relations
-                or row.source.origin in (RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED)
-            )
-        ]
-        for row in visible[:1]:
-            relation = row.record
-            assert relation is not None
-            if relation.relation_type.value != row.key[0]:
-                relation = relation.model_copy(update={
-                    "relation_type": NetworkRelationType(row.key[0]),
-                    "target_object": row.right,
-                })
-            applicability = row.source.applicability
-            relation_summaries.append(RelationSummary(
-                relation=relation, epoch_match=_epoch_match(relation.version_anchor, target),
-                applicability=applicability,
-            ))
-    relations = relation_summaries
+    observation_by_ref = {row.observation_id: row for row in observations}
 
-    finding_summaries: list[FindingSummary] = []
-    for claim, finding in findings:
-        if stable_claim_id(case.case_id, claim) != finding.claim_id:
-            raise ContractViolation(
-                "FINDING_CLAIM_MISMATCH: finding is unrelated to this Case claim"
-            )
-        if hints & _normalized((*claim.subject.identity.values(), claim.scope.device)):
-            finding_summaries.append(
-                FindingSummary(
-                    claim=claim,
-                    finding=finding,
-                    epoch_match=_epoch_match(finding.evaluation, target),
-                    unavailable_evidence_refs=tuple(
-                        ref for ref in finding.evidence_refs if ref not in active
-                    ),
-                )
-            )
-    finding_summaries.sort(
-        key=lambda item: (
-            item.epoch_match is not EpochMatch.MATCH,
-            bool(item.unavailable_evidence_refs),
-            item.finding.assertion_truth is TruthValue.UNKNOWN,
+    def source_order(source: TopologySupport) -> tuple:
+        return (
+            source.origin.value,
+            tuple(sorted(_observation_key(observation_by_ref[ref])
+                         for ref in source.observation_refs if ref in observation_by_ref)),
+            source.declared_source_refs,
+            source.reasons,
         )
-    )
-    visible_findings = finding_summaries[:limit]
 
-    source_refs = (
-        {ref for item in relations for ref in item.relation.source_refs}
-        | {ref for need in needs for ref in (*need.source_refs, *need.resolution_refs)}
-        | {
-            ref
-            for item in visible_findings
-            for ref in (
-                *item.finding.evidence_refs,
-                *item.finding.excluded_evidence_refs,
-            )
-        }
+    visible_groups = selected_groups[:limit]
+    relations = tuple(
+        edge_detail(
+            sorted(
+                (row for row in group.rows if row.source.applicability is RelationApplicability.CURRENT),
+                key=lambda row: source_order(row.source),
+            ),
+            tuple(sorted(group.summary.conflicting_relation_refs, key=network_view.semantic_key)),
+            group.summary.compositions,
+        )
+        for group in visible_groups
     )
-    new_evidence = set(() if discovery is None else discovery.progress.new_evidence_refs)
+    nodes = sorted(
+        projection.nodes,
+        key=lambda row: (
+            row.id not in requested_relations,
+            not bool(specific_topology_hints & _selection_tokens(row.object)),
+            not bool(hints & _selection_tokens(row.object)),
+            object_fingerprint(row.object),
+        ),
+    )
+    source_refs = {ref for item in relations for source in item.sources for ref in source.evidence_refs}
     read_refs = set(read_feedback.evidence_refs) & active.keys() if read_feedback else set()
+    # A graph citation is metadata. Deliver bounded, complete fact rows separately
+    # when they support already-visible Scoping knowledge.
+    shown_sources = set(source_refs)
+    for node in nodes[:limit]:
+        shown_sources.update(
+            ref for key in node.attributes for source in node.attribute_sources.get(key, ())
+            if source.origin is RelationOrigin.OBSERVATION_DERIVED for ref in source.refs
+        )
+    # General diagnosis may see current byte-verified interface table facts from
+    # this read or the shown topology. A receipt or catalog ID alone stays non-citable.
+    candidate_cli_facts = shown_sources | recent_read_refs if include_current_cli_facts else shown_sources
+    scoped_facts = {
+        ref for ref in candidate_cli_facts
+        if (scoped_operations is not None or include_current_cli_facts)
+        and (record := active.get(ref)) is not None and record.fact.get("kind") == VRP_TOPOLOGY_FACT
+        and permitted_context_material is not None and permitted_context_material(ref)
+        and _epoch_match(record.version, target) is EpochMatch.MATCH
+    }
+    def evidence_key(record: EvidenceRecord) -> tuple:
+        source = observation_by_ref.get(record.observation_id)
+        # Raw fact metadata embeds capture identities. Its source gives the stable command and bytes.
+        return (
+            record.capability or "",
+            record.subject_key if record.fact.get("kind") not in {"raw_cli", VRP_TOPOLOGY_FACT} else "",
+            record.origin.value,
+            _observation_key(source) if source else (),
+            json.dumps(record.fact, sort_keys=True, ensure_ascii=False)
+            if record.fact.get("kind") != "raw_cli" else "",
+            record.version.observed_at.isoformat() if record.version.observed_at else "",
+        )
+
+    def fact_rank(ref: str) -> tuple:
+        row = active[ref]
+        obj = ObjectRef.model_validate(row.fact["object"])
+        specific = bool(specific_topology_hints & _selection_tokens(obj))
+        return (not specific, obj.object_type != "INTERFACE", row.origin is not EvidenceOrigin.EXPLICIT_CONFIG,
+                -len(row.fact.get("attributes", {})), object_fingerprint(obj), evidence_key(row))
+
+    priority_facts = {ref: index for index, ref in enumerate(sorted(scoped_facts, key=fact_rank)[:max(1, limit // 2)])}
+    source_refs.update(scoped_facts)
     # Give the new read a bounded window in the same evidence projection. Within
     # that window prefer subject matches and the capability's related fact tokens.
     relevant_read_refs = {
         ref for ref in read_refs if _evidence_matches(active[ref], hints, capabilities)
     }
     recent_detail = set(sorted(
-        read_refs, key=lambda ref: (ref not in relevant_read_refs, active[ref].subject_key),
+        read_refs, key=lambda ref: (ref not in relevant_read_refs, evidence_key(active[ref])),
     )[:max(1, limit // 2)])
     detail_ids.update(recent_detail)
     evidence = _select_evidence(
@@ -276,20 +222,25 @@ def build_context_pack(
     )
     evidence.sort(
         key=lambda record: (
+            priority_facts.get(record.evidence_id, limit),
             record.evidence_id not in recent_detail,
             record.evidence_id not in detail_ids,
             record.evidence_id not in relevant_read_refs,
             record.evidence_id not in source_refs,
             record.evidence_id not in read_refs,
-            record.evidence_id not in new_evidence,
             record.evidence_id not in active,
             _epoch_match(record.version, target) is not EpochMatch.MATCH,
+            not _evidence_matches(record, hints, capabilities),
+            -(observation_by_ref[record.observation_id].collected_at.timestamp()
+              if record.observation_id in observation_by_ref and observation_by_ref[record.observation_id].collected_at
+              else 0),
+            evidence_key(record),
         )
     )
     # P2-1 谱系去重：对**当前 Case 的全部活跃证据**（而非被 limit 裁切的可见子集）
     # 计算 Lineage。同源派生多条证据必须按源去重计权（INV-10），但不得因此删除
     # 任何语义不同的事实；不同源观测也不等于统计独立（见 `EvidenceLineage`）。
-    lineage = _evidence_lineage(tuple(active.values()))
+    lineage = _evidence_lineage(tuple(active.values())) if scoped_operations is None else EvidenceLineage()
     shared_source_counts = _shared_source_counts(tuple(active.values()))
     visible_evidence = tuple(
         _summarize_evidence(
@@ -300,7 +251,8 @@ def build_context_pack(
             hints=hints,
             limit=limit,
             shared_source_count=shared_source_counts.get(record.observation_id, 1),
-            detail_requested=record.evidence_id in detail_ids,
+            extended_fact=record.evidence_id in detail_ids,
+            include_scoping_fact=record.evidence_id in scoped_facts,
         )
         for record in evidence[: selection.evidence_max_items or limit]
     )
@@ -316,11 +268,13 @@ def build_context_pack(
     allowed_operations = (
         task.allowed_operations & capabilities.operations
     ) - task.denied_operations
+    if scoped_operations is not None:
+        allowed_operations &= scoped_operations
     # P0-3 能力透明：模型可表达 / 适配器可读 / 策略允许 / 案例已观察到 四面对齐。
     # 模型能表达 VRRP 关系 ≠ 适配器能采集 VRRP（注册表无该操作）；被拒绝或未注册
     # 的操作在读取授权层以 PermissionDenied / UnsupportedCapability 显式拒绝，
     # 不会回落成本例观测里的“空”。
-    capability_transparency = PackCapabilityTransparency(
+    capability_transparency = PackCapabilityTransparency() if scoped_operations is not None else PackCapabilityTransparency(
         model_expressible_relation_types=tuple(
             relation_type.value for relation_type in sorted(RELATION_SPECS, key=lambda t: t.value)
         ),
@@ -329,8 +283,8 @@ def build_context_pack(
         observed_relation_types=tuple(
             sorted(
                 {
-                    row.key[0] for group in projection.groups for row in group.rows
-                    if row.record is not None
+                    group.summary.relation_label for group in projection.edges for row in group.rows
+                    if row.source.origin is RelationOrigin.OBSERVATION_DERIVED
                 }
             )
         ),
@@ -338,33 +292,21 @@ def build_context_pack(
             sorted({record.capability for record in active.values() if record.capability})
         ),
     )
-    feedback = (
-        None
-        if discovery is None
-        else _discovery_feedback(
-            discovery,
-            needs,
-            relations,
-            visible_evidence,
-        )
-    )
-    # Phase 2 假设级谱系：把「假设 → Finding（E-C-H 中的 C-H 桥）→ 支撑证据 →
-    # 源观测」按 `source_observation_ids` 反同源聚合成每一条假设的谱系去重投影，
-    # 并随整包交给 L4。没有给出假设时不产出任何条目（默认空元组）。
-    hypothesis_lineage = (
-        aggregate_hypothesis_lineage(hypotheses, finding_summaries, tuple(active.values()))
-        if hypotheses
-        else ()
-    )
-    committed_observations = observations or (
-        discovery.observations if isinstance(discovery, DiscoveryPass) else ()
-    )
     visible_observations = tuple(
         row
-        for row in reversed(committed_observations)
+        for row in observations
         if row.case_id == case.case_id and task.can_read(row.device)
         and row.operation in task.allowed_operations - task.denied_operations
     )
+    focused_observations = set(selection.observation_refs)
+    if read_feedback is not None:
+        focused_observations.add(read_feedback.observation_id)
+    ordered_observations = sorted(visible_observations, key=lambda row: (
+        row.observation_id not in focused_observations,
+        not bool(_normalized((row.device,)) & hints),
+        -(row.collected_at.timestamp() if row.collected_at else 0),
+        _observation_key(row),
+    ))
     summaries = tuple(
         ObservationSummary(
             observation_id=row.observation_id,
@@ -372,6 +314,7 @@ def build_context_pack(
             operation=row.operation,
             status=row.status,
             collected_at=row.collected_at,
+            command=_observed_command(row),
             error_code=row.error_code,
             raw_archive_status=row.raw_archive_status,
             raw_archive_error=row.raw_archive_error,
@@ -384,7 +327,8 @@ def build_context_pack(
                 state_epoch=row.payload.get("state_epoch"),
             ),
         )
-        for row in visible_observations[:limit]
+        for index, row in enumerate(ordered_observations)
+        if index < limit or row.observation_id in focused_observations
     )
     deduped_spans: list[EvidenceSpan] = []
     seen_span_ids: set[str] = set()
@@ -416,38 +360,21 @@ def build_context_pack(
             fault_search_targets=tuple(sorted(scope.fault_search_targets)),
             frontier_targets=tuple(sorted(scope.frontier_targets)),
             protocol_domains=tuple(sorted(scope.protocol_domains)),
-            candidate_domains=scope.candidate_domains[:limit],
-            omitted_candidate_domains=max(0, len(scope.candidate_domains) - limit),
         ),
-        protocol_knowledge=_protocol_knowledge(scope.protocol_domains),
         target_epochs=target,
-        network_context=PackNetworkContext(
-            revision=network_view.revision,
-            relevant_relations=tuple(relations),
-            omitted=len(selected_groups) - len(visible_groups),
-            relation_groups=tuple(
-                summarize_group(
-                    group.rows, group.summary.conflicting_relation_refs, group.summary.compositions,
-                    requested=requested_relations,
-                ) for group in visible_groups
-            ),
-            omitted_groups=len(projection.groups) - len(visible_groups),
-            omitted_relevant_conflict_groups=sum(
-                _has_relation_conflict(group) for group in selected_groups[limit:]
-            ),
+        topology=PackTopology(
+            nodes=tuple(nodes[:limit]),
+            edges=relations,
+            omitted_nodes=max(0, len(nodes) - limit),
+            omitted_edges=max(0, len(selected_groups) - limit),
         ),
-        context_needs=context_needs,
-        network_intents=derive_network_intents(task),
+        network_intents=derive_network_intents(task) if scoped_operations is None else (),
         evidence_summary=visible_evidence,
         evidence_lineage=lineage,
-        hypothesis_lineage=hypothesis_lineage,
         omitted_evidence=len(evidence) - len(visible_evidence),
-        finding_summary=tuple(visible_findings),
-        omitted_findings=len(finding_summaries) - len(visible_findings),
         available_capabilities=tuple(
             CapabilitySummary(
                 operation=capability.operation,
-                discovery_intents=tuple(sorted(capability.discovery_intents)),
                 required_parameters=capability.required_parameters,
                 parameters=capability_parameters(capability),
             )
@@ -457,11 +384,10 @@ def build_context_pack(
         budget_stage=budget_stage,
         remaining_budget={
             resource: budget.available(resource) for resource in sorted(budget.limits)
-        },
-        discovery_feedback=feedback,
+        } if scoped_operations is None else {},
         read_feedback=read_feedback,
         observation_summary=summaries,
-        omitted_observations=max(0, len(visible_observations) - limit),
+        omitted_observations=len(visible_observations) - len(summaries),
         skill_catalog=skill_catalog,
         omitted_skills=omitted_skills,
         knowledge_slices=knowledge_slices,
@@ -473,61 +399,11 @@ def build_context_pack(
     return pack.model_copy(deep=True)
 
 
-def _protocol_knowledge(
-    protocol_domains: frozenset[str],
-) -> tuple[PackProtocolKnowledge, ...]:
-    r"""把范围已确立协议域投影成面向辅助 Agent 的结构化知识。
-
-    只投影已登记条目；未登记协议域在这里表现为“没有知识条目”，显式而不是伪造。
-    """
-    items: list[PackProtocolKnowledge] = []
-    for entry in knowledge_for_domains(protocol_domains):
-        items.append(
-            PackProtocolKnowledge(
-                domain=entry.domain,
-                name=entry.name,
-                version=entry.version,
-                description=entry.description,
-                object_types=tuple(
-                    sorted(object_type.value for object_type in entry.object_types)
-                ),
-                operations=tuple(sorted(entry.operations)),
-                relation_types=tuple(
-                    sorted(relation_type.value for relation_type in entry.relation_types)
-                ),
-                candidate_domains=tuple(
-                    (domain.value, rationale)
-                    for domain, rationale in entry.candidate_domains
-                ),
-                forensic_leads=tuple(
-                    PackForensicLead(
-                        question=lead.question,
-                        object_types=tuple(
-                            sorted(object_type.value for object_type in lead.object_types)
-                        ),
-                        relation_types=tuple(
-                            sorted(
-                                relation_type.value
-                                for relation_type in lead.relation_types
-                            )
-                        ),
-                        rationale=lead.rationale,
-                    )
-                    for lead in entry.forensics
-                ),
-                source=entry.source,
-            )
-        )
-    return tuple(items)
-
-
-def _has_relation_conflict(group: ProjectedGroup) -> bool:
+def _has_relation_conflict(group: EdgeQuery) -> bool:
     return (
         bool(group.summary.conflicting_relation_refs)
         or any(
-            row.source.disposition in (
-                CandidateDisposition.CONTRADICTED, CandidateDisposition.DISPUTED,
-            ) or "IDENTITY_CONFLICT" in row.source.reasons
+            "IDENTITY_CONFLICT" in row.source.reasons
             for row in group.rows
         )
         or any(
@@ -539,23 +415,28 @@ def _has_relation_conflict(group: ProjectedGroup) -> bool:
     )
 
 
-def _selection_tokens(endpoint: ObjectRef) -> set[str]:
-    return _normalized(tuple(
+def _selection_tokens(endpoint: TopologyObjectRef) -> set[str]:
+    tokens = tuple(
         value for key, value in endpoint.identity.items()
         if key not in {"observation", "vrf", "afi_safi", "stage"}
-    ))
+    )
+    if isinstance(endpoint, OpenTopologyObject):
+        tokens += (endpoint.domain_type, *endpoint.scope.values())
+    return _normalized(tokens)
 
 
 def _select_relation_groups(
-    projection: RelationProjection, hints: set[str], requested: set[str],
-    recent: set[str], new: set[str],
-) -> list[ProjectedGroup]:
+    projection: TopologySelection, hints: set[str], requested: set[str],
+    recent: set[str], specific_hints: set[str],
+) -> list[EdgeQuery]:
     direct, nearby = [], []
     neighborhood = set()
     directly_matched = set()
-    for group in projection.groups:
+    for group in projection.edges:
+        if not any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows):
+            continue
         endpoints = set(group.rows[0].key[1:])
-        explicit = any(row.source.record_ref in requested for row in group.rows)
+        explicit = any(row.source.edge_ref in requested for row in group.rows)
         just_read = any(recent.intersection(row.source.evidence_refs) for row in group.rows)
         summary = group.summary
         related = bool(hints & (
@@ -565,7 +446,7 @@ def _select_relation_groups(
             row.source.applicability is RelationApplicability.CURRENT for row in group.rows
         )
         leads = any(
-            row.source.candidate is not None or row.source.origin in (
+            row.source.origin in (
                 RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED,
             ) for row in group.rows
         )
@@ -573,7 +454,9 @@ def _select_relation_groups(
             direct.append(group)
             directly_matched.add(group.rows[0].key)
             neighborhood.update(endpoints)
-    for group in projection.groups:
+    for group in projection.edges:
+        if not any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows):
+            continue
         if (
             group.rows[0].key not in directly_matched
             and neighborhood.intersection(group.rows[0].key[1:])
@@ -581,65 +464,37 @@ def _select_relation_groups(
         ):
             nearby.append(group)
     return sorted([*direct, *nearby], key=lambda group: (
-        not any(row.source.record_ref in requested for row in group.rows),
+        not any(row.source.edge_ref in requested for row in group.rows),
         not _has_relation_conflict(group),
         not any(composition.unmet_premises for composition in group.summary.compositions),
-        not any(row.source.record_ref in new for row in group.rows),
+        not bool(specific_hints & (
+            _selection_tokens(group.summary.source_object) | _selection_tokens(group.summary.target_object)
+        )),
         not any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows),
         not any(recent.intersection(row.source.evidence_refs) for row in group.rows),
+        group.rows[0].key,
+        tuple(sorted(map(object_fingerprint, (
+            group.rows[0].original_source, group.rows[0].original_target,
+        )))),
     ))
 
 
-def _select_needs(
-    case: CaseRecord,
-    scope: InvestigationScope,
-    context: CaseContext,
-    focus: ContextPackFocus,
-    discovery: DiscoveryPass | RecoveredDiscoveryFeedback | None,
-) -> tuple[list[ContextNeed], set[str]]:
-    current = [need for need in context.needs if need.status is not ContextNeedStatus.SUPERSEDED]
-    explicit = set(focus.need_ids)
-    unknown = explicit - {need.need_id for need in current}
-    if unknown:
-        raise ContractViolation("UNKNOWN_CONTEXT_NEED: " + ", ".join(sorted(unknown)))
-    hints = _normalized(focus.object_hints)
-    hints.update(
-        hint
-        for need in current
-        if need.need_id in explicit
-        for hint in _normalized(need.related_object_hints)
+def _observed_command(row: ObservationRecord) -> str | None:
+    command = row.payload.get("executed_command") or row.payload.get("command")
+    if not isinstance(command, str) and row.request is not None:
+        command = row.request.args.get("command")
+    return command if isinstance(command, str) else None
+
+
+def _observation_key(row: ObservationRecord) -> tuple:
+    request = row.request
+    return (
+        row.device.casefold(), row.operation, _observed_command(row) or "",
+        json.dumps((request.args, request.scope.model_dump(mode="json")), sort_keys=True)
+        if request else "",
+        row.status.value, row.error_code or "",
+        tuple(sorted((stream.stream, stream.digest) for stream in row.raw_output_refs)),
     )
-    if explicit and not hints:
-        symptoms = case.task.goal.symptoms
-        for need in current:
-            if need.need_id in explicit:
-                for index in need.related_symptom_indices:
-                    if index < len(symptoms):
-                        hints.update(_normalized(symptoms[index].object_hints))
-    if focus.object_hints or explicit:
-        current = [
-            need
-            for need in current
-            if need.need_id in explicit or bool(hints & _normalized(need.related_object_hints))
-        ]
-    else:
-        hints = _normalized(tuple(scope.observation_targets))
-        hints.update(
-            hint
-            for symptom in case.task.goal.symptoms
-            for hint in _normalized(symptom.object_hints)
-        )
-        for need in current:
-            hints.update(_normalized(need.related_object_hints))
-    changed = set(() if discovery is None else discovery.progress.changed_need_ids)
-    current.sort(
-        key=lambda need: (
-            need.need_id not in explicit,
-            need.need_id not in changed,
-            need.status is ContextNeedStatus.RESOLVED,
-        )
-    )
-    return current, hints
 
 
 def _normalized(values: Sequence[str | None]) -> set[str]:
@@ -741,7 +596,8 @@ def _summarize_evidence(
     hints: set[str],
     limit: int,
     shared_source_count: int = 1,
-    detail_requested: bool = False,
+    extended_fact: bool = False,
+    include_scoping_fact: bool = False,
 ) -> EvidenceSummary:
     """由产出该事实的能力决定显示哪些字段，并按条目上限裁剪。
 
@@ -750,10 +606,8 @@ def _summarize_evidence(
     但把未展示的条目数如实记进 `omitted_fact_items`。
     原始回显由调用方在授权和预算允许时单独投影，不在此处读取归档。
 
-    `detail_requested`（P0-2）表示调用方按 `evidence_detail_ids` 指名要看这条
-    **已入库**证据的明细：此时把能力投影的条目上限放宽到 `EVIDENCE_DETAIL_LIMIT`，
-    让被普通裁剪掉的 prefix-list 条目 / route-map 序号在 Pack 里完整可见。这只读
-    已提交的 `EvidenceRecord.fact`，**绝不触发网络读取**，也不会重放观测。
+    `extended_fact` 只调整已提交结构化事实的条目上限，用于呈现完整的配置事实。
+    原始回显的确认交付及当前范围由接收方的 Workbench 在发送时投影。
 
     `shared_source_count` 是 P2-1 谱系去重视图：本 Case 里与该证据共享同一
     源观测的证据条数（`>=1`），由 `_shared_source_counts` 在全量活跃证据上算好
@@ -762,8 +616,11 @@ def _summarize_evidence(
     capability = _capability_for(record, capabilities)
     fact: dict[str, JsonValue] = {}
     omitted = len(record.fact)
-    if capability is not None:
-        effective_limit = EVIDENCE_DETAIL_LIMIT if detail_requested else limit
+    if include_scoping_fact and record.fact.get("kind") == VRP_TOPOLOGY_FACT:
+        fact = dict(record.fact)
+        omitted = 0
+    elif capability is not None:
+        effective_limit = EVIDENCE_DETAIL_LIMIT if extended_fact else limit
         summary = capability.summarize_fact(
             record.fact, limit=effective_limit, relevant=hints
         )
@@ -786,7 +643,6 @@ def _summarize_evidence(
         fact=fact,
         omitted_fact_items=omitted,
         shared_source_evidence_count=max(1, shared_source_count),
-        detail_requested=detail_requested,
     )
 
 
@@ -800,61 +656,6 @@ def _shared_source_counts(records: Sequence[EvidenceRecord]) -> dict[str, int]:
     for record in records:
         counts[record.observation_id] = counts.get(record.observation_id, 0) + 1
     return counts
-
-
-def aggregate_hypothesis_lineage(
-    hypothesis_refs: Mapping[str, Sequence[str]],
-    finding_summary: Sequence[FindingSummary],
-    active_records: Sequence[EvidenceRecord],
-) -> tuple[HypothesisLineage, ...]:
-    r"""按 **E-C-H 引用**聚合每条假设的谱系去重投影（Phase 2）。
-
-    \[
-    H \xrightarrow{\texttt{finding\_refs}} F
-    \xrightarrow{\texttt{evidence\_refs}} E
-    \xrightarrow{\texttt{observation\_id}} \{\mathrm{oid}\}
-    \]
-
-    「反同源聚合」复用 `ledger.source_observation_ids()`：只把同一条源观测
-    派生出的多条证据按一次物理采样计权（INV-10），**不删除同源语义不同的
-    事实**、**不因缓存重放增计物理采集**、**不据此生成任何读取计划**。
-
-    Args:
-        hypothesis_refs: `假设 ref -> 它引用的 Finding id 集合`。
-        finding_summary: 当前已提交 Findings 的摘要（E-C 中的 C-H 桥）。
-        active_records: 当前 Case 活跃 `EvidenceRecord` 全集；按
-            `evidence_id` 解析 `finding.evidence_refs`。
-
-    Returns:
-        与 `hypothesis_refs` 键序一致（`mapping` 迭代序）的假设级谱系投影。
-        未匹配任何证据的假设仍返回一条 `HypothesisLineage`（空 `EvidenceLineage`），
-        表示“该假设无可用支撑来源”，不静默丢弃。
-    """
-    evidence_by_id = {record.evidence_id: record for record in active_records}
-    finding_by_id = {item.finding.finding_id: item for item in finding_summary}
-
-    projections: list[HypothesisLineage] = []
-    for hypothesis_ref, finding_refs in hypothesis_refs.items():
-        records: list[EvidenceRecord] = []
-        for finding_ref in finding_refs or ():
-            item = finding_by_id.get(finding_ref)
-            if item is None:
-                continue
-            for evidence_ref in (
-                *item.finding.evidence_refs,
-                *item.finding.positive_evidence_refs,
-                *item.finding.negative_evidence_refs,
-            ):
-                record = evidence_by_id.get(evidence_ref)
-                if record is not None and record not in records:
-                    records.append(record)
-        projections.append(
-            HypothesisLineage(
-                hypothesis_ref=hypothesis_ref,
-                lineage=_evidence_lineage(records),
-            )
-        )
-    return tuple(projections)
 
 
 def _evidence_lineage(records: Sequence[EvidenceRecord]) -> EvidenceLineage:
@@ -906,71 +707,4 @@ def _evidence_lineage(records: Sequence[EvidenceRecord]) -> EvidenceLineage:
         known_shared_sources=groups,
         independence_unknown=source_count > 1,
         deduplication_note=note,
-    )
-
-
-def _discovery_feedback(
-    discovery: DiscoveryPass | RecoveredDiscoveryFeedback,
-    needs: Sequence[ContextNeed],
-    relations: Sequence[RelationSummary],
-    evidence: Sequence[EvidenceSummary],
-) -> DiscoveryFeedback:
-    visible_needs = {need.need_id for need in needs}
-    visible_relations = {item.relation.relation_id for item in relations}
-    visible_evidence = {item.evidence_id for item in evidence}
-    remaining = set(discovery.progress.remaining_need_ids)
-    skips = {skip.need_id: skip for skip in discovery.skips}
-    executions = {item.need_id: item for item in discovery.executions}
-    increments = {item.need_id: item for item in discovery.increments}
-    gaps: list[PackGap] = []
-    for need in needs:
-        if need.need_id not in remaining:
-            continue
-        execution = executions.get(need.need_id)
-        observation = None if execution is None else execution.observation
-        increment = increments.get(need.need_id)
-        skip = skips.get(need.need_id)
-        source = None if observation is None else observation.observation_id
-        if need.status is ContextNeedStatus.BLOCKED:
-            code = need.status.value if need.block_code is None else need.block_code.value
-            detail = need.blocked_reason
-        elif need.need_id in discovery.deferred:
-            code, detail = "DEFERRED", "discovery read limit reached for this round"
-        elif skip is not None:
-            code, detail = (skip.admission_status or skip.plan_status).value, skip.detail
-        elif observation is not None and observation.status is not ObservationStatus.SUCCEEDED:
-            code = observation.status.value
-            detail = (
-                observation.error_code or "device read did not produce a successful observation"
-            )
-        elif increment is not None and increment.processing_error is not None:
-            code, detail = "INTERPRETATION_ERROR", increment.processing_error
-        elif increment is not None and increment.derivation_gaps:
-            gap = increment.derivation_gaps[0]
-            code, detail = gap.reason.value, gap.detail
-        elif increment is not None and increment.assessment is not None:
-            code, detail = increment.assessment.reason.value, increment.assessment.detail
-        else:
-            code, detail = need.status.value, need.question
-        gaps.append(PackGap(need_id=need.need_id, code=code, detail=detail, source_ref=source))
-    resolved = (
-        tuple(item.need_id for item in discovery.resolutions)
-        if isinstance(discovery, DiscoveryPass)
-        else discovery.resolved_need_ids
-    )
-    return DiscoveryFeedback(
-        round_number=discovery.round_number,
-        reads=discovery.reads,
-        scope_changed=discovery.progress.scope_changed,
-        new_evidence_refs=tuple(
-            ref for ref in discovery.progress.new_evidence_refs if ref in visible_evidence
-        ),
-        new_relation_refs=tuple(
-            ref for ref in discovery.progress.new_relation_refs if ref in visible_relations
-        ),
-        changed_need_ids=tuple(
-            ref for ref in discovery.progress.changed_need_ids if ref in visible_needs
-        ),
-        resolved_need_ids=tuple(need_id for need_id in resolved if need_id in visible_needs),
-        remaining_gaps=tuple(gaps),
     )

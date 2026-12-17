@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -22,31 +22,20 @@ from time import monotonic, sleep
 from pydantic import JsonValue, TypeAdapter
 
 from anthill.case.budget import BudgetLedger
-from anthill.case.context import resolve_context_need
-from anthill.case.discovery import DiscoveryExecution
-from anthill.case.discovery_records import DiscoveryProgressEvent, DiscoveryRoundRecord
-from anthill.case.discovery_state import (
-    DiscoveryAction,
-    DiscoveryAttemptRecord,
-    DiscoveryAttemptStatus,
-    DiscoveryBinding,
-)
 from anthill.case.inventory import AttestedInventory
 from anthill.case.policies.permissions import ReadPermissionPolicy
-from anthill.case.sqlite_schema import MIGRATIONS, SCHEMA_VERSION
+from anthill.case.sqlite_schema import SCHEMA, SCHEMA_VERSION
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatus
 from anthill.contracts.enums import BudgetResource, CaseStatus, DiagnosisDecision
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
-from anthill.contracts.relations import NetworkRelation
+from anthill.contracts.relations import TopologyEdge, TopologyNode
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import ScopingResult
 from anthill.evidence.ledger import EvidenceInvalidation
-from anthill.network.context import NetworkContextView, RelationRegistration, register_relations
+from anthill.network.context import TopologyPool
 from anthill.network.raw_outputs import (
     RawOutputError,
     RawOutputStore,
@@ -56,18 +45,10 @@ from anthill.network.raw_outputs import (
 
 _BUDGET = TypeAdapter(BudgetLedger)
 _BUSY_TIMEOUT_SECONDS = 5
-_NEED_LIFECYCLE_FIELDS = {
-    "status",
-    "revision",
-    "resolution_refs",
-    "blocked_reason",
-    "block_code",
-    "superseded_by",
-}
 
 
 class SQLiteDomainStore:
-    """Open or migrate a domain database, with one connection per transaction.
+    """Open or initialize a supported domain database, with one connection per transaction.
 
     Repository calls are synchronous like the existing CaseRepository port.
     Keep transaction blocks short and perform external calls outside them.
@@ -76,22 +57,25 @@ class SQLiteDomainStore:
     def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
         self.path = Path(path).resolve()
         self.read_only = read_only
+        if read_only or self.path.is_file():
+            # Compatibility check without changing the journal mode or creating sidecars.
+            location = self.path.as_uri() + "?mode=ro&immutable=1"
+            # An older store can have its entire schema in an uncheckpointed WAL.
+            wal = self.path.with_name(f"{self.path.name}-wal")
+            with closing(connect(location, uri=True)) as db:
+                _schema_version(db, allow_empty=not read_only and not wal.exists())
         if read_only:
             return
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db:
-            _enable_wal(db)
             with db:
                 db.execute("BEGIN IMMEDIATE")
-                version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version > SCHEMA_VERSION:
-                    raise ContractViolation(
-                        f"unsupported SQLite schema version {version}; maximum is {SCHEMA_VERSION}"
-                    )
-                for next_version, migration in enumerate(MIGRATIONS[version:], version + 1):
-                    for statement in migration.strip().rstrip(";").split(";"):
+                if _schema_version(db, allow_empty=True) == 0:
+                    for statement in SCHEMA.strip().rstrip(";").split(";"):
                         db.execute(statement)
-                    db.execute(f"PRAGMA user_version = {next_version}")
+                    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            _enable_wal(db)
 
     def raw_outputs(self, case_id: str) -> RawOutputStore:
         return RawOutputStore(self.path.with_name(f"{self.path.name}.raw_outputs"), case_id)
@@ -118,9 +102,7 @@ class SQLiteDomainStore:
             or not observation.matches_request(observation.request)
         ):
             raise RawOutputError("RAW_OUTPUT_UNAVAILABLE")
-        ReadPermissionPolicy(
-            set(current.task.allowed_operations), set(current.task.denied_operations),
-        ).check(current.task, observation.request)
+        ReadPermissionPolicy.for_task(current.task).check(current.task, observation.request)
         ref = next((item for item in observation.raw_output_refs if item.stream == stream), None)
         if ref is None:
             raise RawOutputError("RAW_OUTPUT_STREAM_UNAVAILABLE")
@@ -220,6 +202,11 @@ class DomainTransaction:
         row = self._one("SELECT payload FROM cases WHERE case_id = ?", case_id)
         return CaseRecord.model_validate_json(row["payload"])
 
+    def case_ids(self) -> tuple[str, ...]:
+        return tuple(row["case_id"] for row in self._db.execute(
+            "SELECT case_id FROM cases ORDER BY case_id"
+        ))
+
     def create(self, case: CaseRecord) -> None:
         if case.revision != 0 or case.status is not CaseStatus.CREATED or case.diagnosis_result:
             raise ContractViolation("a new Case must have status CREATED and revision 0")
@@ -237,14 +224,15 @@ class DomainTransaction:
         if current.task != case.task:
             raise ContractViolation("the Case task contract is frozen")
         transitions = {
-            CaseStatus.CREATED: {CaseStatus.CREATED, CaseStatus.RUNNING, CaseStatus.FAILED},
+            CaseStatus.CREATED: {CaseStatus.CREATED, CaseStatus.RUNNING, CaseStatus.STOPPED, CaseStatus.FAILED},
             CaseStatus.RUNNING: {
-                CaseStatus.RUNNING, CaseStatus.COMPLETED, CaseStatus.ABSTAINED, CaseStatus.FAILED,
+                CaseStatus.RUNNING, CaseStatus.COMPLETED, CaseStatus.ABSTAINED,
+                CaseStatus.STOPPED, CaseStatus.FAILED,
             },
         }
         if case.status not in transitions.get(current.status, set()):
             raise ContractViolation(f"ILLEGAL_CASE_TRANSITION: {current.status} -> {case.status}")
-        if case.diagnosis_result is not None or case.status is CaseStatus.COMPLETED:
+        if case.diagnosis_result is not None or case.status in {CaseStatus.COMPLETED, CaseStatus.ABSTAINED}:
             raise ContractViolation("FORMAL_CONCLUSION_REQUIRES_ATOMIC_COMMIT")
         self._replace_case(case, expected_revision, current)
 
@@ -260,11 +248,15 @@ class DomainTransaction:
         current = self.get(case.case_id)
         _check_cas(int(current.revision == expected_revision), "CASE", case.case_id)
         result = case.diagnosis_result
-        if (current.status is not CaseStatus.RUNNING or case.status is not CaseStatus.COMPLETED
+        expected_status = {
+            DiagnosisDecision.CONCLUDE: CaseStatus.COMPLETED,
+            DiagnosisDecision.PARTIAL: CaseStatus.COMPLETED,
+            DiagnosisDecision.ABSTAIN: CaseStatus.ABSTAINED,
+        }.get(result.proposal.decision) if result else None
+        if (current.status is not CaseStatus.RUNNING or case.status is not expected_status
             or result is None or result.case_id != case.case_id
             or result.case_revision != case.revision
             or result.proposal.case_revision != expected_revision
-            or result.proposal.decision is not DiagnosisDecision.CONCLUDE
             or result.proposal.scope_revision != self.scope(case.case_id).revision
         ):
             raise ContractViolation("INVALID_FORMAL_CONCLUSION_COMMIT")
@@ -273,14 +265,13 @@ class DomainTransaction:
             audit.get("kind") != "diagnosis_turn" or not isinstance(payload, dict)
             or payload.get("proposal") != result.proposal.model_dump(mode="json")
             or payload.get("host_admission") != result.host_admission
+            or result.action_identity != (payload.get("invocation"), payload.get("tool_call_id"))
+            or not result.action_digest or payload.get("action_digest") != result.action_digest
         ):
             raise ContractViolation("DECISION_AUDIT_MISMATCH")
         versions = {item.evidence_id: item.version for item in self.evidence(case.case_id)}
         if any(versions.get(ref) != version for ref, version in result.evidence_versions.items()):
             raise ContractViolation("DECISION_EVIDENCE_CHANGED")
-        findings = {item.finding_id for item in self.findings(case.case_id)}
-        if not set(result.finding_refs) <= findings:
-            raise ContractViolation("DECISION_FINDINGS_CHANGED")
         self._replace_case(case, expected_revision, current)
         self.append_diagnosis_event(case.case_id, sequence, audit)
 
@@ -342,96 +333,16 @@ class DomainTransaction:
         )
         _check_cas(result.rowcount, "SCOPE", scope.case_id)
 
-    def context(self, case_id: str) -> CaseContext:
-        row = self._one("SELECT revision FROM case_contexts WHERE case_id = ?", case_id)
-        needs = self._db.execute(
-            "SELECT payload FROM context_needs WHERE case_id = ? ORDER BY rowid", (case_id,)
-        )
-        return CaseContext(
-            case_id=case_id,
-            revision=row["revision"],
-            needs=tuple(ContextNeed.model_validate_json(need["payload"]) for need in needs),
-        )
-
-    def create_context(self, context: CaseContext) -> None:
-        self._db.execute(
-            "INSERT INTO case_contexts VALUES (?, ?)", (context.case_id, context.revision)
-        )
-        for need in context.needs:
-            self._insert_need(need)
-
-    def _insert_need(self, need: ContextNeed) -> None:
-        self._db.execute(
-            "INSERT INTO context_needs VALUES (?, ?, ?, ?)",
-            (need.case_id, need.need_id, need.revision, need.model_dump_json()),
-        )
-
-    def replace_context(self, context: CaseContext, expected_revision: int) -> None:
-        """Persist changes made by the Case Context domain functions since the given revision."""
-        current = self.context(context.case_id)
-        _check_cas(int(current.revision == expected_revision), "CONTEXT", context.case_id)
-        if context == current:
-            return
-        count = len(current.needs)
-        if [need.need_id for need in context.needs[:count]] != [
-            need.need_id for need in current.needs
-        ]:
-            raise ContractViolation("existing Context Needs must retain identity and order")
-
-        updates: list[tuple[ContextNeed, ContextNeed]] = []
-        additions = context.needs[count:]
-        revision_delta = sum(need.revision + 1 for need in additions)
-        for old, new in zip(current.needs, context.needs[:count], strict=True):
-            if new == old:
-                continue
-            if new.revision <= old.revision:
-                raise ContractViolation(f"CONTEXT_NEED_REVISION_CONFLICT: {new.need_id}")
-            if old.model_dump(exclude=_NEED_LIFECYCLE_FIELDS) != new.model_dump(
-                exclude=_NEED_LIFECYCLE_FIELDS
-            ):
-                raise ContractViolation(f"Context Need definition is frozen: {new.need_id}")
-            if old.resolution_refs and new.resolution_refs != old.resolution_refs:
-                raise ContractViolation(f"CONTEXT_NEED_ANSWER_CONFLICT: {new.need_id}")
-            if old.terminal and not (
-                old.status is ContextNeedStatus.RESOLVED
-                and new.status is ContextNeedStatus.SUPERSEDED
-            ):
-                raise ContractViolation(f"cannot revise a terminal Context Need: {new.need_id}")
-            updates.append((old, new))
-            revision_delta += new.revision - old.revision
-        if revision_delta <= 0 or context.revision != expected_revision + revision_delta:
-            raise ContractViolation("Context revision must reflect the number of Need changes")
-
-        result = self._db.execute(
-            "UPDATE case_contexts SET revision = ? WHERE case_id = ? AND revision = ?",
-            (context.revision, context.case_id, expected_revision),
-        )
-        _check_cas(result.rowcount, "CONTEXT", context.case_id)
-        for old, new in updates:
-            result = self._db.execute(
-                """UPDATE context_needs SET revision = ?, payload = ?
-                   WHERE case_id = ? AND need_id = ? AND revision = ?""",
-                (new.revision, new.model_dump_json(), new.case_id, new.need_id, old.revision),
-            )
-            _check_cas(result.rowcount, "CONTEXT_NEED", new.need_id)
-        for need in additions:
-            self._insert_need(need)
-
-    def resolve_need(
-        self, case_id: str, need_id: str, *, expected_revision: int, resolution_refs: Sequence[str]
-    ) -> CaseContext:
-        """Resolve via the Need's own CAS and preserve same-answer replay semantics."""
-        if expected_revision < 0:
-            raise ContractViolation("expected Need revision must be non-negative")
-        context = self.context(case_id)
-        need = context.need(need_id)
-        if need is None:
-            raise KeyError(need_id)
-        if need.status is not ContextNeedStatus.RESOLVED:
-            _check_cas(int(need.revision == expected_revision), "CONTEXT_NEED", need_id)
-        updated = resolve_context_need(context, need_id, resolution_refs=resolution_refs)
-        self.replace_context(updated, context.revision)
-        return updated
+    def material_watermarks(self, case_id: str) -> tuple[int, ...]:
+        """Identify appends to the existing immutable material and invalidation tables."""
+        return tuple(self._db.execute(
+            """SELECT
+                 (SELECT coalesce(max(rowid), 0) FROM observations WHERE case_id = :case),
+                 (SELECT coalesce(max(rowid), 0) FROM evidence WHERE case_id = :case),
+                 (SELECT coalesce(max(rowid), 0) FROM evidence_invalidations WHERE case_id = :case),
+                 (SELECT coalesce(max(rowid), 0) FROM evidence_spans WHERE case_id = :case)""",
+            {"case": case_id},
+        ).fetchone())
 
     def observations(self, case_id: str) -> tuple[ObservationRecord, ...]:
         rows = self._db.execute(
@@ -475,12 +386,35 @@ class DomainTransaction:
             (row["rowid"], ObservationRecord.model_validate_json(row["payload"])) for row in rows
         )
 
-    def span(self, case_id: str, span_id: str) -> EvidenceSpan | None:
+    def span(
+        self, case_id: str, span_id: str, *, include_delivered: bool = False,
+    ) -> EvidenceSpan | None:
         row = self._db.execute(
             "SELECT payload FROM evidence_spans WHERE case_id = ? AND span_id = ?",
             (case_id, span_id),
         ).fetchone()
-        return EvidenceSpan.model_validate_json(row["payload"]) if row else None
+        if row is not None:
+            return EvidenceSpan.model_validate_json(row["payload"])
+        if not include_delivered:
+            return None
+        delivery = self._db.execute(
+            """SELECT json_extract(payload, '$.payload') AS content
+            FROM diagnosis_events
+            WHERE case_id = ?
+              AND json_extract(payload, '$.kind') = 'evidence_window_delivered'
+              AND json_extract(payload, '$.payload.evidence_ref') = ?
+            ORDER BY sequence DESC LIMIT 1""",
+            (case_id, span_id),
+        ).fetchone()
+        if delivery is None:
+            return None
+        entry = loads(delivery["content"])
+        return EvidenceSpan(
+            span_id=span_id, observation_id=entry["observation_id"], stream=entry["stream"],
+            start_byte=entry["start_byte"], end_byte=entry["end_byte"],
+            blob_digest=entry["blob_digest"], slice_digest=entry["slice_digest"],
+            retained_by=entry["actor"], receipt_id=entry["receipt_id"],
+        )
 
     def spans(self, case_id: str, *, limit: int = 12) -> tuple[EvidenceSpan, ...]:
         rows = self._db.execute(
@@ -490,6 +424,8 @@ class DomainTransaction:
         return tuple(EvidenceSpan.model_validate_json(row["payload"]) for row in rows)
 
     def retain_span(self, case_id: str, span: EvidenceSpan) -> tuple[EvidenceSpan, bool]:
+        if span.end_byte - span.start_byte > 2048:
+            raise ContractViolation("SPAN_RETENTION_LIMIT")
         existing = self.span(case_id, span.span_id)
         if existing is not None:
             provenance = {"retained_by", "receipt_id"}
@@ -625,45 +561,6 @@ class DomainTransaction:
         )
         return tuple(EvidenceInvalidation.model_validate_json(row["payload"]) for row in rows)
 
-    def network_view(self, case_id: str) -> NetworkContextView:
-        row = self._one("SELECT revision FROM network_views WHERE case_id = ?", case_id)
-        relations = self._db.execute(
-            "SELECT payload FROM network_relations WHERE case_id = ? ORDER BY rowid", (case_id,)
-        )
-        return NetworkContextView(
-            case_id=case_id,
-            revision=row["revision"],
-            relations=tuple(
-                NetworkRelation.model_validate_json(relation["payload"]) for relation in relations
-            ),
-        )
-
-    def append_finding(self, case_id: str, finding: VerificationFinding) -> None:
-        self._db.execute(
-            "INSERT INTO findings VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (case_id, finding.finding_id, finding.model_dump_json()),
-        )
-        row = self._one(
-            "SELECT payload FROM findings WHERE case_id = ? AND finding_id = ?",
-            case_id,
-            finding.finding_id,
-        )
-        saved = VerificationFinding.model_validate_json(row["payload"])
-        if saved == finding:
-            return
-        reason = finding.unresolved_reason or ""
-        previous_reason = saved.unresolved_reason
-        if (
-            saved.assertion_truth.value != "UNKNOWN"
-            or saved.model_copy(update={"unresolved_reason": finding.unresolved_reason}) != finding
-            or not reason.startswith(f"{previous_reason}; ACQUISITION_FAILED[" if previous_reason
-                                     else "ACQUISITION_FAILED[")
-        ):
-            raise ContractViolation(f"conflicting finding ID: {finding.finding_id}")
-        self._db.execute(
-            "UPDATE findings SET payload = ? WHERE case_id = ? AND finding_id = ?",
-            (finding.model_dump_json(), case_id, finding.finding_id),
-        )
 
     def append_diagnosis_event(
         self, case_id: str, sequence: int, event: dict[str, JsonValue]
@@ -694,45 +591,66 @@ class DomainTransaction:
                ORDER BY sequence""",
             (case_id,),
         )
-        return tuple(
-            ScopingResult.model_validate({
-                key: value for key, value in loads(row["result"]).items()
-                if key in ScopingResult.model_fields
-            })
-            for row in rows
+        results = []
+        for row in rows:
+            result = loads(row["result"])
+            legacy_fields = (result.pop("candidates", ()), result.pop("suggested_next_steps", ()))
+            if any(legacy_fields):
+                raise ContractViolation(
+                    "LEGACY_SCOPING_RESULT_UNSUPPORTED: use the original Git revision to inspect this Case"
+                )
+            results.append(ScopingResult.model_validate({
+                key: value for key, value in result.items()
+                if key not in {
+                    "parent_action_id", "role", "remaining_llm_calls", "task_revision", "epochs",
+                    "primitive", "task_type", "handoff_mode",
+                }
+            }))
+        return tuple(results)
+
+
+    def topology(self, case_id: str) -> TopologyPool:
+        self._one("SELECT case_id FROM cases WHERE case_id = ?", case_id)
+        nodes = self._db.execute(
+            "SELECT node_id, payload FROM topology_nodes WHERE case_id = ? ORDER BY node_id",
+            (case_id,),
+        )
+        edges = self._db.execute(
+            "SELECT edge_id, payload FROM topology_edges WHERE case_id = ? ORDER BY edge_id",
+            (case_id,),
+        )
+        return TopologyPool(
+            case_id=case_id,
+            nodes={row["node_id"]: TopologyNode.model_validate_json(row["payload"]) for row in nodes},
+            edges={row["edge_id"]: TopologyEdge.model_validate_json(row["payload"]) for row in edges},
         )
 
-    def findings(self, case_id: str) -> tuple[VerificationFinding, ...]:
-        rows = self._db.execute(
-            "SELECT payload FROM findings WHERE case_id = ? ORDER BY rowid", (case_id,)
-        )
-        return tuple(VerificationFinding.model_validate_json(row["payload"]) for row in rows)
-
-    def create_network_view(self, case_id: str) -> None:
-        self._db.execute("INSERT INTO network_views VALUES (?, 0)", (case_id,))
-
-    def register_relations(
-        self, case_id: str, relations: Sequence[NetworkRelation], *, expected_revision: int
-    ) -> RelationRegistration:
-        if expected_revision < 0:
-            raise ContractViolation("expected Network View revision must be non-negative")
-        current = self.network_view(case_id)
-        registered = register_relations(current, relations)
-        if not registered.added:
-            return registered
-        result = self._db.execute(
-            "UPDATE network_views SET revision = ? WHERE case_id = ? AND revision = ?",
-            (registered.view.revision, case_id, expected_revision),
-        )
-        _check_cas(result.rowcount, "NETWORK_VIEW", case_id)
+    def replace_topology(self, before: TopologyPool, after: TopologyPool) -> None:
+        """Persist a validated graph delta inside the caller's Case transaction."""
+        if before.case_id != after.case_id or self.topology(after.case_id) != before:
+            raise ContractViolation("TOPOLOGY_CONTEXT_CHANGED")
+        after.validate_graph()
+        case_id = after.case_id
         self._db.executemany(
-            "INSERT INTO network_relations VALUES (?, ?, ?)",
-            (
-                (case_id, relation.relation_id, relation.model_dump_json())
-                for relation in registered.view.relations[len(current.relations) :]
-            ),
+            "DELETE FROM topology_edges WHERE case_id = ? AND edge_id = ?",
+            ((case_id, ref) for ref in before.edges.keys() - after.edges.keys()),
         )
-        return registered
+        self._db.executemany(
+            "DELETE FROM topology_nodes WHERE case_id = ? AND node_id = ?",
+            ((case_id, ref) for ref in before.nodes.keys() - after.nodes.keys()),
+        )
+        self._db.executemany(
+            """INSERT INTO topology_nodes VALUES (?, ?, ?)
+               ON CONFLICT(case_id, node_id) DO UPDATE SET payload = excluded.payload""",
+            ((case_id, ref, node.model_dump_json()) for ref, node in after.nodes.items()
+             if node != before.nodes.get(ref)),
+        )
+        self._db.executemany(
+            """INSERT INTO topology_edges VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(case_id, edge_id) DO UPDATE SET payload = excluded.payload""",
+            ((case_id, ref, edge.source, edge.target, edge.model_dump_json())
+             for ref, edge in after.edges.items() if edge != before.edges.get(ref)),
+        )
 
     def budget(self, case_id: str, stage: str) -> tuple[int, BudgetLedger]:
         row = self._one(
@@ -771,7 +689,7 @@ class DomainTransaction:
         """Apply a trusted operator's cumulative limit increase to a settled Case."""
         revision, current = self.budget(case_id, "VERIFICATION")
         _check_cas(int(revision == expected_revision), "BUDGET", f"{case_id}/VERIFICATION")
-        if self.get(case_id).status is not CaseStatus.ABSTAINED or current.reservations:
+        if self.get(case_id).status is not CaseStatus.STOPPED or current.reservations:
             raise ContractViolation("BUDGET_EXTENSION_REQUIRES_SETTLED_CASE")
         if not limits or any(value <= current.limits.get(key, 0) for key, value in limits.items()):
             raise ContractViolation("BUDGET_EXTENSION_REQUIRES_INCREASE")
@@ -789,140 +707,6 @@ class DomainTransaction:
                 "limits": {resource.value: amount for resource, amount in limits.items()},
             },
         })
-
-    def create_discovery_binding(self, case_id: str, binding: DiscoveryBinding) -> None:
-        self._db.execute(
-            "INSERT INTO discovery_bindings VALUES (?, ?)", (case_id, binding.model_dump_json())
-        )
-
-    def discovery_binding(self, case_id: str) -> DiscoveryBinding | None:
-        row = self._db.execute(
-            "SELECT payload FROM discovery_bindings WHERE case_id = ?", (case_id,)
-        ).fetchone()
-        return None if row is None else DiscoveryBinding.model_validate_json(row["payload"])
-
-    def register_action(self, action: DiscoveryAction) -> None:
-        self._db.execute(
-            "INSERT INTO discovery_actions VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (action.case_id, action.action_id, action.model_dump_json()),
-        )
-        row = self._one(
-            "SELECT payload FROM discovery_actions WHERE case_id = ? AND action_id = ?",
-            action.case_id,
-            action.action_id,
-        )
-        if DiscoveryAction.model_validate_json(row["payload"]) != action:
-            raise ContractViolation(f"DISCOVERY_ACTION_CONFLICT: {action.action_id}")
-
-    def create_discovery_attempt(self, attempt: DiscoveryAttemptRecord) -> None:
-        self._db.execute(
-            "INSERT INTO discovery_attempts VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                attempt.case_id,
-                attempt.attempt_id,
-                attempt.action_id,
-                attempt.status,
-                attempt.lease_token,
-                attempt.model_dump_json(),
-            ),
-        )
-
-    def discovery_attempt(self, case_id: str, attempt_id: str) -> DiscoveryAttemptRecord | None:
-        row = self._db.execute(
-            "SELECT payload FROM discovery_attempts WHERE case_id = ? AND attempt_id = ?",
-            (case_id, attempt_id),
-        ).fetchone()
-        return None if row is None else DiscoveryAttemptRecord.model_validate_json(row["payload"])
-
-    def discovery_attempts(
-        self, case_id: str, *, in_flight: bool = False
-    ) -> tuple[DiscoveryAttemptRecord, ...]:
-        rows = self._db.execute(
-            """SELECT payload FROM discovery_attempts WHERE case_id = ? AND
-               (NOT ? OR status IN ('RESERVED', 'RUNNING')) ORDER BY rowid""",
-            (case_id, in_flight),
-        )
-        return tuple(DiscoveryAttemptRecord.model_validate_json(row["payload"]) for row in rows)
-
-    def transition_discovery_attempt(
-        self, attempt: DiscoveryAttemptRecord, status: DiscoveryAttemptStatus
-    ) -> None:
-        transitions = {
-            DiscoveryAttemptStatus.RESERVED: {
-                DiscoveryAttemptStatus.RUNNING,
-                DiscoveryAttemptStatus.RELEASED,
-            },
-            DiscoveryAttemptStatus.RUNNING: {
-                DiscoveryAttemptStatus.COMMITTED,
-                DiscoveryAttemptStatus.UNCERTAIN,
-            },
-        }
-        if status not in transitions.get(attempt.status, set()):
-            raise ContractViolation(f"ILLEGAL_DISCOVERY_ATTEMPT_TRANSITION: {attempt.attempt_id}")
-        updated = attempt.model_copy(update={"status": status})
-        result = self._db.execute(
-            """UPDATE discovery_attempts SET status = ?, payload = ?
-               WHERE case_id = ? AND attempt_id = ? AND status = ? AND lease_token = ?""",
-            (
-                status,
-                updated.model_dump_json(),
-                attempt.case_id,
-                attempt.attempt_id,
-                attempt.status,
-                attempt.lease_token,
-            ),
-        )
-        _check_cas(result.rowcount, "DISCOVERY_ATTEMPT", attempt.attempt_id)
-
-    def executions(self, case_id: str) -> tuple[DiscoveryExecution, ...]:
-        rows = self._db.execute(
-            """SELECT e.payload AS execution, o.payload AS observation
-               FROM discovery_executions e JOIN observations o USING (case_id, observation_id)
-               WHERE e.case_id = ? ORDER BY e.rowid""",
-            (case_id,),
-        )
-        return tuple(_discovery_execution(row) for row in rows)
-
-    def append_execution(self, execution: DiscoveryExecution) -> None:
-        request = execution.admission.request
-        observation = execution.observation
-        if request is None or observation is None or not observation.matches_request(request):
-            raise ContractViolation("a discovery execution must reference a matching observation")
-        existing = self.execution(request.case_id, request.request_id)
-        if existing is not None:
-            if existing != execution:
-                raise ContractViolation(f"conflicting discovery request ID: {request.request_id}")
-            return
-        row = self._one(
-            "SELECT payload FROM observations WHERE case_id = ? AND observation_id = ?",
-            observation.case_id,
-            observation.observation_id,
-        )
-        if ObservationRecord.model_validate_json(row["payload"]) != observation:
-            raise ContractViolation(f"conflicting observation ID: {observation.observation_id}")
-        try:
-            self._db.execute(
-                "INSERT INTO discovery_executions VALUES (?, ?, ?, ?)",
-                (
-                    request.case_id,
-                    request.request_id,
-                    observation.observation_id,
-                    execution.model_dump_json(exclude={"observation"}),
-                ),
-            )
-        except IntegrityError as exc:
-            raise ContractViolation(
-                f"observation already linked to an execution: {observation.observation_id}"
-            ) from exc
-
-    def execution(self, case_id: str, request_id: str) -> DiscoveryExecution | None:
-        row = self._db.execute(
-            """SELECT e.payload AS execution, o.payload AS observation
-               FROM discovery_executions e JOIN observations o USING (case_id, observation_id)
-               WHERE e.case_id = ? AND e.request_id = ?""",
-            (case_id, request_id),
-        ).fetchone()
-        return None if row is None else _discovery_execution(row)
 
     def inventory(self, case_id: str, source_ref: str) -> AttestedInventory | None:
         row = self._db.execute(
@@ -946,73 +730,15 @@ class DomainTransaction:
         if self.inventory(case_id, inventory.source_ref) != inventory:
             raise ContractViolation(f"conflicting inventory source: {inventory.source_ref}")
 
-    def append_discovery_event(self, case_id: str, event: DiscoveryProgressEvent) -> None:
-        self._db.execute(
-            "INSERT INTO discovery_progress_events VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (case_id, event.request_id, event.model_dump_json()),
-        )
-        row = self._one(
-            "SELECT payload FROM discovery_progress_events WHERE case_id = ? AND request_id = ?",
-            case_id,
-            event.request_id,
-        )
-        if DiscoveryProgressEvent.model_validate_json(row["payload"]) != event:
-            raise ContractViolation(f"conflicting discovery progress event: {event.request_id}")
-
-    def discovery_events(self, case_id: str) -> tuple[DiscoveryProgressEvent, ...]:
-        rows = self._db.execute(
-            "SELECT payload FROM discovery_progress_events WHERE case_id = ? ORDER BY rowid",
-            (case_id,),
-        )
-        return tuple(DiscoveryProgressEvent.model_validate_json(row["payload"]) for row in rows)
-
-    def pending_discovery_events(
-        self, case_id: str, consumer_id: str, *, limit: int
-    ) -> tuple[DiscoveryProgressEvent, ...]:
-        rows = self._db.execute(
-            """SELECT e.payload FROM discovery_progress_events AS e
-               WHERE e.case_id = ? AND NOT EXISTS (
-                   SELECT 1 FROM discovery_event_receipts AS r
-                   WHERE r.case_id = e.case_id AND r.request_id = e.request_id AND r.consumer_id = ?
-               ) ORDER BY e.rowid LIMIT ?""",
-            (case_id, consumer_id, limit),
-        )
-        return tuple(DiscoveryProgressEvent.model_validate_json(row["payload"]) for row in rows)
-
-    def acknowledge_discovery_event(self, case_id: str, consumer_id: str, request_id: str) -> None:
-        self._db.execute(
-            """INSERT INTO discovery_event_receipts VALUES (?, ?, ?, ?)
-               ON CONFLICT (case_id, consumer_id, request_id) DO NOTHING""",
-            (case_id, consumer_id, request_id, datetime.now(UTC).isoformat()),
-        )
-
-    def append_discovery_round(self, case_id: str, record: DiscoveryRoundRecord) -> None:
-        self._db.execute(
-            "INSERT INTO discovery_rounds VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (case_id, record.round_number, record.model_dump_json()),
-        )
-        row = self._one(
-            "SELECT payload FROM discovery_rounds WHERE case_id = ? AND round_number = ?",
-            case_id,
-            record.round_number,
-        )
-        if DiscoveryRoundRecord.model_validate_json(row["payload"]) != record:
-            raise ContractViolation(f"conflicting discovery round: {record.round_number}")
-
-    def discovery_rounds(self, case_id: str) -> tuple[DiscoveryRoundRecord, ...]:
-        rows = self._db.execute(
-            "SELECT payload FROM discovery_rounds WHERE case_id = ? ORDER BY round_number",
-            (case_id,),
-        )
-        return tuple(DiscoveryRoundRecord.model_validate_json(row["payload"]) for row in rows)
-
-
-def _discovery_execution(row: Row) -> DiscoveryExecution:
-    return DiscoveryExecution.model_validate(
-        {
-            **loads(row["execution"]),
-            "observation": ObservationRecord.model_validate_json(row["observation"]),
-        }
+def _schema_version(db: Connection, *, allow_empty: bool) -> int:
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == SCHEMA_VERSION:
+        return version
+    if allow_empty and version == 0 and db.execute("SELECT 1 FROM sqlite_schema").fetchone() is None:
+        return version
+    raise ContractViolation(
+        f"unsupported SQLite schema version {version}; expected {SCHEMA_VERSION}. "
+        "Open historical Cases with their original Anthill version or use a new database path."
     )
 
 

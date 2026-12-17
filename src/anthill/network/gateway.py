@@ -7,7 +7,12 @@ from uuid import uuid4
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
+from anthill.contracts.errors import (
+    CliCommandDenied,
+    ContractViolation,
+    PermissionDenied,
+    UnsupportedCapability,
+)
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.evidence.observations import InMemoryObservationStore, ObservationRecord
 from anthill.network.capabilities import CapabilityRegistry
@@ -156,6 +161,7 @@ class GatekeepingReadGateway:
         self._case = case.model_copy(deep=True)
         self._capabilities = capabilities
         self._observations = observations
+        self._last_adapter_request_id: str | None = None
         # SDO-P0.4（审计 R-10）：`permissions` 是**必填**的显式策略，不再回退到
         # “全部已注册能力”。旧默认值会让漏传策略的装配点静默获得比
         # `TaskContract.allowed_operations` 更宽的权限（策略只白名单已注册能力，
@@ -189,15 +195,35 @@ class GatekeepingReadGateway:
         ):
             raise ContractViolation("READ_CLI requires only a string 'command' argument")
         platform = self._device_platforms.get(request.device.upper())
-        decision = self._cli_policy.admit(platform=platform, command=request.args["command"])
+        decision = self._cli_policy.admit(
+            platform=platform, command=request.args["command"], device=request.device,
+        )
         if not decision.admitted:
             if decision.reason_code == "UNSUPPORTED_PLATFORM":
                 raise UnsupportedCapability(decision.reason)
-            raise PermissionDenied(f"{decision.reason_code}: {decision.reason}")
+            allowed_commands = ()
+            commands_for = getattr(self._cli_policy, "commands_for", None)
+            if decision.reason_code == "COMMAND_FAMILY_DENIED" and callable(commands_for):
+                allowed_commands = tuple(commands_for(request.device))
+            raise CliCommandDenied(
+                code=decision.reason_code,
+                reason=decision.reason,
+                device=request.device.upper(),
+                allowed_commands=allowed_commands,
+            )
         normalized = request.model_copy(
             deep=True, update={"args": {"command": decision.normalized_command}}
         )
         return normalized, decision
+
+    def cli_command_examples(self, device: str) -> tuple[str, ...]:
+        """Finite candidates for checking whether an authorized device CLI path exists."""
+        if self._cli_policy is None:
+            return ()
+        catalog = getattr(self._cli_policy, "commands_for", None)
+        if callable(catalog):
+            return tuple(catalog(device))[:32]
+        return ("show version",)
 
     def validate_request(self, request: ReadRequest) -> None:
         if request.case_id != self._case.case_id:
@@ -207,6 +233,12 @@ class GatekeepingReadGateway:
             self.admit_cli_request(request)
             return
         self._capabilities.get(request.operation).validate_request(request)
+
+    def was_dispatched(self, request_id: str) -> bool:
+        """Distinguish Containerlab transport dispatch from adapter preflight."""
+        return request_id == getattr(
+            self._adapter, "last_dispatched_request_id", self._last_adapter_request_id,
+        )
 
     async def read(
         self, request: ReadRequest, *, timeout_seconds: float | None = None,
@@ -250,12 +282,15 @@ class GatekeepingReadGateway:
             # 查询执行占用的物理窗口，不是“事实有效区间”（契约 `ObservationRecord`
             # 对此有专门不变量）；被门禁拦截的请求没有查询，窗口保持 `None`。
             executed = True
+            self._last_adapter_request_id = request.request_id
             started = datetime.now(UTC)
             try:
                 async with timeout(timeout_seconds):
                     record = await self._read_adapter(request)
             except TimeoutError:
-                record = self._failure(request, ObservationStatus.TIMED_OUT, "CASE_DEADLINE")
+                record = self._failure(
+                    request, ObservationStatus.TIMED_OUT, "CASE_DEADLINE",
+                ).model_copy(update={"query_dispatched": self.was_dispatched(request.request_id)})
             finally:
                 ended = datetime.now(UTC)
             record = record.model_copy(

@@ -212,7 +212,7 @@ class OutputSpec(StrictModel):
 
     最终答案可能只有一行 `CE;10.10.10.10;import-policy`，但内部
     `DiagnosisResult` 仍必须包含配置锚点、策略绑定依据、受影响的网络行为、
-    Evidence/Finding 引用与未解决的因果前提。展示层按 $\omega$ 投影，
+    Evidence/REPORT 引用与未解决的因果前提。展示层按 $\omega$ 投影，
     内部结论不因输出格式而缩水。
 
     **不变量**
@@ -241,6 +241,10 @@ class OutputSpec(StrictModel):
     one_fault_per_line: bool = False
     formatting_constraints: tuple[Identifier, ...] = ()
     alternate_field_sets: tuple[tuple[Identifier, ...], ...] = ()
+    fault_reasons_by_locator: dict[Literal["destination-IP", "fault-port"], tuple[Identifier, ...]] = Field(
+        default_factory=dict,
+        description="When supplied by a scoring adapter, complete requires a listed reason and its matching locator.",
+    )
 
     @model_validator(mode="after")
     def unique_fields(self) -> Self:
@@ -414,8 +418,7 @@ class TaskContract(StrictModel):
       $\operatorname{ExtractSeeds}(g,\eta)$，由任务解释阶段一次性生成，
       只用于初始化 Scoping，不得与 $g,\eta$ 相互矛盾。
 
-    - `readable_devices` 不是工具能力集合；`allowed_operations` 也不是
-      Predicate Registry 的谓词集合。
+    - `readable_devices` 约束设备范围，`allowed_operations` 约束只读操作。
 
     - `output_spec` 不是诊断深度；`reported_context` 不是 Evidence，
       也不是 Hypothesis。
@@ -456,7 +459,7 @@ class TaskContract(StrictModel):
     excluded_fault_targets: frozenset[str] = frozenset()
     allowed_operations: frozenset[str] = frozenset()
     denied_operations: frozenset[str] = frozenset()
-    allowed_config_sections: frozenset[str] = frozenset({"bgp"})
+    allowed_config_sections: frozenset[str] = frozenset()
     denied_config_sections: frozenset[str] = frozenset()
 
     output_spec: OutputSpec | None = None

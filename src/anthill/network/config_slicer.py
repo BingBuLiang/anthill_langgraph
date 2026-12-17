@@ -29,7 +29,7 @@ r"""FRR 运行配置的语义切片（Step 2-c / P0-3）。
    ``completeness == COMPLETE``。正文缺失 `end`（PARTIAL）时，即使某个 route-map
    块自身闭合完整，也不可作为 POLICY_EVALUATES_TO 的完整闭包依据。
 4. **不认识就显式记录**：无法解析的 `match` / `set` 子句写入
-   `unsupported_features`，由 Checker 决定是否可将闭包用于裁决（当前一律 UNKNOWN），
+   `unsupported_features`，保留给材料消费者理解解析边界，
    **绝不静默忽略**后给出决定。
 5. **未绑定的 route-map 不注入猜测作用域**：只有被至少一条绑定引用的 route-map
    才按其 (vrf, afi_safi, stage) 作用域产出 `ROUTING_POLICY` 主体键；无绑定的
@@ -53,8 +53,7 @@ from anthill.contracts.enums import CoverageCompleteness
 from anthill.contracts.evidence import ConfigPath
 
 #: 策略语义归一化器身份（Slicer 兼任可信归一化器）。必须与
-#: `config/semantics/frr_bgp_import_prefix_exact_v1.yaml` 的
-#: ``normalizer_id`` / ``normalizer_versions`` 一致，Checker 据此核对 provenance。
+#: 解析来源使用归一化器身份和版本进行追溯。
 POLICY_NORMALIZER_ID: Final = "frr.route-map.normalizer"
 POLICY_NORMALIZER_VERSION: Final = "v1"
 

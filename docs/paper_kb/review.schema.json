@@ -1,0 +1,113 @@
+{
+  "$defs": {
+    "anchors": {
+      "items": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "maxItems": 10,
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "i": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "method": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/text"
+        },
+        "anchors": {
+          "$ref": "#/$defs/anchors"
+        },
+        "refute": {
+          "$ref": "#/$defs/text"
+        },
+        "requires": {
+          "$ref": "#/$defs/text"
+        },
+        "stop": {
+          "$ref": "#/$defs/text"
+        },
+        "support": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "required": [
+        "anchors",
+        "action",
+        "requires",
+        "support",
+        "refute",
+        "stop"
+      ],
+      "type": "object"
+    },
+    "text": {
+      "maxLength": 420,
+      "minLength": 8,
+      "pattern": "^[ -~]+$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Single reviewed JSONL row; constraints on text and anchors enforced in scripts/paper_kb/cards.py.",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "i": {
+          "$ref": "#/$defs/i"
+        },
+        "methods": {
+          "items": {
+            "$ref": "#/$defs/method"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "status": {
+          "const": "candidate"
+        }
+      },
+      "required": [
+        "i",
+        "status",
+        "methods"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "anchors": {
+          "$ref": "#/$defs/anchors"
+        },
+        "i": {
+          "$ref": "#/$defs/i"
+        },
+        "reason": {
+          "$ref": "#/$defs/text"
+        },
+        "status": {
+          "enum": [
+            "evaluation_only",
+            "no_method_found",
+            "insufficient_source"
+          ]
+        }
+      },
+      "required": [
+        "i",
+        "status",
+        "reason",
+        "anchors"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "Source-reviewed paper row v1"
+}

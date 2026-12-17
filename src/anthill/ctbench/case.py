@@ -15,7 +15,10 @@ class CTBenchCase:
 
     @classmethod
     def load(cls, path: str | Path):
-        raw = json.loads(Path(path).read_text("utf-8"))
+        return cls.from_public_fields(json.loads(Path(path).read_text("utf-8")))
+
+    @classmethod
+    def from_public_fields(cls, raw: dict):
         number, scenario = raw["question_number"], str(UUID(raw["scenario_id"]))
         question = raw["question"]["text"]
         if type(number) is not int or number < 1 or type(question) is not str or not question.strip():
@@ -26,9 +29,6 @@ class CTBenchCase:
             r"do not look for faults on device ([A-Za-z0-9_-]+)\b", question, flags=re.IGNORECASE,
         )))
         return cls(number, scenario, question, excluded)
-
-    def task_payload(self) -> dict:
-        return {"scenario_id": self.scenario_id, "task": {"id": self.question_number, "question": self.question}}
 
     def public_payload(self) -> dict:
         return {"question_number": self.question_number, "scenario_id": self.scenario_id,

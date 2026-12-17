@@ -85,6 +85,7 @@ NOTE_FORMAT_WITHOUT_FIELDS = "output format is mentioned but no field list was e
 NOTE_CONSTRAINT_WITHOUT_OBJECT = (
     "a device constraint was mentioned but no device identifier was extracted"
 )
+NOTE_AMBIGUOUS_CONSTRAINT = "a device restriction needs interpretation"
 
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+|(?<=[。！？])")
 _IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?![\d.])")
@@ -298,6 +299,12 @@ _REACHABILITY_CUES = re.compile(
     r"|不可达|无法访问|不能访问|访问不了|不通",
     re.IGNORECASE,
 )
+_ACCESS_PATH_FAILURE = re.compile(
+    r"^(?:the\s+)?(?:access|connection|connectivity)\s+from\s+"
+    r"([A-Za-z0-9_.:-]+)\s+to\s+([A-Za-z0-9_.:-]+)"
+    r"(?:\s*\([^()\n]+\))?\s+(?:fails?|failed|is\s+failing)\b",
+    re.IGNORECASE,
+)
 
 _SYMPTOM_MARKERS: tuple[tuple[str, str], ...] = (
     ("dual-master", "VRRP dual-master"),
@@ -354,6 +361,7 @@ _NARROWING_CUES = (
     re.compile(r"\bonly\b[^.]*\b(?:investigate|look at|read|examine|check)\b", re.IGNORECASE),
     re.compile(r"(?:仅|只)(?:调查|检查|读取|排查)"),
 )
+_AMBIGUOUS_RESTRICTION = re.compile(r"\b(?:keep|leave)\s+[^.!?]+?\s+(?:untouched|alone)\b", re.I)
 _INTENT_CUES = re.compile(
     r"\b(?:not planned|no plan|does not plan|do not plan|is not planned|won't deploy"
     r"|will not deploy|not intended to)\b|不计划|不打算|不会部署|未规划",
@@ -596,6 +604,26 @@ def _sentences(text: str) -> tuple[str, ...]:
     )
 
 
+def scoping_task_limits(question: str) -> tuple[str, ...]:
+    """Select explicit user constraints from the original task for Scoping."""
+    limits = []
+    for clause in _sentences(question):
+        if _OUTPUT_CUE.search(clause) or _SYMPTOM_OUTPUT_EXAMPLE.search(clause):
+            continue
+        if (
+            _INTENT_CUES.search(clause) or _AMBIGUOUS_RESTRICTION.search(clause)
+            or any(cue.search(clause) for cue in (*_READ_DENIAL_CUES, *_NARROWING_CUES))
+            or re.match(
+                r"^(?:constraint\s*[:：]|(?:please\s+)?(?:do not|don't|never|avoid)\b|"
+                r"约束[:：]?|禁止|请勿|不得|不要|仅限)",
+                clause, re.I,
+            )
+            or re.search(r"\b(?:must not|shall not|restricted to|not permitted to)\b", clause, re.I)
+        ):
+            limits.append(clause)
+    return tuple(dict.fromkeys(limits))
+
+
 def _symptoms(sentences: Iterable[str]) -> list[ReportedSymptom]:
     symptoms: list[ReportedSymptom] = []
     seen: set[str] = set()
@@ -620,6 +648,8 @@ def _symptoms(sentences: Iterable[str]) -> list[ReportedSymptom]:
 
 
 def _symptom_label(sentence: str) -> str | None:
+    if _ACCESS_PATH_FAILURE.search(sentence):
+        return "destination unreachable"
     lowered = sentence.casefold()
     for needle, label in _SYMPTOM_MARKERS:
         if needle in lowered:
@@ -655,7 +685,7 @@ def classify_symptom_type(description: str) -> SymptomType:
         return SymptomType.NEIGHBORSHIP_FAILURE
     if _DOWN_CUES.search(description) and _INTERFACE_TOKEN.search(description):
         return SymptomType.INTERFACE_DOWN
-    if _REACHABILITY_CUES.search(description):
+    if _REACHABILITY_CUES.search(description) or _ACCESS_PATH_FAILURE.search(description):
         return SymptomType.REACHABILITY_FAILURE
     return SymptomType.UNCLASSIFIED
 
@@ -694,6 +724,8 @@ def object_hints(text: str) -> tuple[str, ...]:
     hints: list[str] = []
     for match in _IPV4.finditer(text):
         hints.append(match.group(0))
+    if path := _ACCESS_PATH_FAILURE.search(text):
+        hints.extend(path.groups())
     for pattern in (_INTERFACE, _COMPOUND_NAME, _NAMED_OBJECT, _LEADING_OBJECT, _ACRONYM):
         for match in pattern.finditer(text):
             token = match.group(1) if match.groups() else match.group(0)
@@ -943,6 +975,7 @@ def _constraints(
     denied_read: list[str] = []
     excluded: list[str] = []
     unresolved_cue = False
+    ambiguous = False
     for sentence in sentences:
         devices = object_hints(sentence)
         if any(cue.search(sentence) for cue in _READ_DENIAL_CUES):
@@ -962,13 +995,15 @@ def _constraints(
                 requested.extend(devices)
             else:
                 unresolved_cue = True
+        elif _AMBIGUOUS_RESTRICTION.search(sentence):
+            ambiguous = True
     return (
         UserTaskConstraints(
             requested_devices=frozenset(requested),
             denied_read_devices=frozenset(denied_read),
             excluded_fault_targets=frozenset(excluded),
         ),
-        NOTE_CONSTRAINT_WITHOUT_OBJECT if unresolved_cue else None,
+        NOTE_CONSTRAINT_WITHOUT_OBJECT if unresolved_cue else NOTE_AMBIGUOUS_CONSTRAINT if ambiguous else None,
     )
 
 

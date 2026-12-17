@@ -78,7 +78,7 @@ class ReadPermissionPolicy:
 
     - `readable_devices` 不是“所有设备可读”，也不是工具能力集合。
     - `denied_read_devices` 不是 `excluded_fault_targets`。
-    - `supported_operations` 不是 Predicate Registry 的谓词集合。
+    - `supported_operations` 限定已安装的只读操作。
     - 授权通过不表示查询结果完整，也不表示任何 Claim 为 `TRUE`。
     - 授权失败不能伪装成“对象不存在”或“没有路由”。
 
@@ -116,18 +116,20 @@ class ReadPermissionPolicy:
             supported_operations: Gateway 当前注册且允许调用的只读能力标识。
             denied_operations: Host 显式禁止的操作标识；默认空集。
                 显式拒绝优先于 `supported_operations`。
-            allowed_config_sections: 允许读取的配置切片（如 'bgp'）；
-                默认为仅允许 'bgp'，'all' 必须经显式授权。
+            allowed_config_sections: 显式允许的配置切片；默认为空。
             denied_config_sections: 显式禁止的配置切片；默认空集。
         """
         self._supported = frozenset(supported_operations)
         self._denied = frozenset(denied_operations or ())
-        self._allowed_sections = (
-            frozenset(allowed_config_sections)
-            if allowed_config_sections is not None
-            else frozenset({"bgp"})
-        )
+        self._allowed_sections = frozenset(allowed_config_sections or ())
         self._denied_sections = frozenset(denied_config_sections or ())
+
+    @classmethod
+    def for_task(cls, task: TaskContract, *, operations: frozenset[str] | None = None) -> "ReadPermissionPolicy":
+        return cls(
+            set(task.allowed_operations if operations is None else operations), set(task.denied_operations),
+            set(task.allowed_config_sections), set(task.denied_config_sections),
+        )
 
     @property
     def supported_operations(self) -> frozenset[str]:
@@ -199,9 +201,9 @@ class ReadPermissionPolicy:
             raise ContractViolation("config section must be a string")
         if section in task.denied_config_sections:
             raise PermissionDenied(f"config section denied by task: {section}")
-        if structured_config and section not in task.allowed_config_sections:
+        if section not in task.allowed_config_sections:
             raise PermissionDenied(f"config section not allowed by task: {section}")
         if section in self._denied_sections:
             raise PermissionDenied(f"config section denied by policy: {section}")
-        if structured_config and section not in self._allowed_sections:
+        if section not in self._allowed_sections:
             raise PermissionDenied(f"config section not allowed by policy: {section}")

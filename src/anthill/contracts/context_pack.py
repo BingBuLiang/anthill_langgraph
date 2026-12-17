@@ -6,11 +6,9 @@ from typing import Annotated, Literal
 
 from pydantic import Field, JsonValue, StringConstraints
 
+from anthill.contracts.cognition import Hypothesis
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import DiagnosisGoal
-from anthill.contracts.claims import AtomicClaim
-from anthill.contracts.context import ContextNeed
-from anthill.contracts.discovery import DiscoveryIntent
 from anthill.contracts.enums import (
     BudgetResource,
     EvidenceOrigin,
@@ -19,27 +17,25 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.evidence import Coverage, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.intent import NetworkIntent
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ArchiveStatus, NormalizationStatus, RawOutputRef
-from anthill.contracts.paths import PathGoal, PathResult
-from anthill.contracts.relations import NetworkRelation
-from anthill.contracts.scopes import CandidateDomainProposal, ScopeReadiness
-from anthill.contracts.scoping import RelationApplicability, ScopingResult, StructuralRelationGroup
+from anthill.contracts.relations import TopologyNode
+from anthill.contracts.scopes import ScopeReadiness
+from anthill.contracts.scoping import ScopingResult, TopologyEdgeDetail
 
 FocusRef = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class ContextPackFocus(StrictModel):
-    """显式对象线索或需求身份；省略时由当前调查范围提供线索。"""
+    """显式对象线索；省略时由当前调查范围提供线索。"""
 
     object_hints: tuple[FocusRef, ...] = ()
-    need_ids: tuple[FocusRef, ...] = ()
     # 请求按证据 ID 投影**已提交**证据的明细（如被裁剪的 prefix-list 条目 /
     # route-map 序号）。只读已入库的 EvidenceRecord，绝不触发新的网络读取。
     evidence_detail_ids: tuple[FocusRef, ...] = ()
-    relation_refs: tuple[FocusRef, ...] = ()
+    topology_refs: tuple[FocusRef, ...] = ()
+    observation_refs: tuple[FocusRef, ...] = ()
     max_items: int = Field(default=12, ge=1, le=100)
     evidence_max_items: int | None = Field(default=None, ge=1, le=100)
 
@@ -77,31 +73,13 @@ class PackScope(StrictModel):
     fault_search_targets: tuple[str, ...]
     frontier_targets: tuple[str, ...]
     protocol_domains: tuple[str, ...]
-    candidate_domains: tuple[CandidateDomainProposal, ...]
-    omitted_candidate_domains: int = 0
 
 
-class RelationSummary(StrictModel):
-    relation: NetworkRelation
-    epoch_match: EpochMatch
-    applicability: RelationApplicability | None = None
-
-
-class PackNetworkContext(StrictModel):
-    revision: int
-    relevant_relations: tuple[RelationSummary, ...]
-    omitted: int = 0
-    relation_groups: tuple[StructuralRelationGroup, ...] = ()
-    omitted_groups: int = 0
-    omitted_relevant_conflict_groups: int = 0
-
-
-class PackContextNeeds(StrictModel):
-    revision: int
-    open: tuple[ContextNeed, ...] = ()
-    resolved: tuple[ContextNeed, ...] = ()
-    blocked: tuple[ContextNeed, ...] = ()
-    omitted: int = 0
+class PackTopology(StrictModel):
+    nodes: tuple[TopologyNode, ...] = ()
+    edges: tuple[TopologyEdgeDetail, ...] = ()
+    omitted_nodes: int = 0
+    omitted_edges: int = 0
 
 
 class EvidenceSummary(StrictModel):
@@ -124,9 +102,6 @@ class EvidenceSummary(StrictModel):
     派生记录**共享同一物理采样**（INV-10 谱系去重），不能被当作多次独立的
     交叉验证计权。
     """
-    # P0-2 按需明细：命中了 `ContextPackFocus.evidence_detail_ids` 的已提交证据，
-    # 在此投影其完整事实（不裁剪条目），且只读已入库记录、绝不触发网络读取。
-    detail_requested: bool = False
 
 
 class EvidenceSourceGroup(StrictModel):
@@ -190,67 +165,12 @@ class EvidenceLineage(StrictModel):
     deduplication_note: str = ""
 
 
-class FindingSummary(StrictModel):
-    claim: AtomicClaim
-    finding: VerificationFinding
-    epoch_match: EpochMatch
-    unavailable_evidence_refs: tuple[str, ...] = ()
-
-
-class HypothesisLineage(StrictModel):
-    r"""面向 L4 的**单条假设级**谱系去重投影（Phase 2，经 E-C-H 引用聚合）。
-
-    与 `ContextPack.evidence_lineage`（全 Case 级）不同，这里只统计**被该假设
-    引用**的 Findings（`Hypothesis.finding_refs`）所依托的证据来源：
-
-    \[
-    H \xrightarrow{\texttt{finding\_refs}} F
-    \xrightarrow{\texttt{evidence\_refs}} E
-    \xrightarrow{\texttt{observation\_id}} \{\mathrm{oid}\}
-    \]
-
-    - 经 `ledger.source_observation_ids()` 反同源聚合（INV-10），只描述“多次
-      独立物理采样”的**上界**：同源派生多条证据不得重复计权；
-    - **不删除同源语义不同的事实**：`lineage` 只做计数，不改变任一
-      `EvidenceRecord`（Phase 2 不变式 2）；
-    - **缓存重放不新增物理采集**：同一缓存观测重放复用同一 `observation_id`，
-      `source_observation_count` 不会因重放增长（Phase 2 不变式 3）；
-    - **单一充分源不强制再采集**：`lineage` 本身不产生任何读取计划，消费方
-      （L4 准入）据此判断“是否把共享来源误当独立交叉印证”，而不是据此要求
-      补采（Phase 2 不变式 4）。
-    """
-
-    hypothesis_ref: str
-    lineage: EvidenceLineage = EvidenceLineage()
-
-
 class CapabilitySummary(StrictModel):
     """任务允许提议的已注册能力，具体读取仍由 Host 准入。"""
 
     operation: str
-    discovery_intents: tuple[DiscoveryIntent, ...]
     required_parameters: tuple[str, ...]
     parameters: dict[str, JsonValue] | None = None
-
-
-class PackGap(StrictModel):
-    need_id: str
-    code: str
-    detail: str
-    source_ref: str | None = None
-
-
-class DiscoveryFeedback(StrictModel):
-    """本轮变化；引用指向同一份 Pack 中的关系、证据或需求摘要。"""
-
-    round_number: int
-    reads: int
-    scope_changed: bool
-    new_evidence_refs: tuple[str, ...] = ()
-    new_relation_refs: tuple[str, ...] = ()
-    changed_need_ids: tuple[str, ...] = ()
-    resolved_need_ids: tuple[str, ...] = ()
-    remaining_gaps: tuple[PackGap, ...] = ()
 
 
 class PackForensicLead(StrictModel):
@@ -279,7 +199,6 @@ class PackProtocolKnowledge(StrictModel):
         version: 该知识条目的语义版本。
         description: 语义面说明。
         object_types / operations / relation_types: 与该协议域相关的登记项名称。
-        candidate_domains: 已确立协议域时的候选机制方向 `(方向, 理由)`。
         forensic_leads: 面向 Agent 的主动取证线索。
         source: 知识来源。
     """
@@ -291,7 +210,6 @@ class PackProtocolKnowledge(StrictModel):
     object_types: tuple[str, ...] = ()
     operations: tuple[str, ...] = ()
     relation_types: tuple[str, ...] = ()
-    candidate_domains: tuple[tuple[str, str], ...] = ()
     forensic_leads: tuple[PackForensicLead, ...] = ()
     source: str = ""
 
@@ -313,7 +231,7 @@ class SkillCatalogEntry(StrictModel):
 class KnowledgeSlice(StrictModel):
     """Stage K2/K3 bounded Skill instruction or reference slice.
 
-    Strictly isolated from ObservationRecord, EvidenceSpan, EvidenceRecord, and Finding.
+    Strictly isolated from ObservationRecord, EvidenceSpan, or EvidenceRecord.
     """
 
     skill_id: str
@@ -346,6 +264,8 @@ class SkillLoadFeedback(StrictModel):
     applicability_status: str | None = None
     message: str
     matching_skills: tuple[SkillCatalogEntry, ...] = ()
+    suggested_skills: tuple[SkillCatalogEntry, ...] = ()
+    reused_result: bool = False
 
 
 class PackCapabilityTransparency(StrictModel):
@@ -376,143 +296,18 @@ class PackCapabilityTransparency(StrictModel):
     observed_evidence_operations: tuple[str, ...] = ()
 
 
-class HypothesisAssessmentAudit(StrictModel):
-    r"""L4-P2 某次**已受理**的假设档位变更的确定性审计痕。
+class HypothesisStateSummary(Hypothesis):
+    """A projection of the current hypothesis and its record revisions."""
 
-    宿主在受理 `DiagnosisTurn` 时，把该假设上一快照与本次快照做纯函数对比，
-    记录“这轮档位为什么变了”的结构化证据（新增 Finding、声明冲突、声明解释档），
-    并给出一条**不读语义**的判定 `note`：
-
-    - `DOWNGRADE_CONFLICT_BACKED`：降档且本轮声明了至少一条冲突 Finding；
-    - `DOWNGRADE_INSUFFICIENT_BACKED` / `DOWNGRADE_CONTRADICTED_BACKED`：降档但
-      解释档位声明为 `INSUFFICIENT`/`CONTRADICTED`（机制不足/决定性反证）；
-    - `DOWNGRADE_WITHOUT_CONFLICT_BACKING`：降档但既无冲突 Finding 也无
-      `INSUFFICIENT`/`CONTRADICTED` 声明——收入审计而非拒绝（定位迁移式弱化也
-      合法），由审计把“这次弱化的理由滞留在自由文本”这个问题显性化；
-    - `PROMOTION_FRESH_EVIDENCE` / `PROMOTION_WITHOUT_FRESH_EVIDENCE`：升档
-      是否伴随本轮新增 Finding。
-    """
-
-    revision: int
-    previous_assessment: str | None = None
-    assessment: str = ""
-    finding_delta: tuple[str, ...] = ()
-    supported_findings: tuple[str, ...] = ()
-    conflicting_findings: tuple[str, ...] = ()
-    explanation_status: str | None = None
-    mechanism_changed: bool = False
-    note: str = ""
-
-
-class HypothesisStateSummary(StrictModel):
-    r"""L4-P1/P2 持久假设状态的**单条投影**（宿主侧累加，确定性、无 LLM 输入）。
-
-    每次被受理的 `DiagnosisTurn` 都会 upsert 这条假设快照；`assessment`、
-    `rationale`、`finding_refs`、`fault_targets`、`explanation_status`、
-    `supported/conflicting_findings`、`unresolved_preconditions`、
-    `most_specific_localization` 或 `alternative_to` 与上一轮不同时向
-    `revisions` 追加一条，并生成一条确定性审计 `audits`（§5.4 档位变更的
-    证据基础）。它给出 Case 级“这条假设现在什么状态、为何改档、依据哪些
-    Finding”，是被轮内 `approved_turn` 之外可以跨轮引用的唯一事实来源。
-    """
-
-    investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED"] | None = None
-    ref: str
-    assessment: str
-    rationale: str = ""
-    mechanism: str = ""
-    finding_refs: tuple[str, ...] = ()
-    evidence_refs: tuple[str, ...] = ()
-    span_refs: tuple[str, ...] = ()
-    fault_targets: tuple[str, ...] = ()
-    explanation_status: str | None = None
-    supported_findings: tuple[str, ...] = ()
-    conflicting_findings: tuple[str, ...] = ()
-    unresolved_preconditions: tuple[str, ...] = ()
-    necessary_unknown_refs: tuple[str, ...] = ()
-    most_specific_localization: str | None = None
-    alternative_to: tuple[str, ...] = ()
-    evidence_assessment: str | None = None
-    assessment_basis_refs: tuple[str, ...] = ()
-    audits: tuple[HypothesisAssessmentAudit, ...] = ()
+    mechanism_version: int = 1
+    snapshot_version: int = 1
     first_revision: int = 0
     last_revision: int = 0
     revisions: tuple[int, ...] = ()
 
 
-class CriticalUnknownResolution(StrictModel):
-    r"""一次把该关键未知判为 `RESOLVED` 的验证决议（宿主侧记录）。
-
-    只由 `VerificationReport`（答案是 ANSWERED/REUSED_RESULT 且引用该 CU 的
-    Goal）写入：`revision` 是该决议发生时被受理的轮次（goal.diagnosis_revision），
-    `question` 是决议发生时该 CU 的问题形态，`finding_refs` 是支撑该决议的
-    终结 Finding。绝不由模型声明。
-    """
-
-    revision: int
-    question: str = ""
-    finding_refs: tuple[str, ...] = ()
-
-
-class QuestionActionLink(StrictModel):
-    action_ref: str
-    question_id: str
-    question_ref: str
-    revision: int
-    action: str
-
-
-class QuestionInvestigationResult(StrictModel):
-    link: QuestionActionLink
-    outcome: Literal["EXECUTED", "REJECTED"]
-    status: str
-    error_code: str | None = None
-    observation_refs: tuple[str, ...] = ()
-    evidence_refs: tuple[str, ...] = ()
-    span_refs: tuple[str, ...] = ()
-    finding_refs: tuple[str, ...] = ()
-    assessment_refs: tuple[str, ...] = ()
-    requires_disposition: bool = False
-
-
-class CriticalUnknownStateSummary(StrictModel):
-    """Current question judgment plus a separately tracked formal obligation.
-
-    The full view includes revision and formal resolution history. The GDA
-    projection omits the histories while preserving the current question and basis.
-    """
-
-    ref: str
-    question_id: str | None = None
-    question: str
-    questions: tuple[str, ...] = ()
-    hypothesis_refs: tuple[str, ...] = ()
-    investigation_value: str | None = None
-    target_objects: tuple[str, ...] = ()
-    disposition: Literal["OPEN", "ANSWERED", "DROPPED"] = "OPEN"
-    disposition_reason: str | None = None
-    answer: str | None = None
-    answer_basis_refs: tuple[str, ...] = ()
-    latest_investigation: QuestionInvestigationResult | None = None
-    # Formal verification status; ordinary dispositions cannot discharge it.
-    status: Literal["OPEN", "BLOCKED", "RESOLVED", "SUPERSEDED", "STALE"] = "OPEN"
-    blocked_reason: str | None = None
-    supersedes_ref: str | None = None
-    superseded_by: str | None = None
-    first_revision: int = 0
-    last_revision: int = 0
-    resolutions: tuple[CriticalUnknownResolution, ...] = ()
-
-
 class EpistemicStateSummary(StrictModel):
-    r"""L4-P1 Case 级持久认识状态投影（宿主侧确定性累加）。
-
-    只包含经 `_review_turn` 受理的假设/未知，与经验证报告决议的解析——
-    两个权威来源都不是模型自述。默认空元组。
-    """
-
     hypotheses: tuple[HypothesisStateSummary, ...] = ()
-    critical_unknowns: tuple[CriticalUnknownStateSummary, ...] = ()
 
 
 class ReadFeedback(StrictModel):
@@ -523,8 +318,8 @@ class ReadFeedback(StrictModel):
     coverage: Coverage | None = None
     evidence_refs: tuple[str, ...] = ()
     error_code: str | None = None
-    known_peer_ips: tuple[str, ...] | None = None
-    known_peer_observation_id: str | None = None
+    capture_scope: dict[str, str | None] | None = None
+    archived_stdout: dict[str, JsonValue] | None = None
     truncated: bool = False
     adapter_calls: int = Field(ge=0, le=1)
     physical_reads: int | None = Field(default=None, ge=0, le=1)
@@ -537,6 +332,7 @@ class ObservationSummary(StrictModel):
     device: str
     operation: str
     status: ObservationStatus
+    command: str | None = None
     collected_at: datetime | None = None
     error_code: str | None = None
     raw_archive_status: ArchiveStatus | None = None
@@ -558,12 +354,10 @@ class ContextPack(StrictModel):
     omitted_inventory_devices: int = 0
     device_platforms: dict[str, str] = {}
     device_capabilities: dict[str, dict[str, str]] = {}
-    capability_probe_issues: dict[str, str] = {}
     task_constraints: PackTaskConstraints
     investigation_scope: PackScope
     target_epochs: ContextEpochs
-    network_context: PackNetworkContext
-    context_needs: PackContextNeeds
+    topology: PackTopology
     protocol_knowledge: tuple[PackProtocolKnowledge, ...] = ()
     r"""范围已确立协议域的结构化知识投影（供辅助 Agent 消费）。
 
@@ -584,14 +378,6 @@ class ContextPack(StrictModel):
     不断言跨源独立，也不删除任何语义不同的事实。归入 `evidence_summary` 一起
     交给 L4，使“多次独立交叉验证”的表述落到真实采样次数。
     """
-    hypothesis_lineage: tuple[HypothesisLineage, ...] = ()
-    r"""**假设级**谱系去重投影（Phase 2，经 E-C-H 引用聚合）。
-
-    L4 提出 Hypothesis 后，按 `finding_refs → findings → evidence_refs →
-    observation_id` 聚合每一条假设所依托的源观测；只描述“该假设的支撑来自
-    多少次独立物理采样”，不删除同源语义不同的事实，不因重放新增物理采集，
-    也不据此强制再采集。默认空元组（尚未提出假设或未投影）。
-    """
     epistemic_state: EpistemicStateSummary = EpistemicStateSummary()
     r"""L4-P1 Case 级持久认识状态（宿主侧确定性累加投影）。
 
@@ -599,21 +385,18 @@ class ContextPack(StrictModel):
     `DiagnosisTurn` 与已提交验证报告确定性推导；模型不声明自己的生命周期。
     默认空——尚未提出假设或构造方未注入时为零投影。
     """
-    finding_summary: tuple[FindingSummary, ...]
+    cognition_graph: dict[str, JsonValue] | None = None
+    prior_verification_reports: list[dict[str, JsonValue]] = Field(default_factory=list)
     available_capabilities: tuple[CapabilitySummary, ...]
     capability_transparency: PackCapabilityTransparency = PackCapabilityTransparency()
     """L1 能力透明投影：区分模型可表达 / 适配器可读 / 策略允许 / 案例已观察到。"""
-    budget_stage: Literal["DISCOVERY", "VERIFICATION"]
+    budget_stage: Literal["INITIALIZATION", "VERIFICATION"]
     remaining_budget: dict[BudgetResource, int]
-    discovery_feedback: DiscoveryFeedback | None = None
     read_feedback: ReadFeedback | None = None
-    question_result: QuestionInvestigationResult | None = None
     authorized_investigation: dict[str, JsonValue] = {}
     observation_summary: tuple[ObservationSummary, ...] = ()
     omitted_observations: int = 0
     scoping_result: ScopingResult | None = None
-    path_result: PathResult | None = None
-    prior_path_goals: tuple[PathGoal, ...] = ()
     retained_spans: tuple[EvidenceSpan, ...] = ()
     omitted_retained_spans: int = 0
     evidence_access_options: dict[str, JsonValue] = {}
@@ -624,4 +407,3 @@ class ContextPack(StrictModel):
     omitted_knowledge_slices: int = 0
     skill_feedback: SkillLoadFeedback | None = None
     omitted_evidence: int = 0
-    omitted_findings: int = 0

@@ -2,15 +2,13 @@ r"""L1 结构化协议知识模型：带版本、可校验、可被 L1 各层消
 
 **它是什么**
 
-这是一份《协议域知识》的**数据 + 查询 API**，不是新的规则引擎。真值判定、证据
-覆盖、授权决策仍全部由既有的 Predicate / Checker / Capability / Policy 组件负责；
+这是一份《协议域知识》的**数据 + 查询 API**，不是新的规则引擎。证据覆盖与授权由 Capability 和 Policy 处理。
 本模块用一份**可版本化、可校验**的注册表回答“某个协议域涉及哪些对象、哪些观测
 操作、哪些关系类型、被文本证据命中时该往哪个机制方向调查、该补哪条发现需求”。
 把这类知识从 prompt 文本搬进可查询的结构，是为了让四条已有的通路（而不是一个新
 引擎）都能消费同一份事实：
 
 - ``anthill.case.interpretation``：症状 / 上下文文本 → $\Pi$（文本证据推断协议域）；
-- ``anthill.case.scoping_seed``：$\Pi$ 已确立 → 候选机制方向 $\Phi$ + 精确发现需求；
 - ``anthill.case.context_pack``：$\Pi$ → 面向辅助 Agent 的结构化协议知识摘要；
 - ``anthill.network.capabilities``：能力声明的 `protocol_domains` 词汇表校验。
 
@@ -28,7 +26,7 @@ r"""L1 结构化协议知识模型：带版本、可校验、可被 L1 各层消
 **为什么“规则”留在既有引擎里**
 
 协议知识描述“这个协议有哪些语义面”，不描述“怎么判定真值”。判定真值属于
-Checker / Predicate；因此本模块不提供任何 `verify(claim) -> TruthValue` 之类入口。
+Agent 的独立评价仍由 REPORT 承载。
 """
 
 from __future__ import annotations
@@ -40,10 +38,8 @@ from re import search as _search
 from pydantic import Field, field_validator, model_validator
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.case import SymptomType
 from anthill.contracts.enums import ObjectType
 from anthill.contracts.relations import NetworkRelationType
-from anthill.contracts.scopes import CandidateDomain, ContextNeedKind, NeedAnswerTarget
 
 DEFAULT_SCHEMA_VERSION = "protocol-knowledge-v1"
 """知识表 schema 版本；注册表复用该值标记整表的可校验性。
@@ -62,37 +58,6 @@ def _mentions(haystack: str, keyword: str) -> bool:
     """
     pattern = rf"(?<![a-z]){_esc(keyword)}(?![a-z])"
     return _search(pattern, haystack) is not None
-
-
-class ProtocolNeedTemplate(StrictModel):
-    r"""协议域已确立时，为**每台可绑定设备**生成一条精确发现需求的模板。
-
-    **为什么带症状类型**
-
-    同一条“协议域已知”的事实，在不同症状标签下要问的问题不一样：不可达时问
-    “路由上下文里的邻居”，会话失败时问“这次失败涉及的邻居”。模板按
-    `(symptom_type, protocol)` 匹配，只在与标签一致时生效。
-
-    **边界**
-
-    - 模板不是查询语言：`answer_target` 只能取 `NeedAnswerTarget` 的封闭值；
-    - 模板里的 `{device}` 由消费方按可绑定设备逐个填充；没有 `{device}` 的模板
-      无法表达“按设备拆开”，因此校验要求必须包含该占位符；
-    - 问句必须是可调查的问题，不能把疑似原因写成前提。
-    """
-
-    symptom_type: SymptomType
-    kind: ContextNeedKind
-    answer_target: NeedAnswerTarget | None = None
-    question_template: str = Field(min_length=1)
-    purpose: str = Field(min_length=1)
-
-    @field_validator("question_template")
-    @classmethod
-    def _device_placeholder(cls, value: str) -> str:
-        if "{device}" not in value:
-            raise ValueError("a protocol need template must contain {device}")
-        return value
 
 
 class ForensicLead(StrictModel):
@@ -123,8 +88,6 @@ class ProtocolDomainKnowledge(StrictModel):
         object_types: 与该协议域相关的已登记对象类型。
         operations: 与该协议域相关的观测操作名（与能力注册表一致）。
         relation_types: 与该协议域相关的已登记关系类型。
-        candidate_domains: 协议域已确立时值得优先调查的机制方向 $\Phi$（方向，不是结论）。
-        need_templates: 协议域已确立时的精确发现需求模板。
         forensics: 面向辅助 Agent 的主动取证线索。
         source: 条目来源；用于审计知识是内置还是外部引入。
         notes: 自由文本备注（不参与判定）。
@@ -140,8 +103,6 @@ class ProtocolDomainKnowledge(StrictModel):
     object_types: tuple[ObjectType, ...] = ()
     operations: tuple[str, ...] = ()
     relation_types: tuple[NetworkRelationType, ...] = ()
-    candidate_domains: tuple[tuple[CandidateDomain, str], ...] = ()
-    need_templates: tuple[ProtocolNeedTemplate, ...] = ()
     forensics: tuple[ForensicLead, ...] = ()
     source: str = "anthill-builtin"
     notes: str = ""
@@ -165,10 +126,6 @@ class ProtocolDomainKnowledge(StrictModel):
         ):
             if len(set(values)) != len(values):
                 raise ValueError(f"{name} must not repeat a value")
-        if len({domain for domain, _ in self.candidate_domains}) != len(
-            self.candidate_domains
-        ):
-            raise ValueError("candidate_domains must not repeat a domain")
         return self
 
 
@@ -230,18 +187,6 @@ class ProtocolKnowledgeRegistry:
         entry = self._entries.get(domain.strip().casefold())
         return () if entry is None else entry.relation_types
 
-    def candidate_domains_for(
-        self, domain: str
-    ) -> tuple[tuple[CandidateDomain, str], ...]:
-        r"""协议域已确立时的候选机制方向（$\Phi$ 的种子，不是结论）。"""
-        entry = self._entries.get(domain.strip().casefold())
-        return () if entry is None else entry.candidate_domains
-
-    def discovery_templates_for(self, domain: str) -> tuple[ProtocolNeedTemplate, ...]:
-        r"""协议域已确立时的精确发现需求模板。"""
-        entry = self._entries.get(domain.strip().casefold())
-        return () if entry is None else entry.need_templates
-
     def forensics_for(self, domain: str) -> tuple[ForensicLead, ...]:
         entry = self._entries.get(domain.strip().casefold())
         return () if entry is None else entry.forensics
@@ -287,39 +232,6 @@ _REGISTRY = ProtocolKnowledgeRegistry()
 """进程内默认注册表；内置知识在导入时注册。"""
 
 
-def _bgp_templates() -> tuple[ProtocolNeedTemplate, ...]:
-    return (
-        ProtocolNeedTemplate(
-            symptom_type=SymptomType.REACHABILITY_FAILURE,
-            kind=ContextNeedKind.LOGICAL_RELATION,
-            answer_target=NeedAnswerTarget.BGP_PEER_LEAD,
-            question_template=(
-                "Which BGP peers does {device} report as routing context for the "
-                "reported unreachability?"
-            ),
-            purpose=(
-                "one named peer turns an unreachability report into a concrete "
-                "neighbour object; it does not claim the session is established, that "
-                "the peer list is complete, or that this peer explains the symptom"
-            ),
-        ),
-        ProtocolNeedTemplate(
-            symptom_type=SymptomType.NEIGHBORSHIP_FAILURE,
-            kind=ContextNeedKind.LOGICAL_RELATION,
-            answer_target=NeedAnswerTarget.BGP_PEER_LEAD,
-            question_template=(
-                "Which BGP peers does {device} report, given the reported session "
-                "failure or flap?"
-            ),
-            purpose=(
-                "a named peer turns a session-failure report into a concrete neighbour "
-                "object; it does not claim the session is established, that the peer "
-                "list is complete, or that this peer explains the failure"
-            ),
-        ),
-    )
-
-
 _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
     ProtocolDomainKnowledge(
         domain="bgp",
@@ -354,24 +266,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
             NetworkRelationType.BGP_PEER_CONFIGURED,
             NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER,
         ),
-        candidate_domains=(
-            (
-                CandidateDomain.ROUTE_PROPAGATION,
-                "bgp is a routing protocol; the symptom may be a gap in how the route "
-                "is produced or propagated",
-            ),
-            (
-                CandidateDomain.ROUTING_POLICY,
-                "bgp import/export policies can filter a prefix before it reaches the "
-                "routing table",
-            ),
-            (
-                CandidateDomain.ROUTE_SELECTION_INSTALLATION,
-                "the route may exist in an adj-rib view yet fail best-path selection or "
-                "installation into loc-rib",
-            ),
-        ),
-        need_templates=_bgp_templates(),
         forensics=(
             ForensicLead(
                 question="Which BGP neighbours does the device currently report, and in "
@@ -414,12 +308,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         description="Open Shortest Path First: an IGP with adjacency, LSA flooding and SPF.",
         keywords=("ospf",),
         acronyms=("OSPF", "ISIS"),
-        candidate_domains=(
-            (
-                CandidateDomain.ROUTE_PROPAGATION,
-                "ospf is an IGP; adjacency or LSA-flooding issues land here",
-            ),
-        ),
     ),
     ProtocolDomainKnowledge(
         domain="vrrp",
@@ -433,18 +321,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         acronyms=("VRRP",),
         object_types=(ObjectType.VRRP_INSTANCE, ObjectType.INTERFACE),
         relation_types=(NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,),
-        candidate_domains=(
-            (
-                CandidateDomain.FIRST_HOP_REDUNDANCY,
-                "vrrp defines the roles (master/backup) behind a virtual address; role "
-                "and state are the direct mechanism",
-            ),
-            (
-                CandidateDomain.L2_CONNECTIVITY,
-                "vrrp advertisements travel inside an L2 domain; a split L2 domain can "
-                "produce the same symptom without any redundancy misconfiguration",
-            ),
-        ),
         forensics=(
             ForensicLead(
                 question="Which VRRP instances and VRIDs does the device report, and in "
@@ -467,13 +343,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         keywords=("vlan", "vlanif", "trunk"),
         acronyms=("VLAN", "VXLAN"),
         object_types=(ObjectType.INTERFACE,),
-        candidate_domains=(
-            (
-                CandidateDomain.L2_CONNECTIVITY,
-                "vlan membership and trunking define the L2 broadcast domain between "
-                "interfaces",
-            ),
-        ),
     ),
     ProtocolDomainKnowledge(
         domain="l2",
@@ -486,17 +355,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         keywords=("stp", "lacp", "eth-trunk", "port-channel", "链路聚合"),
         acronyms=("LACP", "STP", "RSTP", "LLDP"),
         object_types=(ObjectType.INTERFACE,),
-        candidate_domains=(
-            (
-                CandidateDomain.L2_CONNECTIVITY,
-                "stp/lacp/eth-trunk govern the L2 topology between interfaces",
-            ),
-            (
-                CandidateDomain.INTERFACE_STATE,
-                "a blocked spanning-tree port or a down aggregate link reads as "
-                "interface state",
-            ),
-        ),
     ),
     ProtocolDomainKnowledge(
         domain="mpls",
@@ -505,12 +363,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         description="Multiprotocol Label Switching: label distribution on top of routing.",
         keywords=("mpls", "ldp", "vpnv4"),
         acronyms=("MPLS",),
-        candidate_domains=(
-            (
-                CandidateDomain.ROUTE_PROPAGATION,
-                "mpls label distribution rides on routing information propagation",
-            ),
-        ),
     ),
     ProtocolDomainKnowledge(
         domain="nat",
@@ -539,12 +391,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         keywords=("route-policy", "route-map", "路由策略"),
         object_types=(ObjectType.ROUTING_POLICY, ObjectType.ROUTE_MAP_ENTRY),
         relation_types=(NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER,),
-        candidate_domains=(
-            (
-                CandidateDomain.ROUTING_POLICY,
-                "route-policy / route-map is the routing-policy mechanism layer",
-            ),
-        ),
     ),
     ProtocolDomainKnowledge(
         domain="forwarding",
@@ -552,12 +398,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         version="v1",
         description="The FIB and data-plane behaviour that carries traffic once selected.",
         keywords=("forwarding", "fib", "转发表"),
-        candidate_domains=(
-            (
-                CandidateDomain.FORWARDING,
-                "the forwarding table and data-plane behaviour live here",
-            ),
-        ),
     ),
     ProtocolDomainKnowledge(
         domain="tcp-ip",
@@ -639,16 +479,6 @@ def relation_types_for(domain: str) -> tuple[NetworkRelationType, ...]:
     return _REGISTRY.relation_types_for(domain)
 
 
-def candidate_domains_for(domain: str) -> tuple[tuple[CandidateDomain, str], ...]:
-    r"""协议域已确立时的候选机制方向（方向，不是结论）。"""
-    return _REGISTRY.candidate_domains_for(domain)
-
-
-def discovery_templates_for(domain: str) -> tuple[ProtocolNeedTemplate, ...]:
-    r"""协议域已确立时的精确发现需求模板。"""
-    return _REGISTRY.discovery_templates_for(domain)
-
-
 def forensics_for(domain: str) -> tuple[ForensicLead, ...]:
     return _REGISTRY.forensics_for(domain)
 
@@ -670,9 +500,6 @@ __all__ = [
     "ForensicLead",
     "ProtocolDomainKnowledge",
     "ProtocolKnowledgeRegistry",
-    "ProtocolNeedTemplate",
-    "candidate_domains_for",
-    "discovery_templates_for",
     "forensics_for",
     "get_protocol",
     "known_domains",

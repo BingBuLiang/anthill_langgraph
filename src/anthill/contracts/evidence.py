@@ -145,130 +145,11 @@ class VersionAnchor(StrictModel):
 
 
 class EvaluationContext(StrictModel):
-    r"""一次 Claim 验证所固定的目标时间、目标版本与语义版本条件。
+    """Time, epoch and evidence model constraints for applicability checks.
 
-    **形式化定义**
-
-    设 $\Sigma$ 为字符串空间。设计文档把单次检查上下文定义为
-
-    \[
-    \chi=(\tau^{target},\nu^{target},\mu),
-    \]
-
-    其中：
-
-    - $\tau^{target}$ 是目标时间点或时间窗口；
-    - $\nu^{target}$ 是目标配置/状态版本约束；
-    - $\mu$ 是 Checker、模型与语义版本要求。
-
-    本类把 $\nu^{target}$ 拆成配置与状态两个维度，因此实现中的上下文是
-
-    \[
-    \chi^{(\mathrm{impl})}
-    =(t^{target},\nu^{target}_{cfg},
-    \nu^{target}_{state},\mu),
-    \]
-
-    其中 $t^{target}$、$\nu^{target}_{cfg}$、$\nu^{target}_{state}$
-    均允许为 $\bot$，而 $\mu$ 必须是非空字符串。
-
-    该上下文回答的是：“要在什么时间、什么版本状态下，
-    用哪套 Checker/模型语义来解释这个 Claim？”
-
-    **符号约定**
-
-    | 符号 | 含义 | 对应字段 |
-    | --- | --- | --- |
-    | $t^{target}$ | 目标时间起点；$\bot$ 表示未指定 | `target_time` |
-    | $t^{target}_{end}$ | 目标时间窗口终点；$\bot$ 表示单瞬态/当前 | `target_time_end` |
-    | $\mu^{time}$ | 目标时间语义 | `target_time_semantics` |
-    | $\nu^{target}_{cfg}$ | 目标配置版本约束；$\bot$ 表示未指定 | `config_epoch` |
-    | $\nu^{target}_{state}$ | 目标状态版本约束；$\bot$ 表示未指定 | `state_epoch` |
-    | $\mu$ | Checker/模型/语义版本要求，必须非空 | `checker_model_version` |
-    | $\chi$ | 单次验证上下文 | 本对象整体 |
-    | $\tau^{target}$ | 设计文档中的目标时间 | 对应 `target_time` + `target_time_end` |
-
-    **不变量与语义**
-
-    1. **语义版本要求非空**：$\mu\in\Sigma^{+}$。
-
-    2. **未指定不等于任意值**：
-
-        \[
-        t^{target}=\bot
-        \;\not\Rightarrow\;
-        \text{“可以匹配任意目标时间”}.
-        \]
-
-        `None` 只表示当前未声明该约束。`target_time=None` 的默认含义是
-        `CURRENT`（按当前快照验证）；显式给出目标时间后，语义由
-        `target_time_semantics` 决定。
-
-    3. **目标时间语义（$\mu^{time}$）是验证方声明，不是证据字段**：
-        `TargetTimeSemantics` 由调用方按 Claim 语义选择，`assess_applicability`
-        据此判定时间对齐；在某段时间内是否**持续成立**（充分性）属于
-        Checker/需求，不在这里下结论。窗口语义不能凭空把单点观测扩展成
-        “贯穿全程”。
-
-    4. **上下文参与 Finding 语义，但不参与 Claim 身份**：
-        同一个 Atomic Claim 可以在不同 $\chi$ 下被反复检查，
-        产生不同的 Finding。$\chi$ 不应写入 Claim 的稳定身份。
-
-    5. **目标版本不是观测版本**：$\nu^{target}$ 是“希望论断成立的时间/版本”，
-        而 `VersionAnchor` 中的版本是“证据实际观测到的时间/版本”。
-        两者必须通过适用性检查关联，不能因为字段同名就直接相等。
-
-    6. **Checker 版本要求与实际执行版本分离**：
-        `checker_model_version` 是本次验证要求的语义版本；
-        `VerificationFinding.checker_version` 是实际执行并产生结果的版本。
-        两者必须兼容，但当前模型不自动校验。
-
-    **特别不能混同的事**
-
-    - `EvaluationContext` 不是 `VersionAnchor`：前者是验证目标条件，
-      后者是证据的观测锚点。
-    - `target_time` 不是 `VersionAnchor.observed_at`：目标时间可以指向故障发生时，
-      而证据可能是在之后采集的。
-    - `target_time_end` 不是证据的 `collection_ended_at`：前者是验证目标窗口，
-      后者是证据查询执行窗口。
-    - `checker_model_version` 不是实际 `checker_version`。
-    - `None` 不是“任意时间/任意版本”，也不是“最新”。
-    - 只有 `target_time`（无终点）表示精确瞬态；只有在 `target_time_end` 参与时
-      才是窗口语义，且仍需 `target_time_semantics` 支持才可以判“贯穿”。
-
-    **当前实现边界**
-
-    本类校验：
-
-    - `target_time` 为 `AwareDatetime | None`；
-    - `target_time_end` 为 `AwareDatetime | None`；
-    - 两个 Epoch 字段为 `str | None`；
-    - `checker_model_version` 非空；
-    - 同时给出目标窗口时 $t^{target}\le t^{target}_{end}$。
-
-    以下约束不在模型内：
-
-    - 版本字符串的语法、排序与兼容性；
-    - `None` 的具体运行时语义（由适用性/需求路由决定）；
-    - 与 Evidence 版本锚点的匹配；
-    - 与实际 Checker 版本的兼容性检查；
-    - 目标对象或 Claim 的绑定关系。
-
-    Attributes:
-        target_time: 目标时间起点 $t^{target}$；
-            `None` 表示未指定，不是任意时间。
-        target_time_end: 目标时间窗口终点 $t^{target}_{end}$；
-            `None` 表示单瞬态（或当前快照）。给出时表示窗口语义，
-            由 `target_time_semantics` 决定如何比对。
-        target_time_semantics: 目标时间语义 $\mu^{time}$，默认 `CURRENT`。
-        config_epoch: 目标配置版本约束 $\nu^{target}_{cfg}$；
-            `None` 表示未指定，不是通配符。
-        state_epoch: 目标运行状态版本约束 $\nu^{target}_{state}$；
-            `None` 表示未指定，不是通配符。
-        checker_model_version: Checker 语义模型版本。
-        semantic_model_version: 本次验证接受的网络事实或证据模型版本。
-        semantics_profile_id: 预检选定的语义档身份。
-        semantics_profile_digest: 预检选定的语义档内容摘要。
+    Compare these target conditions with the observed VersionAnchor. A missing
+    epoch does not match an arbitrary version. A single observation cannot
+    establish that a condition held throughout a requested time window.
     """
 
     target_time: AwareDatetime | None = None
@@ -276,17 +157,7 @@ class EvaluationContext(StrictModel):
     target_time_semantics: TargetTimeSemantics = TargetTimeSemantics.CURRENT
     config_epoch: str | None = None
     state_epoch: str | None = None
-    checker_model_version: str = Field(min_length=1)
-    semantic_model_version: str | None = Field(default=None, min_length=1)
-    semantics_profile_id: str | None = Field(default=None, min_length=1)
-    semantics_profile_digest: str | None = Field(
-        default=None, pattern=r"^sha256:[a-f0-9]{64}$"
-    )
-
-    @property
-    def evidence_model_version(self) -> str:
-        """Read legacy contexts whose evidence and checker model versions shared a field."""
-        return self.semantic_model_version or self.checker_model_version
+    semantic_model_version: str | None = Field(min_length=1)
 
     @model_validator(mode="after")
     def _target_window_is_ordered(self) -> "EvaluationContext":
@@ -298,7 +169,6 @@ class EvaluationContext(StrictModel):
         ):
             raise ValueError("target window must start at or before it ends")
         return self
-
 
 
 class Coverage(StrictModel):
@@ -409,7 +279,7 @@ class Coverage(StrictModel):
     - `domain` 的语法、解析与作用域规范化；
     - `domain` 与 Claim Scope / ObjectRef 的一致性；
     - `completeness` 与实际查询分页、截断情况的对应关系；
-    - `negative_proof` 是否真的由 Schema/Checker 的闭域契约支持；
+    - `negative_proof` 是否真的由 查询 Schema 的闭域契约支持；
     - 缺失字段、截断位置与 Lineage；
     - 正向/负向证明条件的完整推导。
 
@@ -508,17 +378,6 @@ class EvidenceRef(StrictModel):
         同一 `observation_id` 可以对应不同 `evidence_id`，分别指向配置片段、
         路由表片段或其他结构化字段。
 
-    4. **一个 EvidenceRef 可以服务多个 Finding**：
-        证据引用是共享的，不应为了让每个 Claim 拥有独立证据而复制原始文本。
-
-    5. **身份分离**：
-        $\mathrm{eid}$、$\mathrm{oid}$、`claim_id`、`finding_id` 是不同身份。
-        `evidence_id` 不能冒充 Claim 身份，`observation_id` 也不能冒充 Evidence 身份。
-
-    6. **引用存在不等于证据当前有效**：
-        本对象不携带 `Validity`。即使 EvidenceRef 存在，也必须由 Ledger/Runtime
-        判断它在目标上下文 $\chi$ 下是否仍然适用。
-
     **特别不能混同的事**
 
     - `EvidenceRef` 不是 `ObservationRecord`：前者是受控逻辑引用，后者是原始观测记录。
@@ -527,7 +386,7 @@ class EvidenceRef(StrictModel):
     - EvidenceRef 存在不表示读取或解析一定成功；执行状态属于 `ObservationRecord` / Gateway，
       不能因为存在引用就推断观测有效。
     - EvidenceRef 存在不表示任何 Claim 为 TRUE；它只表示“这里有一个可引用的证据片段”。
-    - 证据有效不等于对特定 Claim 充分；充分性还取决于谓词、断言方向与 Coverage。
+    - 证据有效性与对特定 Claim 的充分性分别评价。
 
     **当前实现边界**
 
@@ -699,9 +558,8 @@ class EvidenceRecord(StrictModel):
     **不变量与关键语义**
 
     1. **证据与断言真值解耦（INV-04）**：
-       `EvidenceRecord` 是经过解释与锚定的网络局部事实载荷，不是最终的
-       `VerificationFinding`。它只声明“在某覆盖与版本下观察到了事实 $\phi$”，
-       不直接向任何高层 `AtomicClaim` 签发 TRUE/FALSE。
+       `EvidenceRecord` 是经过解释与锚定的网络局部事实载荷，用于说明“在某覆盖与版本下观察到了事实 $\phi$”，
+       Agent 根据材料表达认识评价。
 
     2. **单次原始回显，多条逻辑证据（Section 3.5）**：
        一次完整的网络采集（`ObservationRecord`）可以通过不同的提取规则
@@ -730,8 +588,7 @@ class EvidenceRecord(StrictModel):
     **特别不能混同的事**
 
     - `evidence_id` 不是 `observation_id`：一个 Observation 可以对应多个 Evidence 片段。
-    - `EvidenceRecord` 不是 `VerificationFinding`：证据记录事实，
-      Finding 记录 Checker 对特定 Claim 的裁决。
+    - `EvidenceRecord` 保存具有来源与适用范围的材料。
     - `fact` 不是自由推理文本：必须是由解析器规范化的键值结构化事实。
     - `subject_key` 不是模糊查询条件：必须是全局唯一且规范化的实体/域标识。
     - `capability` 不是 `evidence_id` 的一部分：`evidence_id` 里那个后缀是

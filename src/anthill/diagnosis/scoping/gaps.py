@@ -23,6 +23,7 @@ from collections.abc import Iterable
 from enum import StrEnum
 
 from anthill.case.interpretation import (
+    NOTE_AMBIGUOUS_CONSTRAINT,
     NOTE_CONSTRAINT_WITHOUT_OBJECT,
     NOTE_FORMAT_WITHOUT_FIELDS,
     TaskInterpretationDraft,
@@ -67,6 +68,7 @@ class InterpretationGap(StrEnum):
     NO_READABLE_SEED = "NO_READABLE_SEED"
     FORMAT_WITHOUT_FIELDS = "FORMAT_WITHOUT_FIELDS"
     CONSTRAINT_WITHOUT_OBJECT = "CONSTRAINT_WITHOUT_OBJECT"
+    AMBIGUOUS_CONSTRAINT = "AMBIGUOUS_CONSTRAINT"
     NO_PROTOCOL_DOMAIN = "NO_PROTOCOL_DOMAIN"
     UNCLASSIFIED_SYMPTOM = "UNCLASSIFIED_SYMPTOM"
 
@@ -137,5 +139,7 @@ def detect_gaps(
         gaps.append(InterpretationGap.FORMAT_WITHOUT_FIELDS)
     if any(note.startswith(NOTE_CONSTRAINT_WITHOUT_OBJECT) for note in draft.notes):
         gaps.append(InterpretationGap.CONSTRAINT_WITHOUT_OBJECT)
+    if NOTE_AMBIGUOUS_CONSTRAINT in draft.notes:
+        gaps.append(InterpretationGap.AMBIGUOUS_CONSTRAINT)
 
     return tuple(dict.fromkeys(gaps))

@@ -6,57 +6,134 @@ from pydantic import Field, JsonValue, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import DiagnosisDecision
+from anthill.contracts.cognition import BoundRef
+from anthill.contracts.enums import DiagnosisDecision, EvidenceOrigin
 from anthill.contracts.evidence import ConfigPath, VersionAnchor
+from anthill.contracts.evidence_access import EvidenceQuote, EvidenceSpan
 from anthill.contracts.network import ReadScope
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1600)]
+DirectBasisRef = Annotated[Text, Field(json_schema_extra={"pattern": "^(ev:|span:|claim:)"})]
+ReportRef = Annotated[Text, Field(json_schema_extra={"pattern": "^REPORT:"})]
+HypothesisRef = Annotated[Text, Field(json_schema_extra={"pattern": "^hyp:"})]
 
 
 class FaultAnchor(StrictModel):
-    """Use the exact Evidence subject and slice, or a specific observed-state subject."""
+    """Agent's localization of a specific configuration entry or observed state."""
 
-    hypothesis_ref: Text
-    kind: Literal["CONFIGURATION", "NON_CONFIGURATION"]
+    hypothesis_ref: Text = Field(description="Selected hyp: ID or an alias bound by the paired reasoning update.")
+    kind: Literal["CONFIGURATION", "NON_CONFIGURATION"] = Field(
+        description="CONFIGURATION requires a configuration source from the anchored device. Use NON_CONFIGURATION for an observed-state subject.",
+    )
     device: Text
-    subject_key: Text
-    evidence_ref: Text
+    localization: Text = Field(
+        description="Specific configuration object or observed state in operator-facing terms.",
+    )
+    evidence_ref: Text = Field(
+        description="Applicable delivered Evidence ID. Replayed CLI configuration anchors require span_ref.",
+    )
+    span_ref: Text | EvidenceQuote | None = Field(
+        default=None,
+        description="A retained stdout span, a delivered receipt with optional byte coordinates, or an exact quote from the anchored observation.",
+    )
     contribution: Text
     destination: Text | None = None
     fault_port: Text | None = None
     fault_reason: Text | None = None
 
 
+class FaultAnchorBinding(StrictModel):
+    """Authoritative provenance of a Host-admitted FaultAnchor."""
+
+    evidence_id: str
+    observation_id: str
+    subject_key: str
+    origin: EvidenceOrigin
+    operation: str
+    version: VersionAnchor
+    config_path: ConfigPath | None = None
+    source_config_digest: str | None = None
+    stdout_digest: str | None = None
+    span: EvidenceSpan | None = None  # Content identity and the recorded source of this Span.
+    citation_receipt_ids: tuple[str, ...] = ()  # Confirmed delivery to the producer of this citation.
+    claims: tuple[BoundRef, ...] = Field(default=(), exclude_if=lambda value: not value)
+    anchor_object: str | None = None
+    anchor_entry: str | None = None
+
+
+class DiagnosisBasisBinding(StrictModel):
+    """Source bindings for one explicitly adopted reference."""
+
+    reference: str
+    claims: tuple[BoundRef, ...] = ()
+    sources: tuple[FaultAnchorBinding, ...]
+
+
+class ResponseAnchor(StrictModel):
+    device: Text
+    object: Text = Field(description="Configuration object or observed-state subject on device.")
+    entry: Text = Field(description="Specific entry or state. For a raw span, quote the exact line.")
+    evidence: Text = Field(description="One delivered Span or substantive Evidence ID covering the entry.")
+    kind: Literal["CONFIGURATION", "NON_CONFIGURATION"] = "CONFIGURATION"
+    destination: Text | None = None
+    fault_port: Text | None = None
+    fault_reason: Text | None = None
+
+
+class SelectedMechanism(StrictModel):
+    hypothesis: HypothesisRef = Field(description="Current, delivered Hypothesis version_ref.")
+    reports: tuple[ReportRef, ...] = Field(
+        max_length=16, description="Adopt delivered independent full-mechanism REPORT IDs for this mechanism.",
+    )
+    anchor: ResponseAnchor
+
+
+class SymptomExplanation(StrictModel):
+    symptom: Text = Field(description="Exact symptom_id from the Task.")
+    explanation: Text
+    hypotheses: tuple[HypothesisRef, ...] = Field(
+        default=(), max_length=16, description="Selected mechanisms explaining this symptom. Required when selecting multiple mechanisms.",
+    )
+
+
 class DecisionBasis(StrictModel):
     """Agent interpretation grounded in current Evidence."""
 
     rationale: Text
-    evidence_refs: tuple[Text, ...] = ()
+    evidence_refs: tuple[Text, ...] = Field(
+        default=(), description="Current delivered Evidence IDs. Use anchors.span_ref for exact raw citations.",
+    )
 
     @model_validator(mode="after")
     def require_basis(self) -> "DecisionBasis":
         if not self.evidence_refs:
-            raise ValueError("Provide at least one Evidence reference")
+            raise PydanticCustomError(
+                "diagnosis_decision_evidence_required",
+                "Supply at least one current delivered Evidence ID in evidence_refs.",
+                {"field": "evidence_refs"},
+            )
         return self
 
 
 class AlternativeJudgment(DecisionBasis):
-    hypothesis_ref: Text
+    hypothesis_ref: HypothesisRef = Field(description="Current delivered version of an unselected hypothesis.")
     disposition: Literal["REFUTED", "SAME_RCA", "COEXISTS", "CHANGES_RCA", "UNRESOLVED"]
-    anchor_evidence_ref: Text | None = None
+    anchor_evidence_ref: Text | None = Field(default=None, description="Current delivered Evidence ID for the alternative anchor.")
 
 
 class ContradictionJudgment(StrictModel):
     rationale: Text
-    finding_refs: tuple[Text, ...] = ()
-    evidence_refs: tuple[Text, ...] = ()
-    finding_ref: Text
+    evidence_refs: tuple[Text, ...] = Field(default=(), description="Current delivered Evidence IDs for the contradiction.")
     disposition: Literal["SUPERSEDED_BY_REVISION", "NON_DECISIVE", "DECISIVE"]
 
     @model_validator(mode="after")
     def require_basis(self) -> "ContradictionJudgment":
-        if not self.finding_refs and not self.evidence_refs:
-            raise ValueError("Provide at least one Evidence or Finding reference")
+        if not self.evidence_refs:
+            raise PydanticCustomError(
+                "diagnosis_contradiction_basis_required",
+                "Supply a current Evidence ID in evidence_refs.",
+                {"field": "evidence_refs"},
+            )
         return self
 
 
@@ -100,30 +177,6 @@ class SkillLoadProposal(StrictModel):
         return self
 
 
-class CandidateInterpretation(StrictModel):
-    """Agent's evidence-grounded candidate interpretation of raw observations (SDO-P3).
-
-    Never constitutes a deterministic Fact, EvidenceRecord, or VerificationFinding.
-    """
-
-    ref: Text = Field(max_length=64)
-    kind: Literal["DIRECT_READING", "COMBINATION_INFERENCE"] = "DIRECT_READING"
-    claim_text: Text
-    target_objects: tuple[Text, ...] = Field(default=(), max_length=6)
-    span_refs: tuple[Text, ...] = Field(
-        default=(), max_length=8, description="Retained raw evidence span IDs, not Evidence IDs."
-    )
-    evidence_refs: tuple[Text, ...] = Field(
-        default=(), max_length=12,
-        description="Current structured Evidence IDs from evidence_summary.",
-    )
-    depends_on_interpretations: tuple[Text, ...] = Field(default=(), max_length=6)
-    knowledge_refs: tuple[Text, ...] = Field(default=(), max_length=6)
-    hypothesis_refs: tuple[Text, ...] = Field(default=(), max_length=4)
-    relation_to_hypothesis: Literal["INDICATES", "COUNTERINDICATES"] = "INDICATES"
-    unresolved_preconditions: tuple[Text, ...] = Field(default=(), max_length=6)
-
-
 class DiagnosisDecisionProposal(StrictModel):
     """The actionable part of delta is carried by the enclosing DiagnosisTurn."""
 
@@ -132,14 +185,29 @@ class DiagnosisDecisionProposal(StrictModel):
     scope_revision: int = Field(ge=0)
     evidence_version: Text
     selected_hypotheses: tuple[Text, ...] = ()
+    report_refs: tuple[Text, ...] = ()
     anchors: tuple[FaultAnchor, ...] = ()
-    causal_adequacy: DecisionBasis | None = None
     explained_symptoms: tuple[Text, ...] = ()
     alternatives: tuple[AlternativeJudgment, ...] = ()
     contradictions: tuple[ContradictionJudgment, ...] = ()
-    blocking_unknown_refs: tuple[Text, ...] = ()
-    investigation_value: Text | None = None
     follow_up: Text | None = None
+    summary: Text | None = None
+    basis: tuple[Text, ...] = ()
+    unresolved: tuple[Text, ...] = ()
+    limitations: tuple[Text, ...] = ()
+    symptom_explanations: tuple[SymptomExplanation, ...] = ()
+    hypothesis_bindings: tuple[BoundRef, ...] = ()
+    mechanism_versions: dict[str, int] = {}
+    reports_by_hypothesis: dict[str, tuple[str, ...]] = {}
+    report_fingerprints: dict[str, str] = {}
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_historical_proposal(cls, value):
+        if isinstance(value, dict) and {"causal_adequacy", "investigation_value"} & value.keys():
+            return {key: item for key, item in value.items()
+                    if key not in {"causal_adequacy", "investigation_value"}}
+        return value
 
 
 class DiagnosisResult(StrictModel):
@@ -151,12 +219,21 @@ class DiagnosisResult(StrictModel):
     localization: dict[str, str]
     mechanisms: dict[str, str]
     configuration_sources: dict[str, ConfigPath] = {}
+    anchor_bindings: dict[str, FaultAnchorBinding] = {}
     fault_reasons: dict[str, str] = {}
-    finding_refs: tuple[str, ...] = ()
-    supporting_findings: tuple[str, ...]
-    conflicting_findings: tuple[str, ...]
     evidence_versions: dict[str, VersionAnchor]
     evidence_ids: tuple[str, ...] = ()
+    basis_bindings: tuple[DiagnosisBasisBinding, ...] = ()
+    action_identity: tuple[str, str] | None = None
+    action_digest: str | None = None
     config_epoch: str | None = None
     semantic_profile_digests: tuple[str, ...] = ()
     host_admission: Literal["ACCEPTED_GROUNDED_AGENT_JUDGMENT"] = "ACCEPTED_GROUNDED_AGENT_JUDGMENT"
+
+    @property
+    def diagnostic_decision(self) -> Literal["complete", "partial", "abstain"]:
+        return {
+            DiagnosisDecision.CONCLUDE: "complete",
+            DiagnosisDecision.PARTIAL: "partial",
+            DiagnosisDecision.ABSTAIN: "abstain",
+        }[self.proposal.decision]

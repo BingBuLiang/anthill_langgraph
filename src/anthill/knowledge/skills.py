@@ -3,7 +3,7 @@ r"""Declarative Skill Registry, secure loader, and bounded session knowledge man
 Design invariants:
 - Knowledge Extension is orthogonal to Semantic Extension (`CapabilityRegistry`).
 - Skills are declarative data only: they never grant CLI permissions, execute scripts,
-  register Capabilities/Predicates/Parsers, or alter Evidence/Finding/Claim truth.
+  register capabilities or parsers, or alter Evidence or Claim evaluations.
 - Progressive disclosure:
   - Stage K0: Global `SkillRegistry` metadata index (no body in model context).
   - Stage K1: Bounded `SkillCatalogEntry` list + `search()` catalog browse.
@@ -17,8 +17,9 @@ import hashlib
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.context_pack import (
@@ -29,7 +30,7 @@ from anthill.contracts.context_pack import (
 from anthill.network.capabilities import CapabilityRegistry
 
 MAX_SKILL_FILE_BYTES = 64_000
-DEFAULT_MAX_CATALOG_ENTRIES = 6
+DEFAULT_MAX_CATALOG_ENTRIES: int | None = None
 DEFAULT_MAX_SLICE_CHARS = 2400
 DEFAULT_MAX_SKILL_CHARS = 4000
 DEFAULT_MAX_TOTAL_KNOWLEDGE_CHARS = 6000
@@ -60,6 +61,9 @@ class SkillMetadata(StrictModel):
     version: str
     kind: Literal["vendor", "diagnostic"]
     summary: str
+    title: str = ""
+    aliases: tuple[str, ...] = ()
+    keywords: tuple[str, ...] = ()
     applicability: SkillApplicability = SkillApplicability()
     topics: tuple[str, ...] = ()
     related_capabilities: tuple[str, ...] = ()
@@ -208,13 +212,24 @@ class SkillRegistry:
         self._documents = dict(documents)
 
     @classmethod
-    def from_directory(cls, root: Path) -> SkillRegistry:
+    def from_directory(
+        cls, root: Path, *, only_subtrees: tuple[str, ...] | None = None,
+    ) -> SkillRegistry:
         if not root.exists():
             return cls({})
         resolved_root = root.resolve()
         documents: dict[str, LoadedSkillDocument] = {}
         seen_paths: set[Path] = set()
-        for skill_file in sorted(root.rglob("SKILL.md")):
+        if only_subtrees is None:
+            search_roots = (root,)
+        else:
+            if any(not re.fullmatch(r"[a-z][a-z0-9_-]*", x) for x in only_subtrees):
+                raise ValueError("invalid skill subtree")
+            search_roots = tuple(root / name for name in only_subtrees)
+            if any(p.is_symlink() or p.is_junction() for p in search_roots):
+                raise ValueError("linked skill subtree is not allowed")
+        skill_files = (item for base in search_roots for item in base.rglob("SKILL.md"))
+        for skill_file in sorted(skill_files):
             raw = _read_confined_markdown(skill_file, resolved_root)
             resolved_skill = skill_file.resolve()
             if resolved_skill in seen_paths:
@@ -246,6 +261,10 @@ class SkillRegistry:
                 os_versions=tuple(str(v) for v in app_raw.get("os_versions", [])),
                 protocols=tuple(str(p).lower() for p in app_raw.get("protocols", [])),
             )
+            heading = re.search(r"^# (.+)$", body, re.MULTILINE)
+            title = str(fm.get("title") or (heading[1] if heading else ""))
+            aliases = tuple(str(alias) for alias in fm.get("aliases", ()))
+            keywords = tuple(str(word) for word in fm.get("keywords", ()))
             topics = tuple(str(t).lower() for t in (fm.get("topics") or []))
             related_caps = tuple(str(c) for c in (fm.get("related_capabilities") or []))
             refs = tuple(str(r) for r in (fm.get("references") or []))
@@ -268,6 +287,7 @@ class SkillRegistry:
                 version=version,
                 kind=kind,  # type: ignore[arg-type]
                 summary=summary,
+                title=title, aliases=aliases, keywords=keywords,
                 applicability=applicability,
                 topics=topics,
                 related_capabilities=related_caps,
@@ -348,7 +368,7 @@ class SkillSessionState:
     protocol_domains: frozenset[str] = frozenset()
     capabilities: CapabilityRegistry | None = None
     allowed_operations: frozenset[str] = frozenset()
-    max_catalog_entries: int = DEFAULT_MAX_CATALOG_ENTRIES
+    max_catalog_entries: int | None = DEFAULT_MAX_CATALOG_ENTRIES
     max_slice_chars: int = DEFAULT_MAX_SLICE_CHARS
     max_skill_chars: int = DEFAULT_MAX_SKILL_CHARS
     max_total_chars: int = DEFAULT_MAX_TOTAL_KNOWLEDGE_CHARS
@@ -364,6 +384,9 @@ class SkillSessionState:
     _hypothesis_refs_by_key: dict[tuple[str, str], set[str]] = field(default_factory=dict)
     _historical_slices: dict[str, KnowledgeSlice] = field(default_factory=dict)
     _ref_aliases: dict[str, str] = field(default_factory=dict)
+    _confirmed_slices: set[str] = field(default_factory=set)
+    _inherited_slices: set[str] = field(default_factory=set)
+    _last_search: tuple[tuple, tuple[SkillMetadata, ...], tuple[SkillMetadata, ...]] | None = None
 
     @staticmethod
     def canonical_ref(slice_obj: KnowledgeSlice) -> str:
@@ -383,6 +406,53 @@ class SkillSessionState:
 
     def historical_slices(self) -> tuple[KnowledgeSlice, ...]:
         return tuple(self._historical_slices.values())
+
+    def confirm_delivery(self, refs: Collection[str]) -> None:
+        self._confirmed_slices.update(self.knowledge_refs().intersection(refs))
+
+    def reuse_confirmed(self, source: SkillSessionState) -> None:
+        """Reuse exact, applicable content while retaining independent delivery."""
+        for item in reversed(source.slices()[0]):
+            ref = self.canonical_ref(item)
+            key = (item.skill_id, item.section_id)
+            doc = self.registry.get(item.skill_id)
+            if (
+                ref not in source._confirmed_slices or key in self._active_slices
+                or ref in self._historical_slices or doc is None or self.registry is not source.registry
+            ):
+                continue
+            status, verified = evaluate_applicability(
+                doc.metadata, platforms=self.platforms, platform_versions=self.platform_versions,
+                protocol_domains=self.protocol_domains,
+            )
+            if status != "PLATFORM_AGNOSTIC" and not verified:
+                continue
+            size = len(item.content)
+            if size > self.max_slice_chars or any(
+                size + used > limit for used, limit in (
+                    (sum(len(s.content) for k, s in self._active_slices.items() if k[0] == item.skill_id),
+                     self.max_skill_chars),
+                    (sum(len(s.content) for s in self._active_slices.values()), self.max_total_chars),
+                )
+            ):
+                continue
+            self._activate(item.model_copy(update={
+                "applicability_status": status, "version_verified": verified,
+                "referenced_by_hypotheses": (),
+            }))
+            self._inherited_slices.add(ref)
+
+    def _activate(self, item: KnowledgeSlice) -> None:
+        key = (item.skill_id, item.section_id)
+        ref = self.canonical_ref(item)
+        self._active_slices[key] = item
+        self._historical_slices.setdefault(ref, item)
+        self._ref_aliases[f"{item.skill_id}:{item.section_id}"] = ref
+        if item.section_id == "SKILL":
+            self._ref_aliases[item.skill_id] = ref
+        if key in self._lru_order:
+            self._lru_order.remove(key)
+        self._lru_order.append(key)
 
     def bind_hypothesis_knowledge(self, hyp_ref: str, knowledge_refs: Collection[str]) -> None:
         for raw_ref in knowledge_refs:
@@ -405,12 +475,14 @@ class SkillSessionState:
             "omitted_knowledge_slices": self._omitted_slices,
         }
 
-    def _catalog_entry(self, meta: SkillMetadata) -> SkillCatalogEntry:
+    def _catalog_entry(
+        self, meta: SkillMetadata, protocol_domains: Collection[str] | None = None,
+    ) -> SkillCatalogEntry:
         app_status, _ = evaluate_applicability(
             meta,
             platforms=self.platforms,
             platform_versions=self.platform_versions,
-            protocol_domains=self.protocol_domains,
+            protocol_domains=self.protocol_domains if protocol_domains is None else protocol_domains,
         )
         loaded_sections = tuple(
             sec for (sid, sec) in self._active_slices if sid == meta.skill_id
@@ -429,12 +501,14 @@ class SkillSessionState:
             loaded_sections=loaded_sections,
         )
 
-    def _relevance_score(self, meta: SkillMetadata) -> tuple[int, str]:
+    def _relevance_score(
+        self, meta: SkillMetadata, protocol_domains: Collection[str],
+    ) -> tuple[int, str]:
         app_status, _ = evaluate_applicability(
             meta,
             platforms=self.platforms,
             platform_versions=self.platform_versions,
-            protocol_domains=self.protocol_domains,
+            protocol_domains=protocol_domains,
         )
         score = 0
         if app_status == "PLATFORM_MISMATCH":
@@ -443,28 +517,44 @@ class SkillSessionState:
             score += 5
         elif app_status == "PLATFORM_AGNOSTIC":
             score += 3
-        if set(meta.topics) & self.protocol_domains:
+        if set(meta.topics).intersection(protocol_domains):
             score += 4
         return (-score, meta.skill_id)
 
-    def catalog(self) -> tuple[tuple[SkillCatalogEntry, ...], int]:
-        metas = sorted(self.registry.all_metadata(), key=self._relevance_score)
-        relevant = [
-            self._catalog_entry(m)
-            for m in metas
-            if self._relevance_score(m)[0] < 10
-        ]
-        visible = tuple(relevant[: self.max_catalog_entries])
+    def catalog(
+        self, *, protocol_domains: Collection[str] | None = None,
+    ) -> tuple[tuple[SkillCatalogEntry, ...], int]:
+        domains = self.protocol_domains if protocol_domains is None else protocol_domains
+        metas = sorted(self.registry.all_metadata(), key=lambda meta: self._relevance_score(meta, domains))
+        visible = tuple(self._catalog_entry(m, domains) for m in metas[: self.max_catalog_entries])
         omitted = max(0, len(metas) - len(visible))
         return visible, omitted
 
-    def slices(self) -> tuple[tuple[KnowledgeSlice, ...], int]:
+    def slices(
+        self, *, active_hypotheses: Collection[str] | None = None,
+        applicable_domains: Collection[str] | None = None,
+        for_model: bool = False,
+    ) -> tuple[tuple[KnowledgeSlice, ...], int]:
         ordered = []
         for key in self._lru_order:
             s = self._active_slices.get(key)
             if s is not None:
-                refs = tuple(sorted(self._hypothesis_refs_by_key.get(key, set())))
-                ordered.append(s.model_copy(update={"referenced_by_hypotheses": refs}))
+                if for_model and self.canonical_ref(s) in self._inherited_slices & self._confirmed_slices:
+                    continue
+                if applicable_domains is not None:
+                    doc = self.registry.get(s.skill_id)
+                    if doc is None or doc.metadata.version != s.skill_version:
+                        continue
+                    status, _ = evaluate_applicability(
+                        doc.metadata, platforms=self.platforms, platform_versions=self.platform_versions,
+                        protocol_domains=applicable_domains,
+                    )
+                    if status in {"PLATFORM_MISMATCH", "PLATFORM_MATCH_VERSION_MISMATCH", "PROTOCOL_UNSCOPED"}:
+                        continue
+                refs = self._hypothesis_refs_by_key.get(key, set())
+                if active_hypotheses is not None:
+                    refs = refs.intersection(active_hypotheses)
+                ordered.append(s.model_copy(update={"referenced_by_hypotheses": tuple(sorted(refs))}))
         return tuple(ordered), self._omitted_slices
 
     def take_feedback(self) -> SkillLoadFeedback | None:
@@ -478,18 +568,44 @@ class SkillSessionState:
 
     def search(self, query: str) -> SkillLoadFeedback:
         self._discovery_calls += 1
-        q = query.strip().lower()
-        matches: list[SkillCatalogEntry] = []
-        for meta in self.registry.all_metadata():
-            haystack = " ".join(
-                (meta.skill_id, meta.summary, *meta.topics, *meta.references)
-            ).lower()
-            if q in haystack:
-                matches.append(self._catalog_entry(meta))
+        normalized = " ".join(query.casefold().split())
+        search_key = (normalized, self.registry, self.platforms, self.protocol_domains,
+                      tuple(sorted(self.platform_versions.items())))
+        reused = self._last_search is not None and self._last_search[0] == search_key
+        if reused:
+            _, matches, suggestions = self._last_search
+        else:
+            terms = set(re.findall(r"[^\W_]+", normalized))
+            scored = []
+            for meta in self.registry.all_metadata():
+                names = " ".join((meta.skill_id, meta.title, *meta.aliases)).casefold()
+                text = " ".join((
+                    names, meta.summary, *meta.topics, *meta.keywords, *meta.references,
+                    *meta.applicability.protocols,
+                )).casefold()
+                name_hits = len(terms.intersection(re.findall(r"[^\W_]+", names)))
+                hits = len(terms.intersection(re.findall(r"[^\W_]+", text)))
+                phrase = bool(normalized and normalized in text)
+                if hits or phrase:
+                    matched = phrase or hits >= min(2, len(terms))
+                    score = (-int(normalized == meta.skill_id), -int(phrase), -name_hits, -hits)
+                    scored.append((score, self._relevance_score(meta, self.protocol_domains), matched, meta))
+            ranked = sorted(scored, key=lambda row: row[:2])
+            matches = tuple(row[3] for row in ranked if row[2])
+            suggestions = tuple(row[3] for row in ranked if not row[2])[:3] if not matches else ()
+            self._last_search = search_key, matches, suggestions
+
+        guidance = ""
+        if matches or suggestions:
+            guidance = " Load an applicable candidate by its skill_id."
+        if self.max_catalog_entries is not None and len(matches) > self.max_catalog_entries:
+            guidance += " Use a more specific query to see other matches."
         fb = SkillLoadFeedback(
             status="CATALOG_SEARCHED",
-            message=f"Found {len(matches)} skill(s) matching {query!r}.",
-            matching_skills=tuple(matches[: self.max_catalog_entries]),
+            message=f"Found {len(matches)} skill(s) matching {query!r}." + guidance,
+            matching_skills=tuple(self._catalog_entry(meta) for meta in matches[:self.max_catalog_entries]),
+            suggested_skills=tuple(self._catalog_entry(meta) for meta in suggestions),
+            reused_result=reused,
         )
         self._last_feedback = fb
         return fb
@@ -507,7 +623,8 @@ class SkillSessionState:
                 status="NOT_FOUND",
                 skill_id=skill_id,
                 section_id=section,
-                message=f"Invalid or unknown skill_id {skill_id!r}.",
+                message=(f"Invalid or unknown skill_id {skill_id!r}. "
+                         "Search the skill catalog for a valid skill ID."),
             )
             self._last_feedback = fb
             return fb
@@ -518,7 +635,8 @@ class SkillSessionState:
                 status="NOT_FOUND",
                 skill_id=skill_id,
                 section_id=section,
-                message=f"Skill {skill_id!r} is not registered.",
+                message=(f"Skill {skill_id!r} is not registered. "
+                         "Search the skill catalog for a valid skill ID."),
             )
             self._last_feedback = fb
             return fb
@@ -535,11 +653,16 @@ class SkillSessionState:
                 skill_id=skill_id,
                 section_id=section,
                 applicability_status=app_status,
-                message=f"Skill {skill_id!r} does not apply to target device platform(s).",
+                message=(f"Skill {skill_id!r} does not apply to target device platform(s). "
+                         "Choose a skill for the target platform from the catalog."),
             )
             self._last_feedback = fb
             return fb
 
+        # The catalog returns SKILL as the main section's ID. Accept that ID
+        # on lookup while preserving explicitly declared reference sections.
+        if section == "SKILL" and section not in doc.reference_bodies:
+            section = None
         section_id = section if section is not None else "SKILL"
         if section is not None:
             if not _SAFE_SECTION_ID.fullmatch(section) or section not in doc.reference_bodies:
@@ -548,7 +671,11 @@ class SkillSessionState:
                     skill_id=skill_id,
                     section_id=section,
                     applicability_status=app_status,
-                    message=f"Section {section!r} is not declared in skill {skill_id!r}.",
+                    message=(
+                        f"Section {section!r} is not declared in skill {skill_id!r}. "
+                        f"Available sections: {', '.join(doc.metadata.references) or 'none'}; "
+                        "omit section to load the main skill."
+                    ),
                 )
                 self._last_feedback = fb
                 return fb
@@ -566,6 +693,7 @@ class SkillSessionState:
             and existing.content_digest == digest
         ):
             self._reused_calls += 1
+            self._inherited_slices.discard(self.canonical_ref(existing))
             self._hypothesis_refs_by_key.setdefault(key, set()).update(active_hypothesis_refs)
             if key in self._lru_order:
                 self._lru_order.remove(key)
@@ -575,7 +703,78 @@ class SkillSessionState:
                 skill_id=skill_id,
                 section_id=section_id,
                 applicability_status=app_status,
-                message=f"Reused active knowledge slice {skill_id}:{section_id}.",
+                message=f"Reused knowledge slice {skill_id}:{section_id}.\n{existing.content}",
+            )
+            self._last_feedback = fb
+            return fb
+
+        canonical = f"{skill_id}:{section_id}@{doc.metadata.version}#{digest[:12]}"
+        previous = self._historical_slices.get(canonical)
+        if previous is not None:
+            if previous.content_digest != digest:
+                fb = SkillLoadFeedback(
+                    status="IDENTITY_CONFLICT",
+                    skill_id=skill_id,
+                    section_id=section_id,
+                    message="Knowledge label already identifies a different historical projection.",
+                )
+                self._last_feedback = fb
+                return fb
+
+            if len(previous.content) > min(
+                self.max_slice_chars, self.max_skill_chars, self.max_total_chars
+            ):
+                fb = SkillLoadFeedback(
+                    status="BUDGET_EXHAUSTED", skill_id=skill_id, section_id=section_id,
+                    applicability_status=app_status,
+                    message="The cached knowledge slice exceeds the current projection budget.",
+                )
+                self._last_feedback = fb
+                return fb
+            # Restore the original projection, evicting other active slices as needed.
+            # Reprojection would change the content associated with its historical identity.
+            while True:
+                others = [(k, s) for k, s in self._active_slices.items() if k != key]
+                skill_over = (
+                    sum(len(s.content) for k, s in others if k[0] == skill_id)
+                    + len(previous.content) > self.max_skill_chars
+                )
+                total_over = (
+                    sum(len(s.content) for _, s in others) + len(previous.content)
+                    > self.max_total_chars
+                )
+                if not skill_over and not total_over:
+                    break
+                candidates = [
+                    k for k in self._lru_order
+                    if k != key and (not skill_over or k[0] == skill_id)
+                ]
+                if not candidates:
+                    fb = SkillLoadFeedback(
+                        status="BUDGET_EXHAUSTED", skill_id=skill_id, section_id=section_id,
+                        applicability_status=app_status,
+                        message="The cached knowledge slice exceeds the current projection budget.",
+                    )
+                    self._last_feedback = fb
+                    return fb
+                evict_key = next(
+                    (k for k in candidates if not self._hypothesis_refs_by_key.get(k)),
+                    candidates[0],
+                )
+                self._active_slices.pop(evict_key, None)
+                self._lru_order.remove(evict_key)
+                self._omitted_slices += 1
+            self._inherited_slices.discard(canonical)
+            self._activate(previous.model_copy(update={
+                "applicability_status": app_status, "version_verified": version_verified,
+            }))
+            self._hypothesis_refs_by_key.setdefault(key, set()).update(active_hypothesis_refs)
+            self._reused_calls += 1
+            fb = SkillLoadFeedback(
+                status="REUSED", skill_id=skill_id, section_id=section_id,
+                applicability_status=app_status,
+                message=(f"Restored cached knowledge slice {skill_id}:{section_id}.\n"
+                         f"{previous.content}"),
             )
             self._last_feedback = fb
             return fb
@@ -588,7 +787,8 @@ class SkillSessionState:
                 skill_id=skill_id,
                 section_id=section_id,
                 applicability_status=app_status,
-                message="Skill load call budget exhausted for this Case.",
+                message=("Skill load call budget exhausted for this Case. "
+                         "Use already loaded knowledge or continue without a new load."),
             )
             self._last_feedback = fb
             return fb
@@ -599,14 +799,17 @@ class SkillSessionState:
             for (sid, _), s in self._active_slices.items()
             if sid == skill_id and (sid, _) != key
         )
-        allowed_chars = min(self.max_slice_chars, max(0, self.max_skill_chars - skill_used))
-        if allowed_chars == 0:
+        allowed_chars = min(
+            self.max_slice_chars, self.max_total_chars, max(0, self.max_skill_chars - skill_used)
+        )
+        if allowed_chars <= 0:
             fb = SkillLoadFeedback(
                 status="BUDGET_EXHAUSTED",
                 skill_id=skill_id,
                 section_id=section_id,
                 applicability_status=app_status,
-                message=f"Per-skill projection budget exhausted for {skill_id!r}.",
+                message=(f"Knowledge projection budget exhausted for {skill_id!r}. "
+                         "Use already loaded knowledge or continue without this section."),
             )
             self._last_feedback = fb
             return fb
@@ -663,16 +866,8 @@ class SkillSessionState:
             referenced_by_hypotheses=tuple(sorted(active_hypothesis_refs)),
         )
         self._load_calls += 1
-        self._active_slices[key] = new_slice
-        canonical = self.canonical_ref(new_slice)
-        self._historical_slices.setdefault(canonical, new_slice)
-        self._ref_aliases[f"{skill_id}:{section_id}"] = canonical
-        if section_id == "SKILL":
-            self._ref_aliases[skill_id] = canonical
+        self._activate(new_slice)
         self._hypothesis_refs_by_key.setdefault(key, set()).update(active_hypothesis_refs)
-        if key in self._lru_order:
-            self._lru_order.remove(key)
-        self._lru_order.append(key)
 
         fb = SkillLoadFeedback(
             status="LOADED",
@@ -685,4 +880,23 @@ class SkillSessionState:
         return fb
 
 
-DEFAULT_SKILL_REGISTRY = SkillRegistry.from_directory(_SKILL_ROOT)
+if TYPE_CHECKING:
+    DEFAULT_SKILL_REGISTRY: SkillRegistry
+
+
+@cache
+def default_skill_registry() -> SkillRegistry:
+    # Do not scan unselected skill collections when an explicit registry is provided.
+    return SkillRegistry.from_directory(_SKILL_ROOT)
+
+
+def builtin_diagnostic_skills() -> SkillRegistry:
+    """Load native checklists, never historical papers in the literature subtree."""
+    return SkillRegistry.from_directory(_SKILL_ROOT, only_subtrees=("diagnostics", "vendors"))
+
+
+def __getattr__(name: str) -> SkillRegistry:
+    # Preserve the historical import for external callers without eager file reads.
+    if name == "DEFAULT_SKILL_REGISTRY":
+        return default_skill_registry()
+    raise AttributeError(name)

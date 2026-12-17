@@ -17,13 +17,12 @@ class PathKind(StrEnum):
     BEHAVIOR_CANDIDATE = "BEHAVIOR_CANDIDATE"
 
 
-class PathGoal(StrictModel):
+class PathQuery(StrictModel):
     kind: PathKind
     start: ObjectRef
     target: ObjectRef | None = None
     target_prefix_list: str | None = Field(default=None, min_length=1, max_length=120)
     policy_stage: Literal["bgp_import", "bgp_export"] | None = None
-    investigation_topic: str | None = Field(default=None, max_length=160)
     max_hops: int = Field(default=4, ge=1, le=6)
     max_paths: int = Field(default=3, ge=1, le=5)
 
@@ -71,7 +70,6 @@ class PathGap(StrictModel):
     detail: str
     relation_refs: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
-    finding_refs: tuple[str, ...] = ()
     observation_refs: tuple[str, ...] = ()
 
 
@@ -81,15 +79,14 @@ class PathHop(StrictModel):
     prefix_list: str | None = None
     route_map_sequence: int | None = None
     relation_type: str
-    record_refs: tuple[str, ...]
+    edge_refs: tuple[str, ...]
+    material_refs: tuple[str, ...] = ()
     original_source: ObjectRef
     original_target: ObjectRef
     direction: Literal["FORWARD", "INVERSE_QUERY", "LOCAL_COMPOSITION"]
     origin: RelationOrigin
     applicability: Literal["CURRENT"] = "CURRENT"
     corroborated: bool = False
-    candidate_disposition: Literal["UNVERIFIED", "CONFIRMED"] | None = None
-    candidate_conditions: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
     span_refs: tuple[str, ...] = ()
     observation_refs: tuple[str, ...] = ()
@@ -107,7 +104,7 @@ class StructuralPath(StrictModel):
 
 
 class PathResult(StrictModel):
-    goal: PathGoal
+    query: PathQuery
     paths: tuple[StructuralPath, ...] = ()
     gaps: tuple[PathGap, ...] = ()
     completeness: Literal["COMPLETE", "PARTIAL", "UNKNOWN"] = "UNKNOWN"
@@ -116,4 +113,3 @@ class PathResult(StrictModel):
     omitted_gaps: int = 0
     search_limited: bool = False
     case_revision: int | None = None
-    delegation_id: str | None = None
