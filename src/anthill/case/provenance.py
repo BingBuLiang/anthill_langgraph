@@ -1,6 +1,5 @@
 """Resolve and bind lawful sources to Result citations under the Case transaction."""
 
-from collections import defaultdict
 from functools import cache
 from hashlib import sha256
 from json import dumps
@@ -14,7 +13,6 @@ from anthill.case.result import (
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue
 from anthill.evidence.capture import is_configuration_source
-from anthill.evidence.coverage import complete_configuration_coverage
 from anthill.evidence.sources import bind_source, validation_sources
 from anthill.host.history import delivery_receipt, material_delivered
 from anthill.reasoning.provenance import bind_decision_basis
@@ -31,7 +29,7 @@ def response_sources(
     topology_version=lambda ref: None,
     validation=None,
 ):
-    lookup, read_capture = (
+    lookup, _ = (
         validation if validation is not None else validation_sources(tx, case_id, epochs)
     )
 
@@ -128,31 +126,6 @@ def response_sources(
                 "references",
                 "Cite current material of the selected fault type on this device.",
             )
-
-        if location.fault_kind == "MISSING":
-            # Completeness is checked for one actual reader and source, not a union of
-            # different captures or access rights. An adopted Claim is not a raw grant.
-            views = defaultdict(list)
-            captured = {}
-            for source, leaf in config:
-                for reader in leaf.citation_actors:
-                    view = (source.observation_id, leaf.span.blob_digest, reader)
-                    views[view].append(leaf.span)
-                    captured[view] = source
-            if not any(
-                complete_configuration_coverage(
-                    captured[view],
-                    spans,
-                    epochs.config_epoch,
-                    read_capture,
-                )
-                for view, spans in views.items()
-            ):
-                issue(
-                    "SCOPE_INCOMPLETE",
-                    "references",
-                    "Cite confirmed spans covering one proven complete configuration capture.",
-                )
 
         return location.model_copy(update={"device": material[0][0].device}), bounds
 

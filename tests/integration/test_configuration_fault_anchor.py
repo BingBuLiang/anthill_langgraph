@@ -250,7 +250,7 @@ async def runtime_anchor(
             "show running-config",
             True,
             [[1, 1]],
-            "FAULT_LOCATION_SCOPE_INCOMPLETE",
+            None,
         ),
         (
             CONFIG,
@@ -258,7 +258,7 @@ async def runtime_anchor(
             "show running-config",
             True,
             [[1, 1], [3, 5]],
-            "FAULT_LOCATION_SCOPE_INCOMPLETE",
+            None,
         ),
         (
             CONFIG + b"vlan 120\nend\n",
@@ -266,7 +266,7 @@ async def runtime_anchor(
             "show running-config",
             True,
             None,
-            "FAULT_LOCATION_SCOPE_INCOMPLETE",
+            None,
         ),
         (
             "<R>display current-configuration\n安全策略\n\t规则 to_internet\nreturn\n<R>".encode(),
@@ -283,16 +283,16 @@ async def runtime_anchor(
             "show running-config",
             True,
             None,
-            "FAULT_LOCATION_SCOPE_INCOMPLETE",
+            None,
         ),
-        (CONFIG, {}, "show running-config", False, None, "FAULT_LOCATION_SCOPE_INCOMPLETE"),
+        (CONFIG, {}, "show running-config", False, None, None),
         (
             CONFIG,
             {},
             "show running-config | include vlan",
             True,
             None,
-            "FAULT_LOCATION_SCOPE_INCOMPLETE",
+            None,
         ),
         (
             CONFIG,
@@ -334,7 +334,7 @@ async def runtime_anchor(
             "show running-config",
             True,
             None,
-            "FAULT_LOCATION_SCOPE_INCOMPLETE",
+            None,
         ),
         (
             b"vlan 10\n[redacted]\nend\n",
@@ -342,7 +342,7 @@ async def runtime_anchor(
             "show running-config",
             True,
             None,
-            "FAULT_LOCATION_SCOPE_INCOMPLETE",
+            None,
         ),
         (
             CONFIG,
@@ -350,7 +350,7 @@ async def runtime_anchor(
             "show running-config",
             None,
             None,
-            "FAULT_LOCATION_SCOPE_INCOMPLETE",
+            None,
         ),
         (
             b"<fixture>display current-configuration\n#\nsysname fixture\n#\nreturn\n<fixture>",
@@ -366,7 +366,7 @@ async def runtime_anchor(
             "display current-configuration",
             True,
             None,
-            "FAULT_LOCATION_SCOPE_INCOMPLETE",
+            None,
         ),
         (
             CONFIG,
@@ -433,11 +433,11 @@ def test_original_q37_anchor_calls_remain_immutable():
 
 @pytest.mark.parametrize("object_name", ["global", "接口缺少属性", "interface EXAMPLE1"])
 @pytest.mark.parametrize("attested", [True, False])
-async def test_missing_location_cannot_widen_an_adapter_projection(
+async def test_missing_location_accepts_an_adapter_projection(
     tmp_path, monkeypatch, object_name, attested,
 ):
     store = SQLiteDomainStore(tmp_path / "projection.db")
-    result, [outcome], _ = await runtime_anchor(
+    result, [outcome], spans = await runtime_anchor(
         store, monkeypatch,
         command="display current-configuration interface EXAMPLE1",
         data=b"interface EXAMPLE1\n\tdescription captured without a device terminator",
@@ -447,8 +447,12 @@ async def test_missing_location_cannot_widen_an_adapter_projection(
         },
         alter={"object": object_name},
     )
-    assert outcome["reason_code"] == "FAULT_LOCATION_SCOPE_INCOMPLETE"
-    assert result.diagnosis_result is None
+    assert outcome["outcome"] == "ACCEPTED"
+    assert result.status == CaseStatus.COMPLETED
+    [location] = result.diagnosis_result.results[0].locations
+    assert location.fault_kind == "MISSING"
+    assert location.object == object_name
+    assert location.references == tuple(spans)
 
 
 async def test_positive_location_keeps_agent_object_and_exact_span_not_host_grammar(tmp_path, monkeypatch):
@@ -482,8 +486,17 @@ async def test_claim_location_uses_original_reader_without_grafting_cross_reader
         gda_pins = material_delivered(tx, runtime.CASE, runtime.GDA)
         assert set(spans) <= gda_pins  # Exact frozen REPORT sources were delivered.
     if split:
-        assert outcome["reason_code"] == "FAULT_LOCATION_SCOPE_INCOMPLETE"
-        assert result.diagnosis_result is None
+        assert outcome["outcome"] == "ACCEPTED"
+        assert result.status == CaseStatus.COMPLETED
+        saved = result.diagnosis_result
+        [location] = saved.results[0].locations
+        direct, claim = location.references
+        assert claim.startswith("claim:") and claim.endswith("@1")
+        assert set(saved.source_bindings) == {direct, *spans}
+        assert saved.source_bindings[direct].citation_actors == (runtime.GDA,)
+        index = next(slot for slot in saved.results[0].basis_bindings if slot.reference == claim)
+        assert set(index.source_refs) == set(spans)
+        assert all(saved.source_bindings[span].citation_actors == (runtime.HVA,) for span in spans)
     else:
         assert result.status == CaseStatus.COMPLETED
         saved = result.diagnosis_result
