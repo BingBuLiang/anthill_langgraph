@@ -33,10 +33,13 @@ from anthill.network.capabilities import CapabilityRegistry
 
 
 DEFAULT_REPLAY_GUIDANCE = (
-    "\nThese are static CTBench captures. For device acquisition, use authorized READ_CLI requests "
-    "from the public replay command catalog. A capture missing for a device leaves a knowledge gap. "
-    "Revisit archived stdout with look. Keep causal claims within what the "
-    "captured configuration and runtime output directly support."
+    "\nThese are fixed, read-only CTBench captures. Use exact authorized READ_CLI commands "
+    "from the public replay command catalog. Raw stdout is not available to the model: "
+    "do not use look to search or restore raw output. Use look only for permitted structured "
+    "material. An archive locator or topology ID is not a delivered fact. If a read leaves "
+    "only a locator or a repeated query adds no evidence, identify the unresolved observation "
+    "and choose a different authorized capture that can expose it. Prefer an observation that "
+    "can distinguish competing explanations. Keep causal claims within the delivered facts."
 )
 CONCLUDE_GUIDANCE = (
     " For respond with complete, fill each anchor with the fields required by the public question."

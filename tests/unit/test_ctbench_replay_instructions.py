@@ -26,3 +26,11 @@ def test_static_replay_instructions(monkeypatch, role):
     suffix = runner.CONCLUDE_GUIDANCE if role == "diagnosis.general" else ""
     assert instructions == prefix + runner.DEFAULT_REPLAY_GUIDANCE + suffix
     assert call.instructions is original
+
+
+def test_indexed_replay_guidance_matches_no_raw_contract():
+    guidance = runner.DEFAULT_REPLAY_GUIDANCE
+    assert "do not use look to search or restore raw output" in guidance
+    assert "An archive locator or topology ID is not a delivered fact" in guidance
+    assert "choose a different authorized capture" in guidance
+    assert "Revisit archived stdout" not in guidance
