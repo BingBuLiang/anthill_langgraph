@@ -32,9 +32,13 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX private S
 
 
 @pytest.mark.parametrize(
-    "variant", ["delivered", "complete", "locator_only", "raw_handle", "stale_handoff"]
+    "variant", ["delivered", "complete", "complete_reuse", "locator_only", "raw_handle", "stale_handoff"]
 )
 def test_scoping_handoff_reaches_gda_on_actual_wire(tmp_path, monkeypatch, variant):
+    reuse = variant == "complete_reuse"
+    if reuse:
+        variant = "complete"
+
     def no_network(*_args, **_kwargs):
         pytest.fail("unexpected network access")
 
@@ -67,7 +71,7 @@ def test_scoping_handoff_reaches_gda_on_actual_wire(tmp_path, monkeypatch, varia
     env = CTBenchEnvironment(
         local,
         999,
-        {DEVICE: (COMMAND,)},
+        {DEVICE: ((COMMAND, "display vlan", "display memory") if reuse else (COMMAND,))},
         legacy_q1_fixture=False,
         observed_platforms={DEVICE: PLATFORM},
     )
@@ -126,13 +130,26 @@ def test_scoping_handoff_reaches_gda_on_actual_wire(tmp_path, monkeypatch, varia
                         },
                     )
             assert calls["verification"] == 1
+            if reuse:
+                options = current["executable_read_targets"]["READ_CLI"]
+                assert [o["args"]["command"] for o in options] == [
+                    COMMAND, "display vlan", "display memory"
+                ]
+                by_command = {o["args"]["command"]: o for o in options}
+                assert by_command[COMMAND]["replay_projection"] == "NORMALIZED_FACTS_POSSIBLE"
+                assert by_command[COMMAND]["prior_sealed_capture"] is True
+                assert by_command["display vlan"]["replay_projection"] == "STRUCTURE_ONLY_POSSIBLE"
+                assert by_command["display memory"]["replay_projection"] == "ARCHIVE_ONLY"
+                assert not any("prior_sealed_capture" in by_command[k] for k in ("display vlan", "display memory"))
+                assert "not an independent measurement" in current["cli_read_examples"]
+                assert not any(r.get("fact", {}).get("kind") == FACT for r in rows)
             return response(
                 "observe",
                 {
                     "device": DEVICE,
                     "command": COMMAND,
                     "purpose": "Verify state in the local fixture.",
-                    "refresh_reason": "Gather an independent observation.",
+                    **({} if reuse else {"refresh_reason": "Gather an independent observation."}),
                 },
             )
         assert system.startswith("# General Diagnosis Agent")
@@ -290,7 +307,9 @@ def test_scoping_handoff_reaches_gda_on_actual_wire(tmp_path, monkeypatch, varia
     )
     if prob:
         raise prob[0]
-    assert local.count == (2 if variant == "complete" else 1)
+    assert local.count == (2 if variant == "complete" and not reuse else 1)
+    if reuse:
+        assert any(e["kind"] == "verification_observation_reused" for e in result.diagnosis_trace)
     assert calls["scope"] >= 2 and calls["general"] >= 1
     ref = seen["cited"]
     acknowledged = [
@@ -318,7 +337,7 @@ def test_scoping_handoff_reaches_gda_on_actual_wire(tmp_path, monkeypatch, varia
         if variant == "complete":
             assert result.diagnosis_result is not None and calls["verification"] >= 1
             [anchor] = list(result.diagnosis_result.anchor_bindings.values())
-        assert anchor.evidence_id == ref
+            assert anchor.evidence_id == ref
         with store.transaction(write=False) as tx:
             [case_id] = tx.case_ids()
             [sealed] = [record for record in tx.evidence(case_id) if record.evidence_id == ref]

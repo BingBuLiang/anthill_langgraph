@@ -723,11 +723,56 @@ class _VerificationAssignmentSession:
         if not self.host.remaining_budget(self.assignment).get("NETWORK_READ", 0):
             return {}
         gateway = self.runner.probe_gw
-        return self.host.executable_read_targets(
+        targets = self.host.executable_read_targets(
             self.assignment, cli_candidates=gateway.cli_command_examples,
             admit_cli=gateway.admit_cli_request,
             require_network_view=self.runner.session.require_available_network_view,
         )
+        adapter = getattr(gateway, "_adapter", None)
+        preview = getattr(adapter, "replay_projection", None)
+        if callable(preview) and (options := targets.get(READ_CLI)):
+            self.annotate_replay_options(options, preview)
+        return targets
+
+    def annotate_replay_options(self, options: list[dict], preview: Callable[[str, str], str]) -> None:
+        """Describe existing authorized actions, not their results or citation authority."""
+        session = self.runner.session
+        epochs = session.epochs.model_dump()
+        rows = {}
+        for option in options:
+            args = option.get("args", {})
+            if set(args) != {"command"} or option.get("scope"):
+                continue
+            key = (option["device"], args["command"])
+            option["replay_projection"] = preview(*key)
+            if option["replay_projection"] == "NORMALIZED_FACTS_POSSIBLE":
+                rows[key] = option
+        if not rows or not all(epochs.values()):
+            return
+
+        # Status READY also describes structural-only results. Require a retained
+        # normalized record, current source, and exact cache hit, not just READY.
+        sealed = {
+            rec.observation_id for rec in session.ledger.active_for_case(session.case.case_id)
+            if rec.fact.get("kind") == VRP_FACT
+            and all(getattr(rec.version, name) == value for name, value in epochs.items())
+        }
+        if not sealed:
+            return
+        for source in self.visible_rows():
+            req = source.request
+            if (source.observation_id not in sealed or req is None or req.operation != READ_CLI
+                    or req.scope.model_dump(exclude_none=True) or set(req.args) != {"command"}
+                    or not self.observation_is_fresh(source)
+                    or any(source.payload.get(k) != v for k, v in epochs.items())):
+                continue
+            key = (req.device, req.args["command"])
+            if key not in rows:
+                continue
+            cached = self.runner.read_coordinator.committed_read_feedback(req)
+            if (cached and cached.observation_id == source.observation_id
+                    and cached.status is ObservationStatus.SUCCEEDED and not cached.truncated):
+                rows[key]["prior_sealed_capture"] = True
 
     def executable_path(self) -> bool:
         resources = self.host.remaining_budget(self.assignment)

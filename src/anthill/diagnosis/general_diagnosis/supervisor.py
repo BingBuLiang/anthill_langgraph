@@ -59,9 +59,14 @@ from anthill.diagnosis.agents.structured import (
 from anthill.network.capabilities import CapabilityRegistry
 
 TERMINAL_TOOL_GUIDANCE = (
-    "Call respond alone. Cite a delivered raw window's span: evidence_ref or other current substantive "
-    "basis for partial. Use complete for an independently supported diagnosis. Use abstain to explain "
-    "what remains unresolved when you cannot establish a substantive finding; abstain needs no fault evidence."
+    "Call respond alone. In basis, cite a current fact whose content was delivered "
+    "(for example, an active fact in evidence_summary), a delivered substantive span: evidence_ref, "
+    "or a grounded current claim:. IDs shown only in evidence_catalog, read_feedback.evidence_refs, "
+    "or scoping_result.evidence_refs are locators, not citations. A raw capture ID or topology "
+    "version_ref is not a basis citation. Adopt eligible REPORT: refs in selected[].reports for "
+    "complete or reports for partial. Use complete only for an independently supported diagnosis. "
+    "If you have some supported findings but cannot conclude, use partial; otherwise abstain and "
+    "explain what remains unresolved. Abstain needs no fault evidence."
 )
 
 

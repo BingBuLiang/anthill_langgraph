@@ -356,10 +356,24 @@ class ModelVerificationPlanner:
                 if "observe" not in exposed:
                     payload.pop("executable_read_targets", None)
                 elif "READ_CLI" in payload["executable_read_targets"]:
-                    payload["cli_read_examples"] = (
-                        "Listed CLI commands are examples. You may choose other work within your "
-                        "Assignment's read-only scope. Each command is checked when submitted."
-                    )
+                    rows = payload["executable_read_targets"]["READ_CLI"]
+                    if any("replay_projection" in row for row in rows):
+                        payload["cli_read_examples"] = (
+                            "Static replay: choose an exact authorized device and command. "
+                            "NORMALIZED_FACTS_POSSIBLE can produce citable facts; "
+                            "STRUCTURE_ONLY_POSSIBLE supplies navigation, not direct facts; "
+                            "ARCHIVE_ONLY provides a capture locator, not a direct fact; "
+                            "UNATTESTED_PLATFORM means the parser status is unverified. "
+                            "Raw access remains subject to the assignment policy. "
+                            "If relevant, observe a prior_sealed_capture to request its recorded facts "
+                            "under your own assignment. Reuse is not an independent measurement. "
+                            "Cite only material actually delivered to you, not these labels."
+                        )
+                    else:
+                        payload["cli_read_examples"] = (
+                            "Listed CLI commands are examples. You may choose other work within your "
+                            "Assignment's read-only scope. Each command is checked when submitted."
+                        )
                 if "observe" not in exposed:
                     for capability in payload["context"].get("available_capabilities", ()):
                         capability.pop("parameters", None)

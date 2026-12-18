@@ -14,6 +14,7 @@ import pytest
 from test_ctbench_indexed_evidence import CAPTURE, COMMAND, DEVICE, QUESTION, response
 
 from anthill.case.orchestration import context_projector
+from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.ctbench.case import CTBenchCase
 from anthill.ctbench.client import HTTPReply
@@ -82,7 +83,10 @@ def observe_batch(commands):
 
 @pytest.mark.parametrize(
     "variant",
-    ["typed_first", "typed_last", "raw_citation", "stale_batch", "foreign_batch", "old_loss"],
+    [
+        "typed_first", "typed_last", "raw_citation", "terminal_citation",
+        "stale_batch", "foreign_batch", "old_loss",
+    ],
 )
 def test_actual_sdk_mixed_observe_batch_delivers_only_current_own_facts(
     tmp_path, monkeypatch, variant
@@ -115,6 +119,15 @@ def test_actual_sdk_mixed_observe_batch_delivers_only_current_own_facts(
     monkeypatch.setattr(context_projector.DiagnosisContextProjector, "pack", alter_batch)
     case = CTBenchCase(999, str(uuid4()), QUESTION)
     capture = MixedCapture()
+    if variant == "terminal_citation":
+        original_stop = ProgressAndStallTracker.required_stop
+
+        def required_stop(tracker):
+            # Exercise native settlement immediately after the mixed read,
+            # without changing the evidence policy or spending model turns.
+            return "SUPERVISOR_TURN_LIMIT" if len(capture.reads) == 2 else original_stop(tracker)
+
+        monkeypatch.setattr(ProgressAndStallTracker, "required_stop", required_stop)
     commands = (RAW_COMMAND, COMMAND) if variant == "typed_last" else (COMMAND, RAW_COMMAND)
     environment = CTBenchEnvironment(
         capture,
@@ -162,7 +175,44 @@ def test_actual_sdk_mixed_observe_batch_delivers_only_current_own_facts(
         assert sysmsg.startswith("# General Diagnosis Agent")
         general_turns += 1
         if general_turns == 1:
+            assert "raw capture ID" not in current.get("required_next_action", "")
             return observe_batch(commands)
+        if variant == "terminal_citation":
+            assert current["execution_phase"] == "TERMINAL_ONLY"
+            assert current["available_tools"] == ["respond"]
+            assert [tool["function"]["name"] for tool in body["tools"]] == ["respond"]
+            guidance = current["required_next_action"]
+            assert all(key in guidance for key in (
+                "evidence_summary", "evidence_catalog", "read_feedback.evidence_refs",
+                "scoping_result.evidence_refs", "raw capture ID", "topology version_ref",
+                "span: evidence_ref", "claim:", "selected[].reports", "reports for partial",
+            ))
+            view = current["context_pack"]
+            [fact] = [row for row in view["evidence_summary"] if row["fact"].get("kind") == FACT]
+            typed = fact["evidence_id"]
+            if general_turns == 2:
+                read_refs = set(view["read_feedback"]["evidence_refs"])
+                [raw] = [
+                    row["evidence_id"]
+                    for row in view["evidence_catalog"]
+                    if row["content_kind"] == "RAW_CAPTURE" and row["evidence_id"] in read_refs
+                ]
+                assert raw != typed
+                state.update(raw=raw, fact=fact)
+                basis = [typed, raw]
+            else:
+                assert general_turns == 3
+                assert current["admission_feedback"]["code"] == "EVIDENCE_NOT_DELIVERED"
+                assert current["settlement"]["correction_turn"] is True
+                assert state["fact"] == fact
+                basis = [typed]
+            submitted.append(basis)
+            return response("respond", {
+                "decision": "partial",
+                "summary": "One local state is established.",
+                "basis": basis,
+                "unresolved": ["The comparison condition remains unobserved."],
+            })
         if general_turns > 2:
             return response("respond", {"decision": "abstain", "summary": "No citable basis."})
         assert capture.reads == list(commands)
@@ -229,6 +279,31 @@ def test_actual_sdk_mixed_observe_batch_delivers_only_current_own_facts(
     if problems:
         raise problems[0]
     assert capture.reads == list(commands)
+    if variant == "terminal_citation":
+        typed = state["fact"]["evidence_id"]
+        assert submitted == [[typed, state["raw"]], [typed]]
+        with store.transaction(write=False) as tx:
+            [case_id] = tx.case_ids()
+            [raw] = [row for row in tx.evidence(case_id) if row.evidence_id == state["raw"]]
+            assert raw.fact["kind"] == "raw_cli"
+        accepted = [
+            item
+            for e in result.diagnosis_trace
+            if e["kind"] == "model_response_acknowledged"
+            and e["payload"]["role"] == "diagnosis.general"
+            for item in e["payload"]["reference_identities"]
+            if item["layer"] == "normalized_evidence"
+        ]
+        assert {item["ref"] for item in accepted} == {typed}
+        assert {item["content_sha256"] for item in accepted} == {
+            sha256(
+                json.dumps(state["fact"], sort_keys=True, ensure_ascii=False).encode()
+            ).hexdigest()
+        }
+        assert result.diagnostic_decision == "partial"
+        assert result.diagnosis_result is not None
+        assert result.diagnosis_result.evidence_ids == (typed,)
+        return
     [ref] = submitted
     receipts = [
         item
