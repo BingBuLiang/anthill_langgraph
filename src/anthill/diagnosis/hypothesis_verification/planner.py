@@ -117,6 +117,7 @@ class ModelVerificationPlanner:
         reported_symptoms: tuple[ReportedSymptom, ...] = (),
         discovery_available: bool = False,
         evidence_available: bool = True,
+        raw_text_available: Callable[[], bool] = lambda: True,
         scope_expansion_available: Callable[[], bool] = lambda: False,
         investigation_targets: Callable[[], tuple] | None = None,
         preflight_reads: Callable[[VerificationAction, bool], None] = lambda *_: None,
@@ -147,6 +148,7 @@ class ModelVerificationPlanner:
         self._reported_symptoms = reported_symptoms
         self._discovery_available = discovery_available
         self._evidence_available = evidence_available
+        self._raw_text_available = raw_text_available
         self._scope_expansion_available = scope_expansion_available
         self._investigation_targets = investigation_targets or (lambda: self._assignment.granted_scope.targets)
         self._preflight_reads = preflight_reads
@@ -434,6 +436,7 @@ class ModelVerificationPlanner:
                 if resources.get("LLM_CALL") == 1:
                     progress = replace(progress, closing_reason=progress.closing_reason or "BUDGET_EXCEEDED")
                 self.closing_reason = progress.closing_reason
+                raw_text_available = self._raw_text_available()
                 tools = verification_native_tools(
                     self._assignment,
                     discovery=self._discovery_available,
@@ -444,6 +447,7 @@ class ModelVerificationPlanner:
                     )
                     > 0,
                     closing=progress.closing_reason is not None,
+                    raw_text_available=raw_text_available,
                     network_reads=resources.get("NETWORK_READ") != 0,
                     read_operations=self._read_targets().keys() if self._constrain_reads else None,
                     scope_expansion=self._scope_expansion_available(),
@@ -557,7 +561,10 @@ class ModelVerificationPlanner:
                     calls = tool_calls(response)
                     observes = any(row["function"]["name"] == "observe" for row in calls)
                     actions = validate_native_actions(
-                        calls, exposed, verification_native_action,
+                        calls, exposed,
+                        lambda name, arguments: verification_native_action(
+                            name, arguments, raw_text_available=raw_text_available,
+                        ),
                         first_action=True, role="verification",
                         case_id=goal.case_id, capabilities=self._read_capabilities,
                         audit=lambda data, invocation=call.call_id: self._record(

@@ -67,6 +67,7 @@ def verification_native_tools(
     *,
     discovery: bool,
     evidence: bool,
+    raw_text_available: bool = True,
     closing: bool = False,
     network_reads: bool = True,
     read_operations: Collection[str] | None = None,
@@ -84,7 +85,7 @@ def verification_native_tools(
             names.discard("request_discovery")
         if not scope_expansion:
             names.discard("request_scope")
-        if not evidence:
+        if not evidence or not raw_text_available:
             names.discard("look")
     tools.extend(
         _action_tool(name, model, description)
@@ -96,7 +97,7 @@ def verification_native_tools(
 
 
 def verification_native_action(
-    name: str, arguments: dict,
+    name: str, arguments: dict, *, raw_text_available: bool = True,
 ) -> VerificationAction:
     if name == "observe":
         request = observe_request(arguments)
@@ -106,7 +107,9 @@ def verification_native_action(
     if name == "explore":
         return InspectEvidenceAction(kind="INSPECT_EVIDENCE", request=base_native_request(name, arguments))
     if name in {"learn", "look"}:
-        return _ACTIONS[name][0](kind=_KINDS[name], request=base_native_request(name, arguments))
+        return _ACTIONS[name][0](
+            kind=_KINDS[name], request=base_native_request(name, arguments, allow_raw=raw_text_available),
+        )
     if name in {"claim", "relate"}:
         return cognition_action(name, arguments)
     model, _ = _ACTIONS[name]

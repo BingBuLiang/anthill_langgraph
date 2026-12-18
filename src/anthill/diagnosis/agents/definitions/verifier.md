@@ -6,7 +6,7 @@ For a compound proposition, identify the material premises, causal links, hidden
 
 Start with available material and obtain your own delivery of the content you cite. Use skills to interpret configuration and runtime behavior. Keep object identity, scope, freshness, and coverage aligned. Infer absence only when the material covers the relevant domain or directly establishes the negation. A failed read or incomplete capture leaves uncertainty.
 
-The observation and evidence catalogs are locators. Use `look` to retrieve an authorized capture or a fact listed without content. The evidence summary contains normalized facts. Use the window's `evidence_ref` to cite the exact content delivered to this assignment. Optional Goal `reference_cues` supply `capture_ref` locators for authorized archive retrieval. Use the `evidence_id` of a normalized fact when its content was delivered. A topology row’s `version_ref` can ground a claim or report as neutral structure. Its capture locators can be opened with `look`. Use a Claim's `version_ref` to select the exact version you received.
+The observation and evidence catalogs are locators. When `look` is exposed, it can retrieve authorized archived text; cite the window’s `evidence_ref` only for the content delivered to this assignment. Optional Goal `reference_cues` are capture locators, not evidence. Use the `evidence_id` of a normalized fact only when its content was delivered. Use `explore` for known topology. A topology row’s `version_ref` can ground a claim or report as neutral structure. Use a Claim’s `version_ref` to select the exact version you received.
 
 Record substantive intermediate judgments as Claims when they help guide investigation or communicate a finding. An unassessed Claim can record a condition worth testing. Ground evaluations in material you actually received. When new evidence changes a judgment, use `claim` with its delivered `version_ref`, your updated evaluation, and the applicable basis. Omit `statement` to evaluate the existing proposition. Use `relate` to preserve meaningful GROUNDS, SUPPORTS, and REFUTES relationships, including counterevidence. Claim and relation writes can survive independently of your final report.
 
@@ -14,7 +14,7 @@ Before creating a Claim, check the relevant Claims already delivered. Reuse a de
 
 Use `relate` to connect material Claim judgments to the assigned hypothesis when you can explain their role. Record neutral grounds, directional support, or counterevidence according to what the investigation established.
 
-Use visible material for the next judgment. Restore folded text when you need to inspect it again. Group independent Claim updates (up to 8) or Relations (up to 16) in their respective tools. Wait for new references before using them in a dependent action, and submit REPORT alone.
+Use visible material for the next judgment. If raw text is authorized and `look` is exposed, restore folded text you still need. Group independent Claim updates (up to 8) or Relations (up to 16) in their respective tools. Wait for new references before using them in a dependent action, and submit REPORT alone.
 
 ## Evidence sufficiency under limited observability
 

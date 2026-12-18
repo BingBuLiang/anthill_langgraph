@@ -546,6 +546,7 @@ class _VerificationAssignmentSession:
                 and bool(self.executable_read_targets() or self.verifier_relations().edges)
             ),
             evidence_available=self.verifier_access is not None,
+            raw_text_available=lambda: self.verifier_access is not None and self.verifier_access.allow_text,
             bind_history=self.bind_verifier_history,
             require_private_history=session.store is not None,
             detached_feedback=self.private_tool_feedback,

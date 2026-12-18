@@ -12,13 +12,19 @@ import openai
 import pytest
 from test_ctbench_indexed_evidence import COMMAND, DEVICE, QUESTION, dictionaries, response
 
+from anthill.case.application import VerificationCaseApplication
+from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.contracts.commands import StartDiagnosisCommand
+from anthill.contracts.network import READ_CLI
 from anthill.ctbench.case import CTBenchCase
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
+from anthill.knowledge.skills import builtin_diagnostic_skills
+from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.vrp_topology import FACT, PLATFORM
-from scripts.run_ctbench_indexed import run_case
+from scripts.run_ctbench_indexed import output_spec, run_case
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX private observation archive")
 
@@ -84,8 +90,14 @@ def batch(asks):
     return httpx.Response(200, json=envelope)
 
 
-@pytest.mark.parametrize("reverse", [False, True], ids=["unsupported-last", "unsupported-first"])
-def test_hva_projects_all_observed_current_facts(tmp_path, monkeypatch, reverse):
+@pytest.mark.parametrize(
+    ("reverse", "allow_raw", "forge_raw"),
+    [(False, False, False), (True, False, True), (False, True, False)],
+    ids=["unsupported-last", "unsupported-first-check-raw-denial", "raw-enabled"],
+)
+def test_hva_projects_all_observed_current_facts(
+    tmp_path, monkeypatch, reverse, allow_raw, forge_raw
+):
     def deny(*_args, **_kwargs):
         pytest.fail("unexpected network access")
 
@@ -106,7 +118,8 @@ def test_hva_projects_all_observed_current_facts(tmp_path, monkeypatch, reverse)
 
     def handle(request):
         assert request.url.host == "fixture.invalid"
-        assert b"LOCAL_CAPTURE_MARKER" not in request.content
+        if not allow_raw:
+            assert b"LOCAL_CAPTURE_MARKER" not in request.content
         wire = json.loads(request.content)
         current = json.loads(wire["messages"][-1]["content"])
         system = wire["messages"][0]["content"]
@@ -134,7 +147,25 @@ def test_hva_projects_all_observed_current_facts(tmp_path, monkeypatch, reverse)
         if system.startswith("# Hypothesis Verification Agent"):
             turns["hva"] += 1
             context = current["context"]
-            if turns["hva"] == 1:
+            if "basis" not in seen and not seen.get("issued_batch"):
+                menu = {tool["function"]["name"]: tool["function"] for tool in wire["tools"]}
+                assert {"explore", "observe", "report"} <= menu.keys()
+                assert ("look" in menu) == allow_raw
+                if allow_raw:
+                    variants = menu["look"]["parameters"]["$defs"]["EvidenceAction"]
+                    assert set(variants["discriminator"]["mapping"]) == {"search", "restore"}
+                if forge_raw and turns["hva"] == 1:
+                    [obs, *_] = context["observation_summary"]
+                    return response(
+                        "look",
+                        {
+                            "request": {
+                                "operation": "restore",
+                                "observation_ids": [obs["observation_id"]],
+                            }
+                        },
+                    )
+                seen["issued_batch"] = True
                 ready = current["executable_read_targets"]["READ_CLI"]
                 assert {row["device"] for row in ready if row.get("prior_sealed_capture")} == set(
                     DEVICES
@@ -225,25 +256,54 @@ def test_hva_projects_all_observed_current_facts(tmp_path, monkeypatch, reverse)
             http_client=httpx.AsyncClient(transport=httpx.MockTransport(safe_handle)),
         ),
     )
-    result = asyncio.run(
-        run_case(
-            CTBenchCase(999, str(uuid4()), QUESTION),
-            env,
-            store,
-            lambda trace: OpenAIStructuredModel(
-                trace,
-                api_key="fixture-only-key",
-                base_url="https://fixture.invalid/v1",
-                model="fixture",
-                deepseek_thinking=False,
-            ),
+
+    def make_model(trace):
+        return OpenAIStructuredModel(
+            trace,
+            api_key="fixture-only-key",
+            base_url="https://fixture.invalid/v1",
+            model="fixture",
+            deepseek_thinking=False,
         )
-    )
+
+    if allow_raw:
+        app = VerificationCaseApplication(
+            environment=env,
+            capabilities=CapabilityRegistry(()),
+            host_policy=HostPolicy(
+                readable_devices=frozenset(DEVICES), allowed_operations=frozenset({READ_CLI})
+            ),
+            domain_store=store,
+            allow_model_raw_output=True,
+            model_factory=make_model,
+            skill_registry=builtin_diagnostic_skills(),
+        )
+        result = asyncio.run(
+            app.start(
+                StartDiagnosisCommand(
+                    case_id="case:" + uuid4().hex,
+                    scenario_id=str(uuid4()),
+                    question=QUESTION,
+                    requested_read_devices=set(DEVICES),
+                    output_spec=output_spec(QUESTION),
+                )
+            )
+        )
+    else:
+        result = asyncio.run(
+            run_case(CTBenchCase(999, str(uuid4()), QUESTION), env, store, make_model)
+        )
     if errors:
         raise errors[0]
     assert result.diagnostic_decision == "partial"
     assert local.calls == {(DEVICE, COMMAND): 1, (PEER, COMMAND): 1, (DEVICE, UNSUPPORTED): 1}
     trace = result.diagnosis_trace
+    if forge_raw:
+        assert any(
+            e["kind"] == "verification_model_failure"
+            and e["payload"].get("code") == "TOOL_NOT_EXPOSED"
+            for e in trace
+        )
     assert sum(e["kind"] == "verification_observation_reused" for e in trace) == 2
     ack = {
         r["ref"]
