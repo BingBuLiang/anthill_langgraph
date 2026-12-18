@@ -9,8 +9,9 @@
 从诊断到修复，或者只有诊断，看  .env 配置
 命令只有：.venv/bin/python -u scripts/run_ctbench.py
 
-❯ tar -czf ../anthill_source_audit_1213.1049.tar.gz \
+tar -czf ../anthill_source_audit_1213.1049.tar.gz \
   --exclude='__pycache__' \
   --exclude='.DS_Store' \
   --exclude='*.pyc' \
   src/anthill/
+MAX_COST_USD=1000 QUESTION_TIMEOUT=$((60*60)) bash scripts/run_public_revision.sh random=10
