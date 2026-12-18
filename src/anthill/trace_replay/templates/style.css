@@ -58,7 +58,7 @@ table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px
 .ech-node{position:absolute;transform:translate(-50%,-50%);width:22%;height:88px;padding:6px 9px;text-align:left;box-shadow:0 3px 10px #2239510d;border-radius:10px;font-size:12px;overflow:hidden;display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:18px 1fr;gap:3px;align-items:center;color:#47607c}
 .ech-node.hyp{color:#6941bc;border-color:#bca5e9;background:linear-gradient(120deg,#f4efff,white)}
 .ech-node.claim{color:#235db6;border-color:#9dbff3;background:linear-gradient(120deg,#eaf3ff,white)}
-.ech-node.span{color:#00796b;border-color:#8acdc5;background:linear-gradient(120deg,#e6f9f6,white)}
+.ech-node.span,.ech-node.citation{color:#00796b;border-color:#8acdc5;background:linear-gradient(120deg,#e6f9f6,white)}
 .ech-node b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ech-node small{font-size:10px}
 .ech-node span{grid-column:1/-1;align-self:start;color:var(--ink);line-height:1.4;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
@@ -91,3 +91,27 @@ table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px
 .topo-fields>div{padding:12px;background:white;border-radius:10px;border:1px solid var(--line);font-size:12px}
 .topo-fields p{margin:6px 0 0}
 .topo-fields code{color:var(--teal)}
+.purpose{display:block;width:100%;text-align:left;overflow-wrap:anywhere;margin:10px 0;padding:10px 12px;border-left:3px solid var(--teal);background:#eaf8f5;white-space:pre-wrap}
+button.purpose{cursor:zoom-in}
+.device-action h3 code{font-size:14px}
+.device-action pre{max-height:36vh}
+.purpose b{color:var(--teal);font-size:12px}
+main details pre{cursor:zoom-in}
+dialog [data-zoom]{display:none}
+dialog pre{max-height:68vh;font-size:14px}
+.json-tree{padding:10px;background:#f2f6fa;border-radius:6px;max-height:50vh;overflow:auto;font:12px/1.7 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.json-tree details{margin:0;padding:0;border:0}
+.json-tree details>div{padding-left:1.2em;border-left:1px solid #cfdae6}
+.json-tree summary{font-weight:400}
+.json-tree summary:hover{background:#dcecf5}
+.json-tree summary small{color:#536880}
+.json-tree details[open]>summary small{display:none}
+.json-key{color:#006d62}
+main .json-tree{cursor:zoom-in}
+dialog .json-tree{max-height:68vh;font-size:14px}
+.investigating{color:#b42332}
+.topo-node.investigating{background:#b42332;color:white;border-color:#921c29}
+.topo-node.investigating small{color:white}
+.active-observation,.read-window{background:#ffe3e5;color:#68242c}
+.evidence-selection{background:#ffe36b;color:#493700}
+#summary .read-window,#summary .evidence-selection{padding:2px 6px;border-radius:4px;font-size:12px}

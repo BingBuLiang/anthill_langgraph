@@ -224,3 +224,25 @@ function visibility(request,scope){
   for(const agent of [...byKey.values()].flat())rows.push({agent,status:agent.group==='citation'?'证据引用':'仅投影侧匹配'})
   return {rows,projected,shared}
 }
+
+// Keep graph drill-downs within the selected request, including evidence-only references.
+function requestGraph(request,graph){
+  const records=new Map()
+  function add(group,key,value){
+    records.set(key,{group,key,value,step:request.step,agent:request.agent,projected:true})
+  }
+  for(const node of graph.nodes||[]){
+    const key=node.id||node.ref
+    const kind=key.startsWith('hyp:')?'hyp':key.startsWith('claim:')?'claim':'citation'
+    add(node.id?'node':kind,key,node)
+  }
+  for(const edge of graph.edges||[])add('edge',edge.id,edge)
+  for(const [i,rel] of (graph.relations||[]).entries()){
+    for(const end of [rel.source,rel.target]){
+      if(!records.has(end.ref)&&!end.ref.startsWith('hyp:')&&!end.ref.startsWith('claim:'))
+        add('citation',end.ref,end)
+    }
+    add('rel','relation:'+i,rel)
+  }
+  return records
+}

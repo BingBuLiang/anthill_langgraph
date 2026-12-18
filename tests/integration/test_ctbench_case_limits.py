@@ -26,6 +26,9 @@ def test_open_case_limits_only_enter_end_to_end_ctbench(tmp_path, monkeypatch):
     assert got[-1].no_case_call_limit
     assert run_ctbench.main(base) == 0
     assert not got[-1].no_case_call_limit
+    monkeypatch.setenv("CTBENCH_CASE_CALL_LIMIT", "0")
+    assert run_ctbench.main(base) == 0
+    assert got[-1].no_case_call_limit
     assert run_ctbench.main([*base, "--probe", "CE", "show ip route", "--no-case-call-limit"]) == 2
 
 
@@ -125,7 +128,7 @@ async def test_cost_guard_blocks_the_second_real_sdk_transport_attempt(tmp_path,
 
 
 @pytest.mark.parametrize("key,value", [
-    ("CTBENCH_CASE_CALL_LIMIT", "0"), ("CTBENCH_CASE_CALL_LIMIT", "-1"),
+    ("CTBENCH_CASE_TIMEOUT_SECONDS", "0"), ("CTBENCH_CASE_CALL_LIMIT", "-1"),
     ("CTBENCH_CASE_TIMEOUT_SECONDS", ""), ("CTBENCH_CASE_TIMEOUT_SECONDS", "0.5"),
     ("CTBENCH_CASE_CALL_LIMIT_ENABLED", "off"), ("CTBENCH_CASE_DEADLINE_ENABLED", "maybe"),
     ("CTBENCH_TOPOLOGY_SHOW", "2"), ("CTBENCH_ARCHIVE_SDK", "invalid"),

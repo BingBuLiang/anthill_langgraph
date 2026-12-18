@@ -18,6 +18,8 @@ usage() {
   5          单题，第 5 题
   1-20       范围，第 1~20 题（按顺序逐题跑）
   all        全部公开 RCA 题（共 99 题）
+  random     随机抽取 20 题：单根因 8 题、多根因 12 题
+  random=N   随机抽取 N 题；偶数平分，奇数时多根因多 1 题
   1,3,5-7    逗号混写（可选）
 
 每题流程:
@@ -29,7 +31,7 @@ usage() {
   · 完整终端输出保存为 <run-dir>.log
 
 输出目录（每次运行一个会话目录）:
-  ~/anthill_runs/session-YYYYMMDD-HHMMSS/
+  ./.anthill_runs/session-YYYYMMDD-HHMMSS/
     results.csv                 6 列：题目编号,诊断结果,开始时间,结束时间,case_id,agent_trajectory
     session.log                 进度日志（开始/结束/耗时/结果摘要）
     YYYYMMDD-HHmmss-Q<N>/       该题运行目录（sdk/、state.sqlite3、结果 JSON、轨迹等）
@@ -47,10 +49,12 @@ usage() {
   bash scripts/run_public_revision.sh 7               # 仅第 7 题
   bash scripts/run_public_revision.sh 1-10            # 第 1~10 题
   bash scripts/run_public_revision.sh all             # 全部 99 题
+  bash scripts/run_public_revision.sh random          # 随机抽取单根因 8 题 + 多根因 12 题
+  bash scripts/run_public_revision.sh random=21       # 随机抽取 21 题：单根因 10 题、多根因 11 题
   MAX_COST_USD=2 bash scripts/run_public_revision.sh all
 
 看进度:
-  tail -f ~/anthill_runs/session-*/session.log
+  tail -f ./.anthill_runs/session-*/session.log
   （离线 probe 仍可直接用 .venv/bin/python scripts/run_public_revision.py --help）
 EOF
 }
@@ -75,8 +79,68 @@ print(" ".join(str(n) for n in nums))
 PY
 }
 
+random_rca_numbers() {
+  "$PY" - "${1:-20}" <<'PY'
+import json
+import random
+import sys
+from pathlib import Path
+
+requested = int(sys.argv[1])
+if requested < 1:
+    raise SystemExit("随机抽样数量必须是正整数")
+
+single_count = requested // 2
+multiple_count = requested - single_count
+base = Path("public_revision/public")
+index = json.loads((base / "index.json").read_text(encoding="utf-8"))
+single_root_cause = []
+multiple_root_causes = []
+for question in index["questions"]:
+    if question["task_type"] != "RCA":
+        continue
+    detail_path = base / question["question_json"]
+    detail = json.loads(detail_path.read_text(encoding="utf-8"))
+    labels = detail.get("data_labels") or {}
+    is_multiple = labels.get("has_multiple_root_causes")
+    if is_multiple is None:
+        is_multiple = labels.get("root_cause_count", 1) > 1
+    if is_multiple:
+        multiple_root_causes.append(question["question_number"])
+    else:
+        single_root_cause.append(question["question_number"])
+
+required = ((single_root_cause, single_count, "单根因"), (multiple_root_causes, multiple_count, "多根因"))
+for candidates, count, label in required:
+    if len(candidates) < count:
+        raise SystemExit(f"{label}题目不足：需要 {count} 题，实际仅 {len(candidates)} 题")
+
+selected = random.sample(single_root_cause, single_count) + random.sample(multiple_root_causes, multiple_count)
+random.shuffle(selected)
+print(*selected, sep="\n")
+PY
+}
+
 parse_selection() {
   local spec="$1"
+  local random_count=""
+  if [[ "$spec" == "random" || "$spec" == "RANDOM" ]]; then
+    random_count=20
+  elif [[ "$spec" == random=* ]]; then
+    if [[ "$spec" =~ ^random=([0-9]+)$ ]]; then
+      random_count="${BASH_REMATCH[1]}"
+    else
+      echo "随机抽样数量无效: ${spec#random=}" >&2
+      return 2
+    fi
+  fi
+  if [[ -n "$random_count" ]]; then
+    if ! random_rca_numbers "$random_count"; then
+      echo "随机抽取公开 RCA 题号失败" >&2
+      return 2
+    fi
+    return 0
+  fi
   if [[ "$spec" == "all" || "$spec" == "ALL" ]]; then
     local all
     if ! all="$(rca_numbers)"; then
@@ -107,7 +171,7 @@ parse_selection() {
     fi
   done
 
-  local -A seen=()
+  local -a seen=()
   for token in "${raw[@]}"; do
     if [[ -z "${seen[$token]:-}" ]]; then
       seen[$token]=1
@@ -230,6 +294,7 @@ main() {
     return 1
   fi
 
+  local runs_dir="$PWD/.anthill_runs"
   cd "$ROOT" || return 1
 
   local selected
@@ -237,7 +302,10 @@ main() {
     return 2
   fi
   local -a numbers=()
-  mapfile -t numbers <<<"$selected"
+  local number
+  while IFS= read -r number; do
+    [[ -n "$number" ]] && numbers+=("$number")
+  done <<<"$selected"
   if ((${#numbers[@]} == 0)); then
     echo "没有可运行的题号" >&2
     return 2
@@ -266,7 +334,7 @@ main() {
     export CTBENCH_MAX_MODEL_COST_USD="$MAX_COST_USD"
   fi
 
-  SESSION_DIR="${SESSION_DIR:-$HOME/anthill_runs/session-$(date +%Y%m%d-%H%M%S)}"
+  SESSION_DIR="${SESSION_DIR:-$runs_dir/session-$(date +%Y%m%d-%H%M%S)}"
   mkdir -p "$SESSION_DIR" || return 1
   SESSION_LOG="$SESSION_DIR/session.log"
   CSV_FILE="$SESSION_DIR/results.csv"

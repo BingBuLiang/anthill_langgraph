@@ -3,6 +3,7 @@ function label(c){
   if(D.runtime&&c.group==='node')return v.id
   if(D.runtime&&c.group==='edge')return v.source+' → '+v.relation+' → '+v.target
   if(id) return id.name|| (id.vrid?'VRRP '+id.vrid:'VLAN '+id.vlan_id)
+  if(c.projected&&v.relation_type)return endpoint(v,'source')+' → '+endpoint(v,'target')
   if(v.relation_type)return label(state.get(v.source))+' → '+label(state.get(v.target))
   if(v.relation)return v.relation+' → '+short(v.target.ref)
   return short(c.key)
@@ -33,9 +34,9 @@ function inLayer(key,layer){
   if(/(^|_)(l2|layer2|vlan|pvid|dot1q|tagged|untagged|trunk|stp|mstp|rstp|lacp|eth_trunk|bridge|mac|aggregate)(\d|_|$)/.test(s))return layer==='l2'
   if(/^(connected_to|physical_link|physical|port|cable|physical_interface|local_ports?|remote_ports?|local_interface|neighbor_interface)$/.test(s))return layer==='physical'
 }
-function topo(){
-  const rows=[...group('node'),...group('edge')]
-  if(!rows.length)return empty('尚无拓扑写入')
+function topo(projection){
+  const rows=projection?[...projection.values()]:[...group('node'),...group('edge')]
+  if(!rows.length)return empty(projection?'本轮拓扑投影为空':'尚无拓扑写入')
   const records=list=>list.map(c=>'<div>'+jump(c.step)+keyButton(c)+' '+esc(c.value.type||c.value.relation_type||'')+
     (c.value.retracted?' · 已撤回':'')+'</div>').join('')
   if(!D.runtime)return records(rows)
@@ -73,7 +74,8 @@ function topo(){
       v.type==='switch'?'<rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 10h12l-3-3M18 14H6l3 3"/>':
       '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/>'
     points.set(v.id,{x,y})
-    cards.push(`<button class="ech-node topo-node" data-key="${esc(c.key)}" data-index="${esc(v.id)}"
+    const investigating=activity.devices.has(v.id)&&(!projection||E[c.step-1].call===cur.call)
+    cards.push(`<button class="ech-node topo-node${investigating?' investigating':''}" ${recordAttr(c)} data-index="${esc(v.id)}"
       data-kind="${esc(role||v.type)}" style="left:${100*x/width}%;top:${y}px;width:${14800/width}%"
       title="${esc(v.id+' · '+caption)}"><svg viewBox="0 0 24 24">${icon}</svg>
       <b>${esc(v.id)}</b><small>${esc(caption)}</small></button>`)
@@ -102,8 +104,8 @@ function topo(){
     }
     const fields=fieldsFor(c)
     const info=[v.id,label(c),...fields.map(f=>f.key+' = '+f.value)].join(' · ')
-    const tag=[v.id,specialized?short(v.relation):layer!=='physical'&&v.properties.aggregate].filter(Boolean).join(' · ')
-    return `<g class="ech-edge topo-edge" data-key="${esc(c.key)}" data-from="${esc(v.source)}" data-to="${esc(v.target)}"
+    const tag=[v.id,specialized?short(v.relation):layer!=='physical'&&v.properties?.aggregate].filter(Boolean).join(' · ')
+    return `<g class="ech-edge topo-edge" ${recordAttr(c)} data-from="${esc(v.source)}" data-to="${esc(v.target)}"
       tabindex="0" role="button" aria-label="${esc(info)}"><path class="ech-hit" d="${path}"/><path d="${path}"/>
       <text x="${x}" y="${y+4}">${esc(tag)}</text></g>`
   })
@@ -128,25 +130,26 @@ function topo(){
     <details><summary>拓扑记录 · ${nodes.length+edges.length}</summary>${records([...nodes,...edges])}</details>`+
     (layer==='all'&&rows.length>active.length?'<details><summary>已撤回</summary>'+records(rows.filter(c=>c.value.retracted))+'</details>':'')
 }
-function cognition(){
-  const columns=[group('hyp'),group('claim'),[]], edges=[], missing=[]
+function cognition(projection){
+  const items=g=>projection?[...projection.values()].filter(c=>c.group===g):group(g)
+  const columns=[items('hyp'),items('claim'),items('citation')], edges=[], missing=[]
   function endpoint({ref,version}){
-    const current=state.get(ref)
+    const current=(projection||state).get(ref)
     if(!current)return
     const col=current.group==='hyp'?0:current.group==='claim'?1:2
-    const c=col<2&&version!=null?historyOf(ref).findLast(a=>a.value.version===version):current
+    const c=col<2&&version!=null?(projection?[current]:historyOf(ref)).findLast(a=>a.value.version===version):current
     if(c&&!columns[col].includes(c))columns[col].push(c)
     return c
   }
-  for(const c of group('rel')){
+  for(const c of items('rel')){
     const from=endpoint(c.value.source), to=endpoint(c.value.target)
     if(from&&to)edges.push({c,from,to})
     else missing.push(keyButton(c)+' 对应版本未找到')
   }
-  const evaluations=group('eval').map(a=>'<div class="row">'+refButton(a.value.subject.ref)+
+  const evaluations=items('eval').map(a=>'<div class="row">'+refButton(a.value.subject.ref)+
     keyButton(a,'评价依据 · '+a.value.status)+a.value.basis.map(b=>refButton(b.ref)).join('')+'</div>')
-  const reports=verification()
-  if(!columns.some(col=>col.length))return empty('尚无已提交的假设或命题')+missing.join('')+reports
+  const reports=projection?'':verification()
+  if(!columns.some(col=>col.length))return empty(projection?'本轮认识图投影为空':'尚无已提交的假设或命题')+missing.join('')+reports
   const legend={SUPPORTS:'支持',REFUTES:'反驳',GROUNDS:'依据'}
   const colors={SUPPORTS:'#00856d',REFUTES:'#d34861',GROUNDS:'#7792b3'}
   const titles=['假设 Hypothesis','命题 Claim','证据 Evidence']
@@ -158,12 +161,12 @@ function cognition(){
     headers.push(`<strong style="left:${x/width*100}%">${titles[i]} · ${col.length}</strong>`)
     col.forEach((c,j)=>{
       const y=padding+height*(j+.5)/col.length
-      const v=c.value, obs=state.get(v.observation_id)?.value
+      const v=c.value, obs=projection?null:state.get(v.observation_id)?.value
       const text=c.group==='span'?[v.device??obs?.device,v.command??obs?.payload?.executed_command].filter(Boolean).join(' · '):
         v.mechanism||v.statement||label(c)
       const id=i===2?(c.group==='span'&&c.key.startsWith('span:')?'E · '+c.key.slice(5,10):short(c.key)):['H','C'][i]+(j+1)+' · v'+v.version
       pos.set(c,{x,y,id,index:nodes.length})
-      nodes.push(`<button class="ech-node ${esc(c.group)}" data-key="${esc(c.key)}" data-revision="${c.step}" data-index="${nodes.length}"
+      nodes.push(`<button class="ech-node ${esc(c.group)}" ${recordAttr(c)} data-revision="${c.step}" data-index="${nodes.length}"
         style="left:${x/width*100}%;top:${y}px" title="${esc(c.key+' · '+text)}">
         <b>${esc(id)}</b><small>${esc(c.agent)} · #${c.step}</small><span>${esc(text)}</span></button>`)
     })
@@ -187,7 +190,7 @@ function cognition(){
       d=`M${x} ${a.y} C${x+58} ${a.y} ${end+58} ${b.y} ${end} ${b.y}`
     }
     const info=`${a.id}  →  ${relation}  →  ${b.id} · ${c.agent} #${c.step}${reason?' · '+reason:''}`
-    return `<g class="ech-edge ${esc(relation)}" role="button" tabindex="0" data-key="${esc(c.key)}"
+    return `<g class="ech-edge ${esc(relation)}" role="button" tabindex="0" ${recordAttr(c)}
       data-from="${a.index}" data-to="${b.index}" aria-label="${esc(info)}" style="color:${colors[relation]}">
       <path d="${d}" class="ech-hit"/><path d="${d}" marker-end="url(#arrow-${esc(relation)})"/>
       ${relation!=='GROUNDS'&&Math.abs(a.x-b.x)===268?`<text x="${mid}" y="${(a.y+b.y)/2+4}">${legend[relation]}</text>`:''}</g>`
@@ -201,7 +204,7 @@ function cognition(){
         ${nodes.join('')}
       </div></div></div>
     <div class="ech-info">悬停高亮关联路径，点击节点查看原文，点击连线查看论证理由。</div>
-    </section>`+missing.join('')+evaluations.join('')+fold('故障原题',D.question)+reports
+    </section>`+missing.join('')+evaluations.join('')+(projection?'':fold('故障原题',D.question))+reports
 }
 function connectGraph(){
   const map=document.querySelector('.ech-map')
@@ -229,7 +232,7 @@ function connectGraph(){
     if(e.key==='Escape'&&map.classList.contains('expanded'))$('ech-expand').click()
     if(['Enter',' '].includes(e.key)&&e.target.matches('.ech-edge')){
       e.preventDefault()
-      inspect(e.target.dataset.key)
+      e.target.dispatchEvent(new MouseEvent('click',{bubbles:true}))
     }
   }
   $('ech-expand').onclick=e=>{

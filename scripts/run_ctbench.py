@@ -68,11 +68,15 @@ def _configure_case(args: argparse.Namespace, config: dict[str, str | None]) -> 
             setattr(args, name, config_enabled(config, f"CTBENCH_{name.upper()}", False))
     if args.probe:
         return
-    args.case_call_limit = _positive_int(config, "CTBENCH_CASE_CALL_LIMIT", DEFAULT_CASE_CALL_LIMIT)
+    if (config.get("CTBENCH_CASE_CALL_LIMIT") or "").strip() == "0":
+        args.case_call_limit = 0
+    else:
+        args.case_call_limit = _positive_int(config, "CTBENCH_CASE_CALL_LIMIT", DEFAULT_CASE_CALL_LIMIT)
     args.case_timeout_seconds = _positive_int(config, "CTBENCH_CASE_TIMEOUT_SECONDS", CASE_MODEL_SECONDS)
     args.no_case_call_limit = args.no_case_call_limit or not config_enabled(
         config, "CTBENCH_CASE_CALL_LIMIT_ENABLED", True,
     )
+    args.no_case_call_limit = args.no_case_call_limit or args.case_call_limit == 0
     if not config_enabled(config, "CTBENCH_CASE_DEADLINE_ENABLED", True):
         raise ValueError("CTBENCH_CASE_DEADLINE_ENABLED must be true for model execution.")
     if args.no_case_call_limit and not config_enabled(config, "verification_research", False):
