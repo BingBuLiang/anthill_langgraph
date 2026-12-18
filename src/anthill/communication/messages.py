@@ -67,6 +67,13 @@ class Request(StrictModel):
     )
 
 
+SCOPING_REPORT_REFERENCES = (
+    "For Scoping, cite only current, delivered topology node or edge IDs authorized for sharing. "
+    "Do not cite Evidence IDs. If no such topology IDs are available, omit references and "
+    "describe findings or limitations in reason."
+)
+
+
 class Report(StrictModel):
     """Report the outcome of an assigned investigation or independent verification. For HVA,
     evaluate the requested hypothesis independently, distinguish the extent of the evaluated
@@ -77,8 +84,7 @@ class Report(StrictModel):
     references: list[Text] = Field(
         default_factory=list,
         description="At either coverage, HVA cites distinct, delivered, current grounded Claims. "
-        "At least one is required unless the verdict is UNDETERMINED. For Scoping, supply "
-        "topology references or a reason.",
+        "At least one is required unless the verdict is UNDETERMINED. " + SCOPING_REPORT_REFERENCES,
     )
     coverage: Coverage | None = Field(
         None,

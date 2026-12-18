@@ -244,7 +244,7 @@ def dispatch(
             code = "INVALID_ACTION"
         feedback = {"outcome": "REJECTED", "reason_code": code}
     if name == "report" and feedback["outcome"] == "REJECTED":
-        report_rejection(feedback)
+        report_rejection(feedback, actor)
     if name in {"save_diagnosis", "finish_diagnosis"} and feedback["outcome"] == "REJECTED":
         result_rejection(feedback)
     if name in {"read_cli", "cancel_request"} and feedback["outcome"] == "REJECTED":

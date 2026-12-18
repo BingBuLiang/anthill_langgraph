@@ -3,12 +3,53 @@
 from collections import Counter
 
 from test_ca_a_structural_discovery import query, read, run_captures
-from test_runtime_evaluation import RECORD_SAMPLE
+from test_runtime_evaluation import RECORD_SAMPLE, append_observation
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose, inconclusive
 from test_structural_assertions_k4 import SCOPING, interface, record_nodes
 
 from anthill.host.history import delivery_receipt, formal_reports
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+
+
+async def test_scoping_report_rejects_delivered_evidence_then_accepts_reason(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "scoping-report.db")
+    submitted = []
+    turns = Counter()
+    reason = "No physical connection could be established."
+
+    def respond(ctx):
+        actor = ctx["capability"]
+        turns[actor] += 1
+        n = turns[actor]
+        if actor == GDA:
+            if n == 1:
+                return [("request", {"receiver": "Scoping", "instruction": "Check the link."}), WAIT]
+            return [WAIT]
+        assert actor == SCOPING and ctx["inbound"] == ["Q1"]
+        if n == 1:
+            append_observation(store)
+            return [RECORD_SAMPLE]
+        [feedback] = ctx["projection"]["feedback"]
+        reply = {"request_id": "Q1", "reason": reason}
+        if n == 2:
+            [evidence] = feedback["result"]["evidence_refs"]
+            return [("report", {**reply, "references": [evidence]})]
+        assert feedback["outcome"] == "REJECTED" and feedback["reason_code"] == "REFERENCE_DENIED"
+        [detail] = feedback["detail"]
+        assert detail["field_path"] == "references"
+        tool = next(t["function"] for t in submitted[-1]["tools"] if t["function"]["name"] == "report")
+        schema = tool["parameters"]["properties"]["references"]
+        for guidance in (detail["next_step"], schema["description"]):
+            assert "topology node or edge IDs" in guidance and "Evidence IDs" in guidance
+            assert "omit references" in guidance and "reason" in guidance
+        return [("report", reply), WAIT]
+
+    await diagnose(store, monkeypatch, respond, submitted=submitted)
+    with store.transaction(write=False) as tx:
+        reports = [e["outcome"] for e in tx.diagnosis_events(CASE)
+                   if e["kind"] == "action" and e["name"] == "report"]
+        assert reports == ["REJECTED", "ACCEPTED"]
+        assert not tx.relations(CASE)
 
 
 async def test_selected_handoff_and_independent_verification_outside_focus(tmp_path, monkeypatch):

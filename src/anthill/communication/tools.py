@@ -4,7 +4,7 @@ from secrets import token_urlsafe
 
 from pydantic import Field
 
-from anthill.communication.messages import COMMUNICATION_ACTIONS
+from anthill.communication.messages import COMMUNICATION_ACTIONS, SCOPING_REPORT_REFERENCES
 from anthill.contracts.base import ProposalText, StrictModel
 from anthill.contracts.errors import ContractViolation
 from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivered_messages
@@ -48,9 +48,11 @@ _REPORT_ERRORS = {
 }
 
 
-def report_rejection(feedback):
+def report_rejection(feedback, actor):
     if issue := _REPORT_ERRORS.get(feedback["reason_code"]):
         field, guidance = issue
+        if actor == SCOPING and feedback["reason_code"] == "REFERENCE_DENIED":
+            guidance = SCOPING_REPORT_REFERENCES
         feedback["detail"] = [{"field_path": field, "next_step": guidance}]
 
 
