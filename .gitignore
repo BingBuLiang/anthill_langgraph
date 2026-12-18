@@ -114,3 +114,4 @@ anthill_history_tools_experiment
 before_anthill
 .anthill_runs
 public_revision
+trace_*/
