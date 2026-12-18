@@ -485,6 +485,9 @@ class _VerificationAssignmentSession:
         )
         self.verifier_skills.reuse_confirmed(session.skill_state)
         self.verifier_feedback: ReadFeedback | None = None
+        # The one feedback slot describes the last action; it is not the set
+        # of observations successfully obtained by this assignment.
+        self.observed_cli_sources: set[str] = set()
         self.refreshed_queries: set[tuple[str, str | None, str | None]] = set()
         self.attempted_queries: set[tuple[str, str | None, str | None]] = set()
 
@@ -1418,6 +1421,19 @@ class _VerificationAssignmentSession:
                 }
             )
         observations = self.visible_rows()
+        epochs = session.epochs.model_dump()
+        current_cli_sources = {
+            row.observation_id for row in observations
+            if row.observation_id in self.observed_cli_sources
+            and row.operation == READ_CLI and row.status is ObservationStatus.SUCCEEDED
+            and self.observation_is_fresh(row)
+            and all(expected and row.payload.get(name) == expected for name, expected in epochs.items())
+        }
+        observed_cli_facts = tuple(
+            row.evidence_id for row in records
+            if row.observation_id in current_cli_sources and row.fact.get("kind") == VRP_FACT
+            and all(getattr(row.version, name) == expected for name, expected in epochs.items())
+        )
         reference_cues = self.reference_cues()
         scoped_observations = {row.observation_id for row in observations}
         topology_sources = self.verifier_access.topology_sources() if self.verifier_access is not None else None
@@ -1456,6 +1472,7 @@ class _VerificationAssignmentSession:
                     ref
                     for ref in (
                         *self.goal.evidence_refs,
+                        *observed_cli_facts,
                         *(self.verifier_feedback.evidence_refs if self.verifier_feedback else ()),
                     )
                     if ref and material.get(ref) is not None
@@ -1693,6 +1710,7 @@ class _VerificationAssignmentSession:
                     )
                     self.stage_loc_rib_projection(self.verifier_feedback)
                     if op == READ_CLI:
+                        self.observed_cli_sources.add(self.verifier_feedback.observation_id)
                         self.stage_verifier_handoff(
                             (self.verifier_feedback.observation_id,), projection_source="TOOL_RESULT",
                         )
@@ -1750,6 +1768,7 @@ class _VerificationAssignmentSession:
         self.verifier_feedback = session.read_feedback
         self.stage_loc_rib_projection(self.verifier_feedback)
         if op == READ_CLI and self.verifier_feedback.status is ObservationStatus.SUCCEEDED:
+            self.observed_cli_sources.add(self.verifier_feedback.observation_id)
             self.stage_verifier_handoff(
                 (self.verifier_feedback.observation_id,), projection_source="TOOL_RESULT",
             )
