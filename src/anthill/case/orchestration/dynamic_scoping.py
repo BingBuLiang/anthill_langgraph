@@ -577,6 +577,10 @@ async def investigate_structure(
                     cli_available=any("READ_CLI" in ops for ops in operations.values()),
                     cli_devices=frozenset(name for name, ops in operations.items() if "READ_CLI" in ops),
                     evidence_available=accesses_left > 0,
+                    raw_text_available=bool(access and access.allow_text),
+                    normalized_observe_available=bool(
+                        projected_context.get("authorized_investigation", {}).get("structured_observe_options"),
+                    ),
                     relations_available=(
                         accesses_left > 0 and getattr(access, "relations", None) is not None
                     ),
@@ -1162,6 +1166,7 @@ async def investigate_structure(
                 cli_available=any("READ_CLI" in ops for ops in operations.values()),
                 cli_devices=frozenset(name for name, ops in operations.items() if "READ_CLI" in ops),
                 evidence_available=access is not None, skills_available=True,
+                raw_text_available=bool(access and access.allow_text),
                 relations_available=bool(access and getattr(access, "relations", None) is not None),
             )
             progress = False

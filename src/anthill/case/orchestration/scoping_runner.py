@@ -1237,7 +1237,40 @@ class _ScopingPass:
             ]
         if selectors:
             view.setdefault("authorized_investigation", {})["exact_read_selectors"] = selectors
+        if self.child_access is not None and not self.child_access.allow_text:
+            self.project_structured_replay_options(view, selectors if self.parent is not None else None)
         return view
+
+    def project_structured_replay_options(self, view: dict, parent_selectors: dict | None) -> None:
+        """Flatten parser capabilities on existing exact selectors; inspect no capture bytes."""
+        authorized = view.get("authorized_investigation", {})
+        replay = authorized.get("static_replay", {})
+        projections = replay.get("projection_by_device", {})
+        parent_cli = None if parent_selectors is None else {
+            (row["device"], row["args"].get("command"))
+            for row in parent_selectors.get(READ_CLI, ())
+        }
+        session = self.runner.session
+        options = []
+        for device, commands in replay.get("commands_by_device", {}).items():
+            projection = projections.get(device, {})
+            for command in commands:
+                if projection.get("exceptions", {}).get(command, projection.get("default")) != "NORMALIZED_FACTS_POSSIBLE":
+                    continue
+                if parent_cli is not None and (device, command) not in parent_cli:
+                    continue
+                request = ReadRequest(
+                    case_id=session.case.case_id, request_id="scoping-menu",
+                    device=device, operation=READ_CLI, args={"command": command},
+                )
+                try:
+                    admitted, _ = self.runner.probe_gw.admit_cli_request(request)
+                except (ContractViolation, PermissionDenied, UnsupportedCapability):
+                    continue
+                if admitted.args == request.args and self.permits_scope_request(admitted):
+                    options.append({"device": device, "command": command})
+        if options:
+            authorized["structured_observe_options"] = options
 
     def read_operations(self) -> dict[str, list[str]]:
         session = self.runner.session

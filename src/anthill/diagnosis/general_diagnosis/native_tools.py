@@ -178,10 +178,12 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
     operations = view.get("task_constraints", {}).get("allowed_operations", ())
     pool = view.get("evidence_access_options", {})
     pool_exhausted = (pool.get("remaining") or {}).get("EVIDENCE_ACCESS") == 0
-    if pool_exhausted:
+    raw_authorized = pool.get("raw_text_authorized") is not False
+    recall_authorized = pool.get("recall") is True
+    if pool_exhausted or not (raw_authorized or recall_authorized):
         names.discard("look")
     result = []
-    if payload.get("final_turn") and payload.get("settlement_restore_available"):
+    if payload.get("final_turn") and payload.get("settlement_restore_available") and raw_authorized:
         restore = base_native_tool("look", diagnosis=True)
         restore["function"]["description"] = (
             "Restore one previously delivered stdout byte range to cite its evidence_ref in respond."
@@ -208,7 +210,16 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
             cli = READ_CLI in operations and READ_CLI in authorized
             structured = bool(set(authorized) - {READ_CLI})
             if cli or structured:
-                result.append(observe_tool(cli=cli, structured=structured))
+                tool = observe_tool(cli=cli, structured=structured)
+                replay = (view.get("authorized_investigation") or {}).get("static_replay") or {}
+                if cli and not raw_authorized and replay.get("projection_by_device"):
+                    tool["function"]["description"] += (
+                        " If a needed fact is missing, choose a relevant authorized command "
+                        "marked NORMALIZED_FACTS_POSSIBLE in the static replay catalog. "
+                        "STRUCTURE_ONLY_POSSIBLE describes navigation; ARCHIVE_ONLY does not "
+                        "deliver a fact under this policy. Parser eligibility does not assure a result."
+                    )
+                result.append(tool)
         if pool.get("available") and not pool_exhausted:
             result.append(base_native_tool("explore", diagnosis=True))
     for name, model in _ACTIONS.items():
@@ -217,7 +228,8 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
         if name in {"learn", "look"}:
             result.append(base_native_tool(
                 name, diagnosis=True,
-                allow_recall=name == "look" and pool.get("recall") is True,
+                allow_recall=name == "look" and recall_authorized,
+                allow_raw=raw_authorized,
             ))
             continue
         description = model.__doc__ or f"Submit {name.replace('_', ' ')} for Host review."
@@ -322,15 +334,18 @@ def diagnosis_native_actions(
     special = {"respond", *_GRAPH_TOOLS}
     names = tuple(call["function"]["name"] for call in calls)
     split_hint = PROPOSAL_CALL_ORDER if "hypothesize" in names else ""
-    recall_exposed = any(
-        tool["function"]["name"] == "look" and "recall" in
+    look_operations = next((
         tool["function"]["parameters"].get("$defs", {}).get("EvidenceAction", {})
         .get("discriminator", {}).get("mapping", {})
-        for tool in tools
-    )
+        for tool in tools if tool["function"]["name"] == "look"
+    ), {})
+    # Terminal look uses an inline raw-restore schema, not the investigation union.
+    raw_exposed = not look_operations or bool({"search", "restore"} & look_operations.keys())
     return validate_native_actions(
         calls, exposed_tools(tools),
-        lambda name, args: bind_diagnosis_action(name, args, allow_recall=recall_exposed),
+        lambda name, args: bind_diagnosis_action(
+            name, args, allow_recall="recall" in look_operations, allow_raw=raw_exposed,
+        ),
         first_action=first_action, role="diagnosis", audit=audit,
         case_id=case_id, capabilities=capabilities,
         check_batch=(
@@ -353,7 +368,7 @@ def diagnosis_native_action(
 
 
 def bind_diagnosis_action(
-    name: str, args: dict, *, allow_recall: bool = False,
+    name: str, args: dict, *, allow_recall: bool = False, allow_raw: bool = True,
 ) -> NativeDiagnosisCall:
     if name == "respond":
         decision = args.get("decision")
@@ -377,7 +392,9 @@ def bind_diagnosis_action(
     if name == "explore":
         return InspectEvidenceDiagnosisAction(request=base_native_request(name, args))
     if name in {"learn", "look"}:
-        return _ACTIONS[name](request=base_native_request(name, args, allow_recall=allow_recall))
+        return _ACTIONS[name](
+            request=base_native_request(name, args, allow_recall=allow_recall, allow_raw=allow_raw),
+        )
     if name == "relate":
         return cognition_action(name, args)
     model = _ACTIONS[name]

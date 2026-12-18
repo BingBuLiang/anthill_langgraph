@@ -64,6 +64,8 @@ class ScopingToolAvailability:
     cli_devices: frozenset[str] | None = None
     relations_available: bool = False
     topology_update_available: bool = True
+    raw_text_available: bool = True
+    normalized_observe_available: bool = False
 
 
 type ScopingAction = (
@@ -107,7 +109,8 @@ def _enabled(availability: ScopingToolAvailability) -> set[str]:
         if availability.cli_available:
             names.add("read_cli")
     if availability.evidence_available:
-        names.add("look")
+        if availability.raw_text_available:
+            names.add("look")
         if availability.relations_available:
             names.add("explore")
     if availability.skills_available:
@@ -190,7 +193,13 @@ def scoping_native_tools(
             parameters["$defs"] = read_definitions
         definitions.insert(0, {"type": "function", "function": {
             "name": "observe", "parameters": parameters,
-            "description": "Acquire a read-only observation using an authorized CLI command or structured operation.",
+            "description": (
+                "Acquire a read-only observation using an authorized CLI command or structured operation. "
+                "If you need a fact rather than a topology lead, choose a relevant exact selector from "
+                "authorized_investigation.structured_observe_options. Parser eligibility is not an observation."
+                if availability.normalized_observe_available else
+                "Acquire a read-only observation using an authorized CLI command or structured operation."
+            ),
         }})
     if "look" in enabled:
         schema = ScopingInspectEvidence.model_json_schema()

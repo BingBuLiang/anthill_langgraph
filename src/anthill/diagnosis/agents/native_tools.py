@@ -263,12 +263,12 @@ OBSERVE_BATCH_LIMIT = 5
 
 
 def restrict_look_request(
-    definitions: dict, request_name: str, *, allow_recall: bool = False,
+    definitions: dict, request_name: str, *, allow_recall: bool = False, allow_raw: bool = True,
 ) -> None:
-    """look is search + restore. Topology stays on explore."""
+    """look only exposes permitted archive operations and optional recall."""
     request = definitions[request_name]
     mapping = request["discriminator"]["mapping"]
-    operations = _LOOK_OPERATIONS | {"recall"} if allow_recall else _LOOK_OPERATIONS
+    operations = (_LOOK_OPERATIONS if allow_raw else frozenset()) | ({"recall"} if allow_recall else set())
     keep = {op: mapping[op] for op in operations if op in mapping}
     request["discriminator"]["mapping"] = keep
     refs = set(keep.values())
@@ -413,12 +413,12 @@ def referenced_definitions(schema: dict, definitions: dict) -> dict:
 
 def function_tool(
     name: str, model: type[BaseModel], description: str, *bound_fields: str,
-    allow_recall: bool = False,
+    allow_recall: bool = False, allow_raw: bool = True,
 ) -> dict:
     schema = model.model_json_schema()
     if name == "look":
         definitions = schema.pop("$defs")
-        restrict_look_request(definitions, "EvidenceAction", allow_recall=allow_recall)
+        restrict_look_request(definitions, "EvidenceAction", allow_recall=allow_recall, allow_raw=allow_raw)
         schema["$defs"] = referenced_definitions(schema, definitions)
     for field in bound_fields:
         schema["properties"].pop(field, None)
@@ -652,13 +652,18 @@ _TOPOLOGY_SELECTORS = {
 
 
 def base_native_tool(
-    name: str, *, diagnosis: bool = False, allow_recall: bool = False,
+    name: str, *, diagnosis: bool = False, allow_recall: bool = False, allow_raw: bool = True,
 ) -> dict:
     model, description = _BASE_TOOLS[name]
     bound = {"explore": ("operation",), "look": ("kind",)}.get(name, ())
-    if name == "look" and allow_recall:
-        description += " Use recall alone to revisit a known current or historical reference."
-    tool = function_tool(name, model, description, *bound, allow_recall=allow_recall)
+    if name == "look":
+        if not allow_raw:
+            if not allow_recall:
+                raise ValueError("Do not expose look with no permitted operation.")
+            description = "Recall one known current or historical reference. Raw archive text is not available."
+        elif allow_recall:
+            description += " Use recall alone to revisit a known current or historical reference."
+    tool = function_tool(name, model, description, *bound, allow_recall=allow_recall, allow_raw=allow_raw)
     schema = compact_schema(tool["function"]["parameters"])
     if diagnosis:
         # The function description is the only top-level tool explanation.
@@ -683,7 +688,9 @@ def base_native_tool(
     return tool
 
 
-def base_native_request(name: str, arguments: dict, *, allow_recall: bool = False):
+def base_native_request(
+    name: str, arguments: dict, *, allow_recall: bool = False, allow_raw: bool = True,
+):
     model, _ = _BASE_TOOLS[name]
     if name == "explore":
         query = validate_arguments(QueryTopologyAction, arguments, operation="query_topology")
@@ -700,10 +707,11 @@ def base_native_request(name: str, arguments: dict, *, allow_recall: bool = Fals
             raise tool_failure("USE_TOPOLOGY_TOOL", "request.operation", "Use explore for topology.")
         if action.request.operation == "recall" and allow_recall:
             return action.request
-        if action.request.operation not in _LOOK_OPERATIONS:
+        if not allow_raw or action.request.operation not in _LOOK_OPERATIONS:
             raise tool_failure(
                 "LOOK_OPERATION_UNAVAILABLE", "request.operation",
-                "look only searches or restores archived capture windows.",
+                "Choose recall with a known reference; raw archive text is unavailable." if not allow_raw
+                else "look only searches or restores archived capture windows.",
             )
         return action.request
     return validate_arguments(model, arguments)
