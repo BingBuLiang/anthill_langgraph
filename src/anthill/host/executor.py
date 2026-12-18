@@ -1,4 +1,4 @@
-"""Bind authorised domain operations to the single instance Runtime."""
+"""Bind authorised domain operations to the Case runtime."""
 
 from copy import deepcopy
 from functools import partial
@@ -156,6 +156,7 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
         owner, limits = tx.execution(case_id)
         rows = tx.instances(case_id)
         if (actor not in rows or rows[actor]["status"] != "RUNNING" or rows[owner]["status"] == "DONE"
+                or context["capability"] != rows[actor]["capability"]
                 or time() >= limits["deadline"]
                 or not authorize(tx, case_id, actor, "invoke", rows[actor]["capability"])):
             raise PermissionDenied("MODEL_INPUT_INACTIVE")

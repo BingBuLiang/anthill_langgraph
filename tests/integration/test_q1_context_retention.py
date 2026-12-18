@@ -130,9 +130,9 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path
     assert physical == [(device, cmd) for cmd in commands]
     with store.transaction(write=False) as tx:
         assert "example0" in tx.topology(CASE).nodes
-        state = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE))
+        state = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE), task_id="T0")
         assert len(state.claims) == len(state.hypothesis_refs) == 1
-        assert {"E1", "E2", "E3"} <= material_delivered(tx, CASE, GDA)
+        assert {"E1", "E2", "E3"} <= material_delivered(tx, CASE, tx.execution(CASE)[0])
 
 
 async def test_implicit_restore_after_pressure_uses_current_wire(tmp_path, monkeypatch):

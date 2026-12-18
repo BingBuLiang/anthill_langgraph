@@ -14,7 +14,7 @@ from anthill.host.history import delivered_messages, formal_reports, material_de
 from anthill.host.policy import authorized_stdout
 from anthill.host.report_authority import current_reports
 from anthill.host.results import valid_saved_results
-from anthill.reasoning.graph import EpistemicState
+from anthill.reasoning.graph import EpistemicState, load_task_graph
 from anthill.reasoning.records import BoundRef, Hypothesis
 from anthill.topology.pool import TopologyPool
 from anthill.topology.versions import topology_id, topology_ref, topology_version
@@ -35,7 +35,7 @@ def incoming_relations(state):
 
 
 def project_knowledge(
-    role: str, *, topology: TopologyPool, state: EpistemicState,
+    role: str, *, topology: TopologyPool, state: EpistemicState | None,
     can_view: Callable[[str], bool],
     evidence_index: Callable[[str], Source | None],
     evaluations: Mapping[tuple[str, str], dict] | None = None,
@@ -44,7 +44,7 @@ def project_knowledge(
     assigned: Mapping[str, Hypothesis] | None = None,
     incoming=None,
 ) -> dict:
-    """Project the authorized current Case graph independently of request focus.
+    """Project the authorized current task graph independently of request focus.
 
     The caller supplies authorized topology support and disclosure checks
     (exact object, relation, message and Result pins); no identifier grants access.
@@ -56,7 +56,7 @@ def project_knowledge(
     """
     if role not in {"diagnosis.scoping", "diagnosis.general", "diagnosis.verifier"}:
         raise ContractViolation("UNKNOWN_ROLE")
-    if topology.case_id != state.case_id:
+    if state is not None and topology.case_id != state.case_id:
         raise ContractViolation("CASE_MISMATCH")
     verification = role == "diagnosis.verifier"
     graph, structures = topology_overview(topology, can_view, verification)
@@ -64,6 +64,8 @@ def project_knowledge(
     if role == "diagnosis.scoping":
         return view
 
+    if state is None:
+        raise ContractViolation("DIAGNOSTIC_TASK_REQUIRED")
     objects: dict = {f"{r.ref}@{r.version}": r for r in state.claims.values()}
     for ref in state.hypothesis_refs:
         h = state.hypothesis(ref)
@@ -162,7 +164,7 @@ def diagnosis_feedback(tx, case_id, actor, ref, snapshot, check_output):
     structure = graph.citation_basis()
     log = tx.diagnosis_events(case_id)
     rows, _ = result_feedback(log, actor)
-    state = EpistemicState.from_events(case_id, log)
+    state = load_task_graph(tx, case_id, actor, events=log)
     candidates = diagnosis_candidates(tx, case, actor, structure, state, set())
     valid = {ref}
     if len(rows) > 1:

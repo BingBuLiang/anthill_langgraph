@@ -4,6 +4,7 @@ import json
 from collections import Counter
 
 import pytest
+from test_interaction_history_completion import suspended_verifier
 from test_runtime_evaluation import CANDIDATE, CASE, FACT, GDA, HVA, WAIT, append_observation, diagnose
 
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
@@ -74,12 +75,14 @@ async def test_plaintext_without_citations_does_not_bypass_recipient_policy(tmp_
     private = "Private notification for an unauthorized recipient."
     wires = []
 
+    verifier = None
+
     def restrict(**kwargs):
         hooks = original(**kwargs)
         authorize = hooks["authorize"]
 
         def policy(tx, case_id, actor, op, target):
-            if op == "receive" and actor == HVA and target == GDA:
+            if op == "receive" and actor == verifier and target == tx.execution(case_id)[0]:
                 return False
             return authorize(tx, case_id, actor, op, target)
 
@@ -88,8 +91,10 @@ async def test_plaintext_without_citations_does_not_bypass_recipient_policy(tmp_
     monkeypatch.setattr(runtime, "runtime_hooks", restrict)
 
     def respond(ctx):
+        nonlocal verifier
         assert ctx["capability"] == GDA
         if len(wires) == 1:
+            verifier = suspended_verifier(store)
             return [("inform", {"receiver": HVA, "note": private}), WAIT]
         return [WAIT]
 
@@ -98,7 +103,7 @@ async def test_plaintext_without_citations_does_not_bypass_recipient_policy(tmp_
         [event] = [e for e in tx.diagnosis_events(CASE) if e.get("name") == "inform"]
         assert event["reason_code"] == "POLICY_DENIED"
         assert "message_id" not in event
-        assert not tx.pending(CASE, HVA)
+        assert not tx.pending(CASE, verifier)
         assert not tx.relations(CASE)
 
 
@@ -121,6 +126,7 @@ async def test_revoked_body_is_absent_from_history_and_explicit_recall(tmp_path,
                 append_observation(store)
                 return [RECORD_SAMPLE]
             if n == 2:
+                suspended_verifier(store)
                 return [("inform", {"receiver": HVA, "note": private, "references": [FACT]}), WAIT]
             return [WAIT]
         if n == 1:

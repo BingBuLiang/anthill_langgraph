@@ -29,6 +29,7 @@ from anthill.host.history import (
     delivered_messages,
     record_reply,
 )
+from anthill.host.instances import Agent
 from anthill.host.tools import action_tools, native_actions, tool_arguments
 from anthill.network.tools import denied_cli_key, new_observation
 from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
@@ -38,7 +39,7 @@ STALL_ROUNDS = 3
 SCOPING_CORRECTIONS = 2
 
 
-def scoping_handoff(journal, *, observations=(), notice=None):
+def scoping_handoff(journal, *, actor, observations=(), notice=None):
     """Derive the next initial handoff attempt from committed exchanges, including on restart."""
     by_id = {obs.observation_id: obs for obs in observations}
     seen = set()
@@ -46,7 +47,7 @@ def scoping_handoff(journal, *, observations=(), notice=None):
     pending = None
     idle = 0
     for event in journal:
-        if event.get("actor") != SCOPING:
+        if event.get("actor") != actor:
             continue
         kind = event["kind"]
         if kind == "invoked" and (offer := event.get("handoff")):
@@ -220,10 +221,10 @@ def _voluntary_handoff(calls):
 
 
 def _handoff_offer(tx, case_id, owner, *, notice=None):
-    if owner != SCOPING or tx.handoff_count(case_id):
+    if tx.instances(case_id)[owner]["capability"] != SCOPING or tx.handoff_count(case_id):
         return None
     journal = tx.diagnosis_events(case_id)
-    pending = scoping_handoff(journal, observations=tx.observations(case_id), notice=notice)
+    pending = scoping_handoff(journal, actor=owner, observations=tx.observations(case_id), notice=notice)
     if pending:
         reason, attempt = pending
     else:
@@ -286,8 +287,8 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         if limits["deadline"] <= time():
             terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
             return
-        definition = roles.get(row["capability"])
-        initial = actor == owner == SCOPING and not tx.handoff_count(case_id)
+        definition = Agent.load(case_id, row, roles).blueprint
+        initial = actor == owner and row["capability"] == SCOPING and not tx.handoff_count(case_id)
         notice = {}
         handoff = _handoff_offer(tx, case_id, owner, notice=notice) if initial else None
         if handoff and handoff["attempt"] > HANDOFF_ATTEMPTS:
@@ -298,7 +299,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         except (ContractViolation, PermissionDenied) as exc:
             if str(exc) == "CONTEXT_CHECKPOINT_INVALID":
                 tx.record(case_id, kind="context_blocked", actor=actor, reason_code=str(exc))
-                terminate(tx, case_id, owner, "CONTEXT_BLOCKED")
+                terminate(tx, case_id, actor, "CONTEXT_BLOCKED")
                 return
             terminate(tx, case_id, actor, "POLICY_DENIED")
             return
@@ -324,7 +325,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             rid = bindings["report"] = context["inbound"][0]
             hypothesis = tx.message(case_id, rid).get("hypothesis")
             # One ordinary, metered turn. Never choose among requests or displace new input.
-            if (actor == VERIFIER and hypothesis
+            if (row["capability"] == VERIFIER and hypothesis
                     and not context["events"] and not context["outbound"]
                     and hypothesis in dict(delivered_messages(tx, case_id, actor)).get(rid, ())
                     and resolve(tx, case_id, actor, hypothesis) == hypothesis
@@ -375,13 +376,19 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         if measure and project:
             try:
                 context = prepare(tx, case_id, actor, context, project, cost)
-            except (ModelCallFailed, ContractViolation, PermissionDenied) as error:
+            except (BudgetExceeded, ModelCallFailed, ContractViolation, PermissionDenied) as error:
                 settle(tx, case_id, turn, None, dispatched=False)
                 tx.end_turn(case_id, turn)
+                if isinstance(error, BudgetExceeded):
+                    terminate(tx, case_id, owner, "BUDGET_EXHAUSTED")
+                    return
                 reason = error.code if isinstance(error, ModelCallFailed) else "CONTEXT_BLOCKED"
+                if reason == "LLM_CASE_DEADLINE" or time() >= limits["deadline"]:
+                    terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
+                    return
                 if str(error) in {"INPUT_COUNT_UNAVAILABLE", "INVALID_INPUT_COUNT", "NO_INPUT_CAPACITY"}:
                     tx.record(case_id, kind="context_blocked", actor=actor, reason_code=str(error))
-                terminate(tx, case_id, owner, reason)
+                terminate(tx, case_id, actor, reason)
                 return
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
@@ -459,7 +466,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         error = "BUDGET_EXHAUSTED"
     except ModelCallFailed as exc:
         dispatched = exc.stage != "BEFORE_DISPATCH"
-        error = (exc.code if not dispatched or exc.stage == "PROVIDER_REJECTED"
+        error = (exc.code if not dispatched or exc.stage == "PROVIDER_REJECTED" or exc.code == "LLM_CASE_DEADLINE"
                  else "INVALID_MODEL_OUTPUT")
     except Exception:
         error = "PROVIDER_ERROR"
@@ -498,7 +505,9 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             tx.end_turn(case_id, turn)
             if error == "CANCELLED":
                 terminate(tx, case_id, owner, error)
-            elif time() >= limits["deadline"]:
+            elif error == "BUDGET_EXHAUSTED":
+                terminate(tx, case_id, owner, error)
+            elif error == "LLM_CASE_DEADLINE" or time() >= limits["deadline"]:
                 terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
             elif handoff and error == "INVALID_MODEL_OUTPUT" and tokens is not None:
                 if handoff["attempt"] >= HANDOFF_ATTEMPTS:
@@ -538,7 +547,7 @@ async def _turn(
     validate_report, admit_finish, select_tools=None, measure=None,
 ):
     """Resume from the committed action prefix, never by issuing a second model request."""
-    definition = roles.get(row["capability"])
+    definition = Agent.load(case_id, row, roles).blueprint
     available = {tag: tools[tag] for tag in definition.tool_tags}
     if available:
         with store.transaction(write=False) as tx:
@@ -592,7 +601,7 @@ async def _turn(
         reported |= event["name"] == "report" and event["outcome"] == "ACCEPTED"
         finish_rejected |= event["name"] == "finish_diagnosis" and event["outcome"] == "REJECTED"
     with store.transaction() as tx:
-        if (handed_off or (actor == VERIFIER and reported)) and not any(
+        if (handed_off or (row["capability"] == VERIFIER and reported)) and not any(
             actor in pair for pair in tx.relations(case_id).values()
         ):
             wait = True
@@ -612,10 +621,7 @@ def _recover(tx, case_id, roles, recover_context):
         for row in rows.values():
             if row["status"] == "DONE":
                 continue
-            cap = row["capability"]
-            if (cap not in roles.ids()
-                    or row["fingerprint"] != roles.get(cap).configuration_fingerprint):
-                raise ContractViolation("RECOVERY_ROLE_CHANGED")
+            Agent.load(case_id, row, roles)
         if recover_context is not None:
             recover_context(tx, case_id)
     for actor, row in rows.items():

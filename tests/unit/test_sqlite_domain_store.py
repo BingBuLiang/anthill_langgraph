@@ -103,7 +103,7 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11, 12, 15, 17, 19, 20, 21, 22, 23, 24, 29])
+@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11, 12, 15, 17, 19, 20, 21, 22, 23, 24, 29, 30])
 @pytest.mark.parametrize("journal_mode", ["DELETE", "WAL"])
 def test_refuses_legacy_schema_without_touching_database_or_archive(
     tmp_path, legacy_version, journal_mode,
@@ -150,13 +150,13 @@ def test_new_schema_only_creates_current_tables(store):
         "cases", "observations",
         "topology_nodes", "topology_edges",
         "budget_ledgers", "case_inventories", "diagnosis_events", "evidence_spans",
-        "messages", "instances", "inbox", "model_turns", "open_requests",
+        "diagnostic_tasks", "messages", "instances", "inbox", "model_turns", "open_requests",
     }
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         assert tx.get(CASE_ID).status is CaseStatus.CREATED
 
 
-@pytest.mark.parametrize("version", [8, 9, 10, 11, 12, 15, 17, 19, 20, 21, 22, 23, 24, 25, 26, 29, SCHEMA_VERSION + 1])
+@pytest.mark.parametrize("version", [8, 9, 10, 11, 12, 15, 17, 19, 20, 21, 22, 23, 24, 25, 26, 29, 30, SCHEMA_VERSION + 1])
 def test_refuses_legacy_schema_still_in_wal_without_opening_for_write(tmp_path, monkeypatch, version):
     path = tmp_path / "legacy.db"
 

@@ -165,8 +165,8 @@ def _run(monkeypatch, tmp_path, capsys, *, interruption=None, conclude=False, qu
                 assert tx.relations(CASE)
             if interruption == "cancel":
                 assert not tx.relations(CASE)
-                [(_, notice)] = tx.pending(CASE, SCOPING)
-                assert notice["outcome"] == "CANCELLED" and tx.instances(CASE)[GENERAL]["turn"]
+                [(_, notice)] = tx.pending(CASE, wires[0]["instance_handle"])
+                assert notice["outcome"] == "CANCELLED" and tx.instances(CASE)[tx.execution(CASE)[0]]["turn"]
         if interruption == "terminal":
             def forbidden(*args, **kwargs):
                 pytest.fail("Terminal cleanup must not instantiate any live backend")
@@ -231,8 +231,8 @@ def test_cli_turns_and_exports_follow_committed_root_handoff(monkeypatch, tmp_pa
         assert tx.handoff_count(CASE) == 1
         owner, _ = tx.execution(CASE)
         assert owner == wires[-1]["instance_handle"]
-        assert set(tx.instances(CASE)) == {SCOPING, GENERAL}
-        assert wires[0]["instance_handle"] == SCOPING
+        assert {r["capability"] for r in tx.instances(CASE).values()} == {SCOPING, GENERAL}
+        assert tx.instances(CASE)[wires[0]["instance_handle"]]["capability"] == SCOPING
         assert not tx.relations(CASE)
     assert cli.main(["resume", "--diagnosis", "--case-id", CASE, "--state-db", str(path)]) == 0
     restored = json.loads(capsys.readouterr().out)
@@ -248,6 +248,10 @@ def test_cli_turns_and_exports_follow_committed_root_handoff(monkeypatch, tmp_pa
     assert (tmp_path / "cognition_graph.json").is_file()
     trajectory = json.loads((tmp_path / "multi_agent_trace.json").read_text())
     assert trajectory["events"][-1]["kind"] == "stopped"
+    assert {(e["agent_id"], e["role"], e["task_id"]) for e in trajectory["events"]
+            if e["kind"] == "invoked"} == {
+        (handoff["sender"], SCOPING, None), (owner, GENERAL, "T0"),
+    }
 
 
 @pytest.mark.parametrize("interruption", ["before", "after"])
@@ -263,6 +267,10 @@ def test_cli_restart_recovers_single_handoff(monkeypatch, tmp_path, capsys, inte
     assert handoff["receiver"] == wires[2]["instance_handle"]
     with SQLiteDomainStore(path, read_only=True).transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 1 and len(tx.instances(CASE)) == 2
+        assert tx.execution(CASE)[0] == handoff["receiver"] != GENERAL
+        assert tx.instances(CASE)[handoff["sender"]]["task_id"] is None
+        assert tx.instances(CASE)[handoff["receiver"]]["task_id"] == "T0"
+        assert set(tx.tasks(CASE)) == {"T0"}
         assert not tx.relations(CASE)
 
 
@@ -295,7 +303,7 @@ def test_cli_recovers_terminal_cleanup_without_lab_or_provider(monkeypatch, tmp_
         assert all(row["status"] == "DONE" and not row["turn"]
                    for row in tx.instances(CASE).values())
         assert sum(event["kind"] == "finished" for event in tx.diagnosis_events(CASE)) == 1
-        assert set(tx.instances(CASE)) == {SCOPING, GENERAL}
+        assert {r["capability"] for r in tx.instances(CASE).values()} == {SCOPING, GENERAL}
 
 
 def test_t35_cli_recovers_cancel_and_replays_single_system_receipt(monkeypatch, tmp_path, capsys):
@@ -313,7 +321,7 @@ def test_t35_cli_recovers_cancel_and_replays_single_system_receipt(monkeypatch, 
     [action] = [e for e in replay["events"] if e.get("name") == "cancel_request"]
     assert action["outcome"] == "ACCEPTED"
     seq = replay["events"].index(receipt) + 1
-    assert sum(seq in e["confirmed"] for e in replay["deliveries"] if e["recipient"] == SCOPING) == 1
+    assert sum(seq in e["confirmed"] for e in replay["deliveries"] if e["recipient"] == wires[0]["instance_handle"]) == 1
     assert cli.main(["resume", "--export-graphs", "--case-id", CASE, "--state-db", str(path)]) == 0
     trace = json.loads((tmp_path / "multi_agent_trace.json").read_text())
     [step] = [row for row in trace["events"] if row["kind"] == "closed"]
@@ -359,8 +367,8 @@ async def test_active_recovery_rechecks_execution_boundaries(tmp_path, change, c
         tx.create(case)
         tx.append_inventory(CASE, deployment_inventory(network))
         tx.replace(case.advance(CaseStatus.RUNNING), 0)
-        tx.add_instance(CASE, SCOPING)
-        tx.initialize_execution(CASE, SCOPING, {"token_bound": 64})
+        owner = tx.add_instance(CASE, SCOPING, fingerprint="fixture")
+        tx.initialize_execution(CASE, owner, {"token_bound": 64})
     if change == "deployment":
         network.inventory_source_ref = "inventory:replacement"
     policy = HostPolicy(readable_devices=set() if change == "policy" else {"EXAMPLE"},

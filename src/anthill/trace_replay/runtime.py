@@ -26,6 +26,7 @@ def attempts(reply):
 
 
 def normalize(tx, case_id, trace, sdk_root):
+    instances = tx.instances(case_id)
     rounds = Counter()
     calls, messages = {}, {}
     current = None
@@ -42,12 +43,15 @@ def normalize(tx, case_id, trace, sdk_root):
         turn = raw.get("turn", current)
         index, number, owner = calls.get(turn, (None, 0, None))
         actor = actor or owner
+        role = instances.get(actor, {}).get("capability")
         e = dict(
             step=step,
             kind=kind,
             raw=raw,
             time=raw.get("recorded_at", ""),
-            agent=ROLES.get(actor, actor or "Host"),
+            agent=actor or "Host",
+            role=ROLES.get(role, role),
+            task_id=instances.get(actor, {}).get("task_id"),
             call=index,
             turn=number,
             result=raw.get("reason_code") or raw.get("outcome", ""),

@@ -5,13 +5,14 @@ from os import O_RDONLY, close
 from os import open as open_fd
 from pathlib import Path
 
+from anthill.host.instances import root_task_actor
 from anthill.host.history import formal_reports
 from anthill.contracts.errors import ContractViolation
 from anthill.infrastructure import export_files
 from anthill.infrastructure.diagnosis_trace import terminal_sequence
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.reasoning.export import cognition_view
-from anthill.reasoning.graph import EpistemicState
+from anthill.reasoning.graph import load_task_graph
 from anthill.topology.versions import topology_version
 
 
@@ -23,10 +24,12 @@ def load_snapshot(db_path: Path, case_id: str) -> dict:
         terminal = terminal_sequence(tx, case, events)
         if terminal is None:
             raise ContractViolation("DIAGNOSIS_TERMINAL_CHECKPOINT_NOT_FOUND")
-        state = EpistemicState.from_events(case_id, events[:terminal])
+        actor = root_task_actor(tx, case_id)
+        state = load_task_graph(tx, case_id, actor, events=events[:terminal]) if actor else None
         spans = {row.span_id: row for row in tx.spans(case_id, limit=-1)}
         versions = {ref: topology_version(row) for ref, row in tx.topology(case_id).citation_basis().items()}
-        graph = cognition_view(state, lambda ref, _: ref if ref in spans else versions.get(ref))
+        graph = cognition_view(state, lambda ref, _: ref if ref in spans else versions.get(ref)) \
+            if state else {"nodes": [], "relations": []}
         requested = {node["ref"] for node in graph["nodes"] if node["kind"] == "evidence"}
         locators = {ref: row.model_dump(mode="json") for ref, row in spans.items() if ref in requested}
         verification_reports = list(formal_reports(tx, case_id))

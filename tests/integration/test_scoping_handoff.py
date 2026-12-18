@@ -34,13 +34,13 @@ def test_actual_scoping_journal_first_stalls_after_last_new_reads():
              and e.get("result", {}).get("physical_reads")]
     assert len(reads) == 21 and sum(bool(new_observation(r)) for r in reads) == 20
     assert not new_observation(next(r for r in reads if r["cli_status"] == "COMMAND_ERROR"))
-    offers = [scoping_handoff(journal[:i]) for i, e in enumerate(journal)
+    offers = [scoping_handoff(journal[:i], actor=SCOPE) for i, e in enumerate(journal)
               if e["kind"] == "invoked"]
     assert offers[:14] == [None] * 14
     assert offers[14] is None
     notice = {}
     prefix = journal[:[i for i, e in enumerate(journal) if e["kind"] == "invoked"][14]]
-    assert scoping_handoff(prefix, notice=notice) is None
+    assert scoping_handoff(prefix, actor=SCOPE, notice=notice) is None
     assert notice["remaining_corrections"] == 2
 
 

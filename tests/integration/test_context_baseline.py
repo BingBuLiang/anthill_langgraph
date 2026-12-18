@@ -157,8 +157,10 @@ async def test_message_focus_survives_followup_with_scoped_receipts(tmp_path, mo
                        root=SCOPING, submitted=wires)
     assert turns[GDA] >= 4 and turns[HVA] == 2
     with store.transaction(write=False) as tx:
-        for actor in (GDA, HVA):
-            assert ("E1" in material_delivered(tx, CASE, actor)) == (actor == GDA)
+        for actor, row in tx.instances(CASE).items():
+            if row["capability"] == SCOPING:
+                continue
+            assert ("E1" in material_delivered(tx, CASE, actor)) == (row["capability"] == GDA)
 
 
 async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, monkeypatch):
@@ -240,8 +242,8 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
     }}, submitted=wires)
     assert len(wires) == 12
     with store.transaction(write=False) as tx:
-        assert "E1" in material_delivered(tx, CASE, HVA)
-        assert "E2" not in material_delivered(tx, CASE, GDA)
+        assert "E1" in material_delivered(tx, CASE, "A2")
+        assert "E2" not in material_delivered(tx, CASE, tx.execution(CASE)[0])
 
 
 async def test_empty_and_denied_reads_leave_the_next_batch_usable(tmp_path, monkeypatch):

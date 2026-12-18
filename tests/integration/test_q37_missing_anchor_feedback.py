@@ -61,7 +61,7 @@ async def test_archived_anchor_wire_is_not_accepted_as_a_location(tmp_path, monk
     await diagnose(store, monkeypatch, respond, submitted=wires)
     assert len(wires) >= 2
     with SQLiteDomainStore(tmp_path / "state.sqlite3", read_only=True).transaction(write=False) as tx:
-        reply, [action] = tx.history(CASE, GDA)[0]
+        reply, [action] = tx.history(CASE, tx.execution(CASE)[0])[0]
         assert loads(reply["tool_calls"][0]["function"]["arguments"]) == original
         assert action["outcome"] == "REJECTED" and action["result"]["status"] == "REJECTED"
         assert "result" not in action["result"]

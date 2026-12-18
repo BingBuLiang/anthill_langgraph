@@ -78,9 +78,12 @@ async def test_owner_reassessment_same_version(tmp_path, monkeypatch):
         if n == 5:
             [issue] = feedback[0]["result"]["errors"]
             assert issue["code"] == "RCA_CONTESTED_MECHANISM" and issue["field"] == "hypothesis"
+            with store.transaction(write=False) as tx:
+                [verifier] = [key for key, row in tx.instances(CASE).items()
+                              if row["capability"] == HVA]
             assert issue["conflicts"] == [{
                 "relation_ref": "rel:2", "source": claims[0], "target": targets[0],
-                "owner": HVA, "relation": "REFUTES",
+                "owner": verifier, "relation": "REFUTES",
             }]
             return [correction]
         if n == 6:
@@ -101,7 +104,7 @@ async def test_owner_reassessment_same_version(tmp_path, monkeypatch):
         assert tx.get(CASE).status == CaseStatus.COMPLETED
         state = recover_cognition(tx, CASE)
         [event] = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "relation_retracted"]
-        assert (event["actor"], event["reason"]) == (HVA, "Wrong target.")
+        assert (tx.instances(CASE)[event["actor"]]["capability"], event["reason"]) == (HVA, "Wrong target.")
         assert state.retracted == {state.relation_ids()["rel:2"]} == {event["relation_ref"]}
         assert len(state.relations) == 2 and len(state.active_relations) == 1
         assert len(state.claims) == len(state.hypothesis_refs) == len(tx.spans(CASE)) == 1

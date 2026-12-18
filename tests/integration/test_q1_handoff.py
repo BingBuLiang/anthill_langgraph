@@ -89,7 +89,7 @@ async def test_archived_overview_handoff(tmp_path, monkeypatch, last):
     assert len(graph["nodes"]) == (8 if last == 19 else 2)
     assert [row["id"] for row in graph["edges"]] == expected
     with store.transaction(write=False) as tx:
-        assert not any(p.startswith("topology:") for p in material_delivered(tx, CASE, SCOPING))
+        assert not any(p.startswith("topology:") for p in material_delivered(tx, CASE, "A1"))
 
 
 @pytest.mark.parametrize("valid", [True, False])
@@ -229,7 +229,7 @@ async def test_topology_update_requires_current_delivery_before_sharing(tmp_path
                                      root=SCOPING)
     assert any(e.get("message", {}).get("references") == ["N"] for w in wires for e in w["events"])
     with store.transaction(write=False) as tx:
-        pins = {p for p in material_delivered(tx, CASE, SCOPING) if p.startswith("topology:node:N@")}
+        pins = {p for p in material_delivered(tx, CASE, "A1") if p.startswith("topology:node:N@")}
         assert len(pins) == 2
-        [received] = pins & material_delivered(tx, CASE, GDA)
+        [received] = pins & material_delivered(tx, CASE, tx.execution(CASE)[0])
         assert tx.topology_at(CASE, received) == tx.topology(CASE).nodes["N"]

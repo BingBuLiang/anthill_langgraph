@@ -27,7 +27,8 @@ from anthill.evidence.tools import PERMISSION_GUIDANCE as EVIDENCE_GUIDANCE
 from anthill.evidence.tools import EvidenceRangeError, explain_empty_range
 from anthill.host.budget import BudgetLedger, BudgetResource
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
-from anthill.host.history import COGNITION_WRITE_TOOLS, SCOPING
+from anthill.host.history import COGNITION_WRITE_TOOLS, GENERAL, SCOPING, VERIFIER
+from anthill.host.instances import ROOT_TASK, create_agent
 from anthill.host.tools import ACTIONS, native_action
 from anthill.host.validation import rejection_result, validation_detail
 from anthill.network.errors import CliCommandDenied
@@ -50,21 +51,25 @@ def start(tx, case_id, root, roles, authorize, limits, quotas, *, budget=None):
     if owner:
         return owner
     definition = roles.get(root)
-    if case.status != CaseStatus.CREATED or not authorize(tx, case_id, None, "start", root):
+    if root == VERIFIER or case.status != CaseStatus.CREATED or not authorize(tx, case_id, None, "start", root):
         raise ContractViolation("INVALID_ROOT")
     if "inbox_capacity" in limits and (
         type(limits["inbox_capacity"]) is not int or limits["inbox_capacity"] < 1
     ):
         raise ContractViolation("INVALID_LIMITS")
-    actor = definition.definition_id
-    tx.add_instance(case_id, actor, fingerprint=definition.configuration_fingerprint)
+    task_id = None
+    if root == GENERAL:
+        task_id = ROOT_TASK
+        tx.add_task(case_id, task_id, ())
+    actor = create_agent(tx, case_id, definition, task_id=task_id).agent_id
     tx.replace(case.advance(CaseStatus.RUNNING), case.revision)
     tx.initialize_execution(case_id, actor, limits)
     ledger = budget if budget is not None else BudgetLedger(quotas)
-    if actor == SCOPING:
+    if root == SCOPING:
         ledger.limits.setdefault(BudgetResource.LLM_REGULAR_CALL, None)
     tx.create_budget(case_id, ledger)
-    tx.record(case_id, kind="started", actor=actor)
+    tx.record(case_id, kind="started", actor=actor, role=root, task_id=task_id,
+              fingerprint=definition.configuration_fingerprint)
     return actor
 
 
@@ -159,7 +164,7 @@ def dispatch(
     feedback: dict[str, object]
     try:
         invocation = tx.invocation(case_id, turn)
-        handoff_only = actor == SCOPING and invocation.get("handoff")
+        handoff_only = instances[actor]["capability"] == SCOPING and invocation.get("handoff")
         if handoff_only and name != "handoff":
             raise ContractViolation("HANDOFF_REQUIRED")
         if not authorize(tx, case_id, actor, "dispatch", name):
@@ -265,8 +270,7 @@ def dispatch(
     if name in COGNITION_WRITE_TOOLS and feedback["outcome"] == "REJECTED":
         cognition_rejection(feedback)
     event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal, name=name, **feedback)
-    tx.record(case_id, **event)
-    return event
+    return _record_action(tx, case_id, event)
 
 
 def complete_external(tx, case_id, turn, ordinal, commit, value, error):
@@ -295,5 +299,14 @@ def complete_external(tx, case_id, turn, ordinal, commit, value, error):
         feedback = _TOOL_FAILURE
     event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal,
                  name=reply["tool_calls"][ordinal]["function"]["name"], **feedback)
+    return _record_action(tx, case_id, event)
+
+
+def _record_action(tx, case_id, event):
+    """Commit a local failure and its system receipts with the failed action."""
     tx.record(case_id, **event)
+    actor = event["actor"]
+    if (event["outcome"] == "FAILED" and event.get("reason_code") == "TOOL_ERROR"
+            and actor != tx.execution(case_id)[0]):
+        terminate(tx, case_id, actor, "TOOL_ERROR")
     return event

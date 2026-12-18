@@ -1,4 +1,4 @@
-"""Per-role interaction facts backed by the existing turn, event and message journal."""
+"""Per-instance interaction facts backed by the existing turn, event and message journal."""
 
 from hashlib import sha256
 from json import loads
@@ -293,6 +293,7 @@ def formal_request(tx, case_id, inbound):
         or not hypothesis
         or parties[message["sender"]]["capability"] != GENERAL
         or parties[message["receiver"]]["capability"] != VERIFIER
+        or parties[message["receiver"]]["task_id"] != parties[message["sender"]]["task_id"]
     ):
         return None
     if not any(
@@ -309,7 +310,7 @@ def formal_request(tx, case_id, inbound):
 
 def assigned_hypotheses(tx, case_id, actor):
     """Only confirmed open assignments authorize verifier read associations."""
-    if actor != VERIFIER:
+    if tx.instances(case_id)[actor]["capability"] != VERIFIER:
         return set()
     open_requests = tx.relations(case_id)
     return {
@@ -330,7 +331,7 @@ def formal_reports(tx, case_id):
         if e["kind"] != "closed" or e["outcome"] != "REPORTED":
             continue
         mid, rid, sender = e["message_id"], e["request_id"], e["actor"]
-        if (mid, rid, sender) not in accepted or sender != VERIFIER:
+        if (mid, rid, sender) not in accepted:
             continue
         msg = tx.message(case_id, mid, include_basis=True)
         if not msg.get("verdict"):

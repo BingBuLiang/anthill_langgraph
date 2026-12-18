@@ -9,6 +9,7 @@ from anthill.contracts.base import ProposalText, StrictModel
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue
 from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivered_messages, delivered_requests
+from anthill.host.instances import ROOT_TASK, create_agent
 from anthill.host.policy import handoff_pins, message_pins
 
 
@@ -79,7 +80,7 @@ def communication_rejection(feedback, actor, tx, case_id, name):
         return
     if issue := _REPORT_ERRORS.get(feedback["reason_code"]):
         field, guidance = issue
-        if actor == SCOPING and feedback["reason_code"] == "REFERENCE_DENIED":
+        if tx.instances(case_id)[actor]["capability"] == SCOPING and feedback["reason_code"] == "REFERENCE_DENIED":
             guidance = SCOPING_REPORT_REFERENCES
         detail = {"field_path": field, "next_step": guidance}
         if prior := feedback.get("detail"):
@@ -97,9 +98,10 @@ def close_request(tx, case_id, actor, request, recipient, *, outcome, **detail):
 
 
 def _request(tx, case_id, actor, target, args, resolve):
+    role = tx.instances(case_id)[actor]["capability"]
     hypothesis = args.get("hypothesis")
     if target == VERIFIER:
-        if actor != GENERAL:
+        if role != GENERAL:
             raise ContractViolation("REQUEST_TARGET_ROLE_DENIED")
         if not hypothesis:
             raise ContractViolation("HYPOTHESIS_REQUIRED")
@@ -108,7 +110,7 @@ def _request(tx, case_id, actor, target, args, resolve):
         raise ContractViolation("UNEXPECTED_HYPOTHESIS")
     elif not args.get("targets") and not args.get("instruction"):
         raise ContractViolation("EXPLORATION_TARGET_REQUIRED")
-    if actor in {GENERAL, VERIFIER, SCOPING} and target not in {VERIFIER, SCOPING}:
+    if role in {GENERAL, VERIFIER, SCOPING} and target not in {VERIFIER, SCOPING}:
         raise ContractViolation("REQUEST_TARGET_ROLE_DENIED")
     targets = message_pins(
         tx,
@@ -153,7 +155,7 @@ def _report(tx, case_id, actor, rid, args, resolve, validate_report):
             actor,
             args.get("references", ()),
             resolve,
-            kind="topology" if actor == SCOPING else None,
+            kind="topology" if tx.instances(case_id)[actor]["capability"] == SCOPING else None,
         ),
     }
 
@@ -188,6 +190,9 @@ def send(
     tx, case_id, actor, name, args, roles, authorize, resolve, validate_report, *, forced=False
 ):
     relations = tx.relations(case_id)
+    rows = tx.instances(case_id)
+    role = rows[actor]["capability"]
+    task_id = rows[actor]["task_id"]
     rid = args.get("request_id")
     if rid:
         if rid not in relations:
@@ -196,19 +201,29 @@ def send(
         sender, target = (callee, caller) if name == "report" else (caller, callee)
         if sender != actor:
             raise ValueError("POLICY_DENIED")
+        recipient = rows[target]["capability"]
     else:
-        target = _RECIPIENTS.get(args["receiver"], args["receiver"])
-        if target not in roles.ids():
+        recipient = _RECIPIENTS.get(args["receiver"], args["receiver"])
+        if recipient not in roles.ids():
             raise ValueError("INVALID_TARGET")
-        if target == actor:
+        if recipient == role:
             raise ValueError("SELF_TARGET")
-    if name == "handoff" and (
-        tx.execution(case_id)[0] != actor or (actor == SCOPING and target != GENERAL)
-    ):
+        if name == "handoff" and (
+            tx.execution(case_id)[0] != actor or role in {GENERAL, VERIFIER}
+            or (role == SCOPING and recipient != GENERAL)
+        ):
+            raise ValueError("POLICY_DENIED")
+        if role == SCOPING and recipient == GENERAL:
+            task_id = ROOT_TASK
+        # Role addressing must never pick an arbitrary same-role instance.
+        matches = [key for key, item in rows.items() if item["capability"] == recipient
+                   and (recipient == SCOPING or item["task_id"] == task_id)]
+        if len(matches) > 1:
+            raise ValueError("TARGET_UNAVAILABLE")
+        target = next(iter(matches), None)
+    if not authorize(tx, case_id, actor, "cancel" if name == "cancel_request" else name, recipient):
         raise ValueError("POLICY_DENIED")
-    if not authorize(tx, case_id, actor, "cancel" if name == "cancel_request" else name, target):
-        raise ValueError("POLICY_DENIED")
-    row = tx.instances(case_id).get(target)
+    row = rows.get(target)
     if row is not None and row["status"] == "DONE":
         raise ValueError("TARGET_UNAVAILABLE")
     if name == "cancel_request":
@@ -224,10 +239,10 @@ def send(
         )
         return {"request_id": rid}
 
-    scoping_handoff = actor == SCOPING and name == "handoff"
+    scoping_handoff = role == SCOPING and name == "handoff"
     excluded = []
     if name == "request":
-        payload = _request(tx, case_id, actor, target, args, resolve)
+        payload = _request(tx, case_id, actor, recipient, args, resolve)
     elif name == "report":
         payload = _report(tx, case_id, actor, rid, args, resolve, validate_report)
     else:
@@ -237,7 +252,7 @@ def send(
         if name == "inform" and not refs and not args.get("note"):
             raise ContractViolation("INFORM_CONTENT_REQUIRED")
         if scoping_handoff:
-            selected, excluded = handoff_pins(tx, case_id, actor, target, refs, authorize)
+            selected, excluded = handoff_pins(tx, case_id, actor, recipient, refs, authorize)
             if not selected and not forced:
                 raise HandoffReferencesDenied(excluded)
             payload = {"references": selected}
@@ -252,7 +267,7 @@ def send(
                 continue
             pins = [payload[field]] if field == "hypothesis" else payload[field]
             for i, pin in enumerate(pins):
-                if not authorize(tx, case_id, actor, "disclose", (target, pin)):
+                if not authorize(tx, case_id, actor, "disclose", (recipient, pin)):
                     path = field if field == "hypothesis" else f"{field}[{i}]"
                     ref = args[field] if field == "hypothesis" else args[field][i]
                     raise ReferenceIssue("REFERENCE", "DENIED", path, ref,
@@ -260,16 +275,26 @@ def send(
             if name == "request" and field != "hypothesis":
                 payload[field] = list(dict.fromkeys(pins))
     if row is None:
-        tx.add_instance(case_id, target, fingerprint=roles.get(target).configuration_fingerprint)
+        if recipient == VERIFIER and (name != "request" or task_id is None):
+            raise ValueError("TARGET_UNAVAILABLE")
+        if recipient == GENERAL:
+            if role != SCOPING or name not in {"handoff", "inform"}:
+                raise ValueError("TARGET_UNAVAILABLE")
+            tx.add_task(case_id, task_id, ())
+        if recipient == SCOPING:
+            task_id = None
+        target = create_agent(tx, case_id, roles.get(recipient), task_id=task_id).agent_id
     if not authorize(tx, case_id, target, "receive", actor):
         raise ValueError("POLICY_DENIED")
     if name == "request" and (prior := _reuse(tx, case_id, actor, target, payload, relations)):
         return prior
     if name == "handoff":
         if not authorize(tx, case_id, target, "accept_handoff", actor) or not authorize(
-            tx, case_id, target, "invoke", target
+            tx, case_id, target, "invoke", recipient
         ):
             raise ValueError("POLICY_DENIED")
+        if scoping_handoff:
+            tx.set_task_scope(case_id, task_id, tuple(payload["references"]))
         tx.transfer_owner(case_id, actor, target)
     mid = tx.next_request_id(case_id) if name == "request" else "m:" + token_urlsafe(9)
     tx.add_message(case_id, mid, name.upper(), actor, target, payload, rid)

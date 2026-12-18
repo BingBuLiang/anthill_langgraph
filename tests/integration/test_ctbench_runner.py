@@ -178,6 +178,7 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
         assert tx.get(case_id).task.output_spec.adapter_options == {
             "destination-IP": ("missing route",), "fault-port": ("wrong address",),
         }
+        instances = tx.instances(case_id)
         events = tx.diagnosis_events(case_id)
         assert events[-1]["reason_code"] == "HANDOFF_ATTEMPTS_EXHAUSTED"
         attempts = [e["handoff"] for e in events if e["kind"] == "invoked" and "handoff" in e]
@@ -186,7 +187,10 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
     assert trajectory["events"][-1]["kind"] == "stopped"
     for row in trajectory["events"]:
         original = events[row["source_sequence"] - 1]
-        assert (row["kind"], row["role"]) == (original["kind"], original.get("actor", "host"))
+        actor = original.get("actor")
+        assert (row["kind"], row["agent_id"]) == (original["kind"], actor)
+        assert row["role"] == (instances[actor]["capability"] if actor else "host")
+        assert row["task_id"] == (instances[actor]["task_id"] if actor else None)
     graph = json.loads((directory / "cognition_graph.json").read_text())
     assert graph["case_id"] == case_id and graph["diagnosis_result"] is None
     runtime = next(e["runtime"] for e in events if e["kind"] == "initialized")

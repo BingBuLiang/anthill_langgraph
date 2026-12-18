@@ -56,7 +56,7 @@ async def test_public_question_and_same_batch_idempotency(tmp_path, monkeypatch)
         assert ctx["task"] == question
         assert not any(token in dumps(wire) for token in hidden)
         menu = {t["function"]["name"] for t in wire["tools"]}
-        assert ("finish_diagnosis" in menu) == (actor == GDA == ctx["owner"])
+        assert ("finish_diagnosis" in menu) == (actor == GDA and ctx["instance_handle"] == ctx["owner"])
         if actor == SCP:
             if n == 1:
                 append_observation(store)
@@ -69,7 +69,7 @@ async def test_public_question_and_same_batch_idempotency(tmp_path, monkeypatch)
             pins.append(result["result"]["evidence_refs"][0])
             return [WAIT]
         if actor == HVA:
-            assert ctx["owner"] == GDA and private not in dumps(wire)
+            assert ctx["owner"] == "A2" and private not in dumps(wire)
             assert len(ctx["events"]) == int(n == 1) and len(ctx["inbound"]) == 1
             if n == 1:
                 return [("finish_diagnosis", {"note": "Attempt", "results": ["R99"]})]
@@ -98,9 +98,9 @@ async def test_public_question_and_same_batch_idempotency(tmp_path, monkeypatch)
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
         [pin] = pins
-        assert pin in material_delivered(tx, CASE, SCP)
-        assert all(pin not in material_delivered(tx, CASE, role) for role in (GDA, HVA))
-        assert len(list(delivered_messages(tx, CASE, HVA))) == 1
+        assert pin in material_delivered(tx, CASE, "A1")
+        assert all(pin not in material_delivered(tx, CASE, role) for role in ("A2", "A3"))
+        assert len(list(delivered_messages(tx, CASE, "A3"))) == 1
         [denied] = [e for e in log if e.get("name") == "finish_diagnosis"]
         assert denied["outcome"] == "REJECTED"
         assert not any(e.get("outcome") == "REPORTED" for e in log)
@@ -114,9 +114,9 @@ def test_exact_bindings_close_reopen_and_concurrent_writers(tmp_path):
         create(store, case)
         with store.transaction() as tx:
             start(tx, case, "origin", roles, allow, {"deadline": time() + 60}, {})
-            tx.add_instance(case, "other")
+            tx.add_instance(case, "other", fingerprint=roles.get("other").configuration_fingerprint)
 
-    def send(turn, action, *, actor="origin", case=CASE, barrier=None, authorize=allow):
+    def send(turn, action, *, actor="A1", case=CASE, barrier=None, authorize=allow):
         name, args = action
         if barrier:
             barrier.wait(timeout=10)
@@ -138,15 +138,15 @@ def test_exact_bindings_close_reopen_and_concurrent_writers(tmp_path):
     [original] = {r["request_id"] for r in rows}
     assert sum(r["reused"] for r in rows) == 2
     with store.transaction() as tx:
-        assert tx.relations(CASE) == {original: ("origin", "worker")}
-        assert len(tx.pending(CASE, "worker")) == 1
+        assert tx.relations(CASE) == {original: ("A1", "A3")}
+        assert len(tx.pending(CASE, "A3")) == 1
     assert send("order", ask(refs=["b", "a", "b"]))["request_id"] == original
     denied = send("denied", request, authorize=lambda tx, c, a, op, t: op != "disclose")
     assert denied["reason_code"] == "REFERENCE_DENIED"
     for i, action in enumerate((ask(refs=["a"]), ask(content="Check the record. ", refs=["a", "b"]),
                                 ask("other", refs=["a", "b"]))):
         assert not send(f"changed-{i}", action)["reused"]
-    assert not send("role", request, actor="other")["reused"]
+    assert not send("role", request, actor="A2")["reused"]
     assert not send("case", request, case="another")["reused"]
     versions["a"] = "a@2"
     assert not send("updated", request)["reused"]
@@ -206,8 +206,8 @@ async def test_q37_three_recorded_requests_one_delivery(tmp_path, monkeypatch):
         assert [e["reused"] for e in calls] == [False, True, True]
         assert [e["delivery_status"] for e in calls] == ["PENDING", "DELIVERED", "DELIVERED"]
         assert {e["request_id"] for e in calls} == {msg["message_id"]}
-        assert len(list(delivered_messages(tx, case, HVA))) == 1
-        assert sum(e["kind"] == "sent" and e["actor"] == GDA for e in log) == 1
+        assert len(list(delivered_messages(tx, case, "A2"))) == 1
+        assert sum(e["kind"] == "sent" and e["actor"] == "A1" for e in log) == 1
         assert not any(e.get("outcome") == "REPORTED" for e in log)
     notices = [w["repetition_feedback"] for w in wires if "repetition_feedback" in w]
     assert any(n["count"] == 3 and n["request_id"] == msg["message_id"] for n in notices)

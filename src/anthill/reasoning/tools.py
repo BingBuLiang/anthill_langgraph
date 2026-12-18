@@ -5,11 +5,12 @@ from hashlib import sha256
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue, bind_delivered_version
 from anthill.evidence.anchors import span_bytes
+from anthill.host.instances import root_task_actor
 from anthill.host.history import assigned_hypotheses, delivered_messages, delivery_receipt, material_delivered
 from anthill.host.policy import bind_topology, require_current_basis
 from anthill.host.report_authority import current_reports
 from anthill.reasoning.cognition import stage_cognition
-from anthill.reasoning.graph import EpistemicState
+from anthill.reasoning.graph import load_task_graph
 from anthill.reasoning.proposals import Proposal, ReviseHypothesis, compile_cognition, inline_sources, proposal_field
 from anthill.reasoning.records import BoundRef, Producer
 from anthill.topology.pool import Edge, content
@@ -18,7 +19,7 @@ from anthill.topology.versions import entity_ref, topology_ref, topology_version
 
 def retract_relation(tx, case_id, actor, proposal):
     require_current_basis(tx, case_id, actor)
-    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    state = load_task_graph(tx, case_id, actor)
     alias = proposal.relation_ref
     ref = state.relation_ids().get(alias)
     if ref not in material_delivered(tx, case_id, actor):
@@ -32,7 +33,8 @@ def retract_relation(tx, case_id, actor, proposal):
                              guidance=f"Only {owner} (status {status}) can retract {alias}.")
     changed = state.retract(ref, actor, proposal.reason)
     if changed:
-        tx.record(case_id, kind="relation_retracted", actor=actor, relation_ref=ref,
+        tx.record(case_id, kind="relation_retracted", task_id=tx.instances(case_id)[actor]["task_id"],
+                  actor=actor, relation_ref=ref,
                   reason=proposal.reason, turn=tx.instances(case_id)[actor]["turn"])
     return {"status": "RETRACTED" if changed else "UNCHANGED", "relation_ref": alias,
             "active": False, "message": "Relation retracted." if changed else "Already retracted."}
@@ -80,7 +82,7 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
     capability = tx.instances(case_id)[actor]["capability"]
     producer = Producer(role=capability, instance_handle=actor)
     events = tx.diagnosis_events(case_id)
-    state = EpistemicState.from_events(case_id, events)
+    state = load_task_graph(tx, case_id, actor, events=events)
     delivered = material_delivered(tx, case_id, actor)
     versions = {}
     for pin in delivered:
@@ -159,7 +161,8 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
             or any(reasons.get(ref) != reason for ref, reason in commit.explanations.items())
         )
         relations_added = len(set(state.relations) - set(edges))
-        tx.record(case_id, kind="cognition_committed", changed=changed,
+        tx.record(case_id, kind="cognition_committed", task_id=tx.instances(case_id)[actor]["task_id"],
+                  changed=changed,
                   relations_added=relations_added, payload=commit.model_dump(mode="json"))
     else:
         event = next(e for e in events if e["kind"] == "cognition_committed"
@@ -199,23 +202,33 @@ def recover_cognition(tx, case_id):
     """Audit original references without applying today's epochs or read grants."""
 
     events = tx.diagnosis_events(case_id)
-    state = EpistemicState.from_events(case_id, events)
     parties = tx.instances(case_id)
+    owner = root_task_actor(tx, case_id)
+    state = load_task_graph(tx, case_id, owner, events=events) if owner else None
     for event in events:
+        if event["kind"] == "relation_retracted" and (
+            not state or parties.get(event["actor"], {}).get("task_id") != event.get("task_id")
+            or parties[owner]["task_id"] != event.get("task_id")
+        ):
+            raise ContractViolation("COGNITION_PRODUCER_MISMATCH")
         if event["kind"] != "cognition_committed":
             continue
         commit = event["payload"]
         actor = commit["producer"]["instance_handle"]
-        if parties.get(actor, {}).get("capability") != commit["producer"]["role"]:
+        if (not state or parties.get(actor, {}).get("capability") != commit["producer"]["role"]
+                or parties[actor]["task_id"] != event.get("task_id")
+                or parties[owner]["task_id"] != event.get("task_id")):
             raise ContractViolation("COGNITION_PRODUCER_MISMATCH")
         try:
-            owner, reply, _ = tx.turn(case_id, commit["invocation"])
+            turn_actor, reply, _ = tx.turn(case_id, commit["invocation"])
         except KeyError:
             raise ContractViolation("COGNITION_CALL_MISSING") from None
-        if owner != actor or not reply or not any(
+        if turn_actor != actor or not reply or not any(
             call["id"] == commit["tool_call_id"] for call in reply["tool_calls"]
         ):
             raise ContractViolation("COGNITION_CALL_MISMATCH")
+    if state is None:
+        return None
     for edge in state.relations:
         ref, version = edge.source.ref, edge.source.version
         if ref.startswith("claim:"):

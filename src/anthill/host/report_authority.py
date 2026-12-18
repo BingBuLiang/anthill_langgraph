@@ -10,7 +10,6 @@ from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.evidence.sources import source_is_current
 from anthill.host.history import (
-    GENERAL,
     VERIFIER,
     delivered_messages,
     formal_reports,
@@ -18,7 +17,7 @@ from anthill.host.history import (
     material_delivered,
 )
 from anthill.host.policy import message_pins, require_current_basis
-from anthill.reasoning.graph import EpistemicState
+from anthill.reasoning.graph import load_task_graph
 from anthill.reasoning.provenance import trace
 from anthill.reasoning.records import BoundRef
 
@@ -74,16 +73,19 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
             }
         return closure
 
+    original = tx.message(case_id, request_id)
     role = tx.instances(case_id).get(actor)
     if (
-        actor != VERIFIER or not role or role["capability"] != VERIFIER or role["status"] != "RUNNING"
-        or tx.relations(case_id).get(request_id) != (GENERAL, actor)
+        not role or role["capability"] != VERIFIER or role["status"] != "RUNNING"
+        or tx.relations(case_id).get(request_id) != (original["sender"], actor)
+        or original["receiver"] != actor
+        or tx.instances(case_id)[original["sender"]]["task_id"] != role["task_id"]
         or tx.get(case_id).status != CaseStatus.RUNNING
     ):
         raise ContractViolation("REPORT_REQUIRES_FORMAL_REQUEST")
     if target not in dict(delivered_messages(tx, case_id, actor)).get(request_id, ()):
         raise ContractViolation("REPORT_REQUEST_NOT_DELIVERED")
-    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    state = load_task_graph(tx, case_id, actor)
     if not state.pinned_hypothesis(target) or resolve(tx, case_id, actor, target) != target:
         raise ContractViolation("REPORT_TARGET_MISMATCH")
     pins = message_pins(tx, case_id, actor, args.get("references", ()), resolve, kind="claim")
@@ -125,7 +127,7 @@ def current_reports(
             events = tx.diagnosis_events(case_id)
             end = next(i for i, e in enumerate(events)
                        if e["kind"] == "closed" and e.get("message_id") == msg["message_id"])
-            original = EpistemicState.from_events(case_id, events[:end])
+            original = load_task_graph(tx, case_id, actor, events=events[:end])
             if any(edge.ref in state.retracted for pin in msg["references"]
                    for edge in _basis_relations(original, pin)):
                 continue

@@ -9,7 +9,7 @@ from anthill.infrastructure.export_files import export_target, serialize, write_
 
 TRACE_STEM = "multi_agent_trace"
 EVENT_KINDS = frozenset({
-    "initialized", "started", "invoked", "delivery", "action", "sent", "closed",
+    "initialized", "agent_created", "started", "invoked", "delivery", "action", "sent", "closed",
     "agent_failed", "quiescence", "late_return", "retry", "finished", "stopped",
 })
 
@@ -21,7 +21,12 @@ def _text(value: JsonValue) -> str:
 
 
 def _steps(events: Iterable[dict[str, JsonValue]]) -> Iterable[dict[str, JsonValue]]:
+    identities = {}
     for index, event in enumerate(events, 1):
+        actor = event.get("actor")
+        if event["kind"] in {"started", "agent_created"} and "role" in event:
+            identities[actor] = (event["role"], event["task_id"])
+        role, task = identities.get(actor, ("host", None))
         kind = event["kind"]
         if kind not in EVENT_KINDS:
             continue
@@ -30,7 +35,7 @@ def _steps(events: Iterable[dict[str, JsonValue]]) -> Iterable[dict[str, JsonVal
         ))))
         yield {
             "stage": "execution", "source_sequence": index, "kind": kind,
-            "role": event.get("actor", "host"), "detail": detail,
+            "role": role, "agent_id": actor, "task_id": task, "detail": detail,
             "recorded_at": _text(event.get("recorded_at")),
         }
 

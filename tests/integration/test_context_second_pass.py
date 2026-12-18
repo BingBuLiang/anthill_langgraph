@@ -66,7 +66,7 @@ async def test_retry_reserves_only_its_own_delivery(tmp_path, monkeypatch):
         requests = [
             e["payload"]
             for e in tx.diagnosis_events(CASE)
-            if e["kind"] == "provider_request" and e["payload"]["actor"] == GDA
+            if e["kind"] == "provider_request" and e["payload"]["actor"] == tx.execution(CASE)[0]
         ]
         full, retry = [event["presentation"] for event in requests[:2]]
         assert full["resident"] == [["O1", "stdout", 0, 2000, "E1"]]
@@ -75,7 +75,7 @@ async def test_retry_reserves_only_its_own_delivery(tmp_path, monkeypatch):
             {"ref": "E1", "reason": "CONTEXT_LIMIT", "byte_range": [1000, 2000]}
         ]
         assert full["input_digest"] != retry["input_digest"]
-        receipts = [event for _, event in tx.actor_events(CASE, GDA, kinds=("material_delivered",))]
+        receipts = [event for _, event in tx.actor_events(CASE, tx.execution(CASE)[0], kinds=("material_delivered",))]
         assert receipts[0]["raw_spans"] == ["window:O1:0:1000"]
         ledger = tx.budget(CASE)[1]
         assert ledger.used[Budget.MODEL_RAW_BYTES] == 3000

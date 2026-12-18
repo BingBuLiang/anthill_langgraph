@@ -145,7 +145,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
     ))
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
-        state = EpistemicState.from_events(CASE, events)
+        state = EpistemicState.from_events(CASE, events, task_id="T0")
         [source] = [r.source for r in state.relations if r.source.ref.startswith("topology:node:")]
         assert len(source.version) == 64
         assert tx.topology_at(CASE, f"{source.ref}@{source.version}").id == pins["node"]

@@ -5,7 +5,7 @@ from collections.abc import Callable, Collection
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.host.history import VERIFIER, assigned_hypotheses, material_delivered
-from anthill.reasoning.graph import EpistemicState
+from anthill.reasoning.graph import load_task_graph
 
 
 def bind_read_hypotheses(
@@ -42,9 +42,11 @@ def bind_read_hypotheses(
 
 
 def associate_read(tx, case_id, actor, proposal, capability, binding):
-    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    state = load_task_graph(tx, case_id, actor)
     delivered = material_delivered(tx, case_id, actor)
-    if actor == VERIFIER:
+    if state is None:
+        pins = set()
+    elif capability == VERIFIER:
         pins = {pin for pin in assigned_hypotheses(tx, case_id, actor)
                 if pin in delivered and state.pinned_hypothesis(pin)}
     else:
@@ -66,10 +68,10 @@ def associate_read(tx, case_id, actor, proposal, capability, binding):
             bound = (hypothesis,)
 
     def attribute(fresh, observation_id):
-        if actor == VERIFIER:
+        if capability == VERIFIER:
             current = assigned_hypotheses(fresh, case_id, actor).issuperset(bound)
         else:
-            latest = EpistemicState.from_events(case_id, fresh.diagnosis_events(case_id))
+            latest = load_task_graph(fresh, case_id, actor)
             current = all(
                 (hyp := latest.hypothesis(ref.partition("@")[0])) is not None
                 and hyp.version == int(ref.rpartition("@")[2])

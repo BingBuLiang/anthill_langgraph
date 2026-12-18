@@ -3,7 +3,7 @@
 import json
 
 from test_ca_a_structural_discovery import query, read, run_captures
-from test_runtime_evaluation import CASE, GDA, WAIT
+from test_runtime_evaluation import CASE, WAIT
 
 from anthill.context.capacity import Measurement, measure_request
 from anthill.context.checkpoint import checkpoint
@@ -83,9 +83,9 @@ async def test_complete_batch_checkpoint_and_recall_without_sdk_archive(tmp_path
     )
     assert not reads and len(wires) >= 4
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-        assert checkpoint(tx, CASE, GDA)["folded"] == turns
-        assert len(tx.history(CASE, GDA)[0][1]) == 2
-        assert not material_delivered(tx, CASE, GDA)
+        assert checkpoint(tx, CASE, tx.execution(CASE)[0])["folded"] == turns
+        assert len(tx.history(CASE, tx.execution(CASE)[0])[0][1]) == 2
+        assert not material_delivered(tx, CASE, tx.execution(CASE)[0])
 
 
 async def test_partial_window_and_implicit_continuation(tmp_path, monkeypatch):

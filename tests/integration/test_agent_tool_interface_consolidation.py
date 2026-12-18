@@ -193,14 +193,14 @@ async def test_hva_read_association_never_decides_truth_and_only_the_caller_canc
     with store.transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
         [obs] = tx.observations(CASE)
-        matches = [e for e in events if e["kind"] == "read_attribution" and e["actor"] == HVA]
+        matches = [e for e in events if e["kind"] == "read_attribution" and tx.instances(CASE)[e["actor"]]["capability"] == HVA]
         if multiple:
             assert not any(e["hypothesis_refs"] for e in matches)
         else:
             [binding] = matches
             assert binding["hypothesis_refs"] == targets
             assert binding["observation_id"] == obs.observation_id
-        assert not EpistemicState.from_events(CASE, events).relations
+        assert not EpistemicState.from_events(CASE, events, task_id="T0").relations
         cancellations = [e for e in events
                          if e["kind"] == "action" and e["name"] == "cancel_request"]
         assert [e["outcome"] for e in cancellations] == ["REJECTED"] + ["ACCEPTED"] * len(requests)

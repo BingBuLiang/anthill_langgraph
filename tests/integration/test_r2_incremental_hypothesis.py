@@ -140,7 +140,7 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
     assert result.diagnosis_result.evidence_ids == (FACT,)
     restored = recover_diagnosis_trace(SQLiteDomainStore(store.path, read_only=True), CASE)
     assert restored["diagnosis_result"] == result.diagnosis_result.model_dump(mode="json")
-    state = EpistemicState.from_events(CASE, restored["events"])
+    state = EpistemicState.from_events(CASE, restored["events"], task_id="T0")
     assert any(
         edge.relation == "SUPPORTS" and edge.source.ref.startswith("claim:")
         for edge in state.relations

@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 30
+SCHEMA_VERSION = 31
 """Pre-cutover stores require their original Anthill version."""
 
 SCHEMA = """
@@ -10,17 +10,32 @@ SCHEMA = """
         payload TEXT NOT NULL,
         owner TEXT,
         limits TEXT,
-        FOREIGN KEY(case_id, owner) REFERENCES instances(case_id, capability)
+        FOREIGN KEY(case_id, owner) REFERENCES instances(case_id, agent_id)
+    );
+    CREATE TABLE diagnostic_tasks (
+        case_id TEXT NOT NULL REFERENCES cases(case_id),
+        task_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        PRIMARY KEY(case_id, task_id)
     );
     CREATE TABLE instances (
         case_id TEXT NOT NULL REFERENCES cases(case_id),
+        agent_id TEXT NOT NULL,
         capability TEXT NOT NULL,
+        task_id TEXT,
+        hypothesis_id TEXT CHECK(hypothesis_id IS NULL OR
+            (capability='diagnosis.verifier' AND task_id IS NOT NULL
+             AND length(hypothesis_id)>0 AND instr(hypothesis_id,'@')=0)),
         status TEXT NOT NULL CHECK(status IN ('RUNNING','SUSPENDED','DONE')),
         ready INTEGER,
         fingerprint TEXT NOT NULL,
-        PRIMARY KEY(case_id, capability),
+        PRIMARY KEY(case_id, agent_id),
+        FOREIGN KEY(case_id, task_id) REFERENCES diagnostic_tasks(case_id, task_id),
+        CHECK(capability NOT IN ('diagnosis.general','diagnosis.verifier') OR task_id IS NOT NULL),
         CHECK((status = 'RUNNING') = (ready IS NOT NULL))
     );
+    CREATE UNIQUE INDEX verifier_binding ON instances(case_id, task_id, hypothesis_id)
+        WHERE capability='diagnosis.verifier' AND hypothesis_id IS NOT NULL;
     CREATE TABLE messages (
         case_id TEXT NOT NULL,
         message_id TEXT NOT NULL,
@@ -31,8 +46,8 @@ SCHEMA = """
         pins TEXT NOT NULL,
         request_id TEXT,
         PRIMARY KEY(case_id, message_id),
-        FOREIGN KEY(case_id,sender) REFERENCES instances(case_id,capability),
-        FOREIGN KEY(case_id,receiver) REFERENCES instances(case_id,capability),
+        FOREIGN KEY(case_id,sender) REFERENCES instances(case_id,agent_id),
+        FOREIGN KEY(case_id,receiver) REFERENCES instances(case_id,agent_id),
         FOREIGN KEY(case_id,request_id) REFERENCES messages(case_id,message_id),
         CHECK((primitive = 'REPORT') = (request_id IS NOT NULL)),
         UNIQUE(case_id, request_id)
@@ -44,8 +59,8 @@ SCHEMA = """
         callee TEXT NOT NULL,
         PRIMARY KEY(case_id, request_id),
         FOREIGN KEY(case_id,request_id) REFERENCES messages(case_id,message_id),
-        FOREIGN KEY(case_id,caller) REFERENCES instances(case_id,capability),
-        FOREIGN KEY(case_id,callee) REFERENCES instances(case_id,capability),
+        FOREIGN KEY(case_id,caller) REFERENCES instances(case_id,agent_id),
+        FOREIGN KEY(case_id,callee) REFERENCES instances(case_id,agent_id),
         CHECK(caller <> callee)
     );
     CREATE TABLE model_turns (
@@ -55,7 +70,7 @@ SCHEMA = """
         reply TEXT,
         finished INTEGER NOT NULL DEFAULT 0 CHECK(finished IN (0,1)),
         PRIMARY KEY(case_id, turn),
-        FOREIGN KEY(case_id,actor) REFERENCES instances(case_id,capability)
+        FOREIGN KEY(case_id,actor) REFERENCES instances(case_id,agent_id)
     );
     CREATE UNIQUE INDEX one_live_turn ON model_turns(case_id) WHERE finished = 0;
     CREATE TABLE inbox (
@@ -65,7 +80,7 @@ SCHEMA = """
         confirmed TEXT,
         PRIMARY KEY(case_id,sequence),
         FOREIGN KEY(case_id,sequence) REFERENCES diagnosis_events(case_id,sequence),
-        FOREIGN KEY(case_id,recipient) REFERENCES instances(case_id,capability),
+        FOREIGN KEY(case_id,recipient) REFERENCES instances(case_id,agent_id),
         FOREIGN KEY(case_id,confirmed) REFERENCES model_turns(case_id,turn)
     );
     CREATE TABLE observations (

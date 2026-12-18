@@ -92,9 +92,9 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
             if n == 5:
                 assert "handoff" not in ctx
                 return [("handoff", {"receiver": "GDA", "references": ["A", "B"]})]
-            assert ctx["owner"] == GDA and ctx["inbound"] == ["Q2"]
+            assert ctx["owner"] == "A2" and ctx["inbound"] == ["Q2"]
             return [("report", {"request_id": "Q2", "references": ["C"]}), WAIT]
-        assert ctx["owner"] == GDA
+        assert ctx["owner"] == "A2"
         if n == 1:
             assert [row["id"] for row in view["topology"]["nodes"]] == ["A", "B"]
             assert [row["id"] for row in view["topology"]["edges"]] == ["e1"]
@@ -209,8 +209,8 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
         [report] = formal_reports(tx, CASE)
         [claim] = report["references"]
         [span] = report["claim_basis"][claim]["evidence"]
-        assert delivery_receipt(tx, CASE, HVA, span)
-        assert delivery_receipt(tx, CASE, GDA, span)
+        assert delivery_receipt(tx, CASE, "A3", span)
+        assert delivery_receipt(tx, CASE, "A2", span)
 
 
 async def test_separate_requests_invalid_reports_and_inform(tmp_path, monkeypatch):

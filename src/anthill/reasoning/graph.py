@@ -1,4 +1,4 @@
-"""One case's versioned propositions and immutable argument edges."""
+"""One diagnostic task's versioned propositions and immutable argument edges."""
 
 from types import MappingProxyType
 
@@ -18,9 +18,17 @@ class EpistemicState:
         self._calls: dict[tuple[str, str], CognitionCommit] = {}
 
     @classmethod
-    def from_events(cls, case_id, events):
+    def from_events(cls, case_id, events, *, task_id):
+        if not task_id:
+            raise ContractViolation("DIAGNOSTIC_TASK_REQUIRED")
         state = cls(case_id=case_id)
         for event in events:
+            if event["kind"] not in {"cognition_committed", "relation_retracted"}:
+                continue
+            if not event.get("task_id"):
+                raise ContractViolation("UNSCOPED_COGNITION")
+            if event["task_id"] != task_id:
+                continue
             if event["kind"] == "cognition_committed":
                 if event["payload"].get("schema_version") != 3:
                     raise ContractViolation("UNSUPPORTED_COGNITION_SCHEMA")
@@ -52,7 +60,7 @@ class EpistemicState:
         return tuple(sorted(self._hypotheses))
 
     def communication_ids(self):
-        """Stable within a Case by first commit order, independent of subsequent revisions."""
+        """Stable within a task by first commit order, independent of subsequent revisions."""
         return {f"{prefix}{i}": ref for prefix, rows in (("H", self._hypotheses), ("C", self._claims))
                 for i, ref in enumerate(rows, 1)}
 
@@ -183,7 +191,28 @@ class EpistemicState:
         self._calls[key] = commit
 
 
-def resolve_target(tx, case_id, ref):
+def load_task_graph(tx, case_id, actor, *, events=None, shared_pin=None):
+    """Bind replay to the executing instance, including historical prefix reads."""
+    rows = tx.instances(case_id)
+    task_id = rows[actor]["task_id"]
+    if task_id is None and shared_pin:
+        # Scoping may recall an explicitly disclosed statement without owning a Graph.
+        messages = (*tx.confirmed(case_id, actor), *tx.pending(case_id, actor))
+        tasks = {
+            rows[msg["sender"]]["task_id"] for _, event in messages
+            if "message_id" in event and (msg := tx.message(case_id, event["message_id"]))
+            and msg["receiver"] == actor and shared_pin in msg.get("references", ())
+        }
+        if len(tasks) == 1:
+            task_id = tasks.pop()
+    if task_id is None:
+        return None
+    if events is None:
+        events = tx.diagnosis_events(case_id)
+    return EpistemicState.from_events(case_id, events, task_id=task_id)
+
+
+def resolve_target(tx, case_id, actor, ref):
     """Match an exact existing Hypothesis/Claim snapshot. Bare references never bind."""
     identity, mark, version = ref.rpartition("@")
     if mark != "@" or not version.isascii() or not version.isdecimal():
@@ -191,7 +220,9 @@ def resolve_target(tx, case_id, ref):
     number = int(version)
     if number < 1 or str(number) != version:
         return None
-    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    state = load_task_graph(tx, case_id, actor, shared_pin=ref)
+    if state is None:
+        return None
     if state.hypothesis_at(identity, number) is not None:
         return ref
     if state.claim_at(identity, number) is not None:

@@ -498,18 +498,43 @@ class DomainTransaction:
         )
         _check_cas(result.rowcount, "ROOT_OWNER", case_id)
 
-    def add_instance(self, case_id: str, role: str, *, fingerprint: str = "") -> None:
+    def add_task(self, case_id: str, task_id: str, scope: tuple[str, ...]) -> None:
         self._db.execute(
-            """INSERT INTO instances(case_id,capability,status,ready,fingerprint)
-               SELECT ?,?,'RUNNING',COALESCE(MAX(ready),0)+1,? FROM instances WHERE case_id=?""",
-            (case_id, role, fingerprint, case_id),
+            "INSERT INTO diagnostic_tasks(case_id, task_id, scope) VALUES (?,?,?)",
+            (case_id, task_id, dumps(scope)),
         )
+
+    def set_task_scope(self, case_id: str, task_id: str, scope: tuple[str, ...]) -> None:
+        changed = self._db.execute(
+            "UPDATE diagnostic_tasks SET scope=? WHERE case_id=? AND task_id=?",
+            (dumps(scope), case_id, task_id),
+        )
+        _check_cas(changed.rowcount, "TASK_SCOPE", task_id)
+
+    def tasks(self, case_id: str) -> dict[str, tuple[str, ...]]:
+        return {row["task_id"]: tuple(loads(row["scope"])) for row in self._db.execute(
+            "SELECT task_id, scope FROM diagnostic_tasks WHERE case_id=?", (case_id,),
+        )}
+
+    def add_instance(
+        self, case_id: str, role: str, *, fingerprint: str,
+        task_id: str | None = None, hypothesis_id: str | None = None,
+    ) -> str:
+        # Instances are retained for the Case lifetime. BEGIN IMMEDIATE serializes allocation.
+        row = self._one(
+            """INSERT INTO instances(case_id,agent_id,capability,task_id,hypothesis_id,
+                                     status,ready,fingerprint)
+               SELECT ?, 'A' || (COUNT(*)+1), ?, ?, ?, 'RUNNING', COALESCE(MAX(ready),0)+1, ?
+               FROM instances WHERE case_id=? RETURNING agent_id""",
+            case_id, role, task_id, hypothesis_id, fingerprint, case_id,
+        )
+        return row["agent_id"]
 
     def instances(self, case_id: str) -> dict[str, dict]:
         """The ready position is the FIFO; an interrupted turn stays at its head."""
-        return {r["capability"]: dict(r) for r in self._db.execute(
+        return {r["agent_id"]: dict(r) for r in self._db.execute(
             """SELECT i.*, m.turn FROM instances i LEFT JOIN model_turns m
-               ON m.case_id=i.case_id AND m.actor=i.capability AND m.finished=0
+               ON m.case_id=i.case_id AND m.actor=i.agent_id AND m.finished=0
                WHERE i.case_id=? ORDER BY i.ready NULLS LAST, i.rowid""", (case_id,),
         )}
 
@@ -517,7 +542,7 @@ class DomainTransaction:
         return bool(self._db.execute(
             """UPDATE instances SET status=?, ready=CASE WHEN ?='RUNNING' THEN
                    (SELECT COALESCE(MAX(ready),0)+1 FROM instances WHERE case_id=?) END
-               WHERE case_id=? AND capability=? AND status=?""",
+               WHERE case_id=? AND agent_id=? AND status=?""",
             (status, status, case_id, case_id, actor, expected),
         ).rowcount)
 
@@ -628,8 +653,8 @@ class DomainTransaction:
     def claim_turn(self, case_id: str, actor: str, turn: str) -> None:
         result = self._db.execute(
             """INSERT INTO model_turns(case_id,actor,turn)
-               SELECT case_id,capability,? FROM instances
-               WHERE case_id=? AND capability=? AND status='RUNNING'""", (turn, case_id, actor),
+               SELECT case_id,agent_id,? FROM instances
+               WHERE case_id=? AND agent_id=? AND status='RUNNING'""", (turn, case_id, actor),
         )
         _check_cas(result.rowcount, "ACTIVE_TURN", actor)
 

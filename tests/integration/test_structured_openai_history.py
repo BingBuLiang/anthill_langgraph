@@ -4,7 +4,7 @@ from copy import deepcopy
 from json import dumps, loads
 
 import pytest
-from test_runtime_evaluation import CASE, GDA, diagnose
+from test_runtime_evaluation import CASE, diagnose
 from test_runtime_p2a import ABSTAIN, finish
 from test_runtime_provider import WAIT, Trace, assemble, completion, install_transport
 
@@ -51,7 +51,7 @@ async def test_archived_stop_replays_as_text_and_allows_result_and_finish(tmp_pa
     assert call["tool_calls"][0]["function"]["name"] == "save_diagnosis"
     assert tool["role"] == "tool" and tool["tool_call_id"] == call["tool_calls"][0]["id"]
     with store.transaction(write=False) as tx:
-        assert tx.history(CASE, GDA)[0][0] == REPLAY
+        assert tx.history(CASE, tx.execution(CASE)[0])[0][0] == REPLAY
 
 
 async def test_omission_only_changes_the_wire_copy_and_token_count_input(monkeypatch):

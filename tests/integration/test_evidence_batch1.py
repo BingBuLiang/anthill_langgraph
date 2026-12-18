@@ -143,5 +143,5 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
             if edge.target.ref == hypothesis.ref and edge.target.version == hypothesis.version
         } == {"E1", claim.ref}
         [review] = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "invoked"
-                    and e["actor"] == HVA and e["bindings"].get("report") == "Q2"]
+                    and e["actor"] == hva and e["bindings"].get("report") == "Q2"]
         assert {pin for _, pin in review["basis"]["dependencies"]} == {"E1", "E3"}

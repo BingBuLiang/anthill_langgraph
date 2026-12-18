@@ -28,7 +28,7 @@ from anthill.host.report_authority import (
     require_selected_reports,
     select_support,
 )
-from anthill.reasoning.graph import EpistemicState
+from anthill.reasoning.graph import load_task_graph
 from anthill.reasoning.provenance import active_refutations, result_hypothesis
 from anthill.reasoning.records import BoundRef
 from anthill.topology.versions import topology_ref, topology_version
@@ -83,7 +83,7 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
     """Use one graph, report set and verified byte cache for this transaction."""
     case_id = case.case_id
     epochs = current_epochs(tx, case_id)
-    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    state = load_task_graph(tx, case_id, actor)
     received = material_delivered(tx, case_id, actor)
 
     structure_version = _structure_version(tx, state, topology_basis)

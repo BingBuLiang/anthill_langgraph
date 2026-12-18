@@ -206,6 +206,7 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
     assert (await application.recover_diagnosis(CASE, execute=False))["execution_status"] == "ABSTAINED"
     with reopened.transaction(write=False) as tx:
         receiver = next(w["instance_handle"] for w in wires if w["capability"] == scoping)
+        assert tx.observation(CASE, "O1").initiator == tx.execution(CASE)[0] != GDA
         assert pins[1] in material_delivered(tx, CASE, receiver)
         assert pins[0] not in material_delivered(tx, CASE, receiver)
         assert len([e for e in tx.diagnosis_events(CASE) if e["kind"] == "delivery"]) >= 2
@@ -357,10 +358,10 @@ async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path
             event = ctx["events"][0]
             assert event["source_only_refs"] == [source["material_ref"]]
             assert MARKER not in json.dumps(calls[-1])
-            assert ctx["owner"] == scoping
+            assert ctx["owner"] == "A1"
             return [WAIT]
         if n == 2:
-            assert ctx["owner"] == GDA
+            assert ctx["owner"] == ctx["instance_handle"]
             return [draft()]
         if n == 3:
             [denial] = feedback
@@ -369,7 +370,7 @@ async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path
             assert "save_diagnosis" in denial["detail"][0]["next_step"]
             with store.transaction(write=False) as tx:
                 assert not any(e["kind"] == "result_proposed" for e in tx.diagnosis_events(CASE))
-                assert source["material_ref"] not in material_delivered(tx, CASE, GDA)
+                assert source["material_ref"] not in material_delivered(tx, CASE, ctx["instance_handle"])
             return [("inspect_evidence", {"ref": source["material_ref"]})]
         if n == 4:
             assert MARKER in json.dumps(calls[-1])

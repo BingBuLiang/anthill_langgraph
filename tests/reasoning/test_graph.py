@@ -153,6 +153,16 @@ def test_t25_to_t29(s):
             write(s, 5, Producer(role="scoping", instance_handle="s"), **data)
 
 
+def test_task_replay_rejects_unscoped_commits_and_excludes_other_tasks(s):
+    commit = write(s, 1, hypotheses=[H])
+    event = dict(kind="cognition_committed", payload=commit.model_dump(mode="json"))
+    with pytest.raises(ContractViolation, match="UNSCOPED_COGNITION"):
+        EpistemicState.from_events(s.case_id, [event], task_id="T0")
+    events = [dict(event, task_id="T0")]
+    assert EpistemicState.from_events(s.case_id, events, task_id="T0").hypothesis_refs
+    assert not EpistemicState.from_events(s.case_id, events, task_id="T1").hypothesis_refs
+
+
 def test_t30_to_t38(s, tmp_path):
     data = dict(
         hypotheses=[H, dict(H, ref="local:j", mechanism="second")],
@@ -176,11 +186,11 @@ def test_t30_to_t38(s, tmp_path):
     db.close()
     db = sqlite3.connect(path)
     events = [
-        dict(kind="cognition_committed", payload=json.loads(row[0]))
+        dict(kind="cognition_committed", task_id="T0", payload=json.loads(row[0]))
         for row in db.execute("select * from events")
     ]
     db.close()
-    restored = EpistemicState.from_events("case", events * 2)
+    restored = EpistemicState.from_events("case", events * 2, task_id="T0")
     assert restored.relations == s.relations and all(
         restored.hypothesis(h.ref) == h for h in a.hypotheses
     )
@@ -212,7 +222,7 @@ from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.records import Producer
 s=EpistemicState(case_id='a')
 c=stage_cognition(s,dict(claims=[dict(ref='local:x',statement='x')]),producer=Producer(role='diagnosis.general',instance_handle='i'),tool_call=('a','b'),allowed_targets=set(),bind_version=None,resolve_material=None)
-assert EpistemicState.from_events('a',[dict(kind='cognition_committed',payload=c.model_dump())]).claims==s.claims
+assert EpistemicState.from_events('a',[dict(kind='cognition_committed',task_id='T0',payload=c.model_dump())],task_id='T0').claims==s.claims
 """,
         ],
         check=True,
@@ -245,9 +255,9 @@ def test_replay_cannot_change_producer_across_consistent_versions(s):
     ref = first.claims[0].ref
     second = write(s, 2, claims=[dict(ref=ref + "@1", statement="new")]).model_dump(mode="json")
     second["producer"] = second["claims"][0]["producer"] = V.model_dump()
-    events = [dict(kind="cognition_committed", payload=x) for x in [first.model_dump(mode="json"), second]]
+    events = [dict(kind="cognition_committed", task_id="T0", payload=x) for x in [first.model_dump(mode="json"), second]]
     with pytest.raises(ContractViolation, match="COGNITION_OWNERSHIP"):
-        EpistemicState.from_events("case", events)
+        EpistemicState.from_events("case", events, task_id="T0")
 
 
 def test_schema_and_ownership_rejection_is_atomic(s):
@@ -256,7 +266,7 @@ def test_schema_and_ownership_rejection_is_atomic(s):
     for change in ({"case_id": "other"}, {"schema_version": 2}, {"producer": V.model_dump()}):
         with pytest.raises(ContractViolation):
             EpistemicState.from_events(
-                "case", [dict(kind="cognition_committed", payload=raw | change)]
+                "case", [dict(kind="cognition_committed", task_id="T0", payload=raw | change)], task_id="T0"
             )
     with pytest.raises(ContractViolation):
         write(s, 2, claims=[C | {"version": 8}])

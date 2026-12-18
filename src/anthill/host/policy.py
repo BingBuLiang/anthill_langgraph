@@ -22,7 +22,7 @@ from anthill.host.history import GENERAL, SCOPING, material_delivered, source_re
 from anthill.network.cli_policy import configuration_scope
 from anthill.network.errors import UnsupportedRead
 from anthill.network.reads import READ_CLI, ReadRequest
-from anthill.reasoning.graph import EpistemicState, resolve_target
+from anthill.reasoning.graph import load_task_graph, resolve_target
 from anthill.topology.versions import topology_id, topology_ref, topology_version
 
 
@@ -257,7 +257,7 @@ def require_current_basis(tx, case_id, actor, *, topology=True, topology_chain=F
 def resolve(tx, case_id, actor, ref, *, snapshot, material, handoff=False):
     if candidate := tx.saved_result(case_id, ref):
         return ref if candidate["actor"] == actor else None
-    if target := resolve_target(tx, case_id, ref):
+    if target := resolve_target(tx, case_id, actor, ref):
         if target in material_delivered(tx, case_id, actor):
             return target
         # The recipient's first wire can carry an authorized INFORM or open REQUEST.
@@ -279,7 +279,7 @@ def resolve(tx, case_id, actor, ref, *, snapshot, material, handoff=False):
         if not basis or topology_version(basis) != version:
             return None
         if handoff:
-            return ref if actor == SCOPING and ref in _overview_pins(tx, case_id, actor) else None
+            return ref if tx.instances(case_id)[actor]["capability"] == SCOPING and ref in _overview_pins(tx, case_id, actor) else None
         pin = ref
     else:
         pin = material(tx, case_id, ref)
@@ -338,7 +338,7 @@ def authorize(
         if ref.startswith("E"):
             return ref in material_delivered(tx, case_id, actor) and material(tx, case_id, ref) == ref
         if ref.startswith("topology:"):
-            if actor == SCOPING and target == (GENERAL, ref, "handoff"):
+            if tx.instances(case_id)[actor]["capability"] == SCOPING and target == (GENERAL, ref, "handoff"):
                 return resolve(tx, case_id, actor, ref, handoff=True) == ref
             return ref in material_delivered(tx, case_id, actor) and resolve(tx, case_id, actor, ref) == ref
         # Resolution can expose the next inbox item; disclosure needs a receipt, not a queue entry.
@@ -347,7 +347,7 @@ def authorize(
         return False
     if op in {"receive", "accept_handoff"}:
         return target in tx.instances(case_id)
-    return op == "finish"
+    return op == "finish" and tx.instances(case_id)[actor]["capability"] == GENERAL
 
 
 def _overview_pins(tx, case_id, actor):
@@ -411,14 +411,14 @@ def message_pins(tx, case_id, actor, refs, resolve, *, kind=None, field="referen
     """Resolve only current knowledge. A short ID cannot upgrade an old receipt."""
     if not refs:
         return []
-    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
-    aliases = state.communication_ids()
+    state = load_task_graph(tx, case_id, actor)
+    aliases = state.communication_ids() if state else {}
     delivered = material_delivered(tx, case_id, actor)
     pins = []
     for index, ref in enumerate(refs):
         path = "hypothesis" if kind == "hyp" else f"{field}[{index}]"
         key = aliases.get(ref, ref.rpartition("@")[0] or ref)
-        subject = state.hypothesis(key) or state.claims.get(key)
+        subject = (state.hypothesis(key) or state.claims.get(key)) if state else None
         if subject and kind != "topology":
             pin = f"{key}@{subject.version}"
             if (ref not in {pin, key} and ref not in aliases) or pin not in delivered:

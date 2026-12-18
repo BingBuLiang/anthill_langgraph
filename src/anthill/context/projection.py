@@ -1,4 +1,4 @@
-"""Rebuild the role view from current authorities and its presentation boundary."""
+"""Rebuild the instance view from current authorities and its presentation boundary."""
 
 from hashlib import sha256
 from json import dumps
@@ -29,7 +29,8 @@ from anthill.host.history import (
     source_only_refs,
     source_revision,
 )
-from anthill.reasoning.graph import EpistemicState, resolve_target
+from anthill.host.instances import Workspace
+from anthill.reasoning.graph import load_task_graph, resolve_target
 from anthill.topology.versions import entity_ref, topology_id, topology_version
 
 
@@ -69,7 +70,8 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
         raise ContractViolation("POLICY_DENIED")
     relations = tx.relations(case_id)
     events = []
-    pending = tx.pending(case_id, actor)
+    workspace = Workspace(case_id, actor)
+    pending = workspace.pending(tx)
     owner, limits = tx.execution(case_id)
     batch = pending[:limits.get("inbox_capacity")]
     for sequence, event in batch:
@@ -87,7 +89,7 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
     known.update(item["message"]["message_id"] for item in events if "message" in item)
     task = tx.get(case_id).task
     is_scoping = row["capability"] == SCOPING
-    history = tx.history(case_id, actor) if project else ()
+    history = workspace.history(tx) if project else ()
     context = {
         "instance_handle": actor,
         "capability": row["capability"],
@@ -338,7 +340,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
 
     verification = role == VERIFIER
     output["observation_summary"] = observation_index(observations, actor=actor, verification=verification)
-    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    state = load_task_graph(tx, case_id, actor)
     targets = assigned_hypotheses(tx, case_id, actor) if verification else set()
     requests = tx.relations(case_id)
     if verification:
@@ -378,12 +380,17 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         ))
     source_refs = {pin for pin in focus if pin.startswith("E")}
     if role == SCOPING:
-        # Scoping has no graph projection. Keep locators for explicitly shared claims.
-        source_refs.update(
-            edge.source.ref for edge in state.active_relations
-            if edge.source.ref.startswith("E")
-            and f"{edge.target.ref}@{edge.target.version}" in focus
-        )
+        # Only the exact disclosed Claim can contribute locators to this view.
+        for pin in focus:
+            if not pin.startswith("claim:"):
+                continue
+            disclosed = load_task_graph(tx, case_id, actor, shared_pin=pin)
+            if disclosed:
+                source_refs.update(
+                    edge.source.ref for edge in disclosed.active_relations
+                    if edge.source.ref.startswith("E")
+                    and f"{edge.target.ref}@{edge.target.version}" == pin
+                )
     for pin in selected:
         for support in topology_pins[pin]["supports"]:
             source_refs.update(ref for ref in support["sources"] if ref.startswith("E"))
@@ -454,7 +461,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     if targets - available:
         output["unavailable_targets"] = sorted(targets - available)
     graph = output.get("cognition", {})
-    aliases = {ref: name for name, ref in state.communication_ids().items()}
+    aliases = {ref: name for name, ref in state.communication_ids().items()} if state else {}
     for node in graph.get("nodes", ()):
         node["communication_id"] = aliases[node["ref"]]
     graph_pins = {node["version_ref"] for node in graph.get("nodes", ())}
@@ -511,5 +518,5 @@ def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, 
                 evidence_source(tx, case_id, pin)
             except DomainError as exc:
                 raise PermissionDenied("MODEL_INPUT_EVIDENCE_CHANGED") from exc
-        elif pin.startswith(("hyp:", "claim:")) and resolve_target(tx, case_id, pin) != pin:
+        elif pin.startswith(("hyp:", "claim:")) and resolve_target(tx, case_id, actor, pin) != pin:
             raise PermissionDenied("MODEL_INPUT_TARGET_UNAVAILABLE")

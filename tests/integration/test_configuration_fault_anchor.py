@@ -483,7 +483,10 @@ async def test_claim_location_uses_original_reader_without_grafting_cross_reader
         alter={"object": "上游链路欠缺配置属性"},
     )
     with store.transaction(write=False) as tx:
-        gda_pins = material_delivered(tx, runtime.CASE, runtime.GDA)
+        owner, _ = tx.execution(runtime.CASE)
+        [verifier] = [key for key, row in tx.instances(runtime.CASE).items()
+                      if row["capability"] == runtime.HVA]
+        gda_pins = material_delivered(tx, runtime.CASE, owner)
         assert set(spans) <= gda_pins  # Exact frozen REPORT sources were delivered.
     if split:
         assert outcome["outcome"] == "ACCEPTED"
@@ -493,10 +496,10 @@ async def test_claim_location_uses_original_reader_without_grafting_cross_reader
         direct, claim = location.references
         assert claim.startswith("claim:") and claim.endswith("@1")
         assert set(saved.source_bindings) == {direct, *spans}
-        assert saved.source_bindings[direct].citation_actors == (runtime.GDA,)
+        assert saved.source_bindings[direct].citation_actors == (owner,)
         index = next(slot for slot in saved.results[0].basis_bindings if slot.reference == claim)
         assert set(index.source_refs) == set(spans)
-        assert all(saved.source_bindings[span].citation_actors == (runtime.HVA,) for span in spans)
+        assert all(saved.source_bindings[span].citation_actors == (verifier,) for span in spans)
     else:
         assert result.status == CaseStatus.COMPLETED
         saved = result.diagnosis_result

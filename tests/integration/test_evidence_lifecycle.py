@@ -171,9 +171,9 @@ async def test_three_writers_one_pool_and_reverse_report(tmp_path, monkeypatch):
     assert turns[GDA] >= 6 and len(reads) == 1
     with store.transaction(write=False) as tx:
         assert len(tx.spans(CASE)) == 3
-        assert delivery_receipt(tx, CASE, GDA, "E3")
-        assert tx.span(CASE, "E3").initiator == SCOPING
-        assert {e["actor"] for e in tx.diagnosis_events(CASE)
+        assert delivery_receipt(tx, CASE, tx.execution(CASE)[0], "E3")
+        assert tx.instances(CASE)[tx.span(CASE, "E3").initiator]["capability"] == SCOPING
+        assert {tx.instances(CASE)[e["actor"]]["capability"] for e in tx.diagnosis_events(CASE)
                 if e.get("name") == "record_evidence"} == {SCOPING, GDA, HVA}
 
 

@@ -205,7 +205,7 @@ async def test_t01_t04_t05_same_worker_three_requests_one_persistent_history(sto
     _, wires = await run(store, respond)
     worker = [w for w in wires if w["capability"] == "worker"]
     assert len(worker) == 2
-    assert {w["instance_handle"] for w in worker} == {"worker"}
+    assert {w["instance_handle"] for w in worker} == {"A2"}
     assert all("active" not in w for w in wires)
     with store.transaction(write=False) as tx:
         assert len(tx.instances(CASE)) == 2 and not tx.relations(CASE)
@@ -213,7 +213,7 @@ async def test_t01_t04_t05_same_worker_three_requests_one_persistent_history(sto
         reports = journal_messages(tx, "REPORT")
         assert len(requests) == len(reports) == 3
         assert {m["request_id"] for m in reports} == {m["message_id"] for m in requests}
-        assert {m["receiver"] for m in reports} == {"origin"}
+        assert {m["receiver"] for m in reports} == {"A1"}
 
 
 async def test_handoff_without_wait_suspends_sender_until_followup_request(store):
@@ -221,14 +221,14 @@ async def test_handoff_without_wait_suspends_sender_until_followup_request(store
         if ctx["capability"] == "origin":
             if n == 1:
                 return [handoff("worker")]
-            assert n == 2 and ctx["owner"] == "worker"
+            assert n == 2 and ctx["owner"] == "A2"
             [request] = inbound(ctx)
             [previous] = ctx["projection"]["feedback"]
             assert previous["name"] == "handoff" and previous["outcome"] == "ACCEPTED"
             return [report(request), WAIT]
         if n == 1:
             with store.transaction(write=False) as tx:
-                sender = tx.instances(CASE)["origin"]
+                sender = tx.instances(CASE)["A1"]
                 assert sender["status"] == "SUSPENDED" and sender["turn"] is None
             return [ask("origin", refs=["record@1"]), WAIT]
         return [WAIT]
@@ -239,7 +239,7 @@ async def test_handoff_without_wait_suspends_sender_until_followup_request(store
     [request] = messages(wires, "REQUEST")
     [answer] = messages(wires, "REPORT")
     assert request["targets"] == ["record@1"]
-    assert answer["request_id"] == request["message_id"] and answer["receiver"] == "worker"
+    assert answer["request_id"] == request["message_id"] and answer["receiver"] == "A2"
 
 
 async def test_t02_t03_t09_t33_t38_handoff_retains_the_original_caller(store):
@@ -254,7 +254,7 @@ async def test_t02_t03_t09_t33_t38_handoff_retains_the_original_caller(store):
         if cap == "review" and n == 1:
             [ref] = inbound(ctx)
             original_ref.append(ref)
-            assert ctx["owner"] == "relay"
+            assert ctx["owner"] == "A3"
             return [ask("origin"), report(ref), WAIT]
         if cap == "relay" and n == 1:
             assert not ctx["projection"]["calls"]
@@ -266,12 +266,12 @@ async def test_t02_t03_t09_t33_t38_handoff_retains_the_original_caller(store):
     assert [w["capability"] for w in wires[:4]] == ["origin", "review", "relay", "origin"]
     resumed = wires[3]
     assert resumed["projection"]["feedback"][1]["name"] == "handoff"
-    assert resumed["owner"] == "relay"
+    assert resumed["owner"] == "A3"
     with store.transaction(write=False) as tx:
-        assert tx.execution(CASE)[0] == "relay"
+        assert tx.execution(CASE)[0] == "A3"
         reports = journal_messages(tx, "REPORT")
         returned = next(m for m in reports if m["request_id"] == original_ref[0])
-        assert returned["receiver"] == "origin"
+        assert returned["receiver"] == "A1"
         assert not tx.relations(CASE)
 
 
@@ -294,7 +294,7 @@ async def test_t08_t11_t12_inform_wakes_same_role_without_empty_calls(store, pha
     _, wires = await run(store, respond)
     worker = [w for w in wires if w["capability"] == "worker"]
     assert len(worker) == (1 if phase == "pending" else 2)
-    assert {w["instance_handle"] for w in worker} == {"worker"}
+    assert {w["instance_handle"] for w in worker} == {"A2"}
     [note] = messages(wires, "INFORM")
     assert note["references"] == ["record@1"] and note["note"] == "Notice"
     with store.transaction(write=False) as tx:
@@ -317,7 +317,7 @@ async def test_t06_t10_t16_t39_bad_targets_and_exact_replay_do_not_change_author
     await run(store, respond, roles=roles, authorize=policy)
     before = snapshot(store)
     with store.transaction() as tx:
-        assert tx.execution(CASE)[0] == "origin"
+        assert tx.execution(CASE)[0] == "A1"
         assert len(journal_messages(tx, "REQUEST")) == len(journal_messages(tx, "REPORT")) == 1
         assert not journal_messages(tx, "HANDOFF")
         attempts = actions(before[2], "report")
@@ -384,7 +384,7 @@ async def test_t22_t36_plain_text_is_preserved_without_idle_calls(store):
     assert result["reason_code"] == "GLOBAL_QUIESCENCE"
     assert [w["capability"] for w in wires] == ["origin", "worker", "origin"]
     with store.transaction(write=False) as tx:
-        [(reply, _)] = tx.history(CASE, "worker")
+        [(reply, _)] = tx.history(CASE, "A2")
         assert reply["content"] == "I have no new observation."
         assert tx.budget(CASE)[1].used[CALL] == len(wires)
 
@@ -410,7 +410,7 @@ async def test_t37_worker_failure_closes_both_callers_without_killing_sibling(st
         closures = [e for e in events if e["kind"] == "closed"]
         assert sorted(e["outcome"] for e in closures) == ["FAILED", "FAILED", "REPORTED"]
         failed = {event["request_id"] for event in closures if event["outcome"] == "FAILED"}
-        assert {tx.message(CASE, identity)["sender"] for identity in failed} == {"origin", "review"}
+        assert {tx.message(CASE, identity)["sender"] for identity in failed} == {"A1", "A2"}
         assert {
             w["capability"] for w in wires for event in w["events"]
             if event.get("system", {}).get("request_id") in failed
@@ -431,7 +431,7 @@ async def test_t34_later_case_does_not_reuse_private_history(store):
     await run(store, respond, case_id="case:second")
     with store.transaction(write=False) as tx:
         for case in (CASE, "case:second"):
-            assert set(tx.instances(case)) == {"origin"}
+            assert set(tx.instances(case)) == {"A1"}
             assert tx.budget(case)[1].used[CALL] == 2
 
 
@@ -443,7 +443,7 @@ async def test_t15_truncation_never_dispatches_native_actions(store, calls, reas
     result, wires = await run(store, respond, finish_reason="length", calls=calls)
     assert result["reason_code"] == reason and len(wires) == min(calls, 2)
     with store.transaction(write=False) as tx:
-        assert not journal_messages(tx, "REQUEST") and not tx.history(CASE, "origin")
+        assert not journal_messages(tx, "REQUEST") and not tx.history(CASE, "A1")
         assert tx.budget(CASE)[1].used[CALL] == len(wires)
         assert tx.budget(CASE)[1].used[TOKEN] == 10 * len(wires)
         events = tx.diagnosis_events(CASE)
@@ -535,7 +535,7 @@ async def test_t15_uncertain_wire_replays_only_unconfirmed_input(store):
 
 async def test_t25_references_keep_exact_pin_and_denied_reference_never_reaches_wire(store):
     def resolve(tx, case, actor, ref):
-        if actor == "origin":
+        if actor == "A1":
             return {"record": "record@1", "record@1": "record@1"}.get(ref)
         return None
 
@@ -612,7 +612,7 @@ async def test_t15_sdk_confirmation_cannot_name_unselected_event(store):
 
 async def test_t25_cross_case_reference_does_not_leak_shared_role_history(store):
     def resolve(tx, case, actor, ref):
-        return "record@1" if case == CASE and actor == "origin" and ref == "record@1" else None
+        return "record@1" if case == CASE and actor == "A1" and ref == "record@1" else None
 
     async def respond(ctx, n, wire):
         return [ask(refs=["record@1"]), WAIT] if n == 1 else [WAIT]
@@ -636,7 +636,7 @@ async def test_t06_other_open_request_cannot_be_reported_by_wrong_role(store):
         if cap == "worker":
             with store.transaction(write=False) as tx:
                 [other] = [ref for ref, (_, callee) in tx.relations(CASE).items()
-                           if callee == "sibling"]
+                           if callee == "A3"]
             return [report(other, "Incorrect role."), report(correct), WAIT]
         return [report(correct), WAIT]
 
@@ -645,7 +645,7 @@ async def test_t06_other_open_request_cannot_be_reported_by_wrong_role(store):
     with store.transaction(write=False) as tx:
         attempts = actions(tx.diagnosis_events(CASE), "report")
         assert [e["outcome"] for e in attempts] == ["REJECTED", "ACCEPTED", "ACCEPTED"]
-        assert {r["sender"] for r in journal_messages(tx, "REPORT")} == {"worker", "sibling"}
+        assert {r["sender"] for r in journal_messages(tx, "REPORT")} == {"A2", "A3"}
 
 
 async def test_t01_t23_t38_run_queue_inherits_no_private_history_or_priority(store):
@@ -663,8 +663,8 @@ async def test_t01_t23_t38_run_queue_inherits_no_private_history_or_priority(sto
     _, wires = await run(store, respond, roles=roles)
     assert [w["capability"] for w in wires[:9]] == ["origin", "first", "second"] * 3
     with SQLiteDomainStore(store.path).transaction(write=False) as tx:
-        reader = list(history.read(tx, CASE, "first"))
-        observer = list(history.read(tx, CASE, "second"))
+        reader = list(history.read(tx, CASE, "A2"))
+        observer = list(history.read(tx, CASE, "A3"))
         assert [item["sequence"] for item in reader] == sorted({item["sequence"] for item in reader})
         assert [e["call"]["function"]["name"] for e in reader if e["kind"] == "action"] == [
             "report", "wait",
@@ -707,13 +707,13 @@ async def test_t39_self_addresses_reject_without_waking_or_stealing_the_next_act
     assert [w["capability"] for w in wires] == ["origin", "worker", "origin"]
     assert [e["system"]["kind"] for e in wires[-1]["events"]] == ["quiescence"]
     with store.transaction(write=False) as tx:
-        assert tx.execution(CASE)[0] == "origin"
+        assert tx.execution(CASE)[0] == "A1"
         rejected = [e for e in tx.diagnosis_events(CASE) if e.get("outcome") == "REJECTED"]
         assert [e["name"] for e in rejected] == ["request", "inform", "handoff"]
         assert {e["reason_code"] for e in rejected} == {"SELF_TARGET"}
         assert not journal_messages(tx, "REQUEST") and not journal_messages(tx, "HANDOFF")
         [sent] = journal_messages(tx, "INFORM")
-        assert sent["receiver"] == "worker" and not tx.relations(CASE)
+        assert sent["receiver"] == "A2" and not tx.relations(CASE)
 
 
 async def test_t09_t11_handoff_does_not_move_unconfirmed_input(store):
@@ -734,7 +734,7 @@ async def test_t09_t11_handoff_does_not_move_unconfirmed_input(store):
     _, wires = await run(store, respond, roles=roles, confirmation=confirm)
     original = [ctx for ctx in wires if ctx["capability"] == "origin"]
     assert len(original) == 3 and original[1]["events"] == original[2]["events"]
-    assert original[-1]["owner"] == "relay"
+    assert original[-1]["owner"] == "A3"
     for wire in wires:
         if wire["capability"] == "relay":
             assert "Private notice." not in str(wire) and "Reviewed." not in str(wire)
@@ -743,9 +743,9 @@ async def test_t09_t11_handoff_does_not_move_unconfirmed_input(store):
         [action] = actions(before, "handoff")
         assert dispatch(tx, CASE, action["turn"], action["ordinal"], roles=None,
                         authorize=None, resolve=None) == action
-        assert tx.execution(CASE)[0] == "relay" and tx.handoff_count(CASE) == 1
-        assert len(tx.confirmed(CASE, "origin")) == 2 and not tx.pending(CASE, "origin")
-        assert [m["receiver"] for m in journal_messages(tx, "REPORT")] == ["origin"]
+        assert tx.execution(CASE)[0] == "A3" and tx.handoff_count(CASE) == 1
+        assert len(tx.confirmed(CASE, "A1")) == 2 and not tx.pending(CASE, "A1")
+        assert [m["receiver"] for m in journal_messages(tx, "REPORT")] == ["A1"]
         assert tx.diagnosis_events(CASE) == before
 
 
@@ -802,7 +802,7 @@ async def test_t16_t37_failure_receipts_and_report_survive_restart(
                 assert len(ctx["inbound"]) == 3
                 if reported:
                     first = next(e["message"]["message_id"] for e in ctx["events"]
-                                 if e["message"]["sender"] == "origin")
+                                 if e["message"]["sender"] == "A1")
                     return [report(first, "Actually reported.")]
             return None
         if role_id == "peer":
@@ -818,7 +818,7 @@ async def test_t16_t37_failure_receipts_and_report_survive_restart(
             raise RuntimeError("simulated interruption between receipts")
 
     def crash_after(tx, case):
-        if tx.instances(case).get("worker", {}).get("status") == "DONE":
+        if tx.instances(case).get("A3", {}).get("status") == "DONE":
             raise RuntimeError("simulated interruption after terminal commit")
         cleanup(tx, case)
 
@@ -833,14 +833,14 @@ async def test_t16_t37_failure_receipts_and_report_survive_restart(
     reopened = SQLiteDomainStore(store.path)
     rows, open_requests, log, _ = snapshot(reopened)
     failures = [e for e in log if e.get("outcome") == "FAILED" and e["kind"] == "closed"]
-    still_open = sum(callee == "worker" for _, callee in open_requests.values())
+    still_open = sum(callee == "A3" for _, callee in open_requests.values())
     if crash == "mid_receipt":
-        assert rows["worker"]["status"] == "RUNNING" and not failures
+        assert rows["A3"]["status"] == "RUNNING" and not failures
         assert still_open == 3 - reported
     else:
-        assert rows["worker"]["status"] == "DONE" and not still_open
+        assert rows["A3"]["status"] == "DONE" and not still_open
         assert len(failures) == 3 - reported
-        assert rows["origin"]["status"] == rows["review"]["status"] == "RUNNING"
+        assert rows["A1"]["status"] == rows["A2"]["status"] == "RUNNING"
 
     async def resume(ctx, n, wire):
         assert ctx["capability"] != "worker"
@@ -857,10 +857,10 @@ async def test_t16_t37_failure_receipts_and_report_survive_restart(
     with reopened.transaction(write=False) as tx:
         journal = tx.diagnosis_events(CASE)
         [failure] = [e for e in journal if e["kind"] == "agent_failed"]
-        assert failure["actor"] == "worker" and failure["reason_code"] == expected
+        assert failure["actor"] == "A3" and failure["reason_code"] == expected
         for recipient, notice in notices:
             assert notice["reason_code"] == expected and "message_id" not in notice
-            assert tx.message(CASE, notice["request_id"])["sender"] == recipient
+            assert rows[tx.message(CASE, notice["request_id"])["sender"]]["capability"] == recipient
         closed = [e for e in journal if e["kind"] == "closed"]
         assert len({e["request_id"] for e in closed}) == len(closed) == 4
         assert len(journal_messages(tx, "REPORT")) == 1 + reported
@@ -876,7 +876,7 @@ async def test_t16_t37_failure_commits_before_persisted_report_dispatch(store, m
         return [report(ctx["inbound"][0])]
 
     def interrupt(tx, case, turn, ordinal, **options):
-        if tx.turn(case, turn)[0] == "worker":
+        if tx.turn(case, turn)[0] == "A2":
             raise RuntimeError("before report dispatch")
         return dispatch(tx, case, turn, ordinal, **options)
 
@@ -887,9 +887,9 @@ async def test_t16_t37_failure_commits_before_persisted_report_dispatch(store, m
 
     with store.transaction() as tx:
         [request] = tx.relations(CASE)
-        turn = tx.instances(CASE)["worker"]["turn"]
+        turn = tx.instances(CASE)["A2"]["turn"]
         assert tx.turn(CASE, turn)[1]["tool_calls"][0]["function"]["name"] == "report"
-        loop.terminate(tx, CASE, "worker", "PROVIDER_INTERRUPTED")
+        loop.terminate(tx, CASE, "A2", "PROVIDER_INTERRUPTED")
 
     reopened = SQLiteDomainStore(store.path)
     with reopened.transaction() as tx:
@@ -914,7 +914,7 @@ async def test_t16_t37_failure_commits_before_persisted_report_dispatch(store, m
 
 async def test_t06_t10_delivery_denial_leaves_no_partial_actions(store):
     def authorize(tx, case, actor, op, target):
-        return op != "receive" or actor not in {"blocked", "origin"}
+        return op != "receive" or tx.instances(case)[actor]["capability"] not in {"blocked", "origin"}
 
     async def respond(ctx, n, wire):
         if ctx["capability"] == "origin":
@@ -928,17 +928,17 @@ async def test_t06_t10_delivery_denial_leaves_no_partial_actions(store):
         assert feedback["reason_code"] == "POLICY_DENIED"
         with store.transaction(write=False) as tx:
             assert set(tx.relations(CASE)) == set(ctx["inbound"])
-            assert not tx.pending(CASE, "origin") and not journal_messages(tx, "REPORT")
+            assert not tx.pending(CASE, "A1") and not journal_messages(tx, "REPORT")
         return [WAIT]
 
     roles = AgentRoleRegistry(map(role, ("origin", "worker", "blocked")))
     await run(store, respond, roles=roles, authorize=authorize)
     with store.transaction(write=False) as tx:
-        assert set(tx.instances(CASE)) == {"origin", "worker"}
-        assert tx.execution(CASE)[0] == "origin"
+        assert set(tx.instances(CASE)) == {"A1", "A2"}
+        assert tx.execution(CASE)[0] == "A1"
         assert not journal_messages(tx, "HANDOFF") and not journal_messages(tx, "INFORM")
         [sent] = journal_messages(tx, "REQUEST")
-        assert sent["receiver"] == "worker"
+        assert sent["receiver"] == "A2"
         denied = [e for e in tx.diagnosis_events(CASE) if e.get("outcome") == "REJECTED"]
         assert [e["name"] for e in denied] == ["request", "inform", "handoff", "report"]
         assert {e["reason_code"] for e in denied} == {"POLICY_DENIED"}
@@ -955,7 +955,7 @@ async def test_t37_failed_inform_recipient_has_no_request_to_close(store):
     with store.transaction(write=False) as tx:
         journal = tx.diagnosis_events(CASE)
         [failure] = [e for e in journal if e["kind"] == "agent_failed"]
-        assert failure["actor"] == "worker" and failure["reason_code"] == "PROVIDER_ERROR"
+        assert failure["actor"] == "A2" and failure["reason_code"] == "PROVIDER_ERROR"
         assert not any(e["kind"] == "closed" for e in journal)
         assert not journal_messages(tx, "REPORT") and not tx.relations(CASE)
 
@@ -988,7 +988,7 @@ async def test_t35_only_caller_can_cancel_and_first_terminal_wins(store, report_
             if n == 1:
                 return [ask(), ask(content="Check a separate record."), handoff("relay")]
             if n == 2:
-                assert ctx["owner"] == "relay"
+                assert ctx["owner"] == "A3"
                 assert ctx["outbound"] == ids[int(report_first):]
                 return [
                     cancel("r:unknown"), ("cancel_request", {"request_id": None} if report_first else {}),
@@ -1008,17 +1008,17 @@ async def test_t35_only_caller_can_cancel_and_first_terminal_wins(store, report_
         else:
             [notice] = notices
             assert notice == {
-                "kind": "closed", "actor": "origin", "request_id": ids[0],
+                "kind": "closed", "actor": "A1", "request_id": ids[0],
                 "outcome": "CANCELLED", "reason_code": "CALLER_CANCELLED",
             }
         return [report(ids[0]), report(ids[1]), WAIT]
 
     schema = {"type": "function", "function": {"name": "read", "parameters": {}}}
     await run(store, respond, roles=roles, tools={"read": (schema, read, "external")})
-    assert reads == ["worker"]
+    assert reads == ["A2"]
     with SQLiteDomainStore(store.path).transaction() as tx:
         log = tx.diagnosis_events(CASE)
-        assert tx.execution(CASE)[0] == "relay"
+        assert tx.execution(CASE)[0] == "A3"
         assert not tx.relations(CASE) and len(tx.instances(CASE)) == 3
         [observation] = [e for e in log if e["kind"] == "observation"]
         assert observation["result"] == "recorded observation"
@@ -1064,7 +1064,7 @@ async def test_t37_direct_failures_and_cancellations_only_then_reject_done_after
             raise RuntimeError("during direct cleanup")
 
     def interrupt_after(tx, case):
-        if tx.instances(case).get("worker", {}).get("status") == "DONE":
+        if tx.instances(case).get("A3", {}).get("status") == "DONE":
             raise RuntimeError("after direct cleanup")
         cleanup(tx, case)
 
@@ -1079,16 +1079,16 @@ async def test_t37_direct_failures_and_cancellations_only_then_reject_done_after
     reopened = SQLiteDomainStore(store.path)
     rows, opened, log, _ = snapshot(reopened)
     if crash == "before_commit":
-        assert rows["worker"]["status"] == "RUNNING" and len(opened) == 6
+        assert rows["A3"]["status"] == "RUNNING" and len(opened) == 6
         assert not any(e["kind"] in {"agent_failed", "closed"} for e in log)
     else:
-        assert rows["worker"]["status"] == "DONE"
-        assert all(rows[role_id]["status"] == "RUNNING" for role_id in ("origin", "review", "peer"))
-        assert set(opened.values()) == {("origin", "peer"), ("peer", "review")}
+        assert rows["A3"]["status"] == "DONE"
+        assert all(rows[role_id]["status"] == "RUNNING" for role_id in ("A1", "A2", "A4"))
+        assert set(opened.values()) == {("A1", "A4"), ("A4", "A2")}
 
     async def resume(ctx, n, wire):
         actor = ctx["capability"]
-        assert actor != "worker" and ctx["owner"] == "origin"
+        assert actor != "worker" and ctx["owner"] == "A1"
         if actor == "origin" and n == 1:
             return [ask(), inform("worker"), handoff("worker"), WAIT]
         if actor in {"peer", "review"} and n == 1:
@@ -1106,22 +1106,24 @@ async def test_t37_direct_failures_and_cancellations_only_then_reject_done_after
         journal = tx.diagnosis_events(CASE)
         failures = [e for e in journal if e["kind"] == "agent_failed"]
         expected = "PROVIDER_ERROR" if crash == "after_commit" else "PROVIDER_INTERRUPTED"
-        assert failures == [{"kind": "agent_failed", "actor": "worker", "reason_code": expected}]
+        assert failures == [{"kind": "agent_failed", "actor": "A3", "reason_code": expected}]
         trace = export_agent_trajectory(store.path.parent, CASE, journal, db_path=store.path)
         [step] = [e for e in json.loads(trace.read_text())["events"] if e["kind"] == "agent_failed"]
         assert step["role"] == "worker" and expected in step["detail"]
         assert len({event["request_id"] for _, event in notices}) == 4
         for recipient, notice in notices:
-            assert notice["actor"] == "worker" and notice["reason_code"] == expected
+            assert notice["actor"] == "A3" and notice["reason_code"] == expected
             request = tx.message(CASE, notice["request_id"])
-            assert request["sender" if notice["outcome"] == "FAILED" else "receiver"] == recipient
+            party = request["sender" if notice["outcome"] == "FAILED" else "receiver"]
+            assert rows[party]["capability"] == recipient
             assert "message_id" not in notice
-            assert sum(event == notice for _, event in tx.confirmed(CASE, recipient)) == 1
+            assert sum(event == notice for _, event in tx.confirmed(CASE, party)) == 1
         assert sum(e["kind"] == "closed" for e in journal) == 6
         assert len(journal_messages(tx, "REPORT")) == 2
         assert not tx.relations(CASE) and tx.handoff_count(CASE) == 0
-        assert set(tx.instances(CASE)) == set(roles.ids()) and tx.execution(CASE)[0] == "origin"
-        [(_, pending)] = tx.pending(CASE, "worker")
+        assert {r["capability"] for r in tx.instances(CASE).values()} == set(roles.ids())
+        assert tx.execution(CASE)[0] == "A1"
+        [(_, pending)] = tx.pending(CASE, "A3")
         assert tx.message(CASE, pending["message_id"])["note"] == "Not confirmed."
         denied = [e for e in journal if e.get("outcome") == "REJECTED"]
         assert [e["name"] for e in denied] == ["request", "inform", "handoff"]
@@ -1167,7 +1169,7 @@ def terminal_setup(store):
         return ref if candidate and candidate["actor"] == actor else None
 
     def terminal_projection(tx, case, actor, turn_history, *, events):
-        state = EpistemicState.from_events(case, tx.diagnosis_events(case))
+        state = EpistemicState.from_events(case, tx.diagnosis_events(case), task_id="T0")
         view = diagnosis_context(tx, tx.get(case), actor, {}, state=state, graph_pins=set())
         return {**project(tx, case, actor, turn_history), **view,
                 "material_refs": [item["result_ref"] for item in view.get("diagnostic_coverage", ())]}
@@ -1234,9 +1236,9 @@ async def test_report_wait_or_no_op_suspends_until_the_next_request(store, expli
                 [notice] = ctx["events"]
                 assert notice["system"]["kind"] == "quiescence"
                 with store.transaction(write=False) as tx:
-                    worker = tx.instances(CASE)["worker"]
+                    worker = tx.instances(CASE)["A2"]
                     assert worker["status"] == "SUSPENDED" and worker["turn"] is None
-                    assert not tx.pending(CASE, "worker") and not tx.relations(CASE)
+                    assert not tx.pending(CASE, "A2") and not tx.relations(CASE)
                 return [ask(), WAIT]
             return [WAIT]
         if n == 1:
@@ -1252,7 +1254,7 @@ async def test_report_wait_or_no_op_suspends_until_the_next_request(store, expli
     _, wires = await run(store, respond)
     worker = [w for w in wires if w["capability"] == "worker"]
     assert len(worker) == (2 if explicit_wait else 3)
-    assert {w["instance_handle"] for w in worker} == {"worker"}
+    assert {w["instance_handle"] for w in worker} == {"A2"}
     assert [m["request_id"] for m in messages(wires, "REPORT")] == [
         m["message_id"] for m in messages(wires, "REQUEST")
     ]

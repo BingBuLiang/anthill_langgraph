@@ -34,6 +34,18 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 SCOPING = "diagnosis.scoping"
 
 
+def suspended_verifier(store):
+    # These disclosure tests start with a known recipient, independent of REQUEST routing.
+    from anthill.host.instances import create_agent
+
+    with store.transaction() as tx:
+        owner, _ = tx.execution(CASE)
+        task_id = tx.instances(CASE)[owner]["task_id"]
+        verifier = create_agent(tx, CASE, AgentRoleRegistry.from_package().get(HVA), task_id=task_id)
+        assert tx.change_status(CASE, verifier.agent_id, "RUNNING", "SUSPENDED")
+        return verifier.agent_id
+
+
 def historical_messages(wire):
     pending, messages = [], []
     for row in wire["messages"][1:-1]:
@@ -76,7 +88,7 @@ async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monke
         if actor == HVA:
             if n == 1:
                 assert [m.get("instruction", m.get("note")) for m in new] == ["Check A", "Note B", "Check C"]
-                assert all(m["sender"] == GDA for m in new)
+                assert all(m["sender"] == ctx["owner"] for m in new)
                 ids["first"], ids["note"], ids["last"] = [m["message_id"] for m in new]
                 return [recall(ids["first"]), recall(ids["handoff"])]
             if n == 2:
@@ -119,7 +131,8 @@ async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monke
     assert turns[GDA] >= 4 and turns[HVA] == 3
     with store.transaction(write=False) as tx:
         assert not tx.relations(CASE)
-        for actor, messages in received.items():
+        for actor, row in tx.instances(CASE).items():
+            messages = received[row["capability"]]
             assert [ref for ref, _ in delivered_messages(tx, CASE, actor)] == [
                 m["message_id"] for m in messages
             ]
@@ -227,7 +240,7 @@ async def test_receipt_limits_history_and_recall_after_authority_changes(tmp_pat
         resolve = hooks["resolve"]
 
         def policy(tx, case, actor, ref):
-            if actor == HVA and ref == pins[1]:
+            if tx.instances(case)[actor]["capability"] == HVA and ref == pins[1]:
                 return None
             return resolve(tx, case, actor, ref)
 
@@ -247,6 +260,7 @@ async def test_receipt_limits_history_and_recall_after_authority_changes(tmp_pat
                     append_observation(store, fact)
                 return [("record_evidence", {"observation_id": oid, "line_ranges": [[1,1]]}) for oid in ("O1","O2")]
             if n == 2:
+                suspended_verifier(store)
                 pins.extend(row["result"]["evidence_refs"][0] for row in feedback)
                 return [("inform", {"receiver": HVA, "note": "Compare.", "references": pins}), WAIT]
             return [WAIT]
@@ -256,7 +270,7 @@ async def test_receipt_limits_history_and_recall_after_authority_changes(tmp_pat
             assert not history
             assert ctx["events"][0]["message"]["references"] == pins[:1]
             with store.transaction(write=False) as tx:
-                assert not list(delivered_messages(tx, CASE, actor))
+                assert not list(delivered_messages(tx, CASE, ctx["instance_handle"]))
                 assert tx.message(CASE, request)["references"] == pins
             return [recall(request)]
         [message] = history
@@ -275,6 +289,6 @@ async def test_receipt_limits_history_and_recall_after_authority_changes(tmp_pat
     await diagnose(store, monkeypatch, respond, submitted=wires)
     assert turns[HVA] == 3
     with store.transaction(write=False) as tx:
-        assert not set(pins) & material_delivered(tx, CASE, HVA)
-        [(_, shown)] = delivered_messages(tx, CASE, HVA)
+        assert not set(pins) & material_delivered(tx, CASE, "A2")
+        [(_, shown)] = delivered_messages(tx, CASE, "A2")
         assert shown == pins[:1]

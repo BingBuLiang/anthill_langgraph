@@ -27,12 +27,18 @@ from anthill.reasoning.records import (
 )
 
 CASE = "case:report"
-ROOT = "diagnosis.general"
-HVA = "diagnosis.verifier"
+ROOT = "A1"
+HVA = "A2"
 REQUEST = "r:one"
 TARGET = "hyp:one@1"
 FACT = "E1"
 EPOCH = "config:fixture"
+
+
+def add_agents(tx, case):
+    tx.add_task(case, "T0", ())
+    for role, expected in (("diagnosis.general", ROOT), ("diagnosis.verifier", HVA)):
+        assert tx.add_instance(case, role, task_id="T0", fingerprint="fixture") == expected
 
 
 def submit_hypothesis(tx, reference, version, text, rationale="The record explains the symptom."):
@@ -53,7 +59,7 @@ def submit_hypothesis(tx, reference, version, text, rationale="The record explai
             ),
         ),
     )
-    tx.record(CASE, kind="cognition_committed", payload=proposal.model_dump(mode="json"))
+    tx.record(CASE, kind="cognition_committed", task_id="T0", payload=proposal.model_dump(mode="json"))
 
 
 @pytest.fixture
@@ -91,8 +97,7 @@ def authority(tmp_path, request):
         tx.create(new)
         tx.record(CASE, kind="initialized", state_epoch="state", config_epoch=EPOCH)
         tx.replace(new.advance(CaseStatus.RUNNING), 0)
-        tx.add_instance(CASE, ROOT)
-        tx.add_instance(CASE, HVA)
+        add_agents(tx, CASE)
         tx.initialize_execution(CASE, ROOT, {})
         submit_hypothesis(tx, "hyp:one", 1, "An observed state explains the missing entry.")
         tx.append_observation(source)
@@ -137,7 +142,7 @@ def authority(tmp_path, request):
 
 
 def ground_claim(tx, evidence):
-    producer = Producer(role=HVA, instance_handle=HVA)
+    producer = Producer(role="diagnosis.verifier", instance_handle=HVA)
     subject = BoundRef(ref=f"claim:source{evidence}", version=1)
     commit = CognitionCommit(
         case_id=CASE, producer=producer, invocation="hva-turn", tool_call_id=f"write-{evidence}",
@@ -146,7 +151,7 @@ def ground_claim(tx, evidence):
         relations=(Relation(target=subject, producer=producer, relation="GROUNDS",
                             source=BoundRef(ref=evidence, version=evidence), citation_receipt_ids=("hva-turn",)),),
     )
-    tx.record(CASE, kind="cognition_committed", payload=commit.model_dump(mode="json"))
+    tx.record(CASE, kind="cognition_committed", task_id="T0", payload=commit.model_dump(mode="json"))
     tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[subject.ref+"@1"])
 
 
@@ -326,7 +331,7 @@ def test_t15_old_report_never_upgrades_after_mechanism_change(authority):
         ref = assess(tx, evidence)
         payload = next(e["payload"] for e in tx.diagnosis_events(CASE)
                        if e["kind"] == "cognition_committed")
-        tx.record(CASE, kind="cognition_committed", payload={
+        tx.record(CASE, kind="cognition_committed", task_id="T0", payload={
             **payload, "tool_call_id": "explain-again",
             "explanations": {"hyp:one": "Additional details on the same observation."},
         })
@@ -376,11 +381,11 @@ def test_failed_admission_keeps_other_open_requests_and_owner(authority):
     store, evidence = authority
     with store.transaction() as tx:
         ref = assess(tx, evidence, coverage="PARTIAL")
-        tx.add_instance(CASE, "diagnosis.scoping")
+        scoping = tx.add_instance(CASE, "diagnosis.scoping", fingerprint="fixture")
         tx.add_message(
-            CASE, "r:other", "REQUEST", ROOT, "diagnosis.scoping", {"instruction": "Independent task.", "targets": []}
+            CASE, "r:other", "REQUEST", ROOT, scoping, {"instruction": "Independent task.", "targets": []}
         )
-        tx.open_request(CASE, "r:other", ROOT, "diagnosis.scoping")
+        tx.open_request(CASE, "r:other", ROOT, scoping)
         before = tx.get(CASE), tx.relations(CASE), tx.instances(CASE), tx.execution(CASE)
         with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_REPORT_REQUIRED"):
             finish(tx, [ref])
@@ -633,7 +638,7 @@ def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
                 ),
             ),
         )
-        tx.record(CASE, kind="cognition_committed", payload=commit.model_dump(mode="json"))
+        tx.record(CASE, kind="cognition_committed", task_id="T0", payload=commit.model_dump(mode="json"))
         exact = f"{subject.ref}@{subject.version}"
         tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[exact])
         ref = assess(tx, exact)
@@ -649,7 +654,7 @@ def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
                     "tool_call_id": "edit",
                 }
             )
-            tx.record(CASE, kind="cognition_committed", payload=updated.model_dump(mode="json"))
+            tx.record(CASE, kind="cognition_committed", task_id="T0", payload=updated.model_dump(mode="json"))
             with pytest.raises(ContractViolation, match="RCA_REPORT_NOT_CITED_OR_DELIVERED"):
                 finish(tx, [ref])
         else:
@@ -660,7 +665,7 @@ def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
             assert event["claim_basis"][exact] == {
                 "claims": [exact], "evidence": [evidence], "relations": [commit.relations[0].ref],
             }
-            tx.record(CASE, kind="relation_retracted", relation_ref=commit.relations[0].ref,
+            tx.record(CASE, kind="relation_retracted", task_id="T0", relation_ref=commit.relations[0].ref,
                       actor=producer.instance_handle, reason="Incorrect grounding")
             with pytest.raises(ContractViolation, match="RCA_REPORT_NOT_CITED_OR_DELIVERED"):
                 finish(tx, [ref])
@@ -703,7 +708,7 @@ def test_t48_host_commit_delivery_and_replay(authority):
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
         assert len([e for e in events if e["kind"] == "cognition_committed"]) == 3
-        graph = EpistemicState.from_events(CASE, events)
+        graph = EpistemicState.from_events(CASE, events, task_id="T0")
         _, edge = graph.relations
         assert (
             edge.producer.instance_handle == ROOT
@@ -738,7 +743,7 @@ def test_t46_delivered_claim_with_only_refuting_material_cannot_supply_support(a
                 ),
             ),
         )
-        tx.record(CASE, kind="cognition_committed", payload=commit.model_dump(mode="json"))
+        tx.record(CASE, kind="cognition_committed", task_id="T0", payload=commit.model_dump(mode="json"))
         tx.record(
             CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=["claim:counter@1"]
         )
@@ -773,7 +778,7 @@ def test_shared_claim_checks_original_delivery_without_granting_source_access(
             claims=(claim,),
             relations=(edge,),
         )
-        tx.record(CASE, kind="cognition_committed", payload=commit.model_dump(mode="json"))
+        tx.record(CASE, kind="cognition_committed", task_id="T0", payload=commit.model_dump(mode="json"))
         tx.record(
             CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=["claim:shared@1"]
         )
@@ -848,7 +853,7 @@ def test_relation_adoption_and_counterevidence(authority, relation):
             request_digest="edge",
             relations=(edge,),
         )
-        tx.record(CASE, kind="cognition_committed", payload=commit.model_dump(mode="json"))
+        tx.record(CASE, kind="cognition_committed", task_id="T0", payload=commit.model_dump(mode="json"))
         if relation == "REFUTES":
             with pytest.raises(ContractViolation, match="RCA_CONTESTED_MECHANISM"):
                 finish(tx, [ref])
@@ -895,11 +900,11 @@ def test_mixed_claim_report_loses_withdrawn_topology_basis(authority):
             relations=tuple(Relation(target=subject, producer=producer, relation="GROUNDS", source=source, citation_receipt_ids=("hva-turn",) if source.ref==FACT else ())
                             for source in (BoundRef(ref=fact, version=stamp), structure)),
         )
-        tx.record(CASE, kind="cognition_committed", payload=commit.model_dump(mode="json"))
+        tx.record(CASE, kind="cognition_committed", task_id="T0", payload=commit.model_dump(mode="json"))
         tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn",
                   refs=["claim:mixed@1", f"{structure.ref}@{structure.version}"])
         ref = assess(tx, "claim:mixed@1", topology_basis=lambda: basis)
-        state = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE))
+        state = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE), task_id="T0")
         assert (ref, TARGET) in current_reports(tx, CASE, ROOT, state, topology_version=lambda key: topology_version(basis[key]))
         assert finish(tx, [ref], topology_basis=lambda _: basis).evidence_ids == (FACT,)
         basis.clear()
@@ -929,7 +934,7 @@ def test_claim_refutation_requires_applicable_source_at_finish(authority):
                          relation="REFUTES", reason="Opposing state", producer=producer),
             ),
         )
-        tx.record(CASE, kind="cognition_committed", payload=commit.model_dump(mode="json"))
+        tx.record(CASE, kind="cognition_committed", task_id="T0", payload=commit.model_dump(mode="json"))
         with pytest.raises(ContractViolation, match="RCA_CONTESTED_MECHANISM"):
             finish(tx, [support])
         damage_independent_capture(store,tx)
@@ -942,7 +947,7 @@ def test_recovery_distinguishes_invalidated_and_missing_evidence(authority):
     store, evidence = authority
     with store.transaction() as tx:
         from anthill.reasoning.graph import EpistemicState
-        commit_before = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE))
+        commit_before = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE), task_id="T0")
         tx.save_reply(CASE, "root-turn", {"tool_calls": [{"id": "original"}, {"id": "corrupt"}]})
         tx.end_turn(CASE, "root-turn")
         tx.claim_turn(CASE, ROOT, "turn")
@@ -953,7 +958,7 @@ def test_recovery_distinguishes_invalidated_and_missing_evidence(authority):
                         target=BoundRef(ref="hyp:one", version=1), relation="GROUNDS", producer=producer)
         commit = CognitionCommit(case_id=CASE, producer=producer, invocation="root-turn",
                                  tool_call_id="original", request_digest="fixture", relations=(edge,))
-        tx.record(CASE, kind="cognition_committed", payload=commit.model_dump(mode="json"))
+        tx.record(CASE, kind="cognition_committed", task_id="T0", payload=commit.model_dump(mode="json"))
         tx.record(CASE, kind="runtime_epochs",config_epoch="changed",state_epoch="state")
         assert recover_cognition(tx, CASE).relations == (*commit_before.relations, edge,)
         damaged = commit.model_dump(mode="json")
@@ -961,7 +966,7 @@ def test_recovery_distinguishes_invalidated_and_missing_evidence(authority):
         damaged["relations"][0]["source"] = {"ref":"E999", "version":"E999"}
         tx.record(CASE, kind="material_delivered", actor=ROOT, turn="root-turn",
                   refs=["E999"],raw_spans=["E999"])
-        tx.record(CASE, kind="cognition_committed", payload=damaged)
+        tx.record(CASE, kind="cognition_committed", task_id="T0", payload=damaged)
         with pytest.raises(ContractViolation, match="COGNITION_SOURCE_CORRUPT"):
             recover_cognition(tx, CASE)
 
@@ -1041,8 +1046,7 @@ def test_invalid_request_association_has_no_domain_writes(authority, issue):
         elif issue == "different_case":
             case = "case:unrelated"
             tx.create(CaseRecord(case_id=case, task=tx.get(CASE).task))
-            tx.add_instance(case, ROOT)
-            tx.add_instance(case, HVA)
+            add_agents(tx, case)
             request = "r:foreign"
             tx.add_message(case, request, "REQUEST", ROOT, HVA, {"hypothesis": TARGET, "targets": []})
             tx.open_request(case, request, ROOT, HVA)
@@ -1140,13 +1144,13 @@ def test_shared_claim_in_result_uses_producer_delivery(authority, delivered_to_p
         pin = independent_capture(tx)
         if delivered_to_producer:
             tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[pin],raw_spans=[pin])
-        producer = Producer(role=HVA, instance_handle=HVA)
+        producer = Producer(role="diagnosis.verifier", instance_handle=HVA)
         claim = Claim(ref="claim:shared", statement="Independent observation.", version=1, producer=producer)
         edge = Relation(source=BoundRef(ref=pin, version=pin), citation_receipt_ids=("hva-turn",),
                         target=BoundRef(ref=claim.ref, version=1), relation="GROUNDS", producer=producer)
         commit = CognitionCommit(case_id=CASE, producer=producer, invocation="hva-turn",
                                  tool_call_id="shared", request_digest="shared", claims=(claim,), relations=(edge,))
-        tx.record(CASE, kind="cognition_committed", payload=commit.model_dump(mode="json"))
+        tx.record(CASE, kind="cognition_committed", task_id="T0", payload=commit.model_dump(mode="json"))
         tx.record(CASE, kind="material_delivered", actor=ROOT, turn="root-turn", refs=["claim:shared@1"])
         action = single_proposal(TARGET, [ref]) | {"basis": ["claim:shared@1"]}
         if delivered_to_producer:
@@ -1177,7 +1181,7 @@ def test_result_allocation_is_serialized_case_local_and_durable(authority):
         other = CaseRecord(case_id="other", task=tx.get(CASE).task)
         tx.create(other)
         tx.replace(other.advance(CaseStatus.RUNNING), 0)
-        tx.add_instance("other", ROOT)
+        add_agents(tx, "other")
         tx.initialize_execution("other", ROOT, {})
         assert tx.saved_result("other", "R1") is None
         with pytest.raises(ContractViolation, match="FINISH_PROPOSAL_REQUIRED"):

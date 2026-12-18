@@ -750,7 +750,7 @@ def project_message(tx, case_id, message, pin, resolve):
 
 
 def read(tx, case_id, actor, *, kinds=None):
-    """Read this role's ordered execution history, not a projection or a transferable grant."""
+    """Read this instance's ordered execution history, not a projection or a transferable grant."""
     inbox = dict(tx.confirmed(case_id, actor))
     for sequence, event in tx.actor_events(case_id, actor, kinds=kinds):
         item = dict(event, sequence=sequence)
