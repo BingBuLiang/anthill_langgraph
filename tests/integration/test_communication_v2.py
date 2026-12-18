@@ -176,7 +176,8 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
         assert "same captured state" in cli and "read_observation" in cli
     general = menus[GDA]
     assert "working explanation" in general["record_hypotheses"]["description"]
-    assert "before the complete fault" in general["record_claims"]["description"]
+    assert "record_claims" not in general
+    assert "before the complete fault" in menus[HVA]["record_claims"]["description"]
     assert "when new findings change" in general["revise_hypothesis"]["description"]
     assert "other possible faults" in general["save_diagnosis"]["description"]
     assert "independent judgment open" in general["request"]["description"]
@@ -190,7 +191,6 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
     assert "never access restrictions" in request["targets"]["description"]
     revision = general["revise_hypothesis"]["parameters"]["properties"]["ref"]
     assert "record_hypotheses" in revision["description"]
-    assert "record_claims" in menus[HVA]
     for menu in menus.values():
         search = menu["search_observations"]
         assert "only to this page" in search["description"]
@@ -245,8 +245,10 @@ async def test_separate_requests_invalid_reports_and_inform(tmp_path, monkeypatc
         if n == 1:
             assert ctx["inbound"] == ["Q1", "Q2"]
             prompt = next(m["content"] for m in submitted[-1]["messages"] if m["role"] == "system")
-            assert "独立识别已有观测" in prompt and "重要异常" in prompt
-            assert "通过 `inform` 通知 GDA" in prompt and "无需先确定根因" in prompt
+            assert "独立视角" in prompt and "遗漏" in prompt
+            assert "局部横向调查" in prompt
+            assert "`inform`" in prompt and "通知 GDA" in prompt
+            assert "无需先确定该异常为根因" in prompt
             _, reply = inconclusive("Q1", "Awaiting data.")
             return [
                 ("report", {k: v for k, v in reply.items() if k != missing})

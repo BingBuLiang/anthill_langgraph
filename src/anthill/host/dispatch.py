@@ -17,13 +17,14 @@ from anthill.case.tools import (
 from anthill.communication.tools import (
     HandoffReferencesDenied,
     close_request,
-    report_rejection,
+    communication_rejection,
     send,
 )
 from anthill.context.tools import PERMISSION_GUIDANCE as CONTEXT_GUIDANCE
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue
 from anthill.evidence.tools import PERMISSION_GUIDANCE as EVIDENCE_GUIDANCE
+from anthill.evidence.tools import EvidenceRangeError, explain_empty_range
 from anthill.host.budget import BudgetLedger, BudgetResource
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
 from anthill.host.history import COGNITION_WRITE_TOOLS, SCOPING
@@ -35,6 +36,11 @@ from anthill.network.tools import cli_rejection
 from anthill.reasoning.tools import cognition_reference, cognition_rejection
 
 _PUBLIC_PERMISSION_GUIDANCE = EVIDENCE_GUIDANCE | NETWORK_GUIDANCE | CONTEXT_GUIDANCE
+_TOOL_FAILURE = {
+    "outcome": "FAILED", "reason_code": "TOOL_ERROR",
+    "guidance": "The tool failed internally. No input correction is known. Check existing results "
+                "or try another source. This failure provides no evidence about network state.",
+}
 
 
 def start(tx, case_id, root, roles, authorize, limits, quotas, *, budget=None):
@@ -194,6 +200,8 @@ def dispatch(
         }
         if name == "save_diagnosis":
             diagnosis_validation(args, feedback)
+        elif name == "read_observation":
+            explain_empty_range(tx, case_id, args, feedback["detail"])
     except ModelCallFailed as error:
         feedback = {"outcome": "REJECTED", "reason_code": "INVALID_ACTION"}
         if error.code in {"json_invalid", "duplicate_json_key"}:
@@ -221,11 +229,15 @@ def dispatch(
             code if isinstance(code, str) and fullmatch("[A-Z][A-Z0-9_]{1,95}", code)
             else "CONTRACT_DENIED"
         )}
-        if isinstance(error, HandoffReferencesDenied):
+        if isinstance(error, EvidenceRangeError):
+            feedback["detail"] = [error.detail]
+        elif isinstance(error, HandoffReferencesDenied):
             feedback["detail"] = error.detail
         elif isinstance(error, ReferenceIssue):
             detail = {"stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
                       "message": error.guidance[:480] or "Select an authorized, delivered reference."}
+            if name in {"request", "inform", "handoff"}:
+                detail["reference"] = error.ref[:160]
             if name in COGNITION_WRITE_TOOLS:
                 detail = cognition_reference(error)
             elif name in {"save_diagnosis", "finish_diagnosis"}:
@@ -234,7 +246,7 @@ def dispatch(
     except (DomainError, RuntimeError):
         if name in ACTIONS:
             raise
-        feedback = {"outcome": "FAILED", "reason_code": "TOOL_ERROR"}
+        feedback = _TOOL_FAILURE
     except ValueError as error:
         code = str(error)
         if code not in {
@@ -243,8 +255,8 @@ def dispatch(
         }:
             code = "INVALID_ACTION"
         feedback = {"outcome": "REJECTED", "reason_code": code}
-    if name == "report" and feedback["outcome"] == "REJECTED":
-        report_rejection(feedback, actor)
+    if name in {"request", "report"} and feedback["outcome"] == "REJECTED":
+        communication_rejection(feedback, actor, tx, case_id, name)
     if name in {"save_diagnosis", "finish_diagnosis"} and feedback["outcome"] == "REJECTED":
         result_rejection(feedback)
     if name in {"read_cli", "cancel_request"} and feedback["outcome"] == "REJECTED":
@@ -279,6 +291,8 @@ def complete_external(tx, case_id, turn, ordinal, commit, value, error):
         return None
     feedback = ({"outcome": "FAILED", "reason_code": error}
                 if error else {"outcome": "EXECUTED", "result": result})
+    if error == "TOOL_ERROR":
+        feedback = _TOOL_FAILURE
     event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal,
                  name=reply["tool_calls"][ordinal]["function"]["name"], **feedback)
     tx.record(case_id, **event)

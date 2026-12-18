@@ -7,7 +7,8 @@ from pydantic import Field
 from anthill.communication.messages import COMMUNICATION_ACTIONS, SCOPING_REPORT_REFERENCES
 from anthill.contracts.base import ProposalText, StrictModel
 from anthill.contracts.errors import ContractViolation
-from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivered_messages
+from anthill.contracts.references import ReferenceIssue
+from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivered_messages, delivered_requests
 from anthill.host.policy import handoff_pins, message_pins
 
 
@@ -26,7 +27,18 @@ _HVA_FIELDS = (
     "Provide coverage, verdict and reason for the requested version. Cite distinct current "
     "delivered grounded Claims in references unless the verdict is UNDETERMINED."
 )
-_REPLY = ("request_id", "Use an open REQUEST delivered to you for reply.")
+_REQUEST_ERRORS = {
+    "HYPOTHESIS_REQUIRED": ("hypothesis", "Select the exact delivered hypothesis version."),
+    "UNEXPECTED_HYPOTHESIS": ("hypothesis", "Omit hypothesis. Use instruction for exploration."),
+    "EXPLORATION_TARGET_REQUIRED": ("targets", "Supply a topology ID or an instruction."),
+    "REQUEST_TARGET_ROLE_DENIED": ("receiver", "Select a permitted recipient for this request."),
+    "SELF_TARGET": ("receiver", "Choose another agent or continue investigating locally."),
+    "INVALID_TARGET": ("receiver", "Select a recipient from the available capabilities."),
+}
+_REPLY_ERRORS = {
+    "REQUEST_CLOSED", "REQUEST_NOT_DELIVERED", "REPORT_REQUIRES_FORMAL_REQUEST",
+    "REPORT_REQUEST_NOT_DELIVERED", "POLICY_DENIED",
+}
 _REPORT_ERRORS = {
     "COVERAGE_REQUIRED": ("coverage", _HVA_FIELDS),
     "VERDICT_REQUIRED": ("verdict", _HVA_FIELDS),
@@ -35,11 +47,6 @@ _REPORT_ERRORS = {
     "REPORT_TARGET_MISMATCH": (
         "request_id", "Reply to the open REQUEST for the exact hypothesis version delivered with it."
     ),
-    "REQUEST_CLOSED": _REPLY,
-    "REQUEST_NOT_DELIVERED": _REPLY,
-    "REPORT_REQUIRES_FORMAL_REQUEST": _REPLY,
-    "REPORT_REQUEST_NOT_DELIVERED": _REPLY,
-    "POLICY_DENIED": _REPLY,
     "UNEXPECTED_COVERAGE": ("coverage", "Omit coverage and verdict for Scoping."),
     "UNEXPECTED_VERDICT": ("verdict", "Omit coverage and verdict for Scoping."),
     "REPORT_CONTENT_REQUIRED": ("reason", "Provide a reason or topology references for Scoping."),
@@ -48,12 +55,36 @@ _REPORT_ERRORS = {
 }
 
 
-def report_rejection(feedback, actor):
+def communication_rejection(feedback, actor, tx, case_id, name):
+    code = feedback["reason_code"]
+    if name == "request":
+        if issue := _REQUEST_ERRORS.get(code):
+            field, guidance = issue
+            feedback["detail"] = [{"field_path": field, "next_step": guidance}]
+        return
+    if code in _REPLY_ERRORS or any(
+        row.get("field_path") == "request_id" for row in feedback.get("detail", ())
+    ):
+        delivered = delivered_requests(tx, case_id, actor)
+        inbound = [rid for rid, (_, callee) in tx.relations(case_id).items()
+                   if callee == actor and rid in delivered]
+        guidance = ("Choose the matching open inbound request_id for this report." if inbound else
+                    "No delivered request is open for reply. Use inform for additional findings "
+                    "or wait if you have no further work.")
+        details = [{"field_path": "request_id", "open_requests": inbound, "next_step": guidance}]
+        if inbound:
+            details.extend(row for row in feedback.get("detail", ())
+                           if row.get("field_path") != "request_id")
+        feedback["detail"] = details
+        return
     if issue := _REPORT_ERRORS.get(feedback["reason_code"]):
         field, guidance = issue
         if actor == SCOPING and feedback["reason_code"] == "REFERENCE_DENIED":
             guidance = SCOPING_REPORT_REFERENCES
-        feedback["detail"] = [{"field_path": field, "next_step": guidance}]
+        detail = {"field_path": field, "next_step": guidance}
+        if prior := feedback.get("detail"):
+            detail["invalid_field"] = prior[0]["field_path"]
+        feedback["detail"] = [detail]
 
 
 def close_request(tx, case_id, actor, request, recipient, *, outcome, **detail):
@@ -85,17 +116,18 @@ def _request(tx, case_id, actor, target, args, resolve):
         actor,
         args.get("targets", ()),
         resolve,
-        kind="topology" if target in {VERIFIER, SCOPING} else None,
+        kind="topology" if target in {VERIFIER, SCOPING} else None, field="targets",
     )
     references = args.get("references", ())
-    if any(not ref.startswith("E") or not ref[1:].isdigit() for ref in references):
-        raise ContractViolation("REFERENCE_DENIED")
+    for index, ref in enumerate(references):
+        if not ref.startswith("E") or not ref[1:].isdigit():
+            raise ReferenceIssue("REFERENCE", "DENIED", f"references[{index}]", ref,
+                                 guidance="Use delivered Evidence IDs or omit references.")
     return {
-        **({"references": list(dict.fromkeys(message_pins(
-            tx, case_id, actor, references, resolve
-        )))} if references else {}),
+        **({"references": message_pins(tx, case_id, actor, references, resolve)}
+           if references else {}),
         "hypothesis": hypothesis,
-        "targets": list(dict.fromkeys(targets)),
+        "targets": targets,
         "instruction": args.get("instruction"),
     }
 
@@ -214,13 +246,19 @@ def send(
         if args.get("note"):
             payload["note"] = args["note"]
 
-    pins = [*payload.get("references", ()), *payload.get("targets", ())]
-    if payload.get("hypothesis") and name == "request":
-        pins.append(payload["hypothesis"])
-    if not scoping_handoff and not all(
-        authorize(tx, case_id, actor, "disclose", (target, pin)) for pin in pins
-    ):
-        raise ValueError("REFERENCE_DENIED")
+    if not scoping_handoff:
+        for field in ("references", "targets", "hypothesis"):
+            if not payload.get(field) or (field == "hypothesis" and name != "request"):
+                continue
+            pins = [payload[field]] if field == "hypothesis" else payload[field]
+            for i, pin in enumerate(pins):
+                if not authorize(tx, case_id, actor, "disclose", (target, pin)):
+                    path = field if field == "hypothesis" else f"{field}[{i}]"
+                    ref = args[field] if field == "hypothesis" else args[field][i]
+                    raise ReferenceIssue("REFERENCE", "DENIED", path, ref,
+                                         guidance="Use a reference authorized for this recipient.")
+            if name == "request" and field != "hypothesis":
+                payload[field] = list(dict.fromkeys(pins))
     if row is None:
         tx.add_instance(case_id, target, fingerprint=roles.get(target).configuration_fingerprint)
     if not authorize(tx, case_id, target, "receive", actor):

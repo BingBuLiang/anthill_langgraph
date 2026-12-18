@@ -205,6 +205,11 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
             if offset and current_name(call["function"]["name"]) not in tools:
                 continue
             key, args = identify(call)
+            if key[0] == "request" and i < len(events) and isinstance(args, dict):
+                issue = next(iter(events[i].get("detail") or ()), {})
+                if events[i]["outcome"] == "REJECTED" and issue.get("reference"):
+                    # Changing unrelated arguments cannot repair the same rejected reference.
+                    key = ("request", args.get("receiver"), issue["field_path"], issue["reference"])
             if key[0] == "request" and i < len(events) and events[i].get("request_id"):
                 # The accepted ID captures exact bindings and changes on reopening.
                 key = ("request", events[i]["request_id"])
@@ -241,6 +246,8 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
         result = event.get("result")
         result = result if isinstance(result, dict) else {}
         detail = next(iter(event.get("detail") or ()), {})
+        if name == "read_observation" and result.get("errors"):
+            detail = result["errors"][0]
         if name in TOPOLOGY_WRITE_EVENTS:
             detail = next(iter(result.get("errors", ())), next(
                 (row for row in result.get("operations", ()) if row.get("code")), detail,
@@ -248,11 +255,19 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
         code = event.get("reason_code") or detail.get("code") or result.get("error_code")
         notice = {"tool": name, "last_tool_call_id": call["id"], "count": counts[key],
                   "outcome": status, "status": result.get("status", status)}
-        if "ALREADY_VISIBLE" in (result.get("raw_delivery"), result.get("status")):
+        if result.get("status") == "ALL_OBSERVATION_TEXT_DELIVERED":
+            notice.update(new_material=False, reason="No unseen capture text remains.",
+                          guidance="Use the delivered text or specify a range to restore it.")
+        elif "ALREADY_VISIBLE" in (result.get("raw_delivery"), result.get("status")):
             notice.update(
                 status="ALREADY_VISIBLE", new_material=False,
                 reason="The same material is already visible. No new text or observation.",
             )
+            if name in {"read_cli", "read_observation"} and result.get("next_byte") is not None:
+                notice["guidance"] = (
+                    "The capture extends beyond this window. For unseen text, "
+                    "use read_observation with only the observation ID."
+                )
         elif name == "request" and status == "ACCEPTED":
             notice.update(reason="Equivalent REQUEST accepted again.")
             if event.get("reused"):
@@ -272,9 +287,23 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                     notice[field] = detail[field]
             if "path" in detail:
                 notice["field_path"] = detail["path"]
-            notice.setdefault("repair", name)
-            advice = (detail.get("guidance") or detail.get("next_step") or detail.get("detail") or event.get("guidance")
-                      or detail.get("message"))
+            if "field" in detail:
+                notice["field_path"] = detail["field"]
+            if path := notice.get("field_path"):
+                notice.setdefault("repair", path)
+                notice["reason"] = f"The same error remains at {path}. Check this field first."
+            if detail.get("code") == "END_OF_OBSERVATION":
+                notice.update(reason_code="END_OF_OBSERVATION", new_material=False,
+                              reason="This capture has no content beyond the requested start.")
+            if detail.get("open_requests") == []:
+                notice.update(repair="communication", reason="No open request for this reply.")
+            if name == "read_cli" and detail.get("allowed_commands"):
+                notice["reason"] = (
+                    "Changing purpose cannot change replay availability. Compare the denied "
+                    "command with allowed_commands."
+                )
+            advice = (detail.get("guidance") or detail.get("next_step") or detail.get("detail")
+                      or event.get("guidance") or detail.get("message"))
             if name == "finish_diagnosis" and (detail.get("repair") in {"Result", "reasoning"} or code in {
                 "DIAGNOSIS_BASIS_NOT_DELIVERED", "CTBENCH_ANSWER_FIELDS",
             }):

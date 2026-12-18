@@ -1,6 +1,7 @@
 """CLI tool parameters, command discovery and execution feedback."""
 
 from datetime import UTC, datetime
+from difflib import SequenceMatcher
 from json import loads
 from time import time
 from typing import Annotated
@@ -105,9 +106,9 @@ _HypothesisRefs = Annotated[
 
 
 STATIC_CLI_DESCRIPTION = (
-    "Read the first window of a static CLI capture from the authorized replay catalog. "
-    "Repeating the same device and command reuses the capture and never advances the window, "
-    "even if purpose changes. next_byte means the capture extends beyond this window even when "
+    "Read the first window of an exact command in the authorized static replay catalog. "
+    "Repeating a command on that device returns the same captured state and never advances "
+    "the window, even if purpose changes. next_byte means the capture extends beyond it even when "
     "truncated is false. For unseen text, call read_observation with only the observation ID. "
     "Failed or incomplete output "
     "cannot establish absence. Use record_evidence to save relevant lines by observation ID."
@@ -146,7 +147,7 @@ def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
             command=proposal.command, task_ref=binding,
         ))
     except CliCommandDenied as exc:
-        if exc.code == "COMMAND_FAMILY_DENIED":
+        if exc.code == "COMMAND_FAMILY_DENIED" and not refresh:
             exc.allowed_commands = gateway.replay_commands(
                 proposal.device, case_id=case_id,
                 authorized=(proposal.device in case.task.readable_devices), permits=None,
@@ -291,19 +292,39 @@ def cli_rejection(error, args):
     issue = cli_admission_issue(error, requested=asked)
     assert issue is not None
     available = issue["allowed_commands"]
-    guidance = "Choose a supported read-only command for this device."
-    if len(available) > 4:
-        base = (asked or "").partition("|")[0].strip().casefold()
-        first = base.split()[0] if base else ""
-        relevant = [cmd for cmd in available if cmd.casefold() == base]
-        relevant.extend(cmd for cmd in available if first and cmd.casefold().split()[0] == first
-                        and cmd not in relevant)
-        issue["allowed_commands"] = relevant[:4]
-        guidance = "Use list_commands to see the authorized catalog for this device."
-    issue["guidance"] = guidance
-    return {"outcome": "REJECTED", "reason_code": error.code, "detail": [issue],
-                "result": {"status": "REJECTED", "code": "COMMAND_NOT_SUPPORTED",
-                           "guidance": guidance}}
+    issue["field_path"] = "command"
+    guidance = "Choose a permitted read-only query or investigate through another available source."
+    result = {"status": "REJECTED", "code": "COMMAND_NOT_SUPPORTED"}
+    if available and asked:
+        base = asked.partition("|")[0].casefold().split()
+
+        def proximity(command):
+            tokens = command.casefold().split()
+            prefix = 0
+            for a, b in zip(base, tokens, strict=False):
+                if a != b:
+                    break
+                prefix += 1
+            return prefix, tokens == base[:len(tokens)], SequenceMatcher(None, base, tokens).ratio()
+
+        ranked = sorted(available, key=proximity, reverse=True)[:4]
+        issue["allowed_commands"] = ranked
+        best = proximity(ranked[0])
+        closest = [cmd for cmd in ranked if proximity(cmd) == best]
+        result.update(requested_command=asked, closest_authorized_commands=closest)
+        guidance = "Use an exact command from the authorized replay catalog."
+        prefix, complete, _ = best
+        if complete and prefix < len(base):
+            suffix = " ".join(asked.partition("|")[0].split()[prefix:])
+            guidance += f" The suffix {suffix!r} is unavailable for this capture."
+        elif complete and "|" in asked:
+            guidance += " The filter is unavailable. The unfiltered capture is listed."
+        elif len(available) > len(ranked):
+            guidance += " list_commands shows the full catalog for this device."
+    result["guidance"] = guidance
+    issue["guidance"] = ("Compare the requested command with closest_authorized_commands "
+                         "in the replay result." if available else guidance)
+    return {"outcome": "REJECTED", "reason_code": error.code, "detail": [issue], "result": result}
 
 
 PERMISSION_GUIDANCE = {

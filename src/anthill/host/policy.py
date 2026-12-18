@@ -326,6 +326,8 @@ def authorize(
         if not command_catalog or not read_gateway or not cli_allowed(task):
             return False
         gateway = read_gateway(tx.get(case_id), InMemoryObservationStore(), actor)
+        if getattr(gateway, "supports_refresh", False):
+            return False
         return any(gateway.replay_commands(
             device, case_id=case_id, authorized=(device in task.readable_devices), permits=None,
         ) for device in task.readable_devices if device in command_catalog)
@@ -405,7 +407,7 @@ def handoff_pins(tx, case_id, actor, target, refs, authorize):
     return pins, excluded
 
 
-def message_pins(tx, case_id, actor, refs, resolve, *, kind=None):
+def message_pins(tx, case_id, actor, refs, resolve, *, kind=None, field="references"):
     """Resolve only current knowledge. A short ID cannot upgrade an old receipt."""
     if not refs:
         return []
@@ -413,7 +415,8 @@ def message_pins(tx, case_id, actor, refs, resolve, *, kind=None):
     aliases = state.communication_ids()
     delivered = material_delivered(tx, case_id, actor)
     pins = []
-    for ref in refs:
+    for index, ref in enumerate(refs):
+        path = "hypothesis" if kind == "hyp" else f"{field}[{index}]"
         key = aliases.get(ref, ref.rpartition("@")[0] or ref)
         subject = state.hypothesis(key) or state.claims.get(key)
         if subject and kind != "topology":
@@ -421,21 +424,34 @@ def message_pins(tx, case_id, actor, refs, resolve, *, kind=None):
             if (ref not in {pin, key} and ref not in aliases) or pin not in delivered:
                 if kind == "claim":
                     raise ContractViolation("REPORT_EVIDENCE_DENIED")
-                raise ContractViolation("REQUEST_TARGET_UNAVAILABLE")
+                raise ReferenceIssue("REQUEST_TARGET", "UNAVAILABLE", path, ref,
+                                     guidance="Use a current delivered version of this item.")
         elif kind in {"hyp", "claim"}:
-            raise ContractViolation("REQUEST_TARGET_UNAVAILABLE" if kind == "hyp" else "REPORT_EVIDENCE_DENIED")
+            if kind == "claim":
+                raise ContractViolation("REPORT_EVIDENCE_DENIED")
+            raise ReferenceIssue("REQUEST_TARGET", "UNAVAILABLE", path, ref,
+                                 guidance="Select the exact current delivered hypothesis version.")
         else:
             try:
                 pin = bind_topology(tx, case_id, actor, ref, delivered) or ref
             except ReferenceIssue as exc:
-                raise ContractViolation("AMBIGUOUS_REFERENCE") from exc
+                raise ReferenceIssue(
+                    "AMBIGUOUS", "REFERENCE", path, ref, guidance=exc.guidance,
+                ) from exc
         if kind == "claim" and not pin.startswith("claim:"):
             raise ContractViolation("REPORT_EVIDENCE_DENIED")
-        if kind and not pin.startswith(kind + ":"):
-            raise ValueError("REFERENCE_DENIED")
-        resolved = resolve(tx, case_id, actor, pin)
+        matches = not kind or pin.startswith(kind + ":")
+        resolved = resolve(tx, case_id, actor, pin) if matches else None
         if not resolved or (kind and resolved != pin):
-            raise ValueError("REFERENCE_DENIED")
+            guidance = "Use a current delivered reference authorized for sharing."
+            if kind == "topology":
+                guidance = ("Use query_topology for a current delivered topology node or edge ID. "
+                            "Alternatively omit targets and provide an instruction.")
+            elif kind == "hyp":
+                guidance = "Select a current delivered hypothesis with its exact version."
+            elif field == "references" and ref.startswith("E"):
+                guidance = "Use a current delivered Evidence ID authorized for sharing."
+            raise ReferenceIssue("REFERENCE", "DENIED", path, ref, guidance=guidance)
         pins.append(resolved)
     return pins
 

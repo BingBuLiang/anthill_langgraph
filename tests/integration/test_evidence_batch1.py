@@ -1,5 +1,6 @@
 """Exercise selective delivery on the serialized SDK request with a local transport."""
 
+import json
 from collections import Counter
 
 import pytest
@@ -9,6 +10,7 @@ from test_structural_assertions_k4 import SCOPING, interface, record_nodes
 
 from anthill.host.history import delivery_receipt
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.reasoning.tools import recover_cognition
 
 
 @pytest.mark.parametrize("pressure", [False, True])
@@ -21,7 +23,11 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
     captures = {"A": {command: "\r\n".join(lines)}}
 
     def count(messages, tools):
-        return 8192 if pressure and len(submitted) in (6, 10) and "evidence_bodies" in str(messages) else 100
+        if pressure and "evidence_bodies" in messages[-1]["content"]:
+            actor = json.loads(messages[-1]["content"])["capability"]
+            if actor in {GDA, HVA} and not turns[actor]:
+                return 8192
+        return 100
 
     def inspect(i):
         return "inspect_evidence", {"ref": f"E{i}"}
@@ -76,32 +82,66 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
         if actor == GDA:
             if n == 2:
                 assert feedback[0]["result"]["status"] == "CURRENT", feedback
-                return [("record_claims", {"claims": [
-                    {"name": "loss", "statement": "Loss observed.", "sources": ["E3"]}]})]
-            if n == 3:
-                claim = feedback[0]["result"]["claims"][0]
                 return [("record_hypotheses", {"hypotheses": [
-                    {"mechanism": "Port A loses traffic.", "sources": ["E1", claim]},
+                    {"mechanism": "Port A loses traffic.", "sources": ["E1", "E3"]},
                     {"mechanism": "Port B is unavailable.", "sources": ["E2"]}]})]
-            if n == 4:
+            if n == 3:
                 assert feedback[0]["outcome"] == "EXECUTED", feedback
-                return [("request", {"receiver": "HVA", "hypothesis": "H1", "references": ["E4"]}), WAIT]
+                request = {"receiver": HVA, "hypothesis": "H1", "references": ["E4"]}
+                return [("request", request), WAIT]
+            if n == 4:
+                report = ctx["events"][0]["message"]
+                assert report["primitive"] == "REPORT"
+                [claim] = report["references"]
+                return [("revise_hypothesis", {
+                    "ref": report["hypothesis"], "sources": ["E1", claim],
+                    "mechanism": "Port A drops traffic despite its link being up.",
+                })]
+            if n == 5:
+                assert feedback[0]["outcome"] == "EXECUTED", feedback
+                current = feedback[0]["result"]["current"]
+                return [("request", {"receiver": HVA, "hypothesis": current}), WAIT]
             return [WAIT]
         assert actor == HVA
+        if ctx["inbound"] == ["Q2"]:
+            assert messages.count(lines[2]) == 1
+            return [WAIT]
         if n == 2:
             assert feedback[0]["result"]["text"] == "beta-down\r\n"
             assert feedback[1]["outcome"] == "REJECTED"
             assert messages.count(lines[1]) == 1
-        return [WAIT]
+            if pressure:
+                return [inspect(3)]
+        if n == (3 if pressure else 2):
+            assert "E3" in view["material_refs"]
+            return [("record_claims", {"claims": [
+                {"name": "loss", "statement": "Loss observed.", "sources": ["E3"]}]})]
+        [claim] = feedback[0]["result"]["claims"]
+        return [("report", {"request_id": ctx["inbound"][0], "references": [claim],
+                            "coverage": "PARTIAL", "verdict": "SUPPORTED",
+                            "reason": "Only the loss was observed."}), WAIT]
 
     _, contexts, physical = await run_captures(
         store, monkeypatch, respond, captures, root=SCOPING, submitted=submitted,
         allow_model_raw_output=True, provider_options={"provider_input_token_count": count},
     )
     assert physical == [("A", command)]
-    assert turns[HVA] >= 2
+    assert turns[GDA] >= 5 and turns[HVA] >= 3
     hva = next(c["instance_handle"] for c in contexts if c["capability"] == HVA)
     with store.transaction(write=False) as tx:
         assert delivery_receipt(tx, CASE, hva, "E2")
         assert bool(delivery_receipt(tx, CASE, hva, "E4")) == (not pressure)
         assert len(tx.spans(CASE)) == 4
+        graph = recover_cognition(tx, CASE)
+        [claim] = graph.claims.values()
+        hypothesis = graph.hypothesis(graph.communication_ids()["H1"])
+        assert claim.producer.role == HVA and hypothesis.producer.role == GDA
+        # The revised request reaches E3 only through the verifier's Claim.
+        assert hypothesis.version == 2
+        assert {
+            edge.source.ref for edge in graph.relations
+            if edge.target.ref == hypothesis.ref and edge.target.version == hypothesis.version
+        } == {"E1", claim.ref}
+        [review] = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "invoked"
+                    and e["actor"] == HVA and e["bindings"].get("report") == "Q2"]
+        assert {pin for _, pin in review["basis"]["dependencies"]} == {"E1", "E3"}

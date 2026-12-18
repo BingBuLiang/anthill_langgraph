@@ -40,7 +40,7 @@ def sdk_menu(wire, ctx):
     for name in ("record_hypotheses", "revise_hypothesis", "save_diagnosis", "finish_diagnosis"):
         assert (name in menu) == (role == GDA)
     assert ("retract_relation" in menu) == (role in {GDA, HVA})
-    assert ("record_claims" in menu) == (role in {GDA, HVA})
+    assert ("record_claims" in menu) == (role == HVA)
     assert {"request", "wait", "inform",
             "query_topology", "load_skill", "inspect_evidence", "read_observation",
             "search_observations", "search_evidence", "record_evidence", "recall_context"} <= menu.keys()

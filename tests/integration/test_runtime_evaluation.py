@@ -494,15 +494,23 @@ async def test_two_claims_bind_one_confirmed_span_after_replay(tmp_path, monkeyp
     from anthill.reasoning.tools import recover_cognition
 
     store = SQLiteDomainStore(tmp_path / "shared.db")
-    turns = 0
+    turns = Counter()
 
     def respond(ctx):
-        nonlocal turns
-        turns += 1
-        if turns == 1:
-            append_observation(store)
-            return [RECORD_SAMPLE]
-        if turns == 2:
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        if role == GDA:
+            if n == 1:
+                append_observation(store)
+                return [RECORD_SAMPLE, CANDIDATE]
+            if n == 2:
+                request = {"receiver": HVA, "hypothesis": "H1", "references": [FACT]}
+                return [("request", request), WAIT]
+            return [WAIT]
+        assert role == HVA
+        if n == 1:
+            assert FACT in ctx["projection"]["material_refs"]
             return [("record_claims", {"claims": [
                 {"name":"a","statement":"The sample shows closed state.","sources":["E1"]},
                 {"name":"b","statement":"The sample identifies a state field.","sources":["E1"]},
@@ -515,6 +523,7 @@ async def test_two_claims_bind_one_confirmed_span_after_replay(tmp_path, monkeyp
     with SQLiteDomainStore(store.path,read_only=True).transaction(write=False) as tx:
         graph = recover_cognition(tx,CASE)
         assert len(graph.claims) == 2
+        assert {claim.producer.role for claim in graph.claims.values()} == {HVA}
         assert {edge.target.ref for edge in graph.relations if edge.source.ref == "E1"} == set(graph.claims)
         assert len({edge.citation_receipt_ids for edge in graph.relations}) == 1
         assert [s.span_id for s in tx.spans(CASE)] == ["E1"]

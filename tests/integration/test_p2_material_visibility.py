@@ -118,7 +118,7 @@ async def test_archive_locator_differs_from_authorized_restored_material(
 
 
 async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monkeypatch):
-    from test_runtime_evaluation import GDA, feedback_from_wire
+    from test_runtime_evaluation import CANDIDATE, GDA, HVA, feedback_from_wire
     from test_runtime_p2a import ABSTAIN, finish
 
     from anthill.case.records import CaseStatus
@@ -139,7 +139,17 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
         menu = {t["function"]["name"] for t in calls[-1]["tools"]}
         assert "list_commands" in menu
         assert ("finish_diagnosis" in menu) == (role == GDA)
-        assert ("cognition" in ctx["projection"]) == (role == GDA)
+        assert ("cognition" in ctx["projection"]) == (role in {GDA, HVA})
+        if role == HVA:
+            if n == 1:
+                assert pins[0] in ctx["projection"]["material_refs"]
+                return [("record_claims", {"claims": [{
+                    "statement": "Report available.", "sources": [pins[0]],
+                }]})]
+            [claim] = feedback[0]["result"]["claims"]
+            return [("report", {"request_id": ctx["inbound"][0], "references": [claim],
+                                "coverage": "PARTIAL", "verdict": "SUPPORTED",
+                                "reason": "Confirmed only that the report is available."}), WAIT]
         if role == scoping:
             assert MARKER not in json.dumps(calls[-1])
             if n == 1:
@@ -167,16 +177,19 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
             past = json.loads(calls[-1]["messages"][2]["content"])["result"]
             assert past["text"] == MARKER + "\n"
             return [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})]
-        n -= 1
-        if n == 3:
-            pins[0] = feedback[0]["result"]["evidence_refs"][0]
-            return [("record_claims", {"claims": [{
-                "name": "c", "statement": "Report available.", "sources": pins,
-            }]})]
         if n == 4:
-            pins.append(feedback[0]["result"]["claims"][0])
-            return [("inform", {"receiver": scoping, "note": "Check statement.", "references": [pins[1]]}), WAIT]
+            pins[0] = feedback[0]["result"]["evidence_refs"][0]
+            return [CANDIDATE]
         if n == 5:
+            request = {"receiver": HVA, "hypothesis": "H1", "references": [pins[0]]}
+            return [("request", request), WAIT]
+        if n == 6:
+            report = ctx["events"][0]["message"]
+            assert report["primitive"] == "REPORT"
+            pins.append(report["references"][0])
+            notice = {"receiver": scoping, "note": "Check statement.", "references": [pins[1]]}
+            return [("inform", notice), WAIT]
+        if n == 7:
             assert ctx["events"][0]["message"]["note"] == "Only a claim was delivered."
             return [ABSTAIN]
         return [finish(feedback)]

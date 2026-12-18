@@ -13,7 +13,7 @@ from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.anchors import capture_for, verify_slice
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.pool import register_span
-from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
+from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES, MissingLine
 from anthill.evidence.read_reuse import observation_fresh
 from anthill.evidence.search import prepare_search
 from anthill.evidence.sources import delivered_archive_ranges
@@ -111,6 +111,12 @@ class ReadObservation(StrictModel):
         else:
             if start < end or (lines and start == end):
                 return start, end
+            if start == end:
+                raise PydanticCustomError(
+                    "evidence_invalid_byte_range",
+                    "Empty byte_range. Select 0 <= start < end <= captured_bytes "
+                    "or omit byte_range to retrieve unseen text first.",
+                )
         if lines:
             raise PydanticCustomError(
                 "evidence_invalid_line_range",
@@ -199,6 +205,17 @@ class InspectEvidenceAction(StrictModel):
     ref: Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")] = Field(description="Evidence ID, e.g. E7.")
 
 
+class EvidenceRangeError(ContractViolation):
+    def __init__(self, index, first, last, count):
+        super().__init__("EVIDENCE_LINE_RANGE_INVALID")
+        self.detail = {
+            "field_path": f"line_ranges[{index}]", "submitted": [first, last],
+            "line_count": count, "committed": False,
+            "message": f"Use global inclusive lines 1 <= first <= last <= {count}. "
+                       "Correct or remove this pair and resubmit all desired ranges.",
+        }
+
+
 def _line_bounds(data, selections):
     """Resolve all inclusive LF line pairs before any write. Preserve CRLF and final bytes."""
     if not selections:
@@ -209,9 +226,10 @@ def _line_bounds(data, selections):
     if starts[-1] != len(data):
         starts.append(len(data))
     ranges = []
-    for first, last in dict.fromkeys(selections):
+    for index, (first, last) in enumerate(selections):
         if not first <= last < len(starts):
-            raise ContractViolation("EVIDENCE_LINE_RANGE_INVALID")
+            raise EvidenceRangeError(index, first, last, len(starts) - 1)
+    for first, last in dict.fromkeys(selections):
         start, end = starts[first - 1], starts[last]
         try:
             data[start:end].decode("utf-8")
@@ -290,6 +308,27 @@ def inspect(tx, case_id, actor, args: InspectEvidenceAction | RecordEvidence, *,
             "_archive_digest": raw.digest}
 
 
+def explain_empty_range(tx, case_id, args, details):
+    """Enrich a schema rejection only for a current, authorized observation."""
+    bounds = args.get("byte_range")
+    if (len(details) != 1 or details[0]["error_type"] != "evidence_invalid_byte_range"
+            or not isinstance(bounds, list) or len(bounds) != 2
+            or not all(type(v) is int for v in bounds) or bounds[0] != bounds[1]):
+        return
+    row = tx.observation(case_id, args["observation"])
+    if (not authorized_stdout(tx.get(case_id), row)
+            or not row.matches_epochs(current_epochs(tx, case_id))
+            or not observation_fresh(row, datetime.now(UTC))):
+        return
+    size = next(r.captured_bytes for r in row.raw_output_refs if r.stream == "stdout")
+    if bounds[0] >= size:
+        details[0].update(
+            code="END_OF_OBSERVATION", captured_bytes=size,
+            message=f"The end of this capture is byte offset {size}. No more bytes follow. "
+                    "Use existing material or select an earlier non-empty range.",
+        )
+
+
 def read_observation(
     tx,
     case_id,
@@ -351,6 +390,7 @@ def read_observation(
     if bounds[1] > ref.captured_bytes or bounds[1] - bounds[0] > MAX_WINDOW_BYTES:
 
         def invalid_range(fresh, value, error):
+            past_end = bounds[0] >= ref.captured_bytes
             return {
                 "status": "ARCHIVE_RANGE_INVALID",
                 "max_window_bytes": MAX_WINDOW_BYTES,
@@ -358,8 +398,15 @@ def read_observation(
                 "errors": [
                     {
                         "field": "byte_range",
-                        "code": "ARCHIVE_RANGE_INVALID",
-                        "guidance": "Use a half-open range within the capture and window limit.",
+                        "code": "END_OF_OBSERVATION" if past_end else "ARCHIVE_RANGE_INVALID",
+                        "submitted": list(bounds),
+                        "guidance": (
+                            f"The capture ends at byte offset {ref.captured_bytes}. "
+                            "Use existing material or select an earlier range." if past_end else
+                            f"Use 0 <= start < end <= {ref.captured_bytes}, "
+                            f"at most {MAX_WINDOW_BYTES} bytes. "
+                            "Omit byte_range to retrieve unseen text first."
+                        ),
                     }
                 ],
             }
@@ -460,7 +507,10 @@ def read_observation(
         scanned += count
 
     async def run():
-        value = read_raw_output(case, observation_id, stream, account=account, **selectors)
+        try:
+            value = read_raw_output(case, observation_id, stream, account=account, **selectors)
+        except MissingLine as exc:
+            value = exc
         if archive.archive_stamp(ref.digest, ref.captured_bytes) != stamp:
             raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
         return value
@@ -479,6 +529,18 @@ def read_observation(
         if value is None or error or not current(fresh):
             settle(0)
             return {"status": error or "ARCHIVE_SOURCE_STALE"}
+        if isinstance(value, MissingLine):
+            settle(0)
+            count = value.line_count
+            return {
+                "status": "ARCHIVE_RANGE_INVALID", "observation_id": observation_id,
+                "errors": [{
+                    "field": "lines", "code": "END_OF_OBSERVATION",
+                    "submitted": list(proposal.lines), "line_count": count,
+                    "guidance": (f"Use existing material or select a line in 1..{count}."
+                                 if count else "The capture has no lines."),
+                }],
+            }
         feedback = retain_window(fresh, case, proposal, value, ref, selectors, stamp)
         if "material_ref" not in feedback:
             settle(0)

@@ -25,6 +25,12 @@ class RawOutputError(ContractViolation):
     """Unavailable, corrupt or otherwise unsafe raw material."""
 
 
+class MissingLine(RawOutputError):
+    def __init__(self, line_count):
+        super().__init__("RAW_OUTPUT_LINE_MISSING")
+        self.line_count = line_count
+
+
 @contextmanager
 def _directory(
     name: str | Path, *, parent: int | None = None, create: bool = False,
@@ -279,12 +285,12 @@ class RawOutputStore:
         for current in range(1, line):
             newline = data.find(b"\n", center)
             if newline < 0 or newline + 1 == size:
-                raise RawOutputError("RAW_OUTPUT_LINE_MISSING")
+                raise MissingLine(current if size else 0)
             center = newline + 1
             if current + 1 == first:
                 start = center
         if size == 0:
-            raise RawOutputError("RAW_OUTPUT_LINE_MISSING")
+            raise MissingLine(0)
         end = center
         for _ in range(after + 1):
             newline = data.find(b"\n", end)

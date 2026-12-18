@@ -4,7 +4,7 @@ import json
 from collections import Counter
 
 from test_ca_a_structural_discovery import read, run_captures
-from test_runtime_evaluation import CASE, GDA, HVA, WAIT
+from test_runtime_evaluation import CANDIDATE, CASE, GDA, HVA, WAIT
 from test_structural_assertions_k4 import SCOPING
 
 from anthill.host.history import delivery_receipt
@@ -39,8 +39,19 @@ async def test_batch_selection_replaces_only_prior_windows(tmp_path, monkeypatch
     other = "independent-unsorted-output"
     captures = {"EXAMPLE": {"ip addr": raw, "ip route": other}}
 
+    turns = Counter()
+
     def respond(ctx):
-        n = len(wires)
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        if role == GDA:
+            if n == 1:
+                return [CANDIDATE]
+            if n == 2:
+                return [("request", {"receiver": HVA, "hypothesis": "H1"}), WAIT]
+            return [WAIT]
+        assert role == HVA
         wire = wires[-1]["messages"]
         check_pairs(wire)
         shown = str(wire)
@@ -82,7 +93,7 @@ async def test_batch_selection_replaces_only_prior_windows(tmp_path, monkeypatch
         return [WAIT]
 
     _, _, reads = await run_captures(store, monkeypatch, respond, captures, submitted=wires)
-    assert len(wires) >= 7 and len(reads) == 2
+    assert turns[HVA] >= 7 and len(reads) == 2
     with store.transaction(write=False) as tx:
         assert len(tx.spans(CASE, limit=-1)) == 5
         events = tx.diagnosis_events(CASE)
