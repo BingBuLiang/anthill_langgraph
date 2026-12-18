@@ -32,7 +32,11 @@ def load_snapshot(db_path: Path, case_id: str) -> dict:
             if state else {"nodes": [], "relations": []}
         requested = {node["ref"] for node in graph["nodes"] if node["kind"] == "evidence"}
         locators = {ref: row.model_dump(mode="json") for ref, row in spans.items() if ref in requested}
-        verification_reports = list(formal_reports(tx, case_id))
+        rows = tx.instances(case_id)
+        verification_reports = [
+            msg for msg in formal_reports(tx, case_id)
+            if state and rows[msg["receiver"]]["task_id"] == state.task_id
+        ]
     result = case.diagnosis_result
     return {
         "case_id": case_id, "terminal_sequence": terminal, "status": case.status.value,
@@ -41,6 +45,7 @@ def load_snapshot(db_path: Path, case_id: str) -> dict:
         "diagnostic_decision": result.diagnostic_decision if result else None,
         "verification_reports": verification_reports,
         "task_scope": {
+            "task_id": state.task_id if state else None,
             "readable_devices": sorted(case.task.readable_devices - case.task.denied_read_devices),
             "excluded_fault_targets": sorted(case.task.excluded_fault_targets),
         },

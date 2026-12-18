@@ -42,7 +42,7 @@ def topology_discovery_feedback(journal, actor):
     }
 
 
-def repetition_feedback(history, *, journal=(), actor=None, execution=None):
+def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execution=None):
     """Count equivalent executions of the latest actions without inferring cognitive progress."""
     if not history:
         return None
@@ -78,7 +78,7 @@ def repetition_feedback(history, *, journal=(), actor=None, execution=None):
                 if pin not in delivered:
                     changed[pin.partition("@")[0]] = pos
                     delivered.add(pin)
-        elif kind == "cognition_committed" and row.get("changed", True):
+        elif kind == "cognition_committed" and row.get("task_id") == task_id and row.get("changed", True):
             payload = row["payload"]
             for item in (*payload["hypotheses"], *payload["claims"]):
                 changed[item["ref"]] = pos

@@ -122,7 +122,7 @@ def test_implicit_alias_cannot_be_guessed_or_capture_an_explicit_name():
     guessed = RecordClaims.model_validate({
         "claims": [claim, {"statement": "z", "sources": [hidden]}]
     })
-    state = EpistemicState(case_id="case")
+    state = EpistemicState(task_id="T0", case_id="case")
     with pytest.raises(ReferenceIssue) as exc:
         _stage(state, "bad", compile_cognition(guessed))
     assert proposal_field(guessed, exc.value.field) == "claims[1].sources[0]"
@@ -135,7 +135,7 @@ def test_implicit_alias_cannot_be_guessed_or_capture_an_explicit_name():
     ({"refutes": [LINK]}, "claims[1].refutes[0].target"),
 ])
 def test_bad_batch_is_atomic_and_can_be_corrected(second, path):
-    state = EpistemicState(case_id="case")
+    state = EpistemicState(task_id="T0", case_id="case")
     first = {"statement": "one", "name": "a", "sources": ["E1"]}
     proposal = RecordClaims.model_validate({"claims": [first, {"statement": "two", **second}]})
     with pytest.raises(ReferenceIssue) as exc:
@@ -150,7 +150,7 @@ def test_bad_batch_is_atomic_and_can_be_corrected(second, path):
 
 
 def test_new_calls_match_internal_commits_history_and_exact_provenance():
-    actual, control = (EpistemicState(case_id="case") for _ in range(2))
+    actual, control = (EpistemicState(task_id="T0", case_id="case") for _ in range(2))
 
     def compare(call, proposal, expected):
         result = _stage(actual, call, compile_cognition(proposal))

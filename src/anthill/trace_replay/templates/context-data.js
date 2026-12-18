@@ -157,6 +157,7 @@ function beforeRequest(request){
   const global=new Map()
   for(const e of E.slice(0,request.step-1)){
     for(const c of e.changes){
+      if(c.task_id && c.task_id!==request.task_id)continue
       if(c.op==='remove')global.delete(c.key)
       else global.set(c.key,{...c,step:e.step,agent:e.agent})
     }
@@ -165,7 +166,7 @@ function beforeRequest(request){
 }
 function viewKey(group,row){
   if(group==='rel')return canonical([group,row.relation,row.source?.ref,row.source?.version,
-    row.target?.ref,row.target?.version,row.producer?.role])
+    row.target?.ref,row.target?.version,row.producer?.instance_handle??row.producer?.role])
   return group+' / '+(row.id||row.ref||row.evidence_id||row.observation_id)
 }
 function visibility(request,scope){

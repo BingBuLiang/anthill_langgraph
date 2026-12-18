@@ -81,7 +81,7 @@ def snapshot():
     fact = source("negative")
     pin = version = "E1"
     sources = {pin: fact, "E2": source("one", raw=True), "E3": source("two", raw=True)}
-    state = EpistemicState(case_id=CASE)
+    state = EpistemicState(task_id="T0", case_id=CASE)
     commit(state, "create",
            hypotheses=[Hypothesis(ref=f"hyp:{n}", version=1, mechanism=f"Candidate {n}",
                                   producer=OWNER) for n in (1, 2, 3)],

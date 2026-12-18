@@ -321,7 +321,7 @@ def assigned_hypotheses(tx, case_id, actor):
     }
 
 
-def formal_reports(tx, case_id):
+def formal_reports(tx, case_id, *, receiver=None):
     """Only an accepted reply closing its original request is authoritative."""
     events = tx.diagnosis_events(case_id)
     accepted = {
@@ -335,6 +335,8 @@ def formal_reports(tx, case_id):
         if (mid, rid, sender) not in accepted:
             continue
         msg = tx.message(case_id, mid, include_basis=True)
+        if receiver is not None and msg["receiver"] != receiver:
+            continue
         if not msg.get("verdict"):
             continue
         context = formal_request(tx, case_id, rid)

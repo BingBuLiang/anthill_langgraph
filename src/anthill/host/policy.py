@@ -347,7 +347,8 @@ def authorize(
         return False
     if op in {"receive", "accept_handoff"}:
         return target in tx.instances(case_id)
-    return op == "finish" and tx.instances(case_id)[actor]["capability"] == GENERAL
+    return (op == "finish" and actor == tx.execution(case_id)[0]
+            and tx.instances(case_id)[actor]["capability"] == GENERAL)
 
 
 def _overview_pins(tx, case_id, actor):

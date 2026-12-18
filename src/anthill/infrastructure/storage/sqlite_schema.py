@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 32
+SCHEMA_VERSION = 33
 """Pre-cutover stores require their original Anthill version."""
 
 SCHEMA = """
@@ -14,7 +14,7 @@ SCHEMA = """
     );
     CREATE TABLE diagnostic_tasks (
         case_id TEXT NOT NULL REFERENCES cases(case_id),
-        task_id TEXT NOT NULL,
+        task_id TEXT NOT NULL CHECK(length(trim(task_id))>0),
         scope TEXT NOT NULL,
         PRIMARY KEY(case_id, task_id)
     );
@@ -32,6 +32,7 @@ SCHEMA = """
         PRIMARY KEY(case_id, agent_id),
         FOREIGN KEY(case_id, task_id) REFERENCES diagnostic_tasks(case_id, task_id),
         CHECK(capability != 'diagnosis.verifier' OR hypothesis_id IS NOT NULL),
+        CHECK(capability != 'diagnosis.scoping' OR task_id IS NULL),
         CHECK(capability NOT IN ('diagnosis.general','diagnosis.verifier') OR task_id IS NOT NULL),
         CHECK((status = 'RUNNING') = (ready IS NOT NULL))
     );
@@ -111,9 +112,13 @@ SCHEMA = """
         payload TEXT NOT NULL,
         PRIMARY KEY (case_id, sequence)
     );
+    CREATE INDEX task_cognition ON diagnosis_events(case_id, json_extract(payload,'$.task_id'), sequence)
+        WHERE json_extract(payload,'$.kind') IN ('cognition_committed','relation_retracted');
     CREATE UNIQUE INDEX saved_result ON diagnosis_events(case_id, json_extract(payload,'$.ref'))
         WHERE json_extract(payload,'$.kind')='result_proposed';
-    CREATE UNIQUE INDEX saved_content ON diagnosis_events(case_id, json_extract(payload,'$.fingerprint'))
+    CREATE UNIQUE INDEX saved_content ON diagnosis_events(
+        case_id, json_extract(payload,'$.task_id'), json_extract(payload,'$.actor'),
+        json_extract(payload,'$.fingerprint'))
         WHERE json_extract(payload,'$.kind')='result_proposed';
     CREATE UNIQUE INDEX one_execution ON diagnosis_events(
         case_id, json_extract(payload,'$.turn'), json_extract(payload,'$.ordinal')

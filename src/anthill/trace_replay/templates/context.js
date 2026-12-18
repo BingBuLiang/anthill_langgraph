@@ -4,7 +4,7 @@ const estimate=size=>Math.ceil(size/4)
 const percent=(part,total)=>total?(100*part/total).toFixed(1)+'%':'—'
 const signed=num=>(num>0?'+':'')+fmt(num)
 const metric=(label,value)=>'<div><small>'+esc(label)+'</small><b>'+esc(value)+'</b></div>'
-const rowButton=(field,value,active)=>'<button data-'+field+'="'+esc(value)+'" class="'+(active===value?'active':'')+'">'+esc(value)+'</button>'
+const rowButton=(field,value,active,label=value)=>'<button data-'+field+'="'+esc(value)+'" class="'+(active===value?'active':'')+'">'+esc(label)+'</button>'
 function bySection(data){
   return [...data.sections].map(([name,items])=>({name,items,size:items.reduce((a,b)=>a+b.size,0)})).sort((a,b)=>b.size-a.size)
 }
@@ -29,9 +29,9 @@ function inputView(request,data){
 }
 function difference(ctx,data){
   const last=ctx.prior.at(-1), changes=compareContext(data,ctx.prior)
-  if(!changes)return empty(last?'上次请求正文缺失，无法比较。':'这是该角色首次请求。')
+  if(!changes)return empty(last?'上次请求正文缺失，无法比较。':'这是该实例首次请求。')
   const old=profile(last), a=providerUsage(last)?.prompt_tokens,b=providerUsage(ctx.request)?.prompt_tokens
-  return '<h3>'+jump(last.step)+' → '+jump(ctx.request.step)+' 同角色输入差分</h3>'+
+  return '<h3>'+jump(last.step)+' → '+jump(ctx.request.step)+' 同一实例输入差分</h3>'+
     '<div class="ctx-numbers">'+metric('Provider 输入 Δ',a!=null&&b!=null?signed(b-a):'未知')+
     metric('本地估算 Δ',signed(estimate(data.total)-estimate(old.total)))+
     metric('回显窗口 Δ',signed(data.windows.length-old.windows.length))+'</div>'+

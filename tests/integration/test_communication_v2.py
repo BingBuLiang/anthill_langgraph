@@ -402,7 +402,7 @@ async def test_open_verifications_keep_exact_versions_across_revisions(tmp_path,
 
     await run_captures(store, monkeypatch, respond, {"EXAMPLE": {"ip addr": "eth0 DOWN"}})
     with store.transaction(write=False) as tx:
-        state = recover_cognition(tx, CASE)
+        state = recover_cognition(tx, CASE)["T0"]
         [key] = state.hypothesis_refs
         assert versions == [f"{key}@1", f"{key}@2"]
         assert [state.hypothesis_at(key, i).mechanism for i in (1, 2, 3)] == [

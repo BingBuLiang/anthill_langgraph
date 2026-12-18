@@ -128,7 +128,7 @@ async def test_handoff_three_verifiers_revision_and_finish(tmp_path, monkeypatch
         ]
         for key in workers:
             assert ("E1" in material_delivered(tx, CASE, key)) == (turns[key] == 4)
-        assert len(recover_cognition(tx, CASE).hypothesis_refs) == 3
+        assert len(recover_cognition(tx, CASE)["T0"].hypothesis_refs) == 3
 
 
 @pytest.mark.parametrize("mode", ["reopen", "failure", "cancel", "cancel_tail"])

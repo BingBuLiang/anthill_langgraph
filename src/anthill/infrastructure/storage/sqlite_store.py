@@ -252,10 +252,12 @@ class DomainTransaction:
 
     def save_result(self, case_id, actor, proposal, fingerprint):
         # BEGIN IMMEDIATE serializes allocation. Result events are append-only.
+        task_id = self.instances(case_id)[actor]["task_id"]
         row = self._db.execute(
             """SELECT payload FROM diagnosis_events WHERE case_id=?
                AND json_extract(payload,'$.kind')='result_proposed'
-               AND json_extract(payload,'$.fingerprint')=?""", (case_id, fingerprint),
+               AND json_extract(payload,'$.task_id') IS ? AND json_extract(payload,'$.actor')=?
+               AND json_extract(payload,'$.fingerprint')=?""", (case_id, task_id, actor, fingerprint),
         ).fetchone()
         if row:
             return loads(row["payload"])["ref"]
@@ -264,7 +266,7 @@ class DomainTransaction:
                AND json_extract(payload,'$.kind')='result_proposed'""", case_id,
         )["n"]
         ref = f"R{number}"
-        self.record(case_id, kind="result_proposed", ref=ref, actor=actor,
+        self.record(case_id, kind="result_proposed", ref=ref, actor=actor, task_id=task_id,
                     proposal=proposal, fingerprint=fingerprint)
         return ref
 
@@ -467,6 +469,15 @@ class DomainTransaction:
             (case_id, sequence),
         ).fetchone()
         return loads(row["payload"]) if row is not None else None
+
+    def cognition_events(self, case_id: str, task_id: str):
+        rows = self._db.execute(
+            """SELECT payload FROM diagnosis_events WHERE case_id=?
+               AND json_extract(payload,'$.task_id')=?
+               AND json_extract(payload,'$.kind') IN ('cognition_committed','relation_retracted')
+               ORDER BY sequence""", (case_id, task_id),
+        )
+        return tuple(loads(row["payload"]) for row in rows)
 
     def diagnosis_events(self, case_id: str) -> tuple[dict[str, JsonValue], ...]:
         rows = self._db.execute(

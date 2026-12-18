@@ -30,7 +30,7 @@ from anthill.host.history import (
     source_revision,
 )
 from anthill.host.instances import Workspace
-from anthill.reasoning.graph import load_task_graph, resolve_target
+from anthill.reasoning.graph import load_task_graph, resolve_target, statement_at
 from anthill.topology.versions import entity_ref, topology_id, topology_version
 
 
@@ -131,7 +131,7 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
         context["investigation_feedback"] = notice
     if source:
         feedback = repetition_feedback(
-            history, journal=journal, actor=actor,
+            history, journal=journal, actor=actor, task_id=row["task_id"],
             execution=source["execution"],
         )
         if feedback:
@@ -386,13 +386,8 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         for pin in focus:
             if not pin.startswith("claim:"):
                 continue
-            disclosed = load_task_graph(tx, case_id, actor, shared_pin=pin)
-            if disclosed:
-                source_refs.update(
-                    edge.source.ref for edge in disclosed.active_relations
-                    if edge.source.ref.startswith("E")
-                    and f"{edge.target.ref}@{edge.target.version}" == pin
-                )
+            if statement := statement_at(tx, case_id, actor, pin):
+                source_refs.update(statement[2])
     for pin in selected:
         for support in topology_pins[pin]["supports"]:
             source_refs.update(ref for ref in support["sources"] if ref.startswith("E"))

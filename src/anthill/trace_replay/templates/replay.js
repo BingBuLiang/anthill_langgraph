@@ -127,7 +127,7 @@ function inspect(k,revision){
 function investigation(){
   const devices=new Map(), observations=new Map()
   for(const e of past){
-    if(!cur.call||e.call!==cur.call||!['GDA','HVA'].includes(e.agent)||e.kind!=='action'||e.raw.outcome!=='EXECUTED')continue
+    if(!cur.call||e.call!==cur.call||!['GDA','HVA'].includes(e.role||e.agent)||e.kind!=='action'||e.raw.outcome!=='EXECUTED')continue
     const {name,result:r}=e.raw, id=r?.observation_id, obs=state.get(id)?.value
     if(!obs?.device)continue
     const ranges=[]
@@ -283,7 +283,16 @@ function rca(){
     group('hyp').map(c=>'<p>'+keyButton(c)+' '+esc(c.value.evidence_assessment||'未评价')+' · '+esc(c.value.fault_targets)+'</p>').join('')+
     verification()+past.filter(e=>e.kind==='scoping_result'||e.kind==='verification_report').map(e=>'<h3>'+jump(e.step)+' 当时未决</h3>'+ (e.raw.payload.unresolved||e.raw.payload.unresolved_conditions||[]).map(x=>'<p>'+esc(x)+'</p>').join('')).join('')
 }
-let perspective='全局', projectedRecords
+let perspective='全局', projectedRecords, graphTask
+const agents=D.runtime?[...new Set(E.map(e=>e.agent).filter(a=>a&&a!=='Host'))]:['Scoping','GDA','HVA']
+const instanceLabel=id=>{
+  const role=E.find(e=>e.agent===id&&e.role)?.role
+  return role&&role!==id?role+' · '+id:id
+}
+if(D.runtime){
+  $('agent').setAttribute('aria-label','实例')
+  $('agent').replaceChildren(new Option('全部实例',''),...[...agents,'Host'].map(a=>new Option(instanceLabel(a),a)))
+}
 function projectedEvidence(data){
   const index=data.projection.evidence_index||[]
   const windows=data.windows
@@ -298,16 +307,16 @@ function projectedEvidence(data){
 function poolView(){
   projectedRecords=null
   const scopeName=['','materials','topology','cognition'][selected]
-  const controls='<div class="row"><b>视野</b>'+['全局','Scoping','GDA','HVA'].map(a=>rowButton('perspective',a,perspective)).join('')+'</div>'
-  if(perspective==='全局')return controls+(cur.call?'<button data-compare="'+scopeName+'">比较决策前 Global / Agent / Diff ↗</button>':'')+
+  const controls='<div class="row"><b>视野</b>'+['全局',...agents].map(a=>rowButton('perspective',a,perspective,instanceLabel(a))).join('')+'</div>'
+  if(perspective==='全局')return controls+(selected===3&&graphTask?'<p>诊断任务 '+esc(graphTask)+'</p>':'')+(cur.call?'<button data-compare="'+scopeName+'">比较决策前 Global / Agent / Diff ↗</button>':'')+
     [null,evidencePool,topo,cognition][selected]()
   const requests=past.filter(e=>isRequest(e)&&e.agent===perspective)
   const request=requests.at(-1)
-  if(!request)return controls+empty('截至当前步骤，该角色尚无模型请求。')
+  if(!request)return controls+empty('截至当前步骤，该实例尚无模型请求。')
   const header=controls+'<div class="row">截至当前步骤的最近请求 '+jump(request.step)+
-    '<select id="poolRequest" aria-label="跳转到该角色的请求">'+requests.map(e=>
+    '<select id="poolRequest" aria-label="跳转到该实例的请求">'+requests.map(e=>
       '<option value="'+e.step+'" '+(e===request?'selected':'')+'>第 '+e.turn+' 轮 · #'+e.step+'</option>').join('')+'</select></div>'
-  if(selected===3&&perspective==='Scoping')return header+empty('Scoping 不可见 E-C-H graph。')
+  if(selected===3&&(request.role||perspective)==='Scoping')return header+empty('Scoping 不可见 E-C-H graph。')
   const data=profile(request)
   if(!data?.user.projection)return header+empty('缺少 SDK 请求正文或结构化投影，无法核对本轮视野。')
   const p=data.projection
@@ -395,7 +404,8 @@ function matches(e){
 function show(step){
   n=Math.min(E.length,Math.max(1,Number(step)||1))
   cur=E[n-1];past=E.slice(0,n)
-  changes=past.flatMap(e=>e.changes.map(c=>({...c,step:e.step,agent:e.agent})))
+  graphTask=past.findLast(e=>e.task_id)?.task_id
+  changes=past.flatMap(e=>e.changes.filter(c=>!c.task_id||c.task_id===graphTask).map(c=>({...c,step:e.step,agent:e.agent})))
   state=new Map(changes.map(c=>[c.key,c]))
   activity=investigation()
   evidence=evidenceAt(past,group('span'),[...group('rel'),...group('eval')])
@@ -406,7 +416,7 @@ function show(step){
   document.querySelector('.current').scrollIntoView({block:'nearest'})
   $('prev').disabled=!filtered.some(e=>e.step<n)
   $('next').disabled=!filtered.some(e=>e.step>n)
-  $('summary').innerHTML=badge(cur.agent)+' '+(cur.call?'本角色第 '+cur.turn+' 轮 · 全局调用 '+cur.call:'')+'　'+esc(cur.kind)
+  $('summary').innerHTML=badge(instanceLabel(cur.agent))+' '+(cur.call?'本实例第 '+cur.turn+' 轮 · 全局调用 '+cur.call:'')+'　'+esc(cur.kind)
   if(activity.devices.size)$('summary').innerHTML+='<div class="row"><b class="investigating">本轮读取或取证目标 · '+esc([...activity.devices.keys()].join('、'))+'</b>'+
     (activity.observations.size?'<button data-tab="0">查看回显</button><span class="read-window">工具返回范围</span><span class="evidence-selection">主动选作证据</span>':'')+'</div>'
   if(!$('contextPane').hidden){contextPanel();$('contextPane').scrollTop=0;return}

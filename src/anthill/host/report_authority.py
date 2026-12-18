@@ -110,9 +110,9 @@ def current_reports(
     if source_current is None:
         def source_current(pin):
             return source_is_current(tx, case_id, pin)
-    for msg in formal_reports(tx, case_id):
-        if msg["receiver"] != actor:
-            continue
+    if state.case_id != case_id or state.task_id != tx.instances(case_id)[actor]["task_id"]:
+        raise ContractViolation("REPORT_TASK_MISMATCH")
+    for msg in formal_reports(tx, case_id, receiver=actor):
         closure = msg["claim_basis"]
         proofs = [closure.get(pin) for pin in msg["references"]]
         if any(

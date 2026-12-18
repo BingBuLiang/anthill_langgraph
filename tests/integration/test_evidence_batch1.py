@@ -132,7 +132,7 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
         assert delivery_receipt(tx, CASE, hva, "E2")
         assert bool(delivery_receipt(tx, CASE, hva, "E4")) == (not pressure)
         assert len(tx.spans(CASE)) == 4
-        graph = recover_cognition(tx, CASE)
+        graph = recover_cognition(tx, CASE)["T0"]
         [claim] = graph.claims.values()
         hypothesis = graph.hypothesis(graph.communication_ids()["H1"])
         assert claim.producer.role == HVA and hypothesis.producer.role == GDA

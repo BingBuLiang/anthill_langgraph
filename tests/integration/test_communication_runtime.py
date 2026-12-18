@@ -1162,14 +1162,14 @@ async def test_missing_required_tool_fails_before_sdk_call(store):
 def terminal_setup(store):
     from anthill.context.cognition import diagnosis_context
     from anthill.host.results import admit_finish, propose_result
-    from anthill.reasoning.graph import EpistemicState
+    from anthill.reasoning.graph import load_task_graph
 
     def resolve(tx, case, actor, ref):
         candidate = tx.saved_result(case, ref)
         return ref if candidate and candidate["actor"] == actor else None
 
     def terminal_projection(tx, case, actor, turn_history, *, events):
-        state = EpistemicState.from_events(case, tx.diagnosis_events(case), task_id="T0")
+        state = load_task_graph(tx, case, actor)
         view = diagnosis_context(tx, tx.get(case), actor, {}, state=state, graph_pins=set())
         return {**project(tx, case, actor, turn_history), **view,
                 "material_refs": [item["result_ref"] for item in view.get("diagnostic_coverage", ())]}

@@ -84,6 +84,8 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
     case_id = case.case_id
     epochs = current_epochs(tx, case_id)
     state = load_task_graph(tx, case_id, actor)
+    if state is None:
+        raise ContractViolation("DIAGNOSTIC_TASK_REQUIRED")
     received = material_delivered(tx, case_id, actor)
 
     structure_version = _structure_version(tx, state, topology_basis)
@@ -272,8 +274,9 @@ def _revalidate(candidate, bind, index):
 def valid_saved_results(tx, case, actor, rows, *, topology_basis, check_output):
     """Check individual snapshots without deciding which to select or combining them."""
     bind = _result_binder(tx, case, actor, topology_basis, check_output)
+    task_id = tx.instances(case.case_id)[actor]["task_id"]
     for index, candidate in enumerate(rows):
-        if candidate["actor"] != actor:
+        if candidate["actor"] != actor or candidate["task_id"] != task_id:
             continue
         try:
             result, _ = _revalidate(candidate, bind, index)
@@ -286,6 +289,7 @@ def admit_finish(tx, case_id, actor, result_ids, *, topology_basis=None, check_o
     """Revalidate each selected Result and its joint coverage on the terminal snapshot."""
     case = _active_case(tx, case_id, actor)
     bind = _result_binder(tx, case, actor, topology_basis, check_output)
+    task_id = tx.instances(case_id)[actor]["task_id"]
     results, sources = [], {}
     seen = set()
     for index, ref in enumerate(result_ids):
@@ -293,7 +297,8 @@ def admit_finish(tx, case_id, actor, result_ids, *, topology_basis=None, check_o
             continue
         seen.add(ref)
         candidate = tx.saved_result(case_id, ref) if fullmatch(r"R[1-9][0-9]*", ref) else None
-        if candidate is None or candidate["actor"] != actor or candidate["ref"] != ref:
+        if (candidate is None or candidate["actor"] != actor
+                or candidate["task_id"] != task_id or candidate["ref"] != ref):
             raise ReferenceIssue(
                 "FINISH", "PROPOSAL_REQUIRED", f"references[{index}]", ref,
                 guidance="Use only your saved Result IDs in finish_diagnosis.results.",

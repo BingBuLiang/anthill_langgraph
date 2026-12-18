@@ -102,7 +102,7 @@ async def test_owner_reassessment_same_version(tmp_path, monkeypatch):
     assert result.diagnosis_result
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         assert tx.get(CASE).status == CaseStatus.COMPLETED
-        state = recover_cognition(tx, CASE)
+        state = recover_cognition(tx, CASE)["T0"]
         [event] = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "relation_retracted"]
         assert (tx.instances(CASE)[event["actor"]]["capability"], event["reason"]) == (HVA, "Wrong target.")
         assert state.retracted == {state.relation_ids()["rel:2"]} == {event["relation_ref"]}

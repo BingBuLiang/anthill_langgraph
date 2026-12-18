@@ -206,7 +206,7 @@ def diagnosis_candidates(tx, case, actor, structure, state, graph_pins):
             tx, case_id, actor, state,
             topology_version=lambda ref: topology_version(structure[ref]) if ref in structure else None,
         )
-        for message in formal_reports(tx, case_id):
+        for message in formal_reports(tx, case_id, receiver=actor):
             mid = message["message_id"]
             target = message["hypothesis"]
             if target in candidates and target in confirmed.get(mid, ()):

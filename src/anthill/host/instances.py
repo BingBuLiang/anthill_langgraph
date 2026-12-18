@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from anthill.agents.models import AgentBlueprint
 from anthill.case.records import CaseStatus
 from anthill.contracts.errors import ContractViolation
+from anthill.host.history import GENERAL
 
 ROOT_TASK = "T0"
 
@@ -15,7 +16,11 @@ def root_task_actor(tx, case_id):
     rows = tx.instances(case_id)
     if rows.get(owner, {}).get("task_id"):
         return owner
-    return next((key for key, row in rows.items() if row["task_id"] == ROOT_TASK), None)
+    return next(
+        (key for key, row in rows.items()
+         if row["task_id"] == ROOT_TASK and row["capability"] == GENERAL),
+        None,
+    )
 
 
 @dataclass(frozen=True, slots=True)

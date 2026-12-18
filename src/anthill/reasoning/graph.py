@@ -8,7 +8,10 @@ from anthill.topology.versions import topology_ref
 
 
 class EpistemicState:
-    def __init__(self, *, case_id: str):
+    def __init__(self, *, case_id: str, task_id: str):
+        if not task_id:
+            raise ContractViolation("DIAGNOSTIC_TASK_REQUIRED")
+        self.task_id = task_id
         self.case_id = case_id
         self._claims: dict[str, Claim] = {}
         self._hypotheses: dict[str, Hypothesis] = {}
@@ -19,9 +22,7 @@ class EpistemicState:
 
     @classmethod
     def from_events(cls, case_id, events, *, task_id):
-        if not task_id:
-            raise ContractViolation("DIAGNOSTIC_TASK_REQUIRED")
-        state = cls(case_id=case_id)
+        state = cls(case_id=case_id, task_id=task_id)
         for event in events:
             if event["kind"] not in {"cognition_committed", "relation_retracted"}:
                 continue
@@ -191,40 +192,59 @@ class EpistemicState:
         self._calls[key] = commit
 
 
-def load_task_graph(tx, case_id, actor, *, events=None, shared_pin=None):
-    """Bind replay to the executing instance, including historical prefix reads."""
+def load_task_graph(tx, case_id, actor, *, events=None):
+    """Resolve only the executing instance's task, also for historical prefix reads."""
     rows = tx.instances(case_id)
     task_id = rows[actor]["task_id"]
-    if task_id is None and shared_pin:
-        # Scoping may recall an explicitly disclosed statement without owning a Graph.
-        messages = (*tx.confirmed(case_id, actor), *tx.pending(case_id, actor))
-        tasks = {
-            rows[msg["sender"]]["task_id"] for _, event in messages
-            if "message_id" in event and (msg := tx.message(case_id, event["message_id"]))
-            and msg["receiver"] == actor and shared_pin in msg.get("references", ())
-        }
-        if len(tasks) == 1:
-            task_id = tasks.pop()
     if task_id is None:
         return None
     if events is None:
-        events = tx.diagnosis_events(case_id)
+        events = tx.cognition_events(case_id, task_id)
+    for event in events:
+        if event.get("task_id") != task_id:
+            continue
+        if event["kind"] == "cognition_committed":
+            producer = event["payload"]["producer"]
+            row = rows.get(producer["instance_handle"], {})
+            if row.get("task_id") != task_id or row["capability"] != producer["role"]:
+                raise ContractViolation("COGNITION_PRODUCER_MISMATCH")
+        elif event["kind"] == "relation_retracted":
+            if rows.get(event["actor"], {}).get("task_id") != task_id:
+                raise ContractViolation("COGNITION_PRODUCER_MISMATCH")
     return EpistemicState.from_events(case_id, events, task_id=task_id)
 
 
-def resolve_target(tx, case_id, actor, ref):
-    """Match an exact existing Hypothesis/Claim snapshot. Bare references never bind."""
+def statement_at(tx, case_id, actor, ref):
+    """An explicit disclosure to Scoping grants a statement, never a graph handle."""
     identity, mark, version = ref.rpartition("@")
-    if mark != "@" or not version.isascii() or not version.isdecimal():
+    if (not mark or not identity.startswith(("hyp:", "claim:"))
+            or not version.isascii() or not version.isdecimal()):
         return None
     number = int(version)
     if number < 1 or str(number) != version:
         return None
-    state = load_task_graph(tx, case_id, actor, shared_pin=ref)
-    if state is None:
+    rows = tx.instances(case_id)
+    if rows[actor]["task_id"] is None:
+        if rows[actor]["capability"] != "diagnosis.scoping":
+            return None
+        senders = {
+            rows[msg["sender"]]["task_id"]: msg["sender"]
+            for _, event in (*tx.confirmed(case_id, actor), *tx.pending(case_id, actor))
+            if "message_id" in event and (msg := tx.message(case_id, event["message_id"]))
+            and msg["receiver"] == actor and ref in msg.get("references", ())
+        }
+        if len(senders) != 1 or None in senders:
+            return None
+        actor = next(iter(senders.values()))
+    state = load_task_graph(tx, case_id, actor)
+    node = state.hypothesis_at(identity, number) or state.claim_at(identity, number)
+    if node is None:
         return None
-    if state.hypothesis_at(identity, number) is not None:
-        return ref
-    if state.claim_at(identity, number) is not None:
-        return ref
-    return None
+    evidence = {edge.source.ref for edge in state.active_relations
+                if edge.source.ref.startswith("E") and edge.target.ref == identity
+                and edge.target.version == number}
+    return node, state.explanation(identity, number), evidence
+
+
+def resolve_target(tx, case_id, actor, ref):
+    return ref if statement_at(tx, case_id, actor, ref) else None

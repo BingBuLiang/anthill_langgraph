@@ -521,7 +521,7 @@ async def test_two_claims_bind_one_confirmed_span_after_replay(tmp_path, monkeyp
     assert all("source_revision" not in wire["projection"] for wire in wires)
     assert "blob_digest" not in json.dumps(wires) and "receipt_id" not in json.dumps(wires)
     with SQLiteDomainStore(store.path,read_only=True).transaction(write=False) as tx:
-        graph = recover_cognition(tx,CASE)
+        graph = recover_cognition(tx,CASE)["T0"]
         assert len(graph.claims) == 2
         assert {claim.producer.role for claim in graph.claims.values()} == {HVA}
         assert {edge.target.ref for edge in graph.relations if edge.source.ref == "E1"} == set(graph.claims)

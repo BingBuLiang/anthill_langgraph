@@ -51,14 +51,15 @@ def start(tx, case_id, root, roles, authorize, limits, quotas, *, budget=None):
     if owner:
         return owner
     definition = roles.get(root)
-    if root == VERIFIER or case.status != CaseStatus.CREATED or not authorize(tx, case_id, None, "start", root):
+    if (root == VERIFIER or case.status != CaseStatus.CREATED
+            or not authorize(tx, case_id, None, "start", root)):
         raise ContractViolation("INVALID_ROOT")
     if "inbox_capacity" in limits and (
         type(limits["inbox_capacity"]) is not int or limits["inbox_capacity"] < 1
     ):
         raise ContractViolation("INVALID_LIMITS")
     task_id = None
-    if root == GENERAL:
+    if root == GENERAL or "save_diagnosis" in definition.tool_tags:
         task_id = ROOT_TASK
         tx.add_task(case_id, task_id, ())
     actor = create_agent(tx, case_id, definition, task_id=task_id).agent_id

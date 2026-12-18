@@ -12,7 +12,7 @@ from anthill.contracts.errors import PermissionDenied
 from anthill.evidence.observations import ContextEpochs, ObservationRecord
 from anthill.host.history import material_delivered
 from anthill.host.policy import ReadPermissionPolicy
-from anthill.reasoning.graph import load_task_graph
+from anthill.reasoning.graph import statement_at
 
 
 class RecallTarget(StrictModel):
@@ -111,18 +111,12 @@ def actor_recall(tx, case_id, actor, selection, *, structure=None, message=None,
         if detail := structure(ref):
             put("structure", detail)
     elif target.kind == "cognition" and ref in material_delivered(tx, case_id, actor):
-        canonical, _, version = ref.rpartition("@")
-        if version.isdecimal() and len(version) < 12:
-            state = load_task_graph(tx, case_id, actor, shared_pin=ref)
-            if state is None:
-                raise PermissionDenied("RECALL_UNAVAILABLE")
-            # Delivery of the statement conveys no access to its cited observations.
-            node = state.hypothesis_at(canonical,int(version)) or state.claim_at(canonical,int(version))
-            if node:
-                detail = node.model_dump(mode="json")
-                if text := state.explanation(canonical,int(version)):
-                    detail["rationale"] = text
-                put("nodes", {"version_ref":ref, **detail})
+        if statement := statement_at(tx, case_id, actor, ref):
+            node, rationale, _ = statement
+            detail = node.model_dump(mode="json")
+            if rationale:
+                detail["rationale"] = rationale
+            put("nodes", {"version_ref": ref, **detail})
     if not rows:
         raise PermissionDenied("RECALL_UNAVAILABLE")
 

@@ -3,6 +3,7 @@
 import hashlib
 from collections import defaultdict
 
+from anthill.reasoning.records import Relation
 from anthill.topology.pool import TopologyPool
 from anthill.topology.proposals import (
     CorrectTopology,
@@ -48,12 +49,17 @@ def project(case_id, events, observations, spans, notes):
     delivered = defaultdict(set)
 
     def put(group, key, value):
-        if state.get(key) != value:
-            op = "edit" if key in state else "add"
+        task = event["raw"]["task_id"] if group in {"hyp", "claim", "rel"} else None
+        identity = (task, key) if task else key
+        if state.get(identity) != value:
+            op = "edit" if identity in state else "add"
             if value.get("retracted"):
                 op = "remove"
-            state[key] = value
-            event["changes"].append(dict(group=group, key=key, value=value, op=op))
+            state[identity] = value
+            change = dict(group=group, key=key, value=value, op=op)
+            if task:
+                change["task_id"] = task
+            event["changes"].append(change)
 
     def window(ref):
         span = spans.get(ref)
@@ -116,11 +122,10 @@ def project(case_id, events, observations, spans, notes):
                 for row in p[name]:
                     put(group, row["ref"], dict(row, rationale=p["explanations"].get(row["ref"])))
             for rel in p["relations"]:
-                put(
-                    "rel",
-                    str((rel["source"], rel["relation"], rel["target"], rel["producer"])),
-                    rel,
-                )
+                put("rel", Relation.model_validate(rel).ref, rel)
+        if raw["kind"] == "relation_retracted":
+            key = raw["relation_ref"]
+            put("rel", key, {**state[raw["task_id"], key], "retracted": True})
     if missing := observations.keys() - state.keys():
         notes.append(f"{len(missing)} 条观测未能定位创建步骤，未投影。")
     if missing := spans.keys() - state.keys():

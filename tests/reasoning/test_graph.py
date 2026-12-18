@@ -52,7 +52,7 @@ def write(s, n, actor=G, material=M, **data):
 
 @pytest.fixture
 def s():
-    return EpistemicState(case_id="case")
+    return EpistemicState(task_id="T0", case_id="case")
 
 
 def test_t01_to_t07_and_t24(s):
@@ -220,7 +220,7 @@ from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.provenance import bind_decision_basis
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.records import Producer
-s=EpistemicState(case_id='a')
+s=EpistemicState(task_id="T0", case_id='a')
 c=stage_cognition(s,dict(claims=[dict(ref='local:x',statement='x')]),producer=Producer(role='diagnosis.general',instance_handle='i'),tool_call=('a','b'),allowed_targets=set(),bind_version=None,resolve_material=None)
 assert EpistemicState.from_events('a',[dict(kind='cognition_committed',task_id='T0',payload=c.model_dump())],task_id='T0').claims==s.claims
 """,

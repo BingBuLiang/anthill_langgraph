@@ -5,7 +5,6 @@ from hashlib import sha256
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue, bind_delivered_version
 from anthill.evidence.anchors import span_bytes
-from anthill.host.instances import root_task_actor
 from anthill.host.history import assigned_hypotheses, delivered_messages, delivery_receipt, material_delivered
 from anthill.host.policy import bind_topology, require_current_basis
 from anthill.host.report_authority import current_reports
@@ -33,7 +32,7 @@ def retract_relation(tx, case_id, actor, proposal):
                              guidance=f"Only {owner} (status {status}) can retract {alias}.")
     changed = state.retract(ref, actor, proposal.reason)
     if changed:
-        tx.record(case_id, kind="relation_retracted", task_id=tx.instances(case_id)[actor]["task_id"],
+        tx.record(case_id, kind="relation_retracted", task_id=state.task_id,
                   actor=actor, relation_ref=ref,
                   reason=proposal.reason, turn=tx.instances(case_id)[actor]["turn"])
     return {"status": "RETRACTED" if changed else "UNCHANGED", "relation_ref": alias,
@@ -81,8 +80,7 @@ def cognition_rejection(feedback):
 def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
     capability = tx.instances(case_id)[actor]["capability"]
     producer = Producer(role=capability, instance_handle=actor)
-    events = tx.diagnosis_events(case_id)
-    state = load_task_graph(tx, case_id, actor, events=events)
+    state = load_task_graph(tx, case_id, actor)
     delivered = material_delivered(tx, case_id, actor)
     versions = {}
     for pin in delivered:
@@ -161,11 +159,12 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
             or any(reasons.get(ref) != reason for ref, reason in commit.explanations.items())
         )
         relations_added = len(set(state.relations) - set(edges))
-        tx.record(case_id, kind="cognition_committed", task_id=tx.instances(case_id)[actor]["task_id"],
+        tx.record(case_id, kind="cognition_committed", task_id=state.task_id,
                   changed=changed,
                   relations_added=relations_added, payload=commit.model_dump(mode="json"))
     else:
-        event = next(e for e in events if e["kind"] == "cognition_committed"
+        event = next(e for e in tx.cognition_events(case_id, state.task_id)
+                     if e["kind"] == "cognition_committed"
                      and (e["payload"]["invocation"], e["payload"]["tool_call_id"]) == call)
         changed, relations_added = event["changed"], event.get("relations_added", 0)
     receipt = {
@@ -203,22 +202,16 @@ def recover_cognition(tx, case_id):
 
     events = tx.diagnosis_events(case_id)
     parties = tx.instances(case_id)
-    owner = root_task_actor(tx, case_id)
-    state = load_task_graph(tx, case_id, owner, events=events) if owner else None
+    agents = {row["task_id"]: actor for actor, row in parties.items() if row["task_id"]}
     for event in events:
-        if event["kind"] == "relation_retracted" and (
-            not state or parties.get(event["actor"], {}).get("task_id") != event.get("task_id")
-            or parties[owner]["task_id"] != event.get("task_id")
-        ):
+        if event["kind"] not in {"cognition_committed", "relation_retracted"}:
+            continue
+        if event.get("task_id") not in agents:
             raise ContractViolation("COGNITION_PRODUCER_MISMATCH")
-        if event["kind"] != "cognition_committed":
+        if event["kind"] == "relation_retracted":
             continue
         commit = event["payload"]
         actor = commit["producer"]["instance_handle"]
-        if (not state or parties.get(actor, {}).get("capability") != commit["producer"]["role"]
-                or parties[actor]["task_id"] != event.get("task_id")
-                or parties[owner]["task_id"] != event.get("task_id")):
-            raise ContractViolation("COGNITION_PRODUCER_MISMATCH")
         try:
             turn_actor, reply, _ = tx.turn(case_id, commit["invocation"])
         except KeyError:
@@ -227,8 +220,15 @@ def recover_cognition(tx, case_id):
             call["id"] == commit["tool_call_id"] for call in reply["tool_calls"]
         ):
             raise ContractViolation("COGNITION_CALL_MISMATCH")
-    if state is None:
-        return None
+    states = {}
+    for task_id, agent in agents.items():
+        state = load_task_graph(tx, case_id, agent)
+        _audit_sources(tx, case_id, state)
+        states[task_id] = state
+    return states
+
+
+def _audit_sources(tx, case_id, state):
     for edge in state.relations:
         ref, version = edge.source.ref, edge.source.version
         if ref.startswith("claim:"):
@@ -252,4 +252,3 @@ def recover_cognition(tx, case_id):
                 valid = sha256(data).hexdigest() == span.slice_digest
         if not valid:
             raise ContractViolation("COGNITION_SOURCE_CORRUPT")
-    return state

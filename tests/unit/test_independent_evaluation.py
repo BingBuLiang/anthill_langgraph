@@ -647,7 +647,7 @@ def test_exact_claim_basis_uses_its_frozen_authorized_source_closure(
                 finish(tx, [ref])
             # Replay the same original REPORT in the pre-correction storage format.
             del event["claim_basis"][exact]["relations"]
-            monkeypatch.setattr("anthill.host.report_authority.formal_reports", lambda *_: [event])
+            monkeypatch.setattr("anthill.host.report_authority.formal_reports", lambda *_, receiver: [event])
             with pytest.raises(ContractViolation, match="RCA_REPORT_NOT_CITED_OR_DELIVERED"):
                 finish(tx, [ref])
 
@@ -936,7 +936,7 @@ def test_recovery_distinguishes_invalidated_and_missing_evidence(authority):
                                  tool_call_id="original", request_digest="fixture", relations=(edge,))
         tx.record(CASE, kind="cognition_committed", task_id="T0", payload=commit.model_dump(mode="json"))
         tx.record(CASE, kind="runtime_epochs",config_epoch="changed",state_epoch="state")
-        assert recover_cognition(tx, CASE).relations == (*commit_before.relations, edge,)
+        assert recover_cognition(tx, CASE)["T0"].relations == (*commit_before.relations, edge,)
         damaged = commit.model_dump(mode="json")
         damaged["tool_call_id"] = "corrupt"
         damaged["relations"][0]["source"] = {"ref":"E999", "version":"E999"}

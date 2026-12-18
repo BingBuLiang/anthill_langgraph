@@ -36,6 +36,8 @@ def normalize(tx, case_id, trace, sdk_root):
         kind = raw["kind"]
         p = raw.get("payload", raw)
         actor = raw.get("actor") or p.get("actor")
+        if kind == "cognition_committed":
+            actor = p["producer"]["instance_handle"]
         if kind == "invoked":
             current = raw["turn"]
             rounds[actor] += 1
@@ -100,7 +102,7 @@ def normalize(tx, case_id, trace, sdk_root):
             e["mail"] = message_view(msg)
             e["message"] = [
                 msg["primitive"],
-                *[ROLES.get(msg[k], msg[k]) for k in ("sender", "receiver")],
+                msg["sender"], msg["receiver"],
             ]
         if kind == "delivery":
             e["receipts"] = [s for s in raw["confirmed"] if s in messages]

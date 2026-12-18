@@ -71,7 +71,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
     lines = [CONFIG_LINE, f"neighbor {PEER} route-map IMPORT-UPLINK in", route]
     if history in {"processed","omitted"}:
         lines.append(f"{PEER} Established")
-    state = EpistemicState(case_id=case.case_id)
+    state = EpistemicState(task_id="T0", case_id=case.case_id)
     producer = Producer(role="diagnosis.general", instance_handle="i:gda")
     state.record_cognition(
         CognitionCommit(
