@@ -1,0 +1,326 @@
+"""Exercise stable verifier binding through the production Host and offline SDK."""
+
+from collections import Counter
+
+import httpx
+import pytest
+from test_runtime_evaluation import (
+    CASE,
+    GDA,
+    HVA,
+    RECORD_SAMPLE,
+    WAIT,
+    append_observation,
+    diagnose,
+    inconclusive,
+    proposal,
+)
+
+from anthill.host import loop, runtime
+from anthill.host.history import SCOPING, delivered_messages, formal_reports, material_delivered
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.reasoning.tools import recover_cognition
+
+
+def request(hypothesis, instruction):
+    return "request", {"receiver": HVA, "hypothesis": hypothesis, "instruction": instruction}
+
+
+def hypotheses(count):
+    return "record_hypotheses", {
+        "hypotheses": [
+            {"mechanism": f"Closure blocks path {i}.", "fault_targets": ["EXAMPLE"]}
+            for i in range(count)
+        ]
+    }
+
+
+async def test_handoff_three_verifiers_revision_and_finish(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "three.db")
+    turns, reports, targets = Counter(), {}, []
+
+    def respond(ctx):
+        actor, role = ctx["instance_handle"], ctx["capability"]
+        turns[actor] += 1
+        n = turns[actor]
+        feedback = ctx["projection"]["feedback"]
+        if role == SCOPING:
+            return [("handoff", {"receiver": GDA, "references": []})]
+        if role == HVA:
+            [rid] = ctx["inbound"]
+            if rid != "Q4":
+                assert n == 1
+                return [inconclusive(rid, "More observations required."), WAIT]
+            if n == 2:
+                assert ctx["events"][0]["message"]["hypothesis"] == targets[-1]
+                assert feedback[0]["request_id"] == "Q1"
+                return [RECORD_SAMPLE]
+            if n == 3:
+                return [
+                    (
+                        "record_claims",
+                        {
+                            "claims": [
+                                {"statement": "The state is closed.", "sources": ["E1"]},
+                            ]
+                        },
+                    )
+                ]
+            assert n == 4
+            return [
+                (
+                    "report",
+                    {
+                        "request_id": rid,
+                        "references": ["C1"],
+                        "verdict": "SUPPORTED",
+                        "coverage": "FULL_MECHANISM",
+                        "reason": "The observed closure blocks this path.",
+                    },
+                ),
+                WAIT,
+            ]
+        assert role == GDA
+        if n == 1:
+            append_observation(store)
+            return [hypotheses(3), RECORD_SAMPLE]
+        if n == 2:
+            targets.extend(feedback[0]["result"]["hypotheses"])
+            return [request(h, "Verify the path.") for h in ("H1", "H2", "H3")] + [WAIT]
+        if n == 3:
+            reports.update((e["message"]["request_id"], e["message"]) for e in ctx["events"])
+            assert list(reports) == ["Q1", "Q2", "Q3"]
+            return [
+                (
+                    "revise_hypothesis",
+                    {"ref": targets[0], "mechanism": "Closed input blocks receipt."},
+                )
+            ]
+        if n == 4:
+            targets.append(feedback[0]["result"]["current"])
+            assert targets[-1] == targets[0].removesuffix("@1") + "@2"
+            return [request("H1", "Verify the revised path."), WAIT]
+        if n == 5:
+            report = ctx["events"][0]["message"]
+            assert report["request_id"] == "Q4" and report["sender"] == reports["Q1"]["sender"]
+            return [proposal(targets[-1], [report["message_id"]])]
+        assert n == 6 and feedback[0]["result"] == "R1", feedback
+        return [("finish_diagnosis", {"results": ["R1"]})]
+
+    result, wires = await diagnose(store, monkeypatch, respond, root=SCOPING)
+    assert result.status == "COMPLETED"
+    with SQLiteDomainStore(store.path).transaction(write=False) as tx:
+        rows = tx.instances(CASE)
+        workers = {key: row for key, row in rows.items() if row["capability"] == HVA}
+        assert len(rows) == 5 and len(workers) == 3 and tx.handoff_count(CASE) == 1
+        assert all(row["status"] == "DONE" for row in rows.values()) and not tx.relations(CASE)
+        assert [m["hypothesis"] for m in formal_reports(tx, CASE)] == targets
+        assert {row["hypothesis_id"] for row in workers.values()} == {
+            p.partition("@")[0] for p in targets
+        }
+        assert [w["inbound"][0] for w in wires if w["capability"] == HVA] == [
+            "Q1",
+            "Q2",
+            "Q3",
+            "Q4",
+            "Q4",
+            "Q4",
+        ]
+        for key in workers:
+            assert ("E1" in material_delivered(tx, CASE, key)) == (turns[key] == 4)
+        assert len(recover_cognition(tx, CASE).hypothesis_refs) == 3
+
+
+@pytest.mark.parametrize("mode", ["reopen", "failure", "cancel", "cancel_tail"])
+async def test_queued_intents_and_sibling_progress(tmp_path, monkeypatch, mode):
+    store = SQLiteDomainStore(tmp_path / "queue.db")
+    if mode == "reopen":
+        run = runtime.run_case
+        turn = loop._turn
+
+        async def interrupt(store, case, actor, row, *args, **kwargs):
+            if row["capability"] == HVA:
+                raise RuntimeError("pause before delivery")
+            return await turn(store, case, actor, row, *args, **kwargs)
+
+        async def restart(store, case, **kwargs):
+            with monkeypatch.context() as fault:
+                fault.setattr(loop, "_turn", interrupt)
+                with pytest.raises(RuntimeError, match="pause before delivery"):
+                    await run(store, case, **kwargs)
+            kwargs["recover"] = True
+            return await run(SQLiteDomainStore(store.path), case, **kwargs)
+
+        monkeypatch.setattr(runtime, "run_case", restart)
+    calls, notices = [], []
+
+    def respond(ctx):
+        if ctx["capability"] == HVA:
+            [rid] = ctx["inbound"]
+            calls.append(rid)
+            [msg] = [e["message"] for e in ctx["events"] if "message" in e]
+            assert msg["message_id"] == rid
+            assert msg["instruction"] == {"Q1": "First", "Q2": "Second", "Q3": "Sibling"}[rid]
+            if rid == "Q1" and mode == "failure":
+                return httpx.Response(503, json={"error": "offline"})
+            return [inconclusive(rid, "No capture."), WAIT]
+        notices.extend(ctx["events"])
+        if not ctx["projection"]["feedback"] and not notices:
+            return [hypotheses(2)]
+        feedback = ctx["projection"]["feedback"]
+        if feedback and feedback[0]["name"] == "record_hypotheses":
+            requests = [
+                request("H1", "First"),
+                request("H1", "Second"),
+                request("H1", "Second"),
+                request("H2", "Sibling"),
+            ]
+            if mode in {"cancel", "cancel_tail"}:
+                requests.append(
+                    ("cancel_request", {"request_id": "Q1" if mode == "cancel" else "Q2"})
+                )
+            return requests + [WAIT]
+        if ctx["outbound"]:
+            return [WAIT]
+        if feedback and feedback[0]["name"] == "save_diagnosis":
+            return [("finish_diagnosis", {"results": ["R1"]})]
+        return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "Insufficient evidence."})]
+
+    result, _ = await diagnose(store, monkeypatch, respond)
+    assert result.status == "ABSTAINED"
+    with store.transaction(write=False) as tx:
+        events = tx.diagnosis_events(CASE)
+        assert [e["reused"] for e in events if e.get("name") == "request"] == [
+            False,
+            False,
+            True,
+            False,
+        ]
+        assert not tx.relations(CASE) and len(tx.instances(CASE)) == 3
+        first = tx.message(CASE, "Q1")["receiver"]
+        assert first == tx.message(CASE, "Q2")["receiver"] != tx.message(CASE, "Q3")["receiver"]
+        assert (
+            calls
+            == {
+                "failure": ["Q1", "Q3"],
+                "cancel": ["Q2", "Q3"],
+                "cancel_tail": ["Q1", "Q3"],
+                "reopen": ["Q1", "Q3", "Q2"],
+            }[mode]
+        )
+        closed = [e for e in events if e["kind"] == "closed"]
+        assert sorted(e["request_id"] for e in closed) == ["Q1", "Q2", "Q3"]
+        assert len([e for e in notices if "system" in e]) == (2 if mode == "failure" else 0)
+        assert [rid for rid, _ in delivered_messages(tx, CASE, first)] == [
+            rid for rid in calls if rid != "Q3" and mode != "failure"
+        ]
+
+
+async def test_two_verified_results_with_shared_claim(tmp_path, monkeypatch):
+    """Exercise the result path beyond the unrelated multi-result prompt assertion."""
+    store = SQLiteDomainStore(tmp_path / "joint.db")
+    targets, authors = [], []
+
+    def respond(ctx):
+        feedback = ctx["projection"]["feedback"]
+        if ctx["capability"] == HVA:
+            [rid] = ctx["inbound"]
+            if rid == "Q1":
+                if not feedback:
+                    return [RECORD_SAMPLE]
+                if feedback[0]["name"] == "record_evidence":
+                    return [
+                        (
+                            "record_claims",
+                            {
+                                "claims": [
+                                    {"statement": "State closed.", "sources": ["E1"]},
+                                ]
+                            },
+                        )
+                    ]
+            authors.append(ctx["instance_handle"])
+            return [
+                (
+                    "report",
+                    {
+                        "request_id": rid,
+                        "coverage": "FULL_MECHANISM",
+                        "verdict": "SUPPORTED",
+                        "references": ["C1"],
+                        "reason": "Closure blocks this path.",
+                    },
+                ),
+                WAIT,
+            ]
+        if ctx["events"]:
+            [report] = [event["message"] for event in ctx["events"]]
+            name, args = proposal(report["hypothesis"], [report["message_id"]])
+            args["locations"][0]["object"] = "input" if report["request_id"] == "Q1" else "output"
+            return [(name, args)]
+        if not feedback:
+            append_observation(store)
+            return [hypotheses(2), RECORD_SAMPLE]
+        if feedback[0]["name"] == "record_hypotheses":
+            targets.extend(feedback[0]["result"]["hypotheses"])
+            return [request("H1", "Review input."), WAIT]
+        if feedback[0]["result"] == "R1":
+            return [request("H2", "Review output."), WAIT]
+        assert feedback[0]["result"] == "R2", feedback
+        return [("finish_diagnosis", {"results": ["R1", "R2"]})]
+
+    result, _ = await diagnose(store, monkeypatch, respond)
+    assert len(set(authors)) == 2
+    assert result.status == "COMPLETED"
+    assert [next(iter(row.mechanisms)) for row in result.diagnosis_result.results] == targets
+    with store.transaction(write=False) as tx:
+        assert result.diagnosis_result.source_bindings["E1"].citation_actors == (
+            tx.execution(CASE)[0],
+        )
+        assert [msg["sender"] for msg in formal_reports(tx, CASE)] == authors
+        assert "E1" not in material_delivered(tx, CASE, authors[1])
+
+
+async def test_first_assignment_rolls_back_and_recovers(tmp_path, monkeypatch):
+    from anthill.infrastructure.storage.sqlite_store import DomainTransaction
+
+    store = SQLiteDomainStore(tmp_path / "rollback.db")
+    run, enqueue = runtime.run_case, DomainTransaction.enqueue
+
+    def interrupt(tx, case, actor, sequence):
+        enqueue(tx, case, actor, sequence)
+        if tx.instances(case)[actor]["capability"] == HVA:
+            raise RuntimeError("interrupted enqueue")
+
+    async def restart(store, case, **kwargs):
+        with monkeypatch.context() as fault:
+            fault.setattr(DomainTransaction, "enqueue", interrupt)
+            with pytest.raises(RuntimeError, match="interrupted enqueue"):
+                await run(store, case, **kwargs)
+        with store.transaction(write=False) as tx:
+            assert len(tx.instances(case)) == 1 and not tx.relations(case)
+            assert tx.next_request_id(case) == "Q1"
+            assert not any(e["kind"] == "agent_created" for e in tx.diagnosis_events(case))
+        kwargs["recover"] = True
+        return await run(SQLiteDomainStore(store.path), case, **kwargs)
+
+    monkeypatch.setattr(runtime, "run_case", restart)
+
+    def respond(ctx):
+        if ctx["capability"] == HVA:
+            assert ctx["inbound"] == ["Q1"]
+            return [inconclusive("Q1", "No observation."), WAIT]
+        feedback = ctx["projection"]["feedback"]
+        if not feedback:
+            return [hypotheses(1)]
+        if feedback[0]["name"] == "record_hypotheses":
+            return [request("H1", "Investigate."), WAIT]
+        if ctx["events"]:
+            return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "No evidence."})]
+        return [("finish_diagnosis", {"results": ["R1"]})]
+
+    result, wires = await diagnose(store, monkeypatch, respond)
+    assert result.status == "ABSTAINED" and len(wires) == 5
+    with store.transaction(write=False) as tx:
+        assert len(tx.instances(CASE)) == 2 and not tx.relations(CASE)
+        assert len(list(formal_reports(tx, CASE))) == 1

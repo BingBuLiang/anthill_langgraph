@@ -87,6 +87,8 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
             events.append({"sequence": sequence, "system": event})
     known = delivered_requests(tx, case_id, actor)
     known.update(item["message"]["message_id"] for item in events if "message" in item)
+    if row["capability"] == VERIFIER:
+        known.intersection_update({tx.active_request(case_id, actor)})
     task = tx.get(case_id).task
     is_scoping = row["capability"] == SCOPING
     history = workspace.history(tx) if project else ()

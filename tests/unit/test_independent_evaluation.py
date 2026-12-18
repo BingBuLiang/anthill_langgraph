@@ -38,7 +38,8 @@ EPOCH = "config:fixture"
 def add_agents(tx, case):
     tx.add_task(case, "T0", ())
     for role, expected in (("diagnosis.general", ROOT), ("diagnosis.verifier", HVA)):
-        assert tx.add_instance(case, role, task_id="T0", fingerprint="fixture") == expected
+        assert tx.add_instance(case, role, task_id="T0", fingerprint="fixture",
+                               hypothesis_id="hyp:one" if expected == HVA else None) == expected
 
 
 def submit_hypothesis(tx, reference, version, text, rationale="The record explains the symptom."):
@@ -473,37 +474,12 @@ def test_t40_multiple_mechanisms_require_independent_support_per_exact_version(a
         first = assess(tx, evidence)
         submit_hypothesis(tx, "hyp:two", 1, "A second mechanism.")
         second_target = "hyp:two@1"
-        second_request = "r:second"
-        tx.record(
-            CASE, kind="material_delivered", actor=ROOT, turn="root-turn", refs=[second_target]
-        )
-        tx.add_message(
-            CASE, second_request, "REQUEST", ROOT, HVA, {"hypothesis": second_target, "targets": []}
-        )
-        tx.open_request(CASE, second_request, ROOT, HVA)
-        tx.record(
-            CASE,
-            kind="action",
-            actor=ROOT,
-            name="request",
-            outcome="ACCEPTED",
-            turn="original-root-turn",
-            ordinal=1,
-            request_id=second_request,
-        )
-        seq = tx.record(CASE, kind="sent", message_id=second_request)
-        tx.enqueue(CASE, HVA, seq)
-        tx.confirm(CASE, HVA, "hva-turn", [seq])
-        tx.record(
-            CASE,
-            kind="delivery",
-            actor=HVA,
-            turn="hva-turn",
-            confirmed=[seq],
-            references={str(seq): [second_target]},
-        )
+        tx.record(CASE, kind="material_delivered", actor=ROOT, turn="root-turn", refs=[second_target])
+        second_request = open_parallel_request(tx, target=second_target, delivered=True)
+        tx.claim_turn(CASE, ROOT, "root-next")
         second = assess(
-            tx, evidence, target=second_target, coverage=coverage, request=second_request
+            tx, evidence, actor=tx.message(CASE, second_request)["receiver"],
+            target=second_target, coverage=coverage, request=second_request
         )
         if coverage == "PARTIAL":
             with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_REPORT_REQUIRED"):
@@ -977,7 +953,8 @@ def test_explicit_request_binds_only_its_delivered_target(authority):
         submit_hypothesis(tx, "hyp:two", 1, "Another investigation.")
         second = open_parallel_request(tx, target="hyp:two@1", delivered=True)
         first_ref = assess(tx, evidence)
-        second_ref = assess(tx, evidence, target="hyp:two@1", request=second)
+        second_ref = assess(tx, evidence, actor=tx.message(CASE, second)["receiver"],
+                            target="hyp:two@1", request=second)
         assessments = {m["message_id"]: m["request_id"] for m in formal_reports(tx, CASE)}
         assert assessments == {first_ref: REQUEST, second_ref: second}
 
@@ -1073,11 +1050,15 @@ def test_ordinary_report_cannot_adopt_another_request_report(authority):
         assert tx.changes == before and set(tx.relations(CASE)) == {ordinary}
 
 
-def open_parallel_request(tx, *, target, delivered, visible=True, delivered_by=HVA):
+def open_parallel_request(tx, *, target, delivered, visible=True, delivered_by=None):
+    worker = HVA
+    if target.startswith("hyp:") and target != TARGET:
+        worker = tx.add_instance(CASE, "diagnosis.verifier", task_id="T0", fingerprint="fixture",
+                                 hypothesis_id=target.partition("@")[0])
     request_id = "r:parallel"
-    tx.add_message(CASE, request_id, "REQUEST", ROOT, HVA,
+    tx.add_message(CASE, request_id, "REQUEST", ROOT, worker,
                    {"hypothesis": target if target.startswith("hyp:") else None, "targets": []})
-    tx.open_request(CASE, request_id, ROOT, HVA)
+    tx.open_request(CASE, request_id, ROOT, worker)
     tx.record(
         CASE,
         kind="action",
@@ -1089,20 +1070,23 @@ def open_parallel_request(tx, *, target, delivered, visible=True, delivered_by=H
         request_id=request_id,
     )
     sequence = tx.record(CASE, kind="sent", message_id=request_id)
-    tx.enqueue(CASE, HVA, sequence)
+    tx.enqueue(CASE, worker, sequence)
     if delivered:
         tx.end_turn(CASE, "root-turn")
-        tx.claim_turn(CASE, HVA, "hva-parallel")
-        tx.confirm(CASE, HVA, "hva-parallel", [sequence])
+        tx.claim_turn(CASE, worker, "hva-parallel")
+        tx.confirm(CASE, worker, "hva-parallel", [sequence])
         tx.record(
             CASE,
             kind="delivery",
-            actor=delivered_by,
+            actor=delivered_by or worker,
             turn="hva-parallel",
             confirmed=[sequence],
             references={str(sequence): [target] if visible else []},
         )
-        tx.record(CASE, kind="no_action", actor=HVA, turn="hva-parallel")
+        if worker != HVA:
+            tx.record(CASE, kind="material_delivered", actor=worker, turn="hva-parallel",
+                      refs=["claim:sourceE1@1", FACT], raw_spans=[FACT])
+        tx.record(CASE, kind="no_action", actor=worker, turn="hva-parallel")
         tx.end_turn(CASE, "hva-parallel")
     return request_id
 
@@ -1130,9 +1114,10 @@ def test_authorized_request_preview_cannot_substitute_for_delivery(authority, st
         submit_hypothesis(tx, "hyp:preview", 1, "A separate investigation.")
         pin = "hyp:preview@1"
         open_parallel_request(tx, target=pin, delivered=status != "pending", visible=status != "withheld")
-        assert hooks["resolve"](tx, CASE, HVA, pin) == (None if status == "withheld" else pin)
-        assert hooks["authorize"](tx, CASE, HVA, "disclose", (ROOT, pin)) is (status == "confirmed")
-        delivered_pins = material_delivered(tx, CASE, HVA)
+        worker = tx.message(CASE, "r:parallel")["receiver"]
+        assert hooks["resolve"](tx, CASE, worker, pin) == (None if status == "withheld" else pin)
+        assert hooks["authorize"](tx, CASE, worker, "disclose", (ROOT, pin)) is (status == "confirmed")
+        delivered_pins = material_delivered(tx, CASE, worker)
         assert (pin in delivered_pins) is (status == "confirmed")
 
 

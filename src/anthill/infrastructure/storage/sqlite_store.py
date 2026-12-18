@@ -548,12 +548,20 @@ class DomainTransaction:
 
     def relations(self, case_id: str) -> dict[str, tuple[str, str]]:
         return {r["request_id"]: (r["caller"], r["callee"]) for r in self._db.execute(
-            "SELECT request_id, caller, callee FROM open_requests WHERE case_id=? ORDER BY rowid",
+            "SELECT request_id, caller, callee FROM open_requests WHERE case_id=? ORDER BY position",
             (case_id,),
         )}
 
+    def active_request(self, case_id: str, actor: str) -> str | None:
+        """The oldest open inbound request is the verifier's sole assignment."""
+        row = self._db.execute(
+            "SELECT request_id FROM open_requests WHERE case_id=? AND callee=? ORDER BY position LIMIT 1",
+            (case_id, actor),
+        ).fetchone()
+        return row["request_id"] if row else None
+
     def open_request(self, case_id: str, request_id: str, caller: str, callee: str) -> None:
-        self._db.execute("INSERT INTO open_requests VALUES (?,?,?,?)",
+        self._db.execute("INSERT INTO open_requests(case_id, request_id, caller, callee) VALUES (?,?,?,?)",
                          (case_id, request_id, caller, callee))
 
     def close_request(self, case_id: str, request_id: str, callee: str) -> None:
@@ -625,13 +633,18 @@ class DomainTransaction:
         return self.invocation(case_id, turn)["basis"]
 
     def pending(self, case_id: str, actor: str) -> list[tuple[int, dict]]:
+        # Keep queued and cancelled REQUEST bodies out of every authorization path.
+        active = self.active_request(case_id, actor)
         return [(r["sequence"], loads(r["payload"])) for r in self._db.execute(
             """SELECT i.sequence,e.payload FROM inbox i JOIN diagnosis_events e
-               USING(case_id,sequence) WHERE i.case_id=? AND i.recipient=?
-               AND i.confirmed IS NULL
+               USING(case_id,sequence) JOIN instances a ON a.case_id=i.case_id AND a.agent_id=i.recipient
+               LEFT JOIN messages m ON m.case_id=i.case_id
+                    AND m.message_id=json_extract(e.payload,'$.message_id')
+               WHERE i.case_id=? AND i.recipient=? AND i.confirmed IS NULL
+               AND (a.hypothesis_id IS NULL OR m.primitive IS NOT 'REQUEST' OR m.message_id=?)
                ORDER BY (json_extract(e.payload,'$.kind')='retry'
                          AND json_extract(e.payload,'$.reason_code')='OUTPUT_TRUNCATED') DESC,
-                        i.sequence""", (case_id, actor),
+                        i.sequence""", (case_id, actor, active),
         )]
 
     def confirmed(self, case_id: str, actor: str) -> list[tuple[int, dict]]:

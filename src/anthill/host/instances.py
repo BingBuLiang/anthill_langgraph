@@ -76,6 +76,7 @@ def create_agent(tx, case_id, blueprint, *, task_id=None, hypothesis_id=None):
             actor=agent_id,
             role=blueprint.definition_id,
             task_id=task_id,
+            hypothesis_id=hypothesis_id,
             fingerprint=blueprint.configuration_fingerprint,
         )
     return Agent(blueprint, Workspace(case_id, agent_id), task_id, hypothesis_id)

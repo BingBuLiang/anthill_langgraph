@@ -193,6 +193,8 @@ def send(
     rows = tx.instances(case_id)
     role = rows[actor]["capability"]
     task_id = rows[actor]["task_id"]
+    binding = None
+    payload = None
     rid = args.get("request_id")
     if rid:
         if rid not in relations:
@@ -215,9 +217,18 @@ def send(
             raise ValueError("POLICY_DENIED")
         if role == SCOPING and recipient == GENERAL:
             task_id = ROOT_TASK
+        if name == "request":
+            payload = _request(tx, case_id, actor, recipient, args, resolve)
+            if recipient == VERIFIER:
+                binding = payload["hypothesis"].rpartition("@")[0]
         # Role addressing must never pick an arbitrary same-role instance.
         matches = [key for key, item in rows.items() if item["capability"] == recipient
-                   and (recipient == SCOPING or item["task_id"] == task_id)]
+                   and (recipient == SCOPING or item["task_id"] == task_id)
+                   and (binding is None or item["hypothesis_id"] == binding)]
+        if role == VERIFIER and recipient == GENERAL and name == "inform":
+            current = tx.active_request(case_id, actor)
+            if current:
+                matches = [key for key in matches if key == relations[current][0]]
         if len(matches) > 1:
             raise ValueError("TARGET_UNAVAILABLE")
         target = next(iter(matches), None)
@@ -241,11 +252,9 @@ def send(
 
     scoping_handoff = role == SCOPING and name == "handoff"
     excluded = []
-    if name == "request":
-        payload = _request(tx, case_id, actor, recipient, args, resolve)
-    elif name == "report":
+    if name == "report":
         payload = _report(tx, case_id, actor, rid, args, resolve, validate_report)
-    else:
+    elif payload is None:
         refs = args.get("references", ())
         if name == "handoff" and not refs and not forced:
             raise ContractViolation("HANDOFF_REFERENCES_REQUIRED")
@@ -283,7 +292,9 @@ def send(
             tx.add_task(case_id, task_id, ())
         if recipient == SCOPING:
             task_id = None
-        target = create_agent(tx, case_id, roles.get(recipient), task_id=task_id).agent_id
+        target = create_agent(
+            tx, case_id, roles.get(recipient), task_id=task_id, hypothesis_id=binding,
+        ).agent_id
     if not authorize(tx, case_id, target, "receive", actor):
         raise ValueError("POLICY_DENIED")
     if name == "request" and (prior := _reuse(tx, case_id, actor, target, payload, relations)):

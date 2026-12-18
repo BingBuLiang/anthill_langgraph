@@ -57,7 +57,8 @@ def associate_read(tx, case_id, actor, proposal, capability, binding):
         if ref in pins:
             return ref
         matches = [pin for pin in pins if canonical_ref(pin) == ref]
-        if len(matches) != 1:
+        # A bare identity cannot choose between an older assignment and a newer graph head.
+        if len(matches) != 1 or matches[0] != f"{ref}@{state.hypothesis(ref).version}":
             raise ContractViolation("READ_HYPOTHESIS_VERSION_UNAVAILABLE")
         return matches[0]
 

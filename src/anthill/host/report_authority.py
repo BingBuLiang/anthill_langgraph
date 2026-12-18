@@ -79,6 +79,7 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
         not role or role["capability"] != VERIFIER or role["status"] != "RUNNING"
         or tx.relations(case_id).get(request_id) != (original["sender"], actor)
         or original["receiver"] != actor
+        or tx.active_request(case_id, actor) != request_id
         or tx.instances(case_id)[original["sender"]]["task_id"] != role["task_id"]
         or tx.get(case_id).status != CaseStatus.RUNNING
     ):

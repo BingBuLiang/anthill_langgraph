@@ -243,7 +243,7 @@ async def test_separate_requests_invalid_reports_and_inform(tmp_path, monkeypatc
             return [WAIT]
         assert actor == HVA
         if n == 1:
-            assert ctx["inbound"] == ["Q1", "Q2"]
+            assert ctx["inbound"] == ["Q1"]
             prompt = next(m["content"] for m in submitted[-1]["messages"] if m["role"] == "system")
             assert "独立视角" in prompt and "遗漏" in prompt
             assert "局部横向调查" in prompt
@@ -254,15 +254,15 @@ async def test_separate_requests_invalid_reports_and_inform(tmp_path, monkeypatc
                 ("report", {k: v for k, v in reply.items() if k != missing})
                 for missing in ("coverage", "verdict", "reason")
             ] + [("inform", {"receiver": GDA, "note": note})]
-        if n == 2:
-            assert ctx["inbound"] == ["Q1", "Q2"]
+        if n == 3:
+            assert ctx["inbound"] == ["Q1"]
             assert [row["reason_code"] for row in ctx["projection"]["feedback"][:3]] == [
                 "COVERAGE_REQUIRED",
                 "VERDICT_REQUIRED",
                 "REASON_REQUIRED",
             ]
             return [inconclusive("Q1", "No applicable observation.")]
-        assert n == 3 and ctx["inbound"] == ["Q2"]
+        assert n == 2 and ctx["inbound"] == ["Q2"]
         return [inconclusive("Q2", "No applicable observation."), WAIT]
 
     _, wires = await diagnose(store, monkeypatch, respond, submitted=submitted)
@@ -275,7 +275,8 @@ async def test_separate_requests_invalid_reports_and_inform(tmp_path, monkeypatc
     )
     with store.transaction(write=False) as tx:
         reports = list(formal_reports(tx, CASE))
-        assert [r["request_id"] for r in reports] == ["Q1", "Q2"]
+        assert [r["request_id"] for r in reports] == ["Q2", "Q1"]
+        assert len({r["sender"] for r in reports}) == 2
         assert len({r["hypothesis"] for r in reports}) == 2
         assert not tx.relations(CASE)
 
@@ -348,10 +349,17 @@ async def test_open_verifications_keep_exact_versions_across_revisions(tmp_path,
             if n == 5:
                 messages = [e["message"] for e in ctx["events"]]
                 assert [(m["request_id"], m["hypothesis"], m["verdict"]) for m in messages] == [
-                    ("Q2", versions[1], "UNDETERMINED"), ("Q1", versions[0], "SUPPORTED"),
+                    ("Q1", versions[0], "SUPPORTED"),
                 ]
-                return [("inspect_evidence", {"ref": "E1"})]
+                assert ctx["outbound"] == ["Q2"]
+                return [WAIT]
             if n == 6:
+                [report] = [e["message"] for e in ctx["events"]]
+                assert (report["request_id"], report["hypothesis"], report["verdict"]) == (
+                    "Q2", versions[1], "UNDETERMINED",
+                )
+                return [("inspect_evidence", {"ref": "E1"})]
+            if n == 7:
                 [candidate] = view["diagnostic_hypotheses"]
                 assert candidate["version_ref"] == versions[1]
                 assert [r["verdict"] for r in candidate["reports"]] == ["UNDETERMINED"]
@@ -364,7 +372,7 @@ async def test_open_verifications_keep_exact_versions_across_revisions(tmp_path,
             assert ctx["events"][0]["message"]["hypothesis"] == versions[0]
             return [WAIT]
         if n == 2:
-            assert set(ctx["inbound"]) == {"Q1", "Q2"}
+            assert ctx["inbound"] == ["Q1"] and not ctx["events"]
             nodes = {r["version_ref"]: r["mechanism"] for r in view["cognition"]["nodes"]}
             assert nodes == dict(zip(versions, ["Original cause.", "Second cause."], strict=True))
             _, invalid = inconclusive("Q1", "Wrong version.")
@@ -381,6 +389,11 @@ async def test_open_verifications_keep_exact_versions_across_revisions(tmp_path,
                 "statement": "The interface is down.", "sources": ["E1"],
                 "supports": [{"target": versions[0], "reason": "The original path is blocked."}],
             }]})]
+        if n == 6:
+            assert ctx["inbound"] == ["Q2"]
+            assert ctx["events"][0]["message"]["hypothesis"] == versions[1]
+            assert feedback[0]["reason_code"] == "REQUEST_NOT_DELIVERED"
+            return [inconclusive("Q2", "Insufficient evidence."), WAIT]
         assert feedback[0]["outcome"] == "EXECUTED"
         return [inconclusive("Q2", "Insufficient evidence."), ("report", {
             "request_id": "Q1", "coverage": "FULL_MECHANISM", "verdict": "SUPPORTED",

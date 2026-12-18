@@ -293,6 +293,7 @@ def formal_request(tx, case_id, inbound):
         or not hypothesis
         or parties[message["sender"]]["capability"] != GENERAL
         or parties[message["receiver"]]["capability"] != VERIFIER
+        or parties[message["receiver"]]["hypothesis_id"] != hypothesis.rpartition("@")[0]
         or parties[message["receiver"]]["task_id"] != parties[message["sender"]]["task_id"]
     ):
         return None
@@ -312,10 +313,10 @@ def assigned_hypotheses(tx, case_id, actor):
     """Only confirmed open assignments authorize verifier read associations."""
     if tx.instances(case_id)[actor]["capability"] != VERIFIER:
         return set()
-    open_requests = tx.relations(case_id)
+    active = tx.active_request(case_id, actor)
     return {
         pin for rid, shown in delivered_messages(tx, case_id, actor)
-        if rid in open_requests and open_requests[rid][1] == actor
+        if rid == active
         and (pin := formal_request(tx, case_id, rid)) in shown
     }
 

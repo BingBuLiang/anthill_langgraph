@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 31
+SCHEMA_VERSION = 32
 """Pre-cutover stores require their original Anthill version."""
 
 SCHEMA = """
@@ -31,6 +31,7 @@ SCHEMA = """
         fingerprint TEXT NOT NULL,
         PRIMARY KEY(case_id, agent_id),
         FOREIGN KEY(case_id, task_id) REFERENCES diagnostic_tasks(case_id, task_id),
+        CHECK(capability != 'diagnosis.verifier' OR hypothesis_id IS NOT NULL),
         CHECK(capability NOT IN ('diagnosis.general','diagnosis.verifier') OR task_id IS NOT NULL),
         CHECK((status = 'RUNNING') = (ready IS NOT NULL))
     );
@@ -53,11 +54,12 @@ SCHEMA = """
         UNIQUE(case_id, request_id)
     );
     CREATE TABLE open_requests (
+        position INTEGER PRIMARY KEY,
         case_id TEXT NOT NULL,
         request_id TEXT NOT NULL,
         caller TEXT NOT NULL,
         callee TEXT NOT NULL,
-        PRIMARY KEY(case_id, request_id),
+        UNIQUE(case_id, request_id),
         FOREIGN KEY(case_id,request_id) REFERENCES messages(case_id,message_id),
         FOREIGN KEY(case_id,caller) REFERENCES instances(case_id,agent_id),
         FOREIGN KEY(case_id,callee) REFERENCES instances(case_id,agent_id),

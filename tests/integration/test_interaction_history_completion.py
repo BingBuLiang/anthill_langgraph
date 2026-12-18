@@ -41,7 +41,7 @@ def suspended_verifier(store):
     with store.transaction() as tx:
         owner, _ = tx.execution(CASE)
         task_id = tx.instances(CASE)[owner]["task_id"]
-        verifier = create_agent(tx, CASE, AgentRoleRegistry.from_package().get(HVA), task_id=task_id)
+        verifier = create_agent(tx, CASE, AgentRoleRegistry.from_package().get(HVA), task_id=task_id, hypothesis_id="hyp:fixture")
         assert tx.change_status(CASE, verifier.agent_id, "RUNNING", "SUSPENDED")
         return verifier.agent_id
 
@@ -87,9 +87,9 @@ async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monke
             return [("handoff", {"receiver": GDA, "references": []})]
         if actor == HVA:
             if n == 1:
-                assert [m.get("instruction", m.get("note")) for m in new] == ["Check A", "Note B", "Check C"]
+                assert [m.get("instruction", m.get("note")) for m in new] == ["Check A", "Note B"]
                 assert all(m["sender"] == ctx["owner"] for m in new)
-                ids["first"], ids["note"], ids["last"] = [m["message_id"] for m in new]
+                ids["first"], ids["note"] = [m["message_id"] for m in new]
                 return [recall(ids["first"]), recall(ids["handoff"])]
             if n == 2:
                 success, denied = feedback
@@ -97,6 +97,13 @@ async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monke
                 assert denied["reason_code"] == "RECALL_UNAVAILABLE"
                 assert "Start with the two observations." not in str(wires[-1])
                 return [recall(success["turn"], "interaction")]
+            if n == 4:
+                [last] = new
+                assert last["instruction"] == "Check C" and last["sender"] == ctx["owner"]
+                ids["last"] = last["message_id"]
+                assert ctx["inbound"] == [ids["last"]]
+                return [inconclusive(ids["last"], "Reviewed 1. Limits remain."), WAIT]
+            assert ctx["inbound"] == [ids["first"]]
             assert feedback[0]["result"]["interactions"][0]["message_id"] == ids["first"]
             return [inconclusive(ref, f"Reviewed {i}. Limits remain.")
                     for i, ref in enumerate(ctx["inbound"])] + [WAIT]
@@ -110,15 +117,19 @@ async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monke
         if n == 3:
             return [(name, {"receiver": HVA, **({"note": content} if name == "inform" else {"hypothesis": "H1", "instruction": content})}) for name, content in
                     (("request", "Check A"), ("inform", "Note B"), ("request", "Check C"))] + [WAIT]
-        assert not ctx["outbound"]
         if n == 4:
-            assert [m["request_id"] for m in new] == [ids["first"], ids["last"]]
-            return [recall(ids["note"]), recall(new[0]["message_id"])]
+            assert [m["request_id"] for m in new] == [ids["first"]]
+            assert len(ctx["outbound"]) == 1
+            return [WAIT]
+        assert not ctx["outbound"]
         if n == 5:
+            assert [m["request_id"] for m in new] == [ids["last"]]
+            return [recall(ids["note"]), recall(new[0]["message_id"])]
+        if n == 6:
             assert [m["primitive"] for m in prior] == ["HANDOFF", "REPORT", "REPORT"]
             assert feedback[0]["result"]["messages"] == received[HVA][1:2]
             assert feedback[1]["result"]["in_historical_events"]
-            assert prior[1]["message_id"] == feedback[1]["result"]["target"]["ref"]
+            assert prior[2]["message_id"] == feedback[1]["result"]["target"]["ref"]
             assert "Limits remain." in prior[1]["reason"]
         return [WAIT]
 
@@ -128,7 +139,7 @@ async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monke
 
     await diagnose(store, monkeypatch, respond, submitted=wires, root=SCOPING,
                    wire_reply=truncate)
-    assert turns[GDA] >= 4 and turns[HVA] == 3
+    assert turns[GDA] >= 6 and turns[HVA] == 4
     with store.transaction(write=False) as tx:
         assert not tx.relations(CASE)
         for actor, row in tx.instances(CASE).items():

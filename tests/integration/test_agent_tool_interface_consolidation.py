@@ -159,12 +159,15 @@ async def test_hva_read_association_never_decides_truth_and_only_the_caller_canc
                 graph = ctx["projection"]["cognition"]
                 assert {node["version_ref"] for node in graph["nodes"]} == set(targets)
                 requests.extend(ctx["inbound"])
-                assert len(requests) == (2 if mode == "two_requests" else 1)
+                assert requests == ["Q1"]
                 assert "cancel_request" not in menu
                 return [
                     ("cancel_request", {"request_id": requests[0], "reason": reason}),
                     ("read_cli", CLI), WAIT,
                 ]
+            if multiple and n == 2:
+                assert ctx["inbound"] == ["Q2"]
+                requests.extend(ctx["inbound"])
             return [WAIT]
         assert role == GDA
         if n == 1:
@@ -195,7 +198,11 @@ async def test_hva_read_association_never_decides_truth_and_only_the_caller_canc
         [obs] = tx.observations(CASE)
         matches = [e for e in events if e["kind"] == "read_attribution" and tx.instances(CASE)[e["actor"]]["capability"] == HVA]
         if multiple:
-            assert not any(e["hypothesis_refs"] for e in matches)
+            assert requests == ["Q1", "Q2"]
+            [binding] = matches
+            assert binding["hypothesis_refs"] == targets[:1]
+            assert binding["actor"] == tx.message(CASE, "Q1")["receiver"]
+            assert binding["actor"] != tx.message(CASE, "Q2")["receiver"]
         else:
             [binding] = matches
             assert binding["hypothesis_refs"] == targets
