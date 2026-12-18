@@ -15,7 +15,7 @@ from anthill.host.policy import authorized_stdout
 from anthill.host.report_authority import current_reports
 from anthill.host.results import valid_saved_results
 from anthill.reasoning.graph import EpistemicState
-from anthill.reasoning.records import BoundRef
+from anthill.reasoning.records import BoundRef, Hypothesis
 from anthill.topology.pool import TopologyPool
 from anthill.topology.versions import topology_id, topology_ref, topology_version
 
@@ -41,6 +41,7 @@ def project_knowledge(
     evaluations: Mapping[tuple[str, str], dict] | None = None,
     results: Mapping[str, TerminalAction] | None = None,
     targets: Iterable[str] = (),
+    assigned: Mapping[str, Hypothesis] | None = None,
     incoming=None,
 ) -> dict:
     """Project the authorized current Case graph independently of request focus.
@@ -68,6 +69,9 @@ def project_knowledge(
         h = state.hypothesis(ref)
         if h is not None:
             objects[f"{ref}@{h.version}"] = h
+    # Only open verification assignments add historical nodes to the current graph.
+    if verification and assigned:
+        objects.update(assigned)
     visible = {pin for pin in objects if can_view(pin)}
     if verification and not visible.issuperset(targets):
         raise ContractViolation("REQUEST_TARGET_UNAVAILABLE")

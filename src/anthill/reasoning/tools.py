@@ -82,12 +82,6 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
     events = tx.diagnosis_events(case_id)
     state = EpistemicState.from_events(case_id, events)
     delivered = material_delivered(tx, case_id, actor)
-    targets = {
-        root: int(version)
-        for pin in assigned_hypotheses(tx, case_id, actor)
-        for root, _, version in (pin.rpartition("@"),)
-        if root.startswith("hyp:") and version.isdecimal()
-    }
     versions = {}
     for pin in delivered:
         ref, sep, version = pin.rpartition("@")
@@ -152,7 +146,7 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
             state, data, producer=producer, tool_call=call,
             allowed_targets=task.allowed_fault_targets, resolve_material=bound,
             bind_version=bind_version, citation_receipts=receipts,
-            assigned_hypotheses=targets if capability == "diagnosis.verifier" else None,
+            assigned_hypotheses=assigned_hypotheses(tx, case_id, actor),
             inline_claim_sources=inline_sources(proposal),
         )
     except ReferenceIssue as error:

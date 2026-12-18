@@ -71,6 +71,14 @@ class EpistemicState:
         row = self._history.get(BoundRef(ref=ref, version=version))
         return row if isinstance(row, Hypothesis) else None
 
+    def pinned_hypothesis(self, pin):
+        ref, _, version = pin.rpartition("@")
+        if ref not in self._hypotheses or not version.isascii() or not version.isdecimal():
+            return None
+        if version.startswith("0") or len(version) > len(str(self._hypotheses[ref].version)):
+            return None
+        return self.hypothesis_at(ref, int(version))
+
     @property
     def relations(self):
         return tuple(self._edges.values())
@@ -144,7 +152,11 @@ class EpistemicState:
         edges = {}
         for edge in commit.relations:
             src = edge.source
-            if edge.producer != actor or not node(edge.target):
+            # Replay verifier edges against the assigned snapshot, even after GDA revision.
+            target = node(edge.target)
+            if not target and actor.role == "diagnosis.verifier":
+                target = self.hypothesis_at(edge.target.ref, edge.target.version)
+            if edge.producer != actor or not target:
                 raise ContractViolation("INVALID_RELATION_TARGET_OR_PRODUCER")
             if not isinstance(node(src), Claim):
                 if (

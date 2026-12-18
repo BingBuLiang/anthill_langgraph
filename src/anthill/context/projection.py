@@ -361,6 +361,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         else:
             focus.update(message.get("references", ()))
     handoff = any(event.get("message", {}).get("primitive") == "HANDOFF" for event in events)
+    assigned = {pin: row for pin in targets if (row := state.pinned_hypothesis(pin))}
     if verification:
         targets.update(p for p in focus if p.startswith(("hyp:", "claim:")))
     topology_pins = {f"{key}@{topology_version(row)}": row for key, row in structure.items()}
@@ -399,17 +400,17 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         except (DomainError, KeyError):
             return None
 
-    # A stale assignment stays unavailable even when the current node is shared.
-    current = set()
-    for pin in targets:
+    # Open requests retain their exact mechanism alongside the shared current graph.
+    available = set(assigned)
+    for pin in targets - available:
         key = pin.rpartition("@")[0]
         row = state.hypothesis(key) or state.claims.get(key)
         if row and pin == f"{key}@{row.version}":
-            current.add(pin)
+            available.add(pin)
     incoming = incoming_relations(state) if role != SCOPING else {}
     dependencies = set()
     for event in events:
-        pins = _message_evidence(event.get("message", {}), topology_pins, state, current, incoming)
+        pins = _message_evidence(event.get("message", {}), topology_pins, state, available, incoming)
         if pins:
             by_message[event["sequence"]].update(pins)
             dependencies.update(pins)
@@ -432,7 +433,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                 excluded.add(pin)
     source_refs.update(locators)
     view = project_knowledge(
-        role, topology=selection, state=state, can_view=can_view, targets=current,
+        role, topology=selection, state=state, can_view=can_view, targets=available, assigned=assigned,
         evidence_index=evidence_index, incoming=incoming,
     )
     output.update(view)
@@ -450,8 +451,8 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         revision["handoff_pins"] = sorted(
             pin for pin in topology_pins if pin.rpartition("@")[0] in visible
         )
-    if targets - current:
-        output["unavailable_targets"] = sorted(targets - current)
+    if targets - available:
+        output["unavailable_targets"] = sorted(targets - available)
     graph = output.get("cognition", {})
     aliases = {ref: name for name, ref in state.communication_ids().items()}
     for node in graph.get("nodes", ()):

@@ -1,4 +1,4 @@
-"""Bind CLI reads to delivered, current hypotheses without asserting support."""
+"""Bind CLI reads to delivered current or assigned versions without asserting support."""
 
 from collections.abc import Callable, Collection
 
@@ -35,6 +35,7 @@ def bind_read_hypotheses(
                     "DIAGNOSIS_READ_UNKNOWN", "HYPOTHESIS", field, "",
                     guidance="This read has no authority to associate a versioned hypothesis.",
                 )
+        if bind_version is not None:
             identity = bind_version(ref, field)
         accepted.append(identity)
     return tuple(dict.fromkeys(accepted))
@@ -43,33 +44,37 @@ def bind_read_hypotheses(
 def associate_read(tx, case_id, actor, proposal, capability, binding):
     state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
     delivered = material_delivered(tx, case_id, actor)
-    assigned = assigned_hypotheses(tx, case_id, actor)
-    hypotheses = {
-        ref: f"{ref}@{hyp.version}" for ref in state.hypothesis_refs
-        if (hyp := state.hypothesis(ref)) is not None
-    }
-    current_refs = {key: pin for key, pin in hypotheses.items()
-                    if pin in delivered and (actor != VERIFIER or pin in assigned)}
+    if actor == VERIFIER:
+        pins = {pin for pin in assigned_hypotheses(tx, case_id, actor)
+                if pin in delivered and state.pinned_hypothesis(pin)}
+    else:
+        pins = {f"{ref}@{state.hypothesis(ref).version}" for ref in state.hypothesis_refs} & delivered
+    authorized = {canonical_ref(pin) for pin in pins}
 
     def bind(ref, _field):
-        if ref not in current_refs.values():
+        if ref in pins:
+            return ref
+        matches = [pin for pin in pins if canonical_ref(pin) == ref]
+        if len(matches) != 1:
             raise ContractViolation("READ_HYPOTHESIS_VERSION_UNAVAILABLE")
-        return ref
+        return matches[0]
 
-    bound = bind_read_hypotheses(proposal.hypothesis_refs, current_refs, bind)
-    bound = tuple(current_refs.get(ref, ref) for ref in bound)
+    bound = bind_read_hypotheses(proposal.hypothesis_refs, authorized, bind)
     if capability == VERIFIER and not bound and binding:
         hypothesis = tx.message(case_id, binding).get("hypothesis")
-        if hypothesis in current_refs.values():
+        if hypothesis in pins:
             bound = (hypothesis,)
 
     def attribute(fresh, observation_id):
-        latest = EpistemicState.from_events(case_id, fresh.diagnosis_events(case_id))
-        current = all(
-            (hyp := latest.hypothesis(ref.partition("@")[0])) is not None
-            and hyp.version == int(ref.rpartition("@")[2])
-            for ref in bound
-        )
+        if actor == VERIFIER:
+            current = assigned_hypotheses(fresh, case_id, actor).issuperset(bound)
+        else:
+            latest = EpistemicState.from_events(case_id, fresh.diagnosis_events(case_id))
+            current = all(
+                (hyp := latest.hypothesis(ref.partition("@")[0])) is not None
+                and hyp.version == int(ref.rpartition("@")[2])
+                for ref in bound
+            )
         if bound:
             fresh.record(case_id, kind="read_attribution", actor=actor,
                          observation_id=observation_id,

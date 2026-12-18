@@ -160,11 +160,11 @@ def stage_cognition(
         if isinstance(obj, Hypothesis):
             if source:
                 raise ReferenceIssue("COGNITION_SOURCE", "WRONG_TYPE", field, raw)
-            if (
-                producer.role == "diagnosis.verifier"
-                and (assigned_hypotheses or {}).get(ref) != obj.version
-            ):
-                raise ReferenceIssue("HYPOTHESIS", "OUTSIDE_SCOPE", field, raw)
+            if producer.role == "diagnosis.verifier":
+                target = raw if "@" in raw else f"{ref}@{obj.version}"
+                obj = state.pinned_hypothesis(target)
+                if not obj or target not in (assigned_hypotheses or ()):
+                    raise ReferenceIssue("HYPOTHESIS", "OUTSIDE_SCOPE", field, raw)
         if raw not in aliases:
             bind_version(
                 raw, field, obj.version, "CLAIM" if isinstance(obj, Claim) else "HYPOTHESIS"

@@ -1004,7 +1004,33 @@ def test_identical_requests_never_guess_the_report_target(authority, other):
         assert set(tx.relations(CASE)) == (set() if other == "delivered" else {second})
 
 
-@pytest.mark.parametrize("issue", ["closed", "different_case", "wrong_role", "inactive", "superseded"])
+def test_open_request_accepts_only_its_original_version_after_revision(authority):
+    store, evidence = authority
+    with store.transaction() as tx:
+        submit_hypothesis(tx, "hyp:one", 2, "A new explanation replaces the original.")
+        tx.record(CASE, kind="material_delivered", actor=ROOT, turn="root-turn", refs=["hyp:one@2"])
+        ref = assess(tx, evidence)
+        assert tx.message(CASE, ref)["hypothesis"] == TARGET
+        assert REQUEST not in tx.relations(CASE)
+        with pytest.raises(ContractViolation, match="RCA_REPORT_TARGET_MISMATCH"):
+            finish(tx, [ref], target="hyp:one@2")
+        implicit = single_proposal("hyp:one@2", [])
+        del implicit["reports"]
+        with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_REPORT_REQUIRED"):
+            propose_result(tx, CASE, ROOT, implicit)
+
+
+def test_finish_rechecks_saved_version_after_revision(authority):
+    store, evidence = authority
+    with store.transaction() as tx:
+        saved = propose_result(tx, CASE, ROOT, single_proposal(TARGET, [assess(tx, evidence)]))
+        submit_hypothesis(tx, "hyp:one", 2, "The mechanism changed after saving.")
+        with pytest.raises(ContractViolation, match="HYPOTHESIS_VERSION_NOT_CURRENT_OR_DELIVERED"):
+            admit_finish(tx, CASE, ROOT, [saved])
+        assert tx.saved_result(CASE, saved)["proposal"]["hypothesis"] == TARGET
+
+
+@pytest.mark.parametrize("issue", ["closed", "different_case", "wrong_role", "inactive"])
 def test_invalid_request_association_has_no_domain_writes(authority, issue):
     store, evidence = authority
     with store.transaction() as tx:
@@ -1024,9 +1050,6 @@ def test_invalid_request_association_has_no_domain_writes(authority, issue):
             actor = ROOT
         elif issue == "inactive":
             assert tx.change_status(CASE, HVA, "RUNNING", "DONE")
-        elif issue == "superseded":
-            submit_hypothesis(tx, "hyp:one", 2, "A new explanation replaces the original.")
-            error = "REPORT_TARGET_MISMATCH"
         before = tx.changes
         with pytest.raises(ContractViolation, match=error):
             assess(tx, evidence, actor=actor, request=request, target=target)

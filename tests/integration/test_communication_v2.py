@@ -9,6 +9,7 @@ from test_structural_assertions_k4 import SCOPING, interface, record_nodes
 
 from anthill.host.history import delivery_receipt, formal_reports
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.reasoning.tools import recover_cognition
 
 
 async def test_scoping_report_rejects_delivered_evidence_then_accepts_reason(tmp_path, monkeypatch):
@@ -274,6 +275,129 @@ async def test_separate_requests_invalid_reports_and_inform(tmp_path, monkeypatc
         reports = list(formal_reports(tx, CASE))
         assert [r["request_id"] for r in reports] == ["Q1", "Q2"]
         assert len({r["hypothesis"] for r in reports}) == 2
+        assert not tx.relations(CASE)
+
+
+async def test_request_revised_before_delivery_keeps_original_material(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "queued.db")
+    turns = Counter()
+
+    def respond(ctx):
+        actor = ctx["capability"]
+        turns[actor] += 1
+        view = ctx["projection"]
+        if actor == GDA:
+            if turns[actor] == 1:
+                append_observation(store)
+                return [RECORD_SAMPLE]
+            if turns[actor] == 2:
+                return [("record_hypotheses", {"hypotheses": [
+                    {"mechanism": "First cause.", "sources": ["E1"]},
+                ]})]
+            if turns[actor] == 3:
+                [pin] = view["feedback"][0]["result"]["hypotheses"]
+                return [("request", {"receiver": HVA, "hypothesis": pin}),
+                        ("revise_hypothesis", {"ref": pin, "mechanism": "Second cause."}), WAIT]
+            return [WAIT]
+        if turns[actor] == 2:
+            [rejection] = view["feedback"]
+            assert rejection["reason_code"] == "HYPOTHESIS_OUTSIDE_SCOPE"
+            return [inconclusive("Q1", "More material needed."), WAIT]
+        [message] = [e["message"] for e in ctx["events"]]
+        target = message["hypothesis"]
+        nodes = {node["version_ref"]: node for node in view["cognition"]["nodes"]}
+        assert target.endswith("@1") and nodes[target]["mechanism"] == "First cause."
+        assert len(nodes) == 2 and "E1" in view["material_refs"]
+        [unassigned] = nodes.keys() - {target}
+        return [("record_claims", {"relations": [{
+            "source": "E1", "target": unassigned, "relation": "GROUNDS",
+        }]})]
+
+    await diagnose(store, monkeypatch, respond)
+    with store.transaction(write=False) as tx:
+        [report] = formal_reports(tx, CASE)
+        assert report["hypothesis"] == tx.message(CASE, "Q1")["hypothesis"]
+
+
+async def test_open_verifications_keep_exact_versions_across_revisions(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "overlap.db")
+    turns = Counter()
+    request = ("request", {"receiver": HVA, "hypothesis": "H1"})
+    versions = []
+
+    def respond(ctx):
+        actor = ctx["capability"]
+        turns[actor] += 1
+        n = turns[actor]
+        view = ctx["projection"]
+        feedback = view["feedback"]
+        if actor == GDA:
+            if n == 1:
+                return [("record_hypotheses", {"hypotheses": [{"mechanism": "Original cause."}]})]
+            if n == 2:
+                versions.extend(feedback[0]["result"]["hypotheses"])
+                return [request]
+            if n == 3:
+                assert ctx["outbound"] == ["Q1"]
+                return [("revise_hypothesis", {"ref": versions[0], "mechanism": "Second cause."})]
+            if n == 4:
+                versions.append(feedback[0]["result"]["current"])
+                return [request, WAIT]
+            if n == 5:
+                messages = [e["message"] for e in ctx["events"]]
+                assert [(m["request_id"], m["hypothesis"], m["verdict"]) for m in messages] == [
+                    ("Q2", versions[1], "UNDETERMINED"), ("Q1", versions[0], "SUPPORTED"),
+                ]
+                return [("inspect_evidence", {"ref": "E1"})]
+            if n == 6:
+                [candidate] = view["diagnostic_hypotheses"]
+                assert candidate["version_ref"] == versions[1]
+                assert [r["verdict"] for r in candidate["reports"]] == ["UNDETERMINED"]
+                return [("revise_hypothesis", {
+                    "ref": versions[1], "mechanism": "Third cause.", "sources": ["E1"],
+                })]
+            return [WAIT]
+        assert actor == HVA
+        if n == 1:
+            assert ctx["events"][0]["message"]["hypothesis"] == versions[0]
+            return [WAIT]
+        if n == 2:
+            assert set(ctx["inbound"]) == {"Q1", "Q2"}
+            nodes = {r["version_ref"]: r["mechanism"] for r in view["cognition"]["nodes"]}
+            assert nodes == dict(zip(versions, ["Original cause.", "Second cause."], strict=True))
+            _, invalid = inconclusive("Q1", "Wrong version.")
+            _, cli = read("ip addr")
+            return [("report", {**invalid, "hypothesis": versions[1]}),
+                    ("read_cli", {**cli, "hypothesis_refs": [versions[0].partition("@")[0]]}),
+                    ("read_cli", {**cli, "hypothesis_refs": [versions[0]]})]
+        if n == 3:
+            assert feedback[0]["reason_code"] == "INVALID_ACTION"
+            assert feedback[1]["reason_code"] == "READ_HYPOTHESIS_VERSION_UNAVAILABLE"
+            return [RECORD_SAMPLE]
+        if n == 4:
+            return [("record_claims", {"claims": [{
+                "statement": "The interface is down.", "sources": ["E1"],
+                "supports": [{"target": versions[0], "reason": "The original path is blocked."}],
+            }]})]
+        assert feedback[0]["outcome"] == "EXECUTED"
+        return [inconclusive("Q2", "Insufficient evidence."), ("report", {
+            "request_id": "Q1", "coverage": "FULL_MECHANISM", "verdict": "SUPPORTED",
+            "references": ["C1"], "reason": "The original path is blocked.",
+        }), WAIT]
+
+    await run_captures(store, monkeypatch, respond, {"EXAMPLE": {"ip addr": "eth0 DOWN"}})
+    with store.transaction(write=False) as tx:
+        state = recover_cognition(tx, CASE)
+        [key] = state.hypothesis_refs
+        assert versions == [f"{key}@1", f"{key}@2"]
+        assert [state.hypothesis_at(key, i).mechanism for i in (1, 2, 3)] == [
+            "Original cause.", "Second cause.", "Third cause.",
+        ]
+        assert [(e.relation, e.target.version) for e in state.relations if e.target.ref == key] == [
+            ("SUPPORTS", 1), ("GROUNDS", 3),
+        ]
+        [read_event] = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "read_attribution"]
+        assert read_event["hypothesis_refs"] == [versions[0]]
         assert not tx.relations(CASE)
 
 

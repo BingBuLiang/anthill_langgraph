@@ -12,7 +12,6 @@ from anthill.context.projection import project_context, validate_projection
 from anthill.context.tools import RecallContext, recall
 from anthill.context.topology import topology_snapshot
 from anthill.contracts.errors import PermissionDenied
-from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.evidence.sources import material as resolve_material
 from anthill.evidence.tools import (
     InspectEvidenceAction,
@@ -26,7 +25,6 @@ from anthill.evidence.tools import (
     search_evidence,
 )
 from anthill.host import policy
-from anthill.host.history import VERIFIER
 from anthill.host.report_authority import admit_report
 from anthill.host.results import propose_result
 from anthill.host.tools import register_tool as _tool
@@ -107,19 +105,6 @@ def runtime_hooks(
     topology = partial(update_topology, epochs=epochs, allow_model_raw_output=allow_model_raw_output)
     evidence = partial(inspect, material=material, allow_text=allow_model_raw_output, epochs=epochs)
 
-    def revise(tx, case_id, actor, action):
-        for request_id, parties in tx.relations(case_id).items():
-            if parties != (actor, VERIFIER):
-                continue
-            pin = tx.message(case_id, request_id)["hypothesis"]
-            if action.ref in (pin, canonical_ref(pin)):
-                raise ReferenceIssue(
-                    "HYPOTHESIS", "UNDER_VERIFICATION", "ref", action.ref,
-                    guidance=f"{request_id} is open for {pin}. Wait until verification ends "
-                             "before revising. You can continue investigating other mechanisms.",
-                )
-        return cognition(tx, case_id, actor, action)
-
     def save(tx, case_id, actor, action):
         before = tx.changes
         ref = submit_result(tx, case_id, actor, action, snapshot=snapshot,
@@ -136,7 +121,7 @@ def runtime_hooks(
         _tool("list_commands", ListCommands, partial(commands, catalog=catalog)),
         _tool("query_topology", Query, partial(query_structure, snapshot=snapshot)),
         _tool("record_hypotheses", RecordHypotheses, cognition),
-        _tool("revise_hypothesis", ReviseHypothesis, revise),
+        _tool("revise_hypothesis", ReviseHypothesis, cognition),
         _tool("retract_relation", RetractRelation, retract_relation),
         _tool("record_claims", RecordClaims, cognition),
         _tool("save_diagnosis", SaveDiagnosis, save),

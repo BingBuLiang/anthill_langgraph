@@ -84,8 +84,7 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
     if target not in dict(delivered_messages(tx, case_id, actor)).get(request_id, ()):
         raise ContractViolation("REPORT_REQUEST_NOT_DELIVERED")
     state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
-    subject = state.hypothesis(canonical_ref(target))
-    if not subject or target != f"{subject.ref}@{subject.version}" or resolve(tx, case_id, actor, target) != target:
+    if not state.pinned_hypothesis(target) or resolve(tx, case_id, actor, target) != target:
         raise ContractViolation("REPORT_TARGET_MISMATCH")
     pins = message_pins(tx, case_id, actor, args.get("references", ()), resolve, kind="claim")
     if (not pins and args["verdict"] != "UNDETERMINED") or len(set(pins)) != len(pins):

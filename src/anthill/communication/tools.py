@@ -33,7 +33,7 @@ _REPORT_ERRORS = {
     "REASON_REQUIRED": ("reason", _HVA_FIELDS),
     "REPORT_EVIDENCE_DENIED": ("references", _HVA_FIELDS),
     "REPORT_TARGET_MISMATCH": (
-        "request_id", "Reply only to a REQUEST for the current delivered hypothesis version."
+        "request_id", "Reply to the open REQUEST for the exact hypothesis version delivered with it."
     ),
     "REQUEST_CLOSED": _REPLY,
     "REQUEST_NOT_DELIVERED": _REPLY,

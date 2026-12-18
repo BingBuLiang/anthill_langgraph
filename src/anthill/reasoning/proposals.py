@@ -17,7 +17,7 @@ _HYPOTHESIS_REF = (
     "Use a current delivered hypothesis reference returned by record_hypotheses or "
     "revise_hypothesis. Do not construct a reference from a mechanism description."
 )
-_TARGET = "Claim, local:name or in-scope hypothesis. " + _HYPOTHESIS_REF
+_TARGET = "Claim, local:name or exact hypothesis version_ref from an open verification request."
 _MAX_RELATIONS = 16
 FaultTargets = Annotated[tuple[Ref, ...], Field(max_length=10)]
 
