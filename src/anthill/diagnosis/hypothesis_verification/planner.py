@@ -49,6 +49,7 @@ from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import (
     ModelDelivery,
     NativeHistoryBatch,
+    ReadOnlyHistoryProof,
     StructuredModel,
     VerificationModelCall,
     invoke_with_delivery,
@@ -124,6 +125,7 @@ class ModelVerificationPlanner:
         prepare_closing_report: Callable[[ReportVerification, int], VerificationReport] | None = None,
         bind_history: Callable[[dict, tuple[dict, ...]], Callable[[], None]] | None = None,
         require_private_history: bool = False,
+        readonly_history_proofs: bool = False,
         detached_feedback: Callable[[str], dict | None] = lambda _: None,
     ) -> None:
         if structured_retries < 0:
@@ -149,6 +151,7 @@ class ModelVerificationPlanner:
         self._discovery_available = discovery_available
         self._evidence_available = evidence_available
         self._raw_text_available = raw_text_available
+        self._readonly_history_proofs = readonly_history_proofs
         self._scope_expansion_available = scope_expansion_available
         self._investigation_targets = investigation_targets or (lambda: self._assignment.granted_scope.targets)
         self._preflight_reads = preflight_reads
@@ -299,6 +302,15 @@ class ModelVerificationPlanner:
     def _verify_dependencies(dependencies: dict[tuple[str, str], Callable[[], None]]) -> None:
         for check in dependencies.values():
             check()
+
+    def _history_proof(
+        self, dependencies: dict[tuple[str, str], Callable[[], None]], *, raw_text_available: bool,
+    ) -> Callable[[], None]:
+        # A plain binder may be stateful; only coalesce explicitly read-only Host
+        # proofs. Raw-capable assignments retain their existing check path.
+        if self._readonly_history_proofs and not raw_text_available:
+            return ReadOnlyHistoryProof(tuple(dependencies.values()))
+        return lambda: self._verify_dependencies(dependencies)
 
     def _reject_response(self, failure: ModelCallFailed, rejected: dict[str, dict]) -> None:
         assert self._pending_message is not None and self._pending_invocation is not None
@@ -513,7 +525,8 @@ class ModelVerificationPlanner:
                         self._dependencies[previous_invocation] = dependencies
                         self._history.append(NativeHistoryBatch(
                             previous_invocation, frames,
-                            lambda: self._verify_dependencies(dependencies), actor=self._actor,
+                            self._history_proof(dependencies, raw_text_available=raw_text_available),
+                            actor=self._actor,
                         ))
                         self._current, self._current_invocation = (), None
                     for result in results:
@@ -534,7 +547,9 @@ class ModelVerificationPlanner:
                     validate_material=self._authorize_wire_material,
                     actor=self._actor, history=tuple(self._history),
                     current_tool_ids=tuple(row["tool_call_id"] for row in previous[1:]),
-                    authorize_current=lambda: self._verify_dependencies(previous_dependencies),
+                    authorize_current=self._history_proof(
+                        previous_dependencies, raw_text_available=raw_text_available,
+                    ),
                     on_response=on_response, on_sent=on_sent,
                 )
                 token = verification_model_call.set(call)

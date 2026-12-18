@@ -548,6 +548,7 @@ class _VerificationAssignmentSession:
             evidence_available=self.verifier_access is not None,
             raw_text_available=lambda: self.verifier_access is not None and self.verifier_access.allow_text,
             bind_history=self.bind_verifier_history,
+            readonly_history_proofs=not session.allow_model_raw_output,
             require_private_history=session.store is not None,
             detached_feedback=self.private_tool_feedback,
         )

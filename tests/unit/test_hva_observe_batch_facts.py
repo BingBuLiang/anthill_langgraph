@@ -20,6 +20,8 @@ from anthill.contracts.network import READ_CLI
 from anthill.ctbench.case import CTBenchCase
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
+from anthill.diagnosis.agents.structured import ReadOnlyHistoryProof
+from anthill.diagnosis.hypothesis_verification.planner import ModelVerificationPlanner
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.knowledge.skills import builtin_diagnostic_skills
 from anthill.network.capabilities import CapabilityRegistry
@@ -112,6 +114,16 @@ def test_hva_projects_all_observed_current_facts(
         observed_platforms=dict.fromkeys(DEVICES, PLATFORM),
     )
     turns = Counter()
+    groups = []
+    original_group = ModelVerificationPlanner._history_proof
+
+    def record_group(self, dependencies, *, raw_text_available):
+        proof = original_group(self, dependencies, raw_text_available=raw_text_available)
+        if dependencies:
+            groups.append(isinstance(proof, ReadOnlyHistoryProof))
+        return proof
+
+    monkeypatch.setattr(ModelVerificationPlanner, "_history_proof", record_group)
     errors = []
     seen = {}
     store = SQLiteDomainStore(tmp_path / "fixture.sqlite3")
@@ -296,6 +308,7 @@ def test_hva_projects_all_observed_current_facts(
     if errors:
         raise errors[0]
     assert result.diagnostic_decision == "partial"
+    assert groups and set(groups) == {not allow_raw}
     assert local.calls == {(DEVICE, COMMAND): 1, (PEER, COMMAND): 1, (DEVICE, UNSUPPORTED): 1}
     trace = result.diagnosis_trace
     if forge_raw:
