@@ -24,8 +24,14 @@ from scripts.run_ctbench_indexed import output_spec
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX private interaction archive")
 
 
-@pytest.mark.parametrize("raw_authorized", [False, True])
-def test_gda_archive_policy_is_reflected_in_actual_sdk_menu(tmp_path, monkeypatch, raw_authorized):
+@pytest.mark.parametrize(
+    ("raw_authorized", "recovery"),
+    [(False, False), (True, False), (False, True), (True, True)],
+    ids=["denied", "allowed", "recovery-no-raw", "recovery-raw"],
+)
+def test_gda_archive_policy_is_reflected_in_actual_sdk_menu(
+    tmp_path, monkeypatch, raw_authorized, recovery,
+):
     def network(*_args, **_kwargs):
         pytest.fail("synthetic SDK fixture must not connect to any network")
 
@@ -40,6 +46,7 @@ def test_gda_archive_policy_is_reflected_in_actual_sdk_menu(tmp_path, monkeypatc
     general_turns = 0
     fixture_errors = []
     offered_tools = []
+    replanned, commits = [], []
 
     def provider(request):
         nonlocal general_turns
@@ -75,6 +82,9 @@ def test_gda_archive_policy_is_reflected_in_actual_sdk_menu(tmp_path, monkeypatc
         assert (
             "NORMALIZED_FACTS_POSSIBLE" in tools["observe"]["description"]
         ) is not raw_authorized
+        guidance = work.get("required_next_action", "")
+        if not work.get("replanning"):
+            assert "No current hypothesis is registered" not in guidance
         if general_turns == 1:
             return response("explore", {"mode": "LIST_DEVICES"})
         if general_turns == 2:
@@ -84,6 +94,40 @@ def test_gda_archive_policy_is_reflected_in_actual_sdk_menu(tmp_path, monkeypatc
         [fact] = [
             row for row in view["evidence_summary"] if row["fact"].get("kind") == FACT
         ]
+        if recovery:
+            if work.get("replanning"):
+                replanned.append(work["diagnosis_revision"])
+                assert "verify" not in tools and not work["committed_hypothesis_refs"]
+                assert "hypothesize" in tools and fact["epoch_match"] == "MATCH" and fact["active"]
+                if raw_authorized:
+                    assert "No current hypothesis is registered" not in guidance
+                else:
+                    assert "No current hypothesis is registered" in guidance
+                    assert "verify is not available yet" in guidance
+                    assert "call hypothesize with its delivered grounds" in guidance
+                    assert "one open condition" in guidance
+                    assert "specific needed item missing from this request" in guidance
+                    assert "partial finding or abstain" in guidance
+                return response("hypothesize", {"hypotheses": [{
+                    "mechanism": "The observed local state may account for the symptom.",
+                    "rationale": "One comparison is still missing.",
+                    "fault_targets": [DEVICE],
+                    "grounds": [fact["evidence_id"]],
+                }]})
+            if work["committed_hypothesis_refs"]:
+                assert len(replanned) == 1 and "verify" in tools
+                commits.extend(work["committed_hypothesis_refs"])
+                return response("respond", {
+                    "decision": "partial", "summary": "One local observation is established.",
+                    "basis": [fact["evidence_id"]], "hypotheses": commits,
+                    "unresolved": ["One independently checked condition remains open."],
+                })
+            assert general_turns < 10
+            return response("look", {
+                "request": {"operation": "recall", "target": {
+                    "kind": "observation", "ref": fact["observation_id"],
+                }},
+            })
         if general_turns == 3:
             # Deliberately submit even in recall-only mode to prove the
             # non-exposed operation cannot reach archive access.
@@ -139,8 +183,16 @@ def test_gda_archive_policy_is_reflected_in_actual_sdk_menu(tmp_path, monkeypatc
     )))
     if fixture_errors:
         raise fixture_errors[0]
-    assert len(offered_tools) == (4 if raw_authorized else 5)
     assert result.diagnostic_decision == "partial" and client.count == 1
+    if recovery:
+        assert len(replanned) == len(commits) == 1
+        assert any(event["kind"] == "cognition_committed" for event in result.diagnosis_trace)
+        assert len([
+            event for event in result.diagnosis_trace if event["kind"] == "evidence_access"
+            and event["payload"]["operation"] == "recall"
+        ]) >= 3
+        return
+    assert len(offered_tools) == (4 if raw_authorized else 5)
     trace = result.diagnosis_trace
     accesses = [
         event["payload"] for event in trace if event["kind"] == "evidence_access"
@@ -180,4 +232,40 @@ def test_gda_final_restore_still_requires_host_authorization(raw_authorized):
         assert restore["properties"]["stream"] == {"type": "string", "const": "stdout"}
     else:
         assert set(offered) == {"respond"}
+
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        [],
+        [{"active": True, "epoch_match": "MATCH", "fact": {"kind": "raw_cli"}}],
+        [{"active": True, "epoch_match": "MISMATCH", "fact": {"kind": FACT}}],
+        [{"active": False, "epoch_match": "MATCH", "fact": {"kind": FACT}}],
+    ],
+    ids=["no-fact", "raw-locator", "stale-fact", "inactive-fact"],
+)
+def test_gda_recovery_does_not_ask_for_hypothesis_without_current_fact(evidence):
+    from anthill.diagnosis.agents.structured import ModelDelivery
+    from anthill.diagnosis.general_diagnosis.supervisor import _expose_native_actions
+
+    current = {
+        "context_pack": {
+            "action_availability": {"verify": {"available": False}},
+            "evidence_access_options": {"recall": True, "raw_text_authorized": False},
+            "evidence_summary": evidence,
+        },
+        "committed_hypothesis_refs": [],
+        "final_turn": False,
+    }
+    tools = []
+    _expose_native_actions(
+        current,
+        ModelDelivery("diagnosis.general", "diagnosis:fixture", lambda *_: None),
+        tools,
+        replanning_paths={"hypothesize": "Register a hypothesis if there is evidence."},
+        settle_delivery=False,
+    )
+    assert "No current hypothesis is registered" not in current["required_next_action"]
+    assert {"look", "hypothesize", "respond"} <= set(current["available_tools"])
 

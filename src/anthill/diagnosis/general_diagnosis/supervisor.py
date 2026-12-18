@@ -140,6 +140,28 @@ def _expose_native_actions(
             "The previous rounds made no observable progress. Choose an applicable investigation path "
             "or use respond to submit the diagnosis or remaining uncertainty the evidence supports."
         )
+        pool = current["context_pack"].get("evidence_access_options", {})
+        if (
+            "hypothesize" in replanning_paths
+            and "hypothesize" in current["available_tools"]
+            and "verify" not in current["available_tools"]
+            and not current.get("committed_hypothesis_refs")
+            and pool.get("raw_text_authorized") is False
+            and any(
+                row.get("active") is True and row.get("epoch_match") == "MATCH"
+                and (fact := row.get("fact")) and fact.get("kind") != "raw_cli"
+                for row in current["context_pack"].get("evidence_summary", ())
+            )
+        ):
+            current["required_next_action"] = (
+                "No current hypothesis is registered, so verify is not available yet. "
+                "If delivered facts support a testable explanation, call hypothesize with "
+                "its delivered grounds and one open condition. Use the returned reference for "
+                "a later verify when available. If a necessary fact is missing, choose an "
+                "applicable observe or explore instead. Recalling an already visible observation "
+                "again does not close the gap; use recall only for a specific needed item missing "
+                "from this request. You can still respond with a grounded partial finding or abstain."
+            )
     if settle_delivery:
         current["required_next_action"] = (
             "The prior action is awaiting confirmed delivery. Continue if this "

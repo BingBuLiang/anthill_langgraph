@@ -182,6 +182,7 @@ def test_actual_sdk_mixed_observe_batch_delivers_only_current_own_facts(
             assert current["available_tools"] == ["respond"]
             assert [tool["function"]["name"] for tool in body["tools"]] == ["respond"]
             guidance = current["required_next_action"]
+            assert "No current hypothesis is registered" not in guidance
             assert all(key in guidance for key in (
                 "evidence_summary", "evidence_catalog", "read_feedback.evidence_refs",
                 "scoping_result.evidence_refs", "raw capture ID", "topology version_ref",
