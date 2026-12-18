@@ -207,15 +207,15 @@ def test_created_checkpoint_replays_without_provider(tmp_path, capsys):
     assert restored["events"][0]["kind"] == "initialized"
 
 
-def test_only_scoping_receives_ordered_symptoms_as_task(monkeypatch, tmp_path, capsys):
+def test_scoping_and_general_receive_full_question_as_task(monkeypatch, tmp_path, capsys):
     symptoms = (
-        "Destination 192.0.2.10 is unreachable from EXAMPLE.\n"
+        "Destination 192.0.2.10 is unreachable from EXAMPLE, root cause analysis.\n"
         "Destination 192.0.2.11 is unreachable from EXAMPLE."
     )
     question = symptoms + "\nRoute fault output format: fault node;destination IP;fault root cause."
     path, _, wires = _run(monkeypatch, tmp_path, capsys, question=question)
     assert [(wire["capability"], wire["task"]) for wire in wires] == [
-        (SCOPING, symptoms), (SCOPING, symptoms), (GENERAL, question), (GENERAL, question),
+        (SCOPING, question), (SCOPING, question), (GENERAL, question), (GENERAL, question),
     ]
     with SQLiteDomainStore(path, read_only=True).transaction(write=False) as tx:
         assert tx.get(CASE).task.question == question

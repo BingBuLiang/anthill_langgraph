@@ -71,6 +71,14 @@ def build_task(
 # --------------------------------------------------------------- interpretation
 
 
+def test_long_symptoms_keep_distinct_endings() -> None:
+    prefix = "R1 is down " + "during maintenance " * 110
+    symptoms = [prefix + "on VLAN 120.", prefix + "on VLAN 121."]
+    goal = draft_interpretation("\n".join(symptoms)).require_goal().goal
+
+    assert [item.description for item in goal.symptoms] == symptoms
+
+
 def test_ctbench_output_examples_are_not_symptoms() -> None:
     path = _EXAMPLES.parent / "CTBench_question/q1_full_question_information.json"
     text = json.loads(path.read_text(encoding="utf-8"))["question"]["text"]

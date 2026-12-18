@@ -35,7 +35,11 @@ def apply_topology(original, action: RecordTopology | CorrectTopology, *, visibl
             if not pin:
                 return None, {"status": "FAILED", "errors": [{
                     "path": f"sources[{i}]", "code": "SOURCE_UNAVAILABLE",
-                    "guidance": "Use a delivered material reference or restore the required observation span.",
+                    "guidance": (
+                        "Use a current delivered Evidence ID. For a raw observation or window, "
+                        "call record_evidence with observation_id and supporting line_ranges, "
+                        "then retry with the returned E ID instead of the window reference."
+                    ),
                 }]}
             ref = pin.partition("@")[0]
         refs.append(ref)

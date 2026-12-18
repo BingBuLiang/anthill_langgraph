@@ -83,7 +83,13 @@ class RecordTopology(StrictModel):
     accepts none."""
 
     sources: list[Text] = Field(
-        min_length=1, description=_SOURCES,
+        min_length=1,
+        description=(
+            "Cite delivered Evidence IDs (e.g. E1, E2) returned by record_evidence. "
+            "Raw window: references are invalid. An observation ID (e.g. O3) works only "
+            "when it resolves to exactly one current delivered Evidence ID. "
+            "For task:question use basis unresolved and explain the gap in note."
+        ),
     )
     basis: Basis = Field(
         description="Distinguish direct observations, inferences and unresolved structure.",
