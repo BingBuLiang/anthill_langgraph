@@ -12,6 +12,46 @@ from anthill.network.tools import new_observation
 from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
 
 
+def diagnostic_read_guidance(visible):
+    """Describe this authorized view only. The Host owns admission and recovery."""
+    notice = visible.get("stall_feedback") or {}
+    if (notice.get("reason_code") != "REPEATED_READ" or not notice.get("guidance")
+            or visible["events"] or visible.get("backlog") or visible.get("handoff")
+            or visible.get("report_opportunity")):
+        return None
+
+    view = visible["projection"]
+    candidates = view.get("diagnostic_hypotheses")
+    outbound = visible.get("outbound")
+    receipts = view.get("feedback")
+    if not all(isinstance(rows, list) for rows in (candidates, outbound, receipts)):
+        return None
+    if any(row.get("reason_code") == "REPEATED_READ_NO_NEW_MATERIAL" for row in receipts):
+        return None
+
+    phase = "重复读取没有带来新材料。"
+    if "remaining_corrections" in notice:
+        remaining = notice["remaining_corrections"]
+        if type(remaining) is not int or remaining < 1:
+            return None
+        phase += "再次读取相同且仍完整可见的范围可能被拒绝。"
+
+    if outbound:
+        return phase + "请核对在途请求的范围，避免重复请求，也可调查其他未决问题。"
+    if any(report.get("applicable") is True
+           for item in candidates for report in item.get("reports", ())):
+        return phase + "请对照当前适用报告、反证和未决条件，重新评估已有解释。"
+    if candidates:
+        return phase + "请复核已有假设和反证。必要时可修订假设，或就明确的检验问题考虑独立验证。"
+
+    if "evidence_index" in view:
+        resident = {row["version_ref"] for row in view["evidence_index"]
+                    if row.get("consumption") == "RESIDENT"}
+        phase += f"当前可见 {len(resident)} 条证据正文。"
+    return (phase + "当前未见已登记假设。请核对已有材料是否回答了调查问题，并考虑反证。"
+            "若已有可检验的因果解释，可先登记假设。若仍有缺口，可针对影响判断的条件继续调查。")
+
+
 def topology_discovery_feedback(journal, actor):
     """Advisory projection from recorded actions, never a condition on execution."""
     threshold = 3

@@ -6,7 +6,11 @@ from json import dumps
 from anthill.case.records import current_epochs
 from anthill.context.checkpoint import checkpoint, present
 from anthill.context.cognition import diagnosis_context, incoming_relations, project_knowledge
-from anthill.context.feedback import repetition_feedback, topology_discovery_feedback
+from anthill.context.feedback import (
+    diagnostic_read_guidance,
+    repetition_feedback,
+    topology_discovery_feedback,
+)
 from anthill.context.history import message_view, project_message, segment, unique_text
 from anthill.context.ledger import compact_ledger, investigation_view
 from anthill.context.observation import evidence_metadata, observation_index
@@ -54,7 +58,12 @@ def model_input(context):
     for i, item in enumerate(events):
         if item.get("system", {}).get("kind") == "coverage_review":
             events[i] = dict(item, system=_review_view(item["system"], context["projection"]))
-    return {**context, "events": events, "projection": _model_projection(context["projection"])}
+    visible = {**context, "events": events, "projection": _model_projection(context["projection"])}
+    if (context.get("capability") == GENERAL and context.get("owner")
+            and context["owner"] == context.get("instance_handle")):
+        if guidance := diagnostic_read_guidance(visible):
+            visible["stall_feedback"] = {**context["stall_feedback"], "guidance": guidance}
+    return visible
 
 
 def _model_projection(original):
