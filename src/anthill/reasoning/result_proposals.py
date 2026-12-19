@@ -39,7 +39,7 @@ class Location(StrictModel):
     fault_kind: FaultKind = Field(description="Type of fault at this location.")
     sources: tuple[DiagnosisRef, ...] = Field(
         min_length=1, max_length=64, serialization_alias="references",
-        description="Delivered evidence, stdout spans or exact versions of grounded claims.",
+        description="Current delivered Evidence IDs or exact grounded Claim versions supporting this location.",
     )
     outputs: tuple[Output, ...] = Field(
         default=(), max_length=64, description="Task-specific rows for this location, if required."
@@ -105,7 +105,7 @@ class SaveDiagnosis(StrictModel):
     )
     sources: tuple[DirectBasisRef, ...] = Field(
         default=(), max_length=32, serialization_alias="basis",
-        description="Additional evidence, spans or grounded claims for CONCLUDE or PARTIAL.",
+        description="Current delivered Evidence IDs or exact grounded Claim versions for CONCLUDE or PARTIAL.",
     )
     relation_refs: tuple[Text, ...] = Field(
         (), description="Delivered rel: IDs discussed in the conclusion.",

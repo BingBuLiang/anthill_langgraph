@@ -144,3 +144,71 @@ async def test_unknown_apply_error_discards_only_current_delta(tmp_path, monkeyp
         nodes = tx.topology(CASE).nodes
         assert list(nodes) == ["port"] and nodes["port"].properties["x"][0].value == 0
         assert tx.budget(CASE)[1].used[BudgetResource.ARCHIVE_SCAN_BYTES] == 38
+
+
+@pytest.mark.parametrize("raw", [False, True])
+@pytest.mark.parametrize("correct", [False, True])
+async def test_source_guidance_matches_menu(tmp_path, monkeypatch, raw, correct):
+    wires = []
+    name = "correct_topology" if correct else "record_topology"
+
+    def respond(ctx):
+        n = len(wires)
+        if n == 1:
+            seed = record_nodes(["task:question"], interface("port", properties={"x": 0}),
+                                basis="unresolved", note="Unknown link")
+            return [seed]
+        if n in (2, 3):
+            args = {"sources": ["E999"], "basis": "observed"} if n == 2 else {
+                "sources": ["task:question"], "basis": "unresolved", "note": "Possible link",
+            }
+            if correct:
+                args["replace_properties"] = [{"node_id": "port", "property": "x", "value": 1}]
+            else:
+                args["nodes"] = [interface("new")]
+            return [(name, args)]
+        if "handoff" in ctx:
+            return [("handoff", {"receiver": GDA, "references": []})]
+        return [WAIT]
+
+    store = SQLiteDomainStore(tmp_path / "menu.db")
+    await diagnose(store, monkeypatch, respond, root=SCOPING, submitted=wires, allow_model_raw_output=raw)
+    menu = {t["function"]["name"]: t["function"] for t in wires[1]["tools"]}
+    assert ("record_evidence" in menu) == raw
+    row = json.loads([m["content"] for m in wires[2]["messages"] if m["role"] == "tool"][-1])
+    assert row["result"]["errors"][0]["code"] == "SOURCE_UNAVAILABLE"
+    assert ("record_evidence" in str(row)) == raw
+    if not raw:
+        assert "record_evidence" not in str(menu)
+        assert "unresolved" in menu[name]["parameters"]["properties"]["sources"]["description"]
+        assert "unresolved" in str(row)
+    with store.transaction(write=False) as tx:
+        actions = [e for e in tx.diagnosis_events(CASE) if e.get("name") == name and e["kind"] == "action"]
+        assert [e["result"]["status"] for e in actions[-2:]] == ["FAILED", "UPDATED"]
+        assert not tx.spans(CASE)
+
+
+async def test_ordinary_query_filters_unaffordable_source(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "query.db")
+    wires = []
+
+    def respond(ctx):
+        if len(wires) == 1:
+            append_observation(store)
+            return [RECORD_SAMPLE]
+        if len(wires) == 2:
+            return [record_nodes(["E1"], interface("port"))]
+        if len(wires) == 3:
+            return [("query_topology", {"node": "port"})]
+        if "handoff" in ctx:
+            return [("handoff", {"receiver": GDA, "references": []})]
+        return [WAIT]
+
+    await diagnose(store, monkeypatch, respond, root=SCOPING, submitted=wires,
+                   quotas={BudgetResource.ARCHIVE_SCAN_BYTES: 38})
+    row = json.loads([m["content"] for m in wires[3]["messages"] if m["role"] == "tool"][-1])
+    assert row["name"] == "query_topology" and row["outcome"] == "EXECUTED"
+    assert not row["result"]["nodes"]
+    with store.transaction(write=False) as tx:
+        assert "port" in tx.topology(CASE).nodes
+        assert tx.budget(CASE)[1].used[BudgetResource.ARCHIVE_SCAN_BYTES] == 38

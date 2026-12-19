@@ -90,6 +90,13 @@ def finish_result_field(tx, case_id, actor, args, error):
     return result_field(error.field, proposal)
 
 
+_PARTIAL_BASIS = (
+    "Provide current delivered Evidence IDs or exact grounded Claim versions in sources, "
+    "or map exact current hypothesis versions to delivered verification reports with "
+    "substantive evidence in reports. No Result was saved."
+)
+
+
 def diagnosis_validation(args, feedback):
     kind = args.get("kind", "CONCLUDE")
     detail = list(feedback["detail"])
@@ -102,7 +109,7 @@ def diagnosis_validation(args, feedback):
     if kind == "PARTIAL" and not args.get("sources") and not args.get("reports"):
         detail.append({
             "field_path": "sources", "error_type": "missing_basis",
-            "message": "Provide delivered sources or grounded reports for PARTIAL.",
+            "message": _PARTIAL_BASIS,
         })
     feedback["detail"] = detail
 
@@ -166,7 +173,9 @@ def reject_result(error, field, result_ref, action, current, delivered, report_g
     kind, _, problem = code.partition("_")
     repair = "Result"
     guidance = "Correct this Result field with save_diagnosis and select the saved Result in finish_diagnosis."
-    if code == "CLAIM_SOURCE_NOT_DELIVERED":
+    if code == "PARTIAL_SUBSTANTIVE_BASIS_REQUIRED":
+        message = guidance = _PARTIAL_BASIS
+    elif code == "CLAIM_SOURCE_NOT_DELIVERED":
         repair = "reasoning"
         guidance = "Check the Claim grounding or submit a different lawful basis with save_diagnosis."
     elif code == "DIAGNOSIS_BASIS_NOT_DELIVERED":

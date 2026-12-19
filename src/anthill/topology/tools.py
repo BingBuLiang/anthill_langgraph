@@ -17,6 +17,22 @@ from anthill.topology.query import inspect_topology, source_lookup
 from anthill.topology.versions import topology_version
 
 
+LIMITED_SOURCES = (
+    "Use an authorized current delivered source if available. Without one, supported changes "
+    "cannot be made. Only for unresolved structure use task:question with basis unresolved "
+    "and explain the gap in note."
+)
+
+
+def limited_topology(bind, tx, case_id, actor, args):
+    """Keep repair guidance aligned with the menu without changing source admission."""
+    result = bind(tx, case_id, actor, args)
+    for issue in result.get("errors", ()):
+        if issue["code"] == "SOURCE_UNAVAILABLE":
+            issue["guidance"] = LIMITED_SOURCES
+    return result
+
+
 def apply_topology(original, action: RecordTopology | CorrectTopology, *, visible_graph, source):
     """Return a changed graph and item feedback. Invalid common sources reject the batch."""
     compile_proposal = (compile_record_topology if isinstance(action, RecordTopology)
