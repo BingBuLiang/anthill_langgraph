@@ -88,17 +88,23 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
         assert "新观测推翻旧认识时及时修正" in instructions
     # A role may name its tools, but must not teach parameters or suggest hidden actions.
     mentioned = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", instructions))
-    if role_id == "diagnosis.general":
-        assert "observed_features" in mentioned and "逐项分析" in instructions
+    if role_id in {"diagnosis.general", "diagnosis.verifier"}:
+        assert "observed_features" in mentioned
         mentioned.remove("observed_features")  # Node property, not a tool.
     assert mentioned <= tags
     for key in ("native_tool_call_id", "request_id", "target_ref"):
         assert key not in instructions
     if role_id == "diagnosis.general":
+        assert "逐项分析" in instructions
+        assert "每次" in instructions and "仅委托一个 Hypothesis 的明确版本" in instructions
+        assert "局部横向调查的实际范围" in instructions and "更新 Diagnostic Ledger" in instructions
         assert "update_ledger" in mentioned and "record_claims" not in instructions
         assert "不创建或修订 Claim" in instructions and "再次确认结案" in instructions
         assert "重新打开" in instructions and "不为结案" in instructions
     if role_id == "diagnosis.verifier":
+        assert "受托假设直接涉及的候选故障设备" in instructions
+        assert "分别说明独立验证和局部横向调查" in instructions
+        assert "不生成或修改 Hypothesis" in instructions
         assert "报告获接受且没有待处理工作时再等待" in instructions
         assert "独立判断和理由" in instructions and "自己有证据支持的 Claim" in instructions
         assert "覆盖范围只针对受托机制" in instructions and "不维护诊断账本" in instructions
@@ -122,6 +128,9 @@ def test_diagnosis_prompt_separates_grounded_locations_from_task_output() -> Non
     assert "或转向其他候选设备及故障机制" in instructions
     assert "局部前提得到支持，不代表完整因果机制已经成立" in instructions
     assert "同时存在或相互作用的故障机制" in instructions
+    assert "不按设备、网络功能或配置项的数量拆分" in instructions
+    assert "可独立检验的不同故障机制分别建立 Hypothesis" in instructions
+    assert "跨设备配置不一致" in instructions and "一个整体 Hypothesis" in instructions
     assert "READ_DEVICE_CONFIG" not in instructions
 
 
