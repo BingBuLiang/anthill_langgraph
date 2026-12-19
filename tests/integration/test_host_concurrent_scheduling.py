@@ -18,6 +18,7 @@ from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.entrypoints.application import VerificationCaseApplication
 from anthill.host import loop, runtime
 from anthill.host.budget import BudgetResource
+from anthill.host.exceptions import ModelCallFailed
 from anthill.host.history import SCOPING, formal_reports
 from anthill.host.inference import current_attempt
 from anthill.host.instances import create_agent
@@ -63,6 +64,7 @@ def transport(monkeypatch):
 
 
 def terminal(store):
+    assert not any(t.get_coro().__name__ == "_infer" for t in asyncio.all_tasks())
     with store.transaction(write=False) as tx:
         assert not tx.relations(CASE)
         assert all(row["status"] == "DONE" and not row["turn"]
@@ -149,7 +151,7 @@ async def test_actual_overlap_and_refill(store, monkeypatch, transport, limit):
         assert {r["request_id"] for r in formal_reports(tx, CASE)} == {"Q1", "Q2", "Q3", "Q4"}
 
 
-@pytest.mark.parametrize("mode", ["report", "cancel", "revise", "failure", "denied"])
+@pytest.mark.parametrize("mode", ["report", "cancel", "revise", "failure", "early_failure", "denied"])
 async def test_overlapping_delegation(store, monkeypatch, transport, mode):
     committed = asyncio.Event()
     original = loop._commit_actions
@@ -161,6 +163,16 @@ async def test_overlapping_delegation(store, monkeypatch, transport, mode):
             committed.set()
 
     monkeypatch.setattr(loop, "_commit_actions", after)
+    if mode == "early_failure":
+        commit_model = loop._commit_model
+
+        def signal(*args, **kwargs):
+            result = commit_model(*args, **kwargs)
+            if args[2].actor == "A2":
+                committed.set()
+            return result
+
+        monkeypatch.setattr(loop, "_commit_model", signal)
     if mode == "denied":
         check = runtime.validate_runtime_input
 
@@ -172,7 +184,7 @@ async def test_overlapping_delegation(store, monkeypatch, transport, mode):
         monkeypatch.setattr(runtime, "validate_runtime_input", validate)
 
     async def gate(ctx, n, active):
-        if mode == "report":
+        if mode in {"report", "early_failure"}:
             if ctx["capability"] == HVA:
                 await owner_started.wait()
             elif n == 3:
@@ -188,7 +200,7 @@ async def test_overlapping_delegation(store, monkeypatch, transport, mode):
         if ctx["capability"] == HVA:
             if not ctx["inbound"]:
                 return [WAIT]
-            if mode == "failure":
+            if mode in {"failure", "early_failure"}:
                 return httpx.Response(503)
             return [inconclusive("Q1", "No support."), WAIT]
         owner_views.append(ctx)
@@ -207,7 +219,9 @@ async def test_overlapping_delegation(store, monkeypatch, transport, mode):
     async with asyncio.timeout(10):
         await diagnose(store, monkeypatch, respond, max_concurrent_model_calls=2)
     events, ledger = terminal(store)
-    if mode in {"failure", "denied"}:
+    if mode in {"failure", "early_failure", "denied"}:
+        if mode == "early_failure":
+            assert trace.index(("end", "A2", 1)) < trace.index(("end", "A1", 0), 4)
         assert any(e["kind"] == "agent_failed" and e["actor"] == "A2" for e in events)
         assert any(e.get("system", {}).get("outcome") == "FAILED"
                    for view in owner_views for e in view["events"])
@@ -336,15 +350,24 @@ def test_one_live_turn_per_actor(store):
         assert len({row["turn"] for row in tx.instances(CASE).values()}) == 2
 
 
-@pytest.mark.parametrize("interrupted", ["owner", "worker", "external"])
-async def test_multiple_live_recovery(store, interrupted):
+@pytest.mark.parametrize("interrupted,mixed", [
+    ("owner", False), ("worker", False), ("external", False), ("worker", True),
+])
+async def test_multiple_live_recovery(store, interrupted, mixed):
     create(store, CASE)
     roles = AgentRoleRegistry([role("origin"), role("worker")])
     limits = {"deadline": time() + 60, "token_bound": 100}
     with store.transaction() as tx:
+        calls = 3 if mixed else 2
         owner = loop.start(tx, CASE, "origin", roles, allow, limits,
-                           {CALL: 2, BudgetResource.LLM_TOKEN: 200})
+                           {CALL: calls, BudgetResource.LLM_TOKEN: calls * 100})
         worker = create_agent(tx, CASE, roles.get("worker")).agent_id
+        if mixed:
+            unsent = create_agent(tx, CASE, roles.get("worker")).agent_id
+            loop.reserve(tx, CASE, "unsent", 100)
+            tx.claim_turn(CASE, unsent, "unsent")
+            tx.record(CASE, kind="invoked", actor=unsent, turn="unsent", menu=["wait"], basis=None)
+            loop.settle(tx, CASE, "unsent", None, dispatched=False)
         # Put the owner last in ready order, behind a reply eligible for resumption.
         tx.change_status(CASE, owner, "RUNNING", "RUNNING")
         for actor, turn in [(worker, "worker"), (owner, "owner")]:
@@ -352,6 +375,11 @@ async def test_multiple_live_recovery(store, interrupted):
             tx.claim_turn(CASE, actor, turn)
             tx.record(CASE, kind="invoked", actor=actor, turn=turn, menu=["wait"], basis=None)
             if turn == interrupted:
+                if mixed:
+                    loop.reserve(tx, CASE, "worker:capacity", 100)
+                    loop.settle(tx, CASE, turn, None)
+                    tx.record(CASE, kind="retry", actor=actor, turn=turn,
+                              reservation="worker:capacity", attempt=2, reason_code="LLM_INPUT_LIMIT")
                 continue
             loop.settle(tx, CASE, turn, 10)
             loop.record_reply(tx, CASE, actor, turn, {"role": "assistant", "tool_calls": [
@@ -372,6 +400,11 @@ async def test_multiple_live_recovery(store, interrupted):
         max_concurrent_model_calls=2,
     )
     events, ledger = terminal(store)
+    if mixed:
+        assert set(ledger.released) == {"unsent"}
+        assert set(ledger.reservations) == {"worker", "worker:capacity"}
+        assert set(ledger.completed) == {"owner"}
+        assert ledger.used[CALL] == 1 and ledger.remaining(CALL) == 0
     assert result["reason_code"] == {"owner": "PROVIDER_INTERRUPTED", "worker": "BUDGET_EXHAUSTED",
                                      "external": "TOOL_INTERRUPTED"}[interrupted]
     assert [(e["turn"], e["ordinal"]) for e in events if e["kind"] == "action"] == {
@@ -419,8 +452,8 @@ async def test_handoff_does_not_expand_an_older_menu(store, monkeypatch):
         assert tx.execution(CASE)[0] == "A2"
 
 
-@pytest.mark.parametrize("cut", [False, True])
-async def test_storage_failure_and_serial_external_read(store, monkeypatch, transport, cut):
+@pytest.mark.parametrize("cut,k,resume_k", [(False, 2, 2), (True, 2, 2), (True, 4, 1)])
+async def test_storage_failure_and_serial_external_read(store, monkeypatch, transport, cut, k, resume_k):
     from test_p30_nested_resource_budget import READ, ReadEnvironment
 
     from anthill.network.gateway import GatekeepingReadGateway
@@ -475,7 +508,9 @@ async def test_storage_failure_and_serial_external_read(store, monkeypatch, tran
             rows = tx.instances(case)
             assert tx.turn(case, rows["A1"]["turn"])[1] is None
             assert len(tx.actions(case, rows["A2"]["turn"])) == 1
-        return await run_case(SQLiteDomainStore(db.path), case, **options | {"recover": True})
+        assert options["max_concurrent_model_calls"] == k
+        options.update(recover=True, max_concurrent_model_calls=resume_k)
+        return await run_case(SQLiteDomainStore(db.path), case, **options)
 
     if cut:
         monkeypatch.setattr(runtime, "run_case", restart)
@@ -492,7 +527,7 @@ async def test_storage_failure_and_serial_external_read(store, monkeypatch, tran
 
     async with asyncio.timeout(10):
         result, _ = await diagnose(
-            store, monkeypatch, respond, environment=env, max_concurrent_model_calls=2,
+            store, monkeypatch, respond, environment=env, max_concurrent_model_calls=k,
             quotas={BudgetResource.NETWORK_READ: 1},
         )
     events, _ = terminal(store)
@@ -532,3 +567,131 @@ async def test_cancel_inside_launch_window(store, monkeypatch):
     assert not any(e["kind"] == "provider_request" for e in events)
     assert any(e["kind"] == "provider_failure" and e["payload"]["stage"] == "BEFORE_DISPATCH"
                for e in events)
+
+
+@pytest.mark.parametrize("k,restart", [(1, False), (2, False), (4, False), (4, True)])
+async def test_same_batch_cancel_only_created_request(store, monkeypatch, k, restart):
+    menus = []
+    if restart:
+        run_case, dispatch = runtime.run_case, loop.dispatch
+
+        def interrupt(tx, case, turn, ordinal, **kwargs):
+            if ordinal == 1 and tx.actions(case, turn)[0]["name"] == "request":
+                raise sqlite3.OperationalError("after REQUEST")
+            return dispatch(tx, case, turn, ordinal, **kwargs)
+
+        async def resume(db, case, **options):
+            with monkeypatch.context() as fault:
+                fault.setattr(loop, "dispatch", interrupt)
+                with pytest.raises(sqlite3.OperationalError, match="after REQUEST"):
+                    await run_case(db, case, **options)
+            options.update(recover=True, max_concurrent_model_calls=1)
+            return await run_case(SQLiteDomainStore(db.path), case, **options)
+
+        monkeypatch.setattr(runtime, "run_case", resume)
+
+    def respond(ctx):
+        if len(menus) == 1:
+            return [hypotheses(1)]
+        if len(menus) == 2:
+            assert "cancel_request" not in menus[-1]
+            return [request("H1", "Check path."), ("cancel_request", {"request_id": "Q2"}),
+                    ("cancel_request", {"request_id": "Q1"}), WAIT]
+        assert not ctx["inbound"]
+        return [WAIT]
+
+    await diagnose(store, monkeypatch, respond, menus=menus, max_concurrent_model_calls=k)
+    events, _ = terminal(store)
+    assert [e["request_id"] for e in events if e.get("name") == "request"] == ["Q1"]
+    assert [e["outcome"] for e in events if e.get("name") == "cancel_request"] == [
+        "REJECTED", "ACCEPTED",
+    ]
+
+
+async def test_duplicate_wire_hook_after_authorization(store, monkeypatch):
+    send = httpx.AsyncClient.send
+    rejected = []
+
+    async def duplicate(self, request, **kwargs):
+        response = await send(self, request, **kwargs)
+        if attempt := current_attempt.get():
+            assert attempt.launched.done()
+            [hook] = self.event_hooks["request"]
+            with pytest.raises(ModelCallFailed, match="DUPLICATE_MODEL_DISPATCH"):
+                await hook(request)
+            rejected.append(attempt.turn)
+        return response
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", duplicate)
+    async with asyncio.timeout(10):
+        await diagnose(store, monkeypatch, lambda ctx: [WAIT], max_concurrent_model_calls=2)
+    events, ledger = terminal(store)
+    assert rejected and len(rejected) == len(set(rejected)) == ledger.used[CALL]
+    for kind in ("provider_request", "provider_response"):
+        assert [e["payload"]["turn"] for e in events if e["kind"] == kind] == rejected
+
+
+@pytest.mark.parametrize("limit", [4, 5])
+@pytest.mark.parametrize("sibling_first", [False, True])
+async def test_contended_capacity_retry(store, monkeypatch, transport, limit, sibling_first):
+    from test_ca_a_structural_discovery import query, read, run_captures
+    from test_provider_capacity import LIMIT
+
+    started, done, retry = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    commit = loop._commit_actions
+    owner_calls = 0
+
+    async def provision(*args):
+        await commit(*args)
+        if args[2] == "A1" and owner_calls == 2:
+            with store.transaction() as tx:
+                create_agent(tx, CASE, args[5].get(SCOPING))
+        if args[2] == "A2":
+            done.set()
+
+    monkeypatch.setattr(loop, "_commit_actions", provision)
+
+    async def gate(ctx, n, active):
+        if ctx["capability"] == SCOPING:
+            started.set()
+            if not sibling_first:
+                await retry.wait()
+        elif n == 3:
+            await (done if sibling_first else started).wait()
+        elif n == 4:
+            retry.set()
+
+    trace = transport(gate)
+
+    def respond(ctx):
+        nonlocal owner_calls
+        if ctx["capability"] == GDA:
+            owner_calls += 1
+            if owner_calls == 1:
+                return [read("ip addr")]
+            if owner_calls == 2:
+                return [query()]
+            if owner_calls == 3:
+                return httpx.Response(400, json={"error": LIMIT})
+        return [WAIT]
+
+    async with asyncio.timeout(10):
+        result, _, reads = await run_captures(
+            store, monkeypatch, respond, {"EXAMPLE": {"ip addr": "local sample\n"}},
+            max_concurrent_model_calls=2, quotas={CALL: limit, BudgetResource.NETWORK_READ: 1},
+        )
+    events, ledger = terminal(store)
+    assert len(reads) == 1 and max(n for _, _, n in trace) == 2
+    assert ledger.remaining(CALL) == 0
+    requests = [e["payload"]["reservation"] for e in events if e["kind"] == "provider_request"]
+    assert len(requests) == len(set(requests)) == limit
+    assert ledger.used[CALL] + len(ledger.reservations) == limit
+    original = requests[2]
+    assert original in ledger.reservations
+    assert [e["reservation"] for e in events if e["kind"] == "retry"] == (
+        [original + ":capacity"] if limit == 5 else []
+    )
+    if limit == 5:
+        assert requests[-1] == original + ":capacity" and requests[-1] in ledger.completed
+    else:
+        assert result.termination["reason_code"] == "BUDGET_EXHAUSTED"

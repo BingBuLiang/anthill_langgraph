@@ -144,7 +144,8 @@ async def test_storage_cut_and_resume(tmp_path, monkeypatch, stage):
 
 
 @pytest.mark.parametrize("mode", ["before", "provider", "terminal"])
-async def test_capacity_attempt_keys_and_recovery(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("k", [1, 4])
+async def test_capacity_attempt_keys_and_recovery(tmp_path, monkeypatch, mode, k):
     store = SQLiteDomainStore(tmp_path / "retry.db")
     run, check, commit = runtime.run_case, structured_openai.check_wire_size, loop._commit_model
     wires = []
@@ -204,6 +205,7 @@ async def test_capacity_attempt_keys_and_recovery(tmp_path, monkeypatch, mode):
     monkeypatch.setattr(runtime, "run_case", restart)
     _, _, reads = await run_captures(
         store, monkeypatch, respond, {"EXAMPLE": {"ip addr": "sample\n"}}, submitted=wires,
+        max_concurrent_model_calls=k,
     )
     events, ledger = terminal(store)
     assert len(reads) == 1 and len(wires) == (3 if mode == "before" else 4)

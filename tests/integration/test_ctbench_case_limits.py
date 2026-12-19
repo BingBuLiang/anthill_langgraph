@@ -128,6 +128,7 @@ async def test_cost_guard_blocks_the_second_real_sdk_transport_attempt(tmp_path,
 
 
 @pytest.mark.parametrize("key,value", [
+    ("ANTHILL_MAX_CONCURRENT_MODEL_CALLS", "0"), ("ANTHILL_MAX_CONCURRENT_MODEL_CALLS", "1.5"),
     ("CTBENCH_CASE_TIMEOUT_SECONDS", "0"), ("CTBENCH_CASE_CALL_LIMIT", "-1"),
     ("CTBENCH_CASE_TIMEOUT_SECONDS", ""), ("CTBENCH_CASE_TIMEOUT_SECONDS", "0.5"),
     ("CTBENCH_CASE_CALL_LIMIT_ENABLED", "off"), ("CTBENCH_CASE_DEADLINE_ENABLED", "maybe"),
@@ -238,3 +239,27 @@ def test_finite_ctbench_limits_apply_independently(tmp_path, monkeypatch, bounda
         assert [e["event"] for e in audit] == ["configured", "reserved", "settled"]
         reason = "BUDGET_EXHAUSTED" if boundary == "calls" else "CASE_DEADLINE_REACHED"
         assert result["termination"]["reason_code"] == reason
+
+
+@pytest.mark.parametrize("limit", [None, 2, 4])
+async def test_ctbench_concurrency_reaches_application(tmp_path, monkeypatch, limit):
+    args = SimpleNamespace(archive_sdk=None, topology_show=None, probe=None, no_case_call_limit=False)
+    config = {"OPENAI_API_KEY": "offline", "ANTHILL_MODEL_CONTEXT_TOKENS": "65536"}
+    if limit:
+        config["ANTHILL_MAX_CONCURRENT_MODEL_CALLS"] = str(limit)
+    run_ctbench._configure_case(args, config)
+
+    async def inspect(self, command):
+        return self._max_concurrent_model_calls
+
+    monkeypatch.setattr(run_ctbench.VerificationCaseApplication, "start", inspect)
+    question = "\n".join(
+        f"{family} fault output format: Fault root causes include: (1) Missing. If multiple"
+        for family in ("Route", "Port")
+    )
+    result = await run_ctbench._diagnose(
+        args, SimpleNamespace(question=question, excluded_fault_devices=[]),
+        run_ctbench.SQLiteDomainStore(tmp_path / "case.db"), config,
+        SimpleNamespace(command_catalog={"EXAMPLE": {}}), "offline",
+    )
+    assert result == (limit or 1)

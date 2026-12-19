@@ -72,6 +72,7 @@ def _configure_case(args: argparse.Namespace, config: dict[str, str | None]) -> 
         args.case_call_limit = 0
     else:
         args.case_call_limit = _positive_int(config, "CTBENCH_CASE_CALL_LIMIT", DEFAULT_CASE_CALL_LIMIT)
+    args.max_concurrent_model_calls = _positive_int(config, "ANTHILL_MAX_CONCURRENT_MODEL_CALLS", 1)
     args.case_timeout_seconds = _positive_int(config, "CTBENCH_CASE_TIMEOUT_SECONDS", CASE_MODEL_SECONDS)
     args.no_case_call_limit = args.no_case_call_limit or not config_enabled(
         config, "CTBENCH_CASE_CALL_LIMIT_ENABLED", True,
@@ -194,6 +195,7 @@ async def _diagnose(
         allow_model_raw_output=True, model_factory=backend, roles=roles,
         quotas=quotas,
         case_timeout_seconds=case_timeout_seconds,
+        max_concurrent_model_calls=args.max_concurrent_model_calls,
     )
     return await app.start(StartDiagnosisCommand(
         case_id=case_prefix + uuid4().hex, question=case.question,

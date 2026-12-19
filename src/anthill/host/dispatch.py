@@ -206,10 +206,19 @@ def dispatch(
             raise ValueError("POLICY_DENIED")
         tags = roles.get(instances[actor]["capability"]).tool_tags
         exposed = enabled_actions(tags) | (tools.keys() & set(tags))
-        if "menu" in invocation:
-            exposed.intersection_update(invocation["menu"])
         name, args = tool_arguments(call, exposed)
         args = validate_action(name, args)
+        if "menu" in invocation and name not in invocation["menu"]:
+            # No inbound request was offered. Do not disclose other agents' requests.
+            if name == "report":
+                raise ValueError("REQUEST_CLOSED")
+            # Only this batch's committed REQUEST can create a new cancellation right.
+            if name != "cancel_request" or not any(
+                event["name"] == "request" and event["outcome"] == "ACCEPTED"
+                and event.get("request_id") == args["request_id"] and not event["reused"]
+                for event in prior
+            ):
+                raise ValueError("POLICY_DENIED")
         # Topology scans charge the Case before the graph delta's own savepoint.
         topology_write = name in {"record_topology", "correct_topology"}
         with nullcontext() if topology_write else tx.savepoint():

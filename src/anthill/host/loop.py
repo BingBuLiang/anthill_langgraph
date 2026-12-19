@@ -309,7 +309,7 @@ class PreparedTurn:
 
 def _prepare_turn(
     store, case_id, actor, roles, authorize, resolve, project, tools, measure, *,
-    concurrent=False, defer_budget=False,
+    defer_budget=False,
 ):
     turn = uuid4().hex
     with store.transaction() as tx:
@@ -432,7 +432,7 @@ def _prepare_turn(
                 return
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
-            **({"menu": [item["function"]["name"] for item in menu]} if concurrent else {}),
+            menu=[item["function"]["name"] for item in menu],
             **({"handoff": handoff} if handoff else {}),
             **({"report_opportunity": "advisory"} if "report_opportunity" in context else {}),
             basis=context.get("projection", {}).get("source_revision"),
@@ -945,7 +945,7 @@ async def run_case(
                     try:
                         prepared = _prepare_turn(
                             store, case_id, actor, roles, authorize, resolve, project, available,
-                            measure, concurrent=True, defer_budget=bool(inflight),
+                            measure, defer_budget=bool(inflight),
                         )
                     except BudgetExceeded:
                         # The speculative transaction rolled back. Retry after an occupied slot moves.
