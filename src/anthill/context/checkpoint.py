@@ -61,6 +61,28 @@ def _digest(case_id, actor, state):
     return sha256(dumps([case_id, actor, state], sort_keys=True).encode()).hexdigest()
 
 
+def _read_identity(reply, actions):
+    """Compare original executions independently of which bodies are resident today."""
+    calls = reply.get("tool_calls", ())
+    if not calls or len(calls) != len(actions):
+        return None
+    identity = []
+    for i, (call, action) in enumerate(zip(calls, actions, strict=True)):
+        result = action.get("result")
+        if (action["ordinal"] != i or action["name"] != "read_observation"
+                or call["function"]["name"] != action["name"] or action["outcome"] != "EXECUTED"
+                or not isinstance(result, dict) or result.get("status") != "OK"
+                or not result.get("_redelivered") or not result.get("_archive_digest")
+                or result.get("window_truncated") or result.get("continuation")):
+            return None
+        args = strict_json(call["function"]["arguments"])
+        if not (args.get("lines") or args.get("byte_range")):
+            return None
+        identity.append(({k: v for k, v in args.items() if v is not None},
+                         {k: v for k, v in result.items() if k != "reused"}))
+    return reply.get("content"), dumps(identity, sort_keys=True)
+
+
 def _valid_boundary(tx, case_id, actor, events, state, units):
     boundary = state.get("boundary")
     if type(boundary) is not int or boundary < 0:
@@ -73,12 +95,27 @@ def _valid_boundary(tx, case_id, actor, events, state, units):
         return False
     if not set(state["compact"]) <= set(state["folded"]):
         return False
+    sources = state.get("repeated_content_sources", {})
+    if (
+        not isinstance(sources, dict)
+        or (state.get("version") == 3) != bool(sources)
+        or not all(isinstance(v, str) for v in sources.values())
+        or not sources.keys() <= set(state["folded"])
+        or set(sources.values()).intersection(state["folded"])
+    ):
+        return False
+    protected = set(sources.values())
+    originals = {}
     turns, ranges, recorded = set(), {}, []
     first_bytes = {}
     last = 0
     for sequence, event in events:
         if event["kind"] in {"response", "action", "delivery"}:
             last = sequence
+        if event["kind"] == "delivery":
+            if event.get("turn") in protected or event.get("turn") in sources:
+                return False
+            originals.clear()
         if event["kind"] == "response":
             turn = event["turn"]
             owner, reply, finished = tx.turn(case_id, turn)
@@ -86,12 +123,26 @@ def _valid_boundary(tx, case_id, actor, events, state, units):
                 return False
             if finished and reply and (reply.get("content") or reply.get("tool_calls")):
                 recorded.append([turn, sequence])
-            if turn not in state["folded"]:
+            if turn not in state["folded"] and turn not in protected:
                 continue
-            if not finished or not reply or reply.get("content"):
+            if not finished or not reply:
+                return False
+            actions = tx.actions(case_id, turn)
+            if turn in protected or turn in sources:
+                if not reply.get("content"):
+                    return False
+                identity = _read_identity(reply, actions)
+                if identity is None:
+                    return False
+                if turn in protected:
+                    originals[turn] = identity
+                elif originals.get(sources[turn]) != identity:
+                    return False
+            if turn in protected:
+                continue
+            if reply.get("content") and turn not in sources:
                 return False
             calls = reply.get("tool_calls", ())
-            actions = tx.actions(case_id, turn)
             if (
                 not calls
                 or len(calls) != len(actions)
@@ -113,6 +164,8 @@ def _valid_boundary(tx, case_id, actor, events, state, units):
     for key, row in historical_sources(events).items():
         ranges[acquisition(*key)] = len(row["text"].encode())
         first_bytes[acquisition(*key)] = len(row["text"][:1].encode())
+    if sources and (not recorded or recorded[-1][0] in sources):
+        return False
     if units is not None and units != recorded:
         return False
     if boundary != last or turns != set(state["folded"]) or len(turns) != len(state["folded"]):
@@ -184,7 +237,10 @@ def checkpoint(tx, case_id, actor):
             manifest, units = [saved, source, row.get("input_digest")], source["units"]
         if (
             not isinstance(saved, dict)
-            or saved.get("version") != 2
+            or saved.get("version") not in (2, 3)
+            or (saved["version"] == 3 and (
+                "before_tokens" not in row or "checkpoint_ref" not in saved
+            ))
             or row.get("digest") != _digest(case_id, actor, manifest)
         ):
             continue
@@ -336,11 +392,13 @@ def _compact(record, index=()):
     return {**record, "actions": actions}
 
 
-def _record(turn, sequence, batch):
+def _record(turn, sequence, batch, *, source=None):
     """Return an indivisible public action record and independently resident bodies."""
     reply, *results = batch
     calls = reply.get("tool_calls", ())
-    if not calls or reply.get("content") or len(calls) != len(results):
+    if reply.get("content") and (not source or source[0].get("content") != reply["content"]):
+        return None
+    if not calls or len(calls) != len(results):
         return None
     actions, bodies = [], []
     for call, result in zip(calls, results, strict=True):
@@ -451,13 +509,20 @@ def present(output, units, state):
     output["source_revision"]["units"] = [[t, seq] for t, seq, _, _ in units]
     messages = output["native_history"]
     folded = set(state["folded"])
+    sources = state.get("repeated_content_sources", {})
+    protected = set(sources.values())
+    originals = {}
     kept, index, positions, bodies = [], [], [], []
     pending = _pending_saves(messages, units, output.get("diagnostic_coverage", ()))
     start = 0
     for turn, sequence, first, last in units:
         kept.extend(messages[start:first])
         batch = messages[first:last]
-        record = _record(turn, sequence, batch) if turn in folded else None
+        if turn in protected:
+            originals[turn] = batch
+        record = None
+        if turn in folded and turn not in protected:
+            record = _record(turn, sequence, batch, source=originals.get(sources.get(turn)))
         if record and turn not in pending:
             item, resident = record
             index.append(_compact(item, index) if turn in state["compact"] else item)
@@ -800,12 +865,19 @@ def _preserves(tx, case_id, actor, before, after, change, candidate, journal):
         tx, case_id, actor, before, after, change, candidate, journal
     ):
         return False
+    sources = candidate.get("repeated_content_sources", {})
+    originals = {}
+    protected = set(sources.values())
     resident = list(before.get("resident_material", ()))
     for (turn, sequence, old), (_, _, new) in zip(_units(before), _units(after), strict=True):
+        if turn in protected:
+            if not isinstance(new, list) or old[0] != new[0]:
+                return False
+            originals[turn] = old
         if old == new:
             continue
         if isinstance(new, dict) and isinstance(old, list):
-            record = _record(turn, sequence, old)
+            record = _record(turn, sequence, old, source=originals.get(sources.get(turn)))
             if turn not in change.get("folded", ()) or not record or new != record[0]:
                 return False
             resident.extend(record[1])
@@ -885,10 +957,53 @@ def _preserves(tx, case_id, actor, before, after, change, candidate, journal):
     return True
 
 
-def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
+def _repeat_plan(view, state, history, repeated_reads, journal):
+    """Fold only complete, replaced copies. A mixed turn is never split."""
+    manifest = view["source_revision"]["presentation"]
+    closed = {
+        (t, i) for t, i, _, reason, pending in manifest.get("closed", ())
+        if reason == "REPLACED" and not pending
+    }
+    eligible = closed.intersection(repeated_reads)
+    deliveries = {e["turn"] for _, e in journal if e["kind"] == "delivery"}
+    raw = {actions[0]["turn"]: (reply, actions) for reply, actions in history if actions}
+    sources = state.get("repeated_content_sources", {})
+    protected = set(sources.values())
+    first, copies = {}, {}
+    if not eligible:
+        return {}
+    latest = view["source_revision"]["units"][-1][0]
+    for turn, _, batch in _units(view):
+        if (turn == latest or turn in deliveries or not isinstance(batch, list)
+                or len(batch) < 2 or any((turn, i) not in eligible for i in range(len(batch) - 1))):
+            continue
+        identity = _read_identity(*raw[turn])
+        if identity is None:
+            continue
+        # A matching archived read need not have the same current presentation.
+        projected = [loads(m["content"]).get("result", {}) for m in batch[1:]]
+        if any("text" in r or "text_segments" in r or not r.get("restore") for r in projected):
+            continue
+        # Cache hits differ from the first read. Keep each action's actual flag in the index.
+        for result in projected:
+            result.pop("reused", None)
+        origin = first.setdefault((identity, dumps(projected, sort_keys=True)), turn)
+        if origin != turn and turn not in protected:
+            copies[turn] = origin
+    if not copies:
+        return {}
+    folded = set(state["folded"]) | copies.keys()
+    change = {"folded": [t for t, _ in view["source_revision"]["units"] if t in folded]}
+    links = {t: src for t, src in copies.items() if raw[t][0].get("content")}
+    if links:
+        change.update(version=3, repeated_content_sources={**sources, **links})
+    return change
+
+
+def prepare(tx, case_id, actor, context, project, measure, *, rejected=False, repeated_reads=()):
     """Run in the existing exclusive Case transaction. Never confirm deliveries here."""
     initial = cost = measure(context)
-    if not rejected and not cost.reached(70):
+    if not rejected and not cost.reached(70) and not repeated_reads:
         return context
     history = tx.history(case_id, actor)
     original = state = checkpoint(tx, case_id, actor)
@@ -896,11 +1011,16 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
     journal = list(tx.actor_events(case_id, actor, kinds=("response", "action", "delivery")))
     boundary = journal[-1][0] if journal else 0
     responses = [r["turn"] for _, r in journal if r["kind"] == "response"]
+    plan = {}
+    if repeated_reads:
+        plan = _repeat_plan(context["projection"], state, history, repeated_reads, journal)
+    if not plan and not rejected and not cost.reached(70):
+        return context
     attempts = 0
     signature = _digest(
         case_id,
         actor,
-        [boundary, state, asdict(cost), context["projection"].get("source_revision")],
+        [boundary, state, asdict(cost), source] + ([plan] if plan else []),
     )
     if (
         not rejected
@@ -959,6 +1079,14 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             tx, case_id, actor, context["projection"], view, change, candidate, journal
         ):
             return False
+        if change == plan:
+            before = context["projection"]
+            if any(source.get(k) != view["source_revision"].get(k)
+                   for k in ("origins", "delivery_cost")):
+                return False
+            spans = raw_spans(tx, case_id, projected_results(before), before["material_refs"])
+            if spans != raw_spans(tx, case_id, projected_results(view), view["material_refs"]):
+                return False
         measured = measure(proposed)
         attempts += 1
         if measured.improves(cost, rejected=rejected):
@@ -966,7 +1094,10 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             return True
         return False
 
-    if not state["light"] and (
+    if plan:
+        trial(**plan)
+    pressure = rejected or cost.reached(70)
+    if pressure and not state["light"] and (
         context["projection"].get("evidence_index")
         or len(context["projection"].get("observation_summary", ())) > 1
     ):
@@ -989,10 +1120,12 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             ):
                 trial(compact=[*state["compact"], item["turn"]])
 
-    compact_history()
+    if pressure:
+        compact_history()
     if rejected or cost.reached(85):
+        protected = set(state.get("repeated_content_sources", {}).values())
         for turn in responses[:-1]:
-            if turn in state["folded"]:
+            if turn in state["folded"] or turn in protected:
                 continue
             if target_met():
                 break

@@ -232,7 +232,7 @@ def _read_progress(action):
     return action["name"] != "query_topology" and _recovery_progress(action)
 
 
-def _read_guard(tx, case_id, actor, task_id, basis):
+def _read_guard(tx, case_id, actor, task_id, basis, *, repeated_reads=None):
     """Rebuild the no-progress interval from committed exchanges, including after restart."""
     history = tx.history(case_id, actor)
     if (len(history) < STALL_ROUNDS or not basis.get("execution")
@@ -263,9 +263,10 @@ def _read_guard(tx, case_id, actor, task_id, basis):
             break
 
     guards = []
-    for _, call, event, count in repeated_actions(
+    occurrences = {} if repeated_reads is not None else None
+    for key, call, event, count in repeated_actions(
         interval[::-1], journal=journal, actor=actor, task_id=task_id,
-        execution=basis["execution"], read_rounds=True,
+        execution=basis["execution"], read_rounds=True, occurrences=occurrences,
     ):
         result = event.get("result") or {}
         if (count < STALL_ROUNDS or event["outcome"] != "EXECUTED" or result.get("status") != "OK"
@@ -275,6 +276,8 @@ def _read_guard(tx, case_id, actor, task_id, basis):
         _, args = tool_arguments(call, {"read_observation"})
         if (args.get("lines") and args["lines"] == result.get("lines_read")
                 or args.get("byte_range") and args["byte_range"] == result.get("byte_range")):
+            if repeated_reads is not None:
+                repeated_reads.update(occurrences[key])
             guards.append({"turn": event["turn"], "ordinal": event["ordinal"], "rounds": count})
     return guards, blocked
 
@@ -447,11 +450,12 @@ def _prepare_turn(
             hidden.add("cancel_request")
         if actor != owner:
             hidden.update(("handoff", "save_diagnosis", "finish_diagnosis"))
+        repeated_reads = set()
         guarded, blocked = [], 0
         if not handoff and not context["events"] and "read_observation" in tools:
             repeated, blocked = _read_guard(
                 tx, case_id, actor, row.get("task_id"),
-                context["projection"].get("source_revision", {}),
+                context["projection"].get("source_revision", {}), repeated_reads=repeated_reads,
             )
             guarded = [item for item in repeated if item["rounds"] >= READ_BLOCK_ROUNDS]
             if repeated and not notice:
@@ -485,7 +489,8 @@ def _prepare_turn(
 
         if measure and project:
             try:
-                context = prepare(tx, case_id, actor, context, project, cost)
+                context = prepare(tx, case_id, actor, context, project, cost,
+                                  repeated_reads=repeated_reads)
             except (BudgetExceeded, ModelCallFailed, ContractViolation, PermissionDenied) as error:
                 if defer_budget and isinstance(error, BudgetExceeded):
                     raise

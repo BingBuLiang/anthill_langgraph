@@ -42,7 +42,8 @@ def topology_discovery_feedback(journal, actor):
     }
 
 
-def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds=False):
+def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds=False,
+                     occurrences=None):
     """Yield equivalent calls, their latest event and count. Never expose private events on wire.
 
     Feedback counts occurrences of the last batch's actions. For Host admission count
@@ -247,6 +248,8 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
             if signature != expected or pos < start:
                 stopped.add(key)
                 continue
+            if occurrences is not None:
+                occurrences.setdefault(key, []).append((event["turn"], event["ordinal"]))
             if not read_rounds or last_round.get(key) != offset:
                 counts[key] += 1
                 last_round[key] = offset
