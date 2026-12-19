@@ -55,10 +55,9 @@ Q37 公开题面含 route faults 限定，执行前须离线复核原题允许�
 
 首批最多 500 次、4200 秒 Case 期限合计，扩展最多 1100 次、9000 秒。全部串行 Case 期限合计 13200 秒，约 3 小时 40 分，另计启动、归档和审查时间。次数按 Host LLM_CALL 记账，另按实际 HTTP 尝试对账，含任务解释、失败及重试。原 NETWORK_READ 与全局 LLM_TOKEN 无独立硬限，不把 CLI 回放次数、请求字节或预估 Token 当作收费 Token。每次响应记录输入、缓存命中/未命中、输出及总 Token。
 
-- 显式开启 CTBENCH_CASE_CALL_LIMIT_ENABLED、CTBENCH_CASE_DEADLINE_ENABLED，按表设置 CTBENCH_CASE_CALL_LIMIT、CTBENCH_CASE_TIMEOUT_SECONDS 和 CTBENCH_MAX_MODEL_COST_USD。禁用无调用上限模式。调用、期限或金额任一先达即按原路径停。若在更早阶段发生费用阻断，按实际日志记录，不能推断已结案。
-- 运行前独立核对当日官方峰值无缓存输入和输出单价，留存日期、币种、价卡及模型。按 USD / 百万 Token 配置 CTBENCH_INPUT_USD_PER_MTOK、CTBENCH_OUTPUT_USD_PER_MTOK，均不得低于有效最高适用单价及仓内 guard 下限。确保当前模型、最大上下文、输出及收费项均被 guard 覆盖。无法验证则停，不沿用猜测价格。
-- 现有 guard_case_model_cost 在每次请求前预留 `(1048576 × 输入单价 + max_tokens × 输出单价) / 1000000`。累计无缓存计价加预留超单 Case 上限则拒发。这比最终账单可能更保守。已结算无缓存估值用实际 prompt_tokens、completion_tokens 按上述费率计算，实际费用另以包含缓存折扣的供应商账单为准，二者不可混报。
-- 现有 guard 是单 Case 级。以固定 12 个槽位和每槽金额控制总额，不重用未花完额度。启动每对前核对本阶段已用与未结算预留，加本对全额不得越限。缺 usage、未结算请求、未知费率、服务版本漂移、权限越界、答案泄漏或计费异常即停止整个批次，未确认金额按最坏预留冻结。首次异常保留证据，不自动补跑。首批若同题双组均因预算无正式结果，暂停复核可行性，不自动加钱。
+- 显式开启 CTBENCH_CASE_CALL_LIMIT_ENABLED、CTBENCH_CASE_DEADLINE_ENABLED，按表设置 CTBENCH_CASE_CALL_LIMIT 和 CTBENCH_CASE_TIMEOUT_SECONDS。禁用无调用上限模式。调用次数或期限先达即按原路径停。表中金额属于实验授权范围，CTBench 不自动执行金额限制。无法保证遵守授权时不得启动。
+- 运行前独立核对当日官方峰值无缓存输入和输出单价，留存日期、币种、价卡及模型。按 USD / 百万 Token 配置 CTBENCH_INPUT_USD_PER_MTOK、CTBENCH_OUTPUT_USD_PER_MTOK。用已知输入及输出 Token 计算无缓存估值，实际费用以包含缓存折扣的供应商账单为准，二者不可混报。
+- 以固定 12 个槽位和每槽金额控制总额，不重用未花完额度。启动每对前核对本阶段已用与未结算预留，加本对全额不得越限。缺 usage、未结算请求、未知费率、服务版本漂移、权限越界、答案泄漏或计费异常即停止整个批次，未确认金额按最坏预留冻结。首次异常保留证据，不自动补跑。首批若同题双组均因预算无正式结果，暂停复核可行性，不自动加钱。
 
 ## 5. 评分与失败归因
 

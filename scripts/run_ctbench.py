@@ -4,9 +4,10 @@ import asyncio
 import json
 import re
 import sys
-from contextlib import ExitStack
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
+from decimal import Decimal, DecimalException
 from functools import partial
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
@@ -34,7 +35,6 @@ from anthill.entrypoints.presentation import CaseRunResult
 from anthill.entrypoints.replay import export_replay
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.evidence.raw_outputs import RawOutputStore
-from anthill.experiments.cost_guard import guard_case_model_cost
 from anthill.experiments.model_audit import archive_sdk_http
 from anthill.host.budget import CASE_MODEL_SECONDS, DEFAULT_QUOTAS, BudgetResource
 from anthill.host.policy import HostPolicy, ReadPermissionPolicy
@@ -204,6 +204,38 @@ async def _diagnose(
     ))
 
 
+def _export_cost(directory: Path, config, events) -> None:
+    """Estimate uncached spend from completed calls without touching the SDK."""
+    rates = (config.get("CTBENCH_INPUT_USD_PER_MTOK"), config.get("CTBENCH_OUTPUT_USD_PER_MTOK"))
+    if not any(rates):
+        return
+    try:
+        incoming, outgoing = (Decimal(rate or "") for rate in rates)
+        if any(not rate.is_finite() or rate < 0 for rate in (incoming, outgoing)):
+            raise ValueError("invalid token price")
+        spent = Decimal(0)
+        with (directory / "case-cost.jsonl").open("x", encoding="utf-8") as log:
+            print(json.dumps({"event": "configured", "input_rate": str(incoming),
+                              "output_rate": str(outgoing)}), file=log)
+            for event in events:
+                if event["kind"] != "provider_response":
+                    continue
+                usage = event["payload"]
+                prompt, total = usage.get("prompt_tokens"), usage.get("usage_tokens")
+                if type(prompt) is not int or type(total) is not int or not 0 <= prompt <= total:
+                    print(json.dumps({"event": "unknown", "turn": usage.get("turn")}), file=log)
+                    continue
+                completion = total - prompt
+                spent += (prompt * incoming + completion * outgoing) / 1_000_000
+                print(json.dumps({
+                    "event": "settled", "turn": usage.get("turn"), "attempt": usage.get("attempt"),
+                    "prompt_tokens": prompt, "completion_tokens": completion,
+                    "spent_uncached_usd": str(spent),
+                }), file=log)
+    except (DecimalException, ValueError, OSError) as exc:
+        print(f"ctbench: cost export: {exc}", file=sys.stderr)
+
+
 def _export_diagnosis_graphs(db_path: Path, case_id: str, directory: Path) -> None:
     try:
         errors = export_graphs(db_path, case_id, directory)
@@ -258,6 +290,7 @@ async def run(
     if answer is not None:
         print(answer, flush=True)
     diagnosis_events = result.diagnosis_trace
+    _export_cost(directory, config, diagnosis_events)
     _export_diagnosis_graphs(db_path, result.case_id, directory)
     _export_trajectory(db_path, directory, result.case_id, diagnosis_events)
     export_replay(config, db_path, result.case_id, directory, sdk_root=directory)
@@ -284,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--archive-sdk", action=argparse.BooleanOptionalAction,
                         help="Keep private, redacted SDK HTTP samples in the fresh run directory")
     parser.add_argument("--no-case-call-limit", action="store_true",
-                        help="Disable the call-count cap only with the explicit cost guard.")
+                        help="Disable the call-count cap with verification_research=True.")
     parser.add_argument("--model")
     parser.add_argument("--timeout", type=float, default=10)
     parser.add_argument("--probe", nargs=2, metavar=("DEVICE", "COMMAND"))
@@ -331,11 +364,9 @@ def _run_in_directory(
             prefix=f"{run_id}-", suffix=f"-Q{case.question_number}", dir=directory.parent,
         ))
     print(f"ctbench_run_dir={directory.resolve()}", flush=True)
-    with ExitStack() as stack:
-        if args.archive_sdk and not args.probe:
-            stack.enter_context(archive_sdk_http(directory, config.get("OPENAI_API_KEY")))
-        if not args.probe and (args.no_case_call_limit or "CTBENCH_MAX_MODEL_COST_USD" in config):
-            stack.enter_context(guard_case_model_cost(directory, config))
+    archive = (archive_sdk_http(directory, config.get("OPENAI_API_KEY"))
+               if args.archive_sdk and not args.probe else nullcontext())
+    with archive:
         return asyncio.run(run(args, case, directory, config, roles=None))
 
 if __name__ == "__main__":

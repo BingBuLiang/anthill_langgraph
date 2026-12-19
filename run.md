@@ -14,4 +14,4 @@ tar -czf ../anthill_source_audit_1213.1049.tar.gz \
   --exclude='.DS_Store' \
   --exclude='*.pyc' \
   src/anthill/
-MAX_COST_USD=1000 QUESTION_TIMEOUT=$((60*60)) bash scripts/run_public_revision.sh random=10
+QUESTION_TIMEOUT=$((60*60)) bash scripts/run_public_revision.sh random=10

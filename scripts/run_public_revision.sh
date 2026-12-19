@@ -38,7 +38,6 @@ usage() {
     YYYYMMDD-HHmmss-Q<N>.log    该题完整 stdout+stderr
 
 可选环境变量:
-  MAX_COST_USD        每题费用守护上限（美元，写入 CTBENCH_MAX_MODEL_COST_USD）
   QUESTION_TIMEOUT    每题超时秒数（默认 900；0 表示不限制）
   SESSION_DIR         指定会话输出目录（已有目录可继续追加 CSV，方便断点续跑）
   CTBENCH_ARCHIVE_SDK 1/0，是否记录 SDK 轨迹（默认 1）
@@ -51,7 +50,6 @@ usage() {
   bash scripts/run_public_revision.sh all             # 全部 99 题
   bash scripts/run_public_revision.sh random          # 随机抽取单根因 8 题 + 多根因 12 题
   bash scripts/run_public_revision.sh random=21       # 随机抽取 21 题：单根因 10 题、多根因 11 题
-  MAX_COST_USD=2 bash scripts/run_public_revision.sh all
 
 看进度:
   tail -f ./.anthill_runs/session-*/session.log
@@ -330,9 +328,6 @@ main() {
 
   CTBENCH_ARCHIVE_SDK="${CTBENCH_ARCHIVE_SDK:-1}"
   export CTBENCH_ARCHIVE_SDK
-  if [[ -n "${MAX_COST_USD:-}" ]]; then
-    export CTBENCH_MAX_MODEL_COST_USD="$MAX_COST_USD"
-  fi
 
   SESSION_DIR="${SESSION_DIR:-$runs_dir/session-$(date +%Y%m%d-%H%M%S)}"
   mkdir -p "$SESSION_DIR" || return 1
@@ -377,9 +372,6 @@ PY
   log "题目列表(${#numbers[@]} 题): ${numbers[*]}"
   log "结果 CSV: $CSV_FILE"
   log "SDK 轨迹归档: CTBENCH_ARCHIVE_SDK=$CTBENCH_ARCHIVE_SDK"
-  if [[ -n "${MAX_COST_USD:-}" ]]; then
-    log "每题费用上限: $MAX_COST_USD USD"
-  fi
   if ((use_timeout)); then
     log "每题超时: ${QUESTION_TIMEOUT}s"
   fi
