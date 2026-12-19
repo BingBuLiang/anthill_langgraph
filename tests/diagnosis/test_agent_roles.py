@@ -132,6 +132,9 @@ def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -
     assert "依据已送达的观测增量记录拓扑并保留来源" in instructions
     assert "结构路径不能证明实际转发" in instructions
     assert "HANDOFF 只提交选定的相关拓扑引用" in instructions
+    assert "接口节点的 `device` 属性" in instructions
+    assert "同时引用接口所属设备的节点 ID" in instructions
+    assert "交接前复核" in instructions and "不因读取过配置就纳入交接" in instructions
     assert "交接后继续接受追加探索 REQUEST" in instructions
     assert "REPORT 返回拓扑引用" in instructions
     assert not any(f"`{name}`" in instructions for name in ("observe", "look", "explore", "structure_update"))

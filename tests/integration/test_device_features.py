@@ -351,6 +351,67 @@ async def test_scoping_complete_cli_without_restore(tmp_path, monkeypatch, node_
         assert not any(e["kind"] == "feature_discovered" for e in events)
 
 
+async def first_handoff_topology(store, monkeypatch, configs, steps, question):
+    def respond(ctx):
+        return [steps.pop(0)] if ctx["capability"] == SCOPING else [WAIT]
+
+    captures = {d: {COMMAND: text} for d, text in configs.items()}
+    _, wires, _ = await run_captures(store, monkeypatch, respond, captures,
+                                     root=SCOPING, question=question)
+    return next(ctx["projection"]["topology"] for ctx in wires if ctx["capability"] == GDA)
+
+
+@pytest.mark.parametrize("include_devices", [False, True])
+async def test_interface_handoff_device_scope(tmp_path, monkeypatch, include_devices):
+    """Q66 interface endpoints and Q67 exclusion of an explored switch."""
+    store = SQLiteDomainStore(tmp_path / "interfaces.db")
+    ports = {"PE3:Ethernet1/0/0": "PE3", "SZ_AR:Ethernet1/0/1": "SZ_AR"}
+    configs = {"PE3": "mpls\n", "SZ_AR": "bgp 65001\n", "AGG_SW_01": "stp enable\n"}
+    graph = record_nodes(
+        ["task:question"], *(dict(id=d, type="device") for d in configs),
+        *(dict(id=p, type="interface", properties={"device": d}) for p, d in ports.items()),
+        basis="unresolved", note="Check the link between the two routers.",
+        relations=[dict(source="SZ_AR:Ethernet1/0/1", relation="link", target="PE3:Ethernet1/0/0")],
+    )
+    owners = list(ports.values()) if include_devices else []
+    steps = [graph, *(read(COMMAND, d) for d in configs), query(), handoff("e1", *owners)]
+    initial = await first_handoff_topology(
+        store, monkeypatch, configs, steps, "SZ_AR cannot reach PE3.",
+    )
+    shown = {n["id"]: n["properties"] for n in initial["nodes"]}
+    assert set(shown) == set(ports) | set(owners)
+    assert [e["id"] for e in initial["edges"]] == ["e1"]
+    for port, owner in ports.items():
+        assert shown[port]["device"][0]["value"] == owner
+    assert rows(store) == [item(d, refs=[], note="") for d in owners]
+    if include_devices:
+        assert shown["PE3"]["observed_features"][0]["value"] == "MPLS"
+        assert shown["SZ_AR"]["observed_features"][0]["value"] == "BGP"
+    with store.transaction(write=False) as tx:
+        assert tx.topology(CASE).nodes["AGG_SW_01"].properties["observed_features"][0].value == "STP"
+
+
+async def test_handoff_review_adds_related_device_without_inventing_link(tmp_path, monkeypatch):
+    """Q74 shares a newly relevant device even when its physical link is unknown."""
+    store = SQLiteDomainStore(tmp_path / "review.db")
+    first, peer = "SITE1-SERVERLEAF-02", "SITE1-SERVERLEAF-01"
+    configs = {first: "return", peer: "vxlan vni 11\nevpn\n"}
+    steps = [nodes(first), read(COMMAND, peer), nodes(peer), query(), handoff(first, peer)]
+    initial = await first_handoff_topology(
+        store, monkeypatch, configs, steps, "SITE1-SERVERLEAF-02 reports an address conflict and packet loss.",
+    )
+    shown = {n["id"]: n for n in initial["nodes"]}
+    assert set(shown) == {first, peer}
+    assert {v["value"] for v in shown[peer]["properties"]["observed_features"]} == {"VXLAN", "EVPN"}
+    assert not initial["edges"]
+    assert rows(store) == [item(d, refs=[], note="") for d in (peer, first)]
+    with store.transaction(write=False) as tx:
+        staged = [e["features"] for e in tx.diagnosis_events(CASE)
+                  if e["kind"] == "pending_features" and e["device"] == peer]
+        assert staged == [{"VXLAN": ["O1", None], "EVPN": ["O1", None]}, {}]
+        assert not tx.pending_features(CASE, peer)
+
+
 async def test_cli_then_unseen_window(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "pages.db")
     tail = "nat outbound 2000\nvrrp vrid 1 priority 120\n"
