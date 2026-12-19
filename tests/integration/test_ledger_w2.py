@@ -9,7 +9,7 @@ from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT, inconcl
 from test_structural_assertions_k4 import SCOPING
 
 from anthill.host import loop, runtime
-from anthill.host.history import delivered_messages, formal_reports
+from anthill.host.history import delivered_messages, delivery_receipt, formal_reports
 from anthill.host.report_authority import current_reports
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.reasoning.graph import load_task_graph
@@ -51,9 +51,12 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
     turns, refs, bodies = Counter(), {}, []
     features = ["Security Policy", "NAT", "Routing", "PBR"]
     captures = {
+        **{device: {COMMAND: "unused"} for device in "ACE"},
         "B": {COMMAND: "B next hop down. Policy permits flow.\n"},
         "D": {COMMAND: "PBR selects B next hop.\n"},
     }
+    question = "A cannot reach E. Check the outbound path via B."
+    instruction = "Check PBR next hop. Return NAT remains unverified."
     gap = "B policy permits this flow. Return NAT remains unverified and could change the result."
     run, dispatch = runtime.run_case, loop.dispatch
 
@@ -89,16 +92,23 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
         menu = {t["function"]["name"]: t["function"] for t in bodies[-1]["tools"]}
         assert ("record_claims" in menu) == (role == HVA)
         assert ("update_ledger" in menu) == (role == GDA)
+        ledger = view.get("diagnostic_ledger")
         if role == SCOPING:
+            assert ledger is None
             return {
                 1: [topology(), record(claim("Forbidden")), hypothesis("Forbidden.")],
                 2: [query()],
-                3: [handoff("B")],
+                3: [handoff("B", "C", "D")],
             }[n]
         if role == HVA:
             [rid] = ctx["inbound"]
-            assert len(rows(store)) == 5
+            assert len(rows(store)) == 7
+            assert ctx["task"] == question
+            assert set(ctx["readable_devices"]) == set("ABCDE")
+            assert "excluded_fault_targets" in ctx
+            assert "owner-only" not in str(bodies[-1])
             if rid == "Q1":
+                assert ledger == {"B": {"status": "PENDING"}}
                 if n == 1:
                     assert "E1" in view["material_refs"]
                     return [read(COMMAND, "D")]
@@ -140,7 +150,21 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                 return [record(finding), inconclusive(rid, "No further conclusion."), WAIT]
             assert rid == "Q2"
             if n == 1:
-                assert refs["c2"] in {r["version_ref"] for r in view["cognition"]["nodes"]}
+                message = ctx["events"][0]["message"]
+                assert message["hypothesis"] == refs["h2"] and message["instruction"] == instruction
+                nodes = {r["version_ref"]: r for r in view["cognition"]["nodes"]}
+                assert nodes[refs["c2"]]["statement"] == "PBR redirects."
+                assert nodes[refs["h2"]]["mechanism"] == "PBR directs the flow to the down hop."
+                assert any(
+                    edge["source"]["ref"] == "E2" and edge["target"]["ref"] + "@1" == refs["c2"]
+                    for edge in view["cognition"]["relations"]
+                )
+                assert set(ledger) == {"B", "D"}
+                assert ledger["B"]["features"] == [{"feature": "PBR", "status": "INVESTIGATING"}]
+                assert "E2" in view["material_refs"]
+                span = next(e for e in view["evidence_bodies"] if e["material_ref"] == "E2")
+                assert span["text"] == captures["D"][COMMAND] and span["byte_range"] == [0, 24]
+                assert not any(m["role"] == "tool" for m in bodies[-1]["messages"])
                 return [
                     record(claim("Invalid prefix"), claim("Wrong author", "E1", revise=refs["c2"])),
                     record(claim("Redirected traffic hits the down hop.", refs["c1"])),
@@ -161,10 +185,15 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                 ),
                 WAIT,
             ]
+        assert set(ledger) == {"B", "C", "D"}
         if n == 1:
-            assert rows(store) == [item(refs=[], note="")]
+            assert ledger == {d: {"status": "PENDING"} for d in "BCD"}
+            assert rows(store) == [item(d, refs=[], note="") for d in "BCD"]
             return [update(*(item("B", f) for f in features)), read(COMMAND, "B")]
+        progress = {f["feature"]: f for f in ledger["B"]["features"]}
+        assert set(progress) == set(features)
         if n == 2:
+            assert all(f["status"] == "PENDING" for f in progress.values())
             return [RECORD_SAMPLE, record(claim("Not yet delivered."))]
         if n == 3:
             assert feedback[1]["outcome"] == "REJECTED"
@@ -191,10 +220,15 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
             assert feedback[0]["outcome"] == "REJECTED"
             refs["h2"] = feedback[1]["result"]["hypotheses"][0]
             return [
-                update(item("B", "PBR", "INVESTIGATING", refs=[refs["h2"], refs["c2"]])),
+                update(
+                    item("B", "PBR", "INVESTIGATING", refs=[refs["h2"], refs["c2"]]),
+                    item(
+                        "B", "Security Policy", "INVESTIGATED", refs=[refs["h1"]], note="owner-only"
+                    ),
+                ),
                 save(refs["h2"]),
                 request(refs["h2"], refs["c2"]),
-                request(refs["h2"], "E1"),
+                ("request", dict(request(refs["h2"], "E1")[1], instruction=instruction)),
                 WAIT,
             ]
         if n == 7:
@@ -205,9 +239,20 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
             return [save(refs["h2"], refs["report"])]
         if n == 8:
             assert feedback[0]["result"] == "R1", feedback
+            assert progress["NAT"]["status"] == progress["Routing"]["status"] == "PENDING"
+            assert progress["Security Policy"]["note"] == "owner-only"
+            assert ledger["C"]["status"] == "PENDING"
             name, args = request(refs["h2"], "E1")
-            return [(name, dict(args, instruction="Check for further observations.")), WAIT]
+            return [
+                update(item("B", "Security Policy", "PENDING", refs=[], note="")),
+                (name, dict(args, instruction="Check for further observations.")),
+                WAIT,
+            ]
         if n == 9:
+            assert progress["Security Policy"] == {
+                "feature": "Security Policy",
+                "status": "PENDING",
+            }
             if invalidate == "hypothesis":
                 return [("revise_hypothesis", {"ref": refs["h2"], "mechanism": "New route."})]
             return [("finish_diagnosis", {"results": ["R1"]})]
@@ -227,7 +272,7 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
         captures,
         root=SCOPING,
         submitted=bodies,
-        question="D cannot reach B.",
+        question=question,
     )
     assert (result.status == "COMPLETED") == (not invalidate)
     assert reads == [("B", COMMAND), ("D", COMMAND)]
@@ -240,7 +285,8 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
     assert [a["outcome"] for a in actions(store, "finish_diagnosis")] == [
         "REJECTED" if invalidate else "ACCEPTED"
     ]
-    assert [(r["feature"], r["status"]) for r in rows(store)] == [
+    assert rows(store)[4] == item("B", "Security Policy", refs=[], note="")
+    assert [(r["feature"], r["status"]) for r in rows(store) if r["device"] == "B"] == [
         (None, "PENDING"),
         ("NAT", "PENDING"),
         ("PBR", "INVESTIGATING"),
@@ -249,10 +295,14 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
     ]
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         owner = tx.execution(CASE)[0]
+        assert owner is not None
         graph = load_task_graph(tx, CASE, owner)
         assert graph and len(graph.claims) == (3 if invalidate == "claim" else 4)
         first, second, followup = list(formal_reports(tx, CASE))
         assert second["sender"] == followup["sender"]
+        receipts = {delivery_receipt(tx, CASE, r["sender"], "E2") for r in (first, second)}
+        assert len(receipts) == 2 and None not in receipts
+        assert not delivery_receipt(tx, CASE, owner, "E2")
         versions = (1, 2) if invalidate == "claim" else (1,)
         for version in versions:
             original = graph.claim_at(refs["own"].split("@")[0], version)
@@ -449,7 +499,9 @@ async def test_scoping_expansion_requires_explicit_ledger_update(tmp_path, monke
         if n == 2:
             assert ctx["events"][0]["message"]["primitive"] == "REPORT"
             assert rows(store) == [item(refs=[], note="")]
+            assert "F" not in ctx["projection"]["diagnostic_ledger"]
             return [update(item("F", "Routing"))]
+        assert ctx["projection"]["diagnostic_ledger"]["F"]["status"] == "PENDING"
         return [WAIT]
 
     await run_captures(

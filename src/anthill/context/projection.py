@@ -8,6 +8,7 @@ from anthill.context.checkpoint import checkpoint, present
 from anthill.context.cognition import diagnosis_context, incoming_relations, project_knowledge
 from anthill.context.feedback import repetition_feedback, topology_discovery_feedback
 from anthill.context.history import message_view, project_message, segment, unique_text
+from anthill.context.ledger import compact_ledger, investigation_view
 from anthill.context.observation import evidence_metadata, observation_index
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.anchors import capture_for, verify_slice
@@ -31,6 +32,7 @@ from anthill.host.history import (
     source_revision,
 )
 from anthill.host.instances import Workspace
+from anthill.host.policy import owns_diagnostic_task
 from anthill.reasoning.graph import load_task_graph, resolve_target, statement_at
 from anthill.topology.versions import entity_ref, topology_id, topology_version
 
@@ -45,11 +47,16 @@ def model_input(context):
 def _model_projection(original):
     projection = original.copy()
     if original.get("evidence_index"):
-        states = original["source_revision"]["presentation"]["evidence_states"]
+        manifest = original["source_revision"]["presentation"]
+        states = manifest["evidence_states"]
         projection["evidence_index"] = [
             dict(row, consumption=state, referenceable=state != "INDEX_ONLY")
             for row, state in zip(original["evidence_index"], states, strict=True)
         ]
+        if manifest.get("inspect_index"):
+            for row in projection["evidence_index"]:
+                if row["consumption"] == "INDEX_ONLY":
+                    row["inspect_evidence"] = {"ref": row["version_ref"]}
     graph = original.get("cognition", {})
     aliases = {}
     if graph.get("relations"):
@@ -275,7 +282,8 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     """Read existing stores and return only references eligible for wire confirmation."""
     state = checkpoint(tx, case_id, actor) if state is None else state
     case, selection, observations = snapshot(tx, case_id)
-    role = tx.instances(case_id)[actor]["capability"]
+    instance = tx.instances(case_id)[actor]
+    role = instance["capability"]
     structure = selection.citation_basis()
     output, refs, received = project_history(
         tx, case_id, actor, history, structure, state=state,
@@ -310,6 +318,8 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                 "PREVIOUSLY_DELIVERED" if pin in delivered else "INDEX_ONLY"
                 for pin in (row["version_ref"] for row in view["evidence_index"])
             ]
+            if role == VERIFIER and "inspect_evidence" in roles.get(role).tool_tags:
+                view["source_revision"]["presentation"]["inspect_index"] = True
         return view
 
     incoming_evidence, by_message = set(), {}
@@ -473,6 +483,23 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         refs.update(row["result_ref"] for row in diagnostic.get("diagnostic_coverage", ()))
     _project_evidence(tx, case_id, actor, output, refs, material, delivered, source_refs,
                       shared, chosen, excluded, boundary["segments"])
+    request = None
+    if verification and assigned:
+        active = tx.active_request(case_id, actor)
+        if active in requests and formal_request(tx, case_id, active) in assigned:
+            request = tx.message(case_id, active)
+    if request or (role == GENERAL and owns_diagnostic_task(tx, case_id, actor)):
+        entries = tx.ledger_entries(case_id, instance["task_id"])
+        ledger = investigation_view(
+            entries,
+            delivered=delivered,
+            assigned=assigned,
+            request=request,
+            graph=graph,
+            evidence=output["evidence_index"],
+        )
+        if ledger or not request:
+            output["diagnostic_ledger"] = ledger
     output["material_refs"] = sorted(refs)
     return presentation()
 
@@ -506,6 +533,11 @@ def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, 
         )
         if current.pop("skill_catalog", None) != context.get("skill_catalog"):
             raise PermissionDenied("MODEL_INPUT_SKILLS_CHANGED")
+        level = projection.get("source_revision", {}).get("presentation", {}).get("ledger_level")
+        if level is not None:
+            if level not in (1, 2, 3) or not current.get("diagnostic_ledger"):
+                raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
+            current = compact_ledger(current, level)
         if _model_projection(current) != projection:
             raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
     for pin in (current if project else projection).get("material_refs", ()):

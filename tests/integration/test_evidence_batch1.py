@@ -73,6 +73,10 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
             assert {r["material_ref"] for r in bodies} == (set() if pressure else expected)
             for i, line in enumerate(lines, 1):
                 assert messages.count(line) == int(not pressure and f"E{i}" in expected)
+            if actor == HVA and pressure:
+                for row in view["evidence_index"]:
+                    assert not row["referenceable"] and row["consumption"] == "INDEX_ONLY"
+                    assert row["inspect_evidence"] == {"ref": row["version_ref"]}
             for row in bodies:
                 assert row["device"] == "A" and row["command"] == command
             assert not view.get("cognition", {}).get("nodes") or actor == HVA

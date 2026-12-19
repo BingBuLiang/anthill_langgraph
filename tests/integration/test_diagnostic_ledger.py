@@ -217,6 +217,11 @@ async def test_wire_authority_and_knowledge(tmp_path, monkeypatch):
         if n == 7:
             assert rows(store) == [item(refs=[pins["h"]], note="revised")]
             assert feedback[1]["result"]["current"].endswith("@2")
+            assert ctx["projection"]["diagnostic_ledger"]["B"] == {
+                "status": "PENDING",
+                "note": "revised",
+                "unavailable_refs": [pins["h"]],
+            }
             return [update(item(refs=[pins["h"]])), update(item(note=""))]
         if n == 8:
             assert feedback[0]["outcome"] == "REJECTED"
@@ -270,6 +275,9 @@ async def test_transaction_fault_and_committed_prefix(tmp_path, monkeypatch):
         if n == 1:
             return [update(item(status="UNRESOLVED", note="open")),
                     update(item(status="INVESTIGATED"), item("D", "NAT"))]
+        assert ctx["projection"]["diagnostic_ledger"] == {
+            "B": {"status": "UNRESOLVED", "note": "open"},
+        }
         return [WAIT]
 
     await scenario(store, monkeypatch, respond)
@@ -322,6 +330,7 @@ async def test_forced_empty_transfer(tmp_path, monkeypatch):
     def respond(ctx):
         if ctx["capability"] == SCOPING:
             return [handoff()]
+        assert ctx["projection"]["diagnostic_ledger"] == {}
         return [WAIT]
 
     await scenario(store, monkeypatch, respond)
@@ -353,12 +362,19 @@ async def test_task_isolation_and_nonowner(tmp_path, monkeypatch):
             return {1: [topology()], 2: [query()], 3: [handoff("B")]}[n]
         assert ("update_ledger" in menus[-1]) == (actor != actors["rogue"])
         if n == 1:
-            return [update(item("B", "NAT", note=actor)), WAIT]
+            if actor == actors["rogue"]:
+                assert "diagnostic_ledger" not in ctx["projection"]
+                return [update(item("B", "NAT")), WAIT]
+            note = "primary" if actor == actors["root"] else "other"
+            return [update(item("B", "NAT", note=note))]
+        [feature] = ctx["projection"]["diagnostic_ledger"]["B"]["features"]
+        assert feature["note"] == ("primary" if actor == actors["root"] else "other")
         return [WAIT]
 
     await scenario(store, monkeypatch, respond, menus=menus)
-    assert rows(store)[1]["note"] == actors["root"]
-    assert rows(store, "T1")[1]["note"] == actors["other"]
+    assert rows(store)[1]["note"] == "primary"
+    assert rows(store, "T1")[1]["note"] == "other"
+    assert turns[actors["root"]] >= 2 and turns[actors["other"]] >= 2
     assert next(e for e in actions(store) if e["actor"] == actors["rogue"])[
         "reason_code"
     ] == "POLICY_DENIED"

@@ -10,6 +10,7 @@ from anthill.context.history import (
     historical_sources,
     historical_views,
 )
+from anthill.context.ledger import compact_ledger
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.anchors import window_ref
@@ -41,6 +42,7 @@ _FOLDABLE = {
     "record_hypotheses",
     "revise_hypothesis",
     "record_claims",
+    "update_ledger",
     "list_commands",
     "request",
     "cancel_request",
@@ -316,6 +318,7 @@ def _compact(record, index=()):
             and name
             in {
                 "record_claims",
+                "update_ledger",
                 "record_hypotheses",
                 "revise_hypothesis",
                 "request",
@@ -909,8 +912,11 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
     ):
         return context
 
+    ledger_level = source.get("presentation", {}).get("ledger_level", 0)
+
     def render(candidate):
         view = project(tx, case_id, actor, history, events=context["events"], state=candidate)
+        view = compact_ledger(view, ledger_level)
         # A candidate may change delivery charges, never the task or source snapshot.
         if any(
             view["source_revision"].get(key) != value
@@ -1001,6 +1007,23 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             if any(balance.get(k) is not None and v > balance[k] for k, v in charges.items()):
                 return True
         return cost.blocked or rejected and cost == initial
+
+    # Prefer dropping ledger detail to evicting resident material. Retry the full
+    # authoritative view next turn, even if this turn also folds native history.
+    if needs_space() and context["projection"].get("diagnostic_ledger"):
+        full = context["projection"]
+        if ledger_level:
+            # On provider retry, recover the full view before counting omissions again.
+            full = project(tx, case_id, actor, history, events=context["events"], state=state)
+            full.pop("skill_catalog", None)
+        for level in range(ledger_level + 1, 4):
+            candidate = {**context, "projection": compact_ledger(full, level)}
+            measured = measure(candidate)
+            attempts += 1
+            if measured.improves(cost, rejected=rejected):
+                ledger_level, context, cost = level, candidate, measured
+                if not needs_space():
+                    break
 
     if needs_space():
         delivered = material_delivered(tx, case_id, actor)
