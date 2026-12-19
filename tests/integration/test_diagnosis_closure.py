@@ -259,7 +259,8 @@ async def test_saved_faults_on_wire_and_at_exit(tmp_path, monkeypatch, mode):
         assert [r["result_ref"] for r in feedback[0]["saved_results"]] == ["R1", "R2"]
         if mode == "multi":
             prompt = next(m["content"] for m in wires[-1]["messages"] if m["role"] == "system")
-            assert "联合反事实推理" in prompt and "所有已确认的故障同时消除" in prompt
+            assert "独立或共同导致故障" in prompt and "重复认定为独立根因" in prompt
+            assert "联合反事实推理" not in prompt and "提交所有仍然成立的 CONCLUDE" in prompt
             assert "结案前进行全局复核" in prompt and "尚未解释的重要异常" in prompt
         return [close("R1", "R2", "R1")]
 

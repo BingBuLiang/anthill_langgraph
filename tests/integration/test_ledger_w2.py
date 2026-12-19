@@ -8,6 +8,7 @@ from test_diagnostic_ledger import COMMAND, actions, handoff, item, rows, topolo
 from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT, inconclusive, proposal
 from test_structural_assertions_k4 import SCOPING
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.host import loop, runtime
 from anthill.host.history import delivered_messages, delivery_receipt, formal_reports
 from anthill.host.report_authority import current_reports
@@ -46,13 +47,17 @@ def save(target, *reports):
     return name, args
 
 
-@pytest.mark.parametrize("invalidate", [None, "claim", "hypothesis"])
-async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidate):
+@pytest.mark.parametrize(
+    "invalidate,multi", [(None, False), ("claim", False), ("hypothesis", False), (None, True)]
+)
+async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidate, multi):
+    roles = AgentRoleRegistry.from_package()
     store = SQLiteDomainStore(tmp_path / "workflow.db")
     turns, refs, bodies = Counter(), {}, []
     features = ["Security Policy", "NAT", "Routing", "PBR"]
     captures = {
-        **{device: {COMMAND: "unused"} for device in "ACE"},
+        **{device: {COMMAND: "unused"} for device in "AE"},
+        "C": {COMMAND: "Return port disabled. Peer unreachable.\n"},
         "B": {COMMAND: "B next hop down. Policy permits flow.\n"},
         "D": {COMMAND: "PBR selects B next hop.\n"},
     }
@@ -91,10 +96,17 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
         view = ctx["projection"]
         feedback = view["feedback"]
         menu = {t["function"]["name"]: t["function"] for t in bodies[-1]["tools"]}
+        assert bodies[-1]["messages"][0] == {
+            "role": "system",
+            "content": roles.get(role).instructions,
+        }
+        assert {"record_evidence", "query_topology", "read_cli"} <= menu.keys()
         assert ("record_claims" in menu) == (role == HVA)
         assert ("update_ledger" in menu) == (role == GDA)
         ledger = view.get("diagnostic_ledger")
         if role == SCOPING:
+            assert {"record_topology", "correct_topology", "handoff"} <= menu.keys()
+            assert not {"record_hypotheses", "save_diagnosis"} & menu.keys()
             assert ledger is None
             return {
                 1: [topology(), record(claim("Forbidden")), hypothesis("Forbidden.")],
@@ -102,6 +114,8 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                 3: [handoff("B", "C", "D")],
             }[n]
         if role == HVA:
+            assert {"report", "inform"} <= menu.keys()
+            assert not {"record_hypotheses", "save_diagnosis"} & menu.keys()
             [rid] = ctx["inbound"]
             assert len(rows(store)) == 7
             assert ctx["task"] == question
@@ -136,8 +150,28 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                             request_id=rid,
                             references=[refs["c1"]],
                             coverage="PARTIAL",
-                            verdict="PROVISIONAL",
+                            verdict="REFUTED" if multi else "PROVISIONAL",
                             reason=gap,
+                        ),
+                    ),
+                    WAIT,
+                ]
+            if rid == "Q4":
+                assert multi
+                if n == 1:
+                    assert ctx["events"][0]["message"]["hypothesis"] == refs["h3"]
+                    assert any(e["text"] == captures["C"][COMMAND] for e in view["evidence_bodies"])
+                    return [record(claim("C return port disabled.", "E3"))]
+                assert n == 2
+                return [
+                    (
+                        "report",
+                        dict(
+                            request_id=rid,
+                            references=feedback[0]["result"]["claims"],
+                            coverage="FULL_MECHANISM",
+                            verdict="SUPPORTED",
+                            reason="The disabled port independently prevents return traffic.",
                         ),
                     ),
                     WAIT,
@@ -186,6 +220,13 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                 ),
                 WAIT,
             ]
+        assert {
+            "record_hypotheses",
+            "revise_hypothesis",
+            "save_diagnosis",
+            "finish_diagnosis",
+            "request",
+        } <= menu.keys()
         assert set(ledger) == {"B", "C", "D"}
         if n == 1:
             assert ledger == {d: {"status": "PENDING"} for d in "BCD"}
@@ -212,6 +253,7 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
             assert [m["primitive"] for m in messages] == ["INFORM", "REPORT"]
             assert refs["c2"] in messages[0]["references"]
             assert messages[1]["reason"] == gap and messages[1]["coverage"] == "PARTIAL"
+            assert messages[1]["verdict"] == ("REFUTED" if multi else "PROVISIONAL")
             assert {r["status"] for r in rows(store)} == {"PENDING"}
             return [
                 record(claim("Foreign edit", revise=refs["c2"])),
@@ -249,6 +291,39 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                 (name, dict(args, instruction="Check for further observations.")),
                 WAIT,
             ]
+        if multi and n >= 9:
+            if n == 9:
+                # An interface sample cannot establish that required translation is absent.
+                return [
+                    update(item("B", "NAT", note="Translation needed? Sample insufficient.")),
+                    read(COMMAND, "C"),
+                ]
+            assert progress["NAT"]["status"] == "PENDING"
+            if n == 10:
+                return [("record_evidence", {"observation_id": "O3", "line_ranges": [[1, 1]]})]
+            if n == 11:
+                return [hypothesis("Disabled port blocks the return path.", "E3", device="C")]
+            if n == 12:
+                [refs["h3"]] = feedback[0]["result"]["hypotheses"]
+                return [request(refs["h3"], "E3"), WAIT]
+            if n == 13:
+                report = ctx["events"][0]["message"]
+                assert report["hypothesis"] == refs["h3"]
+                name, args = proposal(refs["h3"], [report["message_id"]])
+                args["locations"][0].update(device="C", object="return port", sources=["E3"])
+                args.update(
+                    summary="Disabled return port.",
+                    sources=["E3"],
+                    explains=[dict(symptom="symptom-1", reason=report["reason"])],
+                )
+                return [(name, args)]
+            assert n in (14, 15)
+            if n == 14:
+                assert feedback[0]["result"] == "R2", feedback
+            else:
+                assert feedback[0]["reason_code"] == "COVERAGE_REVIEW"
+                assert item("B", "NAT") in ctx["events"][0]["system"]["open_items"]
+            return [("finish_diagnosis", {"results": ["R1", "R2"]}), WAIT]
         if n == 9:
             assert progress["Security Policy"] == {
                 "feature": "Security Policy",
@@ -286,7 +361,27 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
         question=question,
     )
     assert (result.status == "COMPLETED") == (not invalidate)
-    assert reads == [("B", COMMAND), ("D", COMMAND)]
+    assert reads == [(device, COMMAND) for device in ("BDC" if multi else "BD")]
+    if multi:
+        assert [a["outcome"] for a in actions(store, "finish_diagnosis")] == [
+            "REJECTED",
+            "ACCEPTED",
+        ]
+        with store.transaction(write=False) as tx:
+            audit = terminal_ledger(tx, CASE)
+            assert (
+                audit and audit["results"] == ["R1", "R2"] and audit["tasks"]["T0"] == rows(store)
+            )
+            first, second, followup, third = list(formal_reports(tx, CASE))
+            assert len({r["sender"] for r in (first, second, third)}) == 3
+            assert followup["sender"] == second["sender"]
+            assert [r["hypothesis"] for r in (second, third)] == [refs["h2"], refs["h3"]]
+        # Peer unreachability is a consequence in this fixture, not a third fault.
+        assert result.diagnosis_result is not None
+        assert [
+            (loc.device, loc.object) for r in result.diagnosis_result.results for loc in r.locations
+        ] == [("B", "B next hop"), ("C", "return port")]
+        return
     for name in ("record_claims", "record_hypotheses"):
         denied = actions(store, name)[0]
         assert denied["reason_code"] == "INVALID_ACTION"
@@ -530,3 +625,80 @@ async def test_scoping_expansion_requires_explicit_ledger_update(tmp_path, monke
     )
     assert [e["outcome"] for e in actions(store)] == ["REJECTED", "EXECUTED"]
     assert rows(store)[1:] == [item("F", refs=[], note=""), item("F", "Routing", refs=[], note="")]
+
+
+async def test_shared_nat_candidates_keep_independent_claims(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "nat.db")
+    turns, targets, findings = Counter(), [], {}
+    interpretations = {
+        "Q1": "The active mapping may cover this flow.",
+        "Q2": "The mapping may apply only to a different source.",
+    }
+
+    def respond(ctx):
+        role = ctx["capability"]
+        actor = ctx["instance_handle"]
+        turns[actor] += 1
+        n = turns[actor]
+        view = ctx["projection"]
+        if role == SCOPING:
+            return {1: [topology()], 2: [query()], 3: [handoff("B")]}[n]
+        if role == HVA:
+            [rid] = ctx["inbound"]
+            if n == 1:
+                assert "E1" in view["material_refs"]
+                return [record(claim(interpretations[rid]))]
+            [pin] = view["feedback"][0]["result"]["claims"]
+            return [
+                (
+                    "report",
+                    dict(
+                        request_id=rid,
+                        references=[pin],
+                        coverage="PARTIAL",
+                        verdict="UNDETERMINED",
+                        reason="Flow match unknown.",
+                    ),
+                ),
+                WAIT,
+            ]
+        if n == 1:
+            return [read(COMMAND, "B"), update(item("B", "NAT"))]
+        if n == 2:
+            return [RECORD_SAMPLE]
+        if n == 3:
+            return [
+                hypothesis("A wrong translation pool rewrites the source.", "E1"),
+                hypothesis("A reverse mapping diverts replies.", "E1"),
+            ]
+        if n == 4:
+            targets.extend(a["result"]["hypotheses"][0] for a in view["feedback"])
+            return [request(targets[0], "E1"), WAIT]
+        if n in (5, 6):
+            report = ctx["events"][0]["message"]
+            [pin] = report["references"]
+            findings[report["request_id"]] = pin
+            if n == 5:
+                return [request(targets[1], "E1"), WAIT]
+            return [update(item("B", "NAT", "UNRESOLVED", refs=[*targets, *findings.values()]))]
+        return [WAIT]
+
+    _, _, reads = await run_captures(
+        store,
+        monkeypatch,
+        respond,
+        {"B": {COMMAND: "NAT mapping active. Source unknown."}},
+        root=SCOPING,
+        question="B cannot reach A on the return path.",
+    )
+    assert reads == [("B", COMMAND)]
+    assert len(set(targets)) == len(set(findings.values())) == 2
+    assert rows(store)[1] == item(
+        "B", "NAT", "UNRESOLVED", refs=[*targets, *findings.values()], note=""
+    )
+    with store.transaction(write=False) as tx:
+        graph = load_task_graph(tx, CASE, tx.execution(CASE)[0])
+        assert graph
+        claims = [graph.claims[pin.split("@")[0]] for pin in findings.values()]
+        assert len({c.producer.instance_handle for c in claims}) == 2
+        assert {c.statement for c in claims} == set(interpretations.values())

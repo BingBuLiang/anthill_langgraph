@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import pytest
@@ -85,10 +86,20 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
     if role_id == "diagnosis.scoping":
         assert instructions.count("增量记录拓扑") == 1
         assert "新观测推翻旧认识时及时修正" in instructions
-    assert not any(name in instructions for name in (*tags, "native_tool_call_id", "request_id", "target_ref"))
+    # A role may name its tools, but must not teach parameters or suggest hidden actions.
+    mentioned = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", instructions))
+    assert mentioned <= tags
+    for key in ("native_tool_call_id", "request_id", "target_ref"):
+        assert key not in instructions
+    if role_id == "diagnosis.general":
+        assert "update_ledger" in mentioned and "record_claims" not in instructions
+        assert "不创建或修订 Claim" in instructions and "再次确认结案" in instructions
+        assert "重新打开" in instructions and "不为结案" in instructions
     if role_id == "diagnosis.verifier":
-        assert "完成报告且没有待处理工作时 WAIT" in instructions
-        assert "Claim 引用、覆盖范围、独立判断和理由" in instructions
+        assert "报告获接受且没有待处理工作时再等待" in instructions
+        assert "独立判断和理由" in instructions and "自己有证据支持的 Claim" in instructions
+        assert "覆盖范围只针对受托机制" in instructions and "不维护诊断账本" in instructions
+        assert "无需强行关联" in instructions and "只修订自己创建的当前版本" in instructions
         assert "INFORM" in instructions and "原委托保持开放" in instructions
     scoring = "For a task with explicit scoring categories,"
     for paragraph in instructions.split("\n\n"):
@@ -101,9 +112,11 @@ def test_diagnosis_prompt_separates_grounded_locations_from_task_output() -> Non
 
     assert set(FaultLocation.model_fields) == {"device", "object", "fault_kind", "references"}
     assert "每个故障位置都要有证据支撑" in instructions
-    assert "同一次采集对相关范围的完整覆盖" in instructions
-    assert "根据任务要求选择与已确认故障相匹配的故障分类" in instructions
-    assert "WAIT 等待独立 REPORT" in instructions
+    assert "覆盖相关配置范围的充分观测或直接缺失依据" in instructions
+    assert "读取失败、局部无匹配或观测范围不足不能证明配置缺失" in instructions
+    assert "若任务限定分类，选择与已确认故障相匹配的类别" in instructions
+    assert "当前假设版本的 HVA 独立验证支持" in instructions
+    assert "或转向其他候选设备及故障机制" in instructions
     assert "局部前提得到支持，不代表完整因果机制已经成立" in instructions
     assert "同时存在或相互作用的故障机制" in instructions
     assert "READ_DEVICE_CONFIG" not in instructions
