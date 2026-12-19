@@ -18,7 +18,15 @@ LedgerStatus = Literal["PENDING", "INVESTIGATING", "INVESTIGATED", "UNRESOLVED",
 
 class LedgerEntry(StrictModel):
     device: str = Field(description="Authorized topology device ID.")
-    feature: str | None = Field(description="Nonblank feature name, or null for the device.")
+    feature: str | None = Field(
+        description=(
+            "A task-relevant network function, policy, or "
+            "configuration object to investigate. "
+            "Include its scope when useful, such as VRRP on "
+            "VLAN110 or IPv4 routing for 10.1.110.0/24. "
+            "Use null for device-level investigation progress."
+        )
+    )
     status: LedgerStatus = Field(description="Current investigation coverage.")
     refs: list[str] = Field(
         default_factory=list,
@@ -29,12 +37,13 @@ class LedgerEntry(StrictModel):
 
 
 class UpdateLedger(StrictModel):
-    """Record or update task-relevant device and network-feature investigation progress
-    in one batch.
-    Use feature=null for device-level progress.
-    Status represents investigation coverage, not a fault verdict.
-    Reuse existing feature names, include only relevant candidates, and reopen an item when
-    new evidence changes your understanding."""
+    """
+    Record or update the investigation progress of task-relevant devices and network features.
+    Register relevant investigation objects as they are identified and update their status as the investigation progresses. 
+    Registering a feature for a device automatically creates a PENDING device-level entry if one does not already exist.
+    Device-level and feature-level progress are maintained independently. Updating a feature does not update the overall investigation status of the device.
+    Reuse existing feature names. Record investigation findings and conclusions in note rather than in the feature name.
+    """
 
     items: list[LedgerEntry] = Field(
         min_length=1, description="Atomic batch. Include each device and feature pair only once.",

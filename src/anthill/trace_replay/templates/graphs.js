@@ -168,7 +168,7 @@ function cognition(projection){
       pos.set(c,{x,y,id,index:nodes.length})
       nodes.push(`<button class="ech-node ${esc(c.group)}" ${recordAttr(c)} data-revision="${c.step}" data-index="${nodes.length}"
         style="left:${x/width*100}%;top:${y}px" title="${esc(c.key+' · '+text)}">
-        <b>${esc(id)}</b><small>${esc(c.agent)} · #${c.step}</small><span>${esc(text)}</span></button>`)
+        <b>${esc(id)}</b><small>${esc(instanceLabel(c.agent))} · #${c.step}</small><span>${esc(text)}</span></button>`)
     })
   })
   const h=height+padding*2
@@ -189,7 +189,7 @@ function cognition(projection){
     }else if(!dir){
       d=`M${x} ${a.y} C${x+58} ${a.y} ${end+58} ${b.y} ${end} ${b.y}`
     }
-    const info=`${a.id}  →  ${relation}  →  ${b.id} · ${c.agent} #${c.step}${reason?' · '+reason:''}`
+    const info=`${a.id}  →  ${relation}  →  ${b.id} · ${instanceLabel(c.agent)} #${c.step}${reason?' · '+reason:''}`
     return `<g class="ech-edge ${esc(relation)}" role="button" tabindex="0" ${recordAttr(c)}
       data-from="${a.index}" data-to="${b.index}" aria-label="${esc(info)}" style="color:${colors[relation]}">
       <path d="${d}" class="ech-hit"/><path d="${d}" marker-end="url(#arrow-${esc(relation)})"/>

@@ -1,7 +1,9 @@
 const $=id=>document.getElementById(id), D=JSON.parse($('data').textContent), E=D.events
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
 const short=s=>s.length>22?s.slice(0,15)+'…'+s.slice(-4):s
-const badge=a=>'<span class="tag '+esc(a)+'">'+esc(a)+'</span>'
+const instances=new Map()
+const instanceLabel=id=>instances.get(id)?.label||id
+const badge=a=>'<span class="tag '+esc(instances.get(a)?.role||a)+'" title="'+esc(a)+'">'+esc(instanceLabel(a))+'</span>'
 const jump=i=>'<button class="jump" data-step="'+i+'">#'+i+'</button>'
 const empty=s=>'<p class="muted">'+s+'</p>'
 const pretty=x=>x===undefined?'未记录':typeof x==='string'?x:JSON.stringify(x,null,2)
@@ -285,11 +287,14 @@ function rca(){
 }
 let perspective='全局', projectedRecords, graphTask
 const agents=D.runtime?[...new Set(E.map(e=>e.agent).filter(a=>a&&a!=='Host'))]:['Scoping','GDA','HVA']
-const instanceLabel=id=>{
-  const role=E.find(e=>e.agent===id&&e.role)?.role
-  return role&&role!==id?role+' · '+id:id
-}
 if(D.runtime){
+  const counts=new Map()
+  for(const {agent,role} of E){
+    if(!role||agent==='Host'||agent===role||instances.has(agent))continue
+    const number=(counts.get(role)||0)+1
+    counts.set(role,number)
+    instances.set(agent,{role,label:role+number})
+  }
   $('agent').setAttribute('aria-label','实例')
   $('agent').replaceChildren(new Option('全部实例',''),...[...agents,'Host'].map(a=>new Option(instanceLabel(a),a)))
 }
@@ -385,7 +390,7 @@ function inspector(){
     ${(cur.read||activity.observations.has(oid))&&state.has(oid)?echoFold('原始回显',state.get(oid).value.streams.stdout,oid):''}
     ${referenced.map(c=>keyButton(c,c.value.device+' · '+c.value.payload.executed_command)).join('')}
     <h3>本步变更</h3><p>${delta(cur)}</p>
-    ${cur.kind==='material_delivered'?(cur.raw.raw_spans||[]).filter(k=>evidence.get(k)?.agents.get(cur.agent)===n).map(k=>keyButton(state.get(k),'首次交付 '+cur.agent+' · '+k)).join(''):''}
+    ${cur.kind==='material_delivered'?(cur.raw.raw_spans||[]).filter(k=>evidence.get(k)?.agents.get(cur.agent)===n).map(k=>keyButton(state.get(k),'首次交付 '+instanceLabel(cur.agent)+' · '+k)).join(''):''}
     ${changesHere?'<details><summary>变更对象</summary>'+changesHere+'</details>':''}
     ${cur.mail?mailCard(cur):cur.receipts?.length?cur.receipts.map(i=>mailCard(E[i-1])).join(''):cur.message?fold('通信内容',p):''}
     <h3>任务与模型</h3>${fold('任务原文',goal||D.question)}
@@ -416,7 +421,7 @@ function show(step){
   document.querySelector('.current').scrollIntoView({block:'nearest'})
   $('prev').disabled=!filtered.some(e=>e.step<n)
   $('next').disabled=!filtered.some(e=>e.step>n)
-  $('summary').innerHTML=badge(instanceLabel(cur.agent))+' '+(cur.call?'本实例第 '+cur.turn+' 轮 · 全局调用 '+cur.call:'')+'　'+esc(cur.kind)
+  $('summary').innerHTML=badge(cur.agent)+' '+(cur.call?'本实例第 '+cur.turn+' 轮 · 全局调用 '+cur.call:'')+'　'+esc(cur.kind)
   if(activity.devices.size)$('summary').innerHTML+='<div class="row"><b class="investigating">本轮读取或取证目标 · '+esc([...activity.devices.keys()].join('、'))+'</b>'+
     (activity.observations.size?'<button data-tab="0">查看回显</button><span class="read-window">工具返回范围</span><span class="evidence-selection">主动选作证据</span>':'')+'</div>'
   if(!$('contextPane').hidden){contextPanel();$('contextPane').scrollTop=0;return}
@@ -478,7 +483,7 @@ document.addEventListener('click',async e=>{
   if(b.matches('.topo-node.investigating'))return deviceActions(d.projected?projectedRecords.get(d.projected):state.get(d.key))
   if(d.projected){
     const c=projectedRecords.get(d.projected)
-    modal(fold(c.agent+' · 请求 #'+c.step+' · '+label(c),c.value,true))
+    modal(fold(instanceLabel(c.agent)+' · 请求 #'+c.step+' · '+label(c),c.value,true))
   }
   if(d.key)inspect(d.key,d.revision)
   if(d.copy!==undefined){

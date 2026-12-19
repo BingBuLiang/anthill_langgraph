@@ -148,7 +148,7 @@ function presentationView(request){
 function contextPanel(){
   const ctx=callContext(), request=ctx.request, pane=$('contextPane')
   const chooser='<select aria-label="定位模型请求" id="callPicker"><option value="">选择模型请求</option>'+
-    ctx.calls.map(e=>'<option value="'+e.step+'" '+(e===request?'selected':'')+'>#'+e.step+'　'+esc(e.agent)+' · 第 '+e.turn+' 轮</option>').join('')+'</select>'
+    ctx.calls.map(e=>'<option value="'+e.step+'" '+(e===request?'selected':'')+'>#'+e.step+'　'+esc(instanceLabel(e.agent))+' · 第 '+e.turn+' 轮</option>').join('')+'</select>'
   const top='<div class="row"><h2>Context Inspector</h2><i></i>'+chooser+'<button data-exit>返回回放</button></div>'
   if(!request){pane.innerHTML=top+empty('当前步骤尚无关联请求。选择上方模型请求定位至决策前。');return}
   const data=profile(request), last=ctx.prior.at(-1)
