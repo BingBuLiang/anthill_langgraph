@@ -4,7 +4,7 @@ from secrets import token_urlsafe
 
 from pydantic import Field
 
-from anthill.communication.messages import COMMUNICATION_ACTIONS, SCOPING_REPORT_REFERENCES
+from anthill.communication.messages import COMMUNICATION_ACTIONS, SCOPING_REPORT_REFERENCES, VERIFICATION_FIELDS
 from anthill.contracts.base import ProposalText, StrictModel
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue
@@ -63,7 +63,7 @@ def correctable_report(event):
     )
 
 
-def communication_rejection(feedback, actor, tx, case_id, name):
+def communication_rejection(feedback, actor, tx, case_id, name, args):
     code = feedback["reason_code"]
     if name == "request":
         if issue := _REQUEST_ERRORS.get(code):
@@ -74,6 +74,8 @@ def communication_rejection(feedback, actor, tx, case_id, name):
         row.get("field_path") == "request_id" for row in feedback.get("detail", ())
     ):
         delivered = delivered_requests(tx, case_id, actor)
+        if tx.instances(case_id)[actor]["capability"] == VERIFIER:
+            delivered.intersection_update({tx.active_request(case_id, actor)})
         inbound = [rid for rid, (_, callee) in tx.relations(case_id).items()
                    if callee == actor and rid in delivered]
         guidance = ("Choose the matching open inbound request_id for this report." if inbound else
@@ -84,7 +86,23 @@ def communication_rejection(feedback, actor, tx, case_id, name):
             details.extend(row for row in feedback.get("detail", ())
                            if row.get("field_path") != "request_id")
         feedback["detail"] = details
-        return
+        if not inbound or code != "INVALID_ACTION":
+            return
+    if (code in {"COVERAGE_REQUIRED", "VERDICT_REQUIRED", "REASON_REQUIRED", "INVALID_ACTION"}
+            and tx.instances(case_id)[actor]["capability"] == VERIFIER
+            and (not args.get("request_id")
+                 or args["request_id"] == tx.active_request(case_id, actor))):
+        detail = list(feedback.get("detail", ()))
+        missing = [key for key in VERIFICATION_FIELDS if not args.get(key)
+                   and not any(row["field_path"] == key for row in detail)]
+        if missing:
+            detail.append({
+                "field_path": missing[0], "missing_fields": missing,
+                "next_step": f"Supply {', '.join(missing)} for this verification. " + _HVA_FIELDS,
+            })
+        if detail:
+            feedback["detail"] = detail
+            return
     if issue := _REPORT_ERRORS.get(feedback["reason_code"]):
         field, guidance = issue
         if tx.instances(case_id)[actor]["capability"] == SCOPING and feedback["reason_code"] == "REFERENCE_DENIED":

@@ -70,6 +70,14 @@ def runtime_hooks(
     catalog = partial(command_catalog_for, read_gateway=read_gateway)
 
     def select_tools(tx, case_id, actor, available):
+        if "record_topology" in available and "record_evidence" not in available:
+            wire, *binders = available["record_topology"]
+            wire = deepcopy(wire)
+            wire["function"]["parameters"]["properties"]["sources"]["description"] = (
+                "Raw evidence is disabled. Use task:question only for unresolved structure "
+                "with basis unresolved and a note explaining the gap."
+            )
+            available = {**available, "record_topology": (wire, *binders)}
         if "read_cli" not in available:
             return available
         _, refresh = read_access(tx, case_id, actor)
@@ -80,6 +88,11 @@ def runtime_hooks(
             if command_catalog is not None:
                 wire["function"]["description"] = STATIC_CLI_DESCRIPTION
             fields.pop("refresh_reason", None)
+        if "read_observation" not in available:
+            wire["function"]["description"] = (
+                "Read authorized CLI status and observation metadata. Raw output is disabled. "
+                "No output or a failed read cannot establish absence."
+            )
         if tx.instances(case_id)[actor]["capability"] == "diagnosis.scoping":
             fields.pop("hypothesis_refs", None)
         return {**available, "read_cli": (wire, *binders)}

@@ -347,6 +347,10 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
                     ),
                 }
         hidden = set()
+        if row["capability"] == SCOPING:
+            hidden.add("request")
+        if row["capability"] in {GENERAL, VERIFIER}:
+            hidden.add("handoff")
         if not context["inbound"]:
             hidden.add("report")
         if not context["outbound"]:
@@ -365,7 +369,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
                 "guidance": "Use handoff now. Select only the minimal relevant physical topology references following your handoff instructions. "
                            ,
             }
-        menu = action_tools()
+        menu = action_tools(row["capability"])
         if handoff:
             menu = [item for item in menu if item["function"]["name"] == "handoff"]
         else:

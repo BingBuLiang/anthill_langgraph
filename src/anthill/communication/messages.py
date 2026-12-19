@@ -74,6 +74,9 @@ SCOPING_REPORT_REFERENCES = (
 )
 
 
+VERIFICATION_FIELDS = ("coverage", "verdict", "reason")
+
+
 class Report(StrictModel):
     """Report the outcome of an assigned investigation or independent verification. For HVA,
     evaluate the requested hypothesis independently, distinguish the extent of the evaluated

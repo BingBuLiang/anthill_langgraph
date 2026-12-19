@@ -163,12 +163,20 @@ class SaveDiagnosis(StrictModel):
             )
         return value
 
+    @classmethod
+    def required_fields(cls, kind):
+        if not isinstance(kind, str) or kind not in _ACTIONS:
+            return ()
+        fields = _ACTIONS[kind].model_fields
+        return tuple(
+            key for key, field in cls.model_fields.items()
+            if (internal := fields.get(field.serialization_alias or key)) and internal.is_required()
+        )
+
     @model_validator(mode="after")
     def _check_kind(self) -> Self:
-        fields = _ACTIONS[self.kind].model_fields
-        for key, field in type(self).model_fields.items():
-            internal = fields.get(field.serialization_alias or key)
-            if internal and internal.is_required() and not getattr(self, key):
+        for key in self.required_fields(self.kind):
+            if not getattr(self, key):
                 raise PydanticCustomError(
                     "diagnosis_required_field",
                     "Supply {field} for {kind}.",

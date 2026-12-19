@@ -122,6 +122,8 @@ def validation_detail(
                     extra_field = item if (item in names or safe_identifier) else None
                     name = extra_field or "<extra>"
                 elif public_labels:
+                    if redact_unknown and item not in public_labels:
+                        continue
                     name = item if item in public_labels else "<field>"
                 else:
                     name = item if _SAFE_KEY_RE.fullmatch(item) else "<field>"
@@ -168,6 +170,32 @@ def validation_detail(
             branch_note = f" for '{branch_tag}'" if branch_tag else ""
             req_note = f" Required fields: {', '.join(required)}." if required else ""
             message = f"Supply missing required field '{path}'{branch_note}.{req_note}"
+        elif error_type == "int_type":
+            field = schema.get("properties", {}).get(path, {}) if isinstance(schema, dict) else {}
+            message = "Supply an integer."
+            if "minimum" in field and "maximum" in field:
+                message = f"Supply an integer from {field['minimum']} to {field['maximum']} inclusive."
+        elif error_type in {"list_type", "tuple_type"}:
+            error_type = constraint = "array_required"
+            message = "Supply a JSON array."
+        elif error_type == "string_type" or (
+            error_type == "string_too_short" and context.get("min_length") == 1
+        ):
+            message = "Supply a non-empty string." if error_type == "string_too_short" else "Supply a string."
+        elif error_type == "string_pattern_mismatch":
+            pattern = context.get("pattern", "")
+            message = {
+                "^O[1-9][0-9]*$": "Use an observation ID such as O1.",
+                "^E[1-9][0-9]*$": "Use an evidence ID such as E1.",
+                "^R[1-9][0-9]*$": "Use a saved Result ID such as R1.",
+                "^rel:[1-9][0-9]*$": "Use a delivered relation ID such as rel:1.",
+                "^m:": "Use a delivered report ID such as m:abc.",
+                "^hyp:": "Use a delivered hypothesis version such as hyp:abc@1.",
+                "^claim:": "Use a delivered claim version such as claim:abc@1.",
+                r"\S": "Supply a non-blank string.",
+            }.get(pattern, "Use the format declared for this field.")
+            if "claim:" in pattern and "E[" in pattern:
+                message = "Use delivered evidence (E1) or a grounded claim version (claim:abc@1)."
         elif error_type in {"literal_error", "enum"} and isinstance(expected := context.get("expected"), str):
             message = f"Use one of the allowed values for '{path}': {expected}."
         elif error_type in {"greater_than_equal", "less_than_equal", "greater_than", "less_than"}:

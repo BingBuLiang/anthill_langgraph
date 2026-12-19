@@ -91,14 +91,20 @@ def finish_result_field(tx, case_id, actor, args, error):
 
 
 def diagnosis_validation(args, feedback):
-    if (args.get("kind", "CONCLUDE") == "CONCLUDE"
-            and "locations" not in args and not any(d.get("field_path") == "locations"
-                                                     for d in feedback["detail"])):
-        feedback["detail"] = [{
-            "field_path": "locations", "error_type": "missing",
-            "message": "Provide a fault location with supporting sources.",
-            "next_step": "Add at least one fault location in locations. No Result was saved.",
-        }, *feedback["detail"]]
+    kind = args.get("kind", "CONCLUDE")
+    detail = list(feedback["detail"])
+    for key in SaveDiagnosis.required_fields(kind):
+        if not args.get(key) and not any(row["field_path"] == key for row in detail):
+            detail.append({
+                "field_path": key, "error_type": "missing",
+                "message": f"Supply {key} for {kind}. No Result was saved.",
+            })
+    if kind == "PARTIAL" and not args.get("sources") and not args.get("reports"):
+        detail.append({
+            "field_path": "sources", "error_type": "missing_basis",
+            "message": "Provide delivered sources or grounded reports for PARTIAL.",
+        })
+    feedback["detail"] = detail
 
 
 def finish_validation(feedback, error):

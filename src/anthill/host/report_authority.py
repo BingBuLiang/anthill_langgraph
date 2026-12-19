@@ -5,7 +5,7 @@ from typing import get_args
 
 from anthill.case.provenance import response_sources
 from anthill.case.records import CaseStatus, current_epochs
-from anthill.communication.messages import Coverage, Verdict
+from anthill.communication.messages import VERIFICATION_FIELDS, Coverage, Verdict
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.evidence.sources import source_is_current
@@ -34,7 +34,7 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
     target = formal_request(tx, case_id, request_id)
     if not target:
         raise ContractViolation("REPORT_REQUIRES_FORMAL_REQUEST")
-    for field in ("coverage", "verdict", "reason"):
+    for field in VERIFICATION_FIELDS:
         if not args.get(field):
             raise ContractViolation(field.upper() + "_REQUIRED")
     if args["coverage"] not in get_args(Coverage) or args["verdict"] not in get_args(Verdict):

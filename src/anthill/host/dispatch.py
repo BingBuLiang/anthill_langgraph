@@ -29,7 +29,7 @@ from anthill.host.budget import BudgetLedger, BudgetResource
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
 from anthill.host.history import COGNITION_WRITE_TOOLS, GENERAL, SCOPING, VERIFIER
 from anthill.host.instances import ROOT_TASK, create_agent
-from anthill.host.tools import ACTIONS, native_action
+from anthill.host.tools import ACTIONS, tool_arguments, validate_action
 from anthill.host.validation import rejection_result, validation_detail
 from anthill.network.errors import CliCommandDenied
 from anthill.network.tools import PERMISSION_GUIDANCE as NETWORK_GUIDANCE
@@ -163,6 +163,7 @@ def dispatch(
     name = call["function"]["name"]
     tools = tools or {}
     feedback: dict[str, object]
+    args = {}
     try:
         invocation = tx.invocation(case_id, turn)
         handoff_only = instances[actor]["capability"] == SCOPING and invocation.get("handoff")
@@ -170,7 +171,8 @@ def dispatch(
             raise ContractViolation("HANDOFF_REQUIRED")
         if not authorize(tx, case_id, actor, "dispatch", name):
             raise ValueError("POLICY_DENIED")
-        name, args = native_action(call, tools)
+        name, args = tool_arguments(call, ACTIONS.keys() | set(tools))
+        args = validate_action(name, args)
         with tx.savepoint():
             if name in ACTIONS:
                 if name == "wait":
@@ -262,7 +264,7 @@ def dispatch(
             code = "INVALID_ACTION"
         feedback = {"outcome": "REJECTED", "reason_code": code}
     if name in {"request", "report"} and feedback["outcome"] == "REJECTED":
-        communication_rejection(feedback, actor, tx, case_id, name)
+        communication_rejection(feedback, actor, tx, case_id, name, args)
     if name in {"save_diagnosis", "finish_diagnosis"} and feedback["outcome"] == "REJECTED":
         result_rejection(feedback)
     if name in {"read_cli", "cancel_request"} and feedback["outcome"] == "REJECTED":

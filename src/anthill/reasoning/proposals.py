@@ -4,8 +4,8 @@ from itertools import count
 from re import fullmatch
 from typing import Annotated, Self
 
-from pydantic import Field, field_validator, model_validator
-from pydantic.json_schema import SkipJsonSchema
+from pydantic import Field, TypeAdapter, field_validator, model_validator
+from pydantic.json_schema import WithJsonSchema
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
@@ -64,7 +64,7 @@ class ClaimProposal(StrictModel):
 
 
 class RelationProposal(StrictModel):
-    source: Ref = Field(description=_BASIS)
+    source: Ref = Field(description=_BASIS + " For a claim named x in this batch use local:x.")
     target: Ref = Field(description=_TARGET)
     relation: RelationKind = Field(description="How the source bears on the target.")
     reason: Text | None = Field(default=None, description="Required for SUPPORTS and REFUTES.")
@@ -133,19 +133,25 @@ class RecordHypotheses(StrictModel):
     )
 
 
+_EditText = Annotated[Text | None, WithJsonSchema(TypeAdapter(Text).json_schema())]
+_EditTargets = Annotated[
+    FaultTargets | None, WithJsonSchema(TypeAdapter(FaultTargets).json_schema())
+]
+
+
 class ReviseHypothesis(StrictModel):
     """Revise when new findings change the mechanism, scope or grounds. Omit
     unchanged fields. Use the returned version. Reports apply only to their
     exact version. Do not revise merely to bypass an objection."""
 
     ref: Ref = Field(pattern=r"^hyp:", description=_HYPOTHESIS_REF)
-    mechanism: Text | SkipJsonSchema[None] = Field(
+    mechanism: _EditText = Field(
         None, description="How the candidate fault could produce the symptoms.",
     )
-    rationale: Text | SkipJsonSchema[None] = Field(
+    rationale: _EditText = Field(
         None, description="Why this mechanism is plausible and what remains uncertain.",
     )
-    fault_targets: FaultTargets | SkipJsonSchema[None] = Field(
+    fault_targets: _EditTargets = Field(
         default=None, description=_DEVICES + " Omit to preserve, [] to clear."
     )
     sources: tuple[Ref, ...] = Field(default=(), max_length=8, description=_BASIS)
