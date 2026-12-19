@@ -35,7 +35,10 @@ def verified_restore(tx, case_id, result, material):
         if (pin != window_ref(oid, start, end) or result["stream"] != "stdout"
                 or result["_archive_digest"] != raw.digest):
             return None
-        data = tx.raw_outputs(case_id).read_range(raw.digest, raw.captured_bytes, start, end).data
+        data = tx.raw_outputs(case_id).read_range(
+            raw.digest, raw.captured_bytes, start, end,
+            observation_window="raw_delivery" not in result,
+        ).data
         if data != result["text"].encode():
             raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
         return raw

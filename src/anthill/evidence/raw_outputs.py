@@ -18,12 +18,13 @@ from anthill.evidence.anchors import RawOutputWindow
 
 MAX_CAPTURE_BYTES = 1_048_576
 MAX_WINDOW_BYTES = 8192
+OBSERVATION_WINDOW_BYTES = 32 * 1024
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
-def _window_end(data: bytes, start: int, limit: int) -> int:
+def _window_end(data: bytes, start: int, limit: int, window_bytes: int) -> int:
     """Bound a page without splitting a UTF-8 character at the byte limit."""
-    end = min(start + MAX_WINDOW_BYTES, limit)
+    end = min(start + window_bytes, limit)
     while start < end < limit and data[end] & 0xC0 == 0x80:
         end -= 1
     return end
@@ -253,26 +254,35 @@ class RawOutputStore:
 
     def read_range(
         self, digest: str, size: int, start: int, end: int, *,
+        observation_window: bool = False,
         account: Callable[[int], None] | None = None,
     ) -> RawOutputWindow:
+        window_bytes = OBSERVATION_WINDOW_BYTES if observation_window else MAX_WINDOW_BYTES
         if any(type(value) is not int for value in (start, end, size)) or not (
-            0 <= start <= end <= size and end - start <= MAX_WINDOW_BYTES
+            0 <= start <= end <= size and end - start <= window_bytes
         ):
             raise RawOutputError("RAW_OUTPUT_INVALID_RANGE")
         data = self._verified(digest, size, account)
         # Keep explicit byte selections exact. Only a full page needs a successor.
-        page_end = _window_end(data, start, size)
+        page_end = _window_end(data, start, size, window_bytes)
         following = None
         if end < size and end >= page_end:
-            following = _window_end(data, page_end, size)
+            following = _window_end(data, page_end, size, window_bytes)
         return RawOutputWindow(start, data[start:end], size, data.count(b"\n", 0, start) + 1,
                                next_window_end_byte=following)
 
     def read_lines(
         self, digest: str, size: int, line: int, *, before: int = 0, after: int = 0,
+        observation_window: bool = False,
         account: Callable[[int], None] | None = None,
     ) -> RawOutputWindow:
         """Return a window of LF-delimited lines with 1-based line numbers."""
+        if observation_window:
+            if (type(line) is not int or line < 1 or type(after) is not int or after < 0
+                    or type(before) is not int or before != 0):
+                raise RawOutputError("RAW_OUTPUT_INVALID_LINE")
+            data = self._verified(digest, size, account)
+            return self._line_window(data, line, 0, after, OBSERVATION_WINDOW_BYTES)
         return self.read_line_windows(
             digest, size, line, ((before, after),), account=account,
         )[0]
@@ -292,7 +302,8 @@ class RawOutputStore:
         return tuple(self._line_window(data, line, before, after) for before, after in contexts)
 
     @staticmethod
-    def _line_window(data: bytes, line: int, before: int, after: int) -> RawOutputWindow:
+    def _line_window(data: bytes, line: int, before: int, after: int,
+                     window_bytes: int = MAX_WINDOW_BYTES) -> RawOutputWindow:
         size = len(data)
         first = max(1, line - before)
         start = center = 0
@@ -312,11 +323,11 @@ class RawOutputStore:
             if end == size:
                 break
         # Prefer the requested line when preceding context alone would fill the window.
-        if center - start >= MAX_WINDOW_BYTES:
+        if center - start >= window_bytes:
             start, first = center, line
-        stop = min(end, start + MAX_WINDOW_BYTES)
-        page_end = _window_end(data, start, end)
-        following = _window_end(data, page_end, end) if page_end < end else None
+        stop = min(end, start + window_bytes)
+        page_end = _window_end(data, start, end, window_bytes)
+        following = _window_end(data, page_end, end, window_bytes) if page_end < end else None
         return RawOutputWindow(start, data[start:stop], size, first,
                                selection_end_byte=end, next_window_end_byte=following)
 

@@ -13,7 +13,7 @@ from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.anchors import capture_for, verify_slice
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.pool import register_span
-from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES, MissingLine
+from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES, MissingLine
 from anthill.evidence.read_reuse import observation_fresh
 from anthill.evidence.search import prepare_search
 from anthill.evidence.windows import (
@@ -74,9 +74,11 @@ Line = Annotated[int, Field(strict=True, ge=1)]
 
 
 class ReadObservation(StrictModel):
-    """Read archived stdout. Without a range, return the first window.
-    Use lines or byte_range for a specific range. Each window is at most 8192 bytes.
-    Follow continuation for more content. Repeated reads return the requested text.
+    """Read archived observation output. Without a range, return the first window.
+    Use lines or byte_range to read a specific range. Each window is limited to 32768 bytes.
+    Follow continuation, when provided, to read additional requested content.
+    Repeated reads return the requested content. next_byte indicates a window boundary
+    in the archive, not unread or currently invisible content.
     Cite via record_evidence using global lines."""
 
     model_config = {
@@ -92,10 +94,12 @@ class ReadObservation(StrictModel):
         description="O ID (e.g. O1) for archived stdout, not an evidence or span reference.",
     )
     lines: tuple[Line, Line] | None = Field(
-        default=None, description="One-based inclusive [start, end]. Omit when using byte_range."
+        default=None, description="One-based inclusive [start, end], paged by bytes. "
+                                  "Omit when using byte_range."
     )
     byte_range: tuple[Offset, Offset] | None = Field(
-        default=None, description=f"Exact half-open [start, end), at most {MAX_WINDOW_BYTES} bytes."
+        default=None,
+        description=f"Exact UTF-8 aligned [start, end), at most {OBSERVATION_WINDOW_BYTES} bytes.",
     )
 
     @field_validator("lines", "byte_range", mode="wrap")
@@ -128,11 +132,11 @@ class ReadObservation(StrictModel):
         )
 
     def line_selector(self) -> dict[str, int]:
-        """Anchor the first requested line and leave any remaining lines for continuation."""
+        """Select the entire inclusive range before applying the byte limit."""
         if self.lines is None:
             raise ValueError("line selector required")
         first, last = self.lines
-        return {"line": first, "before": 0, "after": min(last - first, 100)}
+        return {"line": first, "before": 0, "after": last - first}
 
     @model_validator(mode="after")
     def one_window(self) -> Self:
@@ -357,14 +361,14 @@ def read_observation(
         raise PermissionDenied("ARCHIVE_SOURCE_STALE")
     bounds = proposal.byte_range
     if bounds is None:
-        bounds = (0, min(ref.captured_bytes, MAX_WINDOW_BYTES))
-    if bounds[1] > ref.captured_bytes or bounds[1] - bounds[0] > MAX_WINDOW_BYTES:
+        bounds = (0, min(ref.captured_bytes, OBSERVATION_WINDOW_BYTES))
+    if bounds[1] > ref.captured_bytes or bounds[1] - bounds[0] > OBSERVATION_WINDOW_BYTES:
 
         def invalid_range(fresh, value, error):
             past_end = bounds[0] >= ref.captured_bytes
             return {
                 "status": "ARCHIVE_RANGE_INVALID",
-                "max_window_bytes": MAX_WINDOW_BYTES,
+                "max_window_bytes": OBSERVATION_WINDOW_BYTES,
                 "captured_bytes": ref.captured_bytes,
                 "errors": [
                     {
@@ -375,7 +379,7 @@ def read_observation(
                             f"The capture ends at byte offset {ref.captured_bytes}. "
                             "Use existing material or select an earlier range." if past_end else
                             f"Use 0 <= start < end <= {ref.captured_bytes}, "
-                            f"at most {MAX_WINDOW_BYTES} bytes. "
+                            f"at most {OBSERVATION_WINDOW_BYTES} bytes. "
                             "Omit byte_range to read the first window."
                         ),
                     }
@@ -437,8 +441,9 @@ def read_observation(
         BudgetResource.EVIDENCE_ACCESS: 1,
         BudgetResource.ARCHIVE_SCAN_BYTES: ref.captured_bytes,
     }
-    if required := min(MAX_WINDOW_BYTES, new_bytes(tx, case_id, actor, observation_id, ref, upper)):
-        quotas[BudgetResource.MODEL_RAW_BYTES] = required
+    required = new_bytes(tx, case_id, actor, observation_id, ref, upper)
+    if required:
+        quotas[BudgetResource.MODEL_RAW_BYTES] = min(OBSERVATION_WINDOW_BYTES, required)
     reserve_tool(tx, case_id, quotas, lease)
     scanned = 0
 
@@ -450,7 +455,9 @@ def read_observation(
 
     async def run():
         try:
-            value = read_raw_output(case, observation_id, stream, account=account, **selectors)
+            value = read_raw_output(
+                case, observation_id, stream, observation_window=True, account=account, **selectors,
+            )
         except MissingLine as exc:
             value = exc
         if archive.archive_stamp(ref.digest, ref.captured_bytes) != stamp:

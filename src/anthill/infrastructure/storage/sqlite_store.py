@@ -102,6 +102,7 @@ class SQLiteDomainStore:
         line: int | None = None,
         before: int = 0,
         after: int = 0,
+        observation_window: bool = False,
         account: Callable[[int], None] | None = None,
     ) -> RawOutputWindow:
         """Read material resolved through a trusted Case and committed Observation."""
@@ -109,11 +110,13 @@ class SQLiteDomainStore:
         outputs = self.raw_outputs(case.case_id)
         if byte_range is not None and line is None and before == after == 0:
             window = outputs.read_range(
-                ref.digest, ref.captured_bytes, *byte_range, account=account,
+                ref.digest, ref.captured_bytes, *byte_range,
+                observation_window=observation_window, account=account,
             )
         elif line is not None and byte_range is None:
             window = outputs.read_lines(
-                ref.digest, ref.captured_bytes, line, before=before, after=after, account=account,
+                ref.digest, ref.captured_bytes, line, before=before, after=after,
+                observation_window=observation_window, account=account,
             )
         else:
             raise RawOutputError("RAW_OUTPUT_SELECT_BYTE_RANGE_OR_LINE")

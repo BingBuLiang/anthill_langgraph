@@ -7,7 +7,7 @@ from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.evidence.anchors import substantive_text, window_ref
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS
-from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
+from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES
 from anthill.evidence.sources import delivered_archive_ranges
 from anthill.host.budget import BudgetResource
 
@@ -40,23 +40,17 @@ def public_window(result: dict, proposal, ref) -> dict:
             projected["window_truncated"] = True
             # A subsequent byte call has no knowledge of the original line selector.
             if limit < ref.captured_bytes:
-                guidance = f"Stop byte continuations at offset {limit} (exclusive)."
-                next_line = first + proposal.line_selector()["after"] + 1
-                if next_line <= last:
-                    guidance += f" Then request lines [{next_line}, {last}]."
-                projected["guidance"] = guidance
-        elif through < last and end < ref.captured_bytes:
-            projected.update(
-                window_truncated=True,
-                continuation={
-                    "observation": observation_id,
-                    "lines": [through + 1, last],
-                },
-            )
+                projected["guidance"] = f"Stop byte continuations at offset {limit} (exclusive)."
         elif through < last:
             projected["guidance"] = "The capture ends before the last requested line."
-    if following := result.get("_next_window_end_byte"):
+    following = result.get("_next_window_end_byte")
+    if following and (proposal.lines or end - start >= OBSERVATION_WINDOW_BYTES - 3):
         projected["continuation"] = {"observation": observation_id, "byte_range": [end, following]}
+        if proposal.byte_range is not None:
+            projected["guidance"] = (
+                "Requested bytes complete. Continue only for more archive content, "
+                "respecting any earlier stop offset."
+            )
     return projected
 
 
@@ -69,17 +63,21 @@ def cached_window(tx, case_id, actor, observation_id, ref, bounds, selectors, st
             limit = result.get("_selection_end_byte")
             if saved != selectors or limit is None:
                 return False
-            return result["end_byte"] == limit or result.get("_next_window_end_byte") is not None
+            # A truncated legacy 8 KiB line page cannot satisfy a 32 KiB request.
+            return result["end_byte"] == limit or (
+                result["end_byte"] - result["start_byte"] >= OBSERVATION_WINDOW_BYTES - 3
+                and result.get("_next_window_end_byte") is not None
+            )
         # A default first page may have backed up to a UTF-8 boundary. Never
         # use that shorter slice to satisfy an explicit misaligned byte range.
         if (result.get("start_byte"), result.get("end_byte")) != bounds:
             if not first or saved.get("byte_range") != list(bounds):
                 return False
         # Older full pages and line-limited pages lack a reliable byte successor.
-        if bounds[1] < ref.captured_bytes and bounds[1] - bounds[0] >= MAX_WINDOW_BYTES - 3:
+        if bounds[1] < ref.captured_bytes and bounds[1] - bounds[0] >= OBSERVATION_WINDOW_BYTES - 3:
             if result.get("_selection_end_byte") is not None:
                 return False
-            if bounds[1] - bounds[0] == MAX_WINDOW_BYTES:
+            if bounds[1] - bounds[0] == OBSERVATION_WINDOW_BYTES:
                 return bool(result.get("_next_window_end_byte"))
             return "_next_window_end_byte" in result
         return True
@@ -127,7 +125,7 @@ def window_metadata(tx, case_id, oid, data, start, first):
 
 
 def retain_window(tx, case, proposal, value, ref, selectors, stamp) -> dict:
-    """Decode the requested bytes and retain only a substantive, traceable span."""
+    """Keep every nonempty slice, including a page containing only a trailing newline."""
     observation_id = proposal.observation
     stream = "stdout"
     data = value.data
@@ -166,7 +164,7 @@ def retain_window(tx, case, proposal, value, ref, selectors, stamp) -> dict:
         "_selection_end_byte": value.selection_end_byte,
         "_next_window_end_byte": value.next_window_end_byte,
     }
-    if len(data) > MAX_WINDOW_BYTES or text.encode() != data or not substantive_text(text):
+    if not data or len(data) > OBSERVATION_WINDOW_BYTES or text.encode() != data:
         return {"status": "ARCHIVE_NO_SUBSTANTIVE_TEXT"}
     feedback.update(window_metadata(tx, case.case_id, observation_id, data, value.start_byte,
                                     value.start_line or 1))

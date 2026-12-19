@@ -232,11 +232,11 @@ async def test_many_windows_are_durable_but_do_not_grant_delivery(tmp_path):
 async def test_first_window_is_stable_across_confirmed_pages(tmp_path):
     store = SQLiteDomainStore(tmp_path / "continuation.db")
     record, call, context, _, _ = archive_case(store)
-    record(data=b"A" * 8192 + b"remaining")
+    record(data=b"A" * 32768 + b"remaining")
     first = (await call())["result"]
-    assert (first["start_byte"], first["end_byte"]) == (0, 8192)
+    assert (first["start_byte"], first["end_byte"]) == (0, 32768)
     assert (await call())["result"]["material_ref"] == first["material_ref"]
-    assert first["continuation"] == {"observation": "O1", "byte_range": [8192, 8201]}
+    assert first["continuation"] == {"observation": "O1", "byte_range": [32768, 32777]}
     partial = (await call(presented=context()))["result"]
     assert partial["text"] == first["text"] and partial["_redelivered"]
     assert partial["continuation"] == first["continuation"]
@@ -251,8 +251,8 @@ async def test_first_window_is_stable_across_confirmed_pages(tmp_path):
     with store.transaction(write=False) as tx:
         assert len(tx.observations(CASE)) == 1
         used = tx.budget(CASE)[1].used
-        assert used[Budget.ARCHIVE_SCAN_BYTES] == 2 * 8201
-        assert used[Budget.MODEL_RAW_BYTES] == 8201
+        assert used[Budget.ARCHIVE_SCAN_BYTES] == 2 * 32777
+        assert used[Budget.MODEL_RAW_BYTES] == 32777
 
 
 def test_span_storage_preserves_limits_per_window_and_case(tmp_path):
@@ -299,7 +299,7 @@ async def test_empty_first_search_page_preserves_later_hit(tmp_path):
 async def test_truncated_line_continuation_ignores_visible_suffix(tmp_path):
     store = SQLiteDomainStore(tmp_path / "tail.db")
     record, call, context, _, _ = archive_case(store)
-    record(data=b"x" * 8192 + b"tail\nother\n")
+    record(data=b"x" * 32768 + b"tail\nother\n")
 
     async def read(**args):
         event = await call(presented=context(), **args)
@@ -309,8 +309,8 @@ async def test_truncated_line_continuation_ignores_visible_suffix(tmp_path):
         return result
 
     first = await read(lines=[1, 1])
-    assert first["window_truncated"] and first["continuation"]["byte_range"] == [8192, 8197]
-    await read(byte_range=[8192, 8194])
+    assert first["window_truncated"] and first["continuation"]["byte_range"] == [32768, 32773]
+    await read(byte_range=[32768, 32770])
     second = await read(lines=[1, 1])
     assert second["text"] == first["text"] and second["_redelivered"]
     assert second["continuation"] == first["continuation"]
@@ -325,23 +325,24 @@ async def test_truncated_line_continuation_ignores_visible_suffix(tmp_path):
 async def test_reread_keeps_a_visible_middle_window(tmp_path):
     store = SQLiteDomainStore(tmp_path / "middle.db")
     record, call, context, _, _ = archive_case(store)
-    record(data=b"x" * 16384 + b"tail\n")
+    record(data=b"x" * 65536 + b"tail\n")
     event = await call(lines=[1, 1])
     assert event and isinstance(first := event["result"], dict)
-    await call(presented=context(), byte_range=[8192, 16384])
+    await call(presented=context(), byte_range=[32768, 65536])
     event = await call(presented=context(), lines=[1, 1])
     assert event and isinstance(again := event["result"], dict)
     assert again["text"] == first["text"]
     assert again["continuation"] == first["continuation"]
-    assert again["continuation"]["byte_range"] == [8192, 16384]
+    assert again["continuation"]["byte_range"] == [32768, 65536]
 
 
 @pytest.mark.parametrize(("data", "args", "start", "stop"), [
     (b"x" * 20000, {}, 0, 20000),
-    (b"a" * 8191 + "猫🐜".encode() * 2400, {}, 0, 24991),
-    (b"prefix\n" + "🐜中".encode() * 3000, {"lines": [2, 2]}, 7, 21007),
+    (b"a" * 32767 + "猫🐜".encode() * 2400, {}, 0, 49567),
+    (b"prefix\n" + "🐜中".encode() * 11000, {"lines": [2, 2]}, 7, 77007),
     (b"a\n" * 250, {"lines": [10, 240]}, 18, 480),
-    (b"x" * 8192, {}, 0, 8192),
+    (b"x" * 32768, {}, 0, 32768),
+    (b"x" * 32768 + b"\noutside", {"lines": [1, 1]}, 0, 32769),
 ])
 async def test_explicit_continuations_reconstruct_exact_bytes(tmp_path, data, args, start, stop):
     store = SQLiteDomainStore(tmp_path / "pages.db")
@@ -351,7 +352,7 @@ async def test_explicit_continuations_reconstruct_exact_bytes(tmp_path, data, ar
     while True:
         page = (await call(**args))["result"]
         a, b = page["byte_range"]
-        assert a == start + len(parts) and 0 < b - a <= 8192
+        assert a == start + len(parts) and 0 < b - a <= 32768
         assert page["text"].encode() == data[a:b]
         parts.extend(data[a:b])
         with store.transaction(write=False) as tx:
@@ -373,27 +374,61 @@ async def test_explicit_continuations_reconstruct_exact_bytes(tmp_path, data, ar
 async def test_trimmed_first_page_never_satisfies_invalid_explicit_range(tmp_path):
     store = SQLiteDomainStore(tmp_path / "boundary.db")
     record, call, context, _, _ = archive_case(store)
-    data = b"a" * 8191 + "界".encode() + b"tail"
+    data = b"a" * 32767 + "界".encode() + b"tail"
     record(data=data)
     await call(byte_range=[0, 12])
     first = (await call(presented=context()))["result"]
-    assert first["byte_range"] == [0, 8191] and not first["_redelivered"]
-    assert first["continuation"]["byte_range"] == [8191, len(data)]
-    invalid = (await call(byte_range=[0, 8192]))["result"]
+    assert first["byte_range"] == [0, 32767] and not first["_redelivered"]
+    assert first["continuation"]["byte_range"] == [32767, len(data)]
+    invalid = (await call(byte_range=[0, 32768]))["result"]
     assert invalid["reason_code"] == "ARCHIVE_INVALID_UTF8_RANGE"
     again = (await call(presented=context()))["result"]
     assert again["reused"] and again["_redelivered"] and again["text"] == first["text"]
 
 
-async def test_line_selection_across_byte_and_line_limits(tmp_path):
+async def test_line_selection_across_byte_limit(tmp_path):
     store = SQLiteDomainStore(tmp_path / "mixed-limits.db")
     record, call, _, _, _ = archive_case(store)
-    block = b"x" * 20000 + b"\n" + b"y\n" * 100
-    record(data=block + b"last\noutside\n")
+    block = b"x" * 40000 + b"\n" + b"y\n" * 100 + b"last\n"
+    record(data=block + b"outside\n")
     first = (await call(lines=[1, 102]))["result"]
     assert f"offset {len(block)} (exclusive)" in first["guidance"]
-    assert "lines [102, 102]" in first["guidance"]
+    assert first["continuation"] == {"observation": "O1", "byte_range": [32768, len(block)]}
     second = (await call(**first["continuation"]))["result"]
-    third = (await call(byte_range=[second["next_byte"], len(block)]))["result"]
-    last = (await call(lines=[102, 102]))["result"]
-    assert b"".join(p["text"].encode() for p in (first, second, third, last)) == block + b"last\n"
+    assert (first["text"] + second["text"]).encode() == block
+    assert "continuation" not in second and second["next_byte"] == len(block)
+
+
+@pytest.mark.parametrize(("lines", "size"), [(221, 4005), (1000, 30000)])
+async def test_full_line_selection_and_wire_delivery(tmp_path, lines, size):
+    store = SQLiteDomainStore(tmp_path / "many.db")
+    record, call, context, _, _ = archive_case(store)
+    data = b"a\n" * (lines - 1) + b"z" * (size - 2 * (lines - 1))
+    record(data=data)
+    first = (await call(lines=[1, lines]))["result"]
+    assert first["lines_read"] == [1, lines] and first["text"].encode() == data
+    assert "continuation" not in first and first["next_byte"] is None
+    view = context()
+    delivered = loads(view["projection"]["native_history"][-1]["content"])
+    assert delivered["result"]["text"] == first["text"]
+    again = (await call(presented=view, lines=[1, lines]))["result"]
+    assert again["reused"] and again["_redelivered"] and again["text"] == first["text"]
+    assert (await call())["result"]["text"] == first["text"]
+    with store.transaction(write=False) as tx:
+        used = tx.budget(CASE)[1].used
+        assert used[Budget.ARCHIVE_SCAN_BYTES] == used[Budget.MODEL_RAW_BYTES] == size
+
+
+async def test_byte_range_limit_is_local_to_observation_reads(tmp_path):
+    store = SQLiteDomainStore(tmp_path / "bounds.db")
+    record, call, _, _, _ = archive_case(store)
+    data = b"x" * 40000
+    record(data=data)
+    exact = (await call(byte_range=[123, 32891]))["result"]
+    assert exact["text"].encode() == data[123:32891]
+    assert exact["byte_range"] == [123, 32891]
+    assert "Requested bytes complete" in exact["guidance"]
+    for bounds in ([0, 32769], [39999, 40001]):
+        invalid = (await call(byte_range=bounds))["result"]
+        assert invalid["status"] == "ARCHIVE_RANGE_INVALID"
+        assert invalid["max_window_bytes"] == 32768 and "text" not in invalid

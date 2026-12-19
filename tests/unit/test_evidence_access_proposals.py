@@ -80,19 +80,21 @@ def test_literal_location_and_inclusive_line_windows_use_original_bytes(tmp_path
 
 def test_long_line_begins_at_requested_anchor_then_resumes_at_exact_byte(tmp_path):
     store = RawOutputStore(tmp_path / "archive", "case:long")
-    long_line = "é".encode() * MAX_WINDOW_BYTES
+    long_line = "é".encode() * 32768
     data = b"first\n" + long_line + b"\n" + b"next\n" * 120
     digest = store.put(data)
     proposal = ReadObservation(observation=OBS, lines=(2, 122))
     assert proposal.lines == (2, 122)
-    assert proposal.line_selector() == {"line": 2, "before": 0, "after": 100}
-    first = store.read_lines(digest, len(data), **proposal.line_selector())
-    assert first.start_byte == len(b"first\n") and len(first.data) == MAX_WINDOW_BYTES
+    assert proposal.line_selector() == {"line": 2, "before": 0, "after": 120}
+    with pytest.raises(RawOutputError, match="RAW_OUTPUT_INVALID_LINE"):
+        store.read_lines(digest, len(data), **proposal.line_selector())
+    first = store.read_lines(digest, len(data), observation_window=True, **proposal.line_selector())
+    assert first.start_byte == len(b"first\n") and len(first.data) == 32768
     second = ReadObservation(
-        observation=OBS, byte_range=(first.end_byte, first.end_byte + MAX_WINDOW_BYTES)
+        observation=OBS, byte_range=(first.end_byte, first.end_byte + 32768)
     )
     assert second.byte_range and second.lines is None
-    tail = store.read_range(digest, len(data), *second.byte_range)
+    tail = store.read_range(digest, len(data), *second.byte_range, observation_window=True)
     assert first.data + tail.data == long_line
     with pytest.raises(RawOutputError, match="RAW_OUTPUT_INVALID_RANGE"):
         store.read_range(digest, len(data), 0, MAX_WINDOW_BYTES + 1)

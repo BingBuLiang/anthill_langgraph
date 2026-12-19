@@ -48,6 +48,35 @@ async def test_repeated_first_window_guides_explicit_continuation(tmp_path, monk
     assert "explicit range" in descriptions["read_cli"]
     assert "first window" in descriptions["read_observation"]
     assert "continuation" in descriptions["read_observation"]
+    assert "32768 bytes" in descriptions["read_observation"]
+    assert "next_byte" in descriptions["read_observation"]
+
+
+async def test_cli_cache_does_not_limit_observation_window(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "sizes.db")
+    wires = []
+    data = "x" * 40000
+
+    def respond(ctx):
+        n = len(wires)
+        if n == 1:
+            return [read("ip addr")]
+        if n == 5:
+            return [finish(ctx["projection"]["feedback"])]
+        result = ctx["projection"]["feedback"][0]["result"]
+        if n == 2:
+            assert result["text"] == data[:8192]
+            return [("read_observation", {"observation": "O1", "byte_range": [0, 8192]})]
+        if n == 3:
+            assert result["text"] == data[:8192] and "continuation" not in result
+            return [("read_observation", {"observation": "O1"})]
+        assert n == 4 and result["text"] == data[:32768]
+        assert result["continuation"]["byte_range"] == [32768, len(data)]
+        return [ABSTAIN]
+
+    captures = {"EXAMPLE": {"ip addr": data}}
+    _, _, reads = await run_captures(store, monkeypatch, respond, captures, submitted=wires)
+    assert reads == [("EXAMPLE", "ip addr")]
 
 
 async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeypatch):
