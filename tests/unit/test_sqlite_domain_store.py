@@ -103,7 +103,7 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11, 12, 15, 17, 19, 20, 21, 22, 23, 24, 29, 30, 31, 32])
+@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11, 12, 15, 17, 19, 20, 21, 22, 23, 24, 29, 30, 31, 32, 34])
 @pytest.mark.parametrize("journal_mode", ["DELETE", "WAL"])
 def test_refuses_legacy_schema_without_touching_database_or_archive(
     tmp_path, legacy_version, journal_mode,

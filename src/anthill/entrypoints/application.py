@@ -42,7 +42,7 @@ class VerificationCaseApplication:
         self, *, environment, host_policy=None, quotas=resources.DEFAULT_QUOTAS,
         wall_time_seconds=600, case_timeout_seconds=None, domain_store=None,
         allow_model_raw_output=False, model_factory=None, roles=None,
-        root="diagnosis.scoping", inbox_capacity=None,
+        root="diagnosis.scoping", inbox_capacity=None, max_concurrent_model_calls: int = 1,
     ):
         self._environment = environment
         self._host_policy = host_policy
@@ -58,6 +58,9 @@ class VerificationCaseApplication:
         if inbox_capacity is not None and (type(inbox_capacity) is not int or inbox_capacity < 1):
             raise ContractViolation("INVALID_LIMITS")
         self._inbox_capacity = inbox_capacity
+        if type(max_concurrent_model_calls) is not int or max_concurrent_model_calls < 1:
+            raise ContractViolation("max_concurrent_model_calls must be a positive integer")
+        self._max_concurrent_model_calls = max_concurrent_model_calls
         if type(wall_time_seconds) is not int or wall_time_seconds <= 0:
             raise ContractViolation("wall_time_seconds must be a positive integer")
         self._case_seconds = (
@@ -100,6 +103,7 @@ class VerificationCaseApplication:
         })
         await run_diagnosis(
             store, case_id, network=network, check_output=validate_outputs,
+            max_concurrent_model_calls=self._max_concurrent_model_calls,
             epochs=epochs, roles=self._roles, model=model, root=self._root,
             limits=limits, quotas=self._quotas, budget=budget,
             initial=(case, inventory, trace.events),
@@ -128,6 +132,7 @@ class VerificationCaseApplication:
         check_recovery(task, self._host_policy, model, limits, network.directory.devices)
         await run_diagnosis(
             store, case_id, network=network, check_output=validate_outputs,
+            max_concurrent_model_calls=self._max_concurrent_model_calls,
             epochs=epochs, roles=self._roles, model=model, root=self._root, limits=limits,
             quotas=self._quotas, recover=True, trace=trace, read_seconds=self._read_seconds,
             allow_model_raw_output=self._allow_raw,

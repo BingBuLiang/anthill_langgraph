@@ -36,6 +36,7 @@ def persist_initial(
 async def run_diagnosis(
     store, case_id, *, check_output, network, epochs, roles, model, root, limits, quotas,
     trace, read_seconds, budget=None, recover=False, allow_model_raw_output=False, initial=None,
+    max_concurrent_model_calls: int = 1,
 ):
     if not callable(getattr(model, "measure", None)):
         raise ContractViolation("INPUT_COUNT_UNAVAILABLE")
@@ -64,7 +65,7 @@ async def run_diagnosis(
     return await run_case(
         store, case_id, root=root, roles=roles, invoke=model.invoke,
         measure=model.measure, limits=limits, quotas=quotas,
-        budget=budget, recover=recover,
+        budget=budget, recover=recover, max_concurrent_model_calls=max_concurrent_model_calls,
         admit_finish=partial(admit_finish, check_output=check_output, topology_basis=lambda tx: topology_snapshot(
             tx, case_id, epochs, allow_model_raw_output,
         )[1].citation_basis()),

@@ -1,5 +1,6 @@
 """One Chat Completions boundary for authorized Runtime input and native tool output."""
 
+import asyncio
 from collections.abc import Callable
 from hashlib import sha256
 from json import dumps, loads
@@ -262,6 +263,10 @@ class OpenAIStructuredModel:
 
         async def check_wire(request):
             nonlocal submitted
+            if attempt is not None and attempt.launched is not None and (
+                attempt.launched.cancelled() or asyncio.current_task().cancelling()
+            ):
+                raise asyncio.CancelledError
             if submitted is not None:
                 raise ModelCallFailed("DUPLICATE_MODEL_DISPATCH")
             try:
@@ -319,6 +324,8 @@ class OpenAIStructuredModel:
             submitted = wire_context
             if attempt is not None:
                 attempt.authorized = True
+                if attempt.launched is not None:
+                    attempt.launched.set_result(None)
 
         try:
             # The enclosing Case bounds the full call; the transport also bounds connect.

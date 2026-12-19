@@ -307,7 +307,10 @@ class PreparedTurn:
     cost: Callable
 
 
-def _prepare_turn(store, case_id, actor, roles, authorize, resolve, project, tools, measure):
+def _prepare_turn(
+    store, case_id, actor, roles, authorize, resolve, project, tools, measure, *,
+    concurrent=False, defer_budget=False,
+):
     turn = uuid4().hex
     with store.transaction() as tx:
         owner, limits = tx.execution(case_id)
@@ -340,6 +343,8 @@ def _prepare_turn(store, case_id, actor, roles, authorize, resolve, project, too
                 delivery_cost=context["projection"].get("source_revision", {}).get("delivery_cost"),
             )
         except BudgetExceeded:
+            if defer_budget:
+                raise
             reason = "COST_BOUND_UNAVAILABLE" if not limits["token_bound"] else "BUDGET_EXHAUSTED"
             tx.record(case_id, kind="budget_blocked", actor=actor, reason_code="BUDGET_BLOCKED",
                       cause=reason)
@@ -410,6 +415,8 @@ def _prepare_turn(store, case_id, actor, roles, authorize, resolve, project, too
             try:
                 context = prepare(tx, case_id, actor, context, project, cost)
             except (BudgetExceeded, ModelCallFailed, ContractViolation, PermissionDenied) as error:
+                if defer_budget and isinstance(error, BudgetExceeded):
+                    raise
                 settle(tx, case_id, turn, None, dispatched=False)
                 tx.end_turn(case_id, turn)
                 if isinstance(error, BudgetExceeded):
@@ -425,6 +432,7 @@ def _prepare_turn(store, case_id, actor, roles, authorize, resolve, project, too
                 return
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
+            **({"menu": [item["function"]["name"] for item in menu]} if concurrent else {}),
             **({"handoff": handoff} if handoff else {}),
             **({"report_opportunity": "advisory"} if "report_opportunity" in context else {}),
             basis=context.get("projection", {}).get("source_revision"),
@@ -611,8 +619,17 @@ async def _invoke(
     if not prepared:
         return
     first = await _infer(prepared, Attempt(prepared.turn, 1, prepared.turn), invoke)
+    result = _handle_outcome(store, case_id, prepared, first, retry, project, measure)
+    if isinstance(result, Attempt):
+        outcome = await _infer(prepared, result, invoke)
+        return _commit_model(store, case_id, prepared, outcome, retry)
+    return result
+
+
+def _handle_outcome(store, case_id, prepared, first, retry, project, measure):
+    """Return the saved turn, a reserved retry in the same slot, or no action batch."""
     exc = first.error
-    if not (measure and project and isinstance(exc, ModelCallFailed)
+    if not (first.number == 1 and measure and project and isinstance(exc, ModelCallFailed)
             and exc.code == "LLM_INPUT_LIMIT" and first.tokens is None
             and (exc.stage == "PROVIDER_REJECTED"
                  or exc.stage == "BEFORE_DISPATCH" and first.authorized is not True)):
@@ -630,15 +647,10 @@ async def _invoke(
         second = None
     if not second:
         return _commit_model(store, case_id, prepared, first, retry, audited=True)
-    outcome = await _infer(prepared, second, invoke)
-    return _commit_model(store, case_id, prepared, outcome, retry)
+    return second
 
 
-async def _turn(
-    store, case_id, actor, row, roles, invoke, authorize, resolve, project, tools, retry,
-    validate_report, admit_finish, select_tools=None, measure=None,
-):
-    """Resume from the committed action prefix, never by issuing a second model request."""
+def _available_tools(store, case_id, actor, row, roles, tools, authorize, select_tools):
     definition = Agent.load(case_id, row, roles).blueprint
     available = {tag: tools[tag] for tag in definition.tool_tags if tag not in ACTIONS}
     if available:
@@ -647,6 +659,15 @@ async def _turn(
                          if authorize(tx, case_id, actor, "menu", tag)}
             if select_tools:
                 available = select_tools(tx, case_id, actor, available)
+    return available
+
+
+async def _turn(
+    store, case_id, actor, row, roles, invoke, authorize, resolve, project, tools, retry,
+    validate_report, admit_finish, select_tools=None, measure=None,
+):
+    """Resume from the committed action prefix, never by issuing a second model request."""
+    available = _available_tools(store, case_id, actor, row, roles, tools, authorize, select_tools)
     turn = row["turn"] or await _invoke(
         store, case_id, actor, roles, invoke, authorize, resolve, project, available, retry, measure,
     )
@@ -744,10 +765,12 @@ def _recover(tx, case_id, roles, recover_context):
             Agent.load(case_id, row, roles)
         if recover_context is not None:
             recover_context(tx, case_id)
-    for actor, row in rows.items():
+    # Resolve owner interruption first, even if a worker precedes it in ready order.
+    live = [actor for actor, row in rows.items() if row["turn"]]
+    for actor in sorted(live, key=lambda key: key != owner):
+        current = tx.instances(case_id)
+        row = current[actor]
         turn = row["turn"]
-        if not turn:
-            continue
         _, reply, _ = tx.turn(case_id, turn)
         pending = tx.budget(case_id)[1].reservations
         keys = {turn, f"{turn}:capacity"}.intersection(pending)
@@ -756,7 +779,7 @@ def _recover(tx, case_id, roles, recover_context):
                          if event["kind"] == "usage_uncertain"}
             for key in sorted(keys - uncertain):
                 settle(tx, case_id, key, None)
-        if row["status"] == "DONE":
+        if row["status"] == "DONE" or current[owner]["status"] == "DONE":
             tx.end_turn(case_id, turn)
         elif reply is None:
             tx.end_turn(case_id, turn)
@@ -778,12 +801,79 @@ def recover_terminal(store, case_id):
         _recover(tx, case_id, None, None)
 
 
+@dataclass
+class InflightTurn:
+    prepared: PreparedTurn
+    tools: dict
+    attempt: Attempt
+    task: asyncio.Task
+
+    def outcome(self):
+        if self.task.cancelled():
+            # Cancellation before _infer's first instruction cannot have sent a request.
+            self.attempt.authorized = False
+            self.attempt.error = asyncio.CancelledError()
+            return self.attempt
+        return self.task.result()
+
+
+async def _launch(inflight, prepared, tools, attempt, invoke):
+    """Hold the single writer until the actual hook returns or inference exits."""
+    attempt.launched = asyncio.get_running_loop().create_future()
+    task = asyncio.create_task(_infer(prepared, attempt, invoke))
+    inflight[prepared.actor] = InflightTurn(prepared, tools, attempt, task)
+
+    def completed(_):
+        if not attempt.launched.done():
+            attempt.launched.set_result(None)
+
+    task.add_done_callback(completed)
+    try:
+        async with asyncio.timeout(prepared.limits["deadline"] - time()):
+            # Direct await revokes the gate immediately on Host cancellation.
+            await attempt.launched
+    except TimeoutError:
+        # The scheduler checks the same absolute deadline before any further dispatch.
+        return
+
+
+async def _reap(inflight):
+    """Revoke unopened gates and join even on repeated cancellation, outside SQLite."""
+    for entry in inflight.values():
+        entry.attempt.launched.cancel()
+        entry.task.cancel()
+    pending = {entry.task for entry in inflight.values()}
+    cancelled = False
+    while pending:
+        try:
+            _, pending = await asyncio.wait(pending)
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled
+
+
+def _finish_terminal(store, case_id, inflight):
+    # The owner is already DONE. Only late accounting is legal, never a capacity retry.
+    for entry in inflight.values():
+        _commit_model(store, case_id, entry.prepared, entry.outcome(), None)
+    inflight.clear()
+    with store.transaction() as tx:
+        drain_cleanup(tx, case_id)
+        if any(row["turn"] for row in tx.instances(case_id).values()):
+            _recover(tx, case_id, None, None)
+        return next(e for e in tx.diagnosis_events(case_id)
+                    if e["kind"] in {"stopped", "finished"})
+
+
 async def run_case(
     store, case_id, *, root, roles, invoke, authorize, resolve, project, limits, quotas,
     tools=None, retry=None, validate_report=None, admit_finish=None, budget=None,
     recover=False, recover_context=None, select_tools=None, measure=None,
+    max_concurrent_model_calls: int = 1,
 ):
     """Run one Case; an explicit restart safely continues its durable execution."""
+    if type(max_concurrent_model_calls) is not int or max_concurrent_model_calls < 1:
+        raise ContractViolation("max_concurrent_model_calls must be a positive integer")
     for role in roles.ids():
         if missing := set(roles.get(role).tool_tags) - ACTIONS.keys() - set(tools or {}):
             raise ContractViolation(f"MISSING_REQUIRED_TOOLS {role}: {', '.join(sorted(missing))}")
@@ -797,31 +887,89 @@ async def run_case(
                 start(tx, case_id, root, roles, authorize, limits, quotas, budget=budget)
                 if any(row["turn"] for row in tx.instances(case_id).values()):
                     raise ContractViolation("RECOVERY_REQUIRED")
+        inflight: dict[str, InflightTurn] = {}
+        cancelled = False
         try:
             while True:
                 with store.transaction() as tx:
                     owner, bounds = tx.execution(case_id)
                     if time() >= bounds["deadline"]:
                         terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
-                    drain_cleanup(tx, case_id)
+                    if not inflight:
+                        drain_cleanup(tx, case_id)
                     rows = tx.instances(case_id)
                     if rows[owner]["status"] == "DONE":
-                        return next(e for e in tx.diagnosis_events(case_id)
-                                    if e["kind"] in {"stopped", "finished"})
-                    active = next((key for key, row in rows.items()
-                                   if row["status"] == "RUNNING" and row["turn"]), None)
-                    actor = active or next(
-                        (key for key, row in rows.items() if row["status"] == "RUNNING"), None,
-                    )
-                    if actor is None:
+                        break
+                    ready = [key for key, row in rows.items()
+                             if row["status"] == "RUNNING" and key not in inflight]
+                    active = next((key for key in ready if rows[key]["turn"]), None)
+                    if not ready and not inflight:
                         _quiescence(tx, case_id, owner, bounds)
                         continue
-                await _turn(
-                    store, case_id, actor, rows[actor], roles, invoke, authorize, resolve, project,
-                    tools or {}, retry, validate_report, admit_finish, select_tools, measure,
+
+                # Resume durable prefixes first. Keep the original inline path for K=1.
+                if active or max_concurrent_model_calls == 1:
+                    actor = active or ready[0]
+                    await _turn(
+                        store, case_id, actor, rows[actor], roles, invoke, authorize, resolve, project,
+                        tools or {}, retry, validate_report, admit_finish, select_tools, measure,
+                    )
+                    continue
+
+                completed = next((e for e in inflight.values() if e.task.done()), None)
+                if completed:
+                    prepared = completed.prepared
+                    actor = prepared.actor
+                    try:
+                        result = _handle_outcome(
+                            store, case_id, prepared, completed.outcome(), retry, project, measure,
+                        )
+                        if isinstance(result, Attempt):
+                            await _launch(inflight, prepared, completed.tools, result, invoke)
+                        elif result:
+                            await _commit_actions(
+                                store, case_id, actor, rows[actor], result, roles, authorize, resolve,
+                                completed.tools, validate_report, admit_finish,
+                            )
+                    finally:
+                        # The model is accounted for. A storage failure must leave the prefix live.
+                        if inflight[actor] is completed:
+                            del inflight[actor]
+                    continue
+
+                if ready and len(inflight) < max_concurrent_model_calls:
+                    actor = ready[0]
+                    available = _available_tools(
+                        store, case_id, actor, rows[actor], roles, tools or {}, authorize, select_tools,
+                    )
+                    try:
+                        prepared = _prepare_turn(
+                            store, case_id, actor, roles, authorize, resolve, project, available,
+                            measure, concurrent=True, defer_budget=bool(inflight),
+                        )
+                    except BudgetExceeded:
+                        # The speculative transaction rolled back. Retry after an occupied slot moves.
+                        if not inflight:
+                            raise
+                    else:
+                        if prepared:
+                            attempt = Attempt(prepared.turn, 1, prepared.turn)
+                            await _launch(inflight, prepared, available, attempt, invoke)
+                        continue
+
+                await asyncio.wait(
+                    [entry.task for entry in inflight.values()],
+                    timeout=max(0, bounds["deadline"] - time()),
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
         except asyncio.CancelledError:
+            cancelled = True
             with store.transaction() as tx:
                 terminate(tx, case_id, tx.execution(case_id)[0], "CANCELLED")
-                drain_cleanup(tx, case_id)
-            raise
+        finally:
+            # Unexpected exits only join in-memory work. Never finalize a recoverable prefix.
+            cancelled |= await _reap(inflight)
+        result = _finish_terminal(store, case_id, inflight)
+        if cancelled:
+            raise asyncio.CancelledError
+        return result

@@ -1,5 +1,6 @@
 """Request-local facts shared with the SDK hook, outside Agent-visible input."""
 
+from asyncio import Future
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ class Attempt:
     tokens: int | None = None
     reply: tuple | None = None
     error: BaseException | None = None
+    launched: Future | None = None
 
     @contextmanager
     def activate(self):

@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 34
+SCHEMA_VERSION = 35
 """Pre-cutover stores require their original Anthill version."""
 
 SCHEMA = """
@@ -90,7 +90,7 @@ SCHEMA = """
         PRIMARY KEY(case_id, turn),
         FOREIGN KEY(case_id,actor) REFERENCES instances(case_id,agent_id)
     );
-    CREATE UNIQUE INDEX one_live_turn ON model_turns(case_id) WHERE finished = 0;
+    CREATE UNIQUE INDEX one_live_turn ON model_turns(case_id, actor) WHERE finished = 0;
     CREATE TABLE inbox (
         case_id TEXT NOT NULL,
         sequence INTEGER NOT NULL,

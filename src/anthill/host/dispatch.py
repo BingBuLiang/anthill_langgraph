@@ -205,7 +205,10 @@ def dispatch(
         if not authorize(tx, case_id, actor, "dispatch", name):
             raise ValueError("POLICY_DENIED")
         tags = roles.get(instances[actor]["capability"]).tool_tags
-        name, args = tool_arguments(call, enabled_actions(tags) | (tools.keys() & set(tags)))
+        exposed = enabled_actions(tags) | (tools.keys() & set(tags))
+        if "menu" in invocation:
+            exposed.intersection_update(invocation["menu"])
+        name, args = tool_arguments(call, exposed)
         args = validate_action(name, args)
         # Topology scans charge the Case before the graph delta's own savepoint.
         topology_write = name in {"record_topology", "correct_topology"}
