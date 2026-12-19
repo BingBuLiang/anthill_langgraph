@@ -145,6 +145,19 @@ def result_reference(tx, case_id, actor, name, args, error):
     }
 
 
+def public_result_issue(issue, actor):
+    """Project ownership without changing the recorded conflict or inferring a missing role."""
+    if "conflicts" not in issue:
+        return issue
+    rows = []
+    for conflict in issue["conflicts"]:
+        row = conflict.copy()
+        if "owner" in row:
+            row["owned_by_you"] = row.pop("owner") == actor
+        rows.append(row)
+    return {**issue, "conflicts": rows}
+
+
 def result_rejection(feedback):
     errors = []
     for issue in feedback.get("detail") or ({"field_path": "$"},):

@@ -168,13 +168,15 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                         row = {"relation": "REFUTES", "target": target}
                         if edge.ref in received:
                             row.update(relation_ref=ids[edge.ref], source=source,
-                                       owner=edge.producer.instance_handle)
+                                       owner=edge.producer.instance_handle, owner_role=edge.producer.role)
                         else:
                             row["withheld"] = True
                         rows.append(row)
                     raise ReferenceIssue(
                         "RCA", "CONTESTED_MECHANISM", "hypothesis", target,
-                        guidance="Review the active REFUTES relations and their sources.",
+                        guidance="Review the active REFUTES relations and their sources. "
+                                 "Only the creator can retract an incorrect relation. "
+                                 "Preserve valid counterevidence and describe unresolved disputes.",
                         details={"target": target, "conflicts": rows},
                     )
                 reports[target] = action.reports

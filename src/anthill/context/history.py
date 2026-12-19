@@ -7,6 +7,7 @@ from re import fullmatch
 from pydantic import ValidationError
 
 from anthill.case.records import current_epochs
+from anthill.case.tools import public_result_issue
 from anthill.context.recall import interaction_page, observation_card
 from anthill.contracts.errors import DomainError, PermissionDenied
 from anthill.evidence.anchors import window_ref
@@ -624,6 +625,15 @@ def _project_skill_result(result, call, visible, turn, ordinal):
 
 def _public_action(event):
     """Reconstruct authorized public facts without current display hints."""
+    if event.get("reason_code") == "RCA_CONTESTED_MECHANISM":
+        # Native tool history and recall can include both copies of the conflict.
+        actor = event["actor"]
+        if "detail" in event:
+            event = {**event, "detail": [public_result_issue(i, actor) for i in event["detail"]]}
+        result = event.get("result")
+        if isinstance(result, dict) and "errors" in result:
+            errors = [public_result_issue(i, actor) for i in result["errors"]]
+            event = {**event, "result": {**result, "errors": errors}}
     if event["outcome"] == "REJECTED" and not event.get("detail"):
         stage = "REFERENCE_VALIDATION" if event["reason_code"] == "REFERENCE_DENIED" else "HOST_ADMISSION"
         return {**event, "stage": stage}
