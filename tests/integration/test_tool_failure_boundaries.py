@@ -13,7 +13,7 @@ from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLit
 from anthill.network.gateway import GatekeepingReadGateway
 
 
-@pytest.mark.parametrize("mode", ["before", "timeout", "commit", "storage", "late", "restart"])
+@pytest.mark.parametrize("mode", ["before", "timeout", "value", "type", "lookup", "storage", "late", "restart"])
 async def test_external_read_boundary(tmp_path, monkeypatch, mode):
     store = SQLiteDomainStore(tmp_path / "read.db")
     env = ReadEnvironment()
@@ -31,12 +31,12 @@ async def test_external_read_boundary(tmp_path, monkeypatch, mode):
         return result
 
     monkeypatch.setattr(GatekeepingReadGateway, "read", faulty_read)
-    if mode in {"commit", "storage"}:
+    if mode in {"value", "type", "lookup", "storage"}:
 
         def fail(tx, record):
             if mode == "storage":
                 raise sqlite3.OperationalError("private database")
-            raise ValueError("private commit")
+            raise {"value": ValueError, "type": TypeError, "lookup": KeyError}[mode]("private publish")
 
         monkeypatch.setattr(DomainTransaction, "register_observation", fail)
     if mode == "restart":
@@ -73,6 +73,8 @@ async def test_external_read_boundary(tmp_path, monkeypatch, mode):
         else:
             assert not pending
             assert ledger.used.get(resource, 0) == int(mode != "before")
+        if mode in {"value", "type", "lookup", "storage"}:
+            assert not tx.observations(CASE) and not tx.spans(CASE)
         if mode == "late":
             assert any(e["kind"] == "late_return" for e in tx.diagnosis_events(CASE))
         if mode == "timeout":
@@ -93,6 +95,8 @@ async def test_external_read_boundary(tmp_path, monkeypatch, mode):
             ]
             assert receipt["outcome"] == "FAILED"
             assert "private" not in str(receipt)
+            if mode in {"value", "type", "lookup"}:
+                assert receipt["reason_code"] == "TOOL_ERROR" and "observation_id" not in str(receipt)
             if mode == "timeout":
                 assert "dispatched" in receipt["guidance"]
 
@@ -264,3 +268,50 @@ async def test_adapter_failure_is_not_evidence(tmp_path, monkeypatch, exception,
     with store.transaction(write=False) as tx:
         assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1
         assert not tx.spans(CASE)
+
+
+@pytest.mark.parametrize("delegated", [False, True])
+async def test_publication_error_before_restart(tmp_path, monkeypatch, delegated, caplog):
+    from test_p30_nested_resource_budget import SCOPE, delegate
+
+    store = SQLiteDomainStore(tmp_path / "restart.db")
+    env, wires = ReadEnvironment(), []
+    run, invoke = runtime.run_case, loop._invoke
+    register = DomainTransaction.register_observation
+
+    def fail(tx, record):
+        register(tx, record)
+        raise TypeError("private publication error")
+
+    async def interrupt(*args):
+        if env.backend.calls:
+            raise RuntimeError("before next delivery")
+        return await invoke(*args)
+
+    async def restart(db, case, **kwargs):
+        with monkeypatch.context() as fault:
+            fault.setattr(loop, "_invoke", interrupt)
+            fault.setattr(DomainTransaction, "register_observation", fail)
+            with pytest.raises(RuntimeError, match="before next delivery"):
+                await run(db, case, **kwargs)
+        return await run(SQLiteDomainStore(db.path), case, **{**kwargs, "recover": True})
+
+    def respond(ctx):
+        if not env.backend.calls:
+            return [delegate(SCOPE), WAIT] if delegated and len(wires) == 1 else [READ]
+        return [WAIT]
+
+    monkeypatch.setattr(runtime, "run_case", restart)
+    await diagnose(store, monkeypatch, respond, submitted=wires, environment=env)
+    assert len(env.backend.calls) == 1
+    assert "private publication error" in caplog.text and "private publication error" not in str(wires)
+    assert "TOOL_ERROR" in str(wires[-1]["messages"])
+    with store.transaction(write=False) as tx:
+        ledger = tx.budget(CASE)[1]
+        assert ledger.used[BudgetResource.NETWORK_READ] == 1
+        assert not ledger.reservations and not tx.observations(CASE) and not tx.spans(CASE)
+        events = tx.diagnosis_events(CASE)
+        [read] = [e for e in events if e.get("name") == "read_cli" and e["kind"] == "action"]
+        assert read["outcome"] == "FAILED" and read["reason_code"] == "TOOL_ERROR"
+        assert [e["outcome"] for e in events if e["kind"] == "closed"] == (["FAILED"] if delegated else [])
+        assert any(e["kind"] == "agent_failed" for e in events) == delegated

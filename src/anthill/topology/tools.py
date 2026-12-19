@@ -158,5 +158,7 @@ def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology
 
     graph, feedback = apply_topology(original, action, visible_graph=visible_graph, source=source)
     if graph is not None:
-        tx.replace_topology(original, graph)
+        # apply_topology mutates a copy. Only publishing it is reversible, not archive I/O.
+        with tx.savepoint():
+            tx.replace_topology(original, graph)
     return feedback

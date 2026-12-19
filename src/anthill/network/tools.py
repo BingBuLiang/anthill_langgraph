@@ -12,7 +12,7 @@ from uuid import uuid4
 from pydantic import Field, JsonValue
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
+from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.observations import (
     InMemoryObservationStore,
     ObservationRecord,
@@ -212,7 +212,7 @@ def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
         except DatabaseError:
             logging.exception("Storage failure publishing read %s", request_id)
             return {"status": "STORAGE_ERROR"}
-        except (ValueError, RuntimeError, DomainError, TimeoutError):
+        except Exception:
             logging.exception("Could not publish read %s", request_id)
             return {"status": "TOOL_ERROR"}
 

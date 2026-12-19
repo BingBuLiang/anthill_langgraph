@@ -1,6 +1,7 @@
 """Atomic execution and task ownership. No model or external I/O in these transactions."""
 
 import logging
+from contextlib import nullcontext
 from re import fullmatch
 from sqlite3 import DatabaseError
 from time import time
@@ -176,7 +177,9 @@ def dispatch(
             raise ValueError("POLICY_DENIED")
         name, args = tool_arguments(call, ACTIONS.keys() | set(tools))
         args = validate_action(name, args)
-        with tx.savepoint():
+        # Topology scans charge the Case before the graph delta's own savepoint.
+        topology_write = name in {"record_topology", "correct_topology"}
+        with nullcontext() if topology_write else tx.savepoint():
             if name in ACTIONS:
                 if name == "wait":
                     result = {}
