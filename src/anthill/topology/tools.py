@@ -6,7 +6,7 @@ from anthill.evidence.anchors import observation_citation
 from anthill.host.budget import BudgetResource, charge, reserve_tool
 from anthill.host.history import material_delivered
 from anthill.host.policy import require_current_basis
-from anthill.topology.pool import AddEdge, Query, RetractEdge, ReviseEdge
+from anthill.topology.pool import AddEdge, Query, RetractEdge, ReviseEdge, TargetUnavailable
 from anthill.topology.proposals import (
     CorrectTopology,
     RecordTopology,
@@ -56,10 +56,13 @@ def apply_topology(original, action: RecordTopology | CorrectTopology, *, visibl
             continue
         op = item.operation
         path = item.path
+        visible = visible_graph(graph)
         try:
-            result = graph.apply(op, visible=visible_graph(graph))
-        except ValueError:
+            result = graph.apply(op, visible=visible)
+        except TargetUnavailable:
             result = {"ok": False, "code": "TARGET_UNAVAILABLE"}
+        except (TypeError, ValueError) as error:
+            raise RuntimeError("Topology application failed") from error
         results.append({"path": path, **result})
         if result["ok"]:
             if result.get("changed"):

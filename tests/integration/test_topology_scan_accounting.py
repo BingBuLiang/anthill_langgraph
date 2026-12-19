@@ -103,3 +103,44 @@ async def test_scan_cost_survives_rejection(tmp_path, monkeypatch, correct, mode
             assert nodes["port"].properties["x"][0].value == int(code == "UPDATED")
         else:
             assert ("new" in nodes) == (code == "UPDATED")
+
+
+@pytest.mark.parametrize("correct", [False, True])
+@pytest.mark.parametrize("failure", [ValueError, TypeError])
+async def test_unknown_apply_error_discards_only_current_delta(tmp_path, monkeypatch, correct, failure, caplog):
+    from anthill.topology.pool import TopologyPool
+
+    store = SQLiteDomainStore(tmp_path / "apply.db")
+    apply = TopologyPool.apply
+    wires, calls = [], []
+
+    def faulty(pool, item, **kwargs):
+        calls.append(item)
+        if len(calls) == 2:
+            raise failure("private invariant")
+        return apply(pool, item, **kwargs)
+
+    def respond(ctx):
+        if len(wires) == 1:
+            append_observation(store)
+            return [RECORD_SAMPLE, record_nodes(["task:question"], interface("port", properties={"x": 0, "y": 0}),
+                                               basis="unresolved", note="Unknown")]
+        if len(wires) == 2:
+            monkeypatch.setattr(TopologyPool, "apply", faulty)
+            if correct:
+                return [("correct_topology", {"basis": "observed", "sources": ["E1"], "replace_properties": [
+                    {"node_id": "port", "property": p, "value": 1} for p in ("x", "y")]})]
+            return [record_nodes(["E1"], interface("a"), interface("b"))]
+        if "handoff" in ctx:
+            return [("handoff", {"receiver": GDA, "references": []})]
+        return [WAIT]
+
+    await diagnose(store, monkeypatch, respond, submitted=wires, root=SCOPING)
+    row = json.loads([m["content"] for m in wires[2]["messages"] if m["role"] == "tool"][-1])
+    assert row["outcome"] == "FAILED" and row["reason_code"] == "TOOL_ERROR"
+    assert not any(t in str(row) for t in ("private", "TARGET_UNAVAILABLE", "PARTIAL", "retry"))
+    assert "private invariant" in caplog.text and len(calls) == 2
+    with store.transaction(write=False) as tx:
+        nodes = tx.topology(CASE).nodes
+        assert list(nodes) == ["port"] and nodes["port"].properties["x"][0].value == 0
+        assert tx.budget(CASE)[1].used[BudgetResource.ARCHIVE_SCAN_BYTES] == 38

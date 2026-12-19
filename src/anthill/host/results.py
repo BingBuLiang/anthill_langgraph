@@ -28,6 +28,7 @@ from anthill.host.report_authority import (
     require_selected_reports,
     select_support,
 )
+from anthill.host.validation import report_paths
 from anthill.reasoning.graph import load_task_graph
 from anthill.reasoning.provenance import active_refutations, result_hypothesis
 from anthill.reasoning.records import BoundRef
@@ -232,10 +233,13 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
             adopted = [(ref, target) for target, refs in reports.items() for ref in refs]
             if len(adopted) > 16 or len(set(adopted)) != len(adopted):
                 raise ContractViolation("RCA_INVALID_REPORT_SELECTION")
-            for i, (ref, target) in enumerate(adopted):
-                field = f"reports[{i}]"
-                if citation := adopt_report(ref, target):
-                    citations.append(citation)
+            paths = report_paths(action.reports) if action.kind == "PARTIAL" else {}
+            for target, refs in reports.items():
+                path = paths.get(target, "reports")
+                for i, ref in enumerate(refs):
+                    field = f"{path}[{i}]"
+                    if citation := adopt_report(ref, target):
+                        citations.append(citation)
             if action.kind == "PARTIAL" and not citations:
                 field = "basis"
                 raise ContractViolation("PARTIAL_SUBSTANTIVE_BASIS_REQUIRED")

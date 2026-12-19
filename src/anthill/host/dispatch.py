@@ -214,7 +214,11 @@ def dispatch(
         schema = tools[name][0]["function"]["parameters"] if name in tools else None
         feedback = {
             "outcome": "REJECTED", "reason_code": "INVALID_ACTION",
-            "detail": validation_detail(error, schema, redact_unknown=True),
+            "detail": validation_detail(
+                error, schema, redact_unknown=True,
+                report_targets=args["reports"] if name == "save_diagnosis"
+                and args.get("kind") == "PARTIAL" and isinstance(args.get("reports"), dict) else (),
+            ),
         }
         if name == "save_diagnosis":
             diagnosis_validation(args, feedback)

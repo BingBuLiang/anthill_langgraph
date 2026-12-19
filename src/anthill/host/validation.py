@@ -91,9 +91,21 @@ def _safe_value_error_message(issue: dict, path: str) -> str:
     return f"'{path or '$'}' violated a schema validation constraint; check field combinations and required values."
 
 
+def report_paths(targets):
+    """Expose only bounded version references, otherwise use input order."""
+    return {
+        target: f'reports["{target}"]'
+        if re.fullmatch(r"(?:hyp|claim):[a-zA-Z0-9_.-]{1,80}@[1-9][0-9]{0,9}", target)
+        else f"reports[entry {position}]"
+        for position, target in enumerate(targets, 1)
+    }
+
+
 def validation_detail(
     exc: ValidationError, schema: JsonValue = None, *, redact_unknown: bool = False,
+    report_targets=(),
 ) -> tuple[dict[str, JsonValue], ...]:
+    entries = report_paths(report_targets)
     names, literals = schema_vocabulary(schema)
     public_labels = names | literals
     details: list[dict[str, JsonValue]] = []
@@ -114,7 +126,9 @@ def validation_detail(
         path = ""
         extra_field: str | None = None
         for index, item in enumerate(loc):
-            if isinstance(item, int):
+            if index == 1 and loc[0] == "reports" and item in entries:
+                path = entries[item]
+            elif isinstance(item, int):
                 path += f"[{item}]"
             else:
                 if error_type == "extra_forbidden" and index == len(loc) - 1:
