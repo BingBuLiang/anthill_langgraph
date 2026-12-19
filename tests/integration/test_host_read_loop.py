@@ -100,7 +100,8 @@ async def test_restart_after_first_rejection_preserves_prefix_and_limit(tmp_path
     assert any(e.get("reason_code") == "EXECUTION_LOOP_STALLED" for e in log)
 
 
-async def test_evicted_range_can_be_restored_despite_guard(tmp_path, monkeypatch):
+@pytest.mark.parametrize("review", [A, ("read_observation", {"observation": "O1"})])
+async def test_evicted_range_can_be_restored_despite_guard(tmp_path, monkeypatch, review):
     store = SQLiteDomainStore(tmp_path / "restore.db")
     wires = []
 
@@ -116,7 +117,7 @@ async def test_evicted_range_can_be_restored_despite_guard(tmp_path, monkeypatch
         if n == 8:
             assert "command-marker" not in json.dumps(wires[-1])
         if n <= 8:
-            return [A]
+            return [review]
         if n == 9:
             result = ctx["projection"]["feedback"][0]["result"]
             assert result["text"] == "command-marker\n"
@@ -203,13 +204,15 @@ async def test_verifier_loop_is_local_and_failure_is_not_a_report(tmp_path, monk
     assert [e["actor"] for e in log if e.get("name") == "report"] == [workers["Q2"]]
 
 
-async def test_byte_ranges_count_rounds_across_interleaving(tmp_path, monkeypatch):
+@pytest.mark.parametrize("end", [8, 8192])
+async def test_byte_ranges_count_rounds_across_interleaving(tmp_path, monkeypatch, end):
     store = SQLiteDomainStore(tmp_path / "bytes.db")
-    exact = ("read_observation", {"observation": "O1", "byte_range": [0, 8]})
-    alias = ("read_observation", {"byte_range": [0, 8], "observation": "O1", "lines": None})
+    exact = ("read_observation", {"observation": "O1", "byte_range": [0, end]})
+    alias = ("read_observation", {"byte_range": [0, end], "observation": "O1", "lines": None})
     steps = iter([[read("ip addr")], [exact, alias], [exact, alias], [query()], [exact],
                   [alias], [exact], [alias], [WAIT], [WAIT]])
-    await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
+    captures = CAPTURE if end == 8 else {"EXAMPLE": {"ip addr": "x" * end + "tail"}}
+    await run_captures(store, monkeypatch, lambda _: next(steps), captures)
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
         invocations = [e for e in log if e["kind"] == "invoked"]
@@ -219,10 +222,11 @@ async def test_byte_ranges_count_rounds_across_interleaving(tmp_path, monkeypatc
     assert [e.get("reason_code") for e in reads] == [None] * 7 + [BLOCK]
 
 
-async def test_range_free_paging_and_explicit_review_are_not_blocked(tmp_path, monkeypatch):
+async def test_long_first_window_and_explicit_paging_are_not_blocked(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "pages.db")
     auto = ("read_observation", {"observation": "O1"})
-    steps = iter([[read("ip addr")], [A], [A], *([[auto]] * 7), [A], [WAIT], [WAIT]])
+    page = ("read_observation", {"observation": "O1", "byte_range": [8192, 8206]})
+    steps = iter([[read("ip addr")], [A], [A], *([[auto]] * 7), [page], [A], [WAIT], [WAIT]])
     captures = {"EXAMPLE": {"ip addr": "command\n" + "v" * 8183 + "\nnew interface\n"}}
     await run_captures(store, monkeypatch, lambda _: next(steps), captures)
     with store.transaction(write=False) as tx:
@@ -231,12 +235,13 @@ async def test_range_free_paging_and_explicit_review_are_not_blocked(tmp_path, m
     assert any(e.get("result", {}).get("text") == "new interface\n" for e in log)
 
 
+@pytest.mark.parametrize("review", [A, ("read_observation", {"observation": "O1"})])
 async def test_new_evidence_allows_same_batch_review_without_erasing_advisory_history(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, review,
 ):
     store = SQLiteDomainStore(tmp_path / "review.db")
     record = ("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 2]]})
-    steps = iter([[read("ip addr")], *([[A]] * 5), [record, A], [A], [WAIT], [WAIT]])
+    steps = iter([[read("ip addr")], *([[review]] * 5), [record, review], [review], [WAIT], [WAIT]])
     _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
     assert wires[7]["repetition_feedback"]["count"] == 6
     assert "stall_feedback" not in wires[7]
@@ -287,4 +292,34 @@ async def test_no_progress_mixed_batch_cannot_extend_recovery(tmp_path, monkeypa
     assert sum(e.get("reason_code") == BLOCK for e in log) == 3
     assert sum(e.get("name") == "query_topology" and e.get("outcome") == "EXECUTED"
                for e in log) == 3
+    assert any(e.get("reason_code") == "EXECUTION_LOOP_STALLED" for e in log)
+
+
+async def test_short_default_batch_returns_text_then_stalls(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "short.db")
+    captures = {f"SW_{i}": {"ip addr": f"switch-{i}\n"} for i in range(1, 21)}
+    batch = [("read_observation", {"observation": oid}) for oid in ("O8", "O20")]
+    wires = []
+
+    def respond(ctx):
+        n = len(wires)
+        assert n <= 12
+        if n <= 4:
+            return [read("ip addr", device) for device in list(captures)[5 * (n - 1):5 * n]]
+        if 6 <= n <= 10:
+            results = [entry["result"] for entry in ctx["projection"]["feedback"]]
+            assert [r["text"] for r in results] == ["switch-8\n", "switch-20\n"]
+        if n == 7:
+            assert "stall_feedback" not in ctx
+        if n == 8:
+            assert ctx["stall_feedback"]["repeated_rounds"] == 3
+        return batch
+
+    _, _, reads = await run_captures(store, monkeypatch, respond, captures, submitted=wires)
+    assert len(reads) == 20
+    with store.transaction(write=False) as tx:
+        log = tx.diagnosis_events(CASE)
+    actions = [e for e in log if e["kind"] == "action" and e["name"] == "read_observation"]
+    assert [e.get("reason_code") for e in actions] == [None] * 10 + [BLOCK] * 6
+    assert all(e["result"]["_redelivered"] for e in actions[:10])
     assert any(e.get("reason_code") == "EXECUTION_LOOP_STALLED" for e in log)

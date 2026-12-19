@@ -471,11 +471,12 @@ async def test_handoff_review_adds_related_device_without_inventing_link(tmp_pat
         assert not tx.pending_features(CASE, peer)
 
 
-async def test_cli_then_unseen_window(tmp_path, monkeypatch):
+async def test_cli_then_explicit_next_window(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "pages.db")
     tail = "nat outbound 2000\nvrrp vrid 1 priority 120\n"
     steps = [nodes("B"), read(COMMAND, "B"), query(),
-             ("read_observation", {"observation": "O1"}), query(), handoff("B")]
+             ("read_observation", {"observation": "O1", "byte_range": [8192, 8192 + len(tail)]}),
+             query(), handoff("B")]
     snapshots = []
 
     def respond(ctx):
@@ -588,7 +589,7 @@ async def test_cli_without_confirmed_config(tmp_path, monkeypatch, case):
     assert not scanned
 
 
-async def test_all_text_delivered_does_not_rescan(tmp_path, monkeypatch):
+async def test_reread_detects_features_without_another_archive_scan(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "visible.db")
     scanned = []
     detect = feature_enrichment.detect_features
@@ -606,5 +607,10 @@ async def test_all_text_delivered_does_not_rescan(tmp_path, monkeypatch):
     await run_captures(store, monkeypatch, respond, {"B": {COMMAND: INITIAL}},
                        question="B is unreachable.")
     result = actions(store, "read_observation")[0]["result"]
-    assert result["status"] == "ALL_OBSERVATION_TEXT_DELIVERED" and "text" not in result
-    assert scanned == [INITIAL]
+    assert result["status"] == "OK" and result["text"] == INITIAL and result["_redelivered"]
+    assert scanned == [INITIAL, INITIAL]
+    with store.transaction(write=False) as tx:
+        used = tx.budget(CASE)[1].used
+        assert used[Budget.NETWORK_READ] == 1
+        assert used[Budget.ARCHIVE_SCAN_BYTES] == len(INITIAL.encode())
+        assert used[Budget.MODEL_RAW_BYTES] == len(INITIAL.encode())

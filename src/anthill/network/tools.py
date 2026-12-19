@@ -111,7 +111,7 @@ STATIC_CLI_DESCRIPTION = (
     "Read the first window of an exact command in the authorized static replay catalog. "
     "Repeating a command on that device returns the same captured state and never advances "
     "the window, even if purpose changes. next_byte means the capture extends beyond it even when "
-    "truncated is false. For unseen text, call read_observation with only the observation ID. "
+    "truncated is false. Use read_observation with an explicit range for more archived output. "
     "Failed, empty or incomplete output "
     "cannot establish absence. Use record_evidence to save relevant lines by observation ID."
 )

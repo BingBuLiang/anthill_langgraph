@@ -235,7 +235,7 @@ async def test_empty_selection_does_not_skip_unread_lines(tmp_path, monkeypatch)
             assert "A" * 100 in str(wires[-1])
             assert view["feedback"][0]["result"]["status"] == "UNCHANGED"
             assert not view["evidence_index"]
-            return [("read_observation", {"observation": "O1"})]
+            return [("read_observation", {"observation": "O1", "lines": [2, 2]})]
         if n == 4:
             assert view["feedback"][0]["result"]["lines_read"] == [2, 2]
             return [select([2, 2])]

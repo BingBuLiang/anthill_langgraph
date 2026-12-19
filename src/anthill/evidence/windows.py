@@ -35,19 +35,16 @@ def public_window(result: dict, proposal, ref) -> dict:
         body = result["text"]
         through = first + body.count("\n") - int(body.endswith("\n"))
         projected.update(requested_lines=[first, last], lines_read=[first, through])
-        expected_end = result.get("_selection_end_byte")
-        # Old cached line results did not record the original selection end.
-        if expected_end is None and end - start == MAX_WINDOW_BYTES:
-            projected.update(window_truncated=True, continuation={"observation": observation_id})
-        elif expected_end is not None and end < expected_end:
-            following = result.get("_next_window_end_byte")
-            projected.update(
-                window_truncated=True,
-                continuation={
-                    "observation": observation_id,
-                    **({"byte_range": [end, following]} if following and following > end else {}),
-                },
-            )
+        limit = result["_selection_end_byte"]
+        if end < limit:
+            projected["window_truncated"] = True
+            # A subsequent byte call has no knowledge of the original line selector.
+            if limit < ref.captured_bytes:
+                guidance = f"Stop byte continuations at offset {limit} (exclusive)."
+                next_line = first + proposal.line_selector()["after"] + 1
+                if next_line <= last:
+                    guidance += f" Then request lines [{next_line}, {last}]."
+                projected["guidance"] = guidance
         elif through < last and end < ref.captured_bytes:
             projected.update(
                 window_truncated=True,
@@ -58,13 +55,35 @@ def public_window(result: dict, proposal, ref) -> dict:
             )
         elif through < last:
             projected["guidance"] = "The capture ends before the last requested line."
-    elif proposal.byte_range is None and end < ref.captured_bytes:
-        projected["continuation"] = {"observation": observation_id}
+    if following := result.get("_next_window_end_byte"):
+        projected["continuation"] = {"observation": observation_id, "byte_range": [end, following]}
     return projected
 
 
-def cached_window(tx, case_id, actor, observation_id, ref, bounds, selectors, stamp):
+def cached_window(tx, case_id, actor, observation_id, ref, bounds, selectors, stamp, *,
+                  first=False):
     """Reuse only an exact selection from an unchanged archive with an intact span."""
+    def matches(result):
+        saved = result.get("_archive_selectors", {})
+        if "line" in selectors:
+            limit = result.get("_selection_end_byte")
+            if saved != selectors or limit is None:
+                return False
+            return result["end_byte"] == limit or result.get("_next_window_end_byte") is not None
+        # A default first page may have backed up to a UTF-8 boundary. Never
+        # use that shorter slice to satisfy an explicit misaligned byte range.
+        if (result.get("start_byte"), result.get("end_byte")) != bounds:
+            if not first or saved.get("byte_range") != list(bounds):
+                return False
+        # Older full pages and line-limited pages lack a reliable byte successor.
+        if bounds[1] < ref.captured_bytes and bounds[1] - bounds[0] >= MAX_WINDOW_BYTES - 3:
+            if result.get("_selection_end_byte") is not None:
+                return False
+            if bounds[1] - bounds[0] == MAX_WINDOW_BYTES:
+                return bool(result.get("_next_window_end_byte"))
+            return "_next_window_end_byte" in result
+        return True
+
     for _, events in reversed(tx.history(case_id, actor)):
         hit = next(
             (
@@ -75,13 +94,7 @@ def cached_window(tx, case_id, actor, observation_id, ref, bounds, selectors, st
                 and "text" in result
                 and result.get("observation_id") == observation_id
                 and result.get("stream") == "stdout"
-                and (
-                    (
-                        "byte_range" in selectors
-                        and (result.get("start_byte"), result.get("end_byte")) == bounds
-                    )
-                    or ("line" in selectors and result.get("_archive_selectors") == selectors)
-                )
+                and matches(result)
                 and result.get("material_ref")
                 and result.get("_archive_digest") == ref.digest
                 and tuple(result.get("_archive_stamp", ())) == stamp
@@ -189,7 +202,8 @@ def first_window(tx, case_id, actor, oid, raw, end, store, material):
     delivered = 0
     try:
         stamp = archive.archive_stamp(raw.digest, raw.captured_bytes)
-        data = archive.read_range(raw.digest, raw.captured_bytes, 0, end, account=account).data
+        window = archive.read_range(raw.digest, raw.captured_bytes, 0, end, account=account)
+        data = window.data
         if archive.archive_stamp(raw.digest, raw.captured_bytes) != stamp:
             return {"raw_delivery": "ARCHIVE_SOURCE_UNAVAILABLE"}
         try:
@@ -210,6 +224,8 @@ def first_window(tx, case_id, actor, oid, raw, end, store, material):
             "start_byte": 0,
             "end_byte": end,
             **window_metadata(tx, case_id, oid, data, 0, 1),
+            "_next_window_end_byte": window.next_window_end_byte,
+            "_archive_selectors": {"byte_range": [0, window.end_byte]},
             "_archive_digest": raw.digest,
             "_archive_stamp": list(stamp),
             "raw_delivery": "ATTACHED",

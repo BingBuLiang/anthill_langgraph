@@ -13,7 +13,7 @@ from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
-async def test_repeated_first_window_guides_range_free_continuation(tmp_path, monkeypatch):
+async def test_repeated_first_window_guides_explicit_continuation(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "continuation.db")
     wires = []
     tail = "rule name to_internet\n"
@@ -34,7 +34,9 @@ async def test_repeated_first_window_guides_range_free_continuation(tmp_path, mo
             assert result["raw_delivery"] == "ATTACHED" and result["reused"]
             assert result["text"] == "x" * 8191 + "\n" and result["next_byte"] == 8192
             assert ctx["repetition_feedback"]["new_material"] is False
-            return [("read_observation", {"observation": "O1"})]
+            return [("read_observation", {
+                "observation": "O1", "byte_range": [result["next_byte"], result["captured_bytes"]],
+            })]
         assert n == 4
         assert result["start_byte"] == 8192 and result["text"] == tail
         return [ABSTAIN]
@@ -43,7 +45,9 @@ async def test_repeated_first_window_guides_range_free_continuation(tmp_path, mo
     assert reads == [("EXAMPLE", "ip addr")]
     descriptions = {t["function"]["name"]: t["function"]["description"] for t in wires[0]["tools"]}
     assert "first window" in descriptions["read_cli"] and "next_byte" in descriptions["read_cli"]
-    assert "only observation" in descriptions["read_observation"]
+    assert "explicit range" in descriptions["read_cli"]
+    assert "first window" in descriptions["read_observation"]
+    assert "continuation" in descriptions["read_observation"]
 
 
 async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeypatch):

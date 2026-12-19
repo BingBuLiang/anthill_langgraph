@@ -105,8 +105,8 @@ async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkey
         if n == 2:
             return [restore(store)]
         if n == 3:
-            assert items[0]["result"]["status"] == "ALL_OBSERVATION_TEXT_DELIVERED"
-            assert "text" not in items[0]["result"]
+            assert items[0]["result"]["status"] == "OK"
+            assert items[0]["result"]["text"] == MARKER + "\n"
             proposals = {
                 "repeat": restore(store, (0, SIZE)),
                 "cached": ("read_cli", READ[1] | {"purpose": "Review the same snapshot."}),

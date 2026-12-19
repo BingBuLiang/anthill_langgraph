@@ -18,6 +18,7 @@ from anthill.context.projection import load_context, model_input
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
+from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 from anthill.host.budget import BudgetResource, reserve, settle
 from anthill.host.dispatch import (
     REPEATED_READ,
@@ -271,11 +272,20 @@ def _read_guard(tx, case_id, actor, task_id, basis, *, repeated_reads=None):
         result = event.get("result") or {}
         if (count < STALL_ROUNDS or event["outcome"] != "EXECUTED" or result.get("status") != "OK"
                 or not result.get("_redelivered") or result.get("window_truncated")
-                or result.get("continuation") or not result.get("_archive_digest")):
+                or not result.get("_archive_digest")):
             continue
         _, args = tool_arguments(call, {"read_observation"})
-        if (args.get("lines") and args["lines"] == result.get("lines_read")
-                or args.get("byte_range") and args["byte_range"] == result.get("byte_range")):
+        # A following archive page does not make an exact byte request incomplete.
+        if args.get("byte_range"):
+            complete = args["byte_range"] == result.get("byte_range")
+        elif result.get("continuation"):
+            continue
+        elif args.get("lines"):
+            complete = args["lines"] == result.get("lines_read")
+        else:
+            size = result["captured_bytes"]
+            complete = size <= MAX_WINDOW_BYTES and result.get("byte_range") == [0, size]
+        if complete:
             if repeated_reads is not None:
                 repeated_reads.update(occurrences[key])
             guards.append({"turn": event["turn"], "ordinal": event["ordinal"], "rounds": count})

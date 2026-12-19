@@ -21,6 +21,14 @@ MAX_WINDOW_BYTES = 8192
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
+def _window_end(data: bytes, start: int, limit: int) -> int:
+    """Bound a page without splitting a UTF-8 character at the byte limit."""
+    end = min(start + MAX_WINDOW_BYTES, limit)
+    while start < end < limit and data[end] & 0xC0 == 0x80:
+        end -= 1
+    return end
+
+
 class RawOutputError(ContractViolation):
     """Unavailable, corrupt or otherwise unsafe raw material."""
 
@@ -252,7 +260,13 @@ class RawOutputStore:
         ):
             raise RawOutputError("RAW_OUTPUT_INVALID_RANGE")
         data = self._verified(digest, size, account)
-        return RawOutputWindow(start, data[start:end], len(data), data.count(b"\n", 0, start) + 1)
+        # Keep explicit byte selections exact. Only a full page needs a successor.
+        page_end = _window_end(data, start, size)
+        following = None
+        if end < size and end >= page_end:
+            following = _window_end(data, page_end, size)
+        return RawOutputWindow(start, data[start:end], size, data.count(b"\n", 0, start) + 1,
+                               next_window_end_byte=following)
 
     def read_lines(
         self, digest: str, size: int, line: int, *, before: int = 0, after: int = 0,
@@ -301,13 +315,8 @@ class RawOutputStore:
         if center - start >= MAX_WINDOW_BYTES:
             start, first = center, line
         stop = min(end, start + MAX_WINDOW_BYTES)
-        following = None
-        if stop < end:
-            # The first window may end inside a UTF-8 character. Allow up to
-            # three bytes of overlap when computing the next bounded interval.
-            following = min(end, stop + MAX_WINDOW_BYTES - 3)
-            while following > stop and following < size and data[following] & 0xC0 == 0x80:
-                following -= 1
+        page_end = _window_end(data, start, end)
+        following = _window_end(data, page_end, end) if page_end < end else None
         return RawOutputWindow(start, data[start:stop], size, first,
                                selection_end_byte=end, next_window_end_byte=following)
 

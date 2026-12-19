@@ -88,7 +88,7 @@ async def test_complete_batch_checkpoint_and_recall_without_sdk_archive(tmp_path
         assert not material_delivered(tx, CASE, tx.execution(CASE)[0])
 
 
-async def test_partial_window_and_implicit_continuation(tmp_path, monkeypatch):
+async def test_partial_window_and_explicit_continuation(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "partial.db")
     wires = []
     text = "路径abc\n" * 500
@@ -111,7 +111,7 @@ async def test_partial_window_and_implicit_continuation(tmp_path, monkeypatch):
             result = ctx["projection"]["feedback"][0]["result"]
             assert 0 < result["end_byte"] < len(text.encode())
             calls.append(result["text"])
-            return [("read_observation", {"observation": "O1"})]
+            return [("read_observation", result["continuation"])]
         if n == 3:
             result = ctx["projection"]["feedback"][0]["result"]
             assert result["start_byte"] == len(calls[0].encode())
@@ -195,7 +195,7 @@ async def test_partial_evidence_is_only_a_window_until_completed(tmp_path):
     assert body["partial_for"] == "E1"
     assert prepared["projection"]["material_refs"] == [body["material_ref"]]
     assert body["text"].encode() == data[: body["end_byte"]]
-    result = await call(presented=prepared)
+    result = await call(presented=prepared, **body["continuation"])
     assert result["result"]["start_byte"] == body["end_byte"]
     assert body["text"].encode() + result["result"]["text"].encode() == data
     with store.transaction(write=False) as tx:

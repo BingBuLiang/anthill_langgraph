@@ -180,7 +180,7 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
 def _visible_repeat(tx, case_id, actor, invocation, args):
     """Only throttle an exact, still valid cache hit covered by this turn's raw receipts."""
     proposal = ReadObservation.model_validate(args)
-    if not (proposal.lines or proposal.byte_range) or tx.pending(case_id, actor):
+    if tx.pending(case_id, actor):
         return False
     for item in invocation["read_guard"]:
         owner, reply, finished = tx.turn(case_id, item["turn"])
@@ -202,9 +202,8 @@ def _visible_repeat(tx, case_id, actor, invocation, args):
         if ref.digest != result["_archive_digest"] or list(stamp) != result.get("_archive_stamp"):
             return False
         bounds = (result["start_byte"], result["end_byte"])
-        selectors = (proposal.line_selector() if proposal.lines else
-                     {"byte_range": proposal.byte_range})
-        hit = cached_window(tx, case_id, actor, oid, ref, proposal.byte_range, selectors, stamp)
+        selectors = proposal.line_selector() if proposal.lines else {"byte_range": bounds}
+        hit = cached_window(tx, case_id, actor, oid, ref, bounds, selectors, stamp)
         if not hit or hit["material_ref"] != result["material_ref"]:
             return False
         visible = delivered_archive_ranges(

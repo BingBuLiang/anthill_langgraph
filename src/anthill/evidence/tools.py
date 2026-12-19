@@ -16,7 +16,6 @@ from anthill.evidence.pool import register_span
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES, MissingLine
 from anthill.evidence.read_reuse import observation_fresh
 from anthill.evidence.search import prepare_search
-from anthill.evidence.sources import delivered_archive_ranges
 from anthill.evidence.windows import (
     cached_window,
     delivered_before,
@@ -75,9 +74,9 @@ Line = Annotated[int, Field(strict=True, ge=1)]
 
 
 class ReadObservation(StrictModel):
-    """Read archived stdout. Pass only observation (e.g. {"observation":"O1"}) for unseen
-    then folded text. Use one range for a specific excerpt. Follow continuation for
-    partial windows. Explicit ranges return text even on rereads.
+    """Read archived stdout. Without a range, return the first window.
+    Use lines or byte_range for a specific range. Each window is at most 8192 bytes.
+    Follow continuation for more content. Repeated reads return the requested text.
     Cite via record_evidence using global lines."""
 
     model_config = {
@@ -116,7 +115,7 @@ class ReadObservation(StrictModel):
                 raise PydanticCustomError(
                     "evidence_invalid_byte_range",
                     "Empty byte_range. Select 0 <= start < end <= captured_bytes "
-                    "or omit byte_range to retrieve unseen text first.",
+                    "or omit byte_range to read the first window.",
                 )
         if lines:
             raise PydanticCustomError(
@@ -357,36 +356,7 @@ def read_observation(
     ):
         raise PermissionDenied("ARCHIVE_SOURCE_STALE")
     bounds = proposal.byte_range
-    if bounds is None and proposal.lines is None:
-        # Only confirmed intervals of this actor, stream and digest advance the read.
-        gaps = range_gaps(
-            (0, ref.captured_bytes),
-            delivered_archive_ranges(tx, case_id, actor, observation_id, stream, ref.digest),
-        )
-        if not gaps:
-            # Past delivery advances continuation but cannot prove current visibility.
-            gaps = range_gaps(
-                (0, ref.captured_bytes),
-                delivered_archive_ranges(tx, case_id, actor, observation_id, stream, ref.digest,
-                                         visible_only=True),
-            )
-        if not gaps:
-            charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
-
-            async def no_unseen_text():
-                return None
-
-            def already_delivered(fresh, value, error):
-                return {
-                    "status": "ALL_OBSERVATION_TEXT_DELIVERED",
-                    "observation_id": observation_id,
-                    "guidance": "Use existing material or specify the lines or byte_range to restore.",
-                }
-
-            return no_unseen_text, already_delivered
-        start, end = gaps[0]
-        bounds = start, min(end, start + MAX_WINDOW_BYTES)
-    if bounds is None:  # line selector, resolved by the archive reader
+    if bounds is None:
         bounds = (0, min(ref.captured_bytes, MAX_WINDOW_BYTES))
     if bounds[1] > ref.captured_bytes or bounds[1] - bounds[0] > MAX_WINDOW_BYTES:
 
@@ -406,7 +376,7 @@ def read_observation(
                             "Use existing material or select an earlier range." if past_end else
                             f"Use 0 <= start < end <= {ref.captured_bytes}, "
                             f"at most {MAX_WINDOW_BYTES} bytes. "
-                            "Omit byte_range to retrieve unseen text first."
+                            "Omit byte_range to read the first window."
                         ),
                     }
                 ],
@@ -442,30 +412,10 @@ def read_observation(
     def present(current_tx, result):
         window = public_window(result, proposal, ref)
         window["_redelivered"] = delivered_before(current_tx, case_id, actor, window)
-        # Only suggest a continuation for bytes absent from the current view.
-        if continuation := window.get("continuation"):
-            visible = delivered_archive_ranges(
-                current_tx, case_id, actor, observation_id, stream, ref.digest, visible_only=True
-            )
-            if byte_range := continuation.get("byte_range"):
-                start, stop = byte_range
-                gaps = range_gaps((start, result["_selection_end_byte"]), visible)
-                if not gaps:
-                    window.pop("continuation")
-                elif gaps[0][0] < stop:
-                    continuation["byte_range"] = [gaps[0][0], min(stop, gaps[0][1])]
-                elif gaps[0][1] - gaps[0][0] <= MAX_WINDOW_BYTES:
-                    continuation["byte_range"] = list(gaps[0])
-                else:
-                    # Let the archive reader align the next bounded gap to UTF-8.
-                    continuation.pop("byte_range")
-            elif proposal.lines is None and not range_gaps(
-                (0, ref.captured_bytes), [*visible, (*window["byte_range"], "")]
-            ):
-                window.pop("continuation")
         return window
 
-    hit = cached_window(tx, case_id, actor, observation_id, ref, bounds, selectors, stamp)
+    hit = cached_window(tx, case_id, actor, observation_id, ref, bounds, selectors, stamp,
+                        first=proposal.byte_range is None and proposal.lines is None)
     if hit is not None:
         charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
 
