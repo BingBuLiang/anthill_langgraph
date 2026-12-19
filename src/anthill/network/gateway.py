@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import sqlite3
 from asyncio import timeout
@@ -293,6 +294,7 @@ class GatekeepingReadGateway:
         except UnsupportedRead:
             return self._failure(request, ObservationStatus.UNSUPPORTED, "UNSUPPORTED_OPERATION")
         except Exception:
+            logging.exception("Adapter failed for read %s", request.request_id)
             return self._failure(request, ObservationStatus.FAILED, "ADAPTER_ERROR")
 
         if not isinstance(record, ObservationRecord) or not record.matches_request(request):

@@ -4,14 +4,14 @@ from itertools import count
 from re import fullmatch
 from typing import Annotated, Self
 
-from pydantic import Field, field_validator, model_validator
-from pydantic.json_schema import SkipJsonSchema
+from pydantic import Field, TypeAdapter, field_validator, model_validator
+from pydantic.json_schema import WithJsonSchema
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.reasoning.records import Ref, RelationKind, Text
 
-_BASIS = "Delivered evidence, spans or grounded claims. Topology is neutral only."
+_BASIS = "Current, delivered Evidence IDs (E1), Claim versions or topology node/edge IDs."
 _DEVICES = "Allowed fault devices only. Describe interfaces in the mechanism."
 _HYPOTHESIS_REF = (
     "Use a current delivered hypothesis reference returned by record_hypotheses or "
@@ -24,7 +24,7 @@ FaultTargets = Annotated[tuple[Ref, ...], Field(max_length=10)]
 
 class RetractRelation(StrictModel):
     """Retract your own incorrect relation. Preserve valid counterevidence even if it
-    blocks diagnosis. Both endpoints, evidence and the historical record remain."""
+    blocks diagnosis. Returns inactive status. Both endpoints and evidence remain."""
 
     relation_ref: Ref = Field(pattern=r"^rel:[1-9][0-9]*$", description="Delivered relation ID.")
     reason: Text = Field(description="Explain the error in this relation.")
@@ -37,7 +37,10 @@ class Direction(StrictModel):
 
 class ClaimProposal(StrictModel):
     statement: Text = Field(description="One finding grounded in cited material.")
-    sources: tuple[Ref, ...] = Field(default=(), max_length=12, description=_BASIS)
+    sources: tuple[Ref, ...] = Field(
+        default=(), max_length=12,
+        description=_BASIS + " Use local:name for claims named in this batch.",
+    )
     supports: tuple[Direction, ...] = Field(
         default=(), max_length=_MAX_RELATIONS,
         description="Targets supported by this claim and why.",
@@ -46,7 +49,7 @@ class ClaimProposal(StrictModel):
         default=(), max_length=_MAX_RELATIONS,
         description="Targets contradicted by this claim and why.",
     )
-    revise: Ref | None = Field(default=None, pattern=r"^claim:", description="Claim to edit.")
+    revise: Ref | None = Field(default=None, pattern=r"^claim:", description="Your current delivered claim version to edit.")
     name: str | None = Field(
         default=None, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,57}$",
         description="Optional name for local:name references within this batch. Omit on edits.",
@@ -64,7 +67,9 @@ class ClaimProposal(StrictModel):
 
 
 class RelationProposal(StrictModel):
-    source: Ref = Field(description=_BASIS)
+    source: Ref = Field(
+        description=_BASIS + " Topology only for GROUNDS. Use local:x for a claim named x in this batch."
+    )
     target: Ref = Field(description=_TARGET)
     relation: RelationKind = Field(description="How the source bears on the target.")
     reason: Text | None = Field(default=None, description="Required for SUPPORTS and REFUTES.")
@@ -81,11 +86,10 @@ class RelationProposal(StrictModel):
 
 
 class RecordClaims(StrictModel):
-    """Record evidence-grounded claims independently before the complete fault
-    mechanism is known. SUPPORTS gives grounds for the specified proposition.
-    REFUTES gives grounds against it. Ruling out a competing explanation does
-    not refute the hypothesis under investigation. Links are optional.
-    Correct rejected items before resubmitting the batch."""
+    """Record or revise grounded claims before the complete fault mechanism is known.
+    Use inline supports/refutes or explicit relations. SUPPORTS backs the target.
+    REFUTES contradicts it. Ruling out a competitor does not refute the target.
+    Success returns claim versions and link count. A rejected batch saves nothing."""
 
     claims: tuple[ClaimProposal, ...] = Field(
         default=(), max_length=8,
@@ -113,19 +117,25 @@ class RecordClaims(StrictModel):
 
 
 class HypothesisProposal(StrictModel):
-    mechanism: Text = Field(description="How the candidate fault could produce the symptoms.")
+    mechanism: Text = Field(
+        description="How the fault could cause the symptoms. The exact faulty configuration may still be unknown."
+    )
     rationale: Text | None = Field(
         None, description="Why this mechanism is plausible and what remains uncertain.",
     )
     fault_targets: FaultTargets = Field(default=(), description=_DEVICES)
-    sources: tuple[Ref, ...] = Field(default=(), max_length=8, description=_BASIS)
+    sources: tuple[Ref, ...] = Field(
+        default=(), max_length=8,
+        description=_BASIS + " Cite authorized sources if available. Omit if none yet.",
+    )
 
 
 class RecordHypotheses(StrictModel):
-    """Record plausible, testable fault mechanisms for further investigation. A hypothesis
-    is a working explanation, not a final diagnosis, and may contain unresolved conditions.
-    Use the returned references for subsequent investigation, revision, and independent
-    verification. A rejected batch saves nothing."""
+    """Record plausible, testable fault mechanisms for investigation. A hypothesis is a
+    working explanation, not a final diagnosis. Symptoms, domain knowledge or existing
+    findings can motivate it before direct supporting evidence is available.
+    Use returned references for investigation, revision and independent verification.
+    A rejected batch saves nothing."""
 
     hypotheses: tuple[HypothesisProposal, ...] = Field(
         min_length=1, max_length=8,
@@ -133,22 +143,33 @@ class RecordHypotheses(StrictModel):
     )
 
 
+_EditText = Annotated[Text | None, WithJsonSchema(TypeAdapter(Text).json_schema())]
+_EditTargets = Annotated[
+    FaultTargets | None, WithJsonSchema(TypeAdapter(FaultTargets).json_schema())
+]
+
+
 class ReviseHypothesis(StrictModel):
-    """Revise when new findings change the mechanism, scope or grounds. Omit
-    unchanged fields. Use the returned version. Reports apply only to their
-    exact version. Do not revise merely to bypass an objection."""
+    """Revise when new findings change the mechanism, scope or grounds. Only changes
+    to the mechanism or device set create a new version. Supply at least one edit.
+    Omit unchanged fields instead of using null. Use the returned version and
+    applicable reports. Reports apply only to their exact version."""
 
     ref: Ref = Field(pattern=r"^hyp:", description=_HYPOTHESIS_REF)
-    mechanism: Text | SkipJsonSchema[None] = Field(
-        None, description="How the candidate fault could produce the symptoms.",
+    mechanism: _EditText = Field(
+        None, description="Revised explanation of how the fault causes the symptoms. Omit to preserve.",
     )
-    rationale: Text | SkipJsonSchema[None] = Field(
-        None, description="Why this mechanism is plausible and what remains uncertain.",
+    rationale: _EditText = Field(
+        None, description="Plausibility and uncertainties. Omission preserves this only within the same version.",
     )
-    fault_targets: FaultTargets | SkipJsonSchema[None] = Field(
+    fault_targets: _EditTargets = Field(
         default=None, description=_DEVICES + " Omit to preserve, [] to clear."
     )
-    sources: tuple[Ref, ...] = Field(default=(), max_length=8, description=_BASIS)
+    sources: tuple[Ref, ...] = Field(
+        default=(), max_length=8,
+        description=_BASIS + " Add grounds to the resulting version. Omission or [] adds nothing. "
+        "Existing links stay with their original versions.",
+    )
 
     @field_validator("mechanism", "rationale", "fault_targets")
     @classmethod

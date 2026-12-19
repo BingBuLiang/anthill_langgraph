@@ -46,6 +46,10 @@ async def test_topology_tool_feedback_correction_and_handoff(tmp_path, monkeypat
         if n == 3:
             last, = feedback
             assert last["status"] == "PARTIAL"
+            assert "versions" not in last and "Retry only" in last["guidance"]
+            assert [(row["path"], row["ok"]) for row in last["changes"]] == [
+                ("nodes[0]", True), ("relations[0]", False),
+            ]
             assert last["nodes_changed"] == 1 and last["relations_changed"] == 0
             issue, = last["errors"]
             assert issue["path"] == "relations[0].target" and issue["code"] == "MISSING_ENDPOINT"

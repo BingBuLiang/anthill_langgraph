@@ -44,13 +44,12 @@ class OfflineEnvironment:
         return None  # No executable reads in this communication-only environment.
 
 
-def append_observation(store, fact=FACT, *, epochs=None):
+def append_observation(store, fact=FACT, *, epochs=None, data=b"sample state closed"):
     """Only source data is pre-recorded. No request, judgment, subject or receipt is seeded."""
     now = datetime.now(UTC)
     with store.transaction() as tx:
         operation = "READ_CLI"
         sample = "O" + str(len(tx.observations(CASE)) + 1)
-        data = b"sample state closed"
         digest = store.raw_outputs(CASE).put(data)
         request = ReadRequest(
             request_id=f"source:{sample}", case_id=CASE, device="EXAMPLE", command="show version"

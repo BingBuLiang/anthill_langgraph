@@ -4,17 +4,17 @@ from secrets import token_urlsafe
 
 from pydantic import Field
 
-from anthill.communication.messages import COMMUNICATION_ACTIONS, SCOPING_REPORT_REFERENCES
+from anthill.communication.messages import COMMUNICATION_ACTIONS, SCOPING_REPORT_REFERENCES, VERIFICATION_FIELDS
 from anthill.contracts.base import ProposalText, StrictModel
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue
-from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivered_messages, delivered_requests
+from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivered_messages, delivered_requests, replyable_requests
 from anthill.host.instances import ROOT_TASK, create_agent
 from anthill.host.policy import handoff_pins, message_pins
 
 
 class Cancel(StrictModel):
-    """Withdraw one open outbound request."""
+    """Withdraw one open outbound request. Success closes it and returns its ID."""
 
     request_id: ProposalText = Field(description="Your open outbound request ID.")
     reason: ProposalText | None = Field(None, description="Optional withdrawal reason.")
@@ -32,9 +32,6 @@ _REQUEST_ERRORS = {
     "HYPOTHESIS_REQUIRED": ("hypothesis", "Select the exact delivered hypothesis version."),
     "UNEXPECTED_HYPOTHESIS": ("hypothesis", "Omit hypothesis. Use instruction for exploration."),
     "EXPLORATION_TARGET_REQUIRED": ("targets", "Supply a topology ID or an instruction."),
-    "REQUEST_TARGET_ROLE_DENIED": ("receiver", "Select a permitted recipient for this request."),
-    "SELF_TARGET": ("receiver", "Choose another agent or continue investigating locally."),
-    "INVALID_TARGET": ("receiver", "Select a recipient from the available capabilities."),
 }
 _REPLY_ERRORS = {
     "REQUEST_CLOSED", "REQUEST_NOT_DELIVERED", "REPORT_REQUIRES_FORMAL_REQUEST",
@@ -56,20 +53,68 @@ _REPORT_ERRORS = {
 }
 
 
-def communication_rejection(feedback, actor, tx, case_id, name):
+def correctable_report(event):
+    return event["name"] == "report" and event["outcome"] == "REJECTED" and (
+        event["reason_code"] in _REPORT_ERRORS.keys() - {"REPORT_TARGET_MISMATCH"}
+        or event["reason_code"] in {"REQUEST_CLOSED", "INVALID_ACTION", "json_invalid", "duplicate_json_key"}
+    )
+
+
+def communication_rejection(feedback, actor, tx, case_id, name, args):
     code = feedback["reason_code"]
+    role = tx.instances(case_id)[actor]["capability"]
+    if name == "cancel_request":
+        if code in {"REQUEST_CLOSED", "POLICY_DENIED", "TARGET_UNAVAILABLE"} or any(
+            row.get("field_path") == "request_id" for row in feedback.get("detail", ())
+        ):
+            outbound = [rid for rid, (sender, _) in tx.relations(case_id).items()
+                        if sender == actor]
+            feedback["detail"] = [{
+                "field_path": "request_id", "open_requests": outbound,
+                "next_step": ("Not cancelled. Select your matching open outbound request."
+                              if outbound else "No open outbound request. Do not repeat cancellation."),
+            }]
+        return
+    if name == "inform" and code == "INFORM_CONTENT_REQUIRED":
+        feedback["detail"] = [{"field_path": "note", "next_step": "Supply note or references. Nothing sent."}]
+        return
+    if name == "handoff" and code == "HANDOFF_REFERENCES_REQUIRED":
+        feedback["guidance"] = "No transfer. Select current physical topology references for GDA."
+        return
+    if name in {"request", "inform", "handoff"} and (
+        code in {"SELF_TARGET", "INVALID_TARGET", "REQUEST_TARGET_ROLE_DENIED", "TARGET_UNAVAILABLE"}
+        or (name == "handoff" and code == "POLICY_DENIED")
+    ):
+        if name == "request":
+            guidance = {
+                GENERAL: "Choose Scoping or HVA.", VERIFIER: "Choose Scoping.",
+                SCOPING: "No request target is available to Scoping.",
+            }.get(role, "Choose another available role.")
+        elif name == "handoff":
+            guidance = "Only the Scoping owner may transfer to GDA. No transfer occurred."
+        else:
+            guidance = {
+                GENERAL: "Choose Scoping or a uniquely available assigned HVA.",
+                VERIFIER: "Choose the requesting GDA or Scoping.",
+                SCOPING: "Choose GDA.",
+            }.get(role, "Choose another available role.")
+        if code == "TARGET_UNAVAILABLE":
+            guidance = "Target unavailable or ambiguous. " + guidance
+        feedback["detail"] = [{"field_path": "receiver", "next_step": guidance}]
+        return
     if name == "request":
         if issue := _REQUEST_ERRORS.get(code):
             field, guidance = issue
             feedback["detail"] = [{"field_path": field, "next_step": guidance}]
         return
+    if name != "report":
+        return
     if code in _REPLY_ERRORS or any(
         row.get("field_path") == "request_id" for row in feedback.get("detail", ())
     ):
         delivered = delivered_requests(tx, case_id, actor)
-        inbound = [rid for rid, (_, callee) in tx.relations(case_id).items()
-                   if callee == actor and rid in delivered]
-        guidance = ("Choose the matching open inbound request_id for this report." if inbound else
+        inbound = replyable_requests(tx, case_id, actor, delivered)
+        guidance = ("No request was closed. Explicitly select the matching open inbound request_id." if inbound else
                     "No delivered request is open for reply. Use inform for additional findings "
                     "or wait if you have no further work.")
         details = [{"field_path": "request_id", "open_requests": inbound, "next_step": guidance}]
@@ -77,7 +122,23 @@ def communication_rejection(feedback, actor, tx, case_id, name):
             details.extend(row for row in feedback.get("detail", ())
                            if row.get("field_path") != "request_id")
         feedback["detail"] = details
-        return
+        if not inbound or code != "INVALID_ACTION":
+            return
+    if (code in {"COVERAGE_REQUIRED", "VERDICT_REQUIRED", "REASON_REQUIRED", "INVALID_ACTION"}
+            and tx.instances(case_id)[actor]["capability"] == VERIFIER
+            and (not args.get("request_id")
+                 or args["request_id"] == tx.active_request(case_id, actor))):
+        detail = list(feedback.get("detail", ()))
+        missing = [key for key in VERIFICATION_FIELDS if not args.get(key)
+                   and not any(row["field_path"] == key for row in detail)]
+        if missing:
+            detail.append({
+                "field_path": missing[0], "missing_fields": missing,
+                "next_step": f"Supply {', '.join(missing)} for this verification. " + _HVA_FIELDS,
+            })
+        if detail:
+            feedback["detail"] = detail
+            return
     if issue := _REPORT_ERRORS.get(feedback["reason_code"]):
         field, guidance = issue
         if tx.instances(case_id)[actor]["capability"] == SCOPING and feedback["reason_code"] == "REFERENCE_DENIED":
@@ -100,6 +161,8 @@ def close_request(tx, case_id, actor, request, recipient, *, outcome, **detail):
 def _request(tx, case_id, actor, target, args, resolve):
     role = tx.instances(case_id)[actor]["capability"]
     hypothesis = args.get("hypothesis")
+    if role in {GENERAL, VERIFIER, SCOPING} and target not in {VERIFIER, SCOPING}:
+        raise ContractViolation("REQUEST_TARGET_ROLE_DENIED")
     if target == VERIFIER:
         if role != GENERAL:
             raise ContractViolation("REQUEST_TARGET_ROLE_DENIED")
@@ -110,8 +173,6 @@ def _request(tx, case_id, actor, target, args, resolve):
         raise ContractViolation("UNEXPECTED_HYPOTHESIS")
     elif not args.get("targets") and not args.get("instruction"):
         raise ContractViolation("EXPLORATION_TARGET_REQUIRED")
-    if role in {GENERAL, VERIFIER, SCOPING} and target not in {VERIFIER, SCOPING}:
-        raise ContractViolation("REQUEST_TARGET_ROLE_DENIED")
     targets = message_pins(
         tx,
         case_id,
@@ -202,7 +263,8 @@ def send(
         caller, callee = relations[rid]
         sender, target = (callee, caller) if name == "report" else (caller, callee)
         if sender != actor:
-            raise ValueError("POLICY_DENIED")
+            # A foreign request must be indistinguishable from an unknown ID.
+            raise ValueError("REQUEST_CLOSED" if name == "report" else "POLICY_DENIED")
         recipient = rows[target]["capability"]
     else:
         recipient = _RECIPIENTS.get(args["receiver"], args["receiver"])
@@ -323,4 +385,13 @@ def send(
             "reused": False,
             "delivery_status": "PENDING",
         }
-    return {"message_id": mid, **({"detail": excluded} if excluded else {})}
+    if name == "inform":
+        return {"message_id": mid, "delivery_status": "PENDING"}
+    if excluded:
+        return {
+            "message_id": mid, "transferred": True,
+            "guidance": "Ownership transferred. The listed references were excluded.",
+            "detail": [{**item, "next_step": "Excluded from the completed transfer."}
+                       for item in excluded],
+        }
+    return {"message_id": mid, "transferred": True}

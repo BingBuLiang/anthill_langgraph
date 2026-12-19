@@ -41,7 +41,9 @@ def sdk_menu(wire, ctx):
         assert (name in menu) == (role == GDA)
     assert ("retract_relation" in menu) == (role in {GDA, HVA})
     assert ("record_claims" in menu) == (role == HVA)
-    assert {"request", "wait", "inform",
+    assert ("request" in menu) == (role != SCOPE)
+    assert ("handoff" in menu) == (role == SCOPE and ctx["owner"] == ctx["instance_handle"])
+    assert {"wait", "inform",
             "query_topology", "load_skill", "inspect_evidence", "read_observation",
             "search_observations", "search_evidence", "record_evidence", "recall_context"} <= menu.keys()
     assert not menu["wait"]["properties"]

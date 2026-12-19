@@ -1,8 +1,10 @@
 """CLI tool parameters, command discovery and execution feedback."""
 
+import logging
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
 from json import loads
+from sqlite3 import DatabaseError
 from time import time
 from typing import Annotated
 from uuid import uuid4
@@ -36,8 +38,8 @@ _READ_PURPOSE = "What this read should clarify and why it matters."
 
 
 class ListCommands(StrictModel):
-    """List authorized commands for one device in the available catalog. This does not
-    execute a command."""
+    """Discover exact authorized static replay commands for one readable device.
+    No command is run. A catalog entry does not guarantee usable output."""
 
     device: _Device
 
@@ -110,15 +112,15 @@ STATIC_CLI_DESCRIPTION = (
     "Repeating a command on that device returns the same captured state and never advances "
     "the window, even if purpose changes. next_byte means the capture extends beyond it even when "
     "truncated is false. For unseen text, call read_observation with only the observation ID. "
-    "Failed or incomplete output "
+    "Failed, empty or incomplete output "
     "cannot establish absence. Use record_evidence to save relevant lines by observation ID."
 )
 
 
 class AttributedRead(CliReadProposal):
-    """Read the first window of authorized CLI output. To continue beyond this window
-    when next_byte is present, call read_observation with only the observation ID.
-    Repeating read_cli does not advance the window. Failed or incomplete output cannot establish absence."""
+    """Read or reuse the first window of authorized CLI output. Check status, cli_status
+    and raw_delivery. For next_byte use read_observation with only the observation ID.
+    Repeating read_cli does not advance. Failed, empty or incomplete output cannot prove absence."""
 
     hypothesis_refs: _HypothesisRefs = ()
 
@@ -188,6 +190,8 @@ def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
     def commit(fresh, value, error):
         if value is None:
             if gateway.was_dispatched(request_id):
+                fresh.record(case_id, kind="read_unconfirmed", actor=actor,
+                             turn=fresh.instances(case_id)[actor]["turn"], reservation=reservation)
                 return {"status": error, "usage_uncertain": True}
             count, observation = 0, None
         else:
@@ -201,13 +205,25 @@ def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
             if observation != value:
                 raise ContractViolation("OBSERVATION_REQUEST_MISMATCH")
         settle_tool(fresh, case_id, reservation, {BudgetResource.NETWORK_READ: count})
+        # A valid adapter response fixes usage even if local publication fails.
+        try:
+            with fresh.savepoint():
+                return publish(fresh, observation, error)
+        except DatabaseError:
+            logging.exception("Storage failure publishing read %s", request_id)
+            return {"status": "STORAGE_ERROR"}
+        except Exception:
+            logging.exception("Could not publish read %s", request_id)
+            return {"status": "TOOL_ERROR"}
+
+    def publish(fresh, observation, error):
         current_case = fresh.get(case_id)
         if current_case.revision != case.revision or current_case.task != case.task:
             fresh.record(case_id, kind="read_context_changed", actor=actor,
-                         observation_id=observation.observation_id if value is not None else None,
+                         observation_id=observation.observation_id if observation is not None else None,
                          reason_code="MODEL_CASE_CONTEXT_CHANGED")
             return {"status": "MODEL_CASE_CONTEXT_CHANGED"}
-        if value is None or observation is None:
+        if observation is None:
             return {"status": error or "READ_FAILED"}
         observation = fresh.register_observation(observation)
         if error:

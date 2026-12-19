@@ -47,7 +47,7 @@ from anthill.topology.proposals import (
     CorrectTopology,
     RecordTopology,
 )
-from anthill.topology.tools import query_structure, update_topology
+from anthill.topology.tools import LIMITED_SOURCES, limited_topology, query_structure, update_topology
 
 
 def runtime_hooks(
@@ -70,6 +70,16 @@ def runtime_hooks(
     catalog = partial(command_catalog_for, read_gateway=read_gateway)
 
     def select_tools(tx, case_id, actor, available):
+        if "record_evidence" not in available:
+            available = available.copy()
+            for name in {"record_topology", "correct_topology"} & available.keys():
+                wire, bind = available[name]
+                wire = deepcopy(wire)
+                prefix = "Required for replacements. " if name == "correct_topology" else ""
+                wire["function"]["parameters"]["properties"]["sources"]["description"] = (
+                    prefix + LIMITED_SOURCES
+                )
+                available[name] = (wire, partial(limited_topology, bind))
         if "read_cli" not in available:
             return available
         _, refresh = read_access(tx, case_id, actor)
@@ -80,6 +90,11 @@ def runtime_hooks(
             if command_catalog is not None:
                 wire["function"]["description"] = STATIC_CLI_DESCRIPTION
             fields.pop("refresh_reason", None)
+        if "read_observation" not in available:
+            wire["function"]["description"] = (
+                "Read authorized CLI status and observation metadata. Raw output is disabled. "
+                "No output or a failed read cannot establish absence."
+            )
         if tx.instances(case_id)[actor]["capability"] == "diagnosis.scoping":
             fields.pop("hypothesis_refs", None)
         return {**available, "read_cli": (wire, *binders)}

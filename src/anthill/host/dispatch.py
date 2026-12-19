@@ -1,6 +1,9 @@
 """Atomic execution and task ownership. No model or external I/O in these transactions."""
 
+import logging
+from contextlib import nullcontext
 from re import fullmatch
+from sqlite3 import DatabaseError
 from time import time
 
 from pydantic import ValidationError
@@ -15,6 +18,7 @@ from anthill.case.tools import (
     result_rejection,
 )
 from anthill.communication.tools import (
+    MESSAGE_TOOLS,
     HandoffReferencesDenied,
     close_request,
     communication_rejection,
@@ -29,7 +33,7 @@ from anthill.host.budget import BudgetLedger, BudgetResource
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
 from anthill.host.history import COGNITION_WRITE_TOOLS, GENERAL, SCOPING, VERIFIER
 from anthill.host.instances import ROOT_TASK, create_agent
-from anthill.host.tools import ACTIONS, native_action
+from anthill.host.tools import ACTIONS, tool_arguments, validate_action
 from anthill.host.validation import rejection_result, validation_detail
 from anthill.network.errors import CliCommandDenied
 from anthill.network.tools import PERMISSION_GUIDANCE as NETWORK_GUIDANCE
@@ -163,6 +167,7 @@ def dispatch(
     name = call["function"]["name"]
     tools = tools or {}
     feedback: dict[str, object]
+    args = {}
     try:
         invocation = tx.invocation(case_id, turn)
         handoff_only = instances[actor]["capability"] == SCOPING and invocation.get("handoff")
@@ -170,8 +175,11 @@ def dispatch(
             raise ContractViolation("HANDOFF_REQUIRED")
         if not authorize(tx, case_id, actor, "dispatch", name):
             raise ValueError("POLICY_DENIED")
-        name, args = native_action(call, tools)
-        with tx.savepoint():
+        name, args = tool_arguments(call, ACTIONS.keys() | set(tools))
+        args = validate_action(name, args)
+        # Topology scans charge the Case before the graph delta's own savepoint.
+        topology_write = name in {"record_topology", "correct_topology"}
+        with nullcontext() if topology_write else tx.savepoint():
             if name in ACTIONS:
                 if name == "wait":
                     result = {}
@@ -198,11 +206,19 @@ def dispatch(
                 feedback = {"outcome": "EXECUTED", **(
                     value if name == "save_diagnosis" else {"result": value}
                 )}
+    except DatabaseError:
+        logging.exception("Storage failure executing %s in turn %s", name, turn)
+        terminate(tx, case_id, owner, "STORAGE_ERROR")
+        return None
     except ValidationError as error:
         schema = tools[name][0]["function"]["parameters"] if name in tools else None
         feedback = {
             "outcome": "REJECTED", "reason_code": "INVALID_ACTION",
-            "detail": validation_detail(error, schema, redact_unknown=True),
+            "detail": validation_detail(
+                error, schema, redact_unknown=True,
+                report_targets=args["reports"] if name == "save_diagnosis"
+                and args.get("kind") == "PARTIAL" and isinstance(args.get("reports"), dict) else (),
+            ),
         }
         if name == "save_diagnosis":
             diagnosis_validation(args, feedback)
@@ -228,7 +244,10 @@ def dispatch(
             if name == "inspect_evidence":
                 feedback["detail"] = [{"field_path": "ref", "reference": args["ref"], "message": guidance}]
     except BudgetExceeded:
-        feedback = {"outcome": "REJECTED", "reason_code": "BUDGET_EXHAUSTED"}
+        feedback = {
+            "outcome": "REJECTED", "reason_code": "BUDGET_EXHAUSTED",
+            "guidance": "Insufficient budget. Do not repeat this operation or re-record evidence.",
+        }
     except ContractViolation as error:
         code = getattr(error, "code", str(error).partition(":")[0])
         feedback = {"outcome": "REJECTED", "reason_code": (
@@ -252,6 +271,7 @@ def dispatch(
     except (DomainError, RuntimeError, TimeoutError):
         if name in ACTIONS:
             raise
+        logging.exception("Tool %s failed in turn %s", name, turn)
         feedback = _TOOL_FAILURE
     except ValueError as error:
         code = str(error)
@@ -259,10 +279,12 @@ def dispatch(
             "INVALID_ACTION", "INVALID_TARGET", "REQUEST_CLOSED", "POLICY_DENIED",
             "REFERENCE_DENIED", "REQUEST_NOT_DELIVERED", "SELF_TARGET", "TARGET_UNAVAILABLE",
         }:
-            code = "INVALID_ACTION"
-        feedback = {"outcome": "REJECTED", "reason_code": code}
-    if name in {"request", "report"} and feedback["outcome"] == "REJECTED":
-        communication_rejection(feedback, actor, tx, case_id, name)
+            logging.exception("Unexpected failure in %s, turn %s", name, turn)
+            feedback = _TOOL_FAILURE
+        else:
+            feedback = {"outcome": "REJECTED", "reason_code": code}
+    if name in MESSAGE_TOOLS and feedback["outcome"] == "REJECTED":
+        communication_rejection(feedback, actor, tx, case_id, name, args)
     if name in {"save_diagnosis", "finish_diagnosis"} and feedback["outcome"] == "REJECTED":
         result_rejection(feedback)
     if name in {"read_cli", "cancel_request"} and feedback["outcome"] == "REJECTED":
@@ -288,10 +310,21 @@ def complete_external(tx, case_id, turn, ordinal, commit, value, error):
     late = rows[owner]["status"] == "DONE" or rows[actor]["status"] == "DONE"
     if late:
         error = "LATE_RETURN"
+    result = None
     try:
         with tx.savepoint():
             result = commit(tx, value, error)
+    except DatabaseError:
+        logging.exception("Storage failure completing %s/%s", turn, ordinal)
+        terminate(tx, case_id, owner, "STORAGE_ERROR")
+        return None
     except (ValueError, RuntimeError, DomainError, TimeoutError):
+        logging.exception("External commit failed in %s/%s", turn, ordinal)
+        error = "TOOL_ERROR"
+    if isinstance(result, dict) and result.get("status") == "STORAGE_ERROR":
+        terminate(tx, case_id, owner, "STORAGE_ERROR")
+        return None
+    if isinstance(result, dict) and result.get("status") == "TOOL_ERROR":
         error = "TOOL_ERROR"
     if late:
         tx.record(case_id, kind="late_return", actor=actor, turn=turn, ordinal=ordinal)
@@ -300,6 +333,11 @@ def complete_external(tx, case_id, turn, ordinal, commit, value, error):
                 if error else {"outcome": "EXECUTED", "result": result})
     if error == "TOOL_ERROR":
         feedback = _TOOL_FAILURE
+    if error and isinstance(result, dict) and result.get("usage_uncertain"):
+        feedback = {**feedback, "guidance": (
+            "Read dispatched but completion is unconfirmed. Do not repeat it. "
+            "No network conclusion can be drawn."
+        )}
     event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal,
                  name=reply["tool_calls"][ordinal]["function"]["name"], **feedback)
     return _record_action(tx, case_id, event)

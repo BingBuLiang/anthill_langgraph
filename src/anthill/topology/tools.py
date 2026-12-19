@@ -1,12 +1,14 @@
 """Apply independent edits to a copy of the current topology."""
 
+from sqlite3 import DatabaseError
 from uuid import uuid4
 
+from anthill.contracts.errors import DomainError
 from anthill.evidence.anchors import observation_citation
 from anthill.host.budget import BudgetResource, charge, reserve_tool
 from anthill.host.history import material_delivered
 from anthill.host.policy import require_current_basis
-from anthill.topology.pool import AddEdge, Query, RetractEdge, ReviseEdge
+from anthill.topology.pool import AddEdge, Query, RetractEdge, ReviseEdge, TargetUnavailable
 from anthill.topology.proposals import (
     CorrectTopology,
     RecordTopology,
@@ -15,6 +17,22 @@ from anthill.topology.proposals import (
 )
 from anthill.topology.query import inspect_topology, source_lookup
 from anthill.topology.versions import topology_version
+
+
+LIMITED_SOURCES = (
+    "Use an authorized current delivered source if available. Without one, supported changes "
+    "cannot be made. Only for unresolved structure use task:question with basis unresolved "
+    "and explain the gap in note."
+)
+
+
+def limited_topology(bind, tx, case_id, actor, args):
+    """Keep repair guidance aligned with the menu without changing source admission."""
+    result = bind(tx, case_id, actor, args)
+    for issue in result.get("errors", ()):
+        if issue["code"] == "SOURCE_UNAVAILABLE":
+            issue["guidance"] = LIMITED_SOURCES
+    return result
 
 
 def apply_topology(original, action: RecordTopology | CorrectTopology, *, visible_graph, source):
@@ -56,9 +74,10 @@ def apply_topology(original, action: RecordTopology | CorrectTopology, *, visibl
             continue
         op = item.operation
         path = item.path
+        visible = visible_graph(graph)
         try:
-            result = graph.apply(op, visible=visible_graph(graph))
-        except ValueError:
+            result = graph.apply(op, visible=visible)
+        except TargetUnavailable:
             result = {"ok": False, "code": "TARGET_UNAVAILABLE"}
         results.append({"path": path, **result})
         if result["ok"]:
@@ -140,7 +159,6 @@ def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology
     require_current_basis(tx, case_id, actor, topology_chain=True)
     case = tx.get(case_id)
     authority = material_delivered(tx, case_id, actor)
-    delivered_ids = {pin.partition("@")[0] for pin in authority}
     original = tx.topology(case_id)
     lookup, visible_graph = source_lookup(
         tx, case, epochs, allow_model_raw_output,
@@ -150,12 +168,22 @@ def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology
 
     def source(ref):
         if ref.startswith("O"):
-            pin = observation_citation(tx, case_id, ref, authority, lookup)
+            pin = observation_citation(
+                tx, case_id, ref, authority, lambda candidate: lookup(candidate, explicit=True),
+            )
         else:
-            pin = lookup(ref) if ref.partition("@")[0] in delivered_ids else None
+            pin = lookup(ref, explicit=True) if ref in authority else None
         return pin if pin in authority else None
 
-    graph, feedback = apply_topology(original, action, visible_graph=visible_graph, source=source)
-    if graph is not None:
-        tx.replace_topology(original, graph)
-    return feedback
+    try:
+        graph, feedback = apply_topology(original, action, visible_graph=visible_graph, source=source)
+        if graph is not None:
+            # Only publishing the graph copy is reversible, not archive I/O.
+            with tx.savepoint():
+                tx.replace_topology(original, graph)
+        return feedback
+    except (DomainError, DatabaseError):
+        raise
+    except Exception as error:
+        # Dispatch logs the cause and records TOOL_ERROR in the same metered transaction.
+        raise RuntimeError("Topology update failed") from error

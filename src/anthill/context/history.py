@@ -651,8 +651,8 @@ def _public_action(event):
         value["changes"] = [{k: v for k, v in op.items()
                              if k in {"path", "id", "ok", "changed", "code", "missing"}}
                             for op in result["_operations"]]
-        if "_topology_transition" in result:
-            value["versions"] = result["_topology_transition"]
+        if value.get("status") == "PARTIAL":
+            value["guidance"] = "Kept successful changes. Retry only paths listed in errors."
     return {**event, "result": value}
 
 
@@ -667,6 +667,15 @@ def _project_feedback(event):
     for key in ("hypotheses", "claims"):
         if value.get(key) == []:
             del value[key]
+    if event["name"] == "record_evidence" and value.get("evidence_refs") == []:
+        value["message"] = "Released prior windows. No new evidence was created."
+    if event["name"] == "read_cli" and (
+        result.get("status") in {"FAILED", "TIMED_OUT", "PERMISSION_DENIED", "UNSUPPORTED"}
+        or result.get("cli_status") in {"COMMAND_ERROR", "EMPTY_OUTPUT"}
+    ):
+        value["guidance"] = "No reliable output. Use another authorized source. Absence is unproven."
+    if event["name"] == "read_cli" and result.get("raw_delivery") == "ARCHIVE_DELIVERY_BUDGET":
+        value["guidance"] = "Observation recorded. Text delivery exceeds budget. Do not repeat the command."
     if event["name"] == "read_cli" and result.get("raw_delivery") == "ALREADY_VISIBLE":
         if value.get("next_byte") is not None:
             value["guidance"] = (

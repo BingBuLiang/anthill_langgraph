@@ -1,12 +1,14 @@
 """One asyncio safe-turn scheduler. I/O never holds a domain transaction."""
 
 import asyncio
+import logging
 from hashlib import sha256
 from json import dumps
 from sqlite3 import DatabaseError
 from time import time
 from uuid import uuid4
 
+from anthill.communication.tools import correctable_report
 from anthill.context.checkpoint import prepare
 from anthill.context.projection import load_context, model_input
 from anthill.contracts.errors import ContractViolation, PermissionDenied
@@ -28,6 +30,8 @@ from anthill.host.history import (
     VERIFIER,
     confirm_delivery,
     delivered_messages,
+    delivered_requests,
+    replyable_requests,
     record_reply,
 )
 from anthill.host.instances import Agent
@@ -346,6 +350,10 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
                     ),
                 }
         hidden = set()
+        if row["capability"] == SCOPING:
+            hidden.add("request")
+        if row["capability"] in {GENERAL, VERIFIER}:
+            hidden.add("handoff")
         if not context["inbound"]:
             hidden.add("report")
         if not context["outbound"]:
@@ -364,7 +372,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
                 "guidance": "Use handoff now. Select only the minimal relevant physical topology references following your handoff instructions. "
                            ,
             }
-        menu = action_tools()
+        menu = action_tools(row["capability"])
         if handoff:
             menu = [item for item in menu if item["function"]["name"] == "handoff"]
         else:
@@ -567,6 +575,7 @@ async def _turn(
         wait = not message["tool_calls"]
     handed_off = reported = False
     finish_rejected = False
+    corrections = set()
     for ordinal in range(len(message["tool_calls"])):
         with store.transaction() as tx:
             if tx.instances(case_id)[actor]["status"] == "DONE":
@@ -586,10 +595,13 @@ async def _turn(
             except asyncio.CancelledError:
                 error = "CANCELLED"
             except TimeoutError:
+                logging.exception("External timeout in %s/%s", turn, ordinal)
                 error = "TIMEOUT"
             except DatabaseError:
+                logging.exception("External storage failure in %s/%s", turn, ordinal)
                 error = "STORAGE_ERROR"
             except Exception:
+                logging.exception("External execution failed in %s/%s", turn, ordinal)
                 error = "TOOL_ERROR"
             with store.transaction() as tx:
                 event = complete_external(tx, case_id, turn, ordinal, commit, value, error)
@@ -599,6 +611,14 @@ async def _turn(
                 raise asyncio.CancelledError
             if event is None:
                 break
+        if correctable_report(event):
+            # Recompute from the durable call even when replaying a committed prefix.
+            try:
+                _, args = tool_arguments(message["tool_calls"][ordinal], {"report"})
+            except ModelCallFailed:
+                args = {}
+            rid = args.get("request_id")
+            corrections.add(rid if isinstance(rid, str) and rid.strip() else None)
         wait |= event["name"] == "wait" and event["outcome"] == "ACCEPTED"
         handed_off |= event["name"] == "handoff" and event["outcome"] == "ACCEPTED"
         reported |= event["name"] == "report" and event["outcome"] == "ACCEPTED"
@@ -608,6 +628,14 @@ async def _turn(
             actor in pair for pair in tx.relations(case_id).values()
         ):
             wait = True
+        if wait and corrections:
+            # Another report in this batch may already have closed the same request.
+            delivered = delivered_requests(tx, case_id, actor)
+            inbound = replyable_requests(tx, case_id, actor, delivered)
+            # A delivered ID no longer open is terminal. Unknown IDs may be corrected
+            # only when this actor actually has a replyable assignment.
+            if inbound and (corrections - delivered or corrections.intersection(inbound)):
+                wait = False
         if wait and not finish_rejected and not tx.pending(case_id, actor):
             owner, _ = tx.execution(case_id)
             if actor != owner or not _handoff_offer(tx, case_id, owner):

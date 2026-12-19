@@ -33,9 +33,9 @@ Offset = Annotated[int, Field(strict=True, ge=0)]
 
 
 class SearchObservations(StrictModel):
-    """Locate literal text in archived stdout. Each page covers at most one observation. Follow
-    next_cursor for more. Empty matches apply only to this page. Use read_observation
-    for context and record_evidence to select citable lines."""
+    """Locate literal text in archived stdout, one observation per page. Use matches[].read
+    with read_observation for context. Empty matches apply only to this page.
+    Follow next_cursor. Locations are not citations."""
 
     observations: tuple[ObservationId, ...] = Field(
         min_length=1,
@@ -74,10 +74,9 @@ Line = Annotated[int, Field(strict=True, ge=1)]
 
 
 class ReadObservation(StrictModel):
-    """Read archived stdout. To continue after read_cli or read_observation, pass only observation
-    (e.g. {"observation": "O1"}). Omitting lines and byte_range retrieves unseen text first,
-    then folded text. Use a range for a specific excerpt. ALREADY_VISIBLE returns no new text. Use record_evidence
-    with global line numbers to cite a selection."""
+    """Read archived stdout. Pass only observation (e.g. {"observation":"O1"}) for unseen
+    then folded text. Use one range for a specific excerpt. Follow continuation for
+    partial windows. ALREADY_VISIBLE adds no text. Cite via record_evidence using global lines."""
 
     model_config = {
         "json_schema_extra": {
@@ -144,15 +143,11 @@ class ReadObservation(StrictModel):
             )
         return self
 class RecordEvidence(StrictModel):
-    """Select evidence from an observation for the shared Evidence Pool.
-    Select the minimal sufficient excerpts that preserve the relevant facts
-    and their necessary context. Use multiple ranges to exclude unrelated
-    content. Retain the full observation only when its entirety is necessary.
-
-    Recording releases this agent's prior visible windows of this observation.
-    The original observation remains accessible via read_observation.
-    [] releases without selecting or proving absence.
-    Use returned E IDs for citations after delivery."""
+    """Select minimal sufficient excerpts from an O observation as shared E evidence.
+    Keep necessary context. Use separate ranges for disjoint excerpts. Invalid ranges
+    reject the whole batch. Success releases prior visible windows for this observation.
+    [] releases without creating evidence or proving absence. Restore with read_observation.
+    Cite returned E IDs only after delivery."""
 
     observation_id: ObservationId = Field(description="Authorized observation ID, e.g. O7.")
     line_ranges: list[tuple[Line, Line]] = Field(
@@ -165,8 +160,9 @@ class RecordEvidence(StrictModel):
 
 
 class SearchEvidence(StrictModel):
-    """Find authorized shared E IDs in this case. Filters are exact and optional.
-    Use next_after as after with identical filters. Read a result with inspect_evidence."""
+    """Find shared E IDs and metadata in this case using optional exact filters.
+    Use next_after as after with identical filters. Omit after when changing filters.
+    Use inspect_evidence for text. An empty page cannot prove absence."""
 
     observation_id: ObservationId | None = Field(None, description="Exact source observation ID.")
     device: str | None = Field(None, description="Exact device name.")
@@ -199,8 +195,9 @@ def search_evidence(tx, case_id, actor, args: SearchEvidence, *, material):
 
 
 class InspectEvidenceAction(StrictModel):
-    """Read the original text of an authorized E ID. Index entries alone do not grant
-    citation. Retrieve needed evidence when referenceable is false."""
+    """Restore original text for an authorized Evidence ID even if already referenceable.
+    If visible, the result may point to the observation instead. Check citation status.
+    Index entries alone do not grant citation. HISTORICAL_ONLY cannot be cited as current."""
 
     ref: Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")] = Field(description="Evidence ID, e.g. E7.")
 

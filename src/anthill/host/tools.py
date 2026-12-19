@@ -11,6 +11,7 @@ from pydantic_core import to_json
 from anthill.communication.tools import MESSAGE_TOOLS
 from anthill.contracts.base import DuplicateJSONKey, StrictModel, strict_json
 from anthill.host.exceptions import ModelCallFailed
+from anthill.host.history import VERIFIER
 from anthill.host.validation import compact_schema, schema_issue, validation_detail
 from anthill.reasoning.result_proposals import Finish
 
@@ -172,16 +173,27 @@ def native_actions(message: dict, finish_reason: str) -> list[dict]:
 
 
 class Wait(StrictModel):
-    """Suspend this session until new input arrives. Open requests remain active."""
+    """Request suspension after this batch until new input arrives. Open requests stay
+    active. Pending input or a correctable report rejection can keep you runnable."""
 
 
 ACTIONS = {**MESSAGE_TOOLS, "wait": Wait, "finish_diagnosis": Finish}
 
 
-def action_tools():
+def action_tools(capability=None):
     tools = []
     for name, model in ACTIONS.items():
         schema = model.model_json_schema()
+        if name == "request" and capability == VERIFIER:
+            schema["description"] = (
+                "Request physical topology exploration from Scoping when gaps or uncertainty "
+                "affect your investigation. "
+                "Provide targets or instruction. Returns an open request ID and delivery status."
+            )
+            fields = schema["properties"]
+            fields["receiver"]["description"] = "Only diagnosis.scoping is available."
+            fields["hypothesis"]["description"] = "Omit for Scoping."
+            fields["instruction"]["description"] = "Describe the physical topology question."
         tools.append({"type": "function", "function": {
             "name": name, "description": schema.pop("description"), "parameters": compact_schema(schema),
         }})
@@ -190,8 +202,12 @@ def action_tools():
 
 def native_action(call: dict, tools) -> tuple[str, dict]:
     name, arguments = tool_arguments(call, ACTIONS.keys() | set(tools))
+    return name, validate_action(name, arguments)
+
+
+def validate_action(name, arguments):
     if name not in ACTIONS:
-        return name, arguments
+        return arguments
     model = ACTIONS[name]
     try:
         parsed = model.model_validate(arguments, strict=True)
@@ -200,7 +216,7 @@ def native_action(call: dict, tools) -> tuple[str, dict]:
             "INVALID_ACTION", code="INVALID_ACTION", stage="TOOL_ARGUMENT_VALIDATION",
             detail=validation_detail(error, model.model_json_schema(), redact_unknown=True),
         ) from None
-    return name, parsed.internal() if isinstance(parsed, Finish) else parsed.model_dump(exclude_none=True)
+    return parsed.internal() if isinstance(parsed, Finish) else parsed.model_dump(exclude_none=True)
 
 
 def register_tool(name: str, model: type[BaseModel], callback: Callable, *, external: bool = False) -> tuple:

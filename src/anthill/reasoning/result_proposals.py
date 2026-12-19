@@ -39,7 +39,7 @@ class Location(StrictModel):
     fault_kind: FaultKind = Field(description="Type of fault at this location.")
     sources: tuple[DiagnosisRef, ...] = Field(
         min_length=1, max_length=64, serialization_alias="references",
-        description="Delivered evidence, stdout spans or exact versions of grounded claims.",
+        description="Current delivered Evidence IDs or exact grounded Claim versions supporting this location.",
     )
     outputs: tuple[Output, ...] = Field(
         default=(), max_length=64, description="Task-specific rows for this location, if required."
@@ -62,12 +62,11 @@ _REPORT_MAP = TypeAdapter(_ReportMap)
 
 
 class SaveDiagnosis(StrictModel):
-    """Save an established diagnosis or a partial diagnostic result without ending the
-    investigation. A concluded fault mechanism must reference an existing hypothesis and
-    the required independent verification. Saved results may be retained while investigating
-    other possible faults. Use finish_diagnosis to finalize the diagnosis. CONCLUDE requires independent
-    full support. Use PARTIAL for unresolved findings or ABSTAIN when no diagnosis is
-    justified. Success returns a Result ID and diagnostic progress. Rejection saves no result."""
+    """Save a Result without ending investigation of other possible faults.
+    CONCLUDE requires hypothesis, summary, locations, explains and independent full
+    support. PARTIAL requires summary, unresolved and substantive sources or reports.
+    ABSTAIN requires reason. Success returns a Result ID and progress. Rejection saves
+    nothing. Use finish_diagnosis in a later turn."""
 
     model_config = {
         "json_schema_extra": {
@@ -106,7 +105,7 @@ class SaveDiagnosis(StrictModel):
     )
     sources: tuple[DirectBasisRef, ...] = Field(
         default=(), max_length=32, serialization_alias="basis",
-        description="Additional evidence, spans or grounded claims for CONCLUDE or PARTIAL.",
+        description="Current delivered Evidence IDs or exact grounded Claim versions for CONCLUDE or PARTIAL.",
     )
     relation_refs: tuple[Text, ...] = Field(
         (), description="Delivered rel: IDs discussed in the conclusion.",
@@ -163,12 +162,20 @@ class SaveDiagnosis(StrictModel):
             )
         return value
 
+    @classmethod
+    def required_fields(cls, kind):
+        if not isinstance(kind, str) or kind not in _ACTIONS:
+            return ()
+        fields = _ACTIONS[kind].model_fields
+        return tuple(
+            key for key, field in cls.model_fields.items()
+            if (internal := fields.get(field.serialization_alias or key)) and internal.is_required()
+        )
+
     @model_validator(mode="after")
     def _check_kind(self) -> Self:
-        fields = _ACTIONS[self.kind].model_fields
-        for key, field in type(self).model_fields.items():
-            internal = fields.get(field.serialization_alias or key)
-            if internal and internal.is_required() and not getattr(self, key):
+        for key in self.required_fields(self.kind):
+            if not getattr(self, key):
                 raise PydanticCustomError(
                     "diagnosis_required_field",
                     "Supply {field} for {kind}.",
@@ -211,10 +218,10 @@ class Finish(StrictModel):
     }
 
     results: list[ResultID] = Field(
-        min_length=1, description="Saved Result IDs to include."
+        min_length=1, description="Your saved Result IDs, e.g. R1. Each is revalidated."
     )
     note: ProposalText = Field(
-        "Finish with the selected Results.", description="Optional closing statement."
+        "Finish with the selected Results.", description="Optional call note. Does not change the selected Results."
     )
 
     def internal(self) -> dict:

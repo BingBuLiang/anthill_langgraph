@@ -24,6 +24,7 @@ from anthill.host.history import (
     projected_results,
     raw_spans,
     delivered_requests,
+    replyable_requests,
     formal_request,
     material_delivered,
     source_only_refs,
@@ -87,8 +88,6 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
             events.append({"sequence": sequence, "system": event})
     known = delivered_requests(tx, case_id, actor)
     known.update(item["message"]["message_id"] for item in events if "message" in item)
-    if row["capability"] == VERIFIER:
-        known.intersection_update({tx.active_request(case_id, actor)})
     task = tx.get(case_id).task
     is_scoping = row["capability"] == SCOPING
     history = workspace.history(tx) if project else ()
@@ -103,7 +102,7 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
         "readable_devices": sorted(task.readable_devices),
         "excluded_fault_targets": sorted(task.excluded_fault_targets),
         "fault_attribution_note": "Attribution exclusions do not prohibit authorized comparison reads.",
-        "inbound": [ref for ref, (_, callee) in relations.items() if callee == actor and ref in known],
+        "inbound": replyable_requests(tx, case_id, actor, known),
         "outbound": [ref for ref, (caller, _) in relations.items() if caller == actor],
         "events": events,
         "backlog": len(pending) - len(batch),

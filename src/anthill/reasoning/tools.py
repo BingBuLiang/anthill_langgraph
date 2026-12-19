@@ -10,7 +10,7 @@ from anthill.host.policy import bind_topology, require_current_basis
 from anthill.host.report_authority import current_reports
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.graph import load_task_graph
-from anthill.reasoning.proposals import Proposal, ReviseHypothesis, compile_cognition, inline_sources, proposal_field
+from anthill.reasoning.proposals import Proposal, RecordClaims, ReviseHypothesis, compile_cognition, inline_sources, proposal_field
 from anthill.reasoning.records import BoundRef, Producer
 from anthill.topology.pool import Edge, content
 from anthill.topology.versions import entity_ref, topology_ref, topology_version
@@ -27,9 +27,9 @@ def retract_relation(tx, case_id, actor, proposal):
     edge = next(r for r in state.relations if r.ref == ref)
     owner = edge.producer.instance_handle
     if owner != actor:
-        status = tx.instances(case_id)[owner]["status"]
+        role = edge.producer.role
         raise ReferenceIssue("RELATION", "OWNER_REQUIRED", "relation_ref", alias,
-                             guidance=f"Only {owner} (status {status}) can retract {alias}.")
+                             guidance=f"Only the originating {role} agent can retract {alias}. No change made.")
     changed = state.retract(ref, actor, proposal.reason)
     if changed:
         tx.record(case_id, kind="relation_retracted", task_id=state.task_id,
@@ -74,7 +74,10 @@ def cognition_rejection(feedback):
         errors.append({"field": field, "code": code, "guidance": guidance, **{
             key: issue[key] for key in ("allowed_fault_targets", "current_ref", "reference", "referenceable") if key in issue
         }})
-    feedback["result"] = {"status": "REJECTED", "committed": False, "errors": errors}
+    feedback["result"] = {
+        "status": "REJECTED", "committed": False, "errors": errors,
+        "message": "No changes from this call were recorded.",
+    }
 
 
 def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
@@ -151,6 +154,14 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
         )
     except ReferenceIssue as error:
         error.field = proposal_field(proposal, error.field, error.ref)
+        if (isinstance(proposal, RecordClaims) and error.field.startswith("relations[")
+                and error.field.endswith((".source", ".target"))
+                and sum(c.name == error.ref for c in proposal.claims) == 1):
+            error.guidance = (
+                f"{error.field} matches the local claim name '{error.ref}'. "
+                f"Use 'local:{error.ref}' to reference that claim in this batch. "
+                "No claims or relations were recorded."
+            )
         raise
     if previous is None:
         changed = (

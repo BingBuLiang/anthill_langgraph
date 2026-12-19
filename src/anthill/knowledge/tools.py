@@ -12,8 +12,8 @@ from anthill.reasoning.records import Text
 
 
 class SkillLoadProposal(StrictModel):
-    """Discover skills by query or load guidance by ID. Check applicability and truncation
-    before relying on the content."""
+    """Search for guidance with query alone or load text by skill_id and optional section.
+    Check applicability and truncation. Guidance is not network evidence."""
 
     skill_id: Text | None = Field(None, description="Exact skill ID from the catalog or search results.")
     section: Text | None = Field(None, description="Optional section of the specified skill.")
