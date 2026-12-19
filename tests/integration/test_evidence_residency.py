@@ -51,11 +51,14 @@ async def test_same_batch_read_and_repeated_selection(tmp_path, monkeypatch):
         assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == len(raw + other)
 
 
-async def test_selection_allows_capacity_exit_and_restore(tmp_path, monkeypatch):
+# The serialized update_ledger menu entry adds 1,405 bytes including its separator.
+# Exercise both the original byte ceiling and the original full capture.
+@pytest.mark.parametrize(("padding", "limit"), [(4195, 50_700), (5600, 52_105), (5600, 50_700)])
+async def test_selection_allows_capacity_exit_and_restore(tmp_path, monkeypatch, padding, limit):
     store = SQLiteDomainStore(tmp_path / "fold.db")
-    raw = "nat outbound 2000\nacl number 2000\n" + "z" * 5600
+    raw = "nat outbound 2000\nacl number 2000\n" + "z" * padding
+    paged = padding == 5600 and limit == 50_700
     wires, sizes = [], []
-    limit = 50_700
     transport = httpx.MockTransport.handle_async_request
 
     async def capture(self, request):
@@ -69,16 +72,24 @@ async def test_selection_allows_capacity_exit_and_restore(tmp_path, monkeypatch)
         if n == 1:
             return [read("ip addr")]
         if n == 2:
-            assert bodies(wires[-1])[0]["text"] == raw
+            text = bodies(wires[-1])[0]["text"]
+            if paged:
+                assert text == raw[:len(raw) // 2]
+            else:
+                assert text == raw
             return [select([1, 1])]
         if n == 3:
+            if paged:
+                assert bodies(wires[-1])[0]["text"] == raw[:len(raw) // 2]
+                assert "E1" in ctx["projection"]["material_refs"]
+                return [WAIT]
             assert "acl number" not in str(wires[-1])
             assert "E1" in ctx["projection"]["material_refs"]
             prior = next(json.loads(m["content"])["result"] for m in wires[-1]["messages"]
                          if m["role"] == "tool")
             assert prior["restore"]["observation"] == "O1"
             return [("read_observation", {"observation": "O1", "lines": [2, 2]})]
-        if n == 4:
+        if n == 4 and not paged:
             assert bodies(wires[-1])[0]["text"] == "acl number 2000\n"
         return [WAIT]
 
@@ -86,7 +97,7 @@ async def test_selection_allows_capacity_exit_and_restore(tmp_path, monkeypatch)
         store, monkeypatch, respond, {"EXAMPLE": {"ip addr": raw}}, submitted=wires,
         provider_options={"max_input_bytes": limit},
     )
-    assert len(wires) >= 4 and len(reads) == 1 and max(sizes) <= limit
+    assert len(wires) >= (3 if paged else 4) and len(reads) == 1 and max(sizes) <= limit
 
 
 async def test_empty_ranges_never_read_archive_or_grant_receipts(tmp_path, monkeypatch):

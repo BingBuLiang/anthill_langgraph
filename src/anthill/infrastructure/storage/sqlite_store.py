@@ -527,6 +527,31 @@ class DomainTransaction:
             "SELECT task_id, scope FROM diagnostic_tasks WHERE case_id=?", (case_id,),
         )}
 
+    def ensure_ledger_devices(self, case_id, task_id, devices):
+        self._db.executemany(
+            """INSERT INTO diagnostic_ledger(case_id, task_id, device, status)
+               VALUES (?, ?, ?, 'PENDING') ON CONFLICT DO NOTHING""",
+            ((case_id, task_id, device) for device in devices),
+        )
+
+    def upsert_ledger(self, case_id, task_id, items):
+        self._db.executemany(
+            """INSERT INTO diagnostic_ledger(case_id, task_id, device, feature, status, refs, note)
+               VALUES (?1, ?2, ?3, ?4, ?5, coalesce(?6, '[]'), coalesce(?7, ''))
+               ON CONFLICT DO UPDATE SET
+                   status=excluded.status, refs=coalesce(?6, refs), note=coalesce(?7, note)
+               WHERE status<>excluded.status OR refs<>?6 OR note<>?7""",
+            ((case_id, task_id, item.device, item.feature, item.status,
+              dumps(item.refs) if "refs" in item.model_fields_set else None,
+              item.note if "note" in item.model_fields_set else None) for item in items),
+        )
+
+    def ledger_entries(self, case_id, task_id):
+        return [dict(row) | {"refs": loads(row["refs"])} for row in self._db.execute(
+            """SELECT device, feature, status, refs, note FROM diagnostic_ledger
+               WHERE case_id=? AND task_id=? ORDER BY device, feature""", (case_id, task_id),
+        )]
+
     def add_instance(
         self, case_id: str, role: str, *, fingerprint: str,
         task_id: str | None = None, hypothesis_id: str | None = None,

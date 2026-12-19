@@ -179,7 +179,7 @@ async def test_disabled_raw_menu_and_invalid_arguments_for_every_tool(tmp_path, 
         roles=AgentRoleRegistry.from_package(), read_gateway=None, epochs=None,
     )["tools"]
     names = set(tools) | {t["function"]["name"] for t in action_tools()}
-    assert len(names) == 24
+    assert len(names) == 25 and "update_ledger" in names
     for name in names:
         call = {"function": {"name": name, "arguments": '{"private_key":1}'}}
         with pytest.raises((ModelCallFailed, ValidationError)):

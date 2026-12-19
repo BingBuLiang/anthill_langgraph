@@ -4,6 +4,7 @@ from copy import deepcopy
 from functools import partial
 from time import time
 
+from anthill.case.ledger import UpdateLedger, update_ledger
 from anthill.case.tools import submit_result
 from anthill.context.cognition import diagnosis_feedback
 from anthill.context.history import history_hooks
@@ -135,6 +136,9 @@ def runtime_hooks(
         _tool("inspect_evidence", InspectEvidenceAction, evidence),
         _tool("list_commands", ListCommands, partial(commands, catalog=catalog)),
         _tool("query_topology", Query, partial(query_structure, snapshot=snapshot)),
+        _tool("update_ledger", UpdateLedger, partial(
+            update_ledger, snapshot=snapshot, material=material,
+        )),
         _tool("record_hypotheses", RecordHypotheses, cognition),
         _tool("revise_hypothesis", ReviseHypothesis, cognition),
         _tool("retract_relation", RetractRelation, retract_relation),

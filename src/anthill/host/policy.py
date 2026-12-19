@@ -19,6 +19,7 @@ from anthill.evidence.observations import (
 )
 from anthill.evidence.raw_outputs import RawOutputError, check_archive_identity
 from anthill.host.history import GENERAL, SCOPING, material_delivered, source_revision
+from anthill.host.instances import ROOT_TASK
 from anthill.network.cli_policy import configuration_scope
 from anthill.network.errors import UnsupportedRead
 from anthill.network.reads import READ_CLI, ReadRequest
@@ -308,11 +309,27 @@ def read_access(tx, case_id, actor, *, gateway=None, read_gateway, command_catal
     return cli, refresh
 
 
+def owns_diagnostic_task(tx, case_id, actor):
+    rows = tx.instances(case_id)
+    row = rows.get(actor)
+    if not row or row["capability"] != GENERAL or row["status"] == "DONE":
+        return False
+    task_id = row["task_id"]
+    if task_id == ROOT_TASK:
+        return tx.execution(case_id)[0] == actor
+    return task_id is not None and not any(
+        key != actor and other["task_id"] == task_id and other["capability"] == GENERAL
+        and other["status"] != "DONE" for key, other in rows.items()
+    )
+
+
 def authorize(
     tx, case_id, actor, op, target, *, read_access, registered, allow_model_raw_output,
     store, command_catalog, read_gateway, material, resolve,
 ):
     if op in {"menu", "dispatch"}:
+        if target == "update_ledger":
+            return owns_diagnostic_task(tx, case_id, actor)
         if target == "read_cli":
             return read_access(tx, case_id, actor)[0]
         if target in {"read_observation", "search_observations", "search_evidence", "record_evidence", "inspect_evidence"}:

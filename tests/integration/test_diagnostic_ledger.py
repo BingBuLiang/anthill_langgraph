@@ -1,0 +1,399 @@
+"""Offline SDK, dispatch, recovery and SQLite coverage for the diagnostic ledger."""
+
+import sqlite3
+from collections import Counter
+
+import pytest
+from test_ca_a_structural_discovery import query, read, run_captures
+from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT
+from test_structural_assertions_k4 import SCOPING, record_nodes
+
+from anthill.case.ledger import initialize_ledger
+from anthill.contracts.errors import ContractViolation
+from anthill.host import loop, runtime
+from anthill.host.instances import create_agent
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
+
+COMMAND = "display interface brief"
+CAPTURES = {key: {COMMAND: f"{key} interface down."} for key in "ABCDE"}
+
+
+def item(device="B", feature=None, status="PENDING", **edits):
+    return dict(device=device, feature=feature, status=status, **edits)
+
+
+def update(*items):
+    return "update_ledger", {"items": list(items)}
+
+
+def rows(store, task="T0"):
+    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        return tx.ledger_entries(CASE, task)
+
+
+def actions(store, name="update_ledger") -> list[dict]:
+    with store.transaction(write=False) as tx:
+        return [e for e in tx.diagnosis_events(CASE)
+                if e["kind"] == "action" and e["name"] == name]
+
+
+def topology():
+    return record_nodes(
+        ["task:question"], *(dict(id=d, type="device") for d in "ABCDEX"),
+        dict(id="port", type="interface", properties={"device": "C"}),
+        basis="unresolved", note="Check the named devices.",
+        relations=[dict(source="A", relation="connected_to", target="B")],
+    )
+
+
+def handoff(*refs):
+    return "handoff", {"receiver": "GDA", "references": list(refs)}
+
+
+async def scenario(store, monkeypatch, respond, **options):
+    return await run_captures(
+        store, monkeypatch, respond, CAPTURES, root=SCOPING, question="A cannot reach B via C.",
+        **options,
+    )
+
+
+@pytest.mark.parametrize("refs", [("A", "B", "C"), ("e1", "port", "unknown")])
+async def test_handoff_batch_and_replay(tmp_path, monkeypatch, refs):
+    store = SQLiteDomainStore(tmp_path / "scope.db")
+    turns = Counter()
+    batch = update(*(item("B", f) for f in ("NAT", "Routing", "PBR")))
+    initial = [item(d, refs=[], note="") for d in "ABC"]
+    bodies = []
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        if role == SCOPING:
+            return {1: [topology()], 2: [query()], 3: [handoff(*refs)]}[n]
+        if n == 1:
+            assert rows(store) == initial
+            return [batch, batch]
+        if n == 2:
+            assert len(rows(store)) == 6
+            return [update(item(status="INVESTIGATED", note="done"))]
+        return [WAIT]
+
+    await scenario(store, monkeypatch, respond, submitted=bodies)
+    assert turns[GDA] >= 3
+    assert [e["result"]["status"] for e in actions(store)] == ["UPDATED", "UNCHANGED", "UPDATED"]
+    with store.transaction() as tx:
+        pins = tx.tasks(CASE)["T0"]
+        assert all("unknown" not in pin for pin in pins)
+        initialize_ledger(tx, CASE, "T0", pins)
+        event = actions(store)[0]
+        assert loop.dispatch(tx, CASE, event["turn"], event["ordinal"],
+                             roles=None, authorize=None, resolve=None) == event
+    assert rows(store) == [
+        initial[0], item(status="INVESTIGATED", note="done", refs=[]),
+        *(item("B", f, refs=[], note="") for f in ("NAT", "PBR", "Routing")), initial[2],
+    ]
+    with sqlite3.connect(store.path) as db:
+        for feature in (None, "NAT"):
+            with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+                db.execute("INSERT INTO diagnostic_ledger SELECT * FROM diagnostic_ledger "
+                           "WHERE device='B' AND feature IS ?", (feature,))
+    schema = next(t["function"] for t in bodies[-1]["tools"]
+                  if t["function"]["name"] == "update_ledger")["parameters"]
+    entry = schema["$defs"]["LedgerEntry"]
+    assert set(entry["properties"]) == {"device", "feature", "status", "refs", "note"}
+    assert entry["required"] == ["device", "feature", "status"]
+    assert schema["properties"]["items"]["minItems"] == 1
+
+
+async def test_atomic_rejections_and_reopening(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "edits.db")
+    turns = Counter()
+    first = item("D", "NAT", "INVESTIGATED")
+    invalid = [
+        (update(first, item("d", " NAT ")), "items[1].feature"),
+        (update(first, item("X")), "items[1].device"),
+        (update(first, item("A", "  ")), "items[1].feature"),
+        (update(first, item("A", refs=["E1"])), "items[1].refs[0]"),
+        (update(first, item("A", status="NORMAL")), "items[1].status"),
+        (update(first, item("A", refs=None)), "items[1].refs"),
+        (update(first, item("A", note=3)), "items[1].note"),
+        (update(first, {"device": "B", "status": "PENDING"}), "items[1].feature"),
+        (update(item(), item()), "items[1].feature"),
+        (update(), "items"),
+    ]
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        if role == SCOPING:
+            return {1: [topology()], 2: [query()], 3: [handoff("B")]}[n]
+        if n <= 2:
+            return [call for call, _ in invalid[(n-1)*5:n*5]]
+        if n == 3:
+            assert rows(store) == [item(refs=[], note="")]
+            return [update(first, item("D", status="IRRELEVANT")),
+                    update(item("E", status="UNRESOLVED"), item("E", "Routing")),
+                    update(item("A", "Routing", "INVESTIGATED"))]
+        if n == 4:
+            assert [r["status"] for r in rows(store)] == [
+                "PENDING", "INVESTIGATED", "PENDING", "IRRELEVANT", "INVESTIGATED",
+                "UNRESOLVED", "PENDING",
+            ]
+            return [update(item("D", "NAT"), item("D", "地址转换"), item("D", "nat"))]
+        return [WAIT]
+
+    await scenario(store, monkeypatch, respond)
+    rejected = actions(store)[:len(invalid)]
+    assert all(e["outcome"] == "REJECTED" for e in rejected)
+    assert [e["detail"][0]["field_path"] for e in rejected] == [p for _, p in invalid]
+    assert [(r["feature"], r["status"]) for r in rows(store) if r["device"] == "D"] == [
+        (None, "IRRELEVANT"), ("NAT", "PENDING"), ("nat", "PENDING"), ("地址转换", "PENDING"),
+    ]
+
+
+async def test_wire_authority_and_knowledge(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "knowledge.db")
+    turns, menus, pins = Counter(), [], {}
+    turn = loop._turn
+
+    async def add_foreign_task(db, case, actor, row, roles, *args, **kwargs):
+        if "c" in pins and "foreign" not in pins:
+            with db.transaction() as tx:
+                tx.add_task(case, "T1", ())
+                pins["foreign"] = create_agent(tx, case, roles.get(GDA), task_id="T1").agent_id
+        return await turn(db, case, actor, row, roles, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "_turn", add_foreign_task)
+    denied = update(item(status="INVESTIGATED"))
+
+    def respond(ctx):
+        role = ctx["capability"]
+        if ctx["instance_handle"] == pins.get("foreign"):
+            return [update(item("A"), item(refs=[pins["c"]])), WAIT]
+        turns[role] += 1
+        n = turns[role]
+        feedback = ctx["projection"]["feedback"]
+        assert ("update_ledger" in menus[-1]) == (role == GDA)
+        assert ("record_claims" in menus[-1]) == (role == HVA)
+        if role == SCOPING:
+            return {1: [topology(), denied], 2: [query()], 3: [handoff("B")]}[n]
+        if role == HVA:
+            assert rows(store) == [item(refs=[], note="")]
+            if n == 1:
+                return [denied, read(COMMAND, "D")]
+            if n == 2:
+                return [RECORD_SAMPLE]
+            if n == 3:
+                return [("record_claims", {"claims": [
+                    {"statement": "D is down.", "sources": ["E1"]},
+                ]})]
+            pins["c"] = feedback[0]["result"]["claims"][0]
+            return [("report", {"request_id": "Q1", "references": ["C1"],
+                                "coverage": "PARTIAL", "verdict": "SUPPORTED",
+                                "reason": "D is down."}), WAIT]
+        if n == 1:
+            return [("record_hypotheses", {"hypotheses": [{"mechanism": "D blocks B."}]})]
+        if n == 2:
+            pins["h"] = feedback[0]["result"]["hypotheses"][0]
+            return [("request", {"receiver": "HVA", "hypothesis": "H1"}), WAIT]
+        if n == 3:
+            assert rows(store) == [item(refs=[], note="")]
+            assert ctx["events"][0]["message"]["primitive"] == "REPORT"
+            return [read(COMMAND, "B")]
+        if n == 4:
+            return [("record_evidence", {"observation_id": "O2", "line_ranges": [[1, 1]]}),
+                    update(item("A"), item(refs=["E2"]))]
+        if n == 5:
+            assert rows(store) == [item(refs=[], note="")]
+            return [update(item(refs=["E1", pins["c"], pins["h"]], note="check")),
+                    update(item(status="INVESTIGATING"))]
+        if n == 6:
+            assert rows(store) == [item(status="INVESTIGATING",
+                                        refs=["E1", pins["c"], pins["h"]], note="check")]
+            return [update(item(refs=[pins["h"]], note="revised")),
+                    ("revise_hypothesis", {"ref": pins["h"], "mechanism": "D blocks path."})]
+        if n == 7:
+            assert rows(store) == [item(refs=[pins["h"]], note="revised")]
+            assert feedback[1]["result"]["current"].endswith("@2")
+            return [update(item(refs=[pins["h"]])), update(item(note=""))]
+        if n == 8:
+            assert feedback[0]["outcome"] == "REJECTED"
+            assert rows(store) == [item(refs=[pins["h"]], note="")]
+            return [update(item(refs=[], note="kept")), update(item(refs=[]))]
+        return [WAIT]
+
+    _, _, reads = await scenario(store, monkeypatch, respond, menus=menus)
+    assert reads == [("D", COMMAND), ("B", COMMAND)]
+    assert rows(store) == [item(refs=[], note="kept")]
+    assert not rows(store, "T1")
+    foreign = [e for e in actions(store) if e["actor"] == pins["foreign"]]
+    assert foreign[0]["reason_code"] == "REFERENCE_NOT_CURRENT_OR_DELIVERED"
+    assert [e.get("reason_code") for e in actions(store)[:3]] == [
+        "POLICY_DENIED", "POLICY_DENIED", "REFERENCE_NOT_CURRENT_OR_DELIVERED",
+    ]
+
+
+async def test_transaction_fault_and_committed_prefix(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "restart.db")
+    run, dispatch, upsert = runtime.run_case, loop.dispatch, DomainTransaction.upsert_ledger
+    turns = Counter()
+
+    def fail(tx, case, task, entries):
+        upsert(tx, case, task, [next(iter(entries))])
+        raise RuntimeError("after one write")
+
+    def interrupt(tx, case, turn, ordinal, **kwargs):
+        if ordinal == 1 and tx.actions(case, turn)[0]["name"] == "update_ledger":
+            raise RuntimeError("after commit")
+        return dispatch(tx, case, turn, ordinal, **kwargs)
+
+    async def restart(store, case, **kwargs):
+        with monkeypatch.context() as fault:
+            fault.setattr(loop, "dispatch", interrupt)
+            with pytest.raises(RuntimeError, match="after commit"):
+                await run(store, case, **kwargs)
+        assert rows(store) == [item(status="UNRESOLVED", refs=[], note="open")]
+        with monkeypatch.context() as fault:
+            fault.setattr(DomainTransaction, "upsert_ledger", fail)
+            return await run(SQLiteDomainStore(store.path), case, **kwargs | {"recover": True})
+
+    monkeypatch.setattr(runtime, "run_case", restart)
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        if role == SCOPING:
+            return {1: [topology()], 2: [query()], 3: [handoff("B")]}[n]
+        if n == 1:
+            return [update(item(status="UNRESOLVED", note="open")),
+                    update(item(status="INVESTIGATED"), item("D", "NAT"))]
+        return [WAIT]
+
+    await scenario(store, monkeypatch, respond)
+    assert [e["outcome"] for e in actions(store)] == ["EXECUTED", "FAILED"]
+    assert rows(store) == [item(status="UNRESOLVED", refs=[], note="open")]
+
+
+def test_schema_33_not_migrated(tmp_path):
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA user_version=33")
+    original = path.read_bytes()
+    for read_only in (False, True):
+        with pytest.raises(ContractViolation, match="unsupported SQLite schema version 33"):
+            SQLiteDomainStore(path, read_only=read_only)
+    assert path.read_bytes() == original
+
+
+async def test_inform_before_transfer_and_denied_scope(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "inform.db")
+    turns, menus = Counter(), []
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        if role == SCOPING:
+            if n == 1:
+                return [topology(), ("inform", {"receiver": "GDA", "note": "Checking scope."})]
+            if n == 2:
+                return [query(), handoff("unknown")]
+            assert n == 3
+            assert rows(store) == []
+            return [handoff("A", "X")]
+        if n == 1:
+            assert "update_ledger" not in menus[-1] and rows(store) == []
+            return [update(item()), WAIT]
+        assert "update_ledger" in menus[-1]
+        return [WAIT]
+
+    await scenario(store, monkeypatch, respond, menus=menus)
+    assert [e["outcome"] for e in actions(store, "handoff")] == ["REJECTED", "ACCEPTED"]
+    assert actions(store)[0]["reason_code"] == "POLICY_DENIED"
+    assert rows(store) == [item("A", refs=[], note="")]
+
+
+async def test_forced_empty_transfer(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "empty.db")
+
+    def respond(ctx):
+        if ctx["capability"] == SCOPING:
+            return [handoff()]
+        return [WAIT]
+
+    await scenario(store, monkeypatch, respond)
+    assert actions(store, "handoff")[-1]["transferred"]
+    assert not rows(store)
+
+
+async def test_task_isolation_and_nonowner(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "tasks.db")
+    turn = loop._turn
+    actors, menus, turns = {}, [], Counter()
+
+    async def provision(db, case, actor, row, roles, *args, **kwargs):
+        if row["capability"] == GDA and not actors:
+            with db.transaction() as tx:
+                actors["root"] = actor
+                tx.add_task(case, "T1", ())
+                actors["other"] = create_agent(tx, case, roles.get(GDA), task_id="T1").agent_id
+                actors["rogue"] = create_agent(tx, case, roles.get(GDA), task_id="T0").agent_id
+        return await turn(db, case, actor, row, roles, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "_turn", provision)
+
+    def respond(ctx):
+        actor = ctx["instance_handle"]
+        turns[actor] += 1
+        n = turns[actor]
+        if ctx["capability"] == SCOPING:
+            return {1: [topology()], 2: [query()], 3: [handoff("B")]}[n]
+        assert ("update_ledger" in menus[-1]) == (actor != actors["rogue"])
+        if n == 1:
+            return [update(item("B", "NAT", note=actor)), WAIT]
+        return [WAIT]
+
+    await scenario(store, monkeypatch, respond, menus=menus)
+    assert rows(store)[1]["note"] == actors["root"]
+    assert rows(store, "T1")[1]["note"] == actors["other"]
+    assert next(e for e in actions(store) if e["actor"] == actors["rogue"])[
+        "reason_code"
+    ] == "POLICY_DENIED"
+
+
+async def test_handoff_enqueue_failure_rolls_back_task_and_ledger(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "transfer.db")
+    run, enqueue = runtime.run_case, DomainTransaction.enqueue
+    turns = Counter()
+
+    def interrupt(tx, case, actor, sequence):
+        enqueue(tx, case, actor, sequence)
+        assert len(tx.ledger_entries(case, "T0")) == 2
+        raise RuntimeError("interrupt transfer")
+
+    async def restart(store, case, **kwargs):
+        with monkeypatch.context() as fault:
+            fault.setattr(DomainTransaction, "enqueue", interrupt)
+            with pytest.raises(RuntimeError, match="interrupt transfer"):
+                await run(store, case, **kwargs)
+        with store.transaction(write=False) as tx:
+            assert not tx.tasks(case) and not tx.ledger_entries(case, "T0")
+            assert not tx.handoff_count(case)
+            assert tx.instances(case)[tx.execution(case)[0]]["capability"] == SCOPING
+        return await run(SQLiteDomainStore(store.path), case, **kwargs | {"recover": True})
+
+    monkeypatch.setattr(runtime, "run_case", restart)
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        if role == SCOPING:
+            return {1: [topology()], 2: [query()], 3: [handoff("e1")]}[turns[role]]
+        return [WAIT]
+
+    await scenario(store, monkeypatch, respond)
+    assert rows(store) == [item(d, refs=[], note="") for d in "AB"]
+    assert len(actions(store, "handoff")) == 1

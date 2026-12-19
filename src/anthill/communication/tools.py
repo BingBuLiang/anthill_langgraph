@@ -4,6 +4,7 @@ from secrets import token_urlsafe
 
 from pydantic import Field
 
+from anthill.case.ledger import initialize_ledger
 from anthill.communication.messages import COMMUNICATION_ACTIONS, SCOPING_REPORT_REFERENCES, VERIFICATION_FIELDS
 from anthill.contracts.base import ProposalText, StrictModel
 from anthill.contracts.errors import ContractViolation
@@ -368,6 +369,7 @@ def send(
             raise ValueError("POLICY_DENIED")
         if scoping_handoff:
             tx.set_task_scope(case_id, task_id, tuple(payload["references"]))
+            initialize_ledger(tx, case_id, task_id, payload["references"])
         tx.transfer_owner(case_id, actor, target)
     mid = tx.next_request_id(case_id) if name == "request" else "m:" + token_urlsafe(9)
     tx.add_message(case_id, mid, name.upper(), actor, target, payload, rid)
