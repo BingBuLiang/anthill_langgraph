@@ -7,6 +7,7 @@ from sqlite3 import DatabaseError
 from time import time
 from uuid import uuid4
 
+from anthill.communication.tools import correctable_report
 from anthill.context.checkpoint import prepare
 from anthill.context.projection import load_context, model_input
 from anthill.contracts.errors import ContractViolation, PermissionDenied
@@ -567,6 +568,7 @@ async def _turn(
         wait = not message["tool_calls"]
     handed_off = reported = False
     finish_rejected = False
+    corrections = set()
     for ordinal in range(len(message["tool_calls"])):
         with store.transaction() as tx:
             if tx.instances(case_id)[actor]["status"] == "DONE":
@@ -599,6 +601,14 @@ async def _turn(
                 raise asyncio.CancelledError
             if event is None:
                 break
+        if correctable_report(event):
+            # Recompute from the durable call even when replaying a committed prefix.
+            try:
+                _, args = tool_arguments(message["tool_calls"][ordinal], {"report"})
+            except ModelCallFailed:
+                args = {}
+            rid = args.get("request_id")
+            corrections.add(rid if isinstance(rid, str) and rid.strip() else None)
         wait |= event["name"] == "wait" and event["outcome"] == "ACCEPTED"
         handed_off |= event["name"] == "handoff" and event["outcome"] == "ACCEPTED"
         reported |= event["name"] == "report" and event["outcome"] == "ACCEPTED"
@@ -608,6 +618,16 @@ async def _turn(
             actor in pair for pair in tx.relations(case_id).values()
         ):
             wait = True
+        if wait and corrections:
+            # Another report in this batch may already have closed the same request.
+            delivered = dict(delivered_messages(tx, case_id, actor))
+            active = tx.active_request(case_id, actor) if row["capability"] == VERIFIER else None
+            if any(
+                callee == actor and rid in delivered and (active is None or rid == active)
+                and (None in corrections or rid in corrections)
+                for rid, (_, callee) in tx.relations(case_id).items()
+            ):
+                wait = False
         if wait and not finish_rejected and not tx.pending(case_id, actor):
             owner, _ = tx.execution(case_id)
             if actor != owner or not _handoff_offer(tx, case_id, owner):

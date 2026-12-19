@@ -56,6 +56,13 @@ _REPORT_ERRORS = {
 }
 
 
+def correctable_report(event):
+    return event["name"] == "report" and event["outcome"] == "REJECTED" and (
+        event["reason_code"] in _REPORT_ERRORS.keys() - {"REPORT_TARGET_MISMATCH"}
+        or event["reason_code"] in {"INVALID_ACTION", "json_invalid", "duplicate_json_key"}
+    )
+
+
 def communication_rejection(feedback, actor, tx, case_id, name):
     code = feedback["reason_code"]
     if name == "request":
