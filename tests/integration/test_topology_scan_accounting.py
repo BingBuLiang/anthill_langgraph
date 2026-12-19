@@ -18,7 +18,7 @@ from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLit
     ("ok", 2, "UPDATED"), ("limited", 1, "BUDGET_EXHAUSTED"),
     ("mixed", 2, "UPDATED"), ("shared", 1, "UPDATED"),
     ("denied", 1, "SOURCE_UNAVAILABLE"), ("stale", 1, "EVIDENCE_VERSION_MISMATCH"),
-    ("write_error", 2, "TOOL_ERROR"),
+    ("write_error", 2, "TOOL_ERROR"), ("publish_type", 2, "TOOL_ERROR"),
 ])
 async def test_scan_cost_survives_rejection(tmp_path, monkeypatch, correct, mode, reads, code):
     store = SQLiteDomainStore(tmp_path / "cost.db")
@@ -64,11 +64,13 @@ async def test_scan_cost_survives_rejection(tmp_path, monkeypatch, correct, mode
                     return verify(tx, case, row, *args, **kwargs)
 
                 monkeypatch.setattr(sources, "verify_source", stale)
-            if mode == "write_error":
+            if mode in {"write_error", "publish_type"}:
                 replace = DomainTransaction.replace_topology
 
                 def fail(tx, before, after):
                     replace(tx, before, after)
+                    if mode == "publish_type":
+                        raise TypeError("private write error")
                     raise RuntimeError("private write error")
 
                 monkeypatch.setattr(DomainTransaction, "replace_topology", fail)
@@ -106,7 +108,7 @@ async def test_scan_cost_survives_rejection(tmp_path, monkeypatch, correct, mode
 
 
 @pytest.mark.parametrize("correct", [False, True])
-@pytest.mark.parametrize("failure", [ValueError, TypeError])
+@pytest.mark.parametrize("failure", [ValueError, TypeError, KeyError])
 async def test_unknown_apply_error_discards_only_current_delta(tmp_path, monkeypatch, correct, failure, caplog):
     from anthill.topology.pool import TopologyPool
 

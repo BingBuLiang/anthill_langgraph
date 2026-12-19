@@ -1,7 +1,9 @@
 """Apply independent edits to a copy of the current topology."""
 
+from sqlite3 import DatabaseError
 from uuid import uuid4
 
+from anthill.contracts.errors import DomainError
 from anthill.evidence.anchors import observation_citation
 from anthill.host.budget import BudgetResource, charge, reserve_tool
 from anthill.host.history import material_delivered
@@ -77,8 +79,6 @@ def apply_topology(original, action: RecordTopology | CorrectTopology, *, visibl
             result = graph.apply(op, visible=visible)
         except TargetUnavailable:
             result = {"ok": False, "code": "TARGET_UNAVAILABLE"}
-        except (TypeError, ValueError) as error:
-            raise RuntimeError("Topology application failed") from error
         results.append({"path": path, **result})
         if result["ok"]:
             if result.get("changed"):
@@ -175,9 +175,15 @@ def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology
             pin = lookup(ref, explicit=True) if ref in authority else None
         return pin if pin in authority else None
 
-    graph, feedback = apply_topology(original, action, visible_graph=visible_graph, source=source)
-    if graph is not None:
-        # apply_topology mutates a copy. Only publishing it is reversible, not archive I/O.
-        with tx.savepoint():
-            tx.replace_topology(original, graph)
-    return feedback
+    try:
+        graph, feedback = apply_topology(original, action, visible_graph=visible_graph, source=source)
+        if graph is not None:
+            # Only publishing the graph copy is reversible, not archive I/O.
+            with tx.savepoint():
+                tx.replace_topology(original, graph)
+        return feedback
+    except (DomainError, DatabaseError):
+        raise
+    except Exception as error:
+        # Dispatch logs the cause and records TOOL_ERROR in the same metered transaction.
+        raise RuntimeError("Topology update failed") from error
