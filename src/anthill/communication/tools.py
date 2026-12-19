@@ -8,7 +8,7 @@ from anthill.communication.messages import COMMUNICATION_ACTIONS, SCOPING_REPORT
 from anthill.contracts.base import ProposalText, StrictModel
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue
-from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivered_messages, delivered_requests
+from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivered_messages, delivered_requests, replyable_requests
 from anthill.host.instances import ROOT_TASK, create_agent
 from anthill.host.policy import handoff_pins, message_pins
 
@@ -56,7 +56,7 @@ _REPORT_ERRORS = {
 def correctable_report(event):
     return event["name"] == "report" and event["outcome"] == "REJECTED" and (
         event["reason_code"] in _REPORT_ERRORS.keys() - {"REPORT_TARGET_MISMATCH"}
-        or event["reason_code"] in {"INVALID_ACTION", "json_invalid", "duplicate_json_key"}
+        or event["reason_code"] in {"REQUEST_CLOSED", "INVALID_ACTION", "json_invalid", "duplicate_json_key"}
     )
 
 
@@ -113,11 +113,8 @@ def communication_rejection(feedback, actor, tx, case_id, name, args):
         row.get("field_path") == "request_id" for row in feedback.get("detail", ())
     ):
         delivered = delivered_requests(tx, case_id, actor)
-        if tx.instances(case_id)[actor]["capability"] == VERIFIER:
-            delivered.intersection_update({tx.active_request(case_id, actor)})
-        inbound = [rid for rid, (_, callee) in tx.relations(case_id).items()
-                   if callee == actor and rid in delivered]
-        guidance = ("Choose the matching open inbound request_id for this report." if inbound else
+        inbound = replyable_requests(tx, case_id, actor, delivered)
+        guidance = ("No request was closed. Explicitly select the matching open inbound request_id." if inbound else
                     "No delivered request is open for reply. Use inform for additional findings "
                     "or wait if you have no further work.")
         details = [{"field_path": "request_id", "open_requests": inbound, "next_step": guidance}]
@@ -266,7 +263,8 @@ def send(
         caller, callee = relations[rid]
         sender, target = (callee, caller) if name == "report" else (caller, callee)
         if sender != actor:
-            raise ValueError("POLICY_DENIED")
+            # A foreign request must be indistinguishable from an unknown ID.
+            raise ValueError("REQUEST_CLOSED" if name == "report" else "POLICY_DENIED")
         recipient = rows[target]["capability"]
     else:
         recipient = _RECIPIENTS.get(args["receiver"], args["receiver"])

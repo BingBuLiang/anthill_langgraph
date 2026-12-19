@@ -30,6 +30,8 @@ from anthill.host.history import (
     VERIFIER,
     confirm_delivery,
     delivered_messages,
+    delivered_requests,
+    replyable_requests,
     record_reply,
 )
 from anthill.host.instances import Agent
@@ -628,13 +630,11 @@ async def _turn(
             wait = True
         if wait and corrections:
             # Another report in this batch may already have closed the same request.
-            delivered = dict(delivered_messages(tx, case_id, actor))
-            active = tx.active_request(case_id, actor) if row["capability"] == VERIFIER else None
-            if any(
-                callee == actor and rid in delivered and (active is None or rid == active)
-                and (None in corrections or rid in corrections)
-                for rid, (_, callee) in tx.relations(case_id).items()
-            ):
+            delivered = delivered_requests(tx, case_id, actor)
+            inbound = replyable_requests(tx, case_id, actor, delivered)
+            # A delivered ID no longer open is terminal. Unknown IDs may be corrected
+            # only when this actor actually has a replyable assignment.
+            if inbound and (corrections - delivered or corrections.intersection(inbound)):
                 wait = False
         if wait and not finish_rejected and not tx.pending(case_id, actor):
             owner, _ = tx.execution(case_id)

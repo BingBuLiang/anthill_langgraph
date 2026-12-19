@@ -281,6 +281,14 @@ def delivered_requests(tx, case_id, actor):
     }
 
 
+def replyable_requests(tx, case_id, actor, known):
+    """Limit candidate inbox IDs to open assignments of this instance."""
+    if tx.instances(case_id)[actor]["capability"] == VERIFIER:
+        known = known & {tx.active_request(case_id, actor)}
+    return [rid for rid, (_, callee) in tx.relations(case_id).items()
+            if callee == actor and rid in known]
+
+
 def formal_request(tx, case_id, inbound):
     """Use original immutable parties and a pinned hypothesis, not free text."""
     if inbound is None:

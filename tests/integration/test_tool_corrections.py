@@ -230,3 +230,121 @@ async def test_two_verifiers_keep_corrections_and_deliveries_private(tmp_path, m
             assert tx.message(CASE, rid)["receiver"] == actors[0]
         assert sorted((e["request_id"], e["outcome"]) for e in tx.diagnosis_events(CASE)
                       if e["kind"] == "closed") == [("Q1", "REPORTED"), ("Q2", "REPORTED")]
+
+
+@pytest.mark.parametrize("role", [SCOPING, HVA])
+@pytest.mark.parametrize("wait_first", [False, True])
+@pytest.mark.parametrize("bad_id", ["Q1 ", "Q99"])
+async def test_unavailable_report_id_after_committed_prefix(
+    tmp_path, monkeypatch, role, wait_first, bad_id,
+):
+    from anthill.host import loop, runtime
+
+    store = SQLiteDomainStore(tmp_path / "retry.db")
+    wires, replies = [], []
+    run, dispatch = runtime.run_case, loop.dispatch
+
+    def interrupt(tx, case, turn, ordinal, **kwargs):
+        if ordinal == 2 and replies and len(tx.actions(case, turn)) == 2:
+            raise RuntimeError("committed prefix")
+        return dispatch(tx, case, turn, ordinal, **kwargs)
+
+    async def restart(db, case, **kwargs):
+        with monkeypatch.context() as fault:
+            fault.setattr(loop, "dispatch", interrupt)
+            with pytest.raises(RuntimeError, match="committed prefix"):
+                await run(db, case, **kwargs)
+        return await run(SQLiteDomainStore(db.path), case, **{**kwargs, "recover": True})
+
+    def respond(ctx):
+        if ctx["capability"] == GDA:
+            if role == HVA and len(wires) == 1:
+                return [hypotheses(1)]
+            if len(wires) == (2 if role == HVA else 1):
+                return [request("H1", "Check") if role == HVA else
+                        ("request", {"receiver": role, "instruction": "Check"}), WAIT]
+            return [WAIT]
+        replies.append(ctx["instance_handle"])
+        assert ctx["inbound"] == ["Q1"]
+        if len(replies) == 1:
+            bad = ("report", {"request_id": bad_id, "reason": "Unknown"})
+            return [("inform", {"receiver": GDA, "note": "Progress"})] + (
+                [WAIT, bad] if wait_first else [bad, WAIT]
+            )
+        [error] = [json.loads(m["content"]) for m in wires[-1]["messages"]
+                   if m["role"] == "tool" and json.loads(m["content"])["name"] == "report"]
+        assert error["outcome"] == "REJECTED"
+        assert error["detail"][0]["open_requests"] == ["Q1"]
+        assert "No request was closed" in str(error)
+        with store.transaction(write=False) as tx:
+            assert tx.instances(CASE)[replies[-1]]["status"] == "RUNNING"
+            assert list(tx.relations(CASE)) == ["Q1"]
+        return [inconclusive("Q1", "Uncertain") if role == HVA else
+                ("report", {"request_id": "Q1", "reason": "Uncertain"}), WAIT]
+
+    monkeypatch.setattr(runtime, "run_case", restart)
+    await diagnose(store, monkeypatch, respond, submitted=wires)
+    assert len(replies) == 2 and replies[0] == replies[1]
+    with store.transaction(write=False) as tx:
+        log = tx.diagnosis_events(CASE)
+        assert [e["outcome"] for e in log if e["kind"] == "closed"] == ["REPORTED"]
+        assert [e["outcome"] for e in log if e.get("name") == "inform"] == ["ACCEPTED"]
+        assert [e["outcome"] for e in log if e.get("name") == "report"] == ["REJECTED", "ACCEPTED"]
+
+
+async def test_unknown_and_foreign_ids_only_offer_replyable_requests(tmp_path, monkeypatch):
+    wires, attempts = [], []
+
+    def respond(ctx):
+        if ctx["capability"] == GDA:
+            if len(wires) == 1:
+                return [hypotheses(1)]
+            if len(wires) == 2:
+                return [request("H1", "Check"), *(("request", {"receiver": SCOPING, "instruction": s})
+                                                 for s in ("Link", "Port")), WAIT]
+            return [WAIT]
+        attempts.append(ctx["capability"])
+        if ctx["capability"] == HVA:
+            if attempts.count(HVA) == 1:
+                return [("report", {"request_id": "Q2"}), ("report", {"request_id": "Q99"}), WAIT]
+            a, b, _ = ctx["projection"]["feedback"]
+            assert a["detail"] == b["detail"] and a["reason_code"] == b["reason_code"]
+            assert a["detail"][0]["open_requests"] == ["Q1"]
+            return [inconclusive("Q1", "No findings"), WAIT]
+        if attempts.count(SCOPING) == 1:
+            return [("report", {"request_id": "Q99"}), WAIT]
+        error, _ = ctx["projection"]["feedback"]
+        assert error["detail"][0]["open_requests"] == ["Q2", "Q3"]
+        return [("report", {"request_id": rid, "reason": "No link"}) for rid in ("Q3", "Q2")] + [WAIT]
+
+    store = SQLiteDomainStore(tmp_path / "private.db")
+    await diagnose(store, monkeypatch, respond, submitted=wires)
+    assert attempts.count(SCOPING) == attempts.count(HVA) == 2
+    with store.transaction(write=False) as tx:
+        assert [e["outcome"] for e in tx.diagnosis_events(CASE) if e["kind"] == "closed"] == ["REPORTED"] * 3
+
+
+@pytest.mark.parametrize("limited", [False, True])
+async def test_report_retry_respects_terminal_request_and_budget(tmp_path, monkeypatch, limited):
+    from anthill.host.budget import BudgetResource
+
+    calls = []
+
+    def respond(ctx):
+        calls.append(ctx["capability"])
+        if len(calls) == 1:
+            return [("request", {"receiver": SCOPING, "instruction": s}) for s in ("A", "B")] + [WAIT]
+        if ctx["capability"] == SCOPING:
+            assert ctx["inbound"] == ["Q1", "Q2"]
+            good = ("report", {"request_id": "Q1", "reason": "Unknown"})
+            return [("report", {"request_id": "Q1 "}), WAIT] if limited else [good, good, WAIT]
+        return [WAIT]
+
+    store = SQLiteDomainStore(tmp_path / "closed.db")
+    await diagnose(store, monkeypatch, respond, quotas={BudgetResource.LLM_CALL: 2 if limited else 8})
+    assert calls.count(SCOPING) == 1
+    with store.transaction(write=False) as tx:
+        log = tx.diagnosis_events(CASE)
+        assert sum(e.get("outcome") == "REPORTED" for e in log) == int(not limited)
+        if limited:
+            assert any(e.get("reason_code") == "BUDGET_EXHAUSTED" for e in log)
