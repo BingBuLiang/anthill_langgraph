@@ -12,6 +12,7 @@ from anthill.context.history import (
 )
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
+from anthill.evidence.anchors import window_ref
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES, RawOutputError
 from anthill.evidence.sources import outstanding_ranges
@@ -1063,6 +1064,19 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             while needs_space() and length > 1:
                 length //= 2
                 trial(segments={**state["segments"], pin: length})
+
+        # An exact window and its Evidence can each restore the other's text.
+        # If neither exit alone saved space, try the same delivered bytes together.
+        for row in view.get("evidence_index", ()):
+            if not needs_space():
+                break
+            window = window_ref(row["observation_id"], *row["byte_range"])
+            pin = row["version_ref"]
+            pair = {window, pin}
+            if (row["stream"] == "stdout" and pair <= delivered and not pair & latest
+                    and pair.issubset(context["projection"]["material_refs"])
+                    and all(order.get(ref) == ref for ref in pair)):
+                trial(exits=[*state["exits"], window, pin])
 
     if needs_space() and context["events"] and context["projection"].get("evidence_bodies"):
         dependencies = source.get("dependencies", ())

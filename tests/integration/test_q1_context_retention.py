@@ -107,7 +107,7 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path
         if n <= 21:
             assert expected.items() <= current.items()
         else:
-            assert current == {k: expected[k] for k in ("O3", "O4")}
+            assert current == expected  # Selecting O1 and O2 leaves all four windows visible.
         if n <= 20:
             return actions(n + 10)
         if n == 21:

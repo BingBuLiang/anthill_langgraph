@@ -111,7 +111,7 @@ async def test_epoch_change_refreshes_old_and_new_cards(tmp_path):
         assert row["result"]["observations"][0]["epoch_match"] == "HISTORICAL_OR_UNKNOWN"
 
 
-async def test_receipt_survives_scp_and_recall(tmp_path):
+async def test_receipt_survives_empty_selection_and_recall(tmp_path):
     store = SQLiteDomainStore(tmp_path / "scp.db")
     record, call, context, actor, hooks = archive_case(store)
     record(data=b"ABCDEF" * 400)
@@ -122,10 +122,13 @@ async def test_receipt_survives_scp_and_recall(tmp_path):
     await call("record_evidence", observation_id="O1", line_ranges=[], presented=prefix)
     await call("recall_context", ref=action["turn"])
     rows = results(context())
-    for result in (rows[0]["result"], rows[-1]["result"]["interactions"][-1]["result"]):
-        assert result["byte_range"] == [0, 2400]
-        assert result["delivered_ranges"] == [[0, 1200]]
-        assert result["remaining_ranges"] == [[1200, 2400]]
+    assert rows[1]["result"]["status"] == "UNCHANGED"
+    assert rows[0]["result"]["byte_range"] == [0, 1200]
+    assert rows[0]["result"]["remaining_ranges"] == [[1200, 2400]]
+    recalled = rows[-1]["result"]["interactions"][-1]["result"]
+    assert recalled["byte_range"] == [0, 2400]
+    assert recalled["delivered_ranges"] == [[0, 1200]]
+    assert recalled["remaining_ranges"] == [[1200, 2400]]
 
 
 async def test_large_evidence_continues_with_bounded_range(tmp_path):

@@ -347,21 +347,12 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
         visible_bodies = {}
         visible_reports = {}
         actions = {(e["turn"], e["ordinal"]): e for _, batch in history for e in batch}
-        # A selection closes earlier windows of this actor only. Reads in the same
-        # model response have not yet been shown, so they start a new visibility period.
         retained, selected, units = {}, set(), []
-        scp, closed, unavailable = set(), [], []
+        closed, unavailable = [], []
         for _, batch in history:
             for event in batch:
-                if event["name"] != "record_evidence" or event["outcome"] != "EXECUTED":
-                    continue
-                result = event["result"]
-                oid = result["observation_id"]
-                for pin in tuple(retained):
-                    if pin.startswith(f"window:{oid}:"):
-                        scp.add(retained.pop(pin))
-                selected.update(result["evidence_refs"])
-            for event in batch:
+                if event["name"] == "record_evidence" and event["outcome"] == "EXECUTED":
+                    selected.update(event["result"]["evidence_refs"])
                 result = event.get("result")
                 if (event["name"] in _RAW_ACTIONS and isinstance(result, dict)
                         and "text" in result and result.get("material_ref")):
@@ -458,8 +449,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         del value["result"]["text"]
                         value["result"].pop("raw_delivery", None)
                         _delivery_ranges(tx, case_id, actor, event, value["result"])
-                        reason = ("SCP" if key in scp else "CONTEXT_LIMIT"
-                                  if result["material_ref"] in state["exits"] else "REPLACED")
+                        reason = "CONTEXT_LIMIT" if result["material_ref"] in state["exits"] else "REPLACED"
                         closed.append([*key, result["material_ref"], reason,
                                        value["result"].get("remaining_ranges", [])])
                         if result["material_ref"].startswith("E"):
@@ -668,7 +658,7 @@ def _project_feedback(event):
         if value.get(key) == []:
             del value[key]
     if event["name"] == "record_evidence" and value.get("evidence_refs") == []:
-        value["message"] = "Released prior windows. No new evidence was created."
+        value["message"] = "No new evidence was created."
     if event["name"] == "read_cli" and (
         result.get("status") in {"FAILED", "TIMED_OUT", "PERMISSION_DENIED", "UNSUPPORTED"}
         or result.get("cli_status") in {"COMMAND_ERROR", "EMPTY_OUTPUT"}
