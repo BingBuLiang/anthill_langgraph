@@ -176,7 +176,7 @@ async def test_wire_authority_and_knowledge(tmp_path, monkeypatch):
         n = turns[role]
         feedback = ctx["projection"]["feedback"]
         assert ("update_ledger" in menus[-1]) == (role == GDA)
-        assert ("record_claims" in menus[-1]) == (role == HVA)
+        assert ("record_claims" in menus[-1]) == (role in {GDA, HVA})
         if role == SCOPING:
             return {1: [topology(), denied], 2: [query()], 3: [handoff("B")]}[n]
         if role == HVA:

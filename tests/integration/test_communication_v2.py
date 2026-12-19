@@ -176,7 +176,13 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
         assert "same captured state" in cli and "read_observation" in cli
     general = menus[GDA]
     assert "working explanation" in general["record_hypotheses"]["description"]
-    assert "record_claims" not in general
+    claims = general["record_claims"]["parameters"]
+    assert set(claims["properties"]) == {"claims"}
+    entry = claims["$defs"]["ClaimProposal"]
+    assert set(entry["properties"]) == {"statement", "sources", "name", "revise"}
+    assert "sources" in entry["required"] and entry["properties"]["sources"]["minItems"] == 1
+    assert "relations" in menus[HVA]["record_claims"]["parameters"]["properties"]
+    assert "record_claims" not in menus[SCOPING]
     assert "before the complete fault" in menus[HVA]["record_claims"]["description"]
     assert "when new findings change" in general["revise_hypothesis"]["description"]
     assert "other possible faults" in general["save_diagnosis"]["description"]

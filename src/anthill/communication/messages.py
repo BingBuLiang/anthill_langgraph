@@ -102,16 +102,17 @@ class Report(StrictModel):
     )
     reason: Text | None = Field(
         None,
-        description="Required for HVA. Explain findings and grounds, including support, counterevidence, "
-        "material limitations and unresolved causal conditions. Required for Scoping "
+        description="Required for HVA. Explain devices, features and conditions actually assessed, "
+        "decisive evidence, counterevidence and unknowns that may change the verdict. "
+        "Required for Scoping "
         "when no topology references are supplied.",
     )
 
 
 class Inform(StrictModel):
-    """Share task-relevant discoveries, anomalies or counterevidence, even outside your
-    assignment. Provide a note or references. A message ID confirms enqueueing, not delivery.
-    This neither opens nor closes a request. A report is the formal reply to a request."""
+    """Share important discoveries or unresolved conditions, even during an active
+    request. Provide a note or references. A message ID confirms enqueueing, not delivery.
+    This neither opens nor closes a request and does not replace a report."""
 
     receiver: Text = Field(
         description="Another role (GDA, Scoping or an unambiguous assigned HVA)."

@@ -86,8 +86,9 @@ class RelationProposal(StrictModel):
 
 
 class RecordClaims(StrictModel):
-    """Record or revise grounded claims before the complete fault mechanism is known.
-    Use inline supports/refutes or explicit relations. SUPPORTS backs the target.
+    """Record grounded findings before the complete fault mechanism is known.
+    Relevant discoveries outside the hypothesis need no link to it. Revise only your own
+    claims. This does not replace a report. Links are optional. SUPPORTS backs the target.
     REFUTES contradicts it. Ruling out a competitor does not refute the target.
     Success returns claim versions and link count. A rejected batch saves nothing."""
 

@@ -18,7 +18,7 @@ from anthill.evidence.observations import (
     RawOutputRef,
 )
 from anthill.evidence.raw_outputs import RawOutputError, check_archive_identity
-from anthill.host.history import GENERAL, SCOPING, material_delivered, source_revision
+from anthill.host.history import GENERAL, SCOPING, VERIFIER, material_delivered, source_revision
 from anthill.host.instances import ROOT_TASK
 from anthill.network.cli_policy import configuration_scope
 from anthill.network.errors import UnsupportedRead
@@ -328,6 +328,9 @@ def authorize(
     store, command_catalog, read_gateway, material, resolve,
 ):
     if op in {"menu", "dispatch"}:
+        if target == "record_claims":
+            row = tx.instances(case_id)[actor]
+            return row["capability"] in {GENERAL, VERIFIER} and row["task_id"] is not None
         if target == "update_ledger":
             return owns_diagnostic_task(tx, case_id, actor)
         if target == "read_cli":
