@@ -12,6 +12,7 @@ from anthill.case.ledger import initialize_ledger
 from anthill.contracts.errors import ContractViolation
 from anthill.host import loop, runtime
 from anthill.host.instances import create_agent
+from anthill.infrastructure.diagnosis_trace import terminal_ledger
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 
 COMMAND = "display interface brief"
@@ -282,6 +283,9 @@ async def test_transaction_fault_and_committed_prefix(tmp_path, monkeypatch):
 
     await scenario(store, monkeypatch, respond)
     assert [e["outcome"] for e in actions(store)] == ["EXECUTED", "FAILED"]
+    with store.transaction(write=False) as tx:
+        audit = terminal_ledger(tx, CASE)
+        assert audit and audit["tasks"]["T0"] == [item(status="UNRESOLVED", refs=[], note="open")]
     assert rows(store) == [item(status="UNRESOLVED", refs=[], note="open")]
 
 

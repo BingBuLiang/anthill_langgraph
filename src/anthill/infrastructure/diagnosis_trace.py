@@ -95,6 +95,23 @@ def terminal_sequence(tx, case, events) -> int | None:
     return sequence
 
 
+def terminal_ledger(tx: DomainTransaction, case_id: str) -> dict | None:
+    """Read the final task rows and verified terminal action in one offline snapshot."""
+    case = tx.get(case_id)
+    events = tx.diagnosis_events(case_id)
+    sequence = terminal_sequence(tx, case, events)
+    if sequence is None:
+        return None
+    terminal = events[sequence - 1]
+    result = case.diagnosis_result
+    return {
+        "case_id": case_id, "status": case.status.value,
+        "reason": terminal.get("reason_code", terminal["outcome"]),
+        "results": [item.result_id for item in result.results] if result else [],
+        "tasks": {task: tx.ledger_entries(case_id, task) for task in sorted(tx.tasks(case_id))},
+    }
+
+
 def diagnosis_snapshot(tx: DomainTransaction, case_id: str) -> dict:
     """Inspect one committed snapshot. Never resume or re-admit a result while exporting."""
     case = tx.get(case_id)

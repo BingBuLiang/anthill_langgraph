@@ -1016,7 +1016,11 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             # On provider retry, recover the full view before counting omissions again.
             full = project(tx, case_id, actor, history, events=context["events"], state=state)
             full.pop("skill_catalog", None)
-        for level in range(ledger_level + 1, 4):
+        # Try the full review alongside W3's device summary before shortening the review.
+        review = any(
+            e.get("system", {}).get("kind") == "coverage_review" for e in context["events"]
+        )
+        for level in range(ledger_level + 1, 5 if review else 4):
             candidate = {**context, "projection": compact_ledger(full, level)}
             measured = measure(candidate)
             attempts += 1

@@ -11,6 +11,7 @@ from test_structural_assertions_k4 import SCOPING
 from anthill.host import loop, runtime
 from anthill.host.history import delivered_messages, delivery_receipt, formal_reports
 from anthill.host.report_authority import current_reports
+from anthill.infrastructure.diagnosis_trace import terminal_ledger
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.reasoning.graph import load_task_graph
 from anthill.reasoning.tools import recover_cognition
@@ -253,14 +254,24 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                 "feature": "Security Policy",
                 "status": "PENDING",
             }
+            close = ("finish_diagnosis", {"results": ["R1"]})
+            return [close] if invalidate == "claim" else [close, WAIT, close]
+        if n == 10 and invalidate != "claim":
+            review = next(e["system"] for e in ctx["events"] if "system" in e)
+            assert review["kind"] == "coverage_review"
+            assert item("B", "PBR", "INVESTIGATING") in review["open_items"]
+            assert item("B", "NAT") in review["open_items"]
+            assert progress["Routing"]["status"] == "PENDING"
+            assert feedback[0]["reason_code"] == "COVERAGE_REVIEW"
+            assert feedback[2]["reason_code"] == "REVIEW_PENDING"
             if invalidate == "hypothesis":
                 return [("revise_hypothesis", {"ref": refs["h2"], "mechanism": "New route."})]
             return [("finish_diagnosis", {"results": ["R1"]})]
-        if n == 10 and invalidate == "hypothesis":
+        if n == 11 and invalidate == "hypothesis":
             new = feedback[0]["result"]["current"]
             assert new.endswith("@2")
             return [save(new, refs["report"])]
-        if n == 11 and invalidate == "hypothesis":
+        if n == 12 and invalidate == "hypothesis":
             assert feedback[0]["reason_code"] == "RCA_REPORT_TARGET_MISMATCH"
             return [("finish_diagnosis", {"results": ["R1"]})]
         return [WAIT]
@@ -282,9 +293,11 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
         assert denied["detail"][0]["field_path"] == "function.name"
     assert len(actions(store, "inform")) == 1
     assert rows(store)[2]["refs"] == [refs["h2"], refs["c2"]]
-    assert [a["outcome"] for a in actions(store, "finish_diagnosis")] == [
-        "REJECTED" if invalidate else "ACCEPTED"
-    ]
+    attempts = actions(store, "finish_diagnosis")
+    expected = [] if invalidate == "claim" else ["REJECTED", "REJECTED"]
+    assert [a["outcome"] for a in attempts] == expected + ["REJECTED" if invalidate else "ACCEPTED"]
+    if invalidate:
+        assert attempts[-1]["reason_code"] not in {"COVERAGE_REVIEW", "REVIEW_PENDING"}
     assert rows(store)[4] == item("B", "Security Policy", refs=[], note="")
     assert [(r["feature"], r["status"]) for r in rows(store) if r["device"] == "B"] == [
         (None, "PENDING"),
@@ -296,6 +309,9 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         owner = tx.execution(CASE)[0]
         assert owner is not None
+        if not invalidate:
+            audit = terminal_ledger(tx, CASE)
+            assert audit and audit["results"] == ["R1"] and audit["tasks"]["T0"] == rows(store)
         graph = load_task_graph(tx, CASE, owner)
         assert graph and len(graph.claims) == (3 if invalidate == "claim" else 4)
         first, second, followup = list(formal_reports(tx, CASE))

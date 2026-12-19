@@ -127,7 +127,11 @@ async def test_q1_handoff_select_by_command_and_diagnose(tmp_path, monkeypatch):
             assert "E1" in view["material_refs"]
             return [("save_diagnosis", {"kind": "PARTIAL", "summary": "Local Master.",
                                         "sources": ["E1"], "unresolved": ["Peer reception."]})]
-        assert n == 26
+        if n == 26:
+            assert view["feedback"][0]["result"] == "R1"
+        else:
+            assert n == 27 and view["feedback"][0]["reason_code"] == "COVERAGE_REVIEW"
+            assert ctx["events"][0]["system"]["open_items"]
         return [("finish_diagnosis", {"results": ["R1"]})]
 
     result, _, reads = await run_captures(
@@ -135,7 +139,7 @@ async def test_q1_handoff_select_by_command_and_diagnose(tmp_path, monkeypatch):
         question=json.loads((root / "public_question.json").read_text())["question"],
         quotas={Budget.LLM_CALL: 30, Budget.NETWORK_READ: 30},
     )
-    assert len(reads) == len(rows) and len(wires) == 28
+    assert len(reads) == len(rows) and len(wires) == 29
     assert result.diagnosis_result.results[0].result_id == "R1"
 
 

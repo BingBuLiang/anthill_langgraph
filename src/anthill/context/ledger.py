@@ -73,7 +73,7 @@ def compact_ledger(view: dict, level: int) -> dict:
         omitted = Counter()
         for feature in row.get("features", ()):
             status = feature["status"]
-            if level == 3 or (level == 2 and status in _CLOSED):
+            if level >= 3 or (level == 2 and status in _CLOSED):
                 omitted[status] += 1
             else:
                 group.setdefault("features", []).append(

@@ -115,12 +115,39 @@ def drain_cleanup(tx, case_id):
                   outcome="CANCELLED", reason_code="CASE_TERMINAL")
 
 
+def _coverage_review(tx, case_id, actor, journal):
+    # Only the root task can issue this event. A committed action is not an inbox receipt.
+    if tx.instances(case_id)[actor]["task_id"] != ROOT_TASK:
+        return None
+    if any(event["kind"] == "coverage_review" for event in journal):
+        if any(event["kind"] == "coverage_review" for _, event in tx.confirmed(case_id, actor)):
+            return None
+        return {"outcome": "REJECTED", "reason_code": "REVIEW_PENDING",
+                "guidance": "Not finished. Review the pending coverage reminder before retrying."}
+
+    items = [
+        {key: row[key] for key in ("device", "feature", "status")}
+        for row in tx.ledger_entries(case_id, ROOT_TASK)
+        if row["status"] in {"PENDING", "INVESTIGATING"}
+    ]
+    if not items:
+        return None
+    guidance = (
+        "Not finished. Review the open items at the first finish attempt. Continue investigation "
+        "if relevant or call finish_diagnosis again. Saved results remain unchanged."
+    )
+    sequence = tx.record(case_id, kind="coverage_review", guidance=guidance, open_items=items)
+    tx.enqueue(case_id, actor, sequence)
+    return {"outcome": "REJECTED", "reason_code": "COVERAGE_REVIEW", "guidance": guidance}
+
+
 def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
     """A single BEGIN IMMEDIATE snapshot covers admission and finalization."""
     owner, limits = tx.execution(case_id)
     if owner != actor or admit_finish is None or not authorize(tx, case_id, actor, "finish", actor):
         raise ValueError("POLICY_DENIED")
-    _, pending = result_feedback(tx.diagnosis_events(case_id), actor)
+    journal = tx.diagnosis_events(case_id)
+    _, pending = result_feedback(journal, actor)
     _, reply, _ = tx.turn(case_id, identity[0])
     if pending or any(call["function"]["name"] in RESULT_WRITE_EVENTS for call in reply["tool_calls"]):
         raise ReferenceIssue(
@@ -135,6 +162,8 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
         raise ContractViolation("ADMISSION_REJECTED")
     if time() >= limits["deadline"]:
         raise ContractViolation("DEADLINE_REACHED")
+    if review := _coverage_review(tx, case_id, actor, journal):
+        return review
     tx.complete(case_id, actor, result, identity)
     if not tx.change_status(case_id, actor, "RUNNING", "DONE"):
         raise ContractViolation("INACTIVE_TURN")

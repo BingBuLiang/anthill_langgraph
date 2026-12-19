@@ -100,6 +100,13 @@ async def test_device_progress_and_open_request_do_not_gate_completion(
                 ("request", {"receiver": SCOPING, "instruction": "Check other peers."}),
                 ABSTAIN,
             ]
+        if n == 3:
+            assert actor == GDA and ctx["outbound"] == ["Q1"]
+            assert feedback[0]["reason_code"] == "COVERAGE_REVIEW"
+            assert ctx["events"][0]["system"]["open_items"] == [
+                {"device": d, "feature": None, "status": "PENDING"} for d in sorted(captures)
+            ]
+            return [close("R1")]
         assert n == 2 and actor == GDA
         progress = feedback[-1]["diagnostic_progress"]
         assert progress["known_devices"] == sorted(captures)
