@@ -26,15 +26,25 @@ def diagnostic_read_guidance(visible):
     receipts = view.get("feedback")
     if not all(isinstance(rows, list) for rows in (candidates, outbound, receipts)):
         return None
-    if any(row.get("reason_code") == "REPEATED_READ_NO_NEW_MATERIAL" for row in receipts):
+    remaining = notice.get("remaining_corrections")
+    if "remaining_corrections" in notice and (type(remaining) is not int or remaining < 1):
         return None
-
-    phase = "重复读取没有带来新材料。"
-    if "remaining_corrections" in notice:
-        remaining = notice["remaining_corrections"]
-        if type(remaining) is not int or remaining < 1:
+    # The latest native receipt index carries the rejection code without the outcome.
+    denied = [row for row in receipts if row.get("reason_code") == "REPEATED_READ_NO_NEW_MATERIAL"]
+    if denied:
+        if remaining is None or any(row.get("name") != "read_observation"
+                                    or row.get("outcome", "REJECTED") != "REJECTED"
+                                    for row in denied):
             return None
-        phase += "再次读取相同且仍完整可见的范围可能被拒绝。"
+        phase = "上轮至少一项重复读取被拒绝，该项未交付新材料。"
+        if remaining == 1:
+            return (phase + "若本轮再次命中阻断且没有进展，可能进入等待或系统失败。"
+                    "请重新评估哪些行动能改变判断。仅在确实无法补齐关键条件时，"
+                    "可按当前任务的结果要求评估部分诊断或主动弃权。")
+    else:
+        phase = "重复读取没有带来新材料。"
+        if remaining is not None:
+            phase += "再次读取相同且仍完整可见的范围可能被拒绝。"
 
     if outbound:
         return phase + "请核对在途请求的范围，避免重复请求，也可调查其他未决问题。"
@@ -44,6 +54,9 @@ def diagnostic_read_guidance(visible):
     if candidates:
         return phase + "请复核已有假设和反证。必要时可修订假设，或就明确的检验问题考虑独立验证。"
 
+    if denied:
+        return (phase + "请重新检查当前解释和反证。若有可检验的因果机制，可登记假设，"
+                "收到版本引用后再考虑独立验证。也可针对能区分候选解释的缺口继续调查。")
     if "evidence_index" in view:
         resident = {row["version_ref"] for row in view["evidence_index"]
                     if row.get("consumption") == "RESIDENT"}

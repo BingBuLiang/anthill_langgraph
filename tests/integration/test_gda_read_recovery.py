@@ -4,10 +4,12 @@ from copy import deepcopy
 
 import pytest
 from test_ca_a_structural_discovery import read, run_captures
-from test_host_read_loop import CAPTURE, A, B, window
-from test_runtime_evaluation import GDA, HVA
+from test_host_read_loop import BLOCK, CAPTURE, A, B, window
+from test_hva_runtime import hypotheses, request
+from test_runtime_evaluation import CASE, GDA, HVA, WAIT, inconclusive
 
 from anthill.context.projection import model_input
+from anthill.host import loop, runtime
 from anthill.host.history import SCOPING
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
@@ -91,3 +93,88 @@ async def test_q1_range_offsets_and_advisory(tmp_path, monkeypatch):
     notice = wires[6]["stall_feedback"]
     assert notice["remaining_corrections"] == 3
     assert "可能被拒绝" in notice["guidance"]
+    assert [r.get("reason_code") for r in wires[7]["projection"]["feedback"]] == [None, BLOCK]
+    assert wires[7]["stall_feedback"]["remaining_corrections"] == 2
+    assert "上轮至少一项" in wires[7]["stall_feedback"]["guidance"]
+    assert wires[8]["stall_feedback"]["remaining_corrections"] == 1
+    assert "当前任务" in wires[8]["stall_feedback"]["guidance"]
+
+
+def test_only_a_recent_confirmed_rejection_triggers_replanning():
+    ctx = context()
+    receipt = {"name": "read_observation", "reason_code": BLOCK}
+    ctx["projection"]["feedback"] = [receipt]
+    assert guidance(ctx) == "original"
+    notice = ctx["stall_feedback"]
+    for invalid in (0, -1, True, None):
+        notice["remaining_corrections"] = invalid
+        assert guidance(ctx) == "original"
+    notice["remaining_corrections"] = 2
+    assert "收到版本引用后" in guidance(ctx)
+    ctx["outbound"] = ["Q1"]
+    assert "在途请求" in guidance(ctx) and "独立验证" not in guidance(ctx)
+    receipt["outcome"] = "EXECUTED"
+    assert guidance(ctx) == "original"
+    receipt.update(name="read_cli", outcome="REJECTED")
+    assert guidance(ctx) == "original"
+    receipt["name"] = "read_observation"
+    ctx["projection"].update(feedback=[], history_index=[{"actions": [receipt]}])
+    assert "可能被拒绝" in guidance(ctx)
+
+
+@pytest.mark.parametrize("delegate", [False, True])
+async def test_replan_after_restart_allows_investigation_or_delegation(
+    tmp_path, monkeypatch, delegate,
+):
+    store = SQLiteDomainStore(tmp_path / "restart.db")
+    run, dispatch = runtime.run_case, loop.dispatch
+
+    def interrupt(tx, case, turn, ordinal, **kwargs):
+        if ordinal and tx.actions(case, turn)[0].get("reason_code") == BLOCK:
+            raise RuntimeError("restart after rejection")
+        return dispatch(tx, case, turn, ordinal, **kwargs)
+
+    async def restart(db, case, **kwargs):
+        with monkeypatch.context() as fault:
+            fault.setattr(loop, "dispatch", interrupt)
+            with pytest.raises(RuntimeError, match="restart after rejection"):
+                await run(db, case, **kwargs)
+        return await run(SQLiteDomainStore(db.path), case, **kwargs | {"recover": True})
+
+    monkeypatch.setattr(runtime, "run_case", restart)
+    turns = []
+    verified = []
+
+    def respond(ctx):
+        if ctx["capability"] == HVA:
+            verified.append(ctx["events"][0]["message"]["hypothesis"])
+            return [inconclusive(ctx["inbound"][0], "Need another observation."), WAIT]
+        turns.append(ctx)
+        n = len(turns)
+        if n == 1:
+            return [read("ip addr")]
+        if n < 8:
+            return [A, B]
+        if n == 8:
+            assert "上轮至少一项" in ctx["stall_feedback"]["guidance"]
+            return [hypotheses(1)] if delegate else [window(3, 3)]
+        feedback = ctx["projection"]["feedback"]
+        if n == 9:
+            assert feedback[0]["outcome"] == "EXECUTED"
+            if delegate:
+                assert "stall_feedback" not in ctx
+                [version] = feedback[0]["result"]["hypotheses"]
+                return [request(version, "Check the path."), WAIT]
+        return [WAIT]
+
+    await run_captures(store, monkeypatch, respond, CAPTURE)
+    assert len(turns) >= 9
+    if delegate:
+        [delivered] = turns[8]["projection"]["feedback"][0]["result"]["hypotheses"]
+        assert delivered.endswith("@1") and verified == [delivered]
+    else:
+        assert not verified
+    with store.transaction(write=False) as tx:
+        log = tx.diagnosis_events(CASE)
+    assert sum(e.get("reason_code") == BLOCK for e in log) == 2
+    assert not any(e.get("reason_code") == "EXECUTION_LOOP_STALLED" for e in log)
