@@ -120,11 +120,7 @@ class EpistemicState:
                 raise ContractViolation("COGNITION_CALL_CONFLICT")
             return
         actor = commit.producer
-        if (
-            commit.case_id != self.case_id
-            or actor.role not in {"diagnosis.general", "diagnosis.verifier"}
-            or (commit.hypotheses and actor.role != "diagnosis.general")
-        ):
+        if commit.case_id != self.case_id:
             raise ContractViolation("COGNITION_PRODUCER_MISMATCH")
         if not (commit.claims or commit.hypotheses or commit.relations):
             raise ContractViolation("EMPTY_COGNITION")

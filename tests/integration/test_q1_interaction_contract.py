@@ -111,9 +111,6 @@ async def test_q1_handoff_select_by_command_and_diagnose(tmp_path, monkeypatch):
             assert "Vlanif120" in view["feedback"][1]["result"]["text"]
             assert "E1" in view["material_refs"]
             return [
-                ("record_claims", {"claims": [
-                    {"name": "role", "statement": "Local Master.", "sources": ["E1"]},
-                ]}),
                 ("record_hypotheses", {"hypotheses": [{"mechanism": "Advertisements may be lost.", "sources": ["E1"]}]}),
             ]
         if n == 23:

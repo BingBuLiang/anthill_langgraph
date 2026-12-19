@@ -27,7 +27,7 @@ from anthill.host.dispatch import dispatch
 from anthill.case.records import current_epochs
 from anthill.host.executor import runtime_hooks, validate_runtime_input
 from anthill.host.history import confirm_delivery, record_reply
-from anthill.host.tools import action_tools
+from anthill.host.tools import ACTIONS, action_tools
 from anthill.host.tools import native_actions
 from anthill.host.results import TERMINAL_PROPOSAL, _result_binder, admit_finish
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
@@ -158,7 +158,7 @@ async def _play_sdk_turn(store, case, actor, roles, hooks, monkeypatch, turn, re
         def __init__(self, **kwargs):
             super().__init__(**(kwargs | {"transport": httpx.MockTransport(upstream)}))
 
-    tools = {tag: hooks["tools"][tag] for tag in roles.get(actor).tool_tags}
+    tools = {tag: hooks["tools"][tag] for tag in roles.get(actor).tool_tags if tag not in ACTIONS}
     model = OpenAIStructuredModel(
         DiagnosisTrace(case, None), api_key="fixture-secret-not-in-archive-790c", roles=roles,
         base_url="https://mock.invalid/v1", model="offline",

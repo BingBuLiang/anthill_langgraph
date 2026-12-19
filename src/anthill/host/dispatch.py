@@ -33,7 +33,7 @@ from anthill.host.budget import BudgetLedger, BudgetResource
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
 from anthill.host.history import COGNITION_WRITE_TOOLS, GENERAL, SCOPING, VERIFIER
 from anthill.host.instances import ROOT_TASK, create_agent
-from anthill.host.tools import ACTIONS, tool_arguments, validate_action
+from anthill.host.tools import ACTIONS, enabled_actions, tool_arguments, validate_action
 from anthill.host.validation import rejection_result, validation_detail
 from anthill.network.errors import CliCommandDenied
 from anthill.network.tools import PERMISSION_GUIDANCE as NETWORK_GUIDANCE
@@ -175,7 +175,8 @@ def dispatch(
             raise ContractViolation("HANDOFF_REQUIRED")
         if not authorize(tx, case_id, actor, "dispatch", name):
             raise ValueError("POLICY_DENIED")
-        name, args = tool_arguments(call, ACTIONS.keys() | set(tools))
+        tags = roles.get(instances[actor]["capability"]).tool_tags
+        name, args = tool_arguments(call, enabled_actions(tags) | (tools.keys() & set(tags)))
         args = validate_action(name, args)
         # Topology scans charge the Case before the graph delta's own savepoint.
         topology_write = name in {"record_topology", "correct_topology"}
@@ -184,8 +185,6 @@ def dispatch(
                 if name == "wait":
                     result = {}
                 elif name == "finish_diagnosis":
-                    if "save_diagnosis" not in tools:
-                        raise ValueError("POLICY_DENIED")
                     result = _finish(
                         tx, case_id, actor, args, (turn, call["id"]),
                         admit_finish, authorize,

@@ -35,7 +35,13 @@ from anthill.host.history import (
     record_reply,
 )
 from anthill.host.instances import Agent
-from anthill.host.tools import action_tools, native_actions, tool_arguments
+from anthill.host.tools import (
+    ACTIONS,
+    action_tools,
+    enabled_actions,
+    native_actions,
+    tool_arguments,
+)
 from anthill.network.tools import denied_cli_key, new_observation
 from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
 
@@ -349,7 +355,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
                         "Do not infer absence or assume SUPPORTED."
                     ),
                 }
-        hidden = set()
+        hidden = ACTIONS.keys() - enabled_actions(definition.tool_tags)
         if row["capability"] == SCOPING:
             hidden.add("request")
         if row["capability"] in {GENERAL, VERIFIER}:
@@ -360,8 +366,6 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             hidden.add("cancel_request")
         if actor != owner:
             hidden.update(("handoff", "save_diagnosis", "finish_diagnosis"))
-        elif "save_diagnosis" not in tools:
-            hidden.add("finish_diagnosis")
         if notice and not handoff:
             context["stall_feedback"] = notice
         if handoff:
@@ -557,7 +561,7 @@ async def _turn(
 ):
     """Resume from the committed action prefix, never by issuing a second model request."""
     definition = Agent.load(case_id, row, roles).blueprint
-    available = {tag: tools[tag] for tag in definition.tool_tags}
+    available = {tag: tools[tag] for tag in definition.tool_tags if tag not in ACTIONS}
     if available:
         with store.transaction(write=False) as tx:
             available = {tag: tool for tag, tool in available.items()
@@ -690,7 +694,7 @@ async def run_case(
 ):
     """Run one Case; an explicit restart safely continues its durable execution."""
     for role in roles.ids():
-        if missing := set(roles.get(role).tool_tags) - set(tools or {}):
+        if missing := set(roles.get(role).tool_tags) - ACTIONS.keys() - set(tools or {}):
             raise ContractViolation(f"MISSING_REQUIRED_TOOLS {role}: {', '.join(sorted(missing))}")
     with store.exclusive_execution(case_id):
         with store.transaction() as tx:

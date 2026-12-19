@@ -41,10 +41,6 @@ def stage_cognition(
         if previous.producer != producer or previous.request_digest != digest:
             raise ContractViolation("COGNITION_CALL_CONFLICT")
         return previous
-    if producer.role not in {"diagnosis.general", "diagnosis.verifier"} or (
-        data.get("hypotheses") and producer.role != "diagnosis.general"
-    ):
-        raise ContractViolation("COGNITION_WRITE_FORBIDDEN")
     if data.keys() - {"claims", "hypotheses", "relations"}:
         raise ContractViolation("UNKNOWN_COGNITION_FIELD")
     if not any(data.get(k) for k in ("claims", "hypotheses", "relations")):

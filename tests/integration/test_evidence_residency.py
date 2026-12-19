@@ -51,14 +51,14 @@ async def test_same_batch_read_and_repeated_selection(tmp_path, monkeypatch):
         assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == len(raw + other)
 
 
-# W2 adds 1,297 bytes to the GDA menu. Replay W1's payload budgets and fixed ceilings.
+# Keep the W1 ceilings and exercise the tighter paging boundaries without the GDA Claim tool.
 @pytest.mark.parametrize(("padding", "limit", "paged", "retained"), [
-    (4195, 51_997, False, False),
-    (5600, 53_402, False, False),
-    (5600, 51_997, True, True),
-    (4195, 50_700, True, True),
-    (5600, 52_105, True, True),
-    (5600, 50_700, True, False),
+    (4195, 50_700, False, False),
+    (5600, 52_105, False, False),
+    (5600, 50_700, True, True),
+    (4195, 49_403, True, True),
+    (5600, 50_808, True, True),
+    (5600, 49_403, True, False),
 ])
 async def test_selection_allows_capacity_exit_and_restore(
     tmp_path, monkeypatch, padding, limit, paged, retained,

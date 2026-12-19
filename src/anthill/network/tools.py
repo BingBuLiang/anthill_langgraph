@@ -134,13 +134,13 @@ def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
     observations = InMemoryObservationStore()
     gateway = read_gateway(case, observations, actor)
     _, refresh = read_access(tx, case_id, actor, gateway=gateway)
-    capability = tx.instances(case_id)[actor]["capability"]
+    instance = tx.instances(case_id)[actor]
     if not refresh and "refresh_reason" in proposal.model_fields_set:
         raise tool_failure("UNSUPPORTED_FIELD", "refresh_reason",
                            "This environment is static. Omit refresh_reason and reuse its observations.")
-    if capability == "diagnosis.scoping" and "hypothesis_refs" in proposal.model_fields_set:
+    if instance["task_id"] is None and "hypothesis_refs" in proposal.model_fields_set:
         raise tool_failure("UNSUPPORTED_FIELD", "hypothesis_refs",
-                           "Scoping reads describe the network; omit hypothesis_refs.")
+                           "No diagnostic task is assigned. Omit hypothesis_refs.")
     requests = delivered_requests(tx, case_id, actor) & tx.relations(case_id).keys()
     binding = next(iter(requests)) if len(requests) == 1 else None
     try:
@@ -155,7 +155,7 @@ def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
                 authorized=(proposal.device in case.task.readable_devices), permits=None,
             ) or ()
         raise
-    attribute = associate(tx, case_id, actor, proposal, capability, binding)
+    attribute = associate(tx, case_id, actor, proposal, instance["capability"], binding)
     seconds = max(0, tx.execution(case_id)[1]["deadline"] - time())
     if read_seconds is not None:
         seconds = min(seconds, read_seconds)

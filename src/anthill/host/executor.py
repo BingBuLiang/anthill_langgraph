@@ -26,7 +26,6 @@ from anthill.evidence.tools import (
     search_evidence,
 )
 from anthill.host import policy
-from anthill.host.history import GENERAL
 from anthill.host.report_authority import admit_report
 from anthill.host.results import propose_result
 from anthill.host.tools import register_tool as _tool
@@ -72,27 +71,6 @@ def runtime_hooks(
     catalog = partial(command_catalog_for, read_gateway=read_gateway)
 
     def select_tools(tx, case_id, actor, available):
-        if ("record_claims" in available
-                and tx.instances(case_id)[actor]["capability"] == GENERAL):
-            wire, bind = available["record_claims"]
-            wire = deepcopy(wire)
-            fn = wire["function"]
-            fn["description"] = (
-                "Record source-grounded findings or revise only your own claims. "
-                "This cannot replace independent HVA verification. A rejected batch saves nothing."
-            )
-            schema = fn["parameters"]
-            schema["required"] = ["claims"]
-            del schema["properties"]["relations"]
-            claims = schema["properties"]["claims"]
-            claims.update(minItems=1, description="New findings or edits with current sources.")
-            entry = schema["$defs"]["ClaimProposal"]
-            schema["$defs"] = {"ClaimProposal": entry}
-            for key in ("supports", "refutes"):
-                del entry["properties"][key]
-            entry["required"].append("sources")
-            entry["properties"]["sources"]["minItems"] = 1
-            available = {**available, "record_claims": (wire, bind)}
         if "record_evidence" not in available:
             available = available.copy()
             for name in {"record_topology", "correct_topology"} & available.keys():
@@ -118,7 +96,7 @@ def runtime_hooks(
                 "Read authorized CLI status and observation metadata. Raw output is disabled. "
                 "No output or a failed read cannot establish absence."
             )
-        if tx.instances(case_id)[actor]["capability"] == "diagnosis.scoping":
+        if tx.instances(case_id)[actor]["task_id"] is None:
             fields.pop("hypothesis_refs", None)
         return {**available, "read_cli": (wire, *binders)}
 

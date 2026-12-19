@@ -178,8 +178,9 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
             return [read("ip addr")]
         if n == 2:
             return [("record_hypotheses", {"hypotheses": [
-                {"mechanism": "Assigned candidate."}, {"mechanism": "Other candidate."},
-            ]}), ("record_claims", {"claims": [{"statement": "Local fact.", "sources": ["E1"]}]})]
+                {"mechanism": "Assigned candidate."},
+                {"mechanism": "Other candidate.", "sources": ["E1"]},
+            ]})]
         if n == 3:
             assert view["evidence_index"][0]["referenceable"]
             assert [edge["relation"] for edge in graph["relations"]] == ["GROUNDS"]
@@ -189,7 +190,7 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
             assert ctx["inbound"] == ["Q1"]
             assert json.dumps(wires[-1]).count("private-owner-output") == int(n > 4)
             assert ("E1" in view["material_refs"]) == (n > 4)
-            assert {"H1", "H2", "C1"} <= nodes.keys()
+            assert {"H1", "H2"} <= nodes.keys()
             assert nodes["H2"]["version_ref"] == versions[0]
             assert any(r["source"]["ref"] == "E1" for r in graph["relations"])
             assert any(r["ref"] == "rel:1" and r["source"]["ref"] == "E1" for r in graph["relations"])
@@ -202,7 +203,7 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
                     ("record_claims", {"claims": [{"statement": "Premature.", "sources": ["E1"]}]}),
                     ("inspect_evidence", {"ref": "E1"}),
                     ("record_claims", {"relations": [{
-                        "source": nodes["C1"]["version_ref"], "target": versions[0],
+                        "source": "E1", "target": versions[0],
                         "relation": "SUPPORTS", "reason": "Outside this assignment.",
                     }]}),
                     read("ip route"),
@@ -214,7 +215,10 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
                 assert not issue["referenceable"]
                 assert inspect["result"]["text"] == "private-owner-output"
                 assert "HYPOTHESIS_OUTSIDE_SCOPE" in str(write)
-                return [("record_evidence", {"observation_id": "O2", "line_ranges": [[1, 1]]})]
+                return [
+                    ("record_evidence", {"observation_id": "O2", "line_ranges": [[1, 1]]}),
+                    ("record_claims", {"claims": [{"statement": "Local.", "sources": ["E1"]}]}),
+                ]
             if n == 6 and "C2" not in nodes:
                 claim = {"statement": "Peer fact.", "sources": ["E1", "E2"]}
                 return [("record_claims", {"claims": [claim]})]

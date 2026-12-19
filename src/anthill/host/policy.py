@@ -18,7 +18,7 @@ from anthill.evidence.observations import (
     RawOutputRef,
 )
 from anthill.evidence.raw_outputs import RawOutputError, check_archive_identity
-from anthill.host.history import GENERAL, SCOPING, VERIFIER, material_delivered, source_revision
+from anthill.host.history import GENERAL, SCOPING, material_delivered, source_revision
 from anthill.host.instances import ROOT_TASK
 from anthill.network.cli_policy import configuration_scope
 from anthill.network.errors import UnsupportedRead
@@ -312,13 +312,13 @@ def read_access(tx, case_id, actor, *, gateway=None, read_gateway, command_catal
 def owns_diagnostic_task(tx, case_id, actor):
     rows = tx.instances(case_id)
     row = rows.get(actor)
-    if not row or row["capability"] != GENERAL or row["status"] == "DONE":
+    if not row or row["hypothesis_id"] is not None or row["status"] == "DONE":
         return False
     task_id = row["task_id"]
     if task_id == ROOT_TASK:
         return tx.execution(case_id)[0] == actor
     return task_id is not None and not any(
-        key != actor and other["task_id"] == task_id and other["capability"] == GENERAL
+        key != actor and other["task_id"] == task_id and other["hypothesis_id"] is None
         and other["status"] != "DONE" for key, other in rows.items()
     )
 
@@ -328,9 +328,6 @@ def authorize(
     store, command_catalog, read_gateway, material, resolve,
 ):
     if op in {"menu", "dispatch"}:
-        if target == "record_claims":
-            row = tx.instances(case_id)[actor]
-            return row["capability"] in {GENERAL, VERIFIER} and row["task_id"] is not None
         if target == "update_ledger":
             return owns_diagnostic_task(tx, case_id, actor)
         if target == "read_cli":
@@ -367,8 +364,7 @@ def authorize(
         return False
     if op in {"receive", "accept_handoff"}:
         return target in tx.instances(case_id)
-    return (op == "finish" and actor == tx.execution(case_id)[0]
-            and tx.instances(case_id)[actor]["capability"] == GENERAL)
+    return op == "finish" and actor == tx.execution(case_id)[0]
 
 
 def _overview_pins(tx, case_id, actor):

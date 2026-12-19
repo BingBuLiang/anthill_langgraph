@@ -1,13 +1,11 @@
 """Admit cognition writes and audit committed sources during recovery."""
 
-from functools import cache
 from hashlib import sha256
 
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue, bind_delivered_version
 from anthill.evidence.anchors import span_bytes
 from anthill.host.history import (
-    GENERAL,
     assigned_hypotheses,
     delivered_messages,
     delivery_receipt,
@@ -18,7 +16,6 @@ from anthill.host.report_authority import current_reports
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.graph import load_task_graph
 from anthill.reasoning.proposals import Proposal, RecordClaims, ReviseHypothesis, compile_cognition, inline_sources, proposal_field
-from anthill.reasoning.provenance import claim_ancestry
 from anthill.reasoning.records import BoundRef, Producer
 from anthill.topology.pool import Edge, content
 from anthill.topology.versions import entity_ref, topology_ref, topology_version
@@ -88,51 +85,8 @@ def cognition_rejection(feedback):
     }
 
 
-def _check_general_claims(proposal: RecordClaims):
-    def deny_link(path):
-        raise ReferenceIssue(
-            "RELATION", "FORBIDDEN", path, "",
-            guidance="Omit explicit and directional links. Use claims[].sources for grounds.",
-        )
-
-    if "relations" in proposal.model_fields_set:
-        deny_link("relations")
-    for i, claim in enumerate(proposal.claims):
-        for field in ("supports", "refutes"):
-            if field in claim.model_fields_set:
-                deny_link(f"claims[{i}].{field}")
-        if not claim.sources:
-            raise ReferenceIssue(
-                "CLAIM", "SOURCE_REQUIRED", f"claims[{i}].sources", "",
-                guidance="Supply current delivered sources for each new or revised claim.",
-            )
-
-
-def _check_claim_sources(state, claims, material, topology_basis):
-    # Staging has not published the graph yet. Follow exact versions through local:name.
-    def structure_version(ref):
-        row = topology_basis().get(ref)
-        return topology_version(row) if row else None
-
-    for i, claim in enumerate(claims):
-        path = f"claims[{i}].sources"
-        pin = BoundRef(ref=claim.ref, version=claim.version)
-        ancestry = claim_ancestry(state, pin, structure_version, path, "")
-        grounded = ancestry.evidence or any(topology_ref(r.source.ref) for r in ancestry.relations)
-        if not grounded or any(material(e.ref) != e.version for e in ancestry.evidence):
-            raise ReferenceIssue(
-                "CLAIM", "SOURCE_UNAVAILABLE", path, "",
-                guidance="Ground the claim in current Evidence or topology. "
-                "Circular references alone cannot ground a finding.",
-            )
-
-
 def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
     capability = tx.instances(case_id)[actor]["capability"]
-    general_claims = capability == GENERAL and isinstance(proposal, RecordClaims)
-    if general_claims:
-        _check_general_claims(proposal)
-        topology_basis = cache(topology_basis)
     producer = Producer(role=capability, instance_handle=actor)
     state = load_task_graph(tx, case_id, actor)
     if state is None:
@@ -155,10 +109,6 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
                 error.details["current_ref"] = candidate
             raise
 
-    @cache
-    def resolve_source(ref):
-        return material(tx, case_id, ref)
-
     def bound(ref, field):
         pin = bind_topology(tx, case_id, actor, ref, delivered, field=field)
         if pin:
@@ -167,7 +117,7 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
             if not basis or topology_version(basis) != version:
                 raise ReferenceIssue("STRUCTURE", "STALE", field, ref)
             return BoundRef(ref=key, version=version)
-        pin = resolve_source(ref)
+        pin = material(tx, case_id, ref)
         if pin is None or pin not in delivered:
             raise ReferenceIssue(
                 "COGNITION_MATERIAL", "NOT_DELIVERED", field, ref,
@@ -221,8 +171,6 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
             )
         raise
     if previous is None:
-        if general_claims:
-            _check_claim_sources(state, commit.claims, resolve_source, topology_basis)
         changed = (
             any(prior.get(row.ref) != row for row in (*commit.hypotheses, *commit.claims))
             or edges != state.relations

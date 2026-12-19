@@ -190,6 +190,7 @@ async def test_registered_evidence_role_without_diagnosis_tools(tmp_path, monkey
     registry = AgentRoleRegistry.from_package()
     extra = replace(registry.get(GDA), definition_id="fixture.reader", tool_tags=(
         "read_cli", "read_observation", "record_evidence", "search_evidence", "inspect_evidence",
+        "wait",
     ))
     roles = AgentRoleRegistry([*(registry.get(role) for role in registry.ids()), extra])
     store = SQLiteDomainStore(tmp_path / "extra.db")

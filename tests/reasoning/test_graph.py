@@ -148,9 +148,11 @@ def test_t25_to_t29(s):
         write(s, 3, V, claims=[dict(ref=pin, statement="edited")])
     write(s, 4, V, relations=[edge("E1", pin, "REFUTES", "observed")])
     assert {r.producer for r in s.relations} == {V, G}
-    for data in (dict(claims=[C]), dict(hypotheses=[H])):
-        with pytest.raises(ContractViolation):
-            write(s, 5, Producer(role="scoping", instance_handle="s"), **data)
+    # Host checks configured tools. The graph enforces ownership for any admitted producer.
+    other = Producer(role="fixture.writer", instance_handle="s")
+    with pytest.raises(ContractViolation, match="COGNITION_EDIT_FORBIDDEN"):
+        write(s, 5, other, claims=[dict(ref=pin, statement="edited")])
+    assert write(s, 6, other, claims=[C]).claims[0].producer == other
 
 
 def test_task_replay_rejects_unscoped_commits_and_excludes_other_tasks(s):

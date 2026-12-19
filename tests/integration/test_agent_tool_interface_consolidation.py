@@ -40,7 +40,7 @@ def sdk_menu(wire, ctx):
     for name in ("record_hypotheses", "revise_hypothesis", "save_diagnosis", "finish_diagnosis"):
         assert (name in menu) == (role == GDA)
     assert ("retract_relation" in menu) == (role in {GDA, HVA})
-    assert ("record_claims" in menu) == (role in {GDA, HVA})
+    assert ("record_claims" in menu) == (role == HVA)
     assert ("request" in menu) == (role != SCOPE)
     assert ("handoff" in menu) == (role == SCOPE and ctx["owner"] == ctx["instance_handle"])
     assert {"wait", "inform",

@@ -180,6 +180,10 @@ class Wait(StrictModel):
 ACTIONS = {**MESSAGE_TOOLS, "wait": Wait, "finish_diagnosis": Finish}
 
 
+def enabled_actions(tool_tags):
+    return MESSAGE_TOOLS.keys() | (ACTIONS.keys() & set(tool_tags))
+
+
 def action_tools(capability=None):
     tools = []
     for name, model in ACTIONS.items():

@@ -114,13 +114,11 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path
             return [("record_evidence", {"observation_id": oid, "line_ranges": [[1, 1]]})
                     for oid in ("O1", "O2")]
         if n == 22:
-            return [("record_claims", {"claims": [{
-                "name": "comparison", "statement": "Both records describe this device.",
+            return [("record_hypotheses", {"hypotheses": [{
                 "sources": ["E2", "E3"],
-            }]}), ("record_hypotheses", {"hypotheses": [{
                 "mechanism": "A local condition could interrupt forwarding.",
             }]})]
-        assert len(ctx["projection"]["cognition"]["nodes"]) == 2
+        assert len(ctx["projection"]["cognition"]["nodes"]) == 1
         return [WAIT]
 
     _, _, physical = await run_captures(
@@ -131,7 +129,8 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path
     with store.transaction(write=False) as tx:
         assert "example0" in tx.topology(CASE).nodes
         state = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE), task_id="T0")
-        assert len(state.claims) == len(state.hypothesis_refs) == 1
+        assert not state.claims and len(state.hypothesis_refs) == 1
+        assert {edge.source.ref for edge in state.relations} == {"E2", "E3"}
         assert {"E1", "E2", "E3"} <= material_delivered(tx, CASE, tx.execution(CASE)[0])
 
 

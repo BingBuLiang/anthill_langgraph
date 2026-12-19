@@ -38,7 +38,7 @@ def role(key, tool_tags=()):
     return AgentBlueprint(
         definition_id=key, name=key, definition_version=1, instructions=f"Work as {key}.",
         description="Examine supplied documents.", model="offline",
-        capabilities=(key,), tool_tags=tool_tags,
+        capabilities=(key,), tool_tags=(*tool_tags, "wait"),
     )
 
 
@@ -1179,13 +1179,37 @@ def terminal_setup(store):
 
     schema = {"type": "function", "function": {"name": "save_diagnosis", "parameters": {}}}
     return {
-        "roles": AgentRoleRegistry([role("origin", ("save_diagnosis",)), role("worker")]),
+        "roles": AgentRoleRegistry([
+            role("origin", ("save_diagnosis", "finish_diagnosis")), role("worker"),
+        ]),
         "tools": {"save_diagnosis": (schema, save)},
         "resolve": resolve, "admit_finish": admit_finish, "projection": terminal_projection,
     }
 
 
 PROPOSE = ("save_diagnosis", {"kind": "ABSTAIN", "reason": "Missing independent confirmation."})
+
+
+async def test_save_grant_does_not_expose_or_authorize_finish(store):
+    options = terminal_setup(store)
+    options["roles"] = AgentRoleRegistry([role("origin", ("save_diagnosis",)), role("worker")])
+
+    async def respond(ctx, n, wire):
+        menu = {tool["function"]["name"] for tool in wire["tools"]}
+        assert {"request", "inform", "save_diagnosis", "wait"} <= menu
+        assert "finish_diagnosis" not in menu
+        if n == 1:
+            return [PROPOSE]
+        if n == 2:
+            proposal = ctx["projection"]["feedback"][-1]["result"]
+            return [("finish_diagnosis", {"results": [proposal]})]
+        return [WAIT]
+
+    await run(store, respond, **options)
+    _, _, log, _ = snapshot(store)
+    [attempt] = actions(log, "finish_diagnosis")
+    assert attempt["outcome"] == "REJECTED"
+    assert not any(e["kind"] == "finished" for e in log)
 
 
 async def test_t21_finish_commit_survives_crash_before_cleanup(store, monkeypatch):
