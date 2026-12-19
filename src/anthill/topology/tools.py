@@ -1,5 +1,6 @@
 """Apply independent edits to a copy of the current topology."""
 
+import logging
 from sqlite3 import DatabaseError
 from uuid import uuid4
 
@@ -8,7 +9,17 @@ from anthill.evidence.anchors import observation_citation
 from anthill.host.budget import BudgetResource, charge, reserve_tool
 from anthill.host.history import material_delivered
 from anthill.host.policy import require_current_basis
-from anthill.topology.pool import AddEdge, Query, RetractEdge, ReviseEdge, TargetUnavailable
+from anthill.topology.feature_enrichment import merge_features
+from anthill.topology.pool import (
+    AddEdge,
+    Query,
+    RetractEdge,
+    RetractNode,
+    ReviseEdge,
+    ReviseProperty,
+    TargetUnavailable,
+    UpsertNode,
+)
 from anthill.topology.proposals import (
     CorrectTopology,
     RecordTopology,
@@ -74,6 +85,14 @@ def apply_topology(original, action: RecordTopology | CorrectTopology, *, visibl
             continue
         op = item.operation
         path = item.path
+        if ((isinstance(op, UpsertNode) and "observed_features" in op.properties)
+                or (isinstance(op, (ReviseProperty, RetractNode))
+                    and op.property == "observed_features")):
+            error = {"path": path, "code": "READ_ONLY_PROPERTY",
+                     "guidance": "Omit observed_features. It comes from configuration reads."}
+            errors.append(error)
+            results.append({"ok": False, **error})
+            continue
         visible = visible_graph(graph)
         try:
             result = graph.apply(op, visible=visible)
@@ -181,6 +200,22 @@ def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology
             # Only publishing the graph copy is reversible, not archive I/O.
             with tx.savepoint():
                 tx.replace_topology(original, graph)
+            if isinstance(action, RecordTopology) and feedback["nodes_changed"]:
+                published = graph
+                for key, node in graph.nodes.items():
+                    if key in original.nodes and not original.nodes[key].retracted:
+                        continue
+                    if (key.upper() not in case.task.readable_devices
+                            or node.type.lower() == "interface"):
+                        continue
+                    try:
+                        graph = merge_features(tx, graph, key.upper())
+                    except Exception:
+                        logging.exception("Configuration initialization failed for %s", key)
+                if graph is not published:
+                    feedback["_topology_transition"][1] = topology_version(
+                        graph.model_dump(mode="json"),
+                    )
         return feedback
     except (DomainError, DatabaseError):
         raise

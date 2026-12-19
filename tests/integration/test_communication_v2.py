@@ -247,7 +247,8 @@ async def test_separate_requests_invalid_reports_and_inform(tmp_path, monkeypatc
             assert ctx["inbound"] == ["Q1"]
             prompt = next(m["content"] for m in submitted[-1]["messages"] if m["role"] == "system")
             assert "独立视角" in prompt and "遗漏" in prompt
-            assert "局部横向调查" in prompt
+            assert "局部横向调查" not in prompt and "无需主动盘点" in prompt
+            assert "必要时调查其他相关设备" in prompt
             assert "`inform`" in prompt and "通知 GDA" in prompt
             assert "无需先确定该异常为根因" in prompt
             _, reply = inconclusive("Q1", "Awaiting data.")

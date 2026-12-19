@@ -241,6 +241,12 @@ def require_current_basis(tx, case_id, actor, *, topology=True, topology_chain=F
     if not topology:
         return
     expected = basis.get("topology")
+    # Only this invocation's own confirmed windows may advance its topology basis.
+    if expected != current["topology"]:
+        for _, receipt in tx.actor_events(case_id, actor, kinds=("material_delivered",)):
+            if receipt["turn"] == turn and (change := receipt.get("feature_transition")):
+                if change[0] == expected:
+                    expected = change[1]
     if topology_chain:
         for action in tx.actions(case_id, turn):
             if action["name"] not in {"record_topology", "correct_topology"} or action["outcome"] != "EXECUTED":

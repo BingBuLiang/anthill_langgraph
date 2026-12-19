@@ -3,7 +3,9 @@
 from ipaddress import ip_address, ip_interface
 from urllib.parse import unquote
 
+from anthill.evidence.capture import is_configuration_source
 from anthill.evidence.sources import bounded_lookup
+from anthill.host.policy import authorized_stdout
 from anthill.topology.pool import Query, TopologyPool, content
 from anthill.topology.versions import entity_ref, topology_version
 
@@ -92,6 +94,18 @@ def source_lookup(tx, case, epochs, allow_text, reserve=None):
         return basis == "unresolved" if ref == "task:question" else bool(lookup(ref))
 
     def visible(graph):
-        return select_topology(graph, allowed)
+        selection = select_topology(graph, allowed)
+        # Observation IDs can describe detector hints only. They cannot establish a
+        # node, edge, ordinary property, Evidence grant or raw delivery receipt.
+        if allow_text:
+            for key, node in selection.nodes.items():
+                for value in graph.nodes[key].properties.get("observed_features", ()):
+                    if len(value.sources) != 1 or not value.sources[0].startswith("O"):
+                        continue
+                    source = tx.observation(case.case_id, value.sources[0])
+                    if (authorized_stdout(case, source) and is_configuration_source(source)
+                            and source.device.upper() == key.upper()):
+                        node.properties.setdefault("observed_features", []).append(value)
+        return selection
 
     return lookup, visible

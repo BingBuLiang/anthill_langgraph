@@ -88,6 +88,9 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
         assert "新观测推翻旧认识时及时修正" in instructions
     # A role may name its tools, but must not teach parameters or suggest hidden actions.
     mentioned = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", instructions))
+    if role_id == "diagnosis.general":
+        assert "observed_features" in mentioned and "逐项分析" in instructions
+        mentioned.remove("observed_features")  # Node property, not a tool.
     assert mentioned <= tags
     for key in ("native_tool_call_id", "request_id", "target_ref"):
         assert key not in instructions

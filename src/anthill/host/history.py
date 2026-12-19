@@ -1,10 +1,12 @@
 """Per-instance interaction facts backed by the existing turn, event and message journal."""
 
+import logging
 from hashlib import sha256
 from json import loads
 
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.anchors import window_ref
+from anthill.topology.feature_enrichment import confirmed_features
 from anthill.topology.versions import entity_ref, topology_version
 
 GENERAL = "diagnosis.general"
@@ -244,7 +246,15 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
                     if b["material_ref"] in raw and "partial_for" in b}
         origins = [entry for entry in context["projection"].get("source_revision", {}).get("origins", ())
                    if entry[2] in raw]
+        transition = None
+        if origins:
+            try:
+                with tx.savepoint():
+                    transition = confirmed_features(tx, case_id, actor, origins)
+            except Exception:
+                logging.exception("Configuration discovery failed for %s", turn)
         tx.record(case_id, kind="material_delivered", actor=actor, turn=turn, refs=list(materials),
+                  **({"feature_transition": transition} if transition else {}),
                   **({"origins": origins} if origins else {}),
                   **({"evidence_prefixes": prefixes} if prefixes else {}),
                   **({"resident_evidence": shared} if shared else {}),

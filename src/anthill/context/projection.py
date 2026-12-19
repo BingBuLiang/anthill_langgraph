@@ -508,6 +508,19 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             request = tx.message(case_id, active)
     if request or (role == GENERAL and owns_diagnostic_task(tx, case_id, actor)):
         entries = tx.ledger_entries(case_id, instance["task_id"])
+        if handoff and role == GENERAL:
+            # A concurrent property update can invalidate a HANDOFF pin before first input.
+            # Show only current authorized hints, without granting the replacement pin.
+            shown = {r["id"] for r in output["topology"]["nodes"]}
+            devices = {entry["device"] for entry in entries}
+            missing = {
+                key: [v.value for v in node.properties["observed_features"]]
+                for key, node in selection.nodes.items()
+                if key not in shown and key.upper() in devices
+                and "observed_features" in node.properties
+            }
+            if missing:
+                output["topology"]["observed_features"] = missing
         ledger = investigation_view(
             entries,
             delivered=delivered,
