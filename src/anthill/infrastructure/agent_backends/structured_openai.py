@@ -16,6 +16,7 @@ from anthill.context.capacity import MAX_INPUT_BYTES, check_wire_size, measure_r
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.exceptions import AgentBackendUnavailable, ModelCallFailed
+from anthill.host.inference import current_attempt
 from anthill.host.tools import native_actions
 from anthill.host.validation import compact_schema
 
@@ -231,6 +232,14 @@ class OpenAIStructuredModel:
         return cost, loads(dumps(expected, allow_nan=False)), settings, history, omitted, revision
 
     async def _call(self, definition, instructions, context, tools, bound, *, intake=False):
+        attempt = None if intake else current_attempt.get()
+        binding = {"actor": context.get("instance_handle"), "role": definition.definition_id}
+        if attempt is not None:
+            if attempt.authorized is not None:
+                raise _unsent("DUPLICATE_MODEL_ATTEMPT")
+            attempt.authorized = False
+            binding.update(turn=attempt.turn, attempt=attempt.number, reservation=attempt.reservation)
+            attempt.binding = binding
         try:
             from httpx import AsyncClient, Timeout
             from openai import APIError, AsyncOpenAI
@@ -250,10 +259,11 @@ class OpenAIStructuredModel:
         messages, model = expected["messages"], expected["model"]
         max_tokens, tool_choice = expected["max_tokens"], expected["tool_choice"]
         submitted = None
-        binding = {"actor": context.get("instance_handle"), "role": definition.definition_id}
 
         async def check_wire(request):
             nonlocal submitted
+            if submitted is not None:
+                raise ModelCallFailed("DUPLICATE_MODEL_DISPATCH")
             try:
                 actual = strict_json(request.content)
             except (ValueError, RecursionError, TypeError):
@@ -280,7 +290,6 @@ class OpenAIStructuredModel:
                     raise _unsent("STORAGE_ERROR") from None
                 except (ContractViolation, PermissionDenied):
                     raise _unsent("MODEL_WIRE_AUTHORITY_CHANGED") from None
-            submitted = wire_context
             binding["wire_sha256"] = sha256(request.content).hexdigest()
             manifest = {}
             if revision and "presentation" in revision:
@@ -306,6 +315,10 @@ class OpenAIStructuredModel:
                     len((message.get("content") or "").encode()) for message in actual["messages"]
                 ),
             })
+            # Synchronous launch boundary. No await between validation, audit and grant.
+            submitted = wire_context
+            if attempt is not None:
+                attempt.authorized = True
 
         try:
             # The enclosing Case bounds the full call; the transport also bounds connect.
@@ -321,19 +334,29 @@ class OpenAIStructuredModel:
                     model=model, messages=messages, tools=tools, max_tokens=max_tokens,
                     tool_choice=tool_choice, **settings,
                 )
+                tokens = response.usage.total_tokens if response.usage is not None else None
+                if attempt is not None:
+                    # Client teardown and malformed choices can still fail after known usage.
+                    attempt.tokens = tokens
+                if submitted is None:
+                    # A response without a grant is never proof of non-dispatch.
+                    if attempt is not None:
+                        attempt.authorized = None
+                    raise ModelCallFailed("INVALID_MODEL_OUTPUT")
         except APIError as error:
             # The SDK wraps request-hook failures as connection errors.
             if isinstance(error.__cause__, (ModelCallFailed, DatabaseError)):
                 raise error.__cause__ from None
             if submitted is not None and _context_rejected(error):
-                self._trace.append("provider_failure", {**binding, "reason_code": "LLM_INPUT_LIMIT"})
+                if attempt is None:
+                    self._trace.append("provider_failure", {**binding, "reason_code": "LLM_INPUT_LIMIT"})
                 raise ModelCallFailed("LLM_INPUT_LIMIT", stage="PROVIDER_REJECTED") from None
-            self._trace.append("provider_failure", binding)
+            if attempt is None:
+                self._trace.append("provider_failure", binding)
             raise RuntimeError("PROVIDER_ERROR") from None
-        if submitted is None or len(response.choices) != 1:
+        if len(response.choices) != 1:
             raise ModelCallFailed("INVALID_MODEL_OUTPUT")
         choice = response.choices[0]
-        tokens = response.usage.total_tokens if response.usage is not None else None
         audit = {**binding, "usage_tokens": tokens, "finish_reason": choice.finish_reason}
         if response.usage is not None:
             audit["prompt_tokens"] = response.usage.prompt_tokens
@@ -345,5 +368,8 @@ class OpenAIStructuredModel:
         ]
         if acknowledged:
             audit["acknowledged_feedback"] = acknowledged
-        self._trace.append("provider_response", audit)
+        if attempt is None:
+            self._trace.append("provider_response", audit)
+        else:
+            attempt.response = audit
         return choice, tokens, submitted

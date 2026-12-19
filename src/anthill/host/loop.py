@@ -2,12 +2,15 @@
 
 import asyncio
 import logging
+from collections.abc import Callable
+from dataclasses import dataclass
 from hashlib import sha256
 from json import dumps
 from sqlite3 import DatabaseError
 from time import time
 from uuid import uuid4
 
+from anthill.agents.models import AgentBlueprint
 from anthill.communication.tools import correctable_report
 from anthill.context.checkpoint import prepare
 from anthill.context.projection import load_context, model_input
@@ -34,6 +37,7 @@ from anthill.host.history import (
     replyable_requests,
     record_reply,
 )
+from anthill.host.inference import Attempt
 from anthill.host.instances import Agent
 from anthill.host.tools import (
     ACTIONS,
@@ -42,6 +46,7 @@ from anthill.host.tools import (
     native_actions,
     tool_arguments,
 )
+from anthill.infrastructure.diagnosis_trace import trace_event
 from anthill.network.tools import denied_cli_key, new_observation
 from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
 
@@ -289,7 +294,20 @@ def _quiescence(tx, case_id, owner, limits):
     tx.enqueue(case_id, owner, sequence)
 
 
-async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, project, tools, retry, measure):
+@dataclass
+class PreparedTurn:
+    actor: str
+    turn: str
+    definition: AgentBlueprint
+    context: dict
+    menu: list
+    limits: dict
+    initial: bool
+    handoff: dict | None
+    cost: Callable
+
+
+def _prepare_turn(store, case_id, actor, roles, authorize, resolve, project, tools, measure):
     turn = uuid4().hex
     with store.transaction() as tx:
         owner, limits = tx.execution(case_id)
@@ -413,64 +431,86 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             **({"bindings": bindings} if bindings else {}),
         )
 
-    message = tokens = finish = None
-    dispatched = True
-    reservation = turn
-    confirmed = materials = ()
-    error = None
+    return PreparedTurn(actor, turn, definition, context, menu, limits, initial, handoff, cost)
+
+
+async def _infer(prepared, attempt, invoke):
+    """Only the synchronous SDK launch hook may access shared state here."""
     try:
-        async with asyncio.timeout(limits["deadline"] - time()):
-            try:
-                visible = model_input(context)
-                reply = await invoke(definition, visible, menu, limits["token_bound"])
-            except ModelCallFailed as exc:
-                if exc.code != "LLM_INPUT_LIMIT" or exc.stage not in (
-                    "BEFORE_DISPATCH", "PROVIDER_REJECTED",
-                ):
-                    raise
-                if not measure or not project:
-                    raise
-                # Rejection may consume the first reservation even when no retry fits.
-                try:
-                    with store.transaction() as tx:
-                        if exc.stage == "PROVIDER_REJECTED":
-                            retry_key = f"{turn}:capacity"
-                            ledger = tx.budget(case_id)[1]
-                            context["remaining_budget"] = {
-                                key: ledger.remaining(key) for key in sorted(ledger.limits)
-                            }
-                        # A rejected candidate has no checkpoint or receipts. Commit its
-                        # diagnostic before propagating the original provider rejection.
-                        blocked = False
-                        try:
-                            context = prepare(
-                                tx, case_id, actor, context, project, cost, rejected=True,
-                            )
-                        except ModelCallFailed:
-                            blocked = True
-                        if not blocked and exc.stage == "PROVIDER_REJECTED":
-                            remaining = reserve(
-                                tx, case_id, retry_key, limits["token_bound"], handoff=bool(handoff),
-                                delivery_cost=context["projection"]["source_revision"].get("delivery_cost"),
-                            )
-                            if remaining != context["remaining_budget"]:
-                                raise ContractViolation("MODEL_INPUT_BUDGET_CHANGED")
-                            settle(tx, case_id, turn, None)
-                            tx.record(case_id, kind="retry", actor=actor, turn=turn,
-                                      reason_code="LLM_INPUT_LIMIT", reservation=retry_key)
-                except (ModelCallFailed, ContractViolation, PermissionDenied):
-                    raise exc from None
-                if blocked:
-                    raise exc from None
-                if exc.stage == "PROVIDER_REJECTED":
-                    reservation = retry_key
-                visible = model_input(context)
-                reply = await invoke(definition, visible, menu, limits["token_bound"])
-            message, finish, tokens, confirmed, materials = reply
-        # Bind only the confirmed list from the final attempt, never the pre-fold selection.
-        if materials:
-            shown = visible["projection"].get("material_refs", ())
-            materials = context["projection"]["material_refs"] if materials == tuple(shown) or materials == shown else None
+        with attempt.activate():
+            async with asyncio.timeout(prepared.limits["deadline"] - time()):
+                visible = model_input(prepared.context)
+                reply = await invoke(prepared.definition, visible, prepared.menu,
+                                     prepared.limits["token_bound"])
+                message, finish, attempt.tokens, confirmed, materials = reply
+            # Bind only the confirmed list from the final attempt.
+            if materials:
+                shown = visible["projection"].get("material_refs", ())
+                materials = (prepared.context["projection"]["material_refs"]
+                             if materials == tuple(shown) or materials == shown else None)
+            attempt.reply = message, finish, confirmed, materials
+    except (asyncio.CancelledError, Exception) as exc:
+        attempt.error = exc
+    return attempt
+
+
+def _audit(tx, case_id, attempt, error):
+    if attempt.binding is None:
+        return
+    if attempt.response is not None:
+        event = trace_event("provider_response", attempt.response)
+    else:
+        stage = (getattr(attempt.error, "stage", "MODEL_DISPATCH")
+                 if attempt.authorized is not False else "BEFORE_DISPATCH")
+        event = trace_event("provider_failure", {
+            **attempt.binding, "stage": stage, "reason_code": error, "usage_tokens": attempt.tokens,
+        })
+    tx.record(case_id, **event)
+
+
+def _prepare_retry(store, case_id, prepared, first, project):
+    """Only a provider rejection consumes a second reservation."""
+    turn, actor = prepared.turn, prepared.actor
+    rejected = first.error.stage == "PROVIDER_REJECTED"
+    key = f"{turn}:capacity" if rejected else turn
+    second = Attempt(turn, 2, key)
+    context = prepared.context
+    with store.transaction() as tx, second.activate():
+        if rejected:
+            ledger = tx.budget(case_id)[1]
+            context = {**context, "remaining_budget": {
+                k: ledger.remaining(k) for k in sorted(ledger.limits)
+            }}
+        try:
+            context = prepare(tx, case_id, actor, context, project, prepared.cost, rejected=True)
+        except ModelCallFailed:
+            # Retain the blocked candidate diagnostic, without a receipt or a new attempt.
+            return None
+        if rejected:
+            remaining = reserve(
+                tx, case_id, key, prepared.limits["token_bound"], handoff=bool(prepared.handoff),
+                delivery_cost=context["projection"]["source_revision"].get("delivery_cost"),
+            )
+            if remaining != context["remaining_budget"]:
+                raise ContractViolation("MODEL_INPUT_BUDGET_CHANGED")
+            settle(tx, case_id, turn, None)
+            tx.record(case_id, kind="retry", actor=actor, turn=turn,
+                      reason_code="LLM_INPUT_LIMIT", reservation=key, attempt=2)
+    prepared.context = context
+    return second
+
+
+def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
+    actor, turn, limits = prepared.actor, prepared.turn, prepared.limits
+    context, handoff = prepared.context, prepared.handoff
+    tokens = outcome.tokens
+    message = finish = error = None
+    confirmed = materials = ()
+    dispatched = outcome.authorized is not False
+    try:
+        if outcome.error:
+            raise outcome.error
+        message, finish, confirmed, materials = outcome.reply
         calls = native_actions(message, finish)
         message = {**message, "tool_calls": calls}
     except asyncio.CancelledError:
@@ -480,9 +520,10 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
     except BudgetExceeded:
         error = "BUDGET_EXHAUSTED"
     except ModelCallFailed as exc:
-        dispatched = exc.stage != "BEFORE_DISPATCH"
-        error = (exc.code if not dispatched or exc.stage == "PROVIDER_REJECTED" or exc.code == "LLM_CASE_DEADLINE"
-                 else "INVALID_MODEL_OUTPUT")
+        if outcome.authorized is None:
+            dispatched = exc.stage != "BEFORE_DISPATCH"
+        error = (exc.code if exc.stage in ("BEFORE_DISPATCH", "PROVIDER_REJECTED")
+                 or exc.code == "LLM_CASE_DEADLINE" else "INVALID_MODEL_OUTPUT")
     except DatabaseError:
         error = "STORAGE_ERROR"
     except Exception:
@@ -490,16 +531,21 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
 
     with store.transaction() as tx:
         owner, _ = tx.execution(case_id)
+        if not audited:
+            _audit(tx, case_id, outcome, error)
         if tokens is not None and (
             type(tokens) is not int or not 0 <= tokens <= limits["token_bound"]
         ):
             tx.record(case_id, kind="invalid_usage", turn=turn, reported=tokens)
             tokens = None
             terminate(tx, case_id, owner, "COST_BOUND_EXCEEDED")
-        voluntary = initial and not error and not handoff and _voluntary_handoff(calls)
-        settle(tx, case_id, reservation, tokens, dispatched=dispatched,
+        voluntary = prepared.initial and not error and not handoff and _voluntary_handoff(calls)
+        settle(tx, case_id, outcome.reservation, tokens, dispatched=dispatched,
                handoff=bool(handoff) or voluntary,
                delivery_cost=context["projection"].get("source_revision", {}).get("delivery_cost"))
+
+    with store.transaction() as tx:
+        owner, _ = tx.execution(case_id)
         instances = tx.instances(case_id)
         if instances[owner]["status"] == "DONE" or instances[actor]["status"] == "DONE":
             tx.record(case_id, kind="late_return", turn=turn, actor=actor)
@@ -557,6 +603,37 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
     return None if error else turn
 
 
+async def _invoke(
+    store, case_id, actor, roles, invoke, authorize, resolve, project, tools, retry, measure,
+):
+    """Serial Host orchestration for one fresh turn, including at most one capacity retry."""
+    prepared = _prepare_turn(store, case_id, actor, roles, authorize, resolve, project, tools, measure)
+    if not prepared:
+        return
+    first = await _infer(prepared, Attempt(prepared.turn, 1, prepared.turn), invoke)
+    exc = first.error
+    if not (measure and project and isinstance(exc, ModelCallFailed)
+            and exc.code == "LLM_INPUT_LIMIT" and first.tokens is None
+            and (exc.stage == "PROVIDER_REJECTED"
+                 or exc.stage == "BEFORE_DISPATCH" and first.authorized is not True)):
+        return _commit_model(store, case_id, prepared, first, retry)
+
+    # No known usage on capacity rejection. Keep failure ahead of checkpoint events.
+    with store.transaction() as tx:
+        _audit(tx, case_id, first, exc.code)
+    try:
+        second = _prepare_retry(store, case_id, prepared, first, project)
+    except (ContractViolation, PermissionDenied):
+        second = None
+    except BudgetExceeded as error:
+        first.error = error
+        second = None
+    if not second:
+        return _commit_model(store, case_id, prepared, first, retry, audited=True)
+    outcome = await _infer(prepared, second, invoke)
+    return _commit_model(store, case_id, prepared, outcome, retry)
+
+
 async def _turn(
     store, case_id, actor, row, roles, invoke, authorize, resolve, project, tools, retry,
     validate_report, admit_finish, select_tools=None, measure=None,
@@ -575,6 +652,12 @@ async def _turn(
     )
     if not turn:
         return
+    await _commit_actions(store, case_id, actor, row, turn, roles, authorize, resolve, available,
+                          validate_report, admit_finish)
+
+
+async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, resolve, available,
+                          validate_report, admit_finish):
     with store.transaction(write=False) as tx:
         _, message, _ = tx.turn(case_id, turn)
         _, limits = tx.execution(case_id)
@@ -666,10 +749,16 @@ def _recover(tx, case_id, roles, recover_context):
         if not turn:
             continue
         _, reply, _ = tx.turn(case_id, turn)
+        pending = tx.budget(case_id)[1].reservations
+        keys = {turn, f"{turn}:capacity"}.intersection(pending)
+        if keys:
+            uncertain = {event["turn"] for event in tx.diagnosis_events(case_id)
+                         if event["kind"] == "usage_uncertain"}
+            for key in sorted(keys - uncertain):
+                settle(tx, case_id, key, None)
         if row["status"] == "DONE":
             tx.end_turn(case_id, turn)
         elif reply is None:
-            settle(tx, case_id, turn, None)
             tx.end_turn(case_id, turn)
             terminate(tx, case_id, actor, "PROVIDER_INTERRUPTED")
         elif tx.external_started(case_id, turn, len(tx.actions(case_id, turn))):

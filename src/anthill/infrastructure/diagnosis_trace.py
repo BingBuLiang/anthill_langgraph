@@ -56,6 +56,10 @@ def runtime_source_identity() -> dict[str, JsonValue]:
     }
 
 
+def trace_event(kind, payload):
+    return {"kind": kind, "recorded_at": datetime.now(UTC).isoformat(), "payload": payload}
+
+
 class DiagnosisTrace:
     """Provider and initialization audit; SQLite assigns committed case sequence numbers."""
 
@@ -68,7 +72,7 @@ class DiagnosisTrace:
         self.append(kind, model.model_dump(mode="json"))
 
     def append(self, kind: str, payload: dict[str, JsonValue]) -> None:
-        event = {"kind": kind, "recorded_at": datetime.now(UTC).isoformat(), "payload": payload}
+        event = trace_event(kind, payload)
         if self.store is None:
             self.events.append(event)
         else:

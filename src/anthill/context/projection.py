@@ -31,6 +31,7 @@ from anthill.host.history import (
     source_only_refs,
     source_revision,
 )
+from anthill.host.inference import current_attempt
 from anthill.host.instances import Workspace
 from anthill.host.policy import owns_diagnostic_task
 from anthill.reasoning.graph import load_task_graph, resolve_target, statement_at
@@ -187,9 +188,13 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
     bodies, ranges, captures = [], {}, {}
     budget = tx.budget(case_id)[1]
     turn = tx.instances(case_id)[actor]["turn"]
+    attempt = current_attempt.get()
+    reservation = attempt.reservation if attempt and attempt.turn == turn else turn
+
+    held = budget.reservations.get(reservation, {})
 
     def available(resource):
-        return budget.available(resource) + budget.reservations.get(turn, {}).get(resource, 0)
+        return budget.available(resource) + held.get(resource, 0)
 
     confirmed_prefixes = {
         pin for _, receipt in tx.actor_events(case_id, actor, kinds=("material_delivered",))

@@ -26,6 +26,7 @@ from anthill.evidence.tools import (
     search_evidence,
 )
 from anthill.host import policy
+from anthill.host.inference import current_attempt
 from anthill.host.report_authority import admit_report
 from anthill.host.results import propose_result
 from anthill.host.tools import register_tool as _tool
@@ -174,6 +175,10 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
     with store.transaction(write=False) as tx:
         owner, limits = tx.execution(case_id)
         rows = tx.instances(case_id)
+        attempt = current_attempt.get()
+        if attempt and (rows.get(actor, {}).get("turn") != attempt.turn
+                        or attempt.reservation not in tx.budget(case_id)[1].reservations):
+            raise PermissionDenied("MODEL_INPUT_INACTIVE")
         if (actor not in rows or rows[actor]["status"] != "RUNNING" or rows[owner]["status"] == "DONE"
                 or context["capability"] != rows[actor]["capability"]
                 or time() >= limits["deadline"]
