@@ -29,20 +29,25 @@ def normalize(tx, case_id, trace, sdk_root):
     instances = tx.instances(case_id)
     rounds = Counter()
     calls, messages = {}, {}
-    current = None
+    actor_turns = {}
     requests = 0
-    request = None
+    sdk_indices = {}
     for step, raw in enumerate(trace, 1):
         kind = raw["kind"]
         p = raw.get("payload", raw)
         actor = raw.get("actor") or p.get("actor")
+        turn = raw.get("turn") or p.get("turn")
         if kind == "cognition_committed":
             actor = p["producer"]["instance_handle"]
+            turn = p["invocation"]
         if kind == "invoked":
-            current = raw["turn"]
+            actor_turns[actor] = turn
             rounds[actor] += 1
-            calls[current] = (len(calls) + 1, rounds[actor], actor)
-        turn = raw.get("turn", current)
+            calls[turn] = (len(calls) + 1, rounds[actor], actor)
+        # Tool side effects can omit the turn. Terminal cleanup is not a tool call.
+        if not turn and kind in ("sent", "closed", "result_proposed"):
+            if raw.get("reason_code") != "CASE_TERMINAL":
+                turn = actor_turns.get(actor)
         index, number, owner = calls.get(turn, (None, 0, None))
         actor = actor or owner
         role = instances.get(actor, {}).get("capability")
@@ -63,10 +68,12 @@ def normalize(tx, case_id, trace, sdk_root):
             requests += 1
             req = sdk(sdk_root, requests, "request") if sdk_root else None
             attach_request(e, req, p.get("wire_sha256"))
-            request = e
-        if kind == "provider_response" and request and request["call"] == index:
-            if sdk_root and request.get("audit", {}).get("body_sha256") == p.get("wire_sha256"):
-                sample = sdk(sdk_root, requests, "response") or {}
+            if "audit" in e:
+                sdk_indices[turn, p.get("attempt"), p["wire_sha256"]] = requests
+        if kind == "provider_response":
+            sequence = sdk_indices.get((turn, p.get("attempt"), p.get("wire_sha256")))
+            if sequence is not None:
+                sample = sdk(sdk_root, sequence, "response") or {}
                 usage = (sample.get("body") or {}).get("usage") or {}
                 if (
                     usage
