@@ -186,8 +186,9 @@ def action_tools(capability=None):
         schema = model.model_json_schema()
         if name == "request" and capability == VERIFIER:
             schema["description"] = (
-                "Request physical topology exploration from Scoping. "
-                "Provide targets or instruction. The reply closes the request."
+                "Request physical topology exploration from Scoping when gaps or uncertainty "
+                "affect your investigation. "
+                "Provide targets or instruction. Returns an open request ID and delivery status."
             )
             fields = schema["properties"]
             fields["receiver"]["description"] = "Only diagnosis.scoping is available."

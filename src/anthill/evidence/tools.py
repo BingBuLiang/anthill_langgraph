@@ -195,7 +195,8 @@ def search_evidence(tx, case_id, actor, args: SearchEvidence, *, material):
 
 
 class InspectEvidenceAction(StrictModel):
-    """Restore authorized E text when the index shows referenceable=false.
+    """Restore original text for an authorized Evidence ID even if already referenceable.
+    If visible, the result may point to the observation instead. Check citation status.
     Index entries alone do not grant citation. HISTORICAL_ONLY cannot be cited as current."""
 
     ref: Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")] = Field(description="Evidence ID, e.g. E7.")

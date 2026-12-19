@@ -12,7 +12,9 @@ Verdict = Literal["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
 
 
 class Request(StrictModel):
-    """Open a request for a reply from Scoping or independent verification by HVA.
+    """Request physical topology exploration from Scoping or independent investigation
+    of one hypothesis version by HVA, even without direct evidence or with competing
+    explanations. HVA examines support, counterevidence and unresolved causal conditions.
     Returns an open ID and delivery status. Equivalent open requests are reused.
     For reassessment, identify the disputed relation and leave independent judgment open."""
 
@@ -30,7 +32,6 @@ class Request(StrictModel):
             "For HVA, provide exactly one current, delivered hypothesis "
             "reference authorized for sharing. Use the versioned reference "
             "returned by record_hypotheses or revise_hypothesis. "
-            "The hypothesis may still be uncertain or partially supported. "
             "Do not construct a reference from a mechanism description. "
             "Omit for Scoping."
         ),
@@ -39,10 +40,8 @@ class Request(StrictModel):
     references: list[Text] = Field(
         default_factory=list,
         description=(
-            "Optional delivered Evidence IDs relevant to the investigation. "
-            "Share useful observations, including conflicting evidence "
-            "when relevant. The recipient can independently obtain "
-            "additional evidence."
+            "Share relevant delivered Evidence IDs, including conflicting findings "
+            "when available. The recipient can independently obtain more evidence."
         ),
     )
 
@@ -76,19 +75,21 @@ VERIFICATION_FIELDS = ("coverage", "verdict", "reason")
 
 
 class Report(StrictModel):
-    """Reply to a delivered open request. Acceptance closes that request and returns
-    a message ID. Rejection leaves an open request unresolved. For HVA, assess
-    the requested version independently. Use inform for separate findings."""
+    """Reply to a delivered open request with findings. HVA assesses the requested
+    hypothesis version independently. Preserve unresolved conditions without forcing
+    a definitive judgment. Acceptance closes the request and returns a message ID.
+    Rejection leaves an open request unresolved. Use inform for separate findings."""
 
     request_id: Text = Field(description="ID of an open REQUEST delivered to you for reply.")
     references: list[Text] = Field(
         default_factory=list,
-        description="At either coverage, HVA cites distinct, delivered, current grounded Claims. "
+        description="At either coverage, HVA cites distinct, delivered, current grounded Claim versions. "
         "At least one is required unless the verdict is UNDETERMINED. " + SCOPING_REPORT_REFERENCES,
     )
     coverage: Coverage | None = Field(
         None,
-        description="Required for HVA. Omit for Scoping. Scope of assessment, not confidence. "
+        description="Required for HVA. Omit for Scoping. Scope concerns the requested mechanism, "
+        "independent of confidence or device coverage. "
         "FULL_MECHANISM means the entire requested mechanism was assessed. PARTIAL means "
         "only some premises or causal links were assessed.",
     )
@@ -101,23 +102,26 @@ class Report(StrictModel):
     )
     reason: Text | None = Field(
         None,
-        description="Required for HVA. Explain the judgment, counterevidence, material limitations "
-        "and unresolved causal conditions. Required for Scoping "
+        description="Required for HVA. Explain findings and grounds, including support, counterevidence, "
+        "material limitations and unresolved causal conditions. Required for Scoping "
         "when no topology references are supplied.",
     )
 
 
 class Inform(StrictModel):
-    """Queue a notification with note or references. A message ID confirms enqueueing,
-    not delivery. This neither opens nor closes a request. Use report to reply."""
+    """Share task-relevant discoveries, anomalies or counterevidence, even outside your
+    assignment. Provide a note or references. A message ID confirms enqueueing, not delivery.
+    This neither opens nor closes a request. A report is the formal reply to a request."""
 
     receiver: Text = Field(
         description="Another role (GDA, Scoping or an unambiguous assigned HVA)."
     )
     references: list[Text] = Field(
-        default_factory=list, description="Knowledge references to share."
+        default_factory=list,
+        description="Current delivered Evidence IDs, topology IDs, Claim versions or Hypothesis "
+        "versions authorized for the recipient.",
     )
-    note: Text | None = Field(None, description="Optional notification.")
+    note: Text | None = Field(None, description="Describe the finding and why it matters to the recipient.")
 
 
 class Handoff(StrictModel):

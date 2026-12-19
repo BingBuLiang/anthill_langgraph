@@ -11,7 +11,7 @@ from pydantic_core import PydanticCustomError
 from anthill.contracts.base import StrictModel
 from anthill.reasoning.records import Ref, RelationKind, Text
 
-_BASIS = "Delivered evidence, spans or grounded claims. Topology is neutral only."
+_BASIS = "Current, delivered Evidence IDs (E1), Claim versions or topology node/edge IDs."
 _DEVICES = "Allowed fault devices only. Describe interfaces in the mechanism."
 _HYPOTHESIS_REF = (
     "Use a current delivered hypothesis reference returned by record_hypotheses or "
@@ -37,7 +37,10 @@ class Direction(StrictModel):
 
 class ClaimProposal(StrictModel):
     statement: Text = Field(description="One finding grounded in cited material.")
-    sources: tuple[Ref, ...] = Field(default=(), max_length=12, description=_BASIS)
+    sources: tuple[Ref, ...] = Field(
+        default=(), max_length=12,
+        description=_BASIS + " Use local:name for claims named in this batch.",
+    )
     supports: tuple[Direction, ...] = Field(
         default=(), max_length=_MAX_RELATIONS,
         description="Targets supported by this claim and why.",
@@ -64,7 +67,9 @@ class ClaimProposal(StrictModel):
 
 
 class RelationProposal(StrictModel):
-    source: Ref = Field(description=_BASIS + " For a claim named x in this batch use local:x.")
+    source: Ref = Field(
+        description=_BASIS + " Topology only for GROUNDS. Use local:x for a claim named x in this batch."
+    )
     target: Ref = Field(description=_TARGET)
     relation: RelationKind = Field(description="How the source bears on the target.")
     reason: Text | None = Field(default=None, description="Required for SUPPORTS and REFUTES.")
@@ -112,19 +117,25 @@ class RecordClaims(StrictModel):
 
 
 class HypothesisProposal(StrictModel):
-    mechanism: Text = Field(description="How the candidate fault could produce the symptoms.")
+    mechanism: Text = Field(
+        description="How the fault could cause the symptoms. The exact faulty configuration may still be unknown."
+    )
     rationale: Text | None = Field(
         None, description="Why this mechanism is plausible and what remains uncertain.",
     )
     fault_targets: FaultTargets = Field(default=(), description=_DEVICES)
-    sources: tuple[Ref, ...] = Field(default=(), max_length=8, description=_BASIS)
+    sources: tuple[Ref, ...] = Field(
+        default=(), max_length=8,
+        description=_BASIS + " Cite authorized sources if available. Omit if none yet.",
+    )
 
 
 class RecordHypotheses(StrictModel):
-    """Record plausible, testable fault mechanisms for further investigation. A hypothesis
-    is a working explanation, not a final diagnosis, and may contain unresolved conditions.
-    Use the returned references for subsequent investigation, revision, and independent
-    verification. Sources may be incomplete. A rejected batch saves nothing."""
+    """Record plausible, testable fault mechanisms for investigation. A hypothesis is a
+    working explanation, not a final diagnosis. Symptoms, domain knowledge or existing
+    findings can motivate it before direct supporting evidence is available.
+    Use returned references for investigation, revision and independent verification.
+    A rejected batch saves nothing."""
 
     hypotheses: tuple[HypothesisProposal, ...] = Field(
         min_length=1, max_length=8,
@@ -139,21 +150,26 @@ _EditTargets = Annotated[
 
 
 class ReviseHypothesis(StrictModel):
-    """Revise when new findings change the mechanism, scope or grounds. Omit
-    unchanged fields. Use the returned version. Reports apply only to their
-    exact version. Success identifies the current version and applicable reports."""
+    """Revise when new findings change the mechanism, scope or grounds. Only changes
+    to the mechanism or device set create a new version. Supply at least one edit.
+    Omit unchanged fields instead of using null. Use the returned version and
+    applicable reports. Reports apply only to their exact version."""
 
     ref: Ref = Field(pattern=r"^hyp:", description=_HYPOTHESIS_REF)
     mechanism: _EditText = Field(
-        None, description="How the candidate fault could produce the symptoms.",
+        None, description="Revised explanation of how the fault causes the symptoms. Omit to preserve.",
     )
     rationale: _EditText = Field(
-        None, description="Why this mechanism is plausible and what remains uncertain.",
+        None, description="Plausibility and uncertainties. Omission preserves this only within the same version.",
     )
     fault_targets: _EditTargets = Field(
         default=None, description=_DEVICES + " Omit to preserve, [] to clear."
     )
-    sources: tuple[Ref, ...] = Field(default=(), max_length=8, description=_BASIS)
+    sources: tuple[Ref, ...] = Field(
+        default=(), max_length=8,
+        description=_BASIS + " Add grounds to the resulting version. Omission or [] adds nothing. "
+        "Existing links stay with their original versions.",
+    )
 
     @field_validator("mechanism", "rationale", "fault_targets")
     @classmethod
