@@ -68,7 +68,7 @@ class RelationReplacement(StrictModel):
 
 
 _SOURCES = (
-    "Cite delivered evidence or spans. An observation ID is valid only when it resolves to "
+    "Cite delivered Evidence IDs (E1). An observation ID is valid only when it resolves to "
     "one current delivered source. For task:question use basis unresolved and explain the gap in note."
 )
 
@@ -80,7 +80,7 @@ class RecordTopology(StrictModel):
     a complete topology. Distinguish observed facts from inferred relationships. Existing
     objects and matching relationships are merged automatically. UPDATED or UNCHANGED
     accepts the batch. PARTIAL keeps valid items, so retry only failed items. FAILED
-    accepts none."""
+    accepts none. Check changes by path for IDs and outcomes."""
 
     sources: list[Text] = Field(
         min_length=1,
@@ -110,8 +110,9 @@ class RecordTopology(StrictModel):
 
 
 class CorrectTopology(StrictModel):
-    """Replace or retract recorded topology. PARTIAL keeps valid edits. Retry only failed
-    items. FAILED accepts none."""
+    """Correct existing topology instead of merging discoveries. Replace named node
+    properties or the full edge property map, or retract items. Check changes by path.
+    PARTIAL keeps valid edits. Retry only failed items. FAILED accepts none."""
 
     sources: list[Text] = Field(
         default_factory=list, description="Required for replacements. " + _SOURCES,

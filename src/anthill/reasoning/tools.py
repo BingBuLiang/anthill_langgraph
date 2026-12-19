@@ -74,7 +74,10 @@ def cognition_rejection(feedback):
         errors.append({"field": field, "code": code, "guidance": guidance, **{
             key: issue[key] for key in ("allowed_fault_targets", "current_ref", "reference", "referenceable") if key in issue
         }})
-    feedback["result"] = {"status": "REJECTED", "committed": False, "errors": errors}
+    feedback["result"] = {
+        "status": "REJECTED", "committed": False, "errors": errors,
+        "message": "No changes from this call were recorded.",
+    }
 
 
 def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):

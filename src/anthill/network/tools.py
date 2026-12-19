@@ -38,8 +38,8 @@ _READ_PURPOSE = "What this read should clarify and why it matters."
 
 
 class ListCommands(StrictModel):
-    """List authorized commands for one device in the available catalog. This does not
-    execute a command."""
+    """Discover exact authorized static replay commands for one readable device.
+    No command is run. A catalog entry does not guarantee usable output."""
 
     device: _Device
 
@@ -112,15 +112,15 @@ STATIC_CLI_DESCRIPTION = (
     "Repeating a command on that device returns the same captured state and never advances "
     "the window, even if purpose changes. next_byte means the capture extends beyond it even when "
     "truncated is false. For unseen text, call read_observation with only the observation ID. "
-    "Failed or incomplete output "
+    "Failed, empty or incomplete output "
     "cannot establish absence. Use record_evidence to save relevant lines by observation ID."
 )
 
 
 class AttributedRead(CliReadProposal):
-    """Read the first window of authorized CLI output. To continue beyond this window
-    when next_byte is present, call read_observation with only the observation ID.
-    Repeating read_cli does not advance the window. Failed or incomplete output cannot establish absence."""
+    """Read or reuse the first window of authorized CLI output. Check status, cli_status
+    and raw_delivery. For next_byte use read_observation with only the observation ID.
+    Repeating read_cli does not advance. Failed, empty or incomplete output cannot prove absence."""
 
     hypothesis_refs: _HypothesisRefs = ()
 

@@ -238,3 +238,29 @@ async def test_public_communication_repairs(tmp_path, monkeypatch):
     assert "retry" not in str(rows[7])
     with store.transaction(write=False) as tx:
         assert all(row["capability"] != VERIFIER for row in tx.instances(CASE).values())
+
+
+@pytest.mark.parametrize("exception", [TimeoutError, ValueError])
+async def test_adapter_failure_is_not_evidence(tmp_path, monkeypatch, exception, caplog):
+    env = ReadEnvironment()
+    store = SQLiteDomainStore(tmp_path / "adapter.db")
+    wires = []
+
+    async def broken(request):
+        raise exception("private adapter failure")
+
+    monkeypatch.setattr(env.backend, "read", broken)
+    await diagnose(
+        store, monkeypatch, lambda ctx: [READ] if len(wires) == 1 else [WAIT],
+        environment=env, submitted=wires,
+    )
+    [row] = [json.loads(m["content"]) for m in wires[1]["messages"] if m["role"] == "tool"]
+    assert row["outcome"] == "EXECUTED"
+    assert row["result"]["status"] == ("TIMED_OUT" if exception is TimeoutError else "FAILED")
+    assert "Absence is unproven" in row["result"]["guidance"]
+    assert "private adapter" not in str(row)
+    if exception is ValueError:
+        assert "private adapter failure" in caplog.text
+    with store.transaction(write=False) as tx:
+        assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1
+        assert not tx.spans(CASE)

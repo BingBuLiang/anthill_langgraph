@@ -80,6 +80,7 @@ async def test_batch_selection_replaces_only_prior_windows(tmp_path, monkeypatch
             assert other not in shown and "private-middle" in shown
             assert shown.count("keep-first") == 1
             assert view["feedback"][0]["result"]["evidence_refs"] == []
+            assert "No new evidence" in view["feedback"][0]["result"]["message"]
             return [select([3, 3]), ("record_claims", {"claims": [
                 {"statement": "First sample.", "sources": ["E1"]}]})]
         if n == 6:

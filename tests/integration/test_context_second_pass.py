@@ -283,6 +283,8 @@ async def test_historical_body_recall_and_eviction_do_not_grant_current_evidence
         tx.record(row.case_id, kind="runtime_epochs", config_epoch="new", state_epoch="state")
     previous = await call("inspect_evidence", ref="E1")
     assert previous["result"]["status"] == "HISTORICAL_ONLY"
+    assert results(context())[-1]["result"]["current_citation"] is False
+    assert "E1" not in context()["projection"]["material_refs"]
     await call("recall_context", ref=previous["turn"])
     view = context()
     result = results(view)[-1]["result"]["interactions"][-1]["result"]

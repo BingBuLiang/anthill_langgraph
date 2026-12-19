@@ -14,7 +14,7 @@ from anthill.host.policy import handoff_pins, message_pins
 
 
 class Cancel(StrictModel):
-    """Withdraw one open outbound request."""
+    """Withdraw one open outbound request. Success closes it and returns its ID."""
 
     request_id: ProposalText = Field(description="Your open outbound request ID.")
     reason: ProposalText | None = Field(None, description="Optional withdrawal reason.")

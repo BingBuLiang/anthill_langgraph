@@ -24,7 +24,7 @@ FaultTargets = Annotated[tuple[Ref, ...], Field(max_length=10)]
 
 class RetractRelation(StrictModel):
     """Retract your own incorrect relation. Preserve valid counterevidence even if it
-    blocks diagnosis. Both endpoints, evidence and the historical record remain."""
+    blocks diagnosis. Returns inactive status. Both endpoints and evidence remain."""
 
     relation_ref: Ref = Field(pattern=r"^rel:[1-9][0-9]*$", description="Delivered relation ID.")
     reason: Text = Field(description="Explain the error in this relation.")
@@ -46,7 +46,7 @@ class ClaimProposal(StrictModel):
         default=(), max_length=_MAX_RELATIONS,
         description="Targets contradicted by this claim and why.",
     )
-    revise: Ref | None = Field(default=None, pattern=r"^claim:", description="Claim to edit.")
+    revise: Ref | None = Field(default=None, pattern=r"^claim:", description="Your current delivered claim version to edit.")
     name: str | None = Field(
         default=None, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,57}$",
         description="Optional name for local:name references within this batch. Omit on edits.",
@@ -81,11 +81,10 @@ class RelationProposal(StrictModel):
 
 
 class RecordClaims(StrictModel):
-    """Record evidence-grounded claims independently before the complete fault
-    mechanism is known. SUPPORTS gives grounds for the specified proposition.
-    REFUTES gives grounds against it. Ruling out a competing explanation does
-    not refute the hypothesis under investigation. Links are optional.
-    Correct rejected items before resubmitting the batch."""
+    """Record or revise grounded claims before the complete fault mechanism is known.
+    Use inline supports/refutes or explicit relations. SUPPORTS backs the target.
+    REFUTES contradicts it. Ruling out a competitor does not refute the target.
+    Success returns claim versions and link count. A rejected batch saves nothing."""
 
     claims: tuple[ClaimProposal, ...] = Field(
         default=(), max_length=8,
@@ -125,7 +124,7 @@ class RecordHypotheses(StrictModel):
     """Record plausible, testable fault mechanisms for further investigation. A hypothesis
     is a working explanation, not a final diagnosis, and may contain unresolved conditions.
     Use the returned references for subsequent investigation, revision, and independent
-    verification. A rejected batch saves nothing."""
+    verification. Sources may be incomplete. A rejected batch saves nothing."""
 
     hypotheses: tuple[HypothesisProposal, ...] = Field(
         min_length=1, max_length=8,
@@ -142,7 +141,7 @@ _EditTargets = Annotated[
 class ReviseHypothesis(StrictModel):
     """Revise when new findings change the mechanism, scope or grounds. Omit
     unchanged fields. Use the returned version. Reports apply only to their
-    exact version. Do not revise merely to bypass an objection."""
+    exact version. Success identifies the current version and applicable reports."""
 
     ref: Ref = Field(pattern=r"^hyp:", description=_HYPOTHESIS_REF)
     mechanism: _EditText = Field(

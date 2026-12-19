@@ -173,7 +173,8 @@ def native_actions(message: dict, finish_reason: str) -> list[dict]:
 
 
 class Wait(StrictModel):
-    """Suspend this session until new input arrives. Open requests remain active."""
+    """Request suspension after this batch until new input arrives. Open requests stay
+    active. Pending input or a correctable report rejection can keep you runnable."""
 
 
 ACTIONS = {**MESSAGE_TOOLS, "wait": Wait, "finish_diagnosis": Finish}

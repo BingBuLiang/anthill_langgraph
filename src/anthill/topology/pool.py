@@ -127,8 +127,9 @@ class Changes(StrictModel):
 
 
 class Query(StrictModel):
-    """Query recorded nodes and relationships. Check truncated before interpreting results. No
-    match does not establish absence."""
+    """Find visible nodes and edges by exact ID, relation or IP property.
+    Check truncated. Extra endpoints may have only ID and type.
+    No match does not establish absence."""
 
     node: Text | None = Field(None, description="Exact node ID or relation endpoint.")
     address: Text | None = Field(None, description="IP address to match against properties.")

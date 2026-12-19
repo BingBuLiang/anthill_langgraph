@@ -12,11 +12,9 @@ Verdict = Literal["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
 
 
 class Request(StrictModel):
-    """Ask Scoping about physical connectivity or HVA to test a causal hypothesis
-    even with incomplete evidence or competing explanations. HVA investigates
-    support and counterevidence. For reassessment, name the disputed relation
-    in instruction and leave independent judgment open.
-    """
+    """Open a request for a reply from Scoping or independent verification by HVA.
+    Returns an open ID and delivery status. Equivalent open requests are reused.
+    For reassessment, identify the disputed relation and leave independent judgment open."""
 
     receiver: Text = Field(
         description=(
@@ -78,10 +76,9 @@ VERIFICATION_FIELDS = ("coverage", "verdict", "reason")
 
 
 class Report(StrictModel):
-    """Report the outcome of an assigned investigation or independent verification. For HVA,
-    evaluate the requested hypothesis independently, distinguish the extent of the evaluated
-    mechanism from the verdict, and provide supporting references and reasoning as required.
-    Preserve unresolved conditions rather than forcing a definitive judgment."""
+    """Reply to a delivered open request. Acceptance closes that request and returns
+    a message ID. Rejection leaves an open request unresolved. For HVA, assess
+    the requested version independently. Use inform for separate findings."""
 
     request_id: Text = Field(description="ID of an open REQUEST delivered to you for reply.")
     references: list[Text] = Field(
@@ -111,9 +108,12 @@ class Report(StrictModel):
 
 
 class Inform(StrictModel):
-    """Share at least one reference or a note without opening or closing a request."""
+    """Queue a notification with note or references. A message ID confirms enqueueing,
+    not delivery. This neither opens nor closes a request. Use report to reply."""
 
-    receiver: Text = Field(description="Recipient role ID.")
+    receiver: Text = Field(
+        description="Another role (GDA, Scoping or an unambiguous assigned HVA)."
+    )
     references: list[Text] = Field(
         default_factory=list, description="Knowledge references to share."
     )
@@ -121,19 +121,15 @@ class Inform(StrictModel):
 
 
 class Handoff(StrictModel):
-    """Transfer ownership with the minimum references needed for the receiving agent to continue its work."""
+    """Transfer ownership from Scoping to GDA when physical context suffices.
+    Check excluded references even on success. A required handoff may proceed
+    with an empty selection."""
 
-    receiver: Text = Field(description="Recipient role ID.")
+    receiver: Text = Field(description="Use diagnosis.general (GDA).")
     references: list[Text] = Field(
-        description="Transfer responsibility for the next stage of work to another agent."
-                    "For Scoping, hand off to GDA when the known physical structure"
-                    "is sufficient to begin diagnosis. The fault cause, configuration"
-                    "correctness, protocol behavior, and traffic reachability may"
-                    "remain unresolved."
-                    ""
-                    "Select the smallest relevant physical subgraph needed to"
-                    "understand the devices and their physical interconnections."
-                    "Other recorded topology remains available for later queries."
+        description="Select the smallest relevant physical subgraph using current node or "
+        "edge IDs. Include at least one valid reference unless handoff is required. "
+        "Other recorded topology remains available for later queries."
     )
 
 

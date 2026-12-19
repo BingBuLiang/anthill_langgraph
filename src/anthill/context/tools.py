@@ -12,8 +12,9 @@ from anthill.topology.versions import topology_version
 
 
 class RecallContext(StrictModel):
-    """Recall an authorized message, interaction, symptom, observation metadata, topology or
-    judgment. Follow next_cursor for more. Unavailable references grant no access."""
+    """Recover your history, a message, symptom, topology item, judgment or observation
+    metadata by reference. Follow next_cursor. Observation metadata contains no stdout.
+    Historical results grant no new citation rights."""
 
     ref: Annotated[str, StringConstraints(min_length=1, max_length=400)] = Field(
         description=(

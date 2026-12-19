@@ -62,12 +62,11 @@ _REPORT_MAP = TypeAdapter(_ReportMap)
 
 
 class SaveDiagnosis(StrictModel):
-    """Save an established diagnosis or a partial diagnostic result without ending the
-    investigation. A concluded fault mechanism must reference an existing hypothesis and
-    the required independent verification. Saved results may be retained while investigating
-    other possible faults. Use finish_diagnosis to finalize the diagnosis. CONCLUDE requires independent
-    full support. Use PARTIAL for unresolved findings or ABSTAIN when no diagnosis is
-    justified. Success returns a Result ID and diagnostic progress. Rejection saves no result."""
+    """Save a Result without ending investigation of other possible faults.
+    CONCLUDE requires hypothesis, summary, locations, explains and independent full
+    support. PARTIAL requires summary, unresolved and substantive sources or reports.
+    ABSTAIN requires reason. Success returns a Result ID and progress. Rejection saves
+    nothing. Use finish_diagnosis in a later turn."""
 
     model_config = {
         "json_schema_extra": {
@@ -219,10 +218,10 @@ class Finish(StrictModel):
     }
 
     results: list[ResultID] = Field(
-        min_length=1, description="Saved Result IDs to include."
+        min_length=1, description="Your saved Result IDs, e.g. R1. Each is revalidated."
     )
     note: ProposalText = Field(
-        "Finish with the selected Results.", description="Optional closing statement."
+        "Finish with the selected Results.", description="Optional call note. Does not change the selected Results."
     )
 
     def internal(self) -> dict:

@@ -194,3 +194,39 @@ async def test_disabled_raw_menu_and_invalid_arguments_for_every_tool(tmp_path, 
     assert "read_cli" in str(wires[0]["tools"])
     for name in ("record_evidence", "inspect_evidence", "read_observation", "search_observations"):
         assert name not in str(wires[0]["tools"])
+
+
+async def test_two_verifiers_keep_corrections_and_deliveries_private(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "private.db")
+    wires, attempts = [], {}
+
+    def respond(ctx):
+        if ctx["capability"] == GDA:
+            if len(wires) == 1:
+                return [hypotheses(2)]
+            if len(wires) == 2:
+                return [request("H1", "Review alpha"), request("H2", "Review beta"), WAIT]
+            return [WAIT]
+        [rid] = ctx["inbound"]
+        actor = ctx["instance_handle"]
+        attempts.setdefault(rid, []).append(actor)
+        other = "Review beta" if rid == "Q1" else "Review alpha"
+        assert other not in str(wires[-1]["messages"])
+        if len(attempts[rid]) == 1:
+            return [("report", {"request_id": rid, "coverage": "BAD"}), WAIT]
+        error, wait = ctx["projection"]["feedback"]
+        assert wait["name"] == "wait" and wait["outcome"] == "ACCEPTED"
+        assert "FULL_MECHANISM" in str(error)
+        assert error["detail"][-1]["missing_fields"] == ["verdict", "reason"]
+        return [inconclusive(rid, "Incomplete"), WAIT]
+
+    await diagnose(store, monkeypatch, respond, submitted=wires)
+    assert set(attempts) == {"Q1", "Q2"}
+    assert all(len(pair) == 2 and pair[0] == pair[1] for pair in attempts.values())
+    assert attempts["Q1"][0] != attempts["Q2"][0]
+    with store.transaction(write=False) as tx:
+        assert not tx.relations(CASE)
+        for rid, actors in attempts.items():
+            assert tx.message(CASE, rid)["receiver"] == actors[0]
+        assert sorted((e["request_id"], e["outcome"]) for e in tx.diagnosis_events(CASE)
+                      if e["kind"] == "closed") == [("Q1", "REPORTED"), ("Q2", "REPORTED")]
