@@ -13,12 +13,14 @@ from uuid import uuid4
 from anthill.agents.models import AgentBlueprint
 from anthill.communication.tools import correctable_report
 from anthill.context.checkpoint import prepare
+from anthill.context.feedback import repeated_actions
 from anthill.context.projection import load_context, model_input
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.host.budget import BudgetResource, reserve, settle
 from anthill.host.dispatch import (
+    REPEATED_READ,
     complete_external,
     dispatch,
     drain_cleanup,
@@ -53,6 +55,8 @@ from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
 HANDOFF_ATTEMPTS = 3
 STALL_ROUNDS = 3
 SCOPING_CORRECTIONS = 2
+READ_BLOCK_ROUNDS = 5
+READ_RECOVERY_ROUNDS = 3
 
 
 def scoping_handoff(journal, *, actor, observations=(), notice=None):
@@ -223,6 +227,58 @@ def _recovery_progress(event):
     )
 
 
+def _read_progress(action):
+    # An unchanged topology lookup is a locator, not a change to the execution basis.
+    return action["name"] != "query_topology" and _recovery_progress(action)
+
+
+def _read_guard(tx, case_id, actor, task_id, basis):
+    """Rebuild the no-progress interval from committed exchanges, including after restart."""
+    history = tx.history(case_id, actor)
+    if (len(history) < STALL_ROUNDS or not basis.get("execution")
+            or any(map(_read_progress, history[-1][1]))):
+        return [], 0
+    journal = tx.diagnosis_events(case_id)
+    invocations = {e["turn"]: e for e in journal if e["kind"] == "invoked" and e["actor"] == actor}
+    interval = []
+    blocked = 0
+    for offset, (reply, actions) in enumerate(reversed(history)):
+        calls = reply.get("tool_calls", ())
+        if not actions or len(calls) != len(actions) or any(map(_read_progress, actions)):
+            break
+        invocation = invocations.get(actions[0]["turn"])
+        if not invocation:
+            break
+        previous = invocation.get("basis") or {}
+        if any(previous.get(k) != basis.get(k) for k in ("execution", "dependencies", "topology")):
+            break
+        # Host denials extend the same episode but are never successful reads.
+        pairs = [(c, a) for c, a in zip(calls, actions, strict=True)
+                 if a.get("reason_code") != REPEATED_READ]
+        if pairs:
+            interval.append(({"tool_calls": [c for c, _ in pairs]}, [a for _, a in pairs]))
+        if offset == blocked and len(pairs) < len(actions):
+            blocked += 1
+        if invocation.get("selected"):
+            break
+
+    guards = []
+    for _, call, event, count in repeated_actions(
+        interval[::-1], journal=journal, actor=actor, task_id=task_id,
+        execution=basis["execution"], read_rounds=True,
+    ):
+        result = event.get("result") or {}
+        if (count < STALL_ROUNDS or event["outcome"] != "EXECUTED" or result.get("status") != "OK"
+                or not result.get("_redelivered") or result.get("window_truncated")
+                or result.get("continuation") or not result.get("_archive_digest")):
+            continue
+        _, args = tool_arguments(call, {"read_observation"})
+        if (args.get("lines") and args["lines"] == result.get("lines_read")
+                or args.get("byte_range") and args["byte_range"] == result.get("byte_range")):
+            guards.append({"turn": event["turn"], "ordinal": event["ordinal"], "rounds": count})
+    return guards, blocked
+
+
 def _voluntary_handoff(calls):
     """Only pure initial transfers to GDA, including repairable argument errors, are exempt."""
     actions = [c for c in calls if c["function"]["name"] != "wait"]
@@ -391,6 +447,22 @@ def _prepare_turn(
             hidden.add("cancel_request")
         if actor != owner:
             hidden.update(("handoff", "save_diagnosis", "finish_diagnosis"))
+        guarded, blocked = [], 0
+        if not handoff and not context["events"] and "read_observation" in tools:
+            repeated, blocked = _read_guard(
+                tx, case_id, actor, row.get("task_id"),
+                context["projection"].get("source_revision", {}),
+            )
+            guarded = [item for item in repeated if item["rounds"] >= READ_BLOCK_ROUNDS]
+            if repeated and not notice:
+                notice.update(
+                    reason_code="REPEATED_READ",
+                    repeated_rounds=max(item["rounds"] for item in repeated),
+                    guidance="These reads returned no new material. Use the existing text, inspect "
+                             "a different relevant range, or pursue another investigation step.",
+                )
+                if guarded:
+                    notice["remaining_corrections"] = READ_RECOVERY_ROUNDS - blocked
         if notice and not handoff:
             context["stall_feedback"] = notice
         if handoff:
@@ -433,6 +505,7 @@ def _prepare_turn(
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
             menu=[item["function"]["name"] for item in menu],
+            **({"read_guard": guarded, "blocked_rounds": blocked} if guarded else {}),
             **({"handoff": handoff} if handoff else {}),
             **({"report_opportunity": "advisory"} if "report_opportunity" in context else {}),
             basis=context.get("projection", {}).get("source_revision"),
@@ -686,6 +759,8 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
     handed_off = reported = False
     finish_rejected = False
     corrections = set()
+    progressed = False
+    blocked_read = False
     for ordinal in range(len(message["tool_calls"])):
         with store.transaction() as tx:
             if tx.instances(case_id)[actor]["status"] == "DONE":
@@ -693,6 +768,7 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
             event = dispatch(
                 tx, case_id, turn, ordinal, roles=roles, authorize=authorize, resolve=resolve,
                 tools=available, validate_report=validate_report, admit_finish=admit_finish,
+                progressed=progressed,
             )
             if event is None or tx.instances(case_id)[actor]["status"] == "DONE":
                 break
@@ -721,6 +797,8 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
                 raise asyncio.CancelledError
             if event is None:
                 break
+        progressed |= _read_progress(event)
+        blocked_read |= event.get("reason_code") == REPEATED_READ
         if correctable_report(event):
             # Recompute from the durable call even when replaying a committed prefix.
             try:
@@ -738,6 +816,16 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
             actor in pair for pair in tx.relations(case_id).values()
         ):
             wait = True
+        if (blocked_read and not progressed and not wait
+                and len(tx.actions(case_id, turn)) == len(message["tool_calls"])
+                and tx.invocation(case_id, turn)["blocked_rounds"] + 1 >= READ_RECOVERY_ROUNDS
+                and not tx.pending(case_id, actor)):
+            if any(caller == actor for caller, _ in tx.relations(case_id).values()):
+                wait = True
+            else:
+                tx.end_turn(case_id, turn)
+                terminate(tx, case_id, actor, "EXECUTION_LOOP_STALLED")
+                return
         if wait and corrections:
             # Another report in this batch may already have closed the same request.
             delivered = delivered_requests(tx, case_id, actor)

@@ -2,13 +2,14 @@
 
 import logging
 from contextlib import nullcontext
+from datetime import UTC, datetime
 from re import fullmatch
 from sqlite3 import DatabaseError
 from time import time
 
 from pydantic import ValidationError
 
-from anthill.case.records import CaseStatus
+from anthill.case.records import CaseStatus, current_epochs
 from anthill.case.tools import (
     RESULT_WRITE_EVENTS,
     diagnosis_validation,
@@ -27,12 +28,17 @@ from anthill.communication.tools import (
 from anthill.context.tools import PERMISSION_GUIDANCE as CONTEXT_GUIDANCE
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue
+from anthill.evidence.coverage import range_gaps
+from anthill.evidence.read_reuse import observation_fresh
+from anthill.evidence.sources import delivered_archive_ranges
 from anthill.evidence.tools import PERMISSION_GUIDANCE as EVIDENCE_GUIDANCE
-from anthill.evidence.tools import EvidenceRangeError, explain_empty_range
+from anthill.evidence.tools import EvidenceRangeError, ReadObservation, explain_empty_range
+from anthill.evidence.windows import cached_window
 from anthill.host.budget import BudgetLedger, BudgetResource
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
 from anthill.host.history import COGNITION_WRITE_TOOLS, GENERAL, SCOPING, VERIFIER
 from anthill.host.instances import ROOT_TASK, create_agent
+from anthill.host.policy import authorized_stdout
 from anthill.host.tools import ACTIONS, enabled_actions, tool_arguments, validate_action
 from anthill.host.validation import rejection_result, validation_detail
 from anthill.network.errors import CliCommandDenied
@@ -40,6 +46,7 @@ from anthill.network.tools import PERMISSION_GUIDANCE as NETWORK_GUIDANCE
 from anthill.network.tools import cli_rejection
 from anthill.reasoning.tools import cognition_reference, cognition_rejection
 
+REPEATED_READ = "REPEATED_READ_NO_NEW_MATERIAL"
 _PUBLIC_PERMISSION_GUIDANCE = EVIDENCE_GUIDANCE | NETWORK_GUIDANCE | CONTEXT_GUIDANCE
 _TOOL_FAILURE = {
     "outcome": "FAILED", "reason_code": "TOOL_ERROR",
@@ -170,9 +177,46 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
     return {}
 
 
+def _visible_repeat(tx, case_id, actor, invocation, args):
+    """Only throttle an exact, still valid cache hit covered by this turn's raw receipts."""
+    proposal = ReadObservation.model_validate(args)
+    if not (proposal.lines or proposal.byte_range) or tx.pending(case_id, actor):
+        return False
+    for item in invocation["read_guard"]:
+        owner, reply, finished = tx.turn(case_id, item["turn"])
+        if owner != actor or not finished:
+            continue
+        call = reply["tool_calls"][item["ordinal"]]
+        _, previous = tool_arguments(call, {"read_observation"})
+        if proposal != ReadObservation.model_validate(previous):
+            continue
+        result = tx.actions(case_id, item["turn"])[item["ordinal"]]["result"]
+        oid = proposal.observation
+        source = tx.observation(case_id, oid)
+        if (not authorized_stdout(tx.get(case_id), source)
+                or not source.matches_epochs(current_epochs(tx, case_id))
+                or not observation_fresh(source, datetime.now(UTC))):
+            return False
+        ref = next(r for r in source.raw_output_refs if r.stream == "stdout")
+        stamp = tx.raw_outputs(case_id).archive_stamp(ref.digest, ref.captured_bytes)
+        if ref.digest != result["_archive_digest"] or list(stamp) != result.get("_archive_stamp"):
+            return False
+        bounds = (result["start_byte"], result["end_byte"])
+        selectors = (proposal.line_selector() if proposal.lines else
+                     {"byte_range": proposal.byte_range})
+        hit = cached_window(tx, case_id, actor, oid, ref, proposal.byte_range, selectors, stamp)
+        if not hit or hit["material_ref"] != result["material_ref"]:
+            return False
+        visible = delivered_archive_ranges(
+            tx, case_id, actor, oid, "stdout", ref.digest, visible_only=True,
+        )
+        return not range_gaps(bounds, visible)
+    return False
+
+
 def dispatch(
     tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=None,
-    validate_report=None, admit_finish=None,
+    validate_report=None, admit_finish=None, progressed=False,
 ):
     """Only the persisted response supplies the actor and original action arguments."""
     actor, reply, finished = tx.turn(case_id, turn)
@@ -222,7 +266,14 @@ def dispatch(
         # Topology scans charge the Case before the graph delta's own savepoint.
         topology_write = name in {"record_topology", "correct_topology"}
         with nullcontext() if topology_write else tx.savepoint():
-            if name in ACTIONS:
+            if (name == "read_observation" and invocation.get("read_guard")
+                    and not progressed and _visible_repeat(tx, case_id, actor, invocation, args)):
+                feedback = {
+                    "outcome": "REJECTED", "reason_code": REPEATED_READ,
+                    "guidance": "This range is already visible. Use the existing text or inspect "
+                                "a different relevant range to obtain new information.",
+                }
+            elif name in ACTIONS:
                 if name == "wait":
                     result = {}
                 elif name == "finish_diagnosis":

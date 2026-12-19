@@ -42,10 +42,14 @@ def topology_discovery_feedback(journal, actor):
     }
 
 
-def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execution=None):
-    """Count equivalent executions of the latest actions without inferring cognitive progress."""
+def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds=False):
+    """Yield equivalent calls, their latest event and count. Never expose private events on wire.
+
+    Feedback counts occurrences of the last batch's actions. For Host admission count
+    distinct completed rounds across all interleaved reads in the supplied interval.
+    """
     if not history:
-        return None
+        return
 
     # Changes are local to referenced objects. Never put private records or arguments on the wire.
     positions, changed, dependencies = {}, {}, {}
@@ -194,16 +198,19 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
     # Scan backwards once for the latest distinct actions. A changed result or actual
     # acquisition starts a new series for that key only. Include its first execution.
     counts, latest, stopped = {}, {}, set()
+    last_round = {}
     tools = {current_name(event["name"]) for event in history[-1][1]}
     for offset, (reply, events) in enumerate(reversed(history)):
         calls = reply.get("tool_calls", ())
         if not offset and len(calls) != len(events):
-            return None
-        if offset and not latest.keys() - stopped:
+            return
+        if not read_rounds and offset and not latest.keys() - stopped:
             break
         for i in reversed(range(len(calls))):
             call = calls[i]
-            if offset and current_name(call["function"]["name"]) not in tools:
+            if read_rounds and call["function"]["name"] != "read_observation":
+                continue
+            if not read_rounds and offset and current_name(call["function"]["name"]) not in tools:
                 continue
             key, args = identify(call)
             if key[0] == "request" and i < len(events) and isinstance(args, dict):
@@ -214,13 +221,19 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
             if key[0] == "request" and i < len(events) and events[i].get("request_id"):
                 # The accepted ID captures exact bindings and changes on reopening.
                 key = ("request", events[i]["request_id"])
-            if key in stopped or offset and key not in latest:
+            if key in stopped or (not read_rounds and offset and key not in latest):
                 continue
             if i >= len(events) or current_name(events[i]["name"]) != key[0]:
                 stopped.add(key)
                 continue
             event = events[i]
             signature, fresh = outcome(event)
+            if read_rounds:
+                result = event.get("result") or {}
+                signature = (signature, result.get("status"), result.get("_archive_digest"),
+                             result.get("_source_digest"), result.get("_archive_stamp"),
+                             result.get("_redelivered"), result.get("window_truncated"),
+                             result.get("continuation"))
             if key not in latest:
                 if fresh or (
                     key[0] in ACTIONS and key[0] != "request" and event["outcome"] == "ACCEPTED"
@@ -234,15 +247,24 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
             if signature != expected or pos < start:
                 stopped.add(key)
                 continue
-            counts[key] += 1
+            if not read_rounds or last_round.get(key) != offset:
+                counts[key] += 1
+                last_round[key] = offset
             if fresh:
                 stopped.add(key)
 
-    notices = []
     for key in reversed(latest):
-        if counts[key] < 2:
-            continue
-        call, event, _, _ = latest[key]
+        if counts[key] >= 2:
+            call, event, _, _ = latest[key]
+            yield key, call, event, counts[key]
+
+
+def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execution=None):
+    """Count equivalent executions of the latest actions without inferring cognitive progress."""
+    notices = []
+    for key, call, event, count in repeated_actions(
+        history, journal=journal, actor=actor, task_id=task_id, execution=execution,
+    ):
         name, status = key[0], event["outcome"]
         result = event.get("result")
         result = result if isinstance(result, dict) else {}
@@ -254,7 +276,7 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
                 (row for row in result.get("operations", ()) if row.get("code")), detail,
             ))
         code = event.get("reason_code") or detail.get("code") or result.get("error_code")
-        notice = {"tool": name, "last_tool_call_id": call["id"], "count": counts[key],
+        notice = {"tool": name, "last_tool_call_id": call["id"], "count": count,
                   "outcome": status, "status": result.get("status", status)}
         if result.get("status") == "ALL_OBSERVATION_TEXT_DELIVERED":
             notice.update(new_material=False, reason="No unseen capture text remains.",
