@@ -1,8 +1,10 @@
 """CLI tool parameters, command discovery and execution feedback."""
 
+import logging
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
 from json import loads
+from sqlite3 import DatabaseError
 from time import time
 from typing import Annotated
 from uuid import uuid4
@@ -10,7 +12,7 @@ from uuid import uuid4
 from pydantic import Field, JsonValue
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.observations import (
     InMemoryObservationStore,
     ObservationRecord,
@@ -188,6 +190,8 @@ def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
     def commit(fresh, value, error):
         if value is None:
             if gateway.was_dispatched(request_id):
+                fresh.record(case_id, kind="read_unconfirmed", actor=actor,
+                             turn=fresh.instances(case_id)[actor]["turn"], reservation=reservation)
                 return {"status": error, "usage_uncertain": True}
             count, observation = 0, None
         else:
@@ -201,13 +205,25 @@ def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
             if observation != value:
                 raise ContractViolation("OBSERVATION_REQUEST_MISMATCH")
         settle_tool(fresh, case_id, reservation, {BudgetResource.NETWORK_READ: count})
+        # A valid adapter response fixes usage even if local publication fails.
+        try:
+            with fresh.savepoint():
+                return publish(fresh, observation, error)
+        except DatabaseError:
+            logging.exception("Storage failure publishing read %s", request_id)
+            return {"status": "STORAGE_ERROR"}
+        except (ValueError, RuntimeError, DomainError, TimeoutError):
+            logging.exception("Could not publish read %s", request_id)
+            return {"status": "TOOL_ERROR"}
+
+    def publish(fresh, observation, error):
         current_case = fresh.get(case_id)
         if current_case.revision != case.revision or current_case.task != case.task:
             fresh.record(case_id, kind="read_context_changed", actor=actor,
-                         observation_id=observation.observation_id if value is not None else None,
+                         observation_id=observation.observation_id if observation is not None else None,
                          reason_code="MODEL_CASE_CONTEXT_CHANGED")
             return {"status": "MODEL_CASE_CONTEXT_CHANGED"}
-        if value is None or observation is None:
+        if observation is None:
             return {"status": error or "READ_FAILED"}
         observation = fresh.register_observation(observation)
         if error:

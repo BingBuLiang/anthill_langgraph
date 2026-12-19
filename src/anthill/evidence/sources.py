@@ -6,7 +6,7 @@ from hashlib import sha256
 
 from anthill.case.records import current_epochs
 from anthill.case.result import SourceBinding
-from anthill.contracts.errors import ContractViolation, DomainError
+from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.anchors import (
     capture_for, span_bytes, stdout_source, verify_slice, verify_source, window_ref,
 )
@@ -171,7 +171,7 @@ def bounded_lookup(tx, case, epochs, allow_text, reserve=None):
     captures = {}
 
     @cache
-    def lookup(ref):
+    def lookup(ref, *, explicit=False):
         nonlocal remaining
         if not ref.startswith("E") or not allow_text:
             return None
@@ -183,6 +183,8 @@ def bounded_lookup(tx, case, epochs, allow_text, reserve=None):
                 remaining = min(MAX_CAPTURE_BYTES, tx.budget(case_id)[1].available(BudgetResource.ARCHIVE_SCAN_BYTES))
             if key not in captures:
                 if raw.captured_bytes > remaining:
+                    if explicit:
+                        raise BudgetExceeded("ARCHIVE_SCAN_BUDGET")
                     return None
                 remaining -= raw.captured_bytes
                 if reserve:
@@ -193,7 +195,9 @@ def bounded_lookup(tx, case, epochs, allow_text, reserve=None):
             return span.span_id
         except BudgetExceeded:
             raise
-        except (DomainError, RawOutputError, KeyError):
+        except (DomainError, KeyError) as error:
+            if explicit and str(error) in {"EVIDENCE_VERSION_MISMATCH", "EVIDENCE_OBSERVATION_EXPIRED"}:
+                raise PermissionDenied("EVIDENCE_VERSION_MISMATCH") from None
             return None
         return None
 

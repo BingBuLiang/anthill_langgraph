@@ -1,6 +1,7 @@
 """One asyncio safe-turn scheduler. I/O never holds a domain transaction."""
 
 import asyncio
+import logging
 from hashlib import sha256
 from json import dumps
 from sqlite3 import DatabaseError
@@ -592,10 +593,13 @@ async def _turn(
             except asyncio.CancelledError:
                 error = "CANCELLED"
             except TimeoutError:
+                logging.exception("External timeout in %s/%s", turn, ordinal)
                 error = "TIMEOUT"
             except DatabaseError:
+                logging.exception("External storage failure in %s/%s", turn, ordinal)
                 error = "STORAGE_ERROR"
             except Exception:
+                logging.exception("External execution failed in %s/%s", turn, ordinal)
                 error = "TOOL_ERROR"
             with store.transaction() as tx:
                 event = complete_external(tx, case_id, turn, ordinal, commit, value, error)

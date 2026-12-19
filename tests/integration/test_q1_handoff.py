@@ -128,6 +128,7 @@ async def test_filter_handoff_references(tmp_path, monkeypatch, valid):
     with store.transaction(write=False) as tx:
         [action] = [e for e in tx.diagnosis_events(CASE)
                     if e.get("name") == "handoff" and e["outcome"] == "ACCEPTED"]
+        assert action["transferred"] and "excluded" in action["guidance"]
         assert [d["invalid_refs"] for d in action["detail"]] == [
             ["missing"], ["topology:node:N@obsolete"],
         ]

@@ -27,9 +27,9 @@ def retract_relation(tx, case_id, actor, proposal):
     edge = next(r for r in state.relations if r.ref == ref)
     owner = edge.producer.instance_handle
     if owner != actor:
-        status = tx.instances(case_id)[owner]["status"]
+        role = edge.producer.role
         raise ReferenceIssue("RELATION", "OWNER_REQUIRED", "relation_ref", alias,
-                             guidance=f"Only {owner} (status {status}) can retract {alias}.")
+                             guidance=f"Only the originating {role} agent can retract {alias}. No change made.")
     changed = state.retract(ref, actor, proposal.reason)
     if changed:
         tx.record(case_id, kind="relation_retracted", task_id=state.task_id,

@@ -140,7 +140,6 @@ def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology
     require_current_basis(tx, case_id, actor, topology_chain=True)
     case = tx.get(case_id)
     authority = material_delivered(tx, case_id, actor)
-    delivered_ids = {pin.partition("@")[0] for pin in authority}
     original = tx.topology(case_id)
     lookup, visible_graph = source_lookup(
         tx, case, epochs, allow_model_raw_output,
@@ -150,9 +149,11 @@ def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology
 
     def source(ref):
         if ref.startswith("O"):
-            pin = observation_citation(tx, case_id, ref, authority, lookup)
+            pin = observation_citation(
+                tx, case_id, ref, authority, lambda candidate: lookup(candidate, explicit=True),
+            )
         else:
-            pin = lookup(ref) if ref.partition("@")[0] in delivered_ids else None
+            pin = lookup(ref, explicit=True) if ref in authority else None
         return pin if pin in authority else None
 
     graph, feedback = apply_topology(original, action, visible_graph=visible_graph, source=source)
