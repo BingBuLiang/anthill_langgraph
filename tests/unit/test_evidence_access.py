@@ -57,7 +57,7 @@ async def test_unconfirmed_retry_overlap_and_exact_coverage(tmp_path):
         assert not material_delivered(tx, CASE, actor)
 
 
-async def test_exact_native_restore_replays_trace_without_repeating_visible_raw(tmp_path):
+async def test_exact_native_restore_replays_trace_with_explicit_reread(tmp_path):
     import json
     import os
     import sqlite3
@@ -105,6 +105,7 @@ async def test_exact_native_restore_replays_trace_without_repeating_visible_raw(
     record, call, context, actor, hooks = archive_case(store)
     record(data=data)
     first = (await call(**args))["result"]
+    assert isinstance(first, dict)
     if path:
         assert first["text"] == historical
     visible = context()
@@ -113,12 +114,14 @@ async def test_exact_native_restore_replays_trace_without_repeating_visible_raw(
     assert current["feedback"][0]["native_tool_call_id"] == current["native_history"][-1]["tool_call_id"]
     assert current["material_refs"] == [first["material_ref"]]
     repeated = (await call(presented=visible, **args))["result"]
-    assert repeated["status"] == "ALREADY_VISIBLE"
-    assert repeated["material_ref"] == first["material_ref"] and "text" not in repeated
+    assert isinstance(repeated, dict)
+    assert repeated["status"] == "OK" and repeated["text"] == first["text"]
+    assert repeated["material_ref"] == first["material_ref"] and repeated["reused"]
     assert visible["readable_devices"] == ["CE"] and visible["excluded_fault_targets"] == []
     visible = context()
     assert visible == context()
-    assert loads(visible["projection"]["native_history"][1]["content"])["result"]["text"] == first["text"]
+    latest = loads(visible["projection"]["native_history"][-1]["content"])
+    assert latest["result"]["text"] == first["text"]
     await call("query_topology", presented=visible)
     from anthill.context.checkpoint import checkpoint
 
@@ -282,3 +285,42 @@ async def test_empty_first_search_page_preserves_later_hit(tmp_path):
     assert "Capture truncated" in last["meaning"]
     with store.transaction(write=False) as tx:
         assert tx.observation(CASE, "O1") == row and not tx.spans(CASE)
+
+
+async def test_truncated_line_reread_only_suggests_unseen_suffix(tmp_path):
+    store = SQLiteDomainStore(tmp_path / "tail.db")
+    record, call, context, _, _ = archive_case(store)
+    record(data=b"x" * 8192 + b"tail\nother\n")
+
+    async def read(**args):
+        event = await call(presented=context(), **args)
+        assert event is not None and event["outcome"] == "EXECUTED"
+        result = event["result"]
+        assert isinstance(result, dict)
+        return result
+
+    first = await read(lines=[1, 1])
+    assert first["window_truncated"] and first["continuation"]["byte_range"] == [8192, 8197]
+    await read(byte_range=[8192, 8194])
+    second = await read(lines=[1, 1])
+    assert second["text"] == first["text"] and second["_redelivered"]
+    assert second["continuation"]["byte_range"] == [8194, 8197]
+    await read(**second["continuation"])
+    third = await read(lines=[1, 1])
+    assert third["text"] == first["text"] and third["window_truncated"]
+    assert "continuation" not in third
+    remaining = await read()
+    assert remaining["text"] == "other\n"
+
+
+async def test_reread_skips_a_visible_middle_window(tmp_path):
+    store = SQLiteDomainStore(tmp_path / "middle.db")
+    record, call, context, _, _ = archive_case(store)
+    record(data=b"x" * 16384 + b"tail\n")
+    event = await call(lines=[1, 1])
+    assert event and isinstance(first := event["result"], dict)
+    await call(presented=context(), byte_range=[8192, 16384])
+    event = await call(presented=context(), lines=[1, 1])
+    assert event and isinstance(again := event["result"], dict)
+    assert again["text"] == first["text"]
+    assert again["continuation"]["byte_range"] == [16384, 16389]

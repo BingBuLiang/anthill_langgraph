@@ -59,12 +59,9 @@ async def test_archived_overview_handoff(tmp_path, monkeypatch, last):
             for item in feedback:
                 result = item["result"]
                 assert result["reused"] and result["physical_reads"] == 0
-                if result["raw_delivery"] == "ATTACHED":
-                    assert result["observation_id"] in {"O1", "O2", "O3"}
-                    assert result["text"]
-                else:
-                    assert result["raw_delivery"] == "ALREADY_VISIBLE"
-                    assert "No new" in result["guidance"]
+                assert result["raw_delivery"] == "ATTACHED"
+                assert result["observation_id"] in {row["observation_id"] for row in rows}
+                assert result["text"]
         if n in (16, 17):
             assert ctx["stall_feedback"]["idle_rounds"] == n - 13
             assert "read_cli" in menus[-1]

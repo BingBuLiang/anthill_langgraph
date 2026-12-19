@@ -83,7 +83,7 @@ async def test_batch_selection_keeps_prior_windows(tmp_path, monkeypatch):
             assert empty["result"]["status"] == "UNCHANGED"
             assert empty["result"]["evidence_refs"] == []
             assert "No new evidence" in empty["result"]["message"]
-            assert reread["result"]["status"] == "ALREADY_VISIBLE"
+            assert reread["result"]["status"] == "OK" and reread["result"]["text"] == raw
             return [select([3, 3]), ("record_claims", {"claims": [
                 {"statement": "First sample.", "sources": ["E1"]}]})]
         if n == 6:

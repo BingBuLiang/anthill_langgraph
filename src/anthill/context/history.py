@@ -368,6 +368,11 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                 result = actions[key]["result"]
                 visible = segment(result, state["segments"].get(pin))
                 windows.append(visible)
+                # Give the requested window priority over overlapping historical text.
+                if key in latest:
+                    coverage.setdefault((visible["observation_id"], visible["stream"]), []).append(
+                        (visible["start_byte"], visible["end_byte"], visible["material_ref"])
+                    )
         locators, output_partial = set(), set()
         received_messages = []
         historical = {}
@@ -427,7 +432,13 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         if "turn" in item:
                             item["source_ordinal"] = int(result["target"]["ref"].rsplit(":", 2)[1])
                         historical[key] = item
-                    if safe and has_body and retained.get(result["material_ref"]) == key:
+                    # Each current read answers its own tool call, including overlapping windows.
+                    active_read = key in latest and event["name"] in (
+                        OBSERVATION_READ_ACTIONS | {"read_cli"}
+                    )
+                    if safe and has_body and (retained.get(result["material_ref"]) == key or (
+                        active_read and result["material_ref"] in retained
+                    )):
                         pin = result["material_ref"]
                         if pin in state["segments"]:
                             value["result"] = segment(value["result"], state["segments"][pin], sources)
@@ -468,7 +479,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                                 for field in ("material_ref", "start_byte", "end_byte",
                                               "byte_range", "observation_id"):
                                     value["result"].pop(field, None)
-                    if safe and has_body and "text" in value["result"]:
+                    if safe and has_body and not active_read and "text" in value["result"]:
                         unique_text(value["result"], coverage)
                     if safe and key in latest:
                         replayed[key] = call["id"]
@@ -677,14 +688,7 @@ def _project_feedback(event):
     if event["name"] == "read_cli" and result.get("raw_delivery") == "ARCHIVE_DELIVERY_BUDGET":
         value["guidance"] = "Observation recorded. Text delivery exceeds budget. Do not repeat the command."
     if event["name"] == "read_cli" and result.get("raw_delivery") == "ALREADY_VISIBLE":
-        if value.get("next_byte") is not None:
-            value["guidance"] = (
-                "The first window is already visible. The capture extends beyond it. "
-                f"For unseen text, call read_observation with observation={value['observation_id']} "
-                "and omit lines and byte_range."
-            )
-        else:
-            value["guidance"] = "No new information. The same observation is already visible. Use its existing text."
+        value["guidance"] = "The first window is already visible. Use its existing text."
     if event["name"] == "search_observations" and "match_locations" in result:
         observation = result["observation_id"]
         value = {

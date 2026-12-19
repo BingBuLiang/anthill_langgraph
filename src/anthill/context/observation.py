@@ -6,8 +6,7 @@ from anthill.evidence.sources import verified_restore
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, ObservationRecord
 from anthill.evidence.pool import EvidenceSpan
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
-from anthill.evidence.windows import first_window
-from anthill.host.history import raw_span_visible
+from anthill.evidence.windows import delivered_before, first_window
 from anthill.host.policy import authorized_stdout
 
 Source = tuple[ObservationRecord, EvidenceSpan]
@@ -92,14 +91,15 @@ def deliver_stdout(
             ):
                 continue
             if "text" in old and verified_restore(tx, case_id, old, material) is not None:
-                visible = raw_span_visible(tx, case_id, actor, old["material_ref"])
-                fields = ("stream", "start_byte", "end_byte", "material_ref", "lines_read")
-                if not visible:
-                    fields += ("text", "_archive_digest", "_archive_stamp", "_source_digest", "_slice_digest")
+                fields = (
+                    "stream", "start_byte", "end_byte", "material_ref", "lines_read", "text",
+                    "_archive_digest", "_archive_stamp", "_source_digest", "_slice_digest",
+                )
                 return {
                     **result,
                     **{key: old[key] for key in fields},
-                    "raw_delivery": "ALREADY_VISIBLE" if visible else "ATTACHED",
+                    "raw_delivery": "ATTACHED",
+                    "_redelivered": delivered_before(tx, case_id, actor, old),
                     "captured_bytes": raw.captured_bytes,
                     "next_byte": end if end < raw.captured_bytes else None,
                 }

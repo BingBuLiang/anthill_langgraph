@@ -19,13 +19,14 @@ from anthill.evidence.search import prepare_search
 from anthill.evidence.sources import delivered_archive_ranges
 from anthill.evidence.windows import (
     cached_window,
+    delivered_before,
     metered_ranges,
     new_bytes,
     public_window,
     retain_window,
 )
 from anthill.host.budget import BudgetResource, charge, reserve_tool, settle_tool
-from anthill.host.history import delivery_receipt, raw_span_visible
+from anthill.host.history import delivery_receipt
 from anthill.host.policy import authorized_stdout
 
 ObservationId = Annotated[str, StringConstraints(pattern=r"^O[1-9][0-9]*$")]
@@ -76,7 +77,8 @@ Line = Annotated[int, Field(strict=True, ge=1)]
 class ReadObservation(StrictModel):
     """Read archived stdout. Pass only observation (e.g. {"observation":"O1"}) for unseen
     then folded text. Use one range for a specific excerpt. Follow continuation for
-    partial windows. ALREADY_VISIBLE adds no text. Cite via record_evidence using global lines."""
+    partial windows. Explicit ranges return text even on rereads.
+    Cite via record_evidence using global lines."""
 
     model_config = {
         "json_schema_extra": {
@@ -437,39 +439,31 @@ def read_observation(
             and unchanged
         )
 
-    def visible_feedback(current_tx, result):
-        pin = result.get("material_ref")
-        if pin and (raw_span_visible(current_tx, case_id, actor, pin) or not range_gaps(
-            (result["start_byte"], result["end_byte"]),
-            delivered_archive_ranges(current_tx, case_id, actor, observation_id, stream,
-                                     ref.digest, visible_only=True),
-        )):
-            return {
-                "status": "ALREADY_VISIBLE",
-                "message": "This range is already visible in the current context.",
-                "material_ref": pin,
-                "observation_id": observation_id,
-                "stream": stream,
-                "start_byte": result["start_byte"],
-                "end_byte": result["end_byte"],
-                "captured_bytes": ref.captured_bytes,
-                "next_byte": result["end_byte"]
-                if result["end_byte"] < ref.captured_bytes
-                else None,
-                **{
-                    key: result[key]
-                    for key in (
-                        "byte_range",
-                        "requested_lines",
-                        "lines_read",
-                        "window_truncated",
-                        "continuation",
-                    )
-                    if key in result
-                },
-                "guidance": "Use the existing material. This read produced no new text.",
-            }
-        return None
+    def present(current_tx, result):
+        window = public_window(result, proposal, ref)
+        window["_redelivered"] = delivered_before(current_tx, case_id, actor, window)
+        # Only suggest a continuation for bytes absent from the current view.
+        if continuation := window.get("continuation"):
+            visible = delivered_archive_ranges(
+                current_tx, case_id, actor, observation_id, stream, ref.digest, visible_only=True
+            )
+            if byte_range := continuation.get("byte_range"):
+                start, stop = byte_range
+                gaps = range_gaps((start, result["_selection_end_byte"]), visible)
+                if not gaps:
+                    window.pop("continuation")
+                elif gaps[0][0] < stop:
+                    continuation["byte_range"] = [gaps[0][0], min(stop, gaps[0][1])]
+                elif gaps[0][1] - gaps[0][0] <= MAX_WINDOW_BYTES:
+                    continuation["byte_range"] = list(gaps[0])
+                else:
+                    # Let the archive reader align the next bounded gap to UTF-8.
+                    continuation.pop("byte_range")
+            elif proposal.lines is None and not range_gaps(
+                (0, ref.captured_bytes), [*visible, (*window["byte_range"], "")]
+            ):
+                window.pop("continuation")
+        return window
 
     hit = cached_window(tx, case_id, actor, observation_id, ref, bounds, selectors, stamp)
     if hit is not None:
@@ -483,8 +477,7 @@ def read_observation(
                 return {"status": error}
             if not current(fresh):
                 raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
-            projected = public_window(value, proposal, ref)
-            return visible_feedback(fresh, projected) or {**projected, "reused": True}
+            return {**present(fresh, value), "reused": True}
 
         return reuse, commit_reuse
     lease = f"archive:{actor}:{uuid4().hex}"
@@ -545,8 +538,7 @@ def read_observation(
             settle(0)
             return feedback
         settle(new_bytes(fresh, case_id, actor, observation_id, ref, (feedback["start_byte"], feedback["end_byte"])))
-        projected = public_window(feedback, proposal, ref)
-        return visible_feedback(fresh, projected) or projected
+        return present(fresh, feedback)
 
     return run, commit
 

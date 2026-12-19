@@ -117,7 +117,8 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None):
                 if observation and observation.payload.get("cli_status") not in {None, "OUTPUT_PRESENT"}:
                     continue
                 if (ref and ref not in seen and new_region is not False and not result.get("reused_result")
-                        and not result.get("reused") and result.get("raw_delivery") != "ALREADY_VISIBLE"
+                        and not result.get("_redelivered", result.get("reused"))
+                        and result.get("raw_delivery") != "ALREADY_VISIBLE"
                         and result.get("status") not in {"ALREADY_VISIBLE", "REUSED", "FAILED"}):
                     idle = 0
                     seen.add(ref)
@@ -201,7 +202,8 @@ def _recovery_progress(event):
         return False  # A locator is not newly delivered raw material.
     if not isinstance(result, dict):
         return True
-    if event["name"] in OBSERVATION_READ_ACTIONS and result.get("reused"):
+    legacy_reuse = event["name"] in OBSERVATION_READ_ACTIONS and result.get("reused")
+    if result.get("_redelivered", legacy_reuse):
         return False
     if event["name"] in {"read_cli"} and (
         result.get("error_code") or result.get("cli_status") not in {None, "OUTPUT_PRESENT"}

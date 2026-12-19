@@ -317,7 +317,7 @@ async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypa
         if 3 <= n <= 7:
             assert hint["kind"] == "REPEATED_TOOL_BATCH"
             assert [item["count"] for item in hint["actions"]] == [n - 1] * 4
-            assert all(item["status"] == "ALREADY_VISIBLE" for item in hint["actions"])
+            assert all(item["new_material"] is False for item in hint["actions"])
         else:
             assert hint is None
         if n == 2:
@@ -325,7 +325,8 @@ async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypa
         if 3 <= n <= 7:
             visible = feedback_from_wire(ctx, wires[-1])
             assert len(visible) == 4 and all(
-                row["result"]["raw_delivery"] == "ALREADY_VISIBLE" and row["result"]["physical_reads"] == 0
+                row["result"]["raw_delivery"] == "ATTACHED" and row["result"]["physical_reads"] == 0
+                and row["result"]["reused"] and row["result"]["text"].endswith("route recorded\n")
                 for row in visible
             )
         if root != GDA and n in (5, 6):

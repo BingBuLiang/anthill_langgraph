@@ -60,7 +60,7 @@ async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(
             n = len(charges)
             result = items[0]["result"]
             if n in (2, 4):
-                assert result["status"] == "ALREADY_VISIBLE" and "text" not in result
+                assert result["status"] == "OK" and result["text"] == MARKER[:10 if n == 2 else 20]
                 assert charges[-1] == charges[-2]
             if n == 1:
                 return [restore(store, (0, 10))]
@@ -116,13 +116,13 @@ async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkey
         if n == 4:
             by_kind = dict(zip((*order, "refresh"), items, strict=True))
             restored = by_kind["repeat"]["result"]
-            assert restored["status"] == "ALREADY_VISIBLE" and "text" not in restored
+            assert restored["status"] == "OK" and restored["text"] == MARKER + "\n"
             assert by_kind["cached"]["outcome"] == "EXECUTED"
             cached = by_kind["cached"]["result"]
             assert cached["reused"] and cached["physical_reads"] == 0
             assert cached["material_ref"] == restored["material_ref"]
-            assert cached["raw_delivery"] == "ALREADY_VISIBLE" and "text" not in cached
-            assert str(wires[-1]).count(MARKER) == 1
+            assert cached["raw_delivery"] == "ATTACHED" and cached["text"] == restored["text"]
+            assert str(wires[-1]).count(MARKER) == 2
             assert by_kind["refresh"]["outcome"] == "REJECTED"
             assert by_kind["denied"]["outcome"] == "REJECTED"
             return [ABSTAIN]

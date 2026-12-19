@@ -12,6 +12,14 @@ from anthill.evidence.sources import delivered_archive_ranges
 from anthill.host.budget import BudgetResource
 
 
+def delivered_before(tx, case_id, actor, window):
+    """A prior receipt, not a cache hit, establishes whether these bytes are new."""
+    prior = delivered_archive_ranges(
+        tx, case_id, actor, window["observation_id"], window["stream"], window["_archive_digest"]
+    )
+    return not range_gaps((window["start_byte"], window["end_byte"]), prior)
+
+
 def public_window(result: dict, proposal, ref) -> dict:
     """Express continuation against the original selection, including partial UTF-8 windows."""
     observation_id = result["observation_id"]
@@ -205,6 +213,7 @@ def first_window(tx, case_id, actor, oid, raw, end, store, material):
             "_archive_digest": raw.digest,
             "_archive_stamp": list(stamp),
             "raw_delivery": "ATTACHED",
+            "_redelivered": delivered == 0,
             "captured_bytes": raw.captured_bytes,
             "next_byte": end if end < raw.captured_bytes else None,
         }

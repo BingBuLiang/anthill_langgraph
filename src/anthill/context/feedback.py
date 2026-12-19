@@ -62,7 +62,8 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
                 boundary = pos + 1
             positions[row["turn"], row["ordinal"]] = pos
             result = row.get("result")
-            if isinstance(result, dict) and "text" in result and result.get("material_ref"):
+            if (isinstance(result, dict) and "text" in result and result.get("material_ref")
+                    and not result.get("_redelivered")):
                 attachments[result["material_ref"]] = pos
                 changed[result["material_ref"]] = pos
         elif kind == "read_attribution" and row["actor"] == actor:
@@ -166,7 +167,7 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
             if name in OBSERVATION_READ_ACTIONS | {"read_cli"}:
                 fresh = ("text" in result or result.get("raw_delivery") == "ATTACHED"
                          or bool(result.get("physical_reads")))
-                if name == "read_observation" and result.get("reused"):
+                if result.get("_redelivered", name == "read_observation" and result.get("reused")):
                     fresh = False
                 if result.get("material_ref") and (name in OBSERVATION_READ_ACTIONS or
                         result.get("raw_delivery") in {"ATTACHED", "ALREADY_VISIBLE"}):
@@ -258,16 +259,15 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
         if result.get("status") == "ALL_OBSERVATION_TEXT_DELIVERED":
             notice.update(new_material=False, reason="No unseen capture text remains.",
                           guidance="Use the delivered text or specify a range to restore it.")
+        elif result.get("_redelivered"):
+            notice.update(new_material=False, reason="Previously delivered bytes returned again.")
+            if result.get("window_truncated") and result.get("continuation"):
+                notice["guidance"] = "Use continuation for the rest of the requested range."
         elif "ALREADY_VISIBLE" in (result.get("raw_delivery"), result.get("status")):
             notice.update(
                 status="ALREADY_VISIBLE", new_material=False,
                 reason="The same material is already visible. No new text or observation.",
             )
-            if name in {"read_cli", "read_observation"} and result.get("next_byte") is not None:
-                notice["guidance"] = (
-                    "The capture extends beyond this window. For unseen text, "
-                    "use read_observation with only the observation ID."
-                )
         elif name == "request" and status == "ACCEPTED":
             notice.update(reason="Equivalent REQUEST accepted again.")
             if event.get("reused"):

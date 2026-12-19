@@ -80,7 +80,7 @@ async def test_archive_locator_differs_from_authorized_restored_material(
             [feedback] = ctx["projection"]["feedback"]
             if allow_raw:
                 result = feedback["result"]
-                assert result["status"] == "ALREADY_VISIBLE" and "text" not in result
+                assert result["status"] == "OK" and result["text"] == MARKER + "\n"
                 assert result["material_ref"] == refs[0]
                 assert json.dumps(calls[-1]).count(MARKER) == 1
                 return [("query_topology", {})]
@@ -172,10 +172,10 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
             })]
         if n == 3:
             repeated = feedback[0]["result"]
-            assert repeated["status"] == "ALREADY_VISIBLE" and "text" not in repeated
+            assert repeated["status"] == "OK" and repeated["text"] == MARKER + "\n"
             assert repeated["material_ref"] == pins[0] and json.dumps(calls[-1]).count(MARKER) == 1
             past = json.loads(calls[-1]["messages"][2]["content"])["result"]
-            assert past["text"] == MARKER + "\n"
+            assert "text" not in past and past["restore"]["observation"] == "O1"
             return [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})]
         if n == 4:
             pins[0] = feedback[0]["result"]["evidence_refs"][0]
@@ -305,7 +305,7 @@ async def test_interface_only_catalog_limits_read_and_restore(tmp_path, monkeypa
             })]
         if len(wires) == 5:
             repeated = event["result"]
-            assert repeated["status"] == "ALREADY_VISIBLE" and "text" not in repeated
+            assert repeated["status"] == "OK" and repeated["text"] == local
             assert repeated["material_ref"] in ctx["projection"]["material_refs"]
         return [WAIT]
 

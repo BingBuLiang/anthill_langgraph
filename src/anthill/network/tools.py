@@ -119,7 +119,7 @@ STATIC_CLI_DESCRIPTION = (
 
 class AttributedRead(CliReadProposal):
     """Read or reuse the first window of authorized CLI output. Check status, cli_status
-    and raw_delivery. For next_byte use read_observation with only the observation ID.
+    and raw_delivery. next_byte marks the window boundary, not unseen content.
     Repeating read_cli does not advance. Failed, empty or incomplete output cannot prove absence."""
 
     hypothesis_refs: _HypothesisRefs = ()

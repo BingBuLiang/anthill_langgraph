@@ -113,7 +113,8 @@ async def test_role_adapter_and_task_intersection_reaches_the_sdk_and_adapter(
         assert reply["outcome"] == "EXECUTED"
         if static:
             result = reply["result"]
-            assert "ALREADY_VISIBLE" in (result.get("status"), result.get("raw_delivery"))
+            assert result["raw_delivery"] == "ATTACHED" and result["text"]
+            assert result["reused"] and result["physical_reads"] == 0
         return [("handoff", {"receiver": GDA, "references": []})]
 
     if static:

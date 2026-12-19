@@ -31,9 +31,9 @@ async def test_repeated_first_window_guides_range_free_continuation(tmp_path, mo
             assert tail not in result["text"]
             return [read("ip addr")]
         if n == 3:
-            assert result["raw_delivery"] == "ALREADY_VISIBLE" and "text" not in result
-            assert "first window" in result["guidance"]
-            assert "read_observation" in result["guidance"] and "O1" in result["guidance"]
+            assert result["raw_delivery"] == "ATTACHED" and result["reused"]
+            assert result["text"] == "x" * 8191 + "\n" and result["next_byte"] == 8192
+            assert ctx["repetition_feedback"]["new_material"] is False
             return [("read_observation", {"observation": "O1"})]
         assert n == 4
         assert result["start_byte"] == 8192 and result["text"] == tail
@@ -66,8 +66,8 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
             assert wire.count("sample-EXAMPLE") == 1
             return [read("ip addr")]
         if n == 3:
-            assert view["feedback"][0]["result"]["raw_delivery"] == "ALREADY_VISIBLE"
-            assert "read_observation" not in view["feedback"][0]["result"]["guidance"]
+            result = view["feedback"][0]["result"]
+            assert result["raw_delivery"] == "ATTACHED" and result["text"] == "sample-EXAMPLE\n"
             assert wire.count("sample-EXAMPLE") == 1
             return [read("ip addr", "OTHER")]
         if n == 4:
@@ -275,3 +275,41 @@ async def test_empty_and_denied_reads_leave_the_next_batch_usable(tmp_path, monk
     captures = {"EXAMPLE": {"ip addr": "", "ip route": "route sample\n"}}
     _, _, reads = await run_captures(store, monkeypatch, respond, captures, submitted=wires)
     assert len(wires) >= 3 and reads == [("EXAMPLE", "ip addr"), ("EXAMPLE", "ip route")]
+
+
+async def test_explicit_subset_is_delivered_in_latest_sdk_reply(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "subset.db")
+    wires = []
+    raw = "first line\nsecond line\nthird line\n"
+    request = ("read_observation", {"observation": "O1", "lines": [1, 2]})
+
+    def respond(ctx):
+        n = len(wires)
+        if n == 1:
+            return [read("ip addr")]
+        if n == 2:
+            return [request]
+        if n == 6:
+            return [finish(ctx["projection"]["feedback"])]
+        actual = json.loads(wires[-1]["messages"][-2]["content"])["result"]
+        assert actual["text"] == "first line\nsecond line\n"
+        assert actual["next_byte"] == 23 and "continuation" not in actual
+        assert actual["lines_read"] == [1, 2] and "_redelivered" not in actual
+        assert bool(actual.get("reused")) == (n > 3)
+        if n > 3:
+            hint = ctx["repetition_feedback"]
+            assert hint["count"] == n - 2 and hint["new_material"] is False
+            assert "guidance" not in hint
+        return [request] if n < 5 else [ABSTAIN]
+
+    _, _, reads = await run_captures(
+        store, monkeypatch, respond, {"EXAMPLE": {"ip addr": raw}}, submitted=wires,
+    )
+    assert reads == [("EXAMPLE", "ip addr")]
+    with store.transaction(write=False) as tx:
+        [obs] = tx.observations(CASE)
+        assert obs.observation_id == "O1" and len(obs.raw_output_refs) == 1
+        events = tx.diagnosis_events(CASE)
+        deliveries = [e for e in events if e["kind"] == "material_delivered"]
+        spans = [e["raw_spans"] for e in deliveries]
+        assert sum(isinstance(pins, list) and "window:O1:0:23" in pins for pins in spans) >= 3

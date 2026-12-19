@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from collections import Counter
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,34 @@ def bodies(wire):
         and isinstance(result := json.loads(message["content"]).get("result"), dict)
         and "text" in result and "material_ref" in result
     ]
+
+
+def complete_captures(wire):
+    """Reassemble the wire after a requested excerpt takes priority over older text."""
+    pieces = {}
+    sizes = {}
+    for message in wire["messages"]:
+        if message["role"] != "tool":
+            continue
+        result = json.loads(message["content"]).get("result") or {}
+        if not result.get("material_ref", "").startswith("window:"):
+            continue
+        oid = result["observation_id"]
+        if "text" in result:
+            chunks = [(result["start_byte"], result["end_byte"], result["text"])]
+        else:
+            chunks = [(*p["byte_range"], p["text"]) for p in result.get("text_segments", [])]
+        for start, end, text in chunks:
+            sizes[oid] = result["captured_bytes"]
+            assert len(text.encode()) == end - start
+            pieces.setdefault(oid, []).append((start, end, text))
+    complete = {}
+    for oid, parts in pieces.items():
+        ordered = sorted(parts)
+        assert ordered[0][0] == 0 and ordered[-1][1] == sizes[oid]
+        assert all(left[1] == right[0] for left, right in pairwise(ordered))
+        complete[oid] = "".join(part[2] for part in ordered)
+    return complete
 
 
 async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path, monkeypatch):
@@ -71,8 +100,7 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path
         n = turns[role]
         wire = wires[-1]
         menu = {tool["function"]["name"] for tool in wire["tools"]}
-        current = {r["observation_id"]: r["text"] for r in bodies(wire)
-                   if r["start_byte"] == 0 and r["end_byte"] == r["captured_bytes"]}
+        current = complete_captures(wire)
         assert len({r["material_ref"] for r in bodies(wire)}) == len(bodies(wire))
         if role == SCOPING:
             if n <= 4:
@@ -166,7 +194,8 @@ async def test_implicit_restore_after_pressure_uses_current_wire(tmp_path, monke
         if n == 5:
             return [("read_observation", {"observation": "O1", "byte_range": [0, 13]})]
         if n == 6:
-            assert ctx["projection"]["feedback"][0]["result"]["status"] == "ALREADY_VISIBLE"
+            result = ctx["projection"]["feedback"][0]["result"]
+            assert result["status"] == "OK" and result["text"] == "first record\n"
         return [WAIT]
 
     _, _, physical = await run_captures(
