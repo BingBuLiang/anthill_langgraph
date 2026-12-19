@@ -4,6 +4,7 @@ from collections.abc import Callable
 from hashlib import sha256
 from json import dumps, loads
 from re import match
+from sqlite3 import DatabaseError
 from typing import Protocol
 from urllib.parse import urlsplit
 
@@ -275,6 +276,8 @@ class OpenAIStructuredModel:
                     if revision is not None:
                         wire_context["projection"]["source_revision"] = revision
                     self.validate_input(wire_context)
+                except DatabaseError:
+                    raise _unsent("STORAGE_ERROR") from None
                 except (ContractViolation, PermissionDenied):
                     raise _unsent("MODEL_WIRE_AUTHORITY_CHANGED") from None
             submitted = wire_context
@@ -320,7 +323,7 @@ class OpenAIStructuredModel:
                 )
         except APIError as error:
             # The SDK wraps request-hook failures as connection errors.
-            if isinstance(error.__cause__, ModelCallFailed):
+            if isinstance(error.__cause__, (ModelCallFailed, DatabaseError)):
                 raise error.__cause__ from None
             if submitted is not None and _context_rejected(error):
                 self._trace.append("provider_failure", {**binding, "reason_code": "LLM_INPUT_LIMIT"})

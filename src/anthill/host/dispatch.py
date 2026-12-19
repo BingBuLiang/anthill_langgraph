@@ -249,7 +249,7 @@ def dispatch(
             elif name in {"save_diagnosis", "finish_diagnosis"}:
                 detail = result_reference(tx, case_id, actor, name, args, error)
             feedback["detail"] = [detail]
-    except (DomainError, RuntimeError):
+    except (DomainError, RuntimeError, TimeoutError):
         if name in ACTIONS:
             raise
         feedback = _TOOL_FAILURE
@@ -280,7 +280,9 @@ def complete_external(tx, case_id, turn, ordinal, commit, value, error):
     if ended or not tx.external_started(case_id, turn, ordinal):
         raise ContractViolation("INACTIVE_TURN")
     owner, limits = tx.execution(case_id)
-    if time() >= limits["deadline"]:
+    if error == "STORAGE_ERROR":
+        terminate(tx, case_id, owner, error)
+    elif time() >= limits["deadline"]:
         terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
     rows = tx.instances(case_id)
     late = rows[owner]["status"] == "DONE" or rows[actor]["status"] == "DONE"
@@ -289,7 +291,7 @@ def complete_external(tx, case_id, turn, ordinal, commit, value, error):
     try:
         with tx.savepoint():
             result = commit(tx, value, error)
-    except (ValueError, RuntimeError, DomainError):
+    except (ValueError, RuntimeError, DomainError, TimeoutError):
         error = "TOOL_ERROR"
     if late:
         tx.record(case_id, kind="late_return", actor=actor, turn=turn, ordinal=ordinal)
@@ -307,7 +309,7 @@ def _record_action(tx, case_id, event):
     """Commit a local failure and its system receipts with the failed action."""
     tx.record(case_id, **event)
     actor = event["actor"]
-    if (event["outcome"] == "FAILED" and event.get("reason_code") == "TOOL_ERROR"
+    if (event["outcome"] == "FAILED" and event.get("reason_code") in {"TOOL_ERROR", "TIMEOUT"}
             and actor != tx.execution(case_id)[0]):
-        terminate(tx, case_id, actor, "TOOL_ERROR")
+        terminate(tx, case_id, actor, event["reason_code"])
     return event

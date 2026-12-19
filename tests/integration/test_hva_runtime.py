@@ -256,7 +256,11 @@ async def test_two_verified_results_with_shared_claim(tmp_path, monkeypatch):
         if ctx["events"]:
             [report] = [event["message"] for event in ctx["events"]]
             name, args = proposal(report["hypothesis"], [report["message_id"]])
-            args["locations"][0]["object"] = "input" if report["request_id"] == "Q1" else "output"
+            if report["request_id"] == "Q1":
+                args["locations"].append({**args["locations"][0], "object": "input"})
+            else:
+                args["locations"][0]["object"] = "output"
+                args["summary"] = "Output is closed."
             return [(name, args)]
         if not feedback:
             append_observation(store)
@@ -265,13 +269,22 @@ async def test_two_verified_results_with_shared_claim(tmp_path, monkeypatch):
             targets.extend(feedback[0]["result"]["hypotheses"])
             return [request("H1", "Review input."), WAIT]
         if feedback[0]["result"] == "R1":
+            progress = feedback[0]["diagnostic_progress"]
+            [review] = progress["reviews"][targets[0]]
+            assert review["verdict"] == "SUPPORTED" and review["applicable"]
+            assert progress["open_hypotheses"] == targets[1:]
             return [request("H2", "Review output."), WAIT]
         assert feedback[0]["result"] == "R2", feedback
-        return [("finish_diagnosis", {"results": ["R1", "R2"]})]
+        assert [r["result_ref"] for r in feedback[0]["saved_results"]] == ["R1", "R2"]
+        return [("finish_diagnosis", {"results": ["R1", "R2", "R1"]})]
 
     result, _ = await diagnose(store, monkeypatch, respond)
     assert len(set(authors)) == 2
     assert result.status == "COMPLETED"
+    assert result.diagnostic_decision == "complete"
+    assert [(r.result_id, len(r.locations)) for r in result.diagnosis_result.results] == [
+        ("R1", 2), ("R2", 1),
+    ]
     assert [next(iter(row.mechanisms)) for row in result.diagnosis_result.results] == targets
     with store.transaction(write=False) as tx:
         assert result.diagnosis_result.source_bindings["E1"].citation_actors == (

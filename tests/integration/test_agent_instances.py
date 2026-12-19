@@ -99,7 +99,10 @@ async def test_workspace_history_receipts_and_checkpoint_survive_reopen(tmp_path
 
 
 @pytest.mark.parametrize(
-    "failure", ["checkpoint", "capacity", "model", "tool", "budget", "deadline"]
+    "failure", [
+        "checkpoint", "capacity", "model", "tool", "sync_timeout", "io_timeout",
+        "storage", "io_storage", "budget", "deadline",
+    ],
 )
 async def test_failure_boundary_and_unbound_inform(tmp_path, monkeypatch, failure):
     from test_runtime_evaluation import CANDIDATE, GDA, HVA, WAIT, diagnose
@@ -131,14 +134,39 @@ async def test_failure_boundary_and_unbound_inform(tmp_path, monkeypatch, failur
     monkeypatch.setattr(loop, "load_context", load_input)
     monkeypatch.setattr(loop, "prepare", prepare_input)
     monkeypatch.setattr(loop, "reserve", reserve_input)
-    if failure == "tool":
+    if failure == "storage":
+        from anthill.host import runtime
+
+        validate = runtime.validate_runtime_input
+
+        def validate_wire(store, cid, context, *args, **kwargs):
+            if context["capability"] == HVA:
+                raise sqlite3.OperationalError("shared database unavailable")
+            return validate(store, cid, context, *args, **kwargs)
+
+        monkeypatch.setattr(runtime, "validate_runtime_input", validate_wire)
+    if failure in {"io_timeout", "io_storage"}:
+        from anthill.host import executor
+
+        async def failed_read():
+            if failure == "io_storage":
+                raise sqlite3.OperationalError("shared database unavailable")
+            raise TimeoutError
+
+        def prepare_read(*args, **kwargs):
+            return failed_read, lambda tx, value, error: None
+
+        monkeypatch.setattr(executor, "read_observation", prepare_read)
+    if failure in {"tool", "sync_timeout"}:
         from anthill.host import executor
 
         def broken(*args, **kwargs):
+            if failure == "sync_timeout":
+                raise TimeoutError
             raise RuntimeError("local tool failure")
 
         monkeypatch.setattr(executor, "query_structure", broken)
-    calls = []
+    calls, attempts = [], []
 
     def respond(ctx):
         if ctx["capability"] == HVA:
@@ -146,7 +174,11 @@ async def test_failure_boundary_and_unbound_inform(tmp_path, monkeypatch, failur
                 import httpx
 
                 return httpx.Response(503, json={"error": "offline failure"})
-            assert failure == "tool"
+            if failure in {"io_timeout", "io_storage"}:
+                assert not attempts
+                attempts.append(ctx)
+                return [("read_observation", {"observation": "O1"})]
+            assert failure in {"tool", "sync_timeout"}
             return [("query_topology", {})]
         assert ctx["capability"] == GDA
         calls.append(ctx)
@@ -171,7 +203,13 @@ async def test_failure_boundary_and_unbound_inform(tmp_path, monkeypatch, failur
     with store.transaction(write=False) as tx:
         assert not tx.relations(case)
         assert all(row["status"] == "DONE" for row in tx.instances(case).values())
-        if failure == "deadline":
+        if failure in {"storage", "io_storage"}:
+            assert result.termination["reason_code"] == "STORAGE_ERROR"
+            assert len(calls) == 2
+            if failure == "storage":
+                assert any(e["kind"] == "not_dispatched" for e in tx.diagnosis_events(case))
+            assert not any(e["kind"] == "agent_failed" for e in tx.diagnosis_events(case))
+        elif failure == "deadline":
             assert result.termination["reason_code"] == "CASE_DEADLINE_REACHED"
         elif failure == "budget":
             assert result.termination["reason_code"] == "BUDGET_EXHAUSTED"

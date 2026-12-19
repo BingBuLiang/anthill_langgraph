@@ -3,6 +3,7 @@
 import asyncio
 from hashlib import sha256
 from json import dumps
+from sqlite3 import DatabaseError
 from time import time
 from uuid import uuid4
 
@@ -468,6 +469,8 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
         dispatched = exc.stage != "BEFORE_DISPATCH"
         error = (exc.code if not dispatched or exc.stage == "PROVIDER_REJECTED" or exc.code == "LLM_CASE_DEADLINE"
                  else "INVALID_MODEL_OUTPUT")
+    except DatabaseError:
+        error = "STORAGE_ERROR"
     except Exception:
         error = "PROVIDER_ERROR"
 
@@ -503,9 +506,7 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
             tx.record(case_id, kind="model_failure", actor=actor, turn=turn, reason_code=error,
                       **({"finish_reason": "length"} if truncated else {}))
             tx.end_turn(case_id, turn)
-            if error == "CANCELLED":
-                terminate(tx, case_id, owner, error)
-            elif error == "BUDGET_EXHAUSTED":
+            if error in {"CANCELLED", "STORAGE_ERROR", "BUDGET_EXHAUSTED"}:
                 terminate(tx, case_id, owner, error)
             elif error == "LLM_CASE_DEADLINE" or time() >= limits["deadline"]:
                 terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
@@ -586,6 +587,8 @@ async def _turn(
                 error = "CANCELLED"
             except TimeoutError:
                 error = "TIMEOUT"
+            except DatabaseError:
+                error = "STORAGE_ERROR"
             except Exception:
                 error = "TOOL_ERROR"
             with store.transaction() as tx:
