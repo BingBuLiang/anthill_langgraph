@@ -1,5 +1,20 @@
 # Anthill Diagnostic Ledger W2 独立验收
 
+## 当前结论 · 取消 W09 后的复验
+
+修正提交 `18d2b669` 基于 `e94d4340`。**W09 已取消。** 下方原始验收记录仅供追溯，其中 GDA 创建及修订 Claim、专用 Schema、旧菜单尺寸和旧测试预期已失效。[W3 实施要求](Anthill_Diagnostic_Ledger_W3_Implementation.md) 已同步。
+
+- GDA 记录 Evidence，构建、调查和修订 Hypothesis，引用已交付的 HVA Claim 并维护账本。HVA 验证具体命题并创建、修订自己的 Claim。Scoping 无认知图写工具。
+- 三份角色配置显式列出非通信工具，包括 `wait`，仅 GDA 声明 `finish_diagnosis`。通信仍由 Host 按协议提供。菜单和 dispatch 依据配置与当前可用工具核对，移除了 GDA 专用 Claim Schema、操作分支和 Graph 的角色授权表。保留实际生产者、任务、委托、来源、版本及交付核查。三个角色指纹均改变，沿用 RECOVERY_ROLE_CHANGED 保护。SQLite 仍为 34。
+- `test_selected_handoff_and_independent_verification_outside_focus` 的离线 SDK 紧凑 tools JSON 中，GDA 从 23,942 降至 22,624 字节。HVA 16,820、Scoping 15,345 字节均不变。仅 HVA 有 `record_claims`。容量测试相应调整离线样本边界，保留完整、分页、退出和恢复检查，未改生产预算。
+- `test_independent_discovery_and_result` 中 GDA 从 E1 创建 H1。HVA1 记录 C1/C2，先 INFORM 再 REPORT，重启后无重复提交。GDA 尝试修订 C2 被拒，引用 C2/C1 创建 H2 和登记 PBR 引用成功。没有 H2 独立报告时保存被拒。HVA2 形成自己的 Claim 并正式报告后保存 R1 成功。无关 Claim 不影响结案，修订实际依赖或目标假设时旧结果不能通过复核。
+- `test_general_has_no_claim_tool_even_with_delivered_evidence` 验证已交付 E1 也不授权 GDA 写 Claim。`test_claim_grant_follows_configured_tools` 用自定义测试角色验证配置授权。`test_save_grant_does_not_expose_or_authorize_finish` 验证保存不隐含结案。原 Graph 层按角色名拒绝 Scoping 的断言移至真实 Host 调用，Graph 测试保留跨作者拒绝。
+- 离线定向复测 106 通过，含 W2 的 7 项、W1 的 10 项及通信、工具、Context、Evidence、Graph 相关测试。全仓由 1437 通过、19 失败、31 跳过变为 **1439 通过、19 失败、31 跳过**。失败与跳过摘要逐行相同。变更 Python 文件的 Ruff 149 项、Pyright 112 项存量诊断与原提交按文件、规则及信息比对无新增。结论为 PASS WITH LIMITATIONS，原有全仓失败仍在。未实施 W3。
+
+---
+
+## 原始 W2 验收记录（修正前）
+
 ## 一、基线和 W2-A 核查
 
 开始于干净的 codex/diagnostic-ledger-w0-w1，HEAD 为 60242c73，含 eb4633d5、d635abe3 及已跟踪的 W1 报告。git branch --contains d635abe3 当时仅列出该分支，故从它新建 codex/diagnostic-ledger-w2。核对根 AGENTS.md、Ledger v1.0、Workflow v1.0、Architecture v1.1 和 W1 验收报告。
