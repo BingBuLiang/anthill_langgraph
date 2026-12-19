@@ -7,6 +7,7 @@ import pytest
 
 from anthill.agents.general_diagnosis.terminal import ConcludeAction
 from anthill.context.cognition import project_knowledge
+from anthill.context.topology import focused_devices
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.observations import ObservationRecord, ObservationStatus, RawOutputRef
 from anthill.evidence.pool import EvidenceSpan
@@ -122,6 +123,29 @@ def test_scoping_current_authorized_topology_only(snapshot):
     assert [edge["id"] for edge in graph["edges"]] == ["e1", "e2"]
     assert set(graph["edges"][0]) == {"id", "source", "relation", "target"}
     assert "secret" not in json.dumps(view)
+
+
+def test_focus_requires_visible_unambiguous_ownership_and_device():
+    pool = TopologyPool(case_id=CASE)
+    for device, source in [("B", "E1"), ("C", "E2"), ("D", "E1")]:
+        pool.apply(UpsertNode(id=device, type="router", basis="observed", sources=[source]))
+    for port, owner, source in [
+        ("visible", "B", "E1"), ("hidden-node", "C", "E1"),
+        ("hidden-owner", None, "E1"), ("hidden-owner", "B", "E2"),
+        ("ambiguous", "B", "E1"), ("ambiguous", "C", "E1"),
+        ("missing", "A", "E1"), ("unreadable", "D", "E1"),
+    ]:
+        pool.apply(UpsertNode(id=port, type="interface", basis="observed", sources=[source],
+                              note="Interface identity" if owner is None else "Interface ownership",
+                              properties={"device": owner} if owner else {}))
+    visible = select_topology(pool, lambda ref, basis: ref == "E1")
+    assert "device" not in visible.nodes["hidden-owner"].properties
+    assert "C" not in visible.nodes
+    readable = {"A", "B", "C"}
+    assert focused_devices(visible, {"visible"}, set(), readable) == {"B"}
+    ports = {"hidden-node", "hidden-owner", "ambiguous", "missing", "unreadable"}
+    assert not focused_devices(visible, ports, {"C"}, readable)
+    assert "A" not in visible.nodes
 
 
 def test_gda_no_display_caps_no_loss_of_existing_results(snapshot):

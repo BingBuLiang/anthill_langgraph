@@ -10,6 +10,7 @@ from anthill.context.feedback import repetition_feedback, topology_discovery_fee
 from anthill.context.history import message_view, project_message, segment, unique_text
 from anthill.context.ledger import compact_ledger, investigation_view
 from anthill.context.observation import evidence_metadata, observation_index
+from anthill.context.topology import focused_devices
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.anchors import capture_for, verify_slice
 from anthill.evidence.coverage import range_gaps
@@ -397,14 +398,17 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         targets.update(p for p in focus if p.startswith(("hyp:", "claim:")))
     topology_pins = {f"{key}@{topology_version(row)}": row for key, row in structure.items()}
     selected = focus & topology_pins.keys()
-    if selected:
+    if selected or assigned:
         nodes = {topology_pins[p]["id"] for p in selected if p.startswith("topology:node:")}
         for p in tuple(selected):
             if p.startswith("topology:edge:"):
                 edge = topology_pins[p]
                 nodes.update((edge["source"], edge["target"]))
+        # Additional device details do not expand the original edge selection.
+        fault_targets = {d for h in assigned.values() for d in h.fault_targets}
+        details = nodes | focused_devices(selection, nodes, fault_targets, case.task.readable_devices)
         selected.update(p for p, row in topology_pins.items() if (
-            row["id"] in nodes if p.startswith("topology:node:") else
+            row["id"] in details if p.startswith("topology:node:") else
             row["source"] in nodes and row["target"] in nodes
         ))
     source_refs = {pin for pin in focus if pin.startswith("E")}

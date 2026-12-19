@@ -5,6 +5,27 @@ from anthill.topology.query import source_lookup
 from anthill.topology.versions import topology_version
 
 
+def focused_devices(pool, node_ids, fault_targets, readable):
+    """Resolve explicit device IDs and one level of ownership in the visible graph."""
+    devices = set(fault_targets)
+    for key in node_ids:
+        node = pool.nodes[key]
+        if node.type.lower() == "interface":
+            owners = {v.value.strip().upper() for v in node.properties.get("device", ())
+                      if isinstance(v.value, str)}
+            if len(owners) == 1:
+                devices.update(owners)
+    devices.intersection_update(readable)
+    if not devices:
+        return set()
+    matches = {}
+    for key, node in pool.nodes.items():
+        device = key.upper()
+        if device in devices and node.type.lower() != "interface":
+            matches.setdefault(device, set()).add(key)
+    return {key for keys in matches.values() if len(keys) == 1 for key in keys}
+
+
 def topology_overview(pool, can_view, verification):
     # An overview does not deliver the detailed entity or authorize a citation.
     basis = pool.citation_basis()

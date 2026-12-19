@@ -97,12 +97,14 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
     if role_id == "diagnosis.general":
         assert "逐项分析" in instructions
         assert "每次" in instructions and "仅委托一个 Hypothesis 的明确版本" in instructions
+        assert "`targets`" in instructions and "已知设备、接口或连接" in instructions
         assert "局部横向调查的实际范围" in instructions and "更新 Diagnostic Ledger" in instructions
         assert "update_ledger" in mentioned and "record_claims" not in instructions
         assert "不创建或修订 Claim" in instructions and "再次确认结案" in instructions
         assert "重新打开" in instructions and "不为结案" in instructions
     if role_id == "diagnosis.verifier":
         assert "受托假设直接涉及的候选故障设备" in instructions
+        assert "`query_topology`" in instructions and "未识别某项功能不能证明该功能不存在" in instructions
         assert "分别说明独立验证和局部横向调查" in instructions
         assert "不生成或修改 Hypothesis" in instructions
         assert "报告获接受且没有待处理工作时再等待" in instructions

@@ -379,16 +379,75 @@ async def test_interface_handoff_device_scope(tmp_path, monkeypatch, include_dev
         store, monkeypatch, configs, steps, "SZ_AR cannot reach PE3.",
     )
     shown = {n["id"]: n["properties"] for n in initial["nodes"]}
-    assert set(shown) == set(ports) | set(owners)
+    assert set(shown) == set(ports) | set(ports.values())
     assert [e["id"] for e in initial["edges"]] == ["e1"]
     for port, owner in ports.items():
         assert shown[port]["device"][0]["value"] == owner
+    # Projection adds context, but only explicit handoff references seed the ledger.
     assert rows(store) == [item(d, refs=[], note="") for d in owners]
-    if include_devices:
-        assert shown["PE3"]["observed_features"][0]["value"] == "MPLS"
-        assert shown["SZ_AR"]["observed_features"][0]["value"] == "BGP"
+    assert shown["PE3"]["observed_features"][0]["value"] == "MPLS"
+    assert shown["SZ_AR"]["observed_features"][0]["value"] == "BGP"
     with store.transaction(write=False) as tx:
         assert tx.topology(CASE).nodes["AGG_SW_01"].properties["observed_features"][0].value == "STP"
+
+
+@pytest.mark.parametrize(("targets", "fault_targets", "expected"), [
+    (["B"], [], {"B"}),
+    (["p1"], [], {"p1", "B"}),
+    (["e1"], [], {"B", "C"}),
+    (["e2"], [], {"p1", "p2", "B", "C"}),
+    (["p1", "p3"], [], {"p1", "p3", "B"}),
+    ([], ["B"], {"B"}),
+    (["p1"], ["C"], {"p1", "B", "C"}),
+    (["B:unknown"], [], {"B:unknown"}),
+    (["p4"], [], {"p4", "D"}),
+    ([], [], None),
+])
+async def test_request_topology_focus(tmp_path, monkeypatch, targets, fault_targets, expected):
+    store = SQLiteDomainStore(tmp_path / "focus.db")
+    ports = {"p1": "B", "p2": "C", "p3": "b", "p4": "D"}
+    graph = record_nodes(
+        ["task:question"], *(dict(id=d, type="device") for d in "BCD"),
+        *(dict(id=p, type="interface", properties={"device": d}) for p, d in ports.items()),
+        dict(id="B:unknown", type="interface"), basis="unresolved", note="Check endpoints.",
+        relations=[dict(source=a, relation="link", target=b)
+                   for a, b in [("B", "C"), ("p1", "p2"), ("C", "D")]],
+    )
+    steps = [graph, read(COMMAND, "B"), read(COMMAND, "C"), query(),
+             handoff("e1", "e2", "p3", "p4", "B:unknown", "D")]
+    hypothesis = {"mechanism": "An ACL on B blocks traffic to C.", "fault_targets": fault_targets}
+    request = {"receiver": "HVA", "hypothesis": "H1", "targets": targets}
+    general = [[("record_hypotheses", {"hypotheses": [hypothesis]})], [("request", request), WAIT]]
+
+    def respond(ctx):
+        if ctx["capability"] == SCOPING:
+            return [steps.pop(0)]
+        if ctx["capability"] == GDA:
+            return general.pop(0) if general else [WAIT]
+        return [inconclusive("Q1", "Pending verification."), WAIT]
+
+    captures = {"B": {COMMAND: INITIAL}, "C": {COMMAND: "stp enable\n"}, "D": {COMMAND: "return"}}
+    _, wires, _ = await run_captures(store, monkeypatch, respond, captures,
+                                     root=SCOPING, question="B cannot reach C.")
+    first = next(ctx for ctx in wires if ctx["capability"] == HVA)
+    [lookup] = actions(store, "query_topology")
+    with store.transaction(write=False) as tx:
+        assert tx.instances(CASE)[lookup["actor"]]["capability"] == SCOPING
+    message = next(e["message"] for e in first["events"] if "message" in e)
+    assert message.get("targets", []) == targets
+    top = first["projection"]["topology"]
+    shown = {n["id"]: n for n in top["nodes"]}
+    assert len(shown) == len(top["nodes"])
+    if expected is None:
+        assert top["scope"] == "assignment_authorized"
+        assert "B" in shown and all("properties" not in n for n in shown.values())
+        return
+    assert top["scope"] == "message_focus" and set(shown) == expected
+    assert {e["id"] for e in top["edges"]} == set(targets) & {"e1", "e2"}
+    for device in expected & set(captures):
+        properties = shown[device].get("properties", {})
+        actual = {v["value"] for v in properties.get("observed_features", [])}
+        assert actual == {"B": {"ACL", "OSPF"}, "C": {"STP"}, "D": set()}[device]
 
 
 async def test_handoff_review_adds_related_device_without_inventing_link(tmp_path, monkeypatch):
