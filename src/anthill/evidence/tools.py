@@ -143,18 +143,17 @@ class ReadObservation(StrictModel):
             )
         return self
 class RecordEvidence(StrictModel):
-    """Select minimal sufficient excerpts from an O observation as shared E evidence.
-    Keep necessary context. Use separate ranges for disjoint excerpts. Invalid ranges
-    reject the whole batch. Success releases prior visible windows for this observation.
-    [] releases without creating evidence or proving absence. Restore with read_observation.
-    Cite returned E IDs only after delivery."""
+    """Record minimal sufficient excerpts from an authorized observation in the shared
+    Evidence Pool. Use separate ranges for disjoint excerpts. Invalid ranges reject
+    the whole batch. Cite returned Evidence IDs only after delivery.
+    An empty selection records no evidence and does not establish absence.
+    Recording evidence never releases observation windows. Context limits still apply."""
 
     observation_id: ObservationId = Field(description="Authorized observation ID, e.g. O7.")
     line_ranges: list[tuple[Line, Line]] = Field(
         description=(
             "Inclusive [first, last] pairs using global line numbers starting at 1. "
-            "Select only relevant lines and necessary context. "
-            "Use separate ranges for non-contiguous excerpts."
+            "Include relevant facts and necessary context. Use [] to select nothing."
         )
     )
 
@@ -255,6 +254,9 @@ def inspect(tx, case_id, actor, args: InspectEvidenceAction | RecordEvidence, *,
     raw = next(r for r in source.raw_output_refs if r.stream == "stdout")
     if span and capture_for(source, span) != raw:
         raise PermissionDenied("EVIDENCE_UNAVAILABLE")
+    if creating and not args.line_ranges:
+        charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
+        return {"status": "UNCHANGED", "observation_id": oid, "evidence_refs": []}
     reserve_tool(tx, case_id, {
         BudgetResource.EVIDENCE_ACCESS: 1, BudgetResource.ARCHIVE_SCAN_BYTES: raw.captured_bytes,
     }, uuid4().hex, settle=True)
@@ -273,7 +275,7 @@ def inspect(tx, case_id, actor, args: InspectEvidenceAction | RecordEvidence, *,
         pins = [register_span(tx, case_id, oid, raw, start, data[start:end]).span_id
                 for start, end in bounds]
         receipt = {"status": "RECORDED", "observation_id": oid, "evidence_refs": pins}
-        if pins and tx.changes == before:
+        if tx.changes == before:
             receipt.update(status="UNCHANGED", message="These spans already exist. No new evidence was created.")
         return receipt
 

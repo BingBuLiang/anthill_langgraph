@@ -221,17 +221,20 @@ async def test_skill_fold_keeps_body_and_recovers_exact_text(tmp_path):
     assert results(context())[-1]["result"]["interactions"][-1]["result"]["content"] == original
 
 
-async def test_scp_records_closed_and_unseen_without_reopening(tmp_path):
+async def test_empty_selection_preserves_partial_window_and_unseen_range(tmp_path):
     store = SQLiteDomainStore(tmp_path / "scp.db")
     record, call, context, actor, hooks = archive_case(store)
     case = record(data=b"z" * 4000).case_id
-    first = await call(byte_range=[0, 4000])
+    await call(byte_range=[0, 4000])
     original = context()
     partial = fit(store, actor, original, hooks["project"], len(json.dumps(original)) - 1000)
     await call("record_evidence", observation_id="O1", line_ranges=[], presented=partial)
     manifest = context()["projection"]["source_revision"]["presentation"]
-    assert manifest["resident"] == manifest["outstanding"] == []
-    assert manifest["closed"] == [[first["turn"], 0, "window:O1:0:4000", "SCP", [[2000, 4000]]]]
+    assert manifest["resident"] == [["O1", "stdout", 0, 2000, "window:O1:0:2000"]]
+    assert manifest["outstanding"] == [
+        {"ref": "window:O1:0:4000", "byte_range": [2000, 4000], "reason": "CONTEXT_LIMIT"}
+    ]
+    assert not manifest.get("closed")
     with store.transaction(write=False) as tx:
         _, event = list(tx.actor_events(case, actor, kinds=("context_checkpoint",)))[-1]
         assert manifest["checkpoint_ref"] == event["state"]["checkpoint_ref"]
