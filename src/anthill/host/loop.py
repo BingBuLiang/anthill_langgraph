@@ -642,6 +642,7 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
                handoff=bool(handoff) or voluntary,
                delivery_cost=context["projection"].get("source_revision", {}).get("delivery_cost"))
 
+    retry_truncated = False
     with store.transaction() as tx:
         owner, _ = tx.execution(case_id)
         instances = tx.instances(case_id)
@@ -664,7 +665,6 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
             tx.record(case_id, kind="model_failure", actor=actor, turn=turn, reason_code=error,
                       **({"finish_reason": "length"} if truncated else {}))
             tx.end_turn(case_id, turn)
-            retry_truncated = False
             if error in {"CANCELLED", "STORAGE_ERROR", "BUDGET_EXHAUSTED"}:
                 terminate(tx, case_id, owner, error)
             elif error == "LLM_CASE_DEADLINE" or time() >= limits["deadline"]:
@@ -696,12 +696,13 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
                 tx.record(case_id, kind="retry", actor=actor, turn=turn, reason_code=error)
             else:
                 terminate(tx, case_id, actor, error)
-            if retry_truncated:
-                # No action batch will run for this confirmed input.
-                retry_features(tx, case_id, prepared.authorize, turn=turn)
         else:
             record_reply(tx, case_id, actor, turn, message)
 
+    if retry_truncated:
+        # As on the action path, commit delivery and its backlog before recovery.
+        with store.transaction() as tx:
+            retry_features(tx, case_id, prepared.authorize, turn=turn)
     if error == "CANCELLED":
         raise asyncio.CancelledError
     return None if error else turn

@@ -9,8 +9,9 @@ from test_ca_a_structural_discovery import read, run_captures
 from test_diagnostic_ledger import CAPTURES, COMMAND, actions, item, rows, update
 from test_feature_recovery import create, deliver, fail
 from test_ledger_c4 import FINISH, checked, workflow
+from test_ledger_w2 import request
 from test_ledger_w4 import reviews, snapshot
-from test_runtime_evaluation import CASE, GDA, HVA, WAIT
+from test_runtime_evaluation import CASE, GDA, HVA, WAIT, inconclusive
 from test_structural_assertions_k4 import SCOPING
 
 from anthill.case.ledger import LedgerEntry
@@ -93,6 +94,58 @@ async def test_finish_between_read_and_input(tmp_path, monkeypatch, worker, para
         receipts = tx.actor_events(CASE, action["actor"], kinds=("material_delivered",))
         assert any(origin in e.get("origins", ()) and origin[2] in e["raw_spans"]
                    for _, e in receipts)
+
+
+@pytest.mark.parametrize("parallel", [1, 2])
+@pytest.mark.parametrize("pause", ["wait", "report"])
+async def test_suspended_reader_resumes_delivery(tmp_path, monkeypatch, parallel, pause):
+    store = SQLiteDomainStore(tmp_path / "suspended.db")
+    wake = ("inform", {"receiver": HVA, "note": "Review B's configuration."})
+    delivered = []
+
+    def attempt(n, ctx):
+        if n == 0:
+            return [request("H1", "E1"), WAIT] if pause == "report" else [wake]
+        if n in (1, 2, 3):
+            with store.transaction(write=False) as tx:
+                peer = next(r for r in tx.instances(CASE).values() if r["capability"] == HVA)
+                assert peer["status"] == "SUSPENDED" and not peer["turn"]
+                assert not tx.relations(CASE) and tx.saved_result(CASE, "R1")
+                assert tx.feature_backlog(CASE) == ({}, set())
+            assert not delivered and rows(store) == [checked()]
+            if n > 1:
+                [denial] = ctx["projection"]["feedback"]
+                assert denial["reason_code"] == "INVESTIGATION_PENDING"
+                assert "inform" in denial["guidance"] and "B" in denial["guidance"]
+            return [wake] if n == 3 else [FINISH]
+        if n == 4:
+            assert ctx["events"][0]["system"]["added_features"] == ["OSPF"]
+            assert rows(store)[1] == item(feature="OSPF", note="", refs=[])
+            return [update(checked(feature="OSPF"))]
+        assert n == 5
+        return [FINISH]
+
+    base = workflow(attempt, initial=[update(checked())])
+
+    def respond(ctx):
+        if ctx["capability"] == HVA and actions(store, "save_diagnosis"):
+            if len(actions(store, "read_cli")) == 1:
+                end = WAIT if pause == "wait" else inconclusive("Q2", "Return path unknown.")
+                return [read(CONFIG, "B"), end]
+            feedback = ctx["projection"]["feedback"]
+            delivered.append(next(e["result"]["text"] for e in feedback if e["name"] == "read_cli"))
+            return [WAIT]
+        return base(ctx)
+
+    result, _, reads = await run_config(
+        store, monkeypatch, respond, max_concurrent_model_calls=parallel,
+    )
+    assert result.diagnostic_decision == "complete"
+    assert reads == [("B", COMMAND), ("B", CONFIG)] and delivered == ["ospf 1\n"]
+    assert reviews(store) == [[], []]
+    assert [a.get("reason_code") for a in actions(store, "finish_diagnosis")] == [
+        "INVESTIGATION_PENDING", "INVESTIGATION_PENDING", None,
+    ]
 
 
 @pytest.mark.parametrize("mode", ["page", "tail", "cache", "visible", "index", "failed", "other"])
@@ -301,6 +354,56 @@ async def test_truncated_delivery_recovers_via_application(tmp_path, monkeypatch
     with store.transaction(write=False) as tx:
         assert tx.feature_backlog(CASE) == ({}, set())
     assert rows(store)[1] == item(feature="OSPF", refs=[], note="")
+
+
+async def test_truncated_retry_failure_preserves_committed_delivery(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "retry-fault.db")
+    run = runtime.run_case
+    lookup = DomainTransaction.pending_feature_snapshot
+    cut = False
+
+    def attempt(n, ctx):
+        nonlocal cut
+        cut = n == 1
+        return [read(CONFIG, "B")] if n == 0 else [WAIT]
+
+    def wire(ctx, payload):
+        if cut:
+            payload["choices"][0]["finish_reason"] = "length"
+
+    def interrupt(tx, case, device):
+        if device in tx.feature_backlog(case)[1]:
+            raise sqlite3.OperationalError("staged lookup failed")
+        return lookup(tx, case, device)
+
+    async def restart(db, case, **kwargs):
+        with patch.object(features, "publish_features", fail), \
+                patch.object(DomainTransaction, "pending_feature_snapshot", interrupt):
+            with pytest.raises(sqlite3.OperationalError, match="staged lookup failed"):
+                await run(db, case, **kwargs)
+        reopened = SQLiteDomainStore(db.path)
+        with reopened.transaction(write=False) as tx:
+            assert tx.feature_backlog(case) == ({}, {"B"})
+            events = tx.diagnosis_events(case)
+            [receipt] = [e for e in events if "window:O2:0:7" in e.get("raw_spans", ())]
+            [retry] = [e for e in events if e.get("reason_code") == "OUTPUT_TRUNCATED"]
+            assert receipt["turn"] == retry["turn"]
+            assert tx.turn(case, retry["turn"])[2]
+            used = tx.budget(case)[1].used
+        with patch.object(feature_enrichment, "detect_features", side_effect=fail) as scan:
+            result = await run(reopened, case, **kwargs | {"recover": True})
+            scan.assert_not_called()
+        with reopened.transaction(write=False) as tx:
+            assert tx.feature_backlog(case) == ({}, set())
+            assert tx.budget(case)[1].used[Budget.MODEL_RAW_BYTES] == used[Budget.MODEL_RAW_BYTES]
+            assert [e for e in tx.diagnosis_events(case)
+                    if e.get("reason_code") == "OUTPUT_TRUNCATED"] == [retry]
+        return result
+
+    monkeypatch.setattr(runtime, "run_case", restart)
+    _, _, reads = await run_config(store, monkeypatch, workflow(attempt), wire_reply=wire)
+    assert reads == [("B", COMMAND), ("B", CONFIG)]
+    assert rows(store)[1] == item(feature="OSPF", note="", refs=[])
 
 
 @pytest.mark.parametrize("mode", ["normal", "restart", "scope", "unknown", "done"])

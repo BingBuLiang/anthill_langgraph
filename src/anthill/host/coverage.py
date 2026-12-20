@@ -13,7 +13,7 @@ from anthill.case.records import current_epochs
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.anchors import window_ref
 from anthill.evidence.capture import is_configuration_source
-from anthill.evidence.sources import material
+from anthill.evidence.sources import material, verified_restore
 from anthill.host.history import SCOPING
 from anthill.host.instances import ROOT_TASK
 from anthill.host.policy import authorized_stdout
@@ -49,10 +49,10 @@ def outstanding_work(tx, case_id, actor, instances):
 
 
 def _pending_config(tx, case, actor, instances, journal, devices):
-    """Only the latest response batch can still be a peer's next tool feedback."""
+    """WAIT and REPORT can suspend a reader before its next tool feedback."""
     readers = {
         key for key, row in instances.items()
-        if key != actor and row["status"] == "RUNNING"
+        if key != actor and row["status"] in {"RUNNING", "SUSPENDED"}
         and (row["task_id"] == ROOT_TASK
              or (row["task_id"] is None and row["capability"] == SCOPING))
     }
@@ -81,9 +81,18 @@ def _pending_config(tx, case, actor, instances, journal, devices):
                     or (reader, event["turn"], event["ordinal"], pin) in delivered):
                 continue
             source = tx.observation(case.case_id, oid)
-            if (authorized_stdout(case, source) and source.device.upper() in devices
-                    and is_configuration_source(source)):
-                return f"Await delivery of configuration feedback on {source.device}."
+            if (source is None or source.device.upper() not in devices
+                    or not is_configuration_source(source)
+                    or verified_restore(tx, case.case_id, result, material=None) is None):
+                continue
+            peer = instances[reader]
+            if peer["status"] == "SUSPENDED":
+                guidance = (f"Use inform to ask {peer['capability']} to review pending "
+                            f"configuration feedback on {source.device}.")
+                if hypothesis := peer["hypothesis_id"]:
+                    guidance += f" If there are multiple verifiers, use request for {hypothesis}."
+                return guidance
+            return f"Await delivery of configuration feedback on {source.device}."
 
 
 def _scope(tx, case_id, actor, journal, graph, readable, *, before_input=False):
