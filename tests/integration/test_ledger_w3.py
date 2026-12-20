@@ -131,7 +131,7 @@ async def test_indirect_claim_index_then_inspect_and_supplement(tmp_path, monkey
             return [
                 record(claim("Unseen.")),
                 record(claim("Based on the shared finding.", pins["derived"])),
-                ("inspect_evidence", index["inspect_evidence"]),
+                ("inspect_evidence", {"ref": index["version_ref"]}),
             ]
         if n == 2:
             assert feedback[0]["reason_code"] == "COGNITION_MATERIAL_NOT_DELIVERED"

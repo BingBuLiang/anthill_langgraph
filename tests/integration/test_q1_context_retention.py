@@ -10,6 +10,7 @@ from test_ca_a_structural_discovery import query, read, run_captures
 from test_runtime_evaluation import CASE, GDA, WAIT
 from test_structural_assertions_k4 import SCOPING, interface, record_nodes
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.evidence.raw_outputs import RawOutputStore
 from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -120,9 +121,15 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path
         assert role == GDA
         if n == 1:
             assert not current
-            return actions(11)
+            [locator] = ctx["projection"]["evidence_index"]
+            assert locator["version_ref"] == "E1" and not locator["referenceable"]
+            return [*actions(11), ("inspect_evidence", {"ref": locator["version_ref"]})]
         if n == 2:
             assert set(current) == {"O1", "O2"}
+            assert "E1" in ctx["projection"]["material_refs"]
+            assert ctx["projection"]["feedback"][-1]["result"]["text"] == (
+                "Mock physical interface example0 up\n"
+            )
             return actions(12)
         if n <= 21:
             assert expected.items() <= current.items()
@@ -227,10 +234,30 @@ async def test_empty_topology_requires_forced_handoff(tmp_path, monkeypatch):
         assert tx.handoff_count(CASE) == 1 and not tx.topology(CASE).nodes
 
 
+def instruction_bytes():
+    """Keep the material budget independent of the current GDA prompt on the SDK wire."""
+    prompt = AgentRoleRegistry.from_package().get(GDA).instructions
+    return len(json.dumps(prompt, ensure_ascii=False).encode()) - 2
+
+
+@pytest.mark.parametrize("limit", [49_403, 50_100, 50_700, 50_808, 52_105, 60_000])
+async def test_over_limit_initial_request_never_reaches_transport(tmp_path, monkeypatch, limit):
+    store = SQLiteDomainStore(tmp_path / "blocked.db")
+    _, wires, reads = await run_captures(
+        store, monkeypatch, lambda _: pytest.fail("over-limit request dispatched"),
+        {"EXAMPLE": {"ip addr": "unused"}}, provider_options={"max_input_bytes": limit},
+    )
+    assert not wires and not reads
+    with store.transaction(write=False) as tx:
+        [blocked] = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "context_blocked"]
+        assert blocked["request_bytes"] > blocked["byte_limit"] == limit
+
+
 @pytest.mark.parametrize("width, end", [(6, 7800), (2, 3900)])
 async def test_sdk_body_limit_folds_only_before_transport(tmp_path, monkeypatch, width, end):
     store = SQLiteDomainStore(tmp_path / "bytes.db")
     wires = []
+    limit = instruction_bytes() + 43_000
     # Same raw length and byte ceiling, different escaping overhead on the SDK wire.
     captures = {"EXAMPLE": {"ip addr": ("a" * (width - 1) + "\\") * (7800 // width),
                             "ip route": ("b" * (width - 1) + "\\") * (7800 // width)}}
@@ -249,9 +276,11 @@ async def test_sdk_body_limit_folds_only_before_transport(tmp_path, monkeypatch,
 
     result, _, _ = await run_captures(
         store, monkeypatch, respond, captures, submitted=wires,
-        provider_options={"max_input_bytes": 60_000},
+        provider_options={"max_input_bytes": limit},
     )
     assert len(wires) >= 3, (result.termination, [len(json.dumps(w)) for w in wires])
+    assert all(len(json.dumps(w, ensure_ascii=False, separators=(",", ":")).encode()) <= limit
+               for w in wires)
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
         assert sum(e["kind"] == "provider_request" for e in log) == len(wires)

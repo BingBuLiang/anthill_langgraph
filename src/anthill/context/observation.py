@@ -57,7 +57,15 @@ def visible_observations(summary, resident):
             spans.setdefault(oid, []).append((start, end, pin))
 
     rows = []
-    for row in summary:
+    for item in summary:
+        row = {key: item[key] for key in ("observation_id", "device", "command", "source_in")
+               if key in item}
+        # Only a confirmed complete, recoverable CLI result can omit all status fields.
+        if not (item.get("status") == "SUCCEEDED" and item.get("raw_archive_status") == "AVAILABLE"
+                and item.get("truncated") is False and item.get("cli_status") == "OUTPUT_PRESENT"):
+            for key in ("status", "raw_archive_status", "truncated", "cli_status"):
+                if key in item:
+                    row[key] = item[key]
         windows = spans.get(row["observation_id"])
         if not windows:
             rows.append(row)

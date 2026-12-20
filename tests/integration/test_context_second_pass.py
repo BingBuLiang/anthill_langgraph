@@ -36,6 +36,33 @@ def fit(store, actor, context, project, limit, **options):
         return prepare(tx, "case:access", actor, context, project, cost, **options)
 
 
+def test_only_confirmed_normal_observations_omit_status():
+    locator = {"observation_id": "O1", "device": "A", "command": "ip addr"}
+    normal = {"status": "SUCCEEDED", "raw_archive_status": "AVAILABLE",
+              "truncated": False, "cli_status": "OUTPUT_PRESENT"}
+    for changes in ({}, {"status": "FAILED"}, {"status": "TIMED_OUT"},
+                    {"cli_status": "COMMAND_ERROR"}, {"raw_archive_status": "UNAVAILABLE"},
+                    {"truncated": True}, {"cli_status": None}, {"raw_archive_status": None}):
+        state = {k: v for k, v in (normal | changes).items() if v is not None}
+        item = dict(locator, **state, operation="READ_CLI", collected_at="internal")
+        assert visible_observations([item], []) == [locator | state if changes else locator]
+
+
+def test_delivered_version_survives_hidden_index_source():
+    locator = {"observation_id": "O1", "device": "A", "command": "ip addr"}
+    version = {"observed_at": "2026-12-20T16:21:21Z"}
+    rows = [dict(locator, version_ref="E1", version=version),
+            dict(locator, version_ref="E2", version_in="E1", coverage="PARTIAL")]
+    manifest = {"evidence_states": ["INDEX_ONLY", "PREVIOUSLY_DELIVERED"]}
+    projection = {"evidence_index": rows, "source_revision": {"presentation": manifest}}
+    view = model_input({"events": [], "projection": projection})["projection"]
+    first, second = view["evidence_index"]
+    assert first == dict(locator, version_ref="E1", consumption="INDEX_ONLY", referenceable=False)
+    assert second == dict(locator, version_ref="E2", version=version, coverage="PARTIAL",
+                          consumption="PREVIOUSLY_DELIVERED", referenceable=True)
+    assert rows[0]["version"] == version and rows[1]["version_in"] == "E1"
+
+
 def test_observation_ranges_do_not_mix_streams():
     rows = [{"observation_id": "O1"}, {"observation_id": "O2", "source_in": "O1"}]
     resident = [
@@ -103,9 +130,10 @@ async def test_retry_reserves_only_its_own_delivery(tmp_path, monkeypatch):
     )
     assert len(gda) >= 2, result.termination
     assert gda[0]["evidence_bodies"][0]["text"] == raw
-    assert gda[1]["evidence_bodies"][0]["text"] == raw[:1000]
+    assert not gda[1].get("evidence_bodies")
+    assert gda[1]["evidence_index"][0]["referenceable"] is False
     assert gda[0]["observation_summary"][0]["visible_ranges"] == [[0, len(raw)]]
-    assert gda[1]["observation_summary"][0]["visible_ranges"] == [[0, 1000]]
+    assert "visible_ranges" not in gda[1]["observation_summary"][0]
     with store.transaction(write=False) as tx:
         requests = [
             e["payload"]
@@ -114,15 +142,16 @@ async def test_retry_reserves_only_its_own_delivery(tmp_path, monkeypatch):
         ]
         full, retry = [event["presentation"] for event in requests[:2]]
         assert full["resident"] == [["O1", "stdout", 0, 2000, "E1"]]
-        assert retry["resident"] == [["O1", "stdout", 0, 1000, "window:O1:0:1000"]]
+        assert retry["resident"] == []
         assert retry["outstanding"] == [
-            {"ref": "E1", "reason": "CONTEXT_LIMIT", "byte_range": [1000, 2000]}
+            {"ref": "E1", "reason": "CONTEXT_LIMIT", "byte_range": [0, 2000],
+             "inspect_evidence": {"ref": "E1"}}
         ]
         assert full["input_digest"] != retry["input_digest"]
         receipts = [event for _, event in tx.actor_events(CASE, tx.execution(CASE)[0], kinds=("material_delivered",))]
-        assert receipts[0]["raw_spans"] == ["window:O1:0:1000"]
+        assert not any(event.get("raw_spans") for event in receipts)
         ledger = tx.budget(CASE)[1]
-        assert ledger.used[Budget.MODEL_RAW_BYTES] == 3000
+        assert ledger.used[Budget.MODEL_RAW_BYTES] == 2000
         assert (
             sum(row.get(Budget.MODEL_RAW_BYTES, 0) for row in ledger.reservations.values()) == 2000
         )
@@ -181,11 +210,19 @@ async def test_large_evidence_continues_with_bounded_range(tmp_path):
     record(data=b"abcd" * 6000)
     await call("record_evidence", observation_id="O1", line_ranges=[[1, 1]])
     initial = context()
-    prefix = fit(store, actor, initial, hooks["project"], len(json.dumps(initial)) - 17000)
-    body = prefix["projection"]["evidence_bodies"][0]
-    more = await call(presented=prefix, **body["continuation"])
-    assert more["result"]["start_byte"] == body["end_byte"]
-    assert 0 < len(more["result"]["text"]) <= 8192
+    reduced = fit(store, actor, initial, hooks["project"], len(json.dumps(initial)) - 17000)
+    [missing] = reduced["projection"]["undelivered"]
+    assert missing["byte_range"] == [0, 24000]
+    assert not reduced["projection"].get("evidence_bodies")
+    await call("inspect_evidence", presented=reduced, **missing["inspect_evidence"])
+    inspected = context()
+    limited = fit(store, actor, inspected, hooks["project"], len(json.dumps(inspected)) - 17000)
+    result = results(limited)[-1]["result"]
+    assert "text" not in result and result["inspect_evidence"] == {"ref": "E1"}
+    assert result["remaining_ranges"] == [[0, 24000]]
+    assert "E1" not in limited["projection"]["material_refs"]
+    more = await call(presented=limited, observation="O1", byte_range=[0, 8192])
+    assert more["result"]["text"] == "abcd" * 2048
 
 
 async def test_smaller_projection_cannot_drop_protected_knowledge(tmp_path):
@@ -206,17 +243,17 @@ async def test_smaller_projection_cannot_drop_protected_knowledge(tmp_path):
     assert context() == initial
 
 
-async def test_budget_counts_selected_prefix_before_admission(tmp_path):
+@pytest.mark.parametrize("quota", [600, 1200])
+async def test_budget_admits_only_complete_evidence(tmp_path, quota):
     from anthill.evidence.pool import register_span
 
     store = SQLiteDomainStore(tmp_path / "budget.db")
-    record, _, _, actor, hooks = archive_case(store, quotas={Budget.MODEL_RAW_BYTES: 600})
+    record, _, _, actor, hooks = archive_case(store, quotas={Budget.MODEL_RAW_BYTES: quota})
     data = b"a" * 1200
     row = record(data=data)
     with store.transaction() as tx:
         pin = register_span(tx, row.case_id, "O1", row.raw_output_refs[0], 0, data).span_id
         state = checkpoint(tx, row.case_id, actor)
-        state["segments"][pin] = 600
         view = hooks["project"](
             tx,
             row.case_id,
@@ -225,8 +262,15 @@ async def test_budget_counts_selected_prefix_before_admission(tmp_path):
             events=[{"sequence": 1, "message": {"primitive": "REQUEST", "references": [pin]}}],
             state=state,
         )
-        assert view["material_refs"] == ["window:O1:0:600"]
-        assert view["source_revision"]["delivery_cost"][Budget.MODEL_RAW_BYTES] == 600
+        if quota < len(data):
+            assert not view["material_refs"] and not view.get("evidence_bodies")
+            assert not view["source_revision"].get("delivery_cost")
+            [missing] = view["undelivered"]
+            assert missing["reason"] == "BUDGET_BLOCKED" and missing["byte_range"] == [0, 1200]
+        else:
+            assert view["material_refs"] == [pin]
+            assert view["evidence_bodies"][0]["text"].encode() == data
+            assert view["source_revision"]["delivery_cost"][Budget.MODEL_RAW_BYTES] == len(data)
 
 
 async def test_fold_keeps_resident_original_and_later_evicts_only_body(tmp_path):

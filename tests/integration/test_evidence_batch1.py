@@ -66,9 +66,16 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
             expected = {"E1", "E3"} if actor == GDA else {"E1", "E3", "E4"}
             assert expected <= {row["version_ref"] for row in view["evidence_index"]}, view
             for item in view["evidence_index"]:
-                assert item["coverage"] == "PARTIAL" and item["negative_proof"] == "OPEN_WORLD"
                 assert item["device"] == "A" and item["command"] == command
-                assert item["version"]["observed_at"]
+                if item["consumption"] == "INDEX_ONLY":
+                    assert set(item) == {
+                        "version_ref", "observation_id", "device", "command",
+                        "consumption", "referenceable",
+                    }
+                    assert item["referenceable"] is False
+                else:
+                    assert item["coverage"] == "PARTIAL" and item["negative_proof"] == "OPEN_WORLD"
+                    assert item["version"]["observed_at"]
             if actor == GDA:
                 expected = {"E1"}
                 [summary] = view["observation_summary"]
@@ -87,7 +94,7 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
             if actor == HVA and pressure:
                 for row in view["evidence_index"]:
                     assert not row["referenceable"] and row["consumption"] == "INDEX_ONLY"
-                    assert row["inspect_evidence"] == {"ref": row["version_ref"]}
+                assert "inspect_evidence" in {t["function"]["name"] for t in submitted[-1]["tools"]}
             for row in bodies:
                 assert row["device"] == "A" and row["command"] == command
             assert not view.get("cognition", {}).get("nodes") or actor == HVA
@@ -224,7 +231,11 @@ async def test_handoff_source_locators_survive_restore(tmp_path, monkeypatch, ta
         assert "E1" in view["material_refs"]
         assert {r["version_ref"] for r in index if r["referenceable"]} == {"E1"}
         if n == 4:
-            assert view["feedback"][0]["result"]["text"] == "link-up\n"
+            result = view["feedback"][0]["result"]
+            assert result["text"] == "link-up\n"
+            assert result["coverage"] == "PARTIAL" and result["negative_proof"] == "OPEN_WORLD"
+            assert result["version"]["observed_at"] and result["coverage_domain"]
+            assert result["truncated"] is False and "capture_complete" in result
             return [query()]
         return [WAIT]
 

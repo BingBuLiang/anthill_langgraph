@@ -26,26 +26,21 @@ async def test_continuation_tracks_all_current_windows(tmp_path, unit):
         hooks["project"],
         len(json.dumps(initial, ensure_ascii=False).encode()) - 17000,
     )
-    body = current["projection"]["evidence_bodies"][0]
-    pos = body["end_byte"]
+    pos = 0
     while pos < len(data):
         view = current["projection"]
-        body = view["evidence_bodies"][0]
-        assert body["remaining_ranges"] == [[pos, len(data)]]
-        assert view["source_revision"]["presentation"]["outstanding"][0]["byte_range"] == [
-            pos,
-            len(data),
-        ]
-        a, b = body["continuation"]["byte_range"]
-        assert a == pos < b <= pos + 8192
-        more = await call(presented=current, **body["continuation"])
-        assert more["result"]["text"].encode() == data[a:b]
-        pos = b
+        assert "E1" not in view["material_refs"] and not view.get("evidence_bodies")
+        [missing] = view["undelivered"]
+        assert missing["byte_range"] == [pos, len(data)]
+        assert view["source_revision"]["presentation"]["outstanding"] == [missing]
+        end = min(len(data), pos + 8192 // len(unit.encode()) * len(unit.encode()))
+        more = await call(presented=current, observation="O1", byte_range=[pos, end])
+        assert more["result"]["text"].encode() == data[pos:end]
+        pos = end
         current = context()
     assert "E1" in current["projection"]["material_refs"]
     assert not current["projection"]["source_revision"]["presentation"]["outstanding"]
-    assert "continuation" not in current["projection"]["evidence_bodies"][0]
-    assert not current["projection"]["evidence_bodies"][0].get("remaining_ranges")
+    assert not current["projection"].get("evidence_bodies")
 
 
 @pytest.mark.parametrize(
@@ -142,13 +137,14 @@ async def test_gaps_skip_island_and_keep_message_dependencies_separate(tmp_path)
     record, call, _, actor, hooks = archive_case(store)
     data = b"x" * 8000
     row = record(data=data)
+    await call(byte_range=[0, 2000])
     await call(byte_range=[3000, 4000])
     with store.transaction() as tx:
         raw = row.raw_output_refs[0]
         for a, b in [(0, 6000), (6000, 8000)]:
             register_span(tx, row.case_id, "O1", raw, a, data[a:b])
         state = checkpoint(tx, row.case_id, actor)
-        state.update(segments={"E1": 2000}, deferred=[[12, "E2"]])
+        state["deferred"] = [[11, "E1"], [12, "E2"]]
         events = [
             {"sequence": seq, "message": {"primitive": "REQUEST", "references": [ref]}}
             for seq, ref in [(11, "E1"), (12, "E2")]
@@ -157,13 +153,14 @@ async def test_gaps_skip_island_and_keep_message_dependencies_separate(tmp_path)
             tx, row.case_id, actor, tx.history(row.case_id, actor), events=events, state=state
         )
     assert view["source_revision"]["dependencies"] == [[11, "E1"], [12, "E2"]]
-    assert view["undelivered"][0]["ref"] == "E2"
-    body = view["evidence_bodies"][0]
-    assert body["remaining_ranges"] == [[2000, 3000], [4000, 6000]]
-    assert body["continuation"]["byte_range"] == [2000, 3000]
+    assert not view.get("evidence_bodies")
+    assert [(row["ref"], row["byte_range"]) for row in view["undelivered"]] == [
+        ("E1", [2000, 3000]), ("E1", [4000, 6000]), ("E2", [6000, 8000]),
+    ]
+    assert all(row["inspect_evidence"] == {"ref": row["ref"]} for row in view["undelivered"])
 
 
-async def test_historical_prefix_can_be_restored_without_current_grant(tmp_path):
+async def test_historical_evidence_can_be_paged_without_current_grant(tmp_path):
     store = SQLiteDomainStore(tmp_path / "historical.db")
     record, call, context, actor, hooks = archive_case(store)
     data = (("路" * 700 + "\n") * 10).encode()
@@ -186,8 +183,9 @@ async def test_historical_prefix_can_be_restored_without_current_grant(tmp_path)
     with store.transaction() as tx:
         reduced = prepare(tx, case, actor, initial, hooks["project"], cost)
     body = results(reduced)[-1]["result"]
-    assert body["lines_read"] == [1, body["text"][:-1].count("\n") + 1]
-    chunks = [body["text"]]
+    assert "text" not in body and body["byte_range"] == [0, len(data)]
+    assert body["recall_context"]["ref"].endswith(":0:0")
+    chunks = []
     assert body["current_citation"] is False
     while body.get("recall_context"):
         await call("recall_context", **body["recall_context"])

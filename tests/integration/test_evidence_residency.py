@@ -6,7 +6,7 @@ import httpx
 import pytest
 from test_ca_a_structural_discovery import read, run_captures
 from test_evidence_lifecycle import select
-from test_q1_context_retention import bodies
+from test_q1_context_retention import bodies, instruction_bytes
 from test_runtime_evaluation import CASE, WAIT
 
 from anthill.evidence.raw_outputs import RawOutputStore
@@ -51,19 +51,20 @@ async def test_same_batch_read_and_repeated_selection(tmp_path, monkeypatch):
         assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == len(raw + other)
 
 
-# Keep the W1 ceilings and exercise the tighter paging boundaries without the GDA Claim tool.
-@pytest.mark.parametrize(("padding", "limit", "paged", "retained"), [
-    (4195, 50_700, False, False),
-    (5600, 52_105, False, False),
-    (5600, 50_700, True, True),
-    (4195, 50_100, True, True),
-    (4195, 49_403, True, False),
-    (5600, 50_808, True, True),
-    (5600, 49_403, True, False),
+# Fixed budgets for the entire request excluding the variable instruction text.
+@pytest.mark.parametrize(("padding", "budget", "paged", "retained"), [
+    (4195, 33_700, False, False),
+    (5600, 35_105, False, False),
+    (5600, 33_700, True, True),
+    (4195, 33_100, True, True),
+    (4195, 32_403, True, False),
+    (5600, 33_808, True, True),
+    (5600, 32_403, True, False),
 ])
 async def test_selection_allows_capacity_exit_and_restore(
-    tmp_path, monkeypatch, padding, limit, paged, retained,
+    tmp_path, monkeypatch, padding, budget, paged, retained,
 ):
+    limit = instruction_bytes() + budget
     store = SQLiteDomainStore(tmp_path / "fold.db")
     raw = "nat outbound 2000\nacl number 2000\n" + "z" * padding
     wires, sizes = [], []

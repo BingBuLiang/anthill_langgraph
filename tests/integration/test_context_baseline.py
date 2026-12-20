@@ -121,6 +121,14 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
             return [RECORD_SAMPLE]
         if n == 6:
             return [("record_evidence", {"observation_id": "O2", "line_ranges": [[1, 1]]})]
+        if n == 7:
+            assert view["material_refs"] == ["E2"]
+            [body] = view["evidence_bodies"]
+            assert body["material_ref"] == "E2" and body["text"] == "sample-OTHER\n"
+            assert body["byte_range"] == [0, 13] and "partial_for" not in body
+            assert {r["version_ref"]: r["consumption"] for r in view["evidence_index"]} == {
+                "E1": "PREVIOUSLY_DELIVERED", "E2": "RESIDENT",
+            }
         if n in (7, 8):
             return [("save_diagnosis", {
                 "kind": "PARTIAL", "summary": f"Observed sample {n - 6}.",

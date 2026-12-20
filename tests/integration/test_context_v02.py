@@ -170,7 +170,7 @@ async def test_capacity_retry_with_unchanged_references_and_history_directory(
     assert len(wires) >= 5 and not reads
 
 
-async def test_partial_evidence_is_only_a_window_until_completed(tmp_path):
+async def test_oversize_evidence_stays_index_only_until_explicitly_restored(tmp_path):
     from anthill.context.checkpoint import prepare
     from tests.archive_fixture import archive_case
 
@@ -191,20 +191,51 @@ async def test_partial_evidence_is_only_a_window_until_completed(tmp_path):
     with store.transaction() as tx:
         prepared = prepare(tx, case, actor, initial, hooks["project"], cost)
     assert context() == prepared
-    [body] = prepared["projection"]["evidence_bodies"]
-    assert body["partial_for"] == "E1"
-    assert prepared["projection"]["material_refs"] == [body["material_ref"]]
-    assert body["text"].encode() == data[: body["end_byte"]]
-    result = await call(presented=prepared, **body["continuation"])
-    assert result["result"]["start_byte"] == body["end_byte"]
-    assert body["text"].encode() + result["result"]["text"].encode() == data
+    from anthill.context.projection import model_input
+
+    view = model_input(prepared)["projection"]
+    assert not view.get("evidence_bodies") and not view["material_refs"]
+    assert view["evidence_index"][0]["consumption"] == "INDEX_ONLY"
+    assert view["evidence_index"][0]["referenceable"] is False
+    [missing] = view["undelivered"]
+    assert missing == {"ref": "E1", "reason": "CONTEXT_LIMIT", "byte_range": [0, len(data)],
+                       "inspect_evidence": {"ref": "E1"}}
+    result = await call("inspect_evidence", presented=prepared, **missing["inspect_evidence"])
+    assert result["result"]["text"].encode() == data
     with store.transaction(write=False) as tx:
-        assert material_delivered(tx, case, actor) == {body["material_ref"]}
+        assert not material_delivered(tx, case, actor)
+        assert not checkpoint(tx, case, actor)["segments"]
     complete = context()
     assert "E1" in complete["projection"]["material_refs"]
     await call("query_topology", presented=complete)
     with store.transaction(write=False) as tx:
         assert "E1" in material_delivered(tx, case, actor)
+
+
+async def test_multiple_oversize_spans_preserve_each_restore_target(tmp_path):
+    from anthill.context.checkpoint import prepare
+    from tests.archive_fixture import archive_case
+
+    store = SQLiteDomainStore(tmp_path / "large-batch.db")
+    record, call, context, actor, hooks = archive_case(store)
+    case = record(data=b"a" * 3999 + b"\n" + b"b" * 4000).case_id
+    await call("record_evidence", observation_id="O1", line_ranges=[[1, 1], [2, 2]])
+
+    def cost(candidate):
+        view = candidate["projection"]
+        assert all("partial_for" not in row for row in view.get("evidence_bodies", ()))
+        tokens = 2000 if view.get("evidence_bodies") else 100
+        return Measurement(tokens, len(json.dumps(candidate)), 1000, 1000, 99999, "test")
+
+    initial = context()
+    with store.transaction() as tx:
+        reduced = prepare(tx, case, actor, initial, hooks["project"], cost)
+    assert reduced == context()
+    view = reduced["projection"]
+    assert not view["material_refs"] and not view.get("evidence_bodies")
+    assert [(r["inspect_evidence"]["ref"], r["byte_range"]) for r in view["undelivered"]] == [
+        ("E1", [0, 4000]), ("E2", [4000, 8000]),
+    ]
 
 
 async def test_no_gain_cache_and_durable_eviction(tmp_path):

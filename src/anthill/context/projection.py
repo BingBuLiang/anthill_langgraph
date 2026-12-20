@@ -61,22 +61,30 @@ def model_input(context):
 def _model_projection(original, capability):
     projection = original.copy()
     projection.pop("_cognition_ids", None)
-    if capability == GENERAL and original.get("observation_summary"):
-        manifest = original["source_revision"]["presentation"]
+    if original.get("observation_summary"):
+        resident = ()
+        if capability == GENERAL:
+            resident = original["source_revision"]["presentation"]["resident"]
         projection["observation_summary"] = visible_observations(
-            original["observation_summary"], manifest["resident"],
+            original["observation_summary"], resident,
         )
     if original.get("evidence_index"):
-        manifest = original["source_revision"]["presentation"]
-        states = manifest["evidence_states"]
-        projection["evidence_index"] = [
-            dict(row, consumption=state, referenceable=state != "INDEX_ONLY")
-            for row, state in zip(original["evidence_index"], states, strict=True)
-        ]
-        if manifest.get("inspect_index"):
-            for row in projection["evidence_index"]:
-                if row["consumption"] == "INDEX_ONLY":
-                    row["inspect_evidence"] = {"ref": row["version_ref"]}
+        states = original["source_revision"]["presentation"]["evidence_states"]
+        index = []
+        hidden_versions = {}
+        for row, state in zip(original["evidence_index"], states, strict=True):
+            if state == "INDEX_ONLY":
+                if "version" in row:
+                    hidden_versions[row["version_ref"]] = row["version"]
+                row = {
+                    key: row[key] for key in ("version_ref", "observation_id", "device", "command")
+                }
+            elif row.get("version_in") in hidden_versions:
+                # SCP can share a version with an index entry that now hides it.
+                row = row.copy()
+                row["version"] = hidden_versions[row.pop("version_in")]
+            index.append(dict(row, consumption=state, referenceable=state != "INDEX_ONLY"))
+        projection["evidence_index"] = index
     graph = original.get("cognition", {})
     aliases = {}
     if graph.get("relations"):
@@ -278,14 +286,18 @@ def _project_evidence(tx, case_id, actor, output, refs, material, delivered, sou
     pins = (shared | chosen) - excluded - partial
     if pins:
         _share_bodies(tx, case_id, actor, output, pins, refs, delivered | chosen, segments)
-    # Several independently verified windows may now cover a previously partial span.
-    for pin in partial | (pins & segments.keys()):
+    # An oversized selection stays discoverable until explicitly restored.
+    withheld = (chosen & excluded) - delivered
+    # Several independently verified windows may now cover the complete span.
+    for pin in sorted(partial | (pins & segments.keys()) | withheld):
         if pin in refs or material(tx, case_id, pin) != pin:
             continue
         span = tx.span(case_id, pin)
         coverage = output["_coverage"].get((span.observation_id, span.stream), ())
         if not range_gaps((span.start_byte, span.end_byte), coverage):
             refs.add(pin)
+        elif pin in withheld:
+            output.setdefault("_pending", {})[pin] = "CONTEXT_LIMIT"
 
     for pin, reason in output.pop("_pending", {}).items():
         span = tx.span(case_id, pin)
@@ -337,8 +349,6 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                 "PREVIOUSLY_DELIVERED" if pin in delivered else "INDEX_ONLY"
                 for pin in (row["version_ref"] for row in view["evidence_index"])
             ]
-            if role == VERIFIER and "inspect_evidence" in roles.get(role).tool_tags:
-                view["source_revision"]["presentation"]["inspect_index"] = True
         return view
 
     incoming_evidence, by_message = set(), {}

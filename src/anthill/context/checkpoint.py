@@ -1128,8 +1128,8 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
         # Map each shortened receipt back to its original action, even after restart.
         latest, order, instances = set(), {}, {}
         historical = {
-            acquisition(turn, ordinal): end - start
-            for turn, ordinal, _, start, end in context["projection"]["source_revision"][
+            acquisition(turn, ordinal)
+            for turn, ordinal, *_ in context["projection"]["source_revision"][
                 "presentation"
             ].get("historical", ())
         }
@@ -1164,27 +1164,6 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             if pin in historical or (visible in view["material_refs"] and visible in delivered):
                 trial(exits=[*state["exits"], pin])
 
-        for pin, visible in order.items():
-            if not needs_space():
-                break
-            if pin in historical:
-                if pin in state["exits"]:
-                    continue
-                length = historical[pin]
-            elif visible not in context["projection"]["material_refs"]:
-                continue
-            elif visible.startswith("window:"):
-                _, _, start, end = visible.split(":")
-                length = int(end) - int(start)
-            elif visible.startswith("E"):
-                span = tx.span(case_id, visible)
-                length = span.end_byte - span.start_byte
-            else:
-                continue
-            while needs_space() and length > 1:
-                length //= 2
-                trial(segments={**state["segments"], pin: length})
-
         # An exact window and its Evidence can each restore the other's text.
         # If neither exit alone saved space, try the same delivered bytes together.
         for row in view.get("evidence_index", ()):
@@ -1198,6 +1177,20 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
                     and all(order.get(ref) == ref for ref in pair)):
                 trial(exits=[*state["exits"], window, pin])
 
+        # Only Observation windows can be shortened. Evidence is restored as a whole.
+        for pin, visible in order.items():
+            if not needs_space():
+                break
+            if not pin.startswith("window:") or visible not in context["projection"][
+                "material_refs"
+            ]:
+                continue
+            _, _, start, end = visible.split(":")
+            length = int(end) - int(start)
+            while needs_space() and length > 1:
+                length //= 2
+                trial(segments={**state["segments"], pin: length})
+
     if needs_space() and context["events"] and context["projection"].get("evidence_bodies"):
         dependencies = source.get("dependencies", ())
         # Several removals can be needed to cross a single token-count boundary.
@@ -1209,6 +1202,20 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             if pin not in delivered and any(ref == pin for _, ref in dependencies):
                 deferred = [*deferred, *(item for item in dependencies if item[1] == pin)]
                 trial(deferred=deferred)
+
+    if needs_space():
+        # Keep an explicit restore target when even a new span cannot fit.
+        exits = state["exits"]
+        for pin in reversed(order):
+            if not needs_space():
+                break
+            if pin not in latest or pin in state["exits"]:
+                continue
+            if pin in historical or (
+                pin.startswith("E") and pin in context["projection"]["material_refs"]
+            ):
+                exits = [*exits, pin]
+                trial(exits=exits)
 
     if needs_space():
         tx.record(

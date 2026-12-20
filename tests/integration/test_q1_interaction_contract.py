@@ -37,15 +37,17 @@ async def test_shared_budget_and_direct_inspection(tmp_path, monkeypatch):
         if n == 5:
             assert ctx["capability"] == GDA
             [row] = view["observation_summary"]
-            assert row["command"] == "ip addr" and row["device"] == "EXAMPLE"
-            assert row["raw_archive_status"] == "AVAILABLE" and row["collected_at"]
-            assert view["evidence_bodies"][0]["text"] == "N up\n"
+            assert row == {"observation_id": "O1", "device": "EXAMPLE", "command": "ip addr"}
+            [locator] = view["evidence_index"]
+            assert locator["version_ref"] == "E1" and locator["consumption"] == "INDEX_ONLY"
+            assert not locator["referenceable"] and "N up" not in json.dumps(wires[-1])
             return [("inspect_evidence", {"ref": ref}) for ref in ("E1", "E999")]
         if n == 6:
             known, unknown = view["feedback"]
             assert known["result"]["text"] == "N up\n"
             assert unknown["outcome"] == "REJECTED" and "O1" not in str(unknown)
-            assert json.dumps(wires[-1]).count("N up") == 2
+            assert json.dumps(wires[-1]).count("N up") == 1
+            assert "E1" in view["material_refs"] and view["evidence_index"][0]["referenceable"]
             return [("record_hypotheses", {"hypotheses": [{"mechanism": "A link may fail."}]})]
         if n == 7:
             return [("request", {"receiver": HVA, "hypothesis": "H1"}), WAIT]

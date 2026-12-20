@@ -7,6 +7,7 @@ import pytest
 from tests.archive_fixture import archive_case
 from pydantic import ValidationError
 
+from anthill.context.projection import model_input
 from anthill.contracts.errors import PermissionDenied
 from anthill.evidence.tools import ReadObservation, SearchObservations
 from anthill.host.history import material_delivered
@@ -99,7 +100,7 @@ async def test_wire_rechecks_revoked_observation_authority(tmp_path, name):
     record, call, context, actor, hooks = archive_case(store)
     record()
     await call(name, **({"query": "beta"} if name == "search_observations" else {}))
-    prepared = context()
+    prepared = model_input(context())
     assert prepared["projection"]["feedback"][0]["name"] == name
 
     def validate():

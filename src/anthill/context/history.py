@@ -172,7 +172,7 @@ def historical_views(rows, state):
             row.pop("text")
             if source == turn:
                 row["inspect_evidence"] = {"ref": evidence}
-            else:
+            if source != turn or pin in state["exits"]:
                 row["recall_context"] = {"ref": f"historical:{source}:{source_ordinal}:{start}"}
             continue
         if (limit := state["segments"].get(pin)) and limit < end - start:

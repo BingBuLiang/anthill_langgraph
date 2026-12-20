@@ -68,11 +68,11 @@ async def test_reinspect_after_folding_uses_new_acquisition(tmp_path):
     limited = fit(store, actor, context(), project, 15000)
     assert limited == context()
     v = limited["projection"]
-    [row] = v["source_revision"]["presentation"]["historical"]
-    assert row[:4] == [second["turn"], 0, "E1", 0] and 0 < row[4] < 21000
+    assert not v["source_revision"]["presentation"].get("historical")
+    assert "text" not in results(limited)[-1]["result"]
     assert "E1" not in v["material_refs"]
-    assert results(limited)[-1]["result"]["recall_context"]["ref"].startswith(
-        "historical:" + second["turn"]
+    assert results(limited)[-1]["result"]["recall_context"]["ref"] == (
+        f"historical:{second['turn']}:0:0"
     )
 
 
@@ -81,6 +81,9 @@ async def test_page_residency_independent_of_history(tmp_path):
     call, context, actor, project, _, reduced = await historical_case(store)
     next_page = results(reduced)[-1]["result"]["recall_context"]
     await call("recall_context", presented=reduced, **next_page)
+    first = context()
+    next_page = results(first)[-1]["result"]["interactions"][0]["recall_context"]
+    await call("recall_context", presented=first, **next_page)
     page = await call("recall_context", presented=context(), **next_page)
     view = context()
     ranges = view["projection"]["source_revision"]["presentation"]["historical"]
@@ -181,7 +184,7 @@ async def test_checkpoint_rejects_mismatched_acquisition(tmp_path):
     with store.transaction() as tx:
         _, row = list(tx.actor_events(case, actor, kinds=("context_checkpoint",)))[-1]
         state = row["state"]
-        pin = next(iter(state["segments"]))
+        [pin] = state["exits"]
         state["segments"][pin] = 1  # cannot contain even one character
         state["checkpoint_ref"] = _digest(
             case, actor, {k: v for k, v in state.items() if k != "checkpoint_ref"}
@@ -381,7 +384,7 @@ def test_replay_keeps_attempts_and_historical_sources_separate():
 
 
 @pytest.mark.parametrize("large_first", [True, False])
-def test_blocked_prefix_cannot_pay_for_sibling_capture(tmp_path, large_first):
+def test_blocked_span_cannot_pay_for_sibling_capture(tmp_path, large_first):
     store = SQLiteDomainStore(tmp_path / "scan.db")
     record, _, _, actor, hooks = archive_case(store, quotas={Budget.MODEL_RAW_BYTES: 500})
     data = b"a" * 4000
@@ -393,7 +396,6 @@ def test_blocked_prefix_cannot_pay_for_sibling_capture(tmp_path, large_first):
         for a, b in ranges if large_first else reversed(ranges):
             pins[a] = register_span(tx, case, "O1", row.raw_output_refs[0], a, data[a:b]).span_id
         state = checkpoint(tx, case, actor)
-        state["segments"][pins[0]] = 1000
         message = {"primitive": "REQUEST", "references": list(pins.values())}
         view = hooks["project"](
             tx, case, actor, [], events=[{"sequence": 11, "message": message}], state=state
