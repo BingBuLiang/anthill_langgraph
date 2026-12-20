@@ -15,6 +15,8 @@ from test_structural_assertions_k4 import SCOPING
 
 from anthill.case.ledger import LedgerEntry
 from anthill.contracts.errors import ContractViolation
+from anthill.ctbench.session import CTBenchEnvironment
+from anthill.entrypoints.application import VerificationCaseApplication
 from anthill.evidence import anchors
 from anthill.host import executor, features, loop, runtime
 from anthill.host.budget import BudgetResource as Budget
@@ -247,6 +249,58 @@ async def test_recover_only_original_delivery(tmp_path, monkeypatch, mode):
             ))}
         else:
             assert rows(store)[1] == item(feature="OSPF", note="", refs=[])
+
+
+async def test_truncated_delivery_recovers_via_application(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "application.db")
+    start = VerificationCaseApplication.start
+    prepare = loop._prepare_turn
+    detect = feature_enrichment.detect_features
+    cut = False
+
+    def attempt(n, ctx):
+        nonlocal cut
+        cut = n == 1
+        return [read(CONFIG, "B")] if n == 0 else [WAIT]
+
+    def wire(ctx, payload):
+        if cut:
+            payload["choices"][0]["finish_reason"] = "length"
+
+    async def restart(app, command):
+        session = await app._environment.connect()
+
+        def interrupt(*args, **kwargs):
+            if scan.called:
+                raise RuntimeError("restart before correction")
+            return prepare(*args, **kwargs)
+
+        with patch.object(CTBenchEnvironment, "connect", return_value=session), \
+                patch.object(feature_enrichment, "detect_features", side_effect=fail) as scan, \
+                patch.object(loop, "_prepare_turn", interrupt):
+            with pytest.raises(RuntimeError, match="restart before correction"):
+                await start(app, command)
+            assert scan.call_count == 2
+        with store.transaction(write=False) as tx:
+            assert tx.feature_backlog(CASE)[0]
+            assert any(e.get("finish_reason") == "length" for e in tx.diagnosis_events(CASE))
+        # Reconnecting CTBench assigns a new deployment. Only the original snapshot is valid.
+        with pytest.raises(ContractViolation, match="RECOVERY_DEPLOYMENT_CHANGED"):
+            await app.recover_diagnosis(CASE)
+        with patch.object(CTBenchEnvironment, "connect", return_value=session), \
+                patch.object(feature_enrichment, "detect_features", wraps=detect) as retry:
+            result = await app.recover_diagnosis(CASE)
+            retry.assert_called_once_with("ospf 1\n")
+            return result
+
+    monkeypatch.setattr(VerificationCaseApplication, "start", restart)
+    _, _, reads = await run_config(
+        store, monkeypatch, workflow(attempt), wire_reply=wire,
+    )
+    assert reads == [("B", COMMAND), ("B", CONFIG)]
+    with store.transaction(write=False) as tx:
+        assert tx.feature_backlog(CASE) == ({}, set())
+    assert rows(store)[1] == item(feature="OSPF", refs=[], note="")
 
 
 @pytest.mark.parametrize("mode", ["normal", "restart", "scope", "unknown", "done"])
@@ -493,7 +547,7 @@ async def test_staged_feature_blocks_only_affected_scope(tmp_path, monkeypatch, 
         assert tx.saved_result(CASE, "R1")
 
 
-@pytest.mark.parametrize("which", ["same", "different", "miss"])
+@pytest.mark.parametrize("which", ["same", "different", "miss", "both_missing"])
 async def test_pending_origins_survive_publication_faults(tmp_path, which):
     store = SQLiteDomainStore(tmp_path / "origins.db")
     record, call, _, root, hooks = archive_case(store, CASE)
@@ -506,10 +560,12 @@ async def test_pending_origins_survive_publication_faults(tmp_path, which):
     line = 2 if which == "miss" else 1
     second = await call(observation="O2" if which == "different" else "O1", lines=[line, line])
     closed = item("CE", "OSPF", "IRRELEVANT", refs=[], note="Only VLAN tagging in scope.")
+    initial = [] if which == "both_missing" else [closed]
     with store.transaction() as tx:
         peer = other_task(tx, "CE")
         tx.ensure_ledger_devices(CASE, "T0", ["CE"])
-        tx.upsert_ledger(CASE, "T0", [LedgerEntry.model_validate(closed)])
+        if initial:
+            tx.upsert_ledger(CASE, "T0", [LedgerEntry.model_validate(closed)])
         one = peer_delivery(tx, peer, first)
         two, = deliver(tx, root, [second])
         deliver(tx, root, [second], "duplicate")
@@ -528,7 +584,7 @@ async def test_pending_origins_survive_publication_faults(tmp_path, which):
             assert "observed_features" not in tx.topology(CASE).nodes["CE"].properties
             assert tx.pending_features(CASE, "CE") == {"OSPF": ["O1", "T1"]}
             assert tx.pending_feature_snapshot(CASE, "CE")[1] == {"OSPF": expected}
-            assert tx.ledger_entries(CASE, "T0")[1] == closed
+            assert tx.ledger_entries(CASE, "T0")[1:] == initial
             assert len(tx.ledger_entries(CASE, "T1")) == 1
             assert not tx.pending(CASE, peer) and not tx.pending(CASE, root)
     with SQLiteDomainStore(store.path).transaction() as tx:
@@ -540,16 +596,18 @@ async def test_pending_origins_survive_publication_faults(tmp_path, which):
         assert tx.pending_feature_snapshot(CASE, "CE") == ({}, {})
         [fact] = tx.topology(CASE).nodes["CE"].properties["observed_features"]
         assert fact.value == "OSPF" and fact.sources == ["O1"]
-        assert tx.ledger_entries(CASE, "T0")[1] == closed
-        assert tx.ledger_entries(CASE, "T1")[1] == item("CE", "OSPF", note="", refs=[])
+        pending = [item("CE", "OSPF", note="", refs=[])]
+        assert tx.ledger_entries(CASE, "T0")[1:] == (initial or pending)
+        assert tx.ledger_entries(CASE, "T1")[1:] == pending
         assert tx.budget(CASE)[1].used == budget
         assert deliveries == [
             e for e in tx.diagnosis_events(CASE) if e["kind"] == "material_delivered"
         ]
         if which == "miss":
             deliver(tx, root, [first], "later-hit")
-        for reader in [peer, root]:
-            assert [e["added_features"] for _, e in tx.pending(CASE, reader)] == [["OSPF"]]
+        assert [e["added_features"] for _, e in tx.pending(CASE, peer)] == [["OSPF"]]
+        notices = [e["added_features"] for _, e in tx.pending(CASE, root)]
+        assert notices == ([["OSPF"]] if initial else [])
 
 
 async def test_mixed_delivery_failed_recovery_then_pending_publish(tmp_path):
