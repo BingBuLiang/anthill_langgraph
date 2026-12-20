@@ -4,7 +4,7 @@ import json
 from collections import Counter
 
 import pytest
-from test_runtime_evaluation import CASE, WAIT, diagnose
+from test_runtime_evaluation import CASE, WAIT, diagnose, stored_pin
 
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
@@ -207,7 +207,7 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
     with reopened.transaction(write=False) as tx:
         receiver = next(w["instance_handle"] for w in wires if w["capability"] == scoping)
         assert tx.observation(CASE, "O1").initiator == tx.execution(CASE)[0] != GDA
-        assert pins[1] in material_delivered(tx, CASE, receiver)
+        assert stored_pin(store, pins[1]) in material_delivered(tx, CASE, receiver)
         assert pins[0] not in material_delivered(tx, CASE, receiver)
         assert len([e for e in tx.diagnosis_events(CASE) if e["kind"] == "delivery"]) >= 2
 

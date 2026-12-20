@@ -25,6 +25,17 @@ WAIT = ("wait", {})
 RECORD_SAMPLE = ("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})
 
 
+def stored_pin(store, pin):
+    """Resolve a wire version independently against the root task's persisted graph."""
+    from anthill.reasoning.graph import load_task_graph
+
+    name, version = pin.split("@")
+    with store.transaction(write=False) as tx:
+        graph = load_task_graph(tx, CASE, tx.execution(CASE)[0])
+        assert graph
+        return f"{graph.communication_ids()[name]}@{version}"
+
+
 class OfflineEnvironment:
     directory = SimpleNamespace(
         lab_name="records",

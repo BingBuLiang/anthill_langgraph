@@ -35,6 +35,7 @@ from anthill.evidence.tools import PERMISSION_GUIDANCE as EVIDENCE_GUIDANCE
 from anthill.evidence.tools import EvidenceRangeError, ReadObservation, explain_empty_range
 from anthill.evidence.windows import cached_window
 from anthill.host.budget import BudgetLedger, BudgetResource
+from anthill.host.cognition_refs import bind_refs
 from anthill.host.coverage import complete_coverage, outstanding_work
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
 from anthill.host.history import COGNITION_WRITE_TOOLS, GENERAL, SCOPING, VERIFIER
@@ -276,7 +277,9 @@ def dispatch(
             raise ValueError("POLICY_DENIED")
         tags = roles.get(instances[actor]["capability"]).tool_tags
         exposed = enabled_actions(tags) | (tools.keys() & set(tags))
-        name, args = tool_arguments(call, exposed)
+        name, args = tool_arguments(
+            call, exposed, resolve_material=lambda data: bind_refs(tx, case_id, actor, name, data),
+        )
         args = validate_action(name, args)
         if "menu" in invocation and name not in invocation["menu"]:
             # No inbound request was offered. Do not disclose other agents' requests.

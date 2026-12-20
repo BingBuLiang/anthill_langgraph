@@ -63,7 +63,10 @@ def test_native_location_schema_only_exposes_generic_fields(change, accepted):
         "device", "object", "fault_kind", "sources", "outputs",
     }
     assert not {"anchors", "output_selections"} & schema["properties"].keys()
-    assert jsonschema.Draft202012Validator(schema).is_valid(use) is accepted
+    wire = dict(use, hypothesis="H1@1", locations=[dict(
+        native, sources=[ref.replace("claim:edge", "C1") for ref in native["sources"]],
+    )])
+    assert jsonschema.Draft202012Validator(schema).is_valid(wire) is accepted
     if accepted:
         action = SaveDiagnosis.model_validate(use).terminal()
         assert action.locations[0] == FaultLocation.model_validate(location)

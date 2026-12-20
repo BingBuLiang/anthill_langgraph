@@ -95,6 +95,7 @@ async def test_two_tasks_four_verifiers_share_facts_only(tmp_path, monkeypatch):
         with store.transaction(write=False) as tx:
             row = tx.instances(CASE)[actor]
             task = row["task_id"]
+            graphs = recover_cognition(tx, CASE)
         foreign = "T1" if task == "T0" else "T0"
         root = actor == owners["T0"]
         assert all(
@@ -114,7 +115,8 @@ async def test_two_tasks_four_verifiers_share_facts_only(tmp_path, monkeypatch):
             if n == 1:
                 [message] = [e["message"] for e in ctx["events"]]
                 assert message["sender"] == owners[task]
-                assert row["hypothesis_id"] == message["hypothesis"].partition("@")[0]
+                short_id = message["hypothesis"].partition("@")[0]
+                assert row["hypothesis_id"] == graphs[task].communication_ids()[short_id]
                 assert message["hypothesis"] in targets[task]
                 assert "E1" in view["material_refs"]
                 return [
@@ -132,7 +134,7 @@ async def test_two_tasks_four_verifiers_share_facts_only(tmp_path, monkeypatch):
                 [other] = [
                     node
                     for node in graph["nodes"]
-                    if node["ref"].startswith("claim:") and node["version_ref"] != claims[actor]
+                    if node["ref"].startswith("C") and node["version_ref"] != claims[actor]
                 ]
                 return [
                     (
@@ -151,7 +153,7 @@ async def test_two_tasks_four_verifiers_share_facts_only(tmp_path, monkeypatch):
             assert n == 3 and feedback[0]["reason_code"] == "COGNITION_EDIT_FORBIDDEN", feedback
             claim = claims[actor]
             assert {r["version_ref"] for r in graph["nodes"]} == set(targets[task]) | {
-                r["version_ref"] for r in graph["nodes"] if r["ref"].startswith("claim:")
+                r["version_ref"] for r in graph["nodes"] if r["ref"].startswith("C")
             }
             return [
                 ("inform", {"receiver": GDA, "note": f"Additional finding {task}."}),
@@ -189,10 +191,13 @@ async def test_two_tasks_four_verifiers_share_facts_only(tmp_path, monkeypatch):
             reports[task] = [m["message_id"] for m in reviews]
             assert len(graph["nodes"]) == 4 and len(graph["relations"]) == 2
             assert {r["version_ref"] for r in view["diagnostic_hypotheses"]} == set(targets[task])
-            assert not set(targets[foreign]) & set(view["material_refs"])
+            assert targets[task] == targets[foreign] == ["H1@1", "H2@1"]
+            other = graphs[foreign].communication_ids()
+            assert not {ref + "@1" for ref in other.values()} & set(view["material_refs"])
+            foreign_pin = other["H1"] + "@1"
             actions = [
-                request(targets[foreign][0], "Foreign target."),
-                ("recall_context", {"ref": targets[foreign][0]}),
+                request(foreign_pin, "Foreign target."),
+                ("recall_context", {"ref": foreign_pin}),
                 ("retract_relation", {"relation_ref": "rel:1", "reason": "Not my edge."}),
             ]
             if not root:
@@ -235,7 +240,8 @@ async def test_two_tasks_four_verifiers_share_facts_only(tmp_path, monkeypatch):
             assert not state.retracted
             assert {edge.source.ref for edge in state.relations} == {"E1"}
             assert "E1" in material_delivered(tx, CASE, key)
-            assert resolve_target(tx, CASE, key, targets[other][0]) is None
+            foreign_target = graphs[other].communication_ids()["H1"] + "@1"
+            assert resolve_target(tx, CASE, key, foreign_target) is None
             assert (
                 resolve_target(tx, CASE, key, graphs[other].communication_ids()["C1"] + "@1")
                 is None

@@ -6,7 +6,7 @@ import pytest
 from test_ca_a_structural_discovery import query, read
 from test_diagnostic_ledger import COMMAND, actions, handoff, item, rows, scenario, topology, update
 from test_ledger_w2 import claim, hypothesis, record, request
-from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT, inconclusive
+from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT, inconclusive, stored_pin
 from test_structural_assertions_k4 import SCOPING
 
 from anthill.evidence import anchors
@@ -142,16 +142,17 @@ async def test_claim_original_receipt_expiry_and_reopening(tmp_path, monkeypatch
             assert ref in view["material_refs"] and "E1" not in view["material_refs"]
             return [update(dict(done, refs=[ref])), read(COMMAND, "B")]
         if n == 4:
-            assert rows(store) == [dict(done, refs=[ref])]
+            assert rows(store) == [dict(done, refs=[stored_pin(store, ref)])]
             return [("record_evidence", {"observation_id": "O2", "line_ranges": [[1, 1]]})]
         if n == 5:
             return [update(dict(done, refs=["E2", ref]),
                            dict(done, feature="Peer", refs=[ref]),
                            dict(done, feature="Return", refs=[ref]))]
         if n == 6:
+            full = stored_pin(store, ref)
             assert rows(store) == [
-                dict(done, refs=["E2", ref]), dict(done, feature="Peer", refs=[ref]),
-                dict(done, feature="Return", refs=[ref]),
+                dict(done, refs=["E2", full]), dict(done, feature="Peer", refs=[full]),
+                dict(done, feature="Return", refs=[full]),
             ]
             monkeypatch.setattr(anchors, "observation_fresh",
                                 lambda obs, now: obs.device != "D" and fresh(obs, now))
@@ -175,7 +176,7 @@ async def test_claim_original_receipt_expiry_and_reopening(tmp_path, monkeypatch
     check_rejected(explicit, "items[0].refs[0]")
     with store.transaction(write=False) as tx:
         owner = tx.execution(CASE)[0]
-        assert owner and pins["claim"] in material_delivered(tx, CASE, owner)
+        assert owner and stored_pin(store, pins["claim"]) in material_delivered(tx, CASE, owner)
         assert not delivery_receipt(tx, CASE, owner, "E1")
     assert rows(store) == [
         dict(done, refs=["E2"]), item("B", "Peer", note=done["note"], refs=["E2"]),

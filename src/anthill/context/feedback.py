@@ -96,7 +96,7 @@ def topology_discovery_feedback(journal, actor):
 
 
 def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds=False,
-                     occurrences=None):
+                     occurrences=None, cognition_ids=None):
     """Yield equivalent calls, their latest event and count. Never expose private events on wire.
 
     Feedback counts occurrences of the last batch's actions. For Host admission count
@@ -106,6 +106,7 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
         return
 
     # Changes are local to referenced objects. Never put private records or arguments on the wire.
+    aliases = {short: ref for ref, short in (cognition_ids or {}).items()}
     positions, changed, dependencies = {}, {}, {}
     delivered, attachments = set(), {}
     boundary, same_execution = 0, True
@@ -179,8 +180,12 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                 pending.extend(value.values())
             elif isinstance(value, (list, tuple)):
                 pending.extend(value)
-            elif isinstance(value, str) and (":" in value or value in dependencies or value in changed):
-                ref = value.partition("@")[0]
+            elif isinstance(value, str):
+                ref, mark, _ = value.partition("@")
+                if mark and ref in aliases:
+                    ref = aliases[ref]
+                elif ":" not in value and value not in dependencies and value not in changed:
+                    continue
                 if ref not in seen:
                     seen.add(ref)
                     start = max(start, changed.get(ref, 0))
@@ -315,11 +320,13 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
             yield key, call, event, counts[key]
 
 
-def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execution=None):
+def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execution=None,
+                        cognition_ids=None):
     """Count equivalent executions of the latest actions without inferring cognitive progress."""
     notices = []
     for key, call, event, count in repeated_actions(
         history, journal=journal, actor=actor, task_id=task_id, execution=execution,
+        cognition_ids=cognition_ids,
     ):
         name, status = key[0], event["outcome"]
         result = event.get("result")

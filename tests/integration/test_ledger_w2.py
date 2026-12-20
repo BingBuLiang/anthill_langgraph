@@ -5,7 +5,9 @@ from collections import Counter
 import pytest
 from test_ca_a_structural_discovery import query, read, run_captures
 from test_diagnostic_ledger import COMMAND, actions, handoff, item, rows, topology, update
-from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT, inconclusive, proposal
+from test_runtime_evaluation import (
+    CASE, GDA, HVA, RECORD_SAMPLE, WAIT, inconclusive, proposal, stored_pin,
+)
 from test_structural_assertions_k4 import SCOPING
 
 from anthill.agents.registry import AgentRoleRegistry
@@ -389,6 +391,9 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
         submitted=bodies,
         question=question,
     )
+    for key in ("h1", "h2", "h3", "c2", "own"):
+        if key in refs:
+            refs[key] = stored_pin(store, refs[key])
     assert (result.status == "COMPLETED") == (not invalidate)
     assert reads == [(device, COMMAND) for device in ("BDC" if multi else "BD")]
     if not invalidate:
@@ -725,6 +730,8 @@ async def test_shared_nat_candidates_keep_independent_claims(tmp_path, monkeypat
     )
     assert reads == [("B", COMMAND)]
     assert len(set(targets)) == len(set(findings.values())) == 2
+    targets = [stored_pin(store, ref) for ref in targets]
+    findings = {key: stored_pin(store, ref) for key, ref in findings.items()}
     assert rows(store)[1] == item(
         "B", "NAT", "UNRESOLVED", refs=[*targets, *findings.values()],
         note="Return translation remains unknown."

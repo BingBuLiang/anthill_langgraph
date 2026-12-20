@@ -14,6 +14,7 @@ from test_runtime_evaluation import (
     diagnose,
     inconclusive,
     proposal,
+    stored_pin,
 )
 
 from anthill.host import loop, runtime
@@ -114,6 +115,7 @@ async def test_handoff_three_verifiers_revision_and_finish(tmp_path, monkeypatch
         workers = {key: row for key, row in rows.items() if row["capability"] == HVA}
         assert len(rows) == 5 and len(workers) == 3 and tx.handoff_count(CASE) == 1
         assert all(row["status"] == "DONE" for row in rows.values()) and not tx.relations(CASE)
+        targets = [stored_pin(store, pin) for pin in targets]
         assert [m["hypothesis"] for m in formal_reports(tx, CASE)] == targets
         assert {row["hypothesis_id"] for row in workers.values()} == {
             p.partition("@")[0] for p in targets
@@ -285,7 +287,9 @@ async def test_two_verified_results_with_shared_claim(tmp_path, monkeypatch):
     assert [(r.result_id, len(r.locations)) for r in result.diagnosis_result.results] == [
         ("R1", 2), ("R2", 1),
     ]
-    assert [next(iter(row.mechanisms)) for row in result.diagnosis_result.results] == targets
+    assert [next(iter(row.mechanisms)) for row in result.diagnosis_result.results] == [
+        stored_pin(store, pin) for pin in targets
+    ]
     with store.transaction(write=False) as tx:
         assert result.diagnosis_result.source_bindings["E1"].citation_actors == (
             tx.execution(CASE)[0],

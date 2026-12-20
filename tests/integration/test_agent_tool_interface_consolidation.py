@@ -5,7 +5,9 @@ from collections import Counter
 import pytest
 from test_ca_a_structural_discovery import ADDRESS, run_captures
 from test_p4_a_2_vertical_slices import RecordEnvironment
-from test_runtime_evaluation import CANDIDATE, CASE, GDA, HVA, WAIT, diagnose, inconclusive
+from test_runtime_evaluation import (
+    CANDIDATE, CASE, GDA, HVA, WAIT, diagnose, inconclusive, stored_pin,
+)
 
 from anthill.host.budget import BudgetResource
 from anthill.host.policy import HostPolicy
@@ -196,6 +198,7 @@ async def test_hva_read_association_never_decides_truth_and_only_the_caller_canc
     )
     assert result.termination and result.termination["reason_code"] == "GLOBAL_QUIESCENCE"
     assert reads == [(DEVICE, "ip addr")]
+    targets = [stored_pin(store, pin) for pin in targets]
     with store.transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
         [obs] = tx.observations(CASE)

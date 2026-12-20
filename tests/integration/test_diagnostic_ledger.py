@@ -5,7 +5,7 @@ from collections import Counter
 
 import pytest
 from test_ca_a_structural_discovery import query, read, run_captures
-from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT
+from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT, stored_pin
 from test_structural_assertions_k4 import SCOPING, record_nodes
 
 from anthill.case.ledger import initialize_ledger
@@ -216,11 +216,12 @@ async def test_wire_authority_and_knowledge(tmp_path, monkeypatch):
                     update(item(status="INVESTIGATING"))]
         if n == 6:
             assert rows(store) == [item(status="INVESTIGATING",
-                                        refs=["E1", pins["c"], pins["h"]], note="check")]
+                                        refs=["E1", stored_pin(store, pins["c"]),
+                                              stored_pin(store, pins["h"])], note="check")]
             return [update(item(refs=[pins["h"]], note="revised")),
                     ("revise_hypothesis", {"ref": pins["h"], "mechanism": "D blocks path."})]
         if n == 7:
-            assert rows(store) == [item(refs=[pins["h"]], note="revised")]
+            assert rows(store) == [item(refs=[stored_pin(store, pins["h"])], note="revised")]
             assert feedback[1]["result"]["current"].endswith("@2")
             assert ctx["projection"]["diagnostic_ledger"]["B"] == {
                 "status": "PENDING",
@@ -231,7 +232,7 @@ async def test_wire_authority_and_knowledge(tmp_path, monkeypatch):
         if n == 8:
             assert [event["outcome"] for event in feedback] == ["REJECTED", "REJECTED"]
             assert "refs: []" in feedback[1]["detail"][0]["message"]
-            assert rows(store) == [item(refs=[pins["h"]], note="revised")]
+            assert rows(store) == [item(refs=[stored_pin(store, pins["h"])], note="revised")]
             return [update(item(refs=[], note="kept")), update(item(refs=[]))]
         return [WAIT]
 

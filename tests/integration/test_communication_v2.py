@@ -3,7 +3,7 @@
 from collections import Counter
 
 from test_ca_a_structural_discovery import query, read, run_captures
-from test_runtime_evaluation import RECORD_SAMPLE, append_observation
+from test_runtime_evaluation import RECORD_SAMPLE, append_observation, stored_pin
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose, inconclusive
 from test_structural_assertions_k4 import SCOPING, interface, record_nodes
 
@@ -407,7 +407,8 @@ async def test_open_verifications_keep_exact_versions_across_revisions(tmp_path,
     with store.transaction(write=False) as tx:
         state = recover_cognition(tx, CASE)["T0"]
         [key] = state.hypothesis_refs
-        assert versions == [f"{key}@1", f"{key}@2"]
+        assert versions == ["H1@1", "H1@2"]
+        assert [stored_pin(store, pin) for pin in versions] == [f"{key}@1", f"{key}@2"]
         assert [state.hypothesis_at(key, i).mechanism for i in (1, 2, 3)] == [
             "Original cause.", "Second cause.", "Third cause.",
         ]
@@ -415,7 +416,7 @@ async def test_open_verifications_keep_exact_versions_across_revisions(tmp_path,
             ("SUPPORTS", 1), ("GROUNDS", 3),
         ]
         [read_event] = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "read_attribution"]
-        assert read_event["hypothesis_refs"] == [versions[0]]
+        assert read_event["hypothesis_refs"] == [f"{key}@1"]
         assert not tx.relations(CASE)
 
 
@@ -462,8 +463,9 @@ async def test_new_version_opens_another_request_and_cancel_is_local(tmp_path, m
 
     await diagnose(store, monkeypatch, respond)
     with store.transaction(write=False) as tx:
-        assert tx.message(CASE, "Q1")["hypothesis"] == original[0]
-        assert tx.message(CASE, "Q2")["hypothesis"] == original[0].removesuffix("@1") + "@2"
+        assert original == ["H1@1"]
+        assert tx.message(CASE, "Q1")["hypothesis"] == stored_pin(store, original[0])
+        assert tx.message(CASE, "Q2")["hypothesis"] == stored_pin(store, "H1@2")
         log = tx.diagnosis_events(CASE)
         assert any(e.get("reason_code") == "REQUEST_TARGET_UNAVAILABLE" for e in log)
         assert [(e["request_id"], e["outcome"]) for e in log if e["kind"] == "closed"] == [
@@ -529,3 +531,70 @@ async def test_reference_and_reply_errors_on_wire(tmp_path, monkeypatch):
     with store.transaction(write=False) as tx:
         assert not tx.saved_result(CASE, "R1")
         assert len(list(formal_reports(tx, CASE))) == 1
+
+
+async def test_short_versions_on_wire_and_exact_pins_in_storage(tmp_path, monkeypatch):
+    import re
+
+    from test_runtime_evaluation import CANDIDATE
+
+    store = SQLiteDomainStore(tmp_path / "short-versions.db")
+    submitted, turns = [], Counter()
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        view = ctx["projection"]
+        feedback = view["feedback"]
+        if role == GDA:
+            if n == 1:
+                append_observation(store)
+                return [CANDIDATE, RECORD_SAMPLE]
+            if n == 2:
+                assert feedback[0]["result"]["hypotheses"] == ["H1@1"]
+                return [("request", {"receiver": HVA, "hypothesis": "H1@1",
+                                     "references": ["E1"]}), WAIT]
+            if n > 3:
+                return [WAIT]
+            report = ctx["events"][0]["message"]
+            assert report["hypothesis"] == "H1@1" and report["references"] == ["C1@2"]
+            return [WAIT]
+        assert role == HVA
+        if n == 1:
+            assert ctx["events"][0]["message"]["hypothesis"] == "H1@1"
+            return [("record_claims", {"claims": [{"statement": "Initial", "sources": ["E1"]}]})]
+        if n == 2:
+            assert feedback[0]["result"]["claims"] == ["C1@1"]
+            return [("record_claims", {"claims": [{
+                "revise": "C1@1", "statement": "H1@1", "sources": ["E1"],
+                "supports": [{"target": "H1@1", "reason": "Matches the revised finding."}],
+            }]})]
+        if n == 3:
+            assert feedback[0]["result"]["claims"] == ["C1@2"]
+            assert {"C1@2", "H1@1", "E1"} <= set(view["material_refs"])
+            return [
+                ("record_claims", {"claims": [{"revise": "C1@1", "statement": "Stale"}]}),
+                ("recall_context", {"ref": "C1@1"}),
+            ]
+        assert n == 4
+        assert feedback[0]["reason_code"] == "CLAIM_STALE"
+        assert feedback[0]["detail"][0]["current_ref"] == "C1@2"
+        [old] = feedback[1]["result"]["cognition_graph"]["nodes"]
+        assert old["version_ref"] == "C1@1" and old["statement"] == "Initial"
+        return [("report", {"request_id": "Q1", "references": ["C1@2"],
+                            "coverage": "PARTIAL", "verdict": "SUPPORTED",
+                            "reason": "Confirmed the premise."}), WAIT]
+
+    await diagnose(store, monkeypatch, respond, submitted=submitted)
+    for body in submitted:
+        assert not re.search(r"(?:claim|hyp):[0-9a-f]{32}", str(body))
+        assert "_cognition_ids" not in str(body)
+        assert "claim:" not in str(body["tools"]) and "hyp:" not in str(body["tools"])
+    with store.transaction(write=False) as tx:
+        [report] = formal_reports(tx, CASE)
+        graph = recover_cognition(tx, CASE)["T0"]
+        ids = graph.communication_ids()
+        assert graph.claims[ids["C1"]].statement == "H1@1"
+        assert report["references"] == [ids["C1"] + "@2"]
+        assert report["hypothesis"] == ids["H1"] + "@1"

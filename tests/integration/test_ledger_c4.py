@@ -19,7 +19,7 @@ from test_diagnostic_ledger import (
     update,
 )
 from test_ledger_w2 import claim, hypothesis, record, request, save
-from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT, inconclusive
+from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT, inconclusive, stored_pin
 from test_runtime_p2a import ABSTAIN
 from test_structural_assertions_k4 import SCOPING
 
@@ -392,7 +392,7 @@ async def test_indirect_basis_at_finish(tmp_path, monkeypatch, expire):
             assert "E2" not in ctx["projection"]["material_refs"]
             return [update(dict(checked(feature="Peer"), refs=pin, note="D down."))]
         if n == 2:
-            assert rows(store)[1]["refs"] == pin
+            assert rows(store)[1]["refs"] == [stored_pin(store, pin[0])]
             if expire:
                 monkeypatch.setattr(anchors, "observation_fresh",
                                     lambda obs, now: obs.device != "D" and fresh(obs, now))

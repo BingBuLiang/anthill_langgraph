@@ -204,12 +204,12 @@ def validation_detail(
                 "^R[1-9][0-9]*$": "Use a saved Result ID such as R1.",
                 "^rel:[1-9][0-9]*$": "Use a delivered relation ID such as rel:1.",
                 "^m:": "Use a delivered report ID such as m:abc.",
-                "^hyp:": "Use a delivered hypothesis version such as hyp:abc@1.",
-                "^claim:": "Use a delivered claim version such as claim:abc@1.",
+                "^hyp:": "Use a delivered hypothesis version such as H1@1.",
+                "^claim:": "Use a delivered claim version such as C1@1.",
                 r"\S": "Supply a non-blank string.",
             }.get(pattern, "Use the format declared for this field.")
             if "claim:" in pattern and "E[" in pattern:
-                message = "Use delivered evidence (E1) or a grounded claim version (claim:abc@1)."
+                message = "Use delivered evidence (E1) or a grounded claim version (C1@1)."
         elif error_type in {"literal_error", "enum"} and isinstance(expected := context.get("expected"), str):
             message = f"Use one of the allowed values for '{path}': {expected}."
         elif error_type in {"greater_than_equal", "less_than_equal", "greater_than", "less_than"}:
@@ -300,6 +300,15 @@ def schema_issue(
     }
 
 
+_VERSION = r"[1-9][0-9]*@[1-9][0-9]*$"
+_AGENT_PATTERNS = {
+    "^hyp:": "^H" + _VERSION,
+    "^claim:": "^C" + _VERSION,
+    "^(E[1-9][0-9]*$|claim:)": f"^(?:E[1-9][0-9]*$|C{_VERSION})",
+    "^(?:E[1-9][0-9]*$|claim:.+@[1-9][0-9]*$)": f"^(?:E[1-9][0-9]*$|C{_VERSION})",
+}
+
+
 def compact_schema(
     value: object, *, named_members: bool = False,
 ) -> Any:
@@ -310,7 +319,8 @@ def compact_schema(
         return value
     return {
         key: (
-            item if not named_members and key in {"const", "enum"}
+            _AGENT_PATTERNS.get(item, item) if not named_members and key == "pattern"
+            else item if not named_members and key in {"const", "enum"}
             else compact_schema(
                 item,
                 named_members=not named_members and key in {

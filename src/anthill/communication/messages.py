@@ -29,10 +29,8 @@ class Request(StrictModel):
     hypothesis: Text | None = Field(
         None,
         description=(
-            "For HVA, provide exactly one current, delivered hypothesis "
-            "reference authorized for sharing. Use the versioned reference "
-            "returned by record_hypotheses or revise_hypothesis. "
-            "Do not construct a reference from a mechanism description. "
+            "For HVA, copy one current, delivered, shareable hypothesis version (H1@1) "
+            "from record_hypotheses or revise_hypothesis. Do not construct it from prose. "
             "Omit for Scoping."
         ),
     )
@@ -83,7 +81,8 @@ class Report(StrictModel):
     request_id: Text = Field(description="ID of an open REQUEST delivered to you for reply.")
     references: list[Text] = Field(
         default_factory=list,
-        description="At either coverage, HVA cites distinct, delivered, current grounded Claim versions. "
+        description="HVA cites distinct current, delivered, grounded Claims (C1@1) "
+        "at either coverage. "
         "At least one is required unless the verdict is UNDETERMINED. " + SCOPING_REPORT_REFERENCES,
     )
     coverage: Coverage | None = Field(

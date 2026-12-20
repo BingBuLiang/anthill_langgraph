@@ -16,6 +16,7 @@ from test_runtime_evaluation import (
     diagnose,
     inconclusive,
     proposal,
+    stored_pin,
 )
 from test_runtime_p2a import ABSTAIN
 from test_structural_assertions_k4 import SCOPING, record_nodes
@@ -286,7 +287,7 @@ async def test_saved_faults_on_wire_and_at_exit(tmp_path, monkeypatch, mode):
     assert result.diagnostic_decision == ("partial" if mode == "partial" else "complete")
     if mode == "multi":
         assert [len(r.locations) for r in rows] == [2, 1]
-        assert [next(iter(r.mechanisms)) for r in rows] == pins
+        assert [next(iter(r.mechanisms)) for r in rows] == [stored_pin(store, p) for p in pins]
     if mode == "partial":
         assert rows[0].decision == "CONCLUDE" and rows[1].decision == "PARTIAL"
         assert not rows[1].mechanisms and rows[1].unresolved

@@ -84,9 +84,8 @@ class SaveDiagnosis(StrictModel):
         "CONCLUDE", description="Defaults to CONCLUDE."
     )
     hypothesis: _OptionalHypothesis = Field(
-        None, description="For CONCLUDE, use the current delivered hypothesis version returned by "
-        "record_hypotheses or revise_hypothesis. Do not construct a reference from a mechanism "
-        "description.",
+        None, description="For CONCLUDE, copy a current delivered version (H1@1) from "
+        "record_hypotheses or revise_hypothesis. Do not construct it from prose.",
     )
     summary: _OptionalText = Field(
         None, description="Causal explanation for CONCLUDE or supported findings for PARTIAL.",

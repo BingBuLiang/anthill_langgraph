@@ -514,12 +514,13 @@ def test_epoch_change_drops_only_older_executions():
     assert hint["count"] == 2
 
 
-def test_new_evidence_for_requested_target_and_unchanged_topology_output():
+@pytest.mark.parametrize("pin", ["hyp:a@1", "H1@1"])
+def test_new_evidence_for_requested_target_and_unchanged_topology_output(pin):
     def query(turn):
         return exchange(turn, "query_topology", {},
                         result={"nodes": [{"id": "A", "type": "device"}], "edges": [], "_selection_version": turn})
     assert repetition_feedback([query("a"), query("b")])["count"] == 2
-    history = [exchange(t, "request", {"receiver": "verifier", "references": ["hyp:a@1"],
+    history = [exchange(t, "request", {"receiver": "verifier", "references": [pin],
                                        "content": "Check this target."}) for t in "ab"]
     for _, [e] in history:
         e.update(kind="action", actor="agent", ordinal=0, outcome="ACCEPTED", request_id="r:same")
@@ -527,7 +528,8 @@ def test_new_evidence_for_requested_target_and_unchanged_topology_output():
         change = dict(kind="read_attribution", actor="agent",
                       hypothesis_refs=[target], observation_id="obs:new")
         log = [history[0][1][0], change, history[1][1][0]]
-        notice = repetition_feedback(history, journal=log, actor="agent")
+        notice = repetition_feedback(history, journal=log, actor="agent",
+                                     cognition_ids={"hyp:a": "H1", "hyp:b": "H2"})
         assert (notice or {}).get("count") == expected
 
 

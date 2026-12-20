@@ -5,7 +5,9 @@ from collections import Counter
 
 import pytest
 from test_interaction_history_completion import suspended_verifier
-from test_runtime_evaluation import CANDIDATE, CASE, FACT, GDA, HVA, WAIT, append_observation, diagnose
+from test_runtime_evaluation import (
+    CANDIDATE, CASE, FACT, GDA, HVA, WAIT, append_observation, diagnose, stored_pin,
+)
 
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 
@@ -56,7 +58,9 @@ async def test_report_ref_revalidated_for_its_actual_recipient(tmp_path, monkeyp
     message = report["message"]
     with store.transaction(write=False) as tx:
         original = tx.message(CASE, message["message_id"])
-        assert original["references"] == expected and original["reason"] == private
+        assert expected == ["C1@1"]
+        assert original["references"] == [stored_pin(store, expected[0])]
+        assert original["reason"] == private
         recipient_inputs = [json.dumps(wire) for ctx, wire in zip(wires, submitted, strict=True)
                             if ctx["capability"] == GDA]
         assert any(private in wire for wire in recipient_inputs) == (not revoked)

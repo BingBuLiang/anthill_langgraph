@@ -11,13 +11,15 @@ from pydantic_core import PydanticCustomError
 from anthill.contracts.base import StrictModel
 from anthill.reasoning.records import Ref, RelationKind, Text
 
-_BASIS = "Current, delivered Evidence IDs (E1), Claim versions or topology node/edge IDs."
+_BASIS = "Current, delivered Evidence IDs (E1), Claim versions (C1@1) or topology node/edge IDs."
 _DEVICES = "Allowed fault devices only. Describe interfaces in the mechanism."
 _HYPOTHESIS_REF = (
-    "Use a current delivered hypothesis reference returned by record_hypotheses or "
-    "revise_hypothesis. Do not construct a reference from a mechanism description."
+    "Copy a current delivered version (H1@1) from record_hypotheses or "
+    "revise_hypothesis. Never derive it from prose."
 )
-_TARGET = "Claim, local:name or exact hypothesis version_ref from an open verification request."
+_TARGET = (
+    "Claim, local:name or exact hypothesis version_ref (H1@1) from an open verification request."
+)
 _MAX_RELATIONS = 16
 FaultTargets = Annotated[tuple[Ref, ...], Field(max_length=10)]
 

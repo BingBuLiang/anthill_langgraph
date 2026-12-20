@@ -2,7 +2,7 @@
 
 import json
 
-from test_runtime_evaluation import CASE, WAIT, diagnose
+from test_runtime_evaluation import CASE, WAIT, diagnose, stored_pin
 
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
@@ -122,9 +122,10 @@ async def test_partial_report_and_claim_admission(tmp_path, monkeypatch):
             empty = ctx["events"][0]["message"]["message_id"]
             from anthill.host import results
 
+            claim = stored_pin(store, refs["claim"])
             delivered = results.material_delivered
             monkeypatch.setattr(results, "material_delivered",
-                                lambda *args: delivered(*args) - {refs["claim"]})
+                                lambda *args: delivered(*args) - {claim})
             return [("save_diagnosis", {**partial, "reports": {target: [empty]}}),
                     ("save_diagnosis", {**partial, "sources": [refs["claim"]]}),
                     ("revise_hypothesis", {"ref": target, "mechanism": "Changed mechanism"})]

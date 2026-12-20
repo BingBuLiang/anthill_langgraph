@@ -21,6 +21,7 @@ from anthill.evidence.coverage import range_gaps
 from anthill.evidence.sources import evidence_source, outstanding_ranges
 from anthill.evidence.windows import metered_ranges
 from anthill.host.budget import BudgetResource
+from anthill.host.cognition_refs import disclosed_ids, public_refs
 from anthill.host.history import (
     GENERAL,
     SCOPING,
@@ -63,11 +64,12 @@ def model_input(context):
             and context["owner"] == context.get("instance_handle")):
         if guidance := diagnostic_read_guidance(visible):
             visible["stall_feedback"] = {**context["stall_feedback"], "guidance": guidance}
-    return visible
+    return public_refs(visible, context["projection"].get("_cognition_ids"))
 
 
 def _model_projection(original):
     projection = original.copy()
+    projection.pop("_cognition_ids", None)
     if original.get("evidence_index"):
         manifest = original["source_revision"]["presentation"]
         states = manifest["evidence_states"]
@@ -163,6 +165,7 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
         feedback = repetition_feedback(
             history, journal=journal, actor=actor, task_id=row["task_id"],
             execution=source["execution"],
+            cognition_ids=context["projection"].get("_cognition_ids"),
         )
         if feedback:
             context["repetition_feedback"] = feedback
@@ -495,7 +498,10 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     if targets - available:
         output["unavailable_targets"] = sorted(targets - available)
     graph = output.get("cognition", {})
-    aliases = {ref: name for name, ref in state.communication_ids().items()} if state else {}
+    aliases = ({ref: name for name, ref in state.communication_ids().items()} if state
+               else disclosed_ids(tx, case_id, actor, events))
+    if aliases:
+        output["_cognition_ids"] = aliases
     for node in graph.get("nodes", ()):
         node["communication_id"] = aliases[node["ref"]]
     graph_pins = {node["version_ref"] for node in graph.get("nodes", ())}
@@ -548,6 +554,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
 def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, project):
     pending = dict(tx.pending(case_id, actor))
     events = []
+    messages = []
     for item in context["events"]:
         if item["sequence"] not in pending:
             raise PermissionDenied("MODEL_INPUT_CHANGED")
@@ -560,10 +567,8 @@ def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, 
             expected = project_message(
                 tx, case_id, stored, lambda ref: resolve(tx, case_id, actor, ref), resolve,
             )
-            if message_view(expected) != message:
-                raise PermissionDenied("MODEL_INPUT_REPORT_CHANGED" if stored.get("verdict")
-                                       else "MODEL_INPUT_REFERENCE_CHANGED")
-            if not authorize(tx, case_id, actor, "receive", message["sender"]):
+            messages.append((expected, message))
+            if not authorize(tx, case_id, actor, "receive", expected["sender"]):
                 raise PermissionDenied("MODEL_INPUT_POLICY_CHANGED")
             item = {**item, "message": expected}
         events.append(item)
@@ -572,6 +577,8 @@ def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, 
     ):
         raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
     projection = context["projection"]
+    current = projection
+    aliases = None
     if project:
         current = project(
             tx, case_id, actor, tx.history(case_id, actor), events=events,
@@ -583,9 +590,14 @@ def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, 
             if level not in (1, 2, 3, 4) or not current.get("diagnostic_ledger"):
                 raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
             current = compact_ledger(current, level)
-        if _model_projection(current) != projection:
-            raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
-    for pin in (current if project else projection).get("material_refs", ()):
+        aliases = current.get("_cognition_ids")
+    for expected, message in messages:
+        if public_refs(message_view(expected), aliases) != message:
+            raise PermissionDenied("MODEL_INPUT_REPORT_CHANGED" if expected.get("verdict")
+                                   else "MODEL_INPUT_REFERENCE_CHANGED")
+    if project and public_refs(_model_projection(current), aliases) != projection:
+        raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
+    for pin in current.get("material_refs", ()):
         if pin.startswith("E"):
             try:
                 evidence_source(tx, case_id, pin)

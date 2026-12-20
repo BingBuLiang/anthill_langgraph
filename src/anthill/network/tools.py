@@ -102,7 +102,7 @@ def read_feedback(
 
 _HypothesisRefs = Annotated[
     tuple[HypothesisRef, ...],
-    Field(max_length=4, description="Use current delivered hyp: references for diagnosis. "
+    Field(max_length=4, description="Use current delivered versions (H1@1). "
           "For verification use exact versions assigned by open requests."),
 ]
 
