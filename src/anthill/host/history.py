@@ -6,6 +6,7 @@ from json import loads
 
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.anchors import window_ref
+from anthill.evidence.capture import is_configuration_source
 from anthill.topology.feature_enrichment import confirmed_features
 from anthill.topology.versions import entity_ref, topology_version
 
@@ -247,12 +248,24 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
         origins = [entry for entry in context["projection"].get("source_revision", {}).get("origins", ())
                    if entry[2] in raw]
         transition = None
-        if origins:
+        windows = {tuple(o) for o in origins if o[2].startswith("window:")}
+        if windows:
+            for _, receipt in tx.actor_events(case_id, actor, kinds=("material_delivered",)):
+                windows.difference_update(map(tuple, receipt.get("origins", ())))
+        if windows:
             try:
                 with tx.savepoint():
-                    transition = confirmed_features(tx, case_id, actor, origins)
+                    transition, failed = confirmed_features(tx, case_id, actor, windows)
             except Exception:
                 logging.exception("Configuration discovery failed for %s", turn)
+                # A mixed delivery can also include non-configuration reads.
+                failed = {origin for origin in windows
+                          if (source := tx.observation(case_id, origin[2].split(":")[1])) is None
+                          or is_configuration_source(source)}
+            if failed:
+                pending, _ = tx.feature_backlog(case_id)
+                tx.record(case_id, kind="pending_feature_detection", actor=actor,
+                          origins=sorted(pending.get(actor, set()) | failed))
         tx.record(case_id, kind="material_delivered", actor=actor, turn=turn, refs=list(materials),
                   **({"feature_transition": transition} if transition else {}),
                   **({"origins": origins} if origins else {}),

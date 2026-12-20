@@ -88,9 +88,14 @@ def initialize_ledger(tx, case_id, task_id, pins, *, allow_text=False):
         return
     # A pin selects identity, not the set of currently visible observations.
     _, visible = source_lookup(tx, case, current_epochs(tx, case_id), allow_text)
+    ensure_visible_features(tx, case_id, task_id, devices, visible(pool))
+
+
+def ensure_visible_features(tx, case_id, task_id, devices, pool):
+    """Insert defaults only after task scope and topology visibility are established."""
     tx.ensure_ledger_features(case_id, task_id, (
         (node.id.upper(), record.value)
-        for node in visible(pool).nodes.values()
+        for node in pool.nodes.values()
         if node.id.upper() in devices and node.type.lower() != "interface"
         for record in node.properties.get("observed_features", ())
         if isinstance(record.value, str) and record.value.strip()
@@ -141,5 +146,6 @@ def update_ledger(tx, case_id, actor, request, *, snapshot, material):
     missing = {device for device, _ in entries if (device, None) not in entries}
     tx.ensure_ledger_devices(case_id, task_id, missing)
     tx.upsert_ledger(case_id, task_id, entries.values())
+    ensure_visible_features(tx, case_id, task_id, {device for device, _ in entries}, pool)
     changed = tx.changes - before
     return {"status": "UPDATED" if changed else "UNCHANGED", "entries_changed": changed}

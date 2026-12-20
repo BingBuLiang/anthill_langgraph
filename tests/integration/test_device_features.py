@@ -14,7 +14,7 @@ from test_structural_assertions_k4 import SCOPING, record_nodes
 
 from anthill.case.ledger import LedgerEntry, initialize_ledger
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
-from anthill.host import loop
+from anthill.host import history, loop
 from anthill.host.budget import BudgetResource as Budget
 from anthill.host.history import confirm_delivery, source_revision
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
@@ -583,6 +583,9 @@ async def test_cli_delta_and_repeat_during_diagnosis(tmp_path, monkeypatch, read
     with store.transaction(write=False) as tx:
         props = tx.topology(CASE).nodes["B"].properties
         assert [r.value for r in props["observed_features"]] == ["OSPF", "NAT"]
+        assert tx.ledger_entries(CASE, "T0") == [
+            item("B", f, refs=[], note="") for f in (None, "NAT", "OSPF")
+        ]
 
 
 @pytest.mark.parametrize("case", ["non_config", "failed", "budget", "index", "unconfirmed"])
@@ -651,3 +654,69 @@ async def test_reread_detects_features_without_another_archive_scan(tmp_path, mo
         assert used[Budget.NETWORK_READ] == 1
         assert used[Budget.ARCHIVE_SCAN_BYTES] == len(INITIAL.encode())
         assert used[Budget.MODEL_RAW_BYTES] == len(INITIAL.encode())
+
+
+@pytest.mark.parametrize("feature", [None, "OSPF", "Routing"])
+async def test_explicit_enrollment_fills_known_features(tmp_path, monkeypatch, feature):
+    store = SQLiteDomainStore(tmp_path / "enroll.db")
+    steps = [nodes("B", "C"), read(COMMAND, "B"), query(), handoff("C")]
+    chosen = item("B", feature, "INVESTIGATING", note="Check return path.")
+
+    def respond(ctx):
+        if ctx["capability"] == SCOPING:
+            return [steps.pop(0)]
+        if not actions(store):
+            assert rows(store) == [item("C", refs=[], note="")]
+            return [update(chosen, item("UNKNOWN")), update(chosen), update(chosen)]
+        return [WAIT]
+
+    captures = {"B": {COMMAND: INITIAL}, "C": {COMMAND: "return"}}
+    await run_captures(store, monkeypatch, respond, captures,
+                       root=SCOPING, question="B cannot reach C.")
+    rejected, first, repeated = actions(store)
+    assert rejected["outcome"] == "REJECTED"
+    keys = [None, "ACL", "OSPF"] + (["Routing"] if feature == "Routing" else [])
+    assert first["result"]["entries_changed"] == len(keys)
+    assert repeated["result"]["status"] == "UNCHANGED"
+    assert rows(store) == [
+        dict(chosen, refs=[]) if f == feature else item("B", f, refs=[], note="") for f in keys
+    ] + [item("C", refs=[], note="")]
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize("outer", [False, True])
+async def test_live_retry_is_bounded_and_does_not_reread(tmp_path, monkeypatch, persistent, outer):
+    store = SQLiteDomainStore(tmp_path / "retry.db")
+    steps = [nodes("B"), query(), handoff("B"), read(COMMAND, "B"), query(), query()]
+    module, name = ((history, "confirmed_features") if outer
+                    else (feature_enrichment, "detect_features"))
+    detect = getattr(module, name)
+    scans = []
+
+    def faulty(*args, **kwargs):
+        scans.append(args[-1])
+        if persistent or len(scans) == 1:
+            raise RuntimeError("detector unavailable")
+        return detect(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, faulty)
+
+    def respond(ctx):
+        return [steps.pop(0)] if steps else [WAIT]
+
+    _, _, reads = await run_captures(store, monkeypatch, respond, {"B": {COMMAND: INITIAL}},
+                                     root=SCOPING, question="B is unreachable.")
+    assert reads == [("B", COMMAND)] and len(scans) == 2
+    assert scans[0] == scans[1]
+    if not outer:
+        assert scans[0] == INITIAL
+    with store.transaction(write=False) as tx:
+        actor, _ = tx.execution(CASE)
+        windows, staged = tx.feature_backlog(CASE)
+        assert not staged and len(windows.get(actor, ())) == int(persistent)
+        assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == len(INITIAL.encode())
+        assert [r["feature"] for r in tx.ledger_entries(CASE, "T0")] == (
+            [None] if persistent else [None, "ACL", "OSPF"]
+        )
+        notices = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "feature_discovered"]
+        assert len(notices) == int(not persistent)

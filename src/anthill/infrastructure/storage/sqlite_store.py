@@ -770,6 +770,24 @@ class DomainTransaction:
                AND json_extract(payload,'$.turn')=? ORDER BY sequence""", (case_id, turn),
         )]
 
+    def feature_backlog(self, case_id):
+        """Latest incomplete detection by reader and staged features by device."""
+        windows, devices = {}, set()
+        for row in self._db.execute(
+            """SELECT payload FROM diagnosis_events WHERE case_id=?
+               AND json_extract(payload,'$.kind') IN
+                   ('pending_feature_detection','pending_features')
+               ORDER BY sequence""", (case_id,),
+        ):
+            event = loads(row["payload"])
+            if event["kind"] == "pending_feature_detection":
+                windows[event["actor"]] = set(map(tuple, event["origins"]))
+            elif event["features"]:
+                devices.add(event["device"])
+            else:
+                devices.discard(event["device"])
+        return {actor: pins for actor, pins in windows.items() if pins}, devices
+
     def pending_features(self, case_id: str, device: str) -> dict[str, list[str | None]]:
         """Latest Case-local feature -> [observation, task] snapshot, including a clear."""
         row = self._db.execute(

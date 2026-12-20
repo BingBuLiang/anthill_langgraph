@@ -200,7 +200,8 @@ def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology
             # Only publishing the graph copy is reversible, not archive I/O.
             with tx.savepoint():
                 tx.replace_topology(original, graph)
-            if isinstance(action, RecordTopology) and feedback["nodes_changed"]:
+            if (allow_model_raw_output and isinstance(action, RecordTopology)
+                    and feedback["nodes_changed"]):
                 published = graph
                 for key, node in graph.nodes.items():
                     if key in original.nodes and not original.nodes[key].retracted:

@@ -29,6 +29,7 @@ from anthill.host.dispatch import (
     terminate,
 )
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
+from anthill.host.features import retry_features
 from anthill.host.history import (
     CANCEL_EVENTS,
     GENERAL,
@@ -822,6 +823,7 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
         reported |= event["name"] == "report" and event["outcome"] == "ACCEPTED"
         finish_rejected |= event["name"] == "finish_diagnosis" and event["outcome"] == "REJECTED"
     with store.transaction() as tx:
+        retry_features(tx, case_id, authorize, turn=turn)
         if (handed_off or (row["capability"] == VERIFIER and reported)) and not any(
             actor in pair for pair in tx.relations(case_id).values()
         ):
@@ -981,6 +983,7 @@ async def run_case(
                 if not tx.execution(case_id)[0]:
                     raise ContractViolation("EXECUTION_NOT_STARTED")
                 _recover(tx, case_id, roles, recover_context)
+                retry_features(tx, case_id, authorize)
             else:
                 start(tx, case_id, root, roles, authorize, limits, quotas, budget=budget)
                 if any(row["turn"] for row in tx.instances(case_id).values()):
