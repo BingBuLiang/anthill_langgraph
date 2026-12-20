@@ -395,6 +395,11 @@ async def test_native_windows_and_evidence_stay_independent(tmp_path, monkeypatc
         calls = next(m["tool_calls"] for m in wire["messages"] if m["role"] == "assistant")
         assert [json.loads(c["function"]["arguments"])["command"] for c in calls] == ["ip addr", "ip route"]
     view = json.loads(wires[4]["messages"][-1]["content"])["projection"]
-    assert [(b["material_ref"], b["byte_range"], b["text"]) for b in view["evidence_bodies"]] == [
-        ("E1", [0, 8], "one\ntwo\n"), ("E2", [4, 14], "two\nthree\n"),
+    assert not view.get("evidence_bodies")
+    assert {"E1", "E2"} <= set(view["material_refs"])
+    assert [(r["version_ref"], r["byte_range"], r["consumption"]) for r in view["evidence_index"]] == [
+        ("E1", [0, 8], "RESIDENT"), ("E2", [4, 14], "RESIDENT"),
+    ]
+    assert [raw[a:b] for a, b in (r["byte_range"] for r in view["evidence_index"])] == [
+        "one\ntwo\n", "two\nthree\n",
     ]

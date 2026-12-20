@@ -69,15 +69,18 @@ async def test_batch_selection_keeps_prior_windows(tmp_path, monkeypatch):
             return [select([2, 2], [4, 4], [2, 2])]
         if n == 4:
             assert other in shown and "private-middle" in shown and "放弃" in shown
-            assert shown.count("keep-first") == shown.count("keep-last") == 2
+            assert shown.count("keep-first") == shown.count("keep-last") == 1
             assert view["feedback"][0]["result"]["evidence_refs"] == ["E1", "E2"]
-            assert [b["text"] for b in view["evidence_bodies"]] == ["keep-first\r\n", "keep-last"]
+            assert not view.get("evidence_bodies")
+            assert {"E1", "E2"} <= set(view["material_refs"])
+            assert [raw.encode()[a:b].decode() for a, b in
+                    (r["byte_range"] for r in view["evidence_index"])] == ["keep-first\r\n", "keep-last"]
             old = next(json.loads(m["content"])["result"] for m in wire if m["role"] == "tool")
             assert old["text"] == raw and "restore" not in old
             return [select(oid="O2"), restore()]
         if n == 5:
             assert other in shown and "private-middle" in shown
-            assert shown.count("keep-first") == 3
+            assert shown.count("keep-first") == 2
             empty, reread = view["feedback"]
             assert empty["outcome"] == "EXECUTED"
             assert empty["result"]["status"] == "UNCHANGED"
@@ -87,7 +90,7 @@ async def test_batch_selection_keeps_prior_windows(tmp_path, monkeypatch):
             return [select([3, 3]), ("record_claims", {"claims": [
                 {"statement": "First sample.", "sources": ["E1"]}]})]
         if n == 6:
-            assert "放弃" in shown and shown.count("private-middle") == 3
+            assert "放弃" in shown and shown.count("private-middle") == 2
             assert view["feedback"][1]["outcome"] == "EXECUTED"
             assert set(view["material_refs"]) >= {"E1", "E2", "E3"}
             return [select([1, 2], [2, 3], [2, 2]), select([], oid="O2")]
@@ -147,7 +150,8 @@ async def test_three_writers_one_pool_and_reverse_report(tmp_path, monkeypatch):
                 assert "E3" in view["material_refs"]
                 return [select(), ("inspect_evidence", {"ref": "E3"})]
             if n == 6:
-                assert "untouched-item" in sent and sent.count("verifier-item") == 4
+                assert "untouched-item" in sent and sent.count("verifier-item") == 3
+                assert not view.get("evidence_bodies") and "E3" in view["material_refs"]
                 assert feedback[0]["result"]["evidence_refs"] == []
                 assert feedback[1]["result"]["text"] == "verifier-item\n"
             return [WAIT]
@@ -240,7 +244,8 @@ async def test_empty_selection_does_not_skip_unread_lines(tmp_path, monkeypatch)
             assert view["feedback"][0]["result"]["lines_read"] == [2, 2]
             return [select([2, 2])]
         if n == 5:
-            assert "E1" in view["material_refs"] and str(wires[-1]).count("third-page-marker") == 2
+            assert "E1" in view["material_refs"] and str(wires[-1]).count("third-page-marker") == 1
+            assert not view.get("evidence_bodies")
             assert view["evidence_index"][0]["coverage"] == "PARTIAL"
             assert "A" * 100 in str(wires[-1])
         return [WAIT]

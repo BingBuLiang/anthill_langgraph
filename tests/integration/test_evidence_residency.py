@@ -88,12 +88,17 @@ async def test_selection_allows_capacity_exit_and_restore(
                 assert text == raw
             return [select([1, 1])]
         if n == 3:
-            [span] = ctx["projection"]["evidence_bodies"]
-            assert span["material_ref"] == "E1" and span["text"] == "nat outbound 2000\n"
+            view = ctx["projection"]
             if retained:
-                assert bodies(wires[-1])[0]["text"] == raw[:len(raw) // 2]
-                assert "E1" in ctx["projection"]["material_refs"]
+                assert not view.get("evidence_bodies") and "E1" in view["material_refs"]
+                [entry] = view["evidence_index"]
+                assert entry["consumption"] == "RESIDENT" and entry["referenceable"]
+                text = bodies(wires[-1])[0]["text"]
+                assert text == raw[:len(raw) // 2]
+                assert text[slice(*entry["byte_range"])] == "nat outbound 2000\n"
                 return [WAIT]
+            [span] = view["evidence_bodies"]
+            assert span["material_ref"] == "E1" and span["text"] == "nat outbound 2000\n"
             assert "acl number" not in str(wires[-1])
             assert "E1" in ctx["projection"]["material_refs"]
             prior = next(json.loads(m["content"])["result"] for m in wires[-1]["messages"]

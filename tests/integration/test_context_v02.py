@@ -407,6 +407,10 @@ async def test_fold_keeps_selected_span_and_explicit_reread_keeps_old_prefix(tmp
     view = folded["projection"]
     assert view["history_index"][0]["turn"] == read["turn"]
     assert view["resident_material"][0]["text"] == prefix["text"]
-    [span] = view["evidence_bodies"]
-    assert span["material_ref"] == "E1" and span["byte_range"] == [0, 9]
-    assert span["text"].encode() == data[:9]
+    assert not view.get("evidence_bodies") and "E1" in view["material_refs"]
+    [span] = view["evidence_index"]
+    assert span["version_ref"] == "E1" and span["byte_range"] == [0, 9]
+    assert view["resident_material"][0]["text"].encode()[:9] == data[:9]
+    await call("query_topology", presented=folded)
+    with store.transaction(write=False) as tx:
+        assert "E1" in material_delivered(tx, case, actor)

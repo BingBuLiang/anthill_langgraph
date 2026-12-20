@@ -53,7 +53,8 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
                         for i in range(1, 5)]
             if n == 3:
                 assert [f["result"]["evidence_refs"][0] for f in feedback] == ["E1", "E2", "E3", "E4"]
-                assert messages.count(lines[0]) == 2
+                assert messages.count(lines[0]) == 1 and not view.get("evidence_bodies")
+                assert {"E1", "E2", "E3", "E4"} <= set(view["material_refs"])
                 return [record_nodes(["E1", "E3"], interface("A"))]
             if n == 4:
                 return [record_nodes(["E2"], interface("B"))]
@@ -126,7 +127,9 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
             return [WAIT]
         assert actor == HVA
         if ctx["inbound"] == ["Q2"]:
-            assert messages.count(lines[2]) == (2 if pressure else 1)
+            assert messages.count(lines[2]) == 1 and "E3" in view["material_refs"]
+            if pressure:
+                assert all(b["material_ref"] != "E3" for b in view.get("evidence_bodies", ()))
             return [WAIT]
         if n == 2:
             assert feedback[0]["result"]["text"] == "beta-down\r\n"
@@ -260,3 +263,123 @@ async def test_handoff_source_locators_survive_restore(tmp_path, monkeypatch, ta
         assert not replay["source_revision"]["dependencies"]
         assert replay["material_refs"] == restored["material_refs"]
         assert replay["source_revision"]["presentation"]["evidence_states"].count("RESIDENT") == 1
+
+
+@pytest.mark.parametrize(("ranges", "complete"), [
+    ([(0, 133)], True),
+    ([(0, 80), (80, 150)], True),
+    ([(0, 80)], False),
+    ([(0, 80), (81, 150)], False),
+])
+async def test_handoff_locator_covered_by_current_windows(tmp_path, monkeypatch, ranges, complete):
+    store = SQLiteDomainStore(tmp_path / "coverage.db")
+    raw = "a" * 32 + "\n" + "b" * 99 + "\n" + "c" * 17
+    steps = iter([
+        [read("ip route", "A")],
+        [("record_evidence", {"observation_id": "O1", "line_ranges": [[2, 2]]})],
+        [record_nodes(["E1"], interface("N"))],
+        [query(node="N")],
+        [("handoff", {"receiver": GDA, "references": ["N"]})],
+    ])
+    turns = Counter()
+
+    def respond(ctx):
+        if ctx["capability"] == SCOPING:
+            return next(steps)
+        actor = ctx["instance_handle"]
+        turns[actor] += 1
+        view = ctx["projection"]
+        [row] = view["evidence_index"]
+        assert row["version_ref"] == "E1" and not view.get("evidence_bodies")
+        visible = complete and turns[actor] > 1
+        assert row["consumption"] == ("RESIDENT" if visible else "INDEX_ONLY")
+        assert row["referenceable"] is visible
+        assert ("E1" in view["material_refs"]) is visible
+        with store.transaction(write=False) as tx:
+            assert delivery_receipt(tx, CASE, "A1", "E1")
+            assert bool(delivery_receipt(tx, CASE, actor, "E1")) == (complete and turns[actor] > 2)
+        if turns[actor] == 1:
+            return [("read_observation", {"observation": "O1", "byte_range": [a, b]})
+                    for a, b in ranges]
+        if turns[actor] == 2:
+            assert [r["result"]["text"] for r in view["feedback"]] == [raw[a:b] for a, b in ranges]
+            return [("record_hypotheses", {"hypotheses": [
+                {"mechanism": "The route is missing.", "sources": ["E1"]}]})]
+        if turns[actor] == 3:
+            [feedback] = view["feedback"]
+            assert feedback["outcome"] == ("EXECUTED" if complete else "REJECTED")
+            if not complete:
+                assert feedback["reason_code"] == "COGNITION_MATERIAL_NOT_DELIVERED"
+        return [WAIT]
+
+    await run_captures(store, monkeypatch, respond, {"A": {"ip route": raw}}, root=SCOPING)
+    assert turns["A2"] >= 3
+
+
+async def test_window_backed_receipt_uses_only_confirmed_candidate(tmp_path):
+    from anthill.context.checkpoint import checkpoint
+    from anthill.context.projection import model_input
+    from anthill.evidence.pool import register_span
+    from anthill.host.history import confirm_delivery
+    from tests.archive_fixture import archive_case
+
+    store = SQLiteDomainStore(tmp_path / "trial.db")
+    record, call, _, actor, hooks = archive_case(store)
+    data = b"first\nsecond\n"
+    row = record(data=data)
+    case = row.case_id
+    record("O2", data=data)
+    await call(observation="O2", byte_range=[0, len(data)])
+    await call(byte_range=[0, len(data)])
+    with store.transaction() as tx:
+        register_span(tx, case, "O1", row.raw_output_refs[0], 6, data[6:])
+        register_span(tx, case, "O1", row.raw_output_refs[0], 0, data[:6])
+        window = f"window:O1:0:{len(data)}"
+
+        def candidate(expected, **change):
+            state = checkpoint(tx, case, actor)
+            state.update(pending={"E1": "CONTEXT_LIMIT"}, **change)
+            view = hooks["project"](tx, case, actor, tx.history(case, actor), events=[], state=state)
+            ctx = {"events": [], "projection": view}
+            [entry] = model_input(ctx)["projection"]["evidence_index"]
+            assert entry["version_ref"] == "E1" and entry["consumption"] == expected
+            assert entry["referenceable"] == (expected != "INDEX_ONLY")
+            assert ("E1" in view["material_refs"]) == (expected == "RESIDENT")
+            assert "E2" not in view["material_refs"] and not view.get("evidence_bodies")
+            return ctx
+
+        full = candidate("RESIDENT")
+        assert not confirm_delivery(tx, case, actor, "invalid", full, (), ["E2"])
+        assert not delivery_receipt(tx, case, actor, "E1")
+        short = candidate("INDEX_ONLY", segments={window: 8})
+        assert confirm_delivery(tx, case, actor, "short", short, (), short["projection"]["material_refs"])
+        assert not delivery_receipt(tx, case, actor, "E1")
+        candidate("INDEX_ONLY", exits=[window])
+        restored = candidate("RESIDENT")
+        assert confirm_delivery(tx, case, actor, "full", restored, (), restored["projection"]["material_refs"])
+        candidate("PREVIOUSLY_DELIVERED", segments={window: 8})
+        candidate("PREVIOUSLY_DELIVERED", exits=[window])
+        assert delivery_receipt(tx, case, actor, "E1") == "full"
+        assert not delivery_receipt(tx, case, actor, "E2")
+
+
+@pytest.mark.parametrize("change", [{"stream": "stderr"}, {"text": "wrong"}])
+async def test_window_receipt_rechecks_stream_and_slice_digest(tmp_path, change):
+    from anthill.host.history import confirm_delivery
+    from tests.archive_fixture import archive_case
+
+    store = SQLiteDomainStore(tmp_path / "source.db")
+    record, call, context, actor, _ = archive_case(store)
+    row = record(data=b"right")
+    await call(byte_range=[0, 5])
+    await call("record_evidence", observation_id="O1", line_ranges=[[1, 1]])
+    ctx = context()
+    view = ctx["projection"]
+    assert "E1" in view["material_refs"] and not view.get("evidence_bodies")
+    tool = next(m for m in view["native_history"] if m["role"] == "tool")
+    event = json.loads(tool["content"])
+    event["result"].update(change)
+    tool["content"] = json.dumps(event)
+    with store.transaction() as tx:
+        assert confirm_delivery(tx, row.case_id, actor, "invalid", ctx, (), view["material_refs"])
+        assert not delivery_receipt(tx, row.case_id, actor, "E1")

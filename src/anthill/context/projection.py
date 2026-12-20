@@ -282,8 +282,13 @@ def _project_evidence(tx, case_id, actor, output, refs, material, delivered, sou
         if pin.startswith("E") and pin not in indexed and material(tx, case_id, pin) == pin:
             span = tx.span(case_id, pin)
             index.append(evidence_metadata(case_id, pin, (tx.observation(case_id, span.observation_id), span)))
+            indexed.add(pin)
     partial = output.pop("_partial")
-    pins = (shared | chosen) - excluded - partial
+    pins = ((shared | chosen) & indexed) - excluded - partial
+    if pins and output["_coverage"]:
+        # Check the independent tool results before staging any automatic copies.
+        slices = raw_spans(tx, case_id, projected_results(output), refs)
+        pins.difference_update(covered_spans(tx, case_id, slices, pins))
     if pins:
         _share_bodies(tx, case_id, actor, output, pins, refs, delivered | chosen, segments)
     # An oversized selection stays discoverable until explicitly restored.
@@ -343,7 +348,11 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         if view.get("evidence_index"):
             pins = set(view["material_refs"])
             slices = raw_spans(tx, case_id, projected_results(view), pins)
-            resident = set(covered_spans(tx, case_id, slices, pins))
+            # An authorized locator can be fully present in this request's windows.
+            # Only verified spans join the manifest used for delivery confirmation.
+            indexed = {row["version_ref"] for row in view["evidence_index"]}
+            resident = set(covered_spans(tx, case_id, slices, pins | indexed))
+            view["material_refs"] = sorted(pins | resident)
             view["source_revision"]["presentation"]["evidence_states"] = [
                 "RESIDENT" if pin in resident else
                 "PREVIOUSLY_DELIVERED" if pin in delivered else "INDEX_ONLY"
