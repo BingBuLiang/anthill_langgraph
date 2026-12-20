@@ -11,7 +11,7 @@ from anthill.context.feedback import (
     repetition_feedback,
     topology_discovery_feedback,
 )
-from anthill.context.history import message_view, project_message, segment, unique_text
+from anthill.context.history import message_view, project_message, record_coverage, segment
 from anthill.context.ledger import compact_ledger, investigation_view
 from anthill.context.observation import evidence_metadata, observation_index
 from anthill.context.topology import focused_devices
@@ -194,7 +194,7 @@ def _message_evidence(msg, topology, state, current, incoming):
 
 
 def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
-    """Stage exact text once. Keep locators when delivery would exceed remaining resources."""
+    """Stage each selected span independently, subject to the delivery budget."""
     bodies, ranges, captures = [], {}, {}
     budget = tx.budget(case_id)[1]
     turn = tx.instances(case_id)[actor]["turn"]
@@ -215,14 +215,9 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
     admitted = set()
     for entry in output["evidence_index"]:
         pin = entry["version_ref"]
-        if pin not in pins or pin in refs:
+        if pin not in pins:
             continue
         span = tx.span(case_id, pin)
-        windows = [(int(ref.split(":")[2]), int(ref.split(":")[3]), "")
-                   for ref in refs if ref.startswith("window:" + span.observation_id + ":")]
-        if not range_gaps((span.start_byte, span.end_byte), windows):
-            refs.add(pin)
-            continue
         row = tx.observation(case_id, span.observation_id)
         raw = capture_for(row, span)
         key = span.observation_id, span.stream, raw.digest
@@ -230,7 +225,9 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
             ranges[key] = metered_ranges(tx, case_id, actor, span.observation_id, raw)
         prior = ranges[key]
         interval = (span.start_byte, span.end_byte)
-        charge = {} if pin in prepaid else {
+        # Already visible bytes incur no new acquisition charge.
+        covered = not range_gaps(interval, output["_coverage"].get(key[:2], ()))
+        charge = {} if pin in prepaid or covered else {
             BudgetResource.MODEL_RAW_BYTES: sum(b - a for a, b in range_gaps(interval, prior)),
             BudgetResource.ARCHIVE_SCAN_BYTES: (
                 0 if key in admitted or pin in confirmed_prefixes else raw.captured_bytes
@@ -264,7 +261,7 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
             if v:
                 costs[k] = costs.get(k, 0) + v
         prior.append((*interval, span.slice_digest))
-        unique_text(body, output["_coverage"])
+        record_coverage(body, output["_coverage"])
         bodies.append(body)
         refs.add(body["material_ref"])
     if bodies:

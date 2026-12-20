@@ -30,7 +30,7 @@ async def test_scp_keeps_authorized_capture_without_recharging_and_drops_revocat
             assert "window:O1:0:38" in ctx["projection"]["material_refs"]
             return [("read_observation", {"observation": "O1"})]
         if stage == 4:
-            assert wire.count(MARKER) == 1
+            assert wire.count(MARKER) == 2
             with store.transaction() as tx:
                 tx.record(CASE, kind="runtime_epochs", config_epoch="new", state_epoch="new")
             return [("read_observation", {"observation": "O1"})]

@@ -185,10 +185,8 @@ async def test_global_lines_and_explicit_large_selection(tmp_path):
     result = await call("record_evidence", observation_id="O1", line_ranges=[[2, 3]])
     [body] = context()["projection"]["evidence_bodies"]
     assert body["byte_range"] == [4, 4 + len(middle.encode())]
-    assert body["covered_by"] == [window["result"]["material_ref"]]
-    [tail] = body["text_segments"]
-    assert tail["byte_range"] == [window["result"]["end_byte"], body["byte_range"][1]]
-    assert window["result"]["text"] + tail["text"] == middle
+    assert body["text"] == middle
+    assert window["result"]["text"].encode() == middle.encode()[:window["result"]["end_byte"] - 4]
     restored = await call("inspect_evidence", ref="E1")
     assert restored["result"]["text"] == middle
     with store.transaction(write=False) as tx:

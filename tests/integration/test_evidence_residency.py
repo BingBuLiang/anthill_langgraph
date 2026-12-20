@@ -56,7 +56,8 @@ async def test_same_batch_read_and_repeated_selection(tmp_path, monkeypatch):
     (4195, 50_700, False, False),
     (5600, 52_105, False, False),
     (5600, 50_700, True, True),
-    (4195, 49_403, True, True),
+    (4195, 50_100, True, True),
+    (4195, 49_403, True, False),
     (5600, 50_808, True, True),
     (5600, 49_403, True, False),
 ])
@@ -86,6 +87,8 @@ async def test_selection_allows_capacity_exit_and_restore(
                 assert text == raw
             return [select([1, 1])]
         if n == 3:
+            [span] = ctx["projection"]["evidence_bodies"]
+            assert span["material_ref"] == "E1" and span["text"] == "nat outbound 2000\n"
             if retained:
                 assert bodies(wires[-1])[0]["text"] == raw[:len(raw) // 2]
                 assert "E1" in ctx["projection"]["material_refs"]

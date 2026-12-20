@@ -157,8 +157,9 @@ def _valid_boundary(tx, case_id, actor, events, state, units):
             turns.add(turn)
         if event["kind"] == "action" and isinstance(result := event.get("result"), dict):
             if "text" in result and (pin := result.get("material_ref")):
-                ranges[pin] = len(result["text"].encode())
-                first_bytes[pin] = len(result["text"][:1].encode())
+                instance = acquisition(event["turn"], event["ordinal"])
+                ranges[instance] = ranges[pin] = len(result["text"].encode())
+                first_bytes[instance] = first_bytes[pin] = len(result["text"][:1].encode())
             if result.get("status") == "HISTORICAL_ONLY":
                 ranges["historical:" + result["evidence_id"]] = len(result["text"].encode())
     for key, row in historical_sources(events).items():
@@ -275,6 +276,32 @@ def checkpoint(tx, case_id, actor):
         if item["evidence_id"] in state["exits"]:
             state["exits"].remove(item["evidence_id"])
             state["exits"].append(acquisition(*key))
+
+    def reopen(restored, *, clear_segments):
+        # Reopening a pin must not expand earlier acquisitions behind the checkpoint.
+        exits, segments = state["exits"], state["segments"]
+        limited = restored.intersection(exits)
+        if clear_segments:
+            limited.update(restored.intersection(segments))
+        if not limited:
+            return
+        for _, event in events[:cursor]:
+            result = event.get("result")
+            if event["kind"] != "action" or not isinstance(result, dict) or "text" not in result:
+                continue
+            pin = result.get("material_ref")
+            if pin not in limited:
+                continue
+            instance = acquisition(event["turn"], event["ordinal"])
+            if pin in exits and instance not in exits:
+                exits.append(instance)
+            if clear_segments and pin in segments:
+                segments[instance] = min(segments.get(instance, segments[pin]), segments[pin])
+        state["exits"] = [p for p in exits if p not in restored]
+        if clear_segments:
+            for pin in limited:
+                segments.pop(pin, None)
+
     for _, row in events[cursor:]:
         if row["kind"] == "delivery":
             state["deferred"] = [
@@ -290,7 +317,7 @@ def checkpoint(tx, case_id, actor):
             restored = set(row.get("resident_evidence", ())) | set(
                 row.get("evidence_prefixes", {}).values()
             )
-            state["exits"] = [p for p in state["exits"] if p not in restored]
+            reopen(restored, clear_segments=False)
         elif (
             row["kind"] == "action"
             and (state["exits"] or state["segments"])
@@ -301,10 +328,7 @@ def checkpoint(tx, case_id, actor):
                 restored = set(result.get("evidence_refs", ()))
                 if "text" in result and result.get("material_ref"):
                     restored.add(result["material_ref"])
-                if restored:
-                    state["exits"] = [p for p in state["exits"] if p not in restored]
-                    for pin in restored:
-                        state["segments"].pop(pin, None)
+                reopen(restored, clear_segments=True)
     return state
 
 
@@ -464,7 +488,7 @@ def _continuation(oid, start, data):
 
 
 def _finish_segments(output, coverage):
-    """Expose only the first uncovered UTF-8 range, after all bodies have been deduplicated."""
+    """Expose only the first uncovered UTF-8 range, after recording all displayed bodies."""
     from anthill.host.tools import tool_result
 
     sources = output.pop("_segment_sources", {})
@@ -957,53 +981,10 @@ def _preserves(tx, case_id, actor, before, after, change, candidate, journal):
     return True
 
 
-def _repeat_plan(view, state, history, repeated_reads, journal):
-    """Fold only complete, replaced copies. A mixed turn is never split."""
-    manifest = view["source_revision"]["presentation"]
-    closed = {
-        (t, i) for t, i, _, reason, pending in manifest.get("closed", ())
-        if reason == "REPLACED" and not pending
-    }
-    eligible = closed.intersection(repeated_reads)
-    deliveries = {e["turn"] for _, e in journal if e["kind"] == "delivery"}
-    raw = {actions[0]["turn"]: (reply, actions) for reply, actions in history if actions}
-    sources = state.get("repeated_content_sources", {})
-    protected = set(sources.values())
-    first, copies = {}, {}
-    if not eligible:
-        return {}
-    latest = view["source_revision"]["units"][-1][0]
-    for turn, _, batch in _units(view):
-        if (turn == latest or turn in deliveries or not isinstance(batch, list)
-                or len(batch) < 2 or any((turn, i) not in eligible for i in range(len(batch) - 1))):
-            continue
-        identity = _read_identity(*raw[turn])
-        if identity is None:
-            continue
-        # A matching archived read need not have the same current presentation.
-        projected = [loads(m["content"]).get("result", {}) for m in batch[1:]]
-        if any("text" in r or "text_segments" in r or not r.get("restore") for r in projected):
-            continue
-        # Cache hits differ from the first read. Keep each action's actual flag in the index.
-        for result in projected:
-            result.pop("reused", None)
-        origin = first.setdefault((identity, dumps(projected, sort_keys=True)), turn)
-        if origin != turn and turn not in protected:
-            copies[turn] = origin
-    if not copies:
-        return {}
-    folded = set(state["folded"]) | copies.keys()
-    change = {"folded": [t for t, _ in view["source_revision"]["units"] if t in folded]}
-    links = {t: src for t, src in copies.items() if raw[t][0].get("content")}
-    if links:
-        change.update(version=3, repeated_content_sources={**sources, **links})
-    return change
-
-
-def prepare(tx, case_id, actor, context, project, measure, *, rejected=False, repeated_reads=()):
+def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
     """Run in the existing exclusive Case transaction. Never confirm deliveries here."""
     initial = cost = measure(context)
-    if not rejected and not cost.reached(70) and not repeated_reads:
+    if not rejected and not cost.reached(70):
         return context
     history = tx.history(case_id, actor)
     original = state = checkpoint(tx, case_id, actor)
@@ -1011,16 +992,11 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False, re
     journal = list(tx.actor_events(case_id, actor, kinds=("response", "action", "delivery")))
     boundary = journal[-1][0] if journal else 0
     responses = [r["turn"] for _, r in journal if r["kind"] == "response"]
-    plan = {}
-    if repeated_reads:
-        plan = _repeat_plan(context["projection"], state, history, repeated_reads, journal)
-    if not plan and not rejected and not cost.reached(70):
-        return context
     attempts = 0
     signature = _digest(
         case_id,
         actor,
-        [boundary, state, asdict(cost), source] + ([plan] if plan else []),
+        [boundary, state, asdict(cost), source],
     )
     if (
         not rejected
@@ -1079,14 +1055,6 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False, re
             tx, case_id, actor, context["projection"], view, change, candidate, journal
         ):
             return False
-        if change == plan:
-            before = context["projection"]
-            if any(source.get(k) != view["source_revision"].get(k)
-                   for k in ("origins", "delivery_cost")):
-                return False
-            spans = raw_spans(tx, case_id, projected_results(before), before["material_refs"])
-            if spans != raw_spans(tx, case_id, projected_results(view), view["material_refs"]):
-                return False
         measured = measure(proposed)
         attempts += 1
         if measured.improves(cost, rejected=rejected):
@@ -1094,10 +1062,7 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False, re
             return True
         return False
 
-    if plan:
-        trial(**plan)
-    pressure = rejected or cost.reached(70)
-    if pressure and not state["light"] and (
+    if not state["light"] and (
         context["projection"].get("evidence_index")
         or len(context["projection"].get("observation_summary", ())) > 1
     ):
@@ -1120,8 +1085,7 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False, re
             ):
                 trial(compact=[*state["compact"], item["turn"]])
 
-    if pressure:
-        compact_history()
+    compact_history()
     if rejected or cost.reached(85):
         protected = set(state.get("repeated_content_sources", {}).values())
         for turn in responses[:-1]:

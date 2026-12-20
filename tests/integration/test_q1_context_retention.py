@@ -3,7 +3,6 @@
 import json
 import sqlite3
 from collections import Counter
-from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -26,30 +25,19 @@ def bodies(wire):
 
 
 def complete_captures(wire):
-    """Reassemble the wire after a requested excerpt takes priority over older text."""
-    pieces = {}
-    sizes = {}
-    for message in wire["messages"]:
-        if message["role"] != "tool":
-            continue
-        result = json.loads(message["content"]).get("result") or {}
-        if not result.get("material_ref", "").startswith("window:"):
-            continue
-        oid = result["observation_id"]
-        if "text" in result:
-            chunks = [(result["start_byte"], result["end_byte"], result["text"])]
-        else:
-            chunks = [(*p["byte_range"], p["text"]) for p in result.get("text_segments", [])]
-        for start, end, text in chunks:
-            sizes[oid] = result["captured_bytes"]
-            assert len(text.encode()) == end - start
-            pieces.setdefault(oid, []).append((start, end, text))
+    """Check every acquisition against the wire's complete original capture."""
     complete = {}
-    for oid, parts in pieces.items():
-        ordered = sorted(parts)
-        assert ordered[0][0] == 0 and ordered[-1][1] == sizes[oid]
-        assert all(left[1] == right[0] for left, right in pairwise(ordered))
-        complete[oid] = "".join(part[2] for part in ordered)
+    for row in bodies(wire):
+        if not row["material_ref"].startswith("window:"):
+            continue
+        oid = row["observation_id"]
+        data = row["text"].encode()
+        start, end = row["start_byte"], row["end_byte"]
+        assert len(data) == end - start
+        if oid not in complete:
+            assert (start, end) == (0, row["captured_bytes"])
+            complete[oid] = row["text"]
+        assert data == complete[oid].encode()[start:end]
     return complete
 
 
@@ -101,7 +89,11 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path
         wire = wires[-1]
         menu = {tool["function"]["name"] for tool in wire["tools"]}
         current = complete_captures(wire)
-        assert len({r["material_ref"] for r in bodies(wire)}) == len(bodies(wire))
+        for msg in wire["messages"]:
+            if msg["role"] == "tool":
+                action = json.loads(msg["content"])
+                if action.get("name") in {"read_cli", "read_observation"} and action["outcome"] == "EXECUTED":
+                    assert "text" in action["result"]
         if role == SCOPING:
             if n <= 4:
                 return actions(n)
@@ -235,21 +227,24 @@ async def test_empty_topology_requires_forced_handoff(tmp_path, monkeypatch):
         assert tx.handoff_count(CASE) == 1 and not tx.topology(CASE).nodes
 
 
-async def test_sdk_body_limit_folds_only_before_transport(tmp_path, monkeypatch):
+@pytest.mark.parametrize("width, end", [(6, 7800), (2, 3900)])
+async def test_sdk_body_limit_folds_only_before_transport(tmp_path, monkeypatch, width, end):
     store = SQLiteDomainStore(tmp_path / "bytes.db")
     wires = []
-    captures = {"EXAMPLE": {"ip addr": "a\\" * 3900, "ip route": "b\\" * 3900}}
+    # Same raw length and byte ceiling, different escaping overhead on the SDK wire.
+    captures = {"EXAMPLE": {"ip addr": ("a" * (width - 1) + "\\") * (7800 // width),
+                            "ip route": ("b" * (width - 1) + "\\") * (7800 // width)}}
 
     def respond(ctx):
         n = len(wires)
         if n == 1:
             return [read("ip addr")]
         if n == 2:
-            assert [r["material_ref"] for r in bodies(wires[-1])] == ["window:O1:0:7800"]
+            assert [r["material_ref"] for r in bodies(wires[-1])] == [f"window:O1:0:{end}"]
             return [read("ip route")]
         if n == 3:
-            assert [r["material_ref"] for r in bodies(wires[-1])] == ["window:O2:0:7800"]
-            assert ctx["projection"]["material_refs"] == ["window:O2:0:7800"]
+            assert [r["material_ref"] for r in bodies(wires[-1])] == [f"window:O2:0:{end}"]
+            assert ctx["projection"]["material_refs"] == [f"window:O2:0:{end}"]
         return [WAIT]
 
     result, _, _ = await run_captures(

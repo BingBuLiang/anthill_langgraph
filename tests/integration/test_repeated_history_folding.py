@@ -1,6 +1,7 @@
-"""P1 offline SDK checks with real receipts and persisted checkpoints."""
+"""Capacity-only offline SDK checks with real receipts and persisted checkpoints."""
 
 import json
+from dataclasses import replace
 
 import pytest
 from test_ca_a_structural_discovery import read, run_captures
@@ -8,7 +9,7 @@ from test_host_read_loop import BLOCK, CAPTURE, A, B
 from test_hva_runtime import hypotheses, request
 from test_runtime_evaluation import CASE, GDA, WAIT, inconclusive
 
-from anthill.context.checkpoint import _digest, _repeat_plan, _valid_boundary, checkpoint
+from anthill.context.checkpoint import _digest, _valid_boundary, checkpoint
 from anthill.host import loop, runtime
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
@@ -38,26 +39,29 @@ def events(log, kind):
     return [e for e in log if e["kind"] == kind]
 
 
-async def test_native_history_and_p0_receipts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("percent", [8, 30, 69])
+async def test_native_history_and_p0_receipts(tmp_path, monkeypatch, percent):
+    prepare = loop.prepare
+
+    def measured(tx, case, actor, context, project, cost, **kwargs):
+        def fixed(view):
+            return replace(cost(view), tokens=percent * 10, work=1000, hard=1100)
+
+        return prepare(tx, case, actor, context, project, fixed, **kwargs)
+
+    monkeypatch.setattr(loop, "prepare", measured)
     store, wires, log = await run_reads(tmp_path, monkeypatch, "repeat.db")
     turns = [e["turn"] for e in events(log, "invoked")]
-    checkpoints = events(log, "context_checkpoint")
-    assert checkpoints
-    first = checkpoints[0]
-    assert first["before_tokens"] < 1000 and first["tokens"] < first["before_tokens"]
-    assert first["state"]["repeated_content_sources"] == {turns[2]: turns[1]}
+    assert not events(log, "context_checkpoint") and not events(log, "context_no_gain")
     with SQLiteDomainStore(store.path).transaction(write=False) as tx:
         state = checkpoint(tx, CASE, tx.execution(CASE)[0])
-    assert state["version"] == 3
-    assert state["repeated_content_sources"] == {t: turns[1] for t in turns[2:5]}
-    assert state["folded"] == turns[2:5]
+    assert state["version"] == 2 and not state["folded"]
     assert not state["light"] and not state["exits"]
     assert len(wires) == 9
     manifest = events(log, "provider_request")[6]["payload"]["presentation"]
-    assert manifest["native"] == [turns[0], turns[1], turns[5]]
-    assert manifest["folded"] == turns[2:5]
-    projection = json.loads(wires[6]["messages"][-1]["content"])["projection"]
-    assert [r["turn"] for r in projection["history_index"]] == turns[2:5]
+    assert manifest["native"] == turns[:6] and not manifest["folded"]
+    rows = [json.loads(m["content"])["result"] for m in wires[6]["messages"] if m["role"] == "tool"]
+    assert [r["text"] for r in rows] == [CAPTURE["EXAMPLE"]["ip addr"], *(["command\n", "command\nversion\n"] * 5)]
     assert sum(e.get("reason_code") == BLOCK for e in events(log, "action")) == 6
     assert events(log, "stopped")[0]["reason_code"] == "EXECUTION_LOOP_STALLED"
 
@@ -80,11 +84,8 @@ async def test_pressure_and_repeats_share_checkpoint(tmp_path, monkeypatch):
     turns = [e["turn"] for e in events(log, "invoked")]
     first = events(log, "context_checkpoint")[0]
     assert first["before_tokens"] == 1900
-    assert first["state"]["folded"] == [turns[2], turns[0]]
-    assert first["state"]["repeated_content_sources"] == {turns[2]: turns[1]}
-    for cp in events(log, "context_checkpoint"):
-        state = cp["state"]
-        assert not set(state["folded"]).intersection(state["repeated_content_sources"].values())
+    assert first["state"]["folded"] == [turns[0]]
+    assert "repeated_content_sources" not in first["state"]
     for r in events(log, "provider_request")[4:]:
         assert turns[1] in r["payload"]["presentation"]["native"]
     assert len(wires) == 9
@@ -93,23 +94,16 @@ async def test_pressure_and_repeats_share_checkpoint(tmp_path, monkeypatch):
 async def test_no_gain_preserves_native_history(tmp_path, monkeypatch):
     _, _, log = await run_reads(tmp_path, monkeypatch, "plain.db", counter=lambda *_: 100)
     assert not events(log, "context_checkpoint")
-    assert events(log, "context_no_gain")
+    assert not events(log, "context_no_gain")
 
 
 async def test_p0_equivalence(tmp_path, monkeypatch):
-    prepare = loop.prepare
-
-    def capacity_only(*args, **kwargs):
-        kwargs.pop("repeated_reads", None)
-        return prepare(*args, **kwargs)
-
     with monkeypatch.context() as baseline:
-        baseline.setattr(loop, "prepare", capacity_only)
-        _, plain, p0 = await run_reads(tmp_path, baseline, "plain.db")
+        _, plain, p0 = await run_reads(tmp_path, baseline, "plain.db", counter=lambda *_: 100)
     assert not events(p0, "context_checkpoint")
-    _, folded, p1 = await run_reads(tmp_path, monkeypatch, "folded.db")
-    assert len(plain) == len(folded) == 9
-    for a, b in zip(plain, folded, strict=True):
+    _, repeated, p1 = await run_reads(tmp_path, monkeypatch, "folded.db")
+    assert len(plain) == len(repeated) == 9
+    for a, b in zip(plain, repeated, strict=True):
         left, right = (json.loads(w["messages"][-1]["content"]) for w in (a, b))
         for k in ("repetition_feedback", "stall_feedback", "remaining_budget"):
             assert left.get(k) == right.get(k)
@@ -143,7 +137,38 @@ async def test_protect_distinct_interactions(tmp_path, monkeypatch, variant):
     assert not events(log, "context_checkpoint")
 
 
-async def test_restart_recalls_original_turn_without_synthetic_calls(tmp_path, monkeypatch):
+@pytest.fixture
+def legacy_v3(monkeypatch):
+    """Persist a legacy snapshot after four turns without a production repeat planner."""
+    prepare = loop.prepare
+
+    def seed(tx, case, actor, context, project, cost, **kwargs):
+        revision = context["projection"]["source_revision"]
+        units = revision["units"]
+        state = checkpoint(tx, case, actor)
+        if len(units) == 4 and not state["folded"]:
+            journal = list(tx.actor_events(case, actor, kinds=("response", "action", "delivery")))
+            source, copy = units[1][0], units[2][0]
+            state.pop("checkpoint_ref")
+            state.update(version=3, boundary=journal[-1][0], folded=[copy],
+                         repeated_content_sources={copy: source})
+            state["checkpoint_ref"] = _digest(case, actor, state)[:24]
+            snapshot = {k: revision[k] for k in ("case", "topology", "execution", "units")}
+            snapshot["dependencies"] = revision.get("dependencies", [])
+            initial = cost(context)
+            tx.record(case, kind="context_checkpoint", actor=actor, state=state,
+                      source_boundary=snapshot, before_tokens=initial.tokens,
+                      input_digest=initial.wire_digest,
+                      digest=_digest(case, actor, [state, snapshot, initial.wire_digest]))
+            view = project(tx, case, actor, tx.history(case, actor), events=context["events"])
+            view.pop("skill_catalog", None)
+            context = {**context, "projection": view}
+        return prepare(tx, case, actor, context, project, cost, **kwargs)
+
+    monkeypatch.setattr(loop, "prepare", seed)
+
+
+async def test_restart_recalls_original_turn_without_synthetic_calls(tmp_path, monkeypatch, legacy_v3):
     store = SQLiteDomainStore(tmp_path / "restart.db")
     wires = []
     run, dispatch = runtime.run_case, loop.dispatch
@@ -169,6 +194,7 @@ async def test_restart_recalls_original_turn_without_synthetic_calls(tmp_path, m
             return [A, B]
         if n == 5:
             [row] = ctx["projection"]["history_index"]
+            assert all("restore" in action["result"] for action in row["actions"])
             target.append(row["turn"])
             assert "repeated_content_sources" not in json.dumps(ctx)
             return [("recall_context", {"ref": row["turn"]})]
@@ -189,7 +215,7 @@ async def test_restart_recalls_original_turn_without_synthetic_calls(tmp_path, m
         assert len(tx.actions(CASE, target[0])) == 2
 
 
-async def test_invalid_sources_rejected_even_with_recomputed_digest(tmp_path, monkeypatch):
+async def test_invalid_sources_rejected_even_with_recomputed_digest(tmp_path, monkeypatch, legacy_v3):
     store, _, log = await run_reads(tmp_path, monkeypatch, "tamper.db")
     turns = [e["turn"] for e in events(log, "invoked")]
     cp = events(log, "context_checkpoint")[-1]
@@ -214,7 +240,7 @@ async def test_invalid_sources_rejected_even_with_recomputed_digest(tmp_path, mo
         assert checkpoint(tx, CASE, actor) == state
 
 
-async def test_v2_can_resume_and_upgrade(tmp_path, monkeypatch):
+async def test_v2_resumes_without_repeat_upgrade(tmp_path, monkeypatch):
     def pressure(messages, tools):
         if len(messages) == 6 and "history_index" not in messages[-1]["content"]:
             return 1900
@@ -230,44 +256,8 @@ async def test_v2_can_resume_and_upgrade(tmp_path, monkeypatch):
     assert "repeated_content_sources" not in cps[0]["state"]
     with store.transaction(write=False) as tx:
         state = checkpoint(tx, CASE, tx.execution(CASE)[0])
-    assert state["version"] == 3
-    assert set(cps[0]["state"]["folded"]) <= set(state["folded"])
-
-
-async def test_separate_raw_and_projected_eligibility(tmp_path, monkeypatch):
-    prepare = loop.prepare
-    checked = []
-
-    def verify(tx, case, actor, context, project, cost, **kwargs):
-        repeated = kwargs.get("repeated_reads")
-        if repeated and not checked:
-            view = context["projection"]
-            state = checkpoint(tx, case, actor)
-            history = tx.history(case, actor)
-            turns = [a[0]["turn"] for _, a in history]
-            original = _repeat_plan(view, state, history, repeated, [])
-            assert original["folded"] == [turns[2]]
-            assert not _repeat_plan(view, state, history, repeated, [
-                (0, {"turn": turns[2], "kind": "delivery"})
-            ])
-            assert not _repeat_plan(view, state, history, repeated - {(turns[2], 0)}, [])
-            # Same projected locators, distinct archived bytes.
-            history[2][1][0]["result"]["text"] = "changed"
-            assert not _repeat_plan(view, state, history, repeated, [])
-            history = tx.history(case, actor)
-            # Same archived reads, but one acquisition is still partly outstanding.
-            manifest = view["source_revision"]["presentation"]
-            changed = [row if row[0] != turns[2] else [*row[:4], [[1, 2]]]
-                       for row in manifest["closed"]]
-            revision = {**view["source_revision"], "presentation": {**manifest, "closed": changed}}
-            assert not _repeat_plan({**view, "source_revision": revision}, state, history,
-                                    repeated, [])
-            checked.append(True)
-        return prepare(tx, case, actor, context, project, cost, **kwargs)
-
-    monkeypatch.setattr(loop, "prepare", verify)
-    await run_reads(tmp_path, monkeypatch, "raw.db")
-    assert checked
+    assert state["version"] == 2
+    assert state["folded"] == cps[0]["state"]["folded"]
 
 
 async def test_verifiers_do_not_share_content_sources(tmp_path, monkeypatch):
@@ -293,8 +283,11 @@ async def test_verifiers_do_not_share_content_sources(tmp_path, monkeypatch):
     await run_captures(store, monkeypatch, respond, CAPTURE, wire_reply=reply,
                        provider_options={"provider_input_token_count": count})
     with store.transaction(write=False) as tx:
-        cps = events(tx.diagnosis_events(CASE), "context_checkpoint")
-        assert len({cp["actor"] for cp in cps}) == 2
-        for cp in cps:
-            for copy, source in cp["state"]["repeated_content_sources"].items():
-                assert tx.turn(CASE, copy)[0] == tx.turn(CASE, source)[0] == cp["actor"]
+        log = tx.diagnosis_events(CASE)
+        assert not events(log, "context_checkpoint")
+        actors = {e["actor"] for e in events(log, "action") if e["name"] == "read_observation"}
+        assert len(actors) == 2
+        for actor in actors:
+            for receipt in events(log, "material_delivered"):
+                if receipt["actor"] == actor:
+                    assert all(tx.turn(CASE, turn)[0] == actor for turn, _, _ in receipt.get("origins", ()))

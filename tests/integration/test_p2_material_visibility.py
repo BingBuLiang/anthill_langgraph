@@ -82,7 +82,7 @@ async def test_archive_locator_differs_from_authorized_restored_material(
                 result = feedback["result"]
                 assert result["status"] == "OK" and result["text"] == MARKER + "\n"
                 assert result["material_ref"] == refs[0]
-                assert json.dumps(calls[-1]).count(MARKER) == 1
+                assert json.dumps(calls[-1]).count(MARKER) == 2
                 return [("query_topology", {})]
             else:
                 assert feedback["outcome"] == "REJECTED"
@@ -173,9 +173,9 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
         if n == 3:
             repeated = feedback[0]["result"]
             assert repeated["status"] == "OK" and repeated["text"] == MARKER + "\n"
-            assert repeated["material_ref"] == pins[0] and json.dumps(calls[-1]).count(MARKER) == 1
+            assert repeated["material_ref"] == pins[0] and json.dumps(calls[-1]).count(MARKER) == 2
             past = json.loads(calls[-1]["messages"][2]["content"])["result"]
-            assert "text" not in past and past["restore"]["observation"] == "O1"
+            assert past["text"] == MARKER + "\n" and "restore" not in past
             return [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})]
         if n == 4:
             pins[0] = feedback[0]["result"]["evidence_refs"][0]

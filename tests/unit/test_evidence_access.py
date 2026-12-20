@@ -20,6 +20,7 @@ async def test_unconfirmed_retry_overlap_and_exact_coverage(tmp_path):
     )
     row = record(stderr=b"private diagnostics")
     pins = {}
+    expected = []
     for bounds, cost in [((2, 7), 5), ((2, 7), 5), ((9, 12), 8), ((0, 10), 12), ((1, 11), 12)]:
         event = await call(byte_range=bounds)
         assert event["outcome"] == "EXECUTED", event
@@ -40,16 +41,10 @@ async def test_unconfirmed_retry_overlap_and_exact_coverage(tmp_path):
             assert hooks["resolve"](tx, CASE, actor, pin) is None
         prepared = context()["projection"]
         assert pin in prepared["material_refs"] and "private diagnostics" not in str(prepared)
-        parts = {}
-        for msg in prepared["native_history"]:
-            if msg["role"] != "tool":
-                continue
-            value = loads(msg["content"])["result"]
-            for piece in ([value] if "text" in value else value.get("text_segments", ())):
-                start, end = piece["byte_range"]
-                assert not parts.keys() & set(range(start, end))
-                parts.update(enumerate(piece["text"].encode(), start))
-        assert bytes(parts[i] for i in range(*bounds)) == result["text"].encode()
+        expected.append((list(bounds), result["text"]))
+        rows = [loads(msg["content"])["result"] for msg in prepared["native_history"]
+                if msg["role"] == "tool"]
+        assert [(r["byte_range"], r["text"]) for r in rows] == expected
     assert (await call(byte_range=(11, 13)))["reason_code"] == "BUDGET_EXHAUSTED"
     with store.transaction(write=False) as tx:
         assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 4 * 16

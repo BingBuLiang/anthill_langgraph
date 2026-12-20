@@ -337,3 +337,45 @@ async def test_blocked_candidate_never_replaces_boundary(tmp_path):
         assert blocked["pending_materials"] == ["window:O1:0:1500"]
         assert not material_delivered(tx, case, actor)
     assert context() == initial
+
+
+async def test_fold_keeps_selected_span_and_explicit_reread_keeps_old_prefix(tmp_path):
+    from anthill.context.checkpoint import prepare
+    from tests.archive_fixture import archive_case
+
+    store = SQLiteDomainStore(tmp_path / "acquisition.db")
+    record, call, context, actor, hooks = archive_case(store)
+    data = b"selected\n" + b"x" * 3991
+    case = record(data=data).case_id
+    read = await call(byte_range=[0, 4000])
+
+    def cost(view):
+        size = len(json.dumps(view))
+        return Measurement(size, size, limit, limit, 999999, "test")
+
+    initial = context()
+    limit = len(json.dumps(initial)) - 1000
+    with store.transaction() as tx:
+        short = prepare(tx, case, actor, initial, hooks["project"], cost)
+    prefix = json.loads(short["projection"]["native_history"][1]["content"])["result"]
+    assert prefix["text"].encode() == data[:2000]
+    await call(byte_range=[0, 4000], presented=short)
+    await call("record_evidence", observation_id="O1", line_ranges=[[1, 1]], presented=context())
+    initial = context()
+    first, second, _ = [json.loads(m["content"])["result"]
+                        for m in initial["projection"]["native_history"] if m["role"] == "tool"]
+    assert first["text"] == prefix["text"] and second["text"].encode() == data
+
+    def pressure(view):
+        tokens = 550 if view["projection"].get("history_index") else 850
+        return Measurement(tokens, 10000, 1100, 1000, 999999, "test")
+
+    with store.transaction() as tx:
+        folded = prepare(tx, case, actor, initial, hooks["project"], pressure)
+    assert folded == context()
+    view = folded["projection"]
+    assert view["history_index"][0]["turn"] == read["turn"]
+    assert view["resident_material"][0]["text"] == prefix["text"]
+    [span] = view["evidence_bodies"]
+    assert span["material_ref"] == "E1" and span["byte_range"] == [0, 9]
+    assert span["text"].encode() == data[:9]

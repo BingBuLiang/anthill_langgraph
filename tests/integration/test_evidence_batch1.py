@@ -53,7 +53,7 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
                         for i in range(1, 5)]
             if n == 3:
                 assert [f["result"]["evidence_refs"][0] for f in feedback] == ["E1", "E2", "E3", "E4"]
-                assert messages.count(lines[0]) == 1
+                assert messages.count(lines[0]) == 2
                 return [record_nodes(["E1", "E3"], interface("A"))]
             if n == 4:
                 return [record_nodes(["E2"], interface("B"))]
@@ -108,7 +108,7 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
             return [WAIT]
         assert actor == HVA
         if ctx["inbound"] == ["Q2"]:
-            assert messages.count(lines[2]) == 1
+            assert messages.count(lines[2]) == (2 if pressure else 1)
             return [WAIT]
         if n == 2:
             assert feedback[0]["result"]["text"] == "beta-down\r\n"

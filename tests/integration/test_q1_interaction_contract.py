@@ -45,7 +45,7 @@ async def test_shared_budget_and_direct_inspection(tmp_path, monkeypatch):
             known, unknown = view["feedback"]
             assert known["result"]["text"] == "N up\n"
             assert unknown["outcome"] == "REJECTED" and "O1" not in str(unknown)
-            assert json.dumps(wires[-1]).count("N up") == 1
+            assert json.dumps(wires[-1]).count("N up") == 2
             return [("record_hypotheses", {"hypotheses": [{"mechanism": "A link may fail."}]})]
         if n == 7:
             return [("request", {"receiver": HVA, "hypothesis": "H1"}), WAIT]

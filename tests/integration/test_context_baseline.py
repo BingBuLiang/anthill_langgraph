@@ -101,7 +101,7 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
         if n == 3:
             result = view["feedback"][0]["result"]
             assert result["raw_delivery"] == "ATTACHED" and result["text"] == "sample-EXAMPLE\n"
-            assert wire.count("sample-EXAMPLE") == 1
+            assert wire.count("sample-EXAMPLE") == 2
             return [read("ip addr", "OTHER")]
         if n == 4:
             assert "sample-EXAMPLE" not in wire and wire.count("sample-OTHER") == 1
@@ -346,3 +346,37 @@ async def test_explicit_subset_is_delivered_in_latest_sdk_reply(tmp_path, monkey
         deliveries = [e for e in events if e["kind"] == "material_delivered"]
         spans = [e["raw_spans"] for e in deliveries]
         assert sum(isinstance(pins, list) and "window:O1:0:23" in pins for pins in spans) >= 3
+
+
+async def test_native_windows_and_evidence_stay_independent(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "stable.db")
+    wires = []
+    raw = "one\ntwo\nthree\nfour\n"
+    steps = iter([
+        [read("ip addr"), read("ip route")],
+        [("read_observation", {"observation": "O1", "lines": [1, 2]})],
+        [("read_observation", {"observation": "O1", "lines": [2, 3]})],
+        [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 2], [2, 3]]})],
+        [WAIT], [WAIT],
+    ])
+
+    measured = []
+
+    def count(messages, tools):
+        measured.append(messages)
+        return 100
+
+    await run_captures(store, monkeypatch, lambda _: next(steps),
+                       {"EXAMPLE": {"ip addr": raw, "ip route": raw}}, submitted=wires,
+                       provider_options={"provider_input_token_count": count})
+    assert wires[4]["messages"] in measured
+    expected = [("O1", raw), ("O2", raw), ("O1", "one\ntwo\n"), ("O1", "two\nthree\n")]
+    for wire, length in zip(wires[1:5], [2, 3, 4, 4], strict=True):
+        rows = [json.loads(m["content"])["result"] for m in wire["messages"] if m["role"] == "tool"]
+        assert [(r["observation_id"], r["text"]) for r in rows[:length]] == expected[:length]
+        calls = next(m["tool_calls"] for m in wire["messages"] if m["role"] == "assistant")
+        assert [json.loads(c["function"]["arguments"])["command"] for c in calls] == ["ip addr", "ip route"]
+    view = json.loads(wires[4]["messages"][-1]["content"])["projection"]
+    assert [(b["material_ref"], b["byte_range"], b["text"]) for b in view["evidence_bodies"]] == [
+        ("E1", [0, 8], "one\ntwo\n"), ("E2", [4, 14], "two\nthree\n"),
+    ]

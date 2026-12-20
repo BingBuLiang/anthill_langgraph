@@ -55,6 +55,13 @@ def segment(result, limit, sources=None):
     return partial
 
 
+def record_coverage(result, coverage):
+    """Track each displayed range without changing the acquisition's text."""
+    key = result["observation_id"], result.get("stream", "stdout")
+    bounds = result.get("byte_range") or (result["start_byte"], result["end_byte"])
+    coverage.setdefault(key, []).append((*bounds, result["material_ref"]))
+
+
 def unique_text(result, coverage, *, acquisition=None):
     """Only already verified bytes of one immutable Observation and stream can overlap."""
     data = result["text"].encode()
@@ -348,31 +355,13 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
         visible_bodies = {}
         visible_reports = {}
         actions = {(e["turn"], e["ordinal"]): e for _, batch in history for e in batch}
-        retained, selected, units = {}, set(), []
+        selected, units = set(), []
         closed, unavailable = [], []
         for _, batch in history:
             for event in batch:
                 if event["name"] == "record_evidence" and event["outcome"] == "EXECUTED":
                     selected.update(event["result"]["evidence_refs"])
-                result = event.get("result")
-                if (event["name"] in _RAW_ACTIONS and isinstance(result, dict)
-                        and "text" in result and result.get("material_ref")):
-                    retained[result["material_ref"]] = event["turn"], event["ordinal"]
-        for pin in state["exits"]:
-            retained.pop(pin, None)
-        windows, coverage, origins, sources = [], {}, [], {}
-        for pin, key in retained.items():
-            if pin.startswith("window:") and _feedback_current(
-                actions[key], material, tx, case_id, structure, actor, allow_text,
-            ):
-                result = actions[key]["result"]
-                visible = segment(result, state["segments"].get(pin))
-                windows.append(visible)
-                # Give the requested window priority over overlapping historical text.
-                if key in latest:
-                    coverage.setdefault((visible["observation_id"], visible["stream"]), []).append(
-                        (visible["start_byte"], visible["end_byte"], visible["material_ref"])
-                    )
+        coverage, origins, sources = {}, [], {}
         locators, output_partial = set(), set()
         received_messages = []
         historical = {}
@@ -432,36 +421,30 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         if "turn" in item:
                             item["source_ordinal"] = int(result["target"]["ref"].rsplit(":", 2)[1])
                         historical[key] = item
-                    # Each current read answers its own tool call, including overlapping windows.
-                    active_read = key in latest and event["name"] in (
-                        OBSERVATION_READ_ACTIONS | {"read_cli"}
-                    )
-                    if safe and has_body and (retained.get(result["material_ref"]) == key or (
-                        active_read and result["material_ref"] in retained
-                    )):
+                    # Legacy v3 copies were already folded with restore locators.
+                    legacy_copy = entry["turn"] in state.get("repeated_content_sources", {})
+                    instance = acquisition(*key)
+                    if (safe and has_body and not legacy_copy and result["material_ref"] not in state["exits"]
+                            and instance not in state["exits"]):
                         pin = result["material_ref"]
-                        if pin in state["segments"]:
-                            value["result"] = segment(value["result"], state["segments"][pin], sources)
+                        limits = state["segments"]
+                        limit = min((limits[p] for p in (instance, pin) if p in limits), default=None)
+                        if limit:
+                            value["result"] = segment(value["result"], limit, sources)
                         if pin.startswith("E") and "partial_for" in value["result"]:
                             locators.add(pin)
-                            output_partial.add(pin)
+                            if pin in limits:
+                                output_partial.add(pin)
                         visible = value["result"]["material_ref"]
                         refs.add(visible)
                         origins.append([event["turn"], ordinal, visible])
-                        if pin.startswith("E") and not range_gaps(
-                            (result["start_byte"], result["end_byte"]),
-                            [(w["start_byte"], w["end_byte"], "") for w in windows
-                             if w["observation_id"] == result["observation_id"]
-                             and w["stream"] == result["stream"]],
-                        ):
-                            del value["result"]["text"]
-                            value["result"]["text_in_observation"] = True
+                        record_coverage(value["result"], coverage)
                     elif safe and has_body:
                         # Strip only after checking the exact archive, version and coordinates.
                         del value["result"]["text"]
                         value["result"].pop("raw_delivery", None)
                         _delivery_ranges(tx, case_id, actor, event, value["result"])
-                        reason = "CONTEXT_LIMIT" if result["material_ref"] in state["exits"] else "REPLACED"
+                        reason = "REPLACED" if legacy_copy else "CONTEXT_LIMIT"
                         closed.append([*key, result["material_ref"], reason,
                                        value["result"].get("remaining_ranges", [])])
                         if result["material_ref"].startswith("E"):
@@ -474,13 +457,10 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                                 "observation": result["observation_id"],
                                 "byte_range": [result["start_byte"], result["end_byte"]],
                             }
-                            if result["material_ref"] in state["exits"]:
-                                # restore already carries the exact observation and coordinates.
-                                for field in ("material_ref", "start_byte", "end_byte",
-                                              "byte_range", "observation_id"):
-                                    value["result"].pop(field, None)
-                    if safe and has_body and not active_read and "text" in value["result"]:
-                        unique_text(value["result"], coverage)
+                            # restore already carries the exact observation and coordinates.
+                            for field in ("material_ref", "start_byte", "end_byte",
+                                          "byte_range", "observation_id"):
+                                value["result"].pop(field, None)
                     if safe and key in latest:
                         replayed[key] = call["id"]
                     if value.get("status") == "HISTORICAL_SOURCE_UNAVAILABLE":
