@@ -8,6 +8,7 @@ from test_host_read_loop import BLOCK, CAPTURE, A, B, window
 from test_hva_runtime import hypotheses, request
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, inconclusive
 
+from anthill.context.feedback import diagnostic_read_feedback
 from anthill.context.projection import model_input
 from anthill.host import loop, runtime
 from anthill.host.history import SCOPING
@@ -178,3 +179,121 @@ async def test_replan_after_restart_allows_investigation_or_delegation(
         log = tx.diagnosis_events(CASE)
     assert sum(e.get("reason_code") == BLOCK for e in log) == 2
     assert not any(e.get("reason_code") == "EXECUTION_LOOP_STALLED" for e in log)
+
+
+@pytest.mark.parametrize("same", [False, True])
+async def test_visible_reads_warn_once_on_third_turn(tmp_path, monkeypatch, same):
+    captures = {name: {"ip addr": "command\nversion\n"} for name in ("EXAMPLE", "SW_1", "SW_2")}
+    reads = [[A if same else window(1, 40, oid)] for oid in ("O1", "O2", "O3", "O1", "O2")]
+    steps = iter([[read("ip addr", name) for name in captures], *reads, [WAIT], [WAIT]])
+    _, wires, _ = await run_captures(
+        SQLiteDomainStore(tmp_path / "visible.db"), monkeypatch, lambda _: next(steps), captures,
+    )
+    assert [i for i, ctx in enumerate(wires) if "investigation_feedback" in ctx] == [4]
+    assert "fully visible" in wires[4]["investigation_feedback"]["guidance"]
+    if same:
+        assert wires[4]["repetition_feedback"]["count"] == 3
+        assert wires[4]["stall_feedback"]["repeated_rounds"] == 3
+
+
+def read_interval(count=3):
+    basis = {"execution": "v1", "case": 1, "topology": "t", "dependencies": []}
+    history, journal = [], []
+    for i in range(count):
+        oid, turn = f"O{i}", f"T{i}"
+        result = {
+            "status": "OK", "text": "same", "_archive_digest": "same-digest",
+            "observation_id": oid, "stream": "stdout", "_redelivered": True,
+            "start_byte": 0, "end_byte": 4, "byte_range": [0, 4],
+        }
+        action = {"turn": turn, "name": "read_observation", "outcome": "EXECUTED", "result": result}
+        history.append(({"tool_calls": [{}]}, [action]))
+        resident = [[oid, "stdout", 0, 3, "E1"], [oid, "stdout", 2, 4, "E2"]]
+        journal.extend([
+            {"kind": "invoked", "actor": "A2", "turn": turn,
+             "basis": {**basis, "presentation": {"resident": resident}}},
+            {"kind": "material_delivered", "actor": "A2", "turn": turn, "raw_spans": ["E1", "E2"]},
+        ])
+    return history, journal, basis
+
+
+@pytest.mark.parametrize("change", [
+    "partial", "evicted", "different_source", "message", "diagnosis", "task", "mixed",
+    "failed", "budget", "empty", "unknown", "truncated", "same_turn", "unconfirmed",
+    "wrong_turn", "wrong_stream", "partial_batch",
+])
+def test_visible_read_interval_requires_complete_prior_coverage(change):
+    history, journal, basis = read_interval()
+    assert diagnostic_read_feedback(history, journal, "A2", "T0", basis)
+    reply, actions = history[-1]
+    result = actions[0]["result"]
+    resident = journal[-2]["basis"]["presentation"]["resident"]
+    if change == "partial":
+        resident[1][3] = 3
+    elif change == "evicted":
+        resident.clear()
+    elif change == "different_source":
+        result["observation_id"] = "other"
+    elif change == "message":
+        journal.insert(3, {"kind": "delivery", "actor": "A2", "confirmed": [12]})
+    elif change == "diagnosis":
+        journal.insert(3, {"kind": "cognition_committed", "task_id": "T0", "changed": True})
+    elif change == "task":
+        basis["execution"] = "v2"
+    elif change == "mixed":
+        actions.append({"turn": "T2", "name": "record_hypotheses", "outcome": "EXECUTED"})
+        reply["tool_calls"].append({})
+    elif change == "failed":
+        result["status"] = "READ_FAILED"
+    elif change == "budget":
+        actions[0].update(outcome="REJECTED", reason_code="BUDGET_EXCEEDED")
+    elif change == "empty":
+        result["text"] = ""
+    elif change == "unknown":
+        journal.pop()
+    elif change == "truncated":
+        result["window_truncated"] = True
+    elif change == "same_turn":
+        # No input receipt covers this window, even if an earlier call returned it.
+        resident.clear()
+        actions.append(deepcopy(actions[0]))
+        actions[0]["result"]["_redelivered"] = False
+        reply["tool_calls"].append({})
+    elif change == "unconfirmed":
+        journal[-1]["raw_spans"] = ["E1"]
+    elif change == "wrong_turn":
+        journal[-1]["turn"] = "T1"
+    elif change == "wrong_stream":
+        result["stream"] = "stderr"
+    elif change == "partial_batch":
+        actions.append(deepcopy(actions[0]))
+        actions[-1]["result"].update(end_byte=5, byte_range=[0, 5], text="same!")
+        reply["tool_calls"].append({})
+    assert diagnostic_read_feedback(history, journal, "A2", "T0", basis) is None
+
+
+@pytest.mark.parametrize("fresh", [2, 3])
+def test_visible_read_interval_restarts_after_new_bytes(fresh):
+    history, journal, basis = read_interval(8)
+    history[fresh][1][0]["result"]["_redelivered"] = False
+    notices = [n for n in range(1, 9) if diagnostic_read_feedback(
+        history[:n], journal[:2 * n], "A2", "T0", basis,
+    )]
+    assert notices == ([6] if fresh == 2 else [3, 7])
+
+
+def test_only_confirmed_material_counts_for_cached_cli_and_current_evidence():
+    history, journal, basis = read_interval()
+    cli, evidence = (actions[0] for _, actions in history[:2])
+    cli["name"] = "read_cli"
+    cli["result"].update(status="SUCCEEDED", cli_status="OUTPUT_PRESENT",
+                         physical_reads=0, raw_delivery="ATTACHED")
+    evidence["name"] = "inspect_evidence"
+    evidence["result"].update(status="CURRENT")
+    del evidence["result"]["_redelivered"]
+    assert diagnostic_read_feedback(history, journal, "A2", "T0", basis)
+    cli["result"]["physical_reads"] = 1
+    assert diagnostic_read_feedback(history, journal, "A2", "T0", basis) is None
+    cli["result"]["physical_reads"] = 0
+    evidence["result"]["status"] = "HISTORICAL_ONLY"
+    assert diagnostic_read_feedback(history, journal, "A2", "T0", basis) is None

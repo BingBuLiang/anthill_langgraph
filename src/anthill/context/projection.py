@@ -7,6 +7,7 @@ from anthill.case.records import current_epochs
 from anthill.context.checkpoint import checkpoint, present
 from anthill.context.cognition import diagnosis_context, incoming_relations, project_knowledge
 from anthill.context.feedback import (
+    diagnostic_read_feedback,
     diagnostic_read_guidance,
     repetition_feedback,
     topology_discovery_feedback,
@@ -150,6 +151,9 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
     journal = tx.diagnosis_events(case_id) if is_scoping or source else ()
     if is_scoping and (notice := topology_discovery_feedback(journal, actor)):
         context["investigation_feedback"] = notice
+    if source and row["capability"] == GENERAL and not pending:
+        if notice := diagnostic_read_feedback(history, journal, actor, row["task_id"], source):
+            context["investigation_feedback"] = notice
     if source:
         feedback = repetition_feedback(
             history, journal=journal, actor=actor, task_id=row["task_id"],

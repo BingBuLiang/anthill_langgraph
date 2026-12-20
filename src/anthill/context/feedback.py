@@ -4,6 +4,7 @@ from json import dumps, loads
 
 from pydantic import ValidationError
 
+from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.tools import ReadObservation, SearchObservations
 from anthill.host.history import CANCEL_EVENTS, COGNITION_WRITE_EVENTS
@@ -63,6 +64,93 @@ def diagnostic_read_guidance(visible):
         phase += f"当前可见 {len(resident)} 条证据正文。"
     return (phase + "当前未见已登记假设。请核对已有材料是否回答了调查问题，并考虑反证。"
             "若已有可检验的因果解释，可先登记假设。若仍有缺口，可针对影响判断的条件继续调查。")
+
+
+def _visible_read(action, resident, confirmed):
+    result = action.get("result") or {}
+    if (action["outcome"] != "EXECUTED" or not isinstance(result, dict)
+            or not result.get("text") or not result.get("_archive_digest")
+            or not result.get("observation_id") or not result.get("stream")
+            or result.get("window_truncated") or result.get("error_code")):
+        return False
+    start, end = result.get("start_byte"), result.get("end_byte")
+    if type(start) is not int or type(end) is not int or not 0 <= start < end:
+        return False
+    if action["name"] in OBSERVATION_READ_ACTIONS:
+        if (result.get("status") != "OK" or not result.get("_redelivered")
+                or result.get("byte_range") != [start, end]):
+            return False
+        # A line selection can end at EOF before the requested last line.
+        if result.get("requested_lines") and result.get("_selection_end_byte") != end:
+            return False
+    elif action["name"] == "read_cli":
+        if (result.get("status") != "SUCCEEDED" or result.get("cli_status") != "OUTPUT_PRESENT"
+                or not result.get("_redelivered") or result.get("physical_reads") != 0
+                or result.get("raw_delivery") != "ATTACHED"):
+            return False
+    elif action["name"] == "inspect_evidence":
+        if result.get("status") != "CURRENT" or result.get("byte_range") != [start, end]:
+            return False
+    else:
+        return False
+    # Intersect the input manifest with its own delivery receipt, not all prior deliveries.
+    spans = [(a, b, pin) for oid, stream, a, b, pin in resident
+             if oid == result.get("observation_id") and stream == result.get("stream")
+             and pin in confirmed]
+    return not range_gaps((start, end), spans)
+
+
+def diagnostic_read_feedback(history, journal, actor, task_id, basis):
+    """Use the confirmed input of each completed turn, never its subsequent tool results."""
+    threshold = 3
+    if len(history) < threshold or not basis.get("execution"):
+        return None
+    # A fourth qualifying turn means the same interval was already reported.
+    rounds = 0
+    receipt = None
+    for event in reversed(journal):
+        kind = event["kind"]
+        if (event.get("task_id") == task_id and event.get("changed", True)
+                and kind in {"cognition_committed", "relation_retracted", "result_proposed"}):
+            break
+        if event.get("actor") != actor:
+            continue
+        if kind in {"delivery", "closed", "read_attribution", "read_context_changed"}:
+            break
+        if kind == "material_delivered":
+            if event.get("feature_transition"):
+                break
+            receipt = event
+            continue
+        if kind != "invoked":
+            continue
+        previous = event.get("basis") or {}
+        if not receipt or receipt.get("turn") != event["turn"] or event.get("selected"):
+            break
+        if any(previous.get(k) != basis.get(k)
+               for k in ("execution", "dependencies", "topology", "case")):
+            break
+        reply, actions = history[-1 - rounds]
+        resident = previous.get("presentation", {}).get("resident", ())
+        confirmed = set(receipt.get("raw_spans", ()))
+        if (not actions or len(actions) != len(reply.get("tool_calls", ()))
+                or not all(a["turn"] == event["turn"] and _visible_read(a, resident, confirmed)
+                           for a in actions)):
+            break
+        rounds += 1
+        if rounds > threshold or rounds == len(history):
+            break
+        receipt = None
+    if rounds == threshold:
+        return {
+            "kind": "MATERIAL_ALREADY_VISIBLE",
+            "guidance": "The material read during the last three consecutive turns was already "
+                        "fully visible in your context. These reads did not provide new source "
+                        "material.\n\nConsider what the existing observations support or rule out. "
+                        "If further investigation is necessary, prioritize unread material or "
+                        "observations that can distinguish between possible fault explanations.",
+        }
+    return None
 
 
 def topology_discovery_feedback(journal, actor):
