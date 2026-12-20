@@ -369,7 +369,9 @@ def send(
             raise ValueError("POLICY_DENIED")
         if scoping_handoff:
             tx.set_task_scope(case_id, task_id, tuple(payload["references"]))
-            initialize_ledger(tx, case_id, task_id, payload["references"])
+            # Host archive-text policy only. This neither invokes nor grants a read tool.
+            allow_text = authorize(tx, case_id, target, "menu", "read_observation")
+            initialize_ledger(tx, case_id, task_id, payload["references"], allow_text=allow_text)
         tx.transfer_owner(case_id, actor, target)
     mid = tx.next_request_id(case_id) if name == "request" else "m:" + token_urlsafe(9)
     tx.add_message(case_id, mid, name.upper(), actor, target, payload, rid)

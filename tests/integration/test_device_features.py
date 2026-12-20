@@ -12,6 +12,7 @@ from test_q1_context_retention import bodies
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, inconclusive
 from test_structural_assertions_k4 import SCOPING, record_nodes
 
+from anthill.case.ledger import LedgerEntry, initialize_ledger
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 from anthill.host import loop
 from anthill.host.budget import BudgetResource as Budget
@@ -83,7 +84,16 @@ async def test_feature_handoff_and_verification(tmp_path, monkeypatch):
             if n == 1:
                 b = next(r for r in view["topology"]["nodes"] if r["id"] == "B")
                 assert [r["value"] for r in b["properties"]["observed_features"]] == ["ACL", "OSPF"]
-                assert all(r["feature"] is None for r in rows(store))
+                assert rows(store) == [
+                    item(d, f, refs=[], note="") for d, f in
+                    [("B", None), ("B", "ACL"), ("B", "OSPF"), ("C", None)]
+                ]
+                assert view["diagnostic_ledger"] == {
+                    "B": {"status": "PENDING", "features": [
+                        {"feature": f, "status": "PENDING"} for f in ("ACL", "OSPF")
+                    ]},
+                    "C": {"status": "PENDING"},
+                }
                 return [update(item(feature="OSPF"), item(feature="ACL"),
                                item(feature="NAT", note="Check if translation is required.")),
                         ("record_hypotheses", {"hypotheses": [
@@ -341,6 +351,7 @@ async def test_scoping_complete_cli_without_restore(tmp_path, monkeypatch, node_
                                      root=SCOPING, question="B is unreachable.")
     assert reads == [("B", COMMAND)]
     assert not actions(store, "read_observation")
+    assert rows(store) == [item("B", f, refs=[], note="") for f in (None, "ACL", "OSPF")]
     assert actions(store, "read_cli")[0]["result"]["text"] == INITIAL
     assert [v["value"] for v in initial[0]["properties"]["observed_features"]] == ["ACL", "OSPF"]
     with store.transaction(write=False) as tx:
@@ -349,6 +360,28 @@ async def test_scoping_complete_cli_without_restore(tmp_path, monkeypatch, node_
         assert staged == ([] if node_first else [{"ACL": ["O1", None], "OSPF": ["O1", None]}, {}])
         assert not tx.pending_features(CASE, "B")
         assert not any(e["kind"] == "feature_discovered" for e in events)
+
+
+async def test_feature_seed_preserves_progress_and_visibility(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "replay.db")
+    graph = record_nodes(
+        ["task:question"], dict(id="B", type="device"),
+        dict(id="p1", type="interface", properties={"device": "B"}),
+        basis="unresolved", note="Inspect the affected port.",
+    )
+    steps = [graph, read(COMMAND, "B"), query(), handoff("p1")]
+    await first_handoff_topology(store, monkeypatch, {"B": INITIAL}, steps, "B is unreachable.")
+    initial = [item("B", f, refs=[], note="") for f in (None, "ACL", "OSPF")]
+    assert rows(store) == initial
+    with store.transaction() as tx:
+        pins = tx.tasks(CASE)["T0"]
+        tx.add_task(CASE, "T1", pins)
+        initialize_ledger(tx, CASE, "T1", pins, allow_text=False)
+        assert tx.ledger_entries(CASE, "T1") == initial[:1]
+        closed = item("B", "OSPF", "INVESTIGATED", refs=["E1"], note="Route verified.")
+        tx.upsert_ledger(CASE, "T0", [LedgerEntry(**closed)])
+        initialize_ledger(tx, CASE, "T0", pins, allow_text=True)
+    assert rows(store) == [*initial[:2], closed]
 
 
 async def first_handoff_topology(store, monkeypatch, configs, steps, question):
@@ -384,7 +417,8 @@ async def test_interface_handoff_device_scope(tmp_path, monkeypatch, include_dev
     for port, owner in ports.items():
         assert shown[port]["device"][0]["value"] == owner
     # Projection adds context, but only explicit handoff references seed the ledger.
-    assert rows(store) == [item(d, refs=[], note="") for d in owners]
+    features = {"PE3": "MPLS", "SZ_AR": "BGP"}
+    assert rows(store) == [item(d, f, refs=[], note="") for d in owners for f in (None, features[d])]
     assert shown["PE3"]["observed_features"][0]["value"] == "MPLS"
     assert shown["SZ_AR"]["observed_features"][0]["value"] == "BGP"
     with store.transaction(write=False) as tx:
@@ -463,7 +497,10 @@ async def test_handoff_review_adds_related_device_without_inventing_link(tmp_pat
     assert set(shown) == {first, peer}
     assert {v["value"] for v in shown[peer]["properties"]["observed_features"]} == {"VXLAN", "EVPN"}
     assert not initial["edges"]
-    assert rows(store) == [item(d, refs=[], note="") for d in (peer, first)]
+    assert rows(store) == [
+        item(d, f, refs=[], note="") for d, f in
+        [(peer, None), (peer, "EVPN"), (peer, "VXLAN"), (first, None)]
+    ]
     with store.transaction(write=False) as tx:
         staged = [e["features"] for e in tx.diagnosis_events(CASE)
                   if e["kind"] == "pending_features" and e["device"] == peer]

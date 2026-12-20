@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from anthill.case.records import current_epochs
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import PermissionDenied
 from anthill.contracts.references import ReferenceIssue
@@ -11,6 +12,7 @@ from anthill.host.history import material_delivered
 from anthill.host.policy import owns_diagnostic_task
 from anthill.reasoning.graph import load_task_graph
 from anthill.topology.pool import content
+from anthill.topology.query import source_lookup
 from anthill.topology.versions import topology_id, topology_version
 
 LedgerStatus = Literal["PENDING", "INVESTIGATING", "INVESTIGATED", "UNRESOLVED", "IRRELEVANT"]
@@ -62,10 +64,11 @@ def _device(node, readable):
     return None
 
 
-def initialize_ledger(tx, case_id, task_id, pins):
+def initialize_ledger(tx, case_id, task_id, pins, *, allow_text=False):
     """Only accepted current topology pins can designate initial devices."""
     pool = tx.topology(case_id)
-    readable = tx.get(case_id).task.readable_devices
+    case = tx.get(case_id)
+    readable = case.task.readable_devices
     devices = set()
     for pin in pins:
         key = topology_id(pin)
@@ -79,7 +82,19 @@ def initialize_ledger(tx, case_id, task_id, pins):
                     or topology_version(content(node)) == pin.rpartition("@")[2]):
                 if device := _device(node, readable):
                     devices.add(device)
-    tx.ensure_ledger_devices(case_id, task_id, devices & readable)
+    devices &= readable
+    tx.ensure_ledger_devices(case_id, task_id, devices)
+    if not devices or not allow_text:
+        return
+    # A pin selects identity, not the set of currently visible observations.
+    _, visible = source_lookup(tx, case, current_epochs(tx, case_id), allow_text)
+    tx.ensure_ledger_features(case_id, task_id, (
+        (node.id.upper(), record.value)
+        for node in visible(pool).nodes.values()
+        if node.id.upper() in devices and node.type.lower() != "interface"
+        for record in node.properties.get("observed_features", ())
+        if isinstance(record.value, str) and record.value.strip()
+    ))
 
 
 def update_ledger(tx, case_id, actor, request, *, snapshot, material):

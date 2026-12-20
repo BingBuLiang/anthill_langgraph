@@ -12,6 +12,7 @@ from anthill.case.ledger import initialize_ledger
 from anthill.contracts.errors import ContractViolation
 from anthill.host import loop, runtime
 from anthill.host.instances import create_agent
+from anthill.host.tools import tool_arguments
 from anthill.infrastructure.diagnosis_trace import terminal_ledger
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 
@@ -384,19 +385,56 @@ async def test_task_isolation_and_nonowner(tmp_path, monkeypatch):
     ] == "POLICY_DENIED"
 
 
-async def test_handoff_enqueue_failure_rolls_back_task_and_ledger(tmp_path, monkeypatch):
-    store = SQLiteDomainStore(tmp_path / "transfer.db")
-    run, enqueue = runtime.run_case, DomainTransaction.enqueue
-    turns = Counter()
+async def test_scope_recoverable_without_ledger(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "scope-recovery.db")
+    steps = [topology(), query(), handoff("e1", "port")]
+    batch = [update(item("E"), item("X")), update(item(" d ", "OSPF")), WAIT]
 
-    def interrupt(tx, case, actor, sequence):
-        enqueue(tx, case, actor, sequence)
-        assert len(tx.ledger_entries(case, "T0")) == 2
+    def respond(ctx):
+        if ctx["capability"] == SCOPING:
+            return [steps.pop(0)]
+        return batch if not ctx["projection"]["feedback"] else [WAIT]
+
+    await scenario(store, monkeypatch, respond)
+    assert [e["outcome"] for e in actions(store)] == ["REJECTED", "EXECUTED"]
+    assert {row["device"] for row in rows(store)} == set("ABCD")
+    with sqlite3.connect(store.path) as db:
+        db.execute("DELETE FROM diagnostic_ledger")
+    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        assert not tx.ledger_entries(CASE, "T0")
+        edge, port = (tx.topology_at(CASE, pin) for pin in tx.tasks(CASE)["T0"])
+        recovered = {edge.source, edge.target, port.properties["device"][0].value}
+        for event in tx.diagnosis_events(CASE):
+            if (event["kind"] != "action" or event["name"] != "update_ledger"
+                    or event["outcome"] != "EXECUTED"):
+                continue
+            actor, reply, _ = tx.turn(CASE, event["turn"])
+            assert actor == event["actor"] and tx.instances(CASE)[actor]["task_id"] == "T0"
+            call = reply["tool_calls"][event["ordinal"]]
+            _, args = tool_arguments(call, {"update_ledger"})
+            recovered.update(entry["device"].strip().upper() for entry in args["items"])
+        assert recovered == set("ABCD")
+
+
+@pytest.mark.parametrize("failure", ["enqueue", "ensure_ledger_features"])
+async def test_handoff_enqueue_failure_rolls_back_task_and_ledger(tmp_path, monkeypatch, failure):
+    store = SQLiteDomainStore(tmp_path / "transfer.db")
+    run, original = runtime.run_case, getattr(DomainTransaction, failure)
+    config = "display current-configuration"
+    steps = [topology(), query(), handoff("e1")]
+    expected = [item(d, refs=[], note="") for d in "AB"]
+    if failure == "ensure_ledger_features":
+        steps.insert(1, read(config, "B"))
+        expected.append(item("B", "OSPF", refs=[], note=""))
+
+    def interrupt(tx, case, *args):
+        original(tx, case, *args)
+        assert tx.ledger_entries(case, "T0") == expected
         raise RuntimeError("interrupt transfer")
 
     async def restart(store, case, **kwargs):
         with monkeypatch.context() as fault:
-            fault.setattr(DomainTransaction, "enqueue", interrupt)
+            fault.setattr(DomainTransaction, failure, interrupt)
             with pytest.raises(RuntimeError, match="interrupt transfer"):
                 await run(store, case, **kwargs)
         with store.transaction(write=False) as tx:
@@ -408,12 +446,10 @@ async def test_handoff_enqueue_failure_rolls_back_task_and_ledger(tmp_path, monk
     monkeypatch.setattr(runtime, "run_case", restart)
 
     def respond(ctx):
-        role = ctx["capability"]
-        turns[role] += 1
-        if role == SCOPING:
-            return {1: [topology()], 2: [query()], 3: [handoff("e1")]}[turns[role]]
-        return [WAIT]
+        return [steps.pop(0)] if ctx["capability"] == SCOPING else [WAIT]
 
-    await scenario(store, monkeypatch, respond)
-    assert rows(store) == [item(d, refs=[], note="") for d in "AB"]
+    captures = CAPTURES if failure == "enqueue" else CAPTURES | {"B": {config: "ospf 1\n"}}
+    await run_captures(store, monkeypatch, respond, captures,
+                       root=SCOPING, question="A cannot reach B via C.")
+    assert rows(store) == expected
     assert len(actions(store, "handoff")) == 1

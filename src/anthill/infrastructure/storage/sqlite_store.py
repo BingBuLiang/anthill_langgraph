@@ -537,6 +537,13 @@ class DomainTransaction:
             ((case_id, task_id, device) for device in devices),
         )
 
+    def ensure_ledger_features(self, case_id, task_id, features):
+        self._db.executemany(
+            """INSERT INTO diagnostic_ledger(case_id, task_id, device, feature, status)
+               VALUES (?, ?, ?, ?, 'PENDING') ON CONFLICT DO NOTHING""",
+            ((case_id, task_id, device, feature) for device, feature in features),
+        )
+
     def upsert_ledger(self, case_id, task_id, items):
         self._db.executemany(
             """INSERT INTO diagnostic_ledger(case_id, task_id, device, feature, status, refs, note)
