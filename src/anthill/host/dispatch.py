@@ -35,6 +35,7 @@ from anthill.evidence.tools import PERMISSION_GUIDANCE as EVIDENCE_GUIDANCE
 from anthill.evidence.tools import EvidenceRangeError, ReadObservation, explain_empty_range
 from anthill.evidence.windows import cached_window
 from anthill.host.budget import BudgetLedger, BudgetResource
+from anthill.host.coverage import complete_coverage, outstanding_work
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
 from anthill.host.history import COGNITION_WRITE_TOOLS, GENERAL, SCOPING, VERIFIER
 from anthill.host.instances import ROOT_TASK, create_agent
@@ -122,7 +123,7 @@ def drain_cleanup(tx, case_id):
                   outcome="CANCELLED", reason_code="CASE_TERMINAL")
 
 
-def _coverage_review(tx, case_id, actor, journal):
+def _coverage_review(tx, case_id, actor, journal, rows=None):
     # Only the root task can issue this event. A committed action is not an inbox receipt.
     if tx.instances(case_id)[actor]["task_id"] != ROOT_TASK:
         return None
@@ -134,7 +135,7 @@ def _coverage_review(tx, case_id, actor, journal):
 
     items = [
         {key: row[key] for key in ("device", "feature", "status")}
-        for row in tx.ledger_entries(case_id, ROOT_TASK)
+        for row in (rows if rows is not None else tx.ledger_entries(case_id, ROOT_TASK))
         if row["status"] in {"PENDING", "INVESTIGATING"}
     ]
     if not items:
@@ -142,6 +143,9 @@ def _coverage_review(tx, case_id, actor, journal):
     guidance = (
         "Not finished. Review the open items at the first finish attempt. Continue investigation "
         "if relevant or call finish_diagnosis again. Saved results remain unchanged."
+        if rows is None else
+        "Not finished. Resolve open items before complete, or retain gaps for partial "
+        "diagnosis or abstention. Saved results remain unchanged."
     )
     sequence = tx.record(case_id, kind="coverage_review", guidance=guidance, open_items=items)
     tx.enqueue(case_id, actor, sequence)
@@ -169,8 +173,28 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
         raise ContractViolation("ADMISSION_REJECTED")
     if time() >= limits["deadline"]:
         raise ContractViolation("DEADLINE_REACHED")
-    if review := _coverage_review(tx, case_id, actor, journal):
+    rows, gap = None, None
+    if result.diagnostic_decision == "complete":
+        if len(reply["tool_calls"]) != 1:
+            return {"outcome": "REJECTED", "reason_code": "FINISH_SEPARATE_TURN_REQUIRED",
+                    "guidance": "Review feedback, then call finish_diagnosis alone in a new turn."}
+        instances = tx.instances(case_id)
+        if instances[actor]["task_id"] != ROOT_TASK:
+            raise ContractViolation("FINISH_ROOT_REQUIRED")
+        if work := outstanding_work(tx, case_id, actor, instances):
+            return {"outcome": "REJECTED", "reason_code": "INVESTIGATION_PENDING",
+                    "guidance": work}
+        rows, gap = complete_coverage(
+            tx, case_id, actor, instances, journal,
+            authorize(tx, case_id, actor, "menu", "read_observation"),
+        )
+    if review := _coverage_review(tx, case_id, actor, journal, rows):
         return review
+    if gap:
+        return {"outcome": "REJECTED", "reason_code": "COVERAGE_INCOMPLETE",
+                "guidance": gap + " Keep unresolved gaps for partial diagnosis or abstention."}
+    if time() >= limits["deadline"]:
+        raise ContractViolation("DEADLINE_REACHED")
     tx.complete(case_id, actor, result, identity)
     if not tx.change_status(case_id, actor, "RUNNING", "DONE"):
         raise ContractViolation("INACTIVE_TURN")

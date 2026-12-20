@@ -13,7 +13,7 @@ from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.host.history import material_delivered
 from anthill.host.policy import owns_diagnostic_task
 from anthill.reasoning.graph import load_task_graph
-from anthill.topology.pool import content
+from anthill.topology.pool import Edge, Node, content
 from anthill.topology.query import source_lookup
 from anthill.topology.versions import topology_id, topology_version
 
@@ -67,25 +67,42 @@ def _device(node, readable):
     return None
 
 
+def handoff_devices(pool, pins, readable, *, archived=None):
+    """Recheck an accepted identity without treating a newer owner as the old one."""
+    devices = set()
+    for pin in pins:
+        key = topology_id(pin)
+        if pin.startswith("topology:node:"):
+            entity, model = pool.nodes[key], Node
+            if entity.id.upper() in readable:
+                devices.add(entity.id.upper())
+                continue
+        elif pin.startswith("topology:edge:"):
+            entity, model = pool.edges[key], Edge
+        else:
+            continue  # Evidence pins do not select devices.
+        version = pin.rpartition("@")[2]
+        if topology_version(content(entity)) != version:
+            if archived is not None:
+                row = archived.get(pin)
+                if not row or row["id"] != key or topology_version(row) != version:
+                    raise ValueError("HANDOFF_VERSION_UNAVAILABLE")
+                entity = model.model_validate(row)
+            elif isinstance(entity, Node):
+                # A partially visible node does not authorize owner inference.
+                continue
+        if isinstance(entity, Edge):
+            devices.update((entity.source.upper(), entity.target.upper()))
+        elif device := _device(entity, readable):
+            devices.add(device)
+    return devices & readable
+
+
 def initialize_ledger(tx, case_id, task_id, pins, *, allow_text=False):
     """Only accepted current topology pins can designate initial devices."""
     pool = tx.topology(case_id)
     case = tx.get(case_id)
-    readable = case.task.readable_devices
-    devices = set()
-    for pin in pins:
-        key = topology_id(pin)
-        if pin.startswith("topology:edge:"):
-            edge = pool.edges[key]
-            devices.update((edge.source.upper(), edge.target.upper()))
-        elif pin.startswith("topology:node:"):
-            node = pool.nodes[key]
-            # Only consult properties when the approved version covers the whole node.
-            if (node.id.upper() in readable
-                    or topology_version(content(node)) == pin.rpartition("@")[2]):
-                if device := _device(node, readable):
-                    devices.add(device)
-    devices &= readable
+    devices = handoff_devices(pool, pins, case.task.readable_devices)
     tx.ensure_ledger_devices(case_id, task_id, devices)
     if not devices or not allow_text:
         return
@@ -94,15 +111,20 @@ def initialize_ledger(tx, case_id, task_id, pins, *, allow_text=False):
     ensure_visible_features(tx, case_id, task_id, devices, visible(pool))
 
 
-def ensure_visible_features(tx, case_id, task_id, devices, pool):
-    """Insert defaults only after task scope and topology visibility are established."""
-    tx.ensure_ledger_features(case_id, task_id, (
+def visible_features(devices, pool):
+    """Pair formal devices only with features from the authorized projection."""
+    return (
         (node.id.upper(), record.value)
         for node in pool.nodes.values()
         if node.id.upper() in devices and node.type.lower() != "interface"
         for record in node.properties.get("observed_features", ())
         if isinstance(record.value, str) and record.value.strip()
-    ))
+    )
+
+
+def ensure_visible_features(tx, case_id, task_id, devices, pool):
+    """Insert defaults only after task scope and topology visibility are established."""
+    tx.ensure_ledger_features(case_id, task_id, visible_features(devices, pool))
 
 
 def _reference_checker(tx, case_id, actor, pool, material):
@@ -142,11 +164,12 @@ def _reference_checker(tx, case_id, actor, pool, material):
     return check
 
 
-def _validate_entries(tx, case_id, actor, entries, pool, material):
+def ledger_issue(tx, case_id, actor, entries, pool, material):
+    """Return the first invalid entry and its exact correction, sharing one source cache."""
     check = None
     for i, item in enumerate(entries):
         if item.status in _JUDGMENTS and not item.note.strip():
-            raise ReferenceIssue(
+            return item, ReferenceIssue(
                 "LEDGER", "NOTE_REQUIRED", f"items[{i}].note", "",
                 guidance=f"Provide a nonblank note explaining the {item.status} judgment.",
             )
@@ -156,7 +179,7 @@ def _validate_entries(tx, case_id, actor, entries, pool, material):
                 check = _reference_checker(tx, case_id, actor, pool, material)
             kind = check(ref)
             if kind is None:
-                raise ReferenceIssue(
+                return item, ReferenceIssue(
                     "REFERENCE", "NOT_CURRENT_OR_DELIVERED", f"items[{i}].refs[{j}]", ref,
                     guidance="Replace invalid or inherited refs with delivered current Evidence, "
                     "grounded Claim or Hypothesis version_refs. To reopen, send refs: [].",
@@ -165,7 +188,7 @@ def _validate_entries(tx, case_id, actor, entries, pool, material):
                 factual = True
         if not factual and (item.status == "INVESTIGATED"
                             or (item.status == "IRRELEVANT" and item.refs)):
-            raise ReferenceIssue(
+            return item, ReferenceIssue(
                 "LEDGER", "BASIS_REQUIRED", f"items[{i}].refs", "",
                 guidance="Cite current Evidence or a grounded Claim. A Hypothesis alone cannot "
                 "close an investigation." + (
@@ -208,7 +231,8 @@ def update_ledger(tx, case_id, actor, request, *, snapshot, material):
             **{k: old[k] for k in ("note", "refs") if k in old and k not in item.model_fields_set},
         })
 
-    _validate_entries(tx, case_id, actor, entries.values(), pool, material)
+    if issue := ledger_issue(tx, case_id, actor, entries.values(), pool, material):
+        raise issue[1]
     before = tx.changes
     missing = {device for device, _ in entries if (device, None) not in entries}
     tx.ensure_ledger_devices(case_id, task_id, missing)

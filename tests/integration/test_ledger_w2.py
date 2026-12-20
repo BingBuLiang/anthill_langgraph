@@ -88,6 +88,21 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
 
     monkeypatch.setattr(runtime, "run_case", restart)
 
+    before_close = []
+
+    def resolve_coverage():
+        return update(
+            item("B", None, "INVESTIGATED", refs=["E1"], note="B next hop down."),
+            item("B", "PBR", "INVESTIGATED", note="D directs traffic to B."),
+            item("B", "Routing", "INVESTIGATED", refs=[refs["c2"]], note="PBR selects B."),
+            item("B", "NAT", "IRRELEVANT", refs=["E1", refs["c2"]],
+                 note="Return NAT cannot cause the observed outbound next-hop outage."),
+            item("B", "Security Policy", "INVESTIGATED", refs=["E1"], note="Flow permitted."),
+            (item("C", None, "INVESTIGATED", refs=["E3"], note="Return port disabled.")
+             if multi else item("C", None, "IRRELEVANT", note="Only outbound path requested.")),
+            item("D", None, "INVESTIGATED", refs=[refs["c2"]], note="D redirects to B."),
+        )
+
     def respond(ctx):
         role = ctx["capability"]
         actor = ctx["instance_handle"]
@@ -299,6 +314,9 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                     update(item("B", "NAT", note="Translation needed? Sample insufficient.")),
                     read(COMMAND, "C"),
                 ]
+            if n == 16:
+                assert feedback[0]["result"]["entries_changed"] == 7
+                return [("finish_diagnosis", {"results": ["R1", "R2"]})]
             assert progress["NAT"]["status"] == "PENDING"
             if n == 10:
                 return [("record_evidence", {"observation_id": "O3", "line_ranges": [[1, 1]]})]
@@ -324,8 +342,10 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
             else:
                 assert feedback[0]["reason_code"] == "COVERAGE_REVIEW"
                 assert item("B", "NAT") in ctx["events"][0]["system"]["open_items"]
-            return [("finish_diagnosis", {"results": ["R1", "R2"]}), WAIT]
+                return [resolve_coverage()]
+            return [("finish_diagnosis", {"results": ["R1", "R2"]})]
         if n == 9:
+            before_close.extend(rows(store))
             assert progress["Security Policy"] == {
                 "feature": "Security Policy",
                 "status": "PENDING",
@@ -333,21 +353,29 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
             close = ("finish_diagnosis", {"results": ["R1"]})
             return [close] if invalidate == "claim" else [close, WAIT, close]
         if n == 10 and invalidate != "claim":
+            assert not ctx["events"]
+            assert feedback[0]["reason_code"] == feedback[2]["reason_code"] == (
+                "FINISH_SEPARATE_TURN_REQUIRED"
+            )
+            return [("finish_diagnosis", {"results": ["R1"]})]
+        if n == 11 and invalidate != "claim":
             review = next(e["system"] for e in ctx["events"] if "system" in e)
             assert review["kind"] == "coverage_review"
             assert item("B", "PBR", "INVESTIGATING") in review["open_items"]
             assert item("B", "NAT") in review["open_items"]
             assert progress["Routing"]["status"] == "PENDING"
             assert feedback[0]["reason_code"] == "COVERAGE_REVIEW"
-            assert feedback[2]["reason_code"] == "REVIEW_PENDING"
             if invalidate == "hypothesis":
                 return [("revise_hypothesis", {"ref": refs["h2"], "mechanism": "New route."})]
+            return [resolve_coverage()]
+        if n == 12 and not invalidate:
+            assert feedback[0]["result"]["entries_changed"] == 7
             return [("finish_diagnosis", {"results": ["R1"]})]
-        if n == 11 and invalidate == "hypothesis":
+        if n == 12 and invalidate == "hypothesis":
             new = feedback[0]["result"]["current"]
             assert new.endswith("@2")
             return [save(new, refs["report"])]
-        if n == 12 and invalidate == "hypothesis":
+        if n == 13 and invalidate == "hypothesis":
             assert feedback[0]["reason_code"] == "RCA_REPORT_TARGET_MISMATCH"
             return [("finish_diagnosis", {"results": ["R1"]})]
         return [WAIT]
@@ -363,6 +391,8 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
     )
     assert (result.status == "COMPLETED") == (not invalidate)
     assert reads == [(device, COMMAND) for device in ("BDC" if multi else "BD")]
+    if not invalidate:
+        assert all(r["status"] in {"INVESTIGATED", "IRRELEVANT"} for r in rows(store))
     if multi:
         assert [a["outcome"] for a in actions(store, "finish_diagnosis")] == [
             "REJECTED",
@@ -390,12 +420,12 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
     assert len(actions(store, "inform")) == 1
     assert rows(store)[2]["refs"] == [refs["h2"], refs["c2"]]
     attempts = actions(store, "finish_diagnosis")
-    expected = [] if invalidate == "claim" else ["REJECTED", "REJECTED"]
+    expected = [] if invalidate == "claim" else ["REJECTED"] * 3
     assert [a["outcome"] for a in attempts] == expected + ["REJECTED" if invalidate else "ACCEPTED"]
     if invalidate:
         assert attempts[-1]["reason_code"] not in {"COVERAGE_REVIEW", "REVIEW_PENDING"}
-    assert rows(store)[4] == item("B", "Security Policy", refs=[], note="")
-    assert [(r["feature"], r["status"]) for r in rows(store) if r["device"] == "B"] == [
+    assert before_close[4] == item("B", "Security Policy", refs=[], note="")
+    assert [(r["feature"], r["status"]) for r in before_close if r["device"] == "B"] == [
         (None, "PENDING"),
         ("NAT", "PENDING"),
         ("PBR", "INVESTIGATING"),

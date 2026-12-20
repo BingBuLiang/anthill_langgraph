@@ -390,7 +390,6 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                             "results": [feedback[0]["result"]],
                         },
                     ),
-                    WAIT,
                 ]
             if n == 5 and not preflight and scenario not in {"not_independent", "unauthorized"}:
                 assert feedback[0]["outcome"] == "REJECTED", feedback

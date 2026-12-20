@@ -218,7 +218,6 @@ async def runtime_anchor(
                         "results": [feedback[0]["result"]],
                     },
                 ),
-                runtime.WAIT,
             ]
         return [runtime.WAIT]
 
