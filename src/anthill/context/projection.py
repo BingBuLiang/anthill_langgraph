@@ -44,21 +44,10 @@ from anthill.reasoning.graph import load_task_graph, resolve_target, statement_a
 from anthill.topology.versions import entity_ref, topology_id, topology_version
 
 
-def _review_view(event, projection):
-    level = projection.get("source_revision", {}).get("presentation", {}).get("ledger_level")
-    if level == 4:
-        # The W3 device summary retains per-status counts. Avoid repeating unbounded names.
-        return dict(event, open_items=[], omitted_open_items=len(event["open_items"]))
-    return event
-
-
 def model_input(context):
     """Expose IDs from the authorized selection. Leave its receipt order and pins with Host."""
     events = [{**item, "message": message_view(item["message"])} if "message" in item else item
               for item in context["events"]]
-    for i, item in enumerate(events):
-        if item.get("system", {}).get("kind") == "coverage_review":
-            events[i] = dict(item, system=_review_view(item["system"], context["projection"]))
     visible = {**context, "events": events, "projection": _model_projection(context["projection"])}
     if (context.get("capability") == GENERAL and context.get("owner")
             and context["owner"] == context.get("instance_handle")):
@@ -560,7 +549,7 @@ def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, 
             raise PermissionDenied("MODEL_INPUT_CHANGED")
         stored_event = pending[item["sequence"]]
         if stored_event["kind"] == "coverage_review":
-            if item.get("system") != _review_view(stored_event, context["projection"]):
+            if item.get("system") != stored_event:
                 raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
         if message := item.get("message"):
             stored = tx.message(case_id, pending[item["sequence"]]["message_id"])
@@ -587,7 +576,7 @@ def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, 
             raise PermissionDenied("MODEL_INPUT_SKILLS_CHANGED")
         level = projection.get("source_revision", {}).get("presentation", {}).get("ledger_level")
         if level is not None:
-            if level not in (1, 2, 3, 4) or not current.get("diagnostic_ledger"):
+            if level not in (1, 2) or not current.get("diagnostic_ledger"):
                 raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
             current = compact_ledger(current, level)
         aliases = current.get("_cognition_ids")
