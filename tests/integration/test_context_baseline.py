@@ -159,12 +159,13 @@ async def test_message_focus_survives_followup_with_scoped_receipts(tmp_path, mo
         wire = json.dumps(wires[-1])
         assert "topology:node:" not in wire
         assert "N" in view["material_refs"]
-        assert wire.count("private-stdout") == int(role == GDA)
+        assert "private-stdout" not in wire
         [node] = view["topology"]["nodes"]
         assert node["supports"][0]["sources"] == ["E1"]
         [locator] = view["evidence_index"]
         assert locator["version_ref"] == "E1" and locator["observation_id"] == "O1"
-        assert ("E1" in view["material_refs"]) == (role == GDA)
+        assert "E1" not in view["material_refs"]
+        assert locator["consumption"] == "INDEX_ONLY" and not locator["referenceable"]
         if role == HVA:
             assert view["cognition"]["nodes"][0]["communication_id"] == "H1"
             if n == 1:
@@ -193,7 +194,7 @@ async def test_message_focus_survives_followup_with_scoped_receipts(tmp_path, mo
         for actor, row in tx.instances(CASE).items():
             if row["capability"] == SCOPING:
                 continue
-            assert ("E1" in material_delivered(tx, CASE, actor)) == (row["capability"] == GDA)
+            assert "E1" not in material_delivered(tx, CASE, actor)
 
 
 async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, monkeypatch):

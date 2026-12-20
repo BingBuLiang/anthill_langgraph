@@ -326,6 +326,21 @@ async def test_q37_original_actions_cannot_close_detected_features(tmp_path, mon
             assert {(d, f["feature"], f["status"]) for d, r in visible.items()
                     for f in r.get("features", ())} == {(d, f, "PENDING") for d, f in detected}
 
+            # Replay the original decisions after acquiring the formerly implicit sources.
+            cited = set()
+            for batch in turns[ctx["instance_handle"]]:
+                for call in batch:
+                    args = json.loads(call["function"]["arguments"])
+                    cited.update(args.get("sources", ()))
+                    for item in args.get("items", ()):
+                        cited.update(item.get("refs", ()))
+                    for hypothesis in args.get("hypotheses", ()):
+                        cited.update(hypothesis.get("sources", ()))
+            needed = cited & {row["material_ref"] for row in view["evidence_bodies"]}
+            index = ctx["projection"]["evidence_index"]
+            assert needed <= {r["version_ref"] for r in index if not r["referenceable"]}
+            return [("inspect_evidence", {"ref": ref}) for ref in sorted(needed)]
+
         actor = ctx["instance_handle"]
         if not turns[actor]:
             if len(actions(store, "finish_diagnosis")) == 1:

@@ -69,6 +69,12 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
                 assert item["coverage"] == "PARTIAL" and item["negative_proof"] == "OPEN_WORLD"
                 assert item["device"] == "A" and item["command"] == command
                 assert item["version"]["observed_at"]
+            if actor == GDA:
+                expected = {"E1"}
+                derived = next(row for row in view["evidence_index"] if row["version_ref"] == "E3")
+                assert derived["consumption"] == "INDEX_ONLY" and not derived["referenceable"]
+                assert "E3" not in view["material_refs"]
+                assert all(item["ref"] != "E3" for item in view.get("undelivered", ()))
             bodies = view.get("evidence_bodies", [])
             assert {r["material_ref"] for r in bodies} == (set() if pressure else expected)
             for i, line in enumerate(lines, 1):
@@ -81,7 +87,7 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
                 assert row["device"] == "A" and row["command"] == command
             assert not view.get("cognition", {}).get("nodes") or actor == HVA
             if actor == GDA:
-                return [inspect(i) for i in (range(1, 5) if pressure else [2, 4])]
+                return [inspect(i) for i in (range(1, 5) if pressure else [2, 3, 4])]
             return [inspect(2), inspect(999)]
         if actor == GDA:
             if n == 2:
@@ -131,8 +137,13 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
     )
     assert physical == [("A", command)]
     assert turns[GDA] >= 5 and turns[HVA] >= 3
+    gda = next(c["instance_handle"] for c in contexts if c["capability"] == GDA)
     hva = next(c["instance_handle"] for c in contexts if c["capability"] == HVA)
     with store.transaction(write=False) as tx:
+        deliveries = [e for _, e in tx.actor_events(CASE, gda, kinds=("delivery",))]
+        assert [{pin for _, pin in e.get("dependencies", ())} for e in deliveries] == [
+            {"E1"}, {"E3"}, set(),
+        ]
         assert delivery_receipt(tx, CASE, hva, "E2")
         assert bool(delivery_receipt(tx, CASE, hva, "E4")) == (not pressure)
         assert len(tx.spans(CASE)) == 4
@@ -149,3 +160,87 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
         [review] = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "invoked"
                     and e["actor"] == hva and e["bindings"].get("report") == "Q2"]
         assert {pin for _, pin in review["basis"]["dependencies"]} == {"E1", "E3"}
+
+
+@pytest.mark.parametrize("target", ["left", "e1"])
+async def test_handoff_source_locators_survive_restore(tmp_path, monkeypatch, target):
+    from anthill.agents.registry import AgentRoleRegistry
+    from anthill.case.records import current_epochs
+    from anthill.host.budget import BudgetResource
+    from anthill.host.executor import runtime_hooks
+
+    path = tmp_path / "sources.db"
+    store = SQLiteDomainStore(path)
+    command = "display interface brief"
+    raw = "link-up\nold-value\nnew-value\n"
+    turns = Counter()
+    steps = [
+        [read(command, "A")],
+        [("record_evidence", {"observation_id": "O1", "line_ranges": [[i, i]]})
+         for i in range(1, 4)],
+        [record_nodes(["E1", "E2"], interface("left", properties={"x": 0, "y": 0}),
+                      interface("right"),
+                      relations=[dict(source="left", relation="link", target="right")])],
+        [query()],
+        [("correct_topology", {"basis": "observed", "sources": ["E3"], "replace_properties": [
+            {"node_id": "left", "property": "x", "value": 1}]})],
+        [query()],
+        [("handoff", {"receiver": GDA, "references": [target]})],
+    ]
+    expected = {"E1", "E2", "E3"} if target == "left" else {"E1", "E2"}
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        if role == SCOPING:
+            return steps[n - 1]
+        view = ctx["projection"]
+        top = view["topology"]
+        if target == "e1":
+            assert [e["id"] for e in top["edges"]] == ["e1"]
+            assert {node["id"] for node in top["nodes"]} == {"left", "right"}
+        else:
+            [node] = top["nodes"]
+            assert node["properties"]["x"][0]["sources"] == ["E3"]
+            assert node["supports"][0]["sources"] == ["E1", "E2"]
+        index = view["evidence_index"]
+        assert {r["version_ref"] for r in index} == expected
+        if n <= 3:
+            assert not view.get("evidence_bodies")
+            assert not expected.intersection(view["material_refs"])
+            assert all(not r["referenceable"] and r["consumption"] == "INDEX_ONLY" for r in index)
+            if n == 1:
+                return [("search_evidence", {"observation_id": "O1"})]
+            if n == 2:
+                assert len(view["feedback"][0]["result"]["matches"]) == 3
+                return [query()]
+            return [("inspect_evidence", {"ref": "E1"})]
+        assert "E1" in view["material_refs"]
+        assert {r["version_ref"] for r in index if r["referenceable"]} == {"E1"}
+        if n == 4:
+            assert view["feedback"][0]["result"]["text"] == "link-up\n"
+            return [query()]
+        return [WAIT]
+
+    _, contexts, reads = await run_captures(store, monkeypatch, respond, {"A": {command: raw}},
+                                           root=SCOPING, allow_model_raw_output=True)
+    assert reads == [("A", command)] and turns[GDA] >= 5
+    actor = next(ctx["instance_handle"] for ctx in contexts if ctx["capability"] == GDA)
+    with SQLiteDomainStore(path).transaction(write=False) as tx:
+        assert tx.budget(CASE)[1].used[BudgetResource.MODEL_RAW_BYTES] == len(raw + "link-up\n")
+        assert delivery_receipt(tx, CASE, actor, "E1")
+        assert not any(delivery_receipt(tx, CASE, actor, pin) for pin in ("E2", "E3"))
+        deliveries = tx.actor_events(CASE, actor, kinds=("delivery",))
+        assert not any(e.get("dependencies") for _, e in deliveries)
+        hooks = runtime_hooks(roles=AgentRoleRegistry.from_package(), read_gateway=None,
+                              epochs=current_epochs(tx, CASE), allow_model_raw_output=True)
+        restored = hooks["project"](tx, CASE, actor, tx.history(CASE, actor), events=[])
+        assert {r["version_ref"] for r in restored["evidence_index"]} == expected
+        assert expected.intersection(restored["material_refs"]) == {"E1"}
+        [event] = [{"sequence": seq, "message": tx.message(CASE, row["message_id"])}
+                   for seq, row in tx.confirmed(CASE, actor) if "message_id" in row]
+        replay = hooks["project"](tx, CASE, actor, tx.history(CASE, actor), events=[event])
+        assert not replay["source_revision"]["dependencies"]
+        assert replay["material_refs"] == restored["material_refs"]
+        assert replay["source_revision"]["presentation"]["evidence_states"].count("RESIDENT") == 1

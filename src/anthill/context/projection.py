@@ -165,19 +165,11 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
     return context
 
 
-def _message_evidence(msg, topology, state, current, incoming):
-    """Use only the selected objects and one incoming Claim hop of an open assignment."""
+def _message_evidence(msg, state, current, incoming):
+    """Resolve the assigned hypothesis and one incoming Claim hop for REQUEST."""
     pins = set()
-    if msg.get("primitive") not in {"HANDOFF", "REQUEST"}:
+    if msg.get("primitive") != "REQUEST":
         return pins
-    for ref in msg.get("references", ()):
-        if msg["primitive"] == "HANDOFF" and ref in topology:
-            row = topology[ref]
-            supports = list(row.get("supports", ()))
-            for values in row.get("properties", {}).values():
-                if isinstance(values, list):
-                    supports.extend(value for value in values if isinstance(value, dict))
-            pins.update(p for s in supports for p in s.get("sources", ()) if p.startswith("E"))
     if (target := msg.get("hypothesis")) in current:
         for edge in incoming.get(target, ()):
             src = edge.source
@@ -385,8 +377,11 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                     targets.add(message["hypothesis"])
 
     # Focus limits topology details, not the sources of current graph relations.
-    focus = {pin for event in events if (msg := event.get("message"))
+    messages = [event["message"] for event in events if event.get("message")]
+    focus = {pin for msg in messages
              for pin in (*msg.get("targets", ()), *msg.get("references", ()))}
+    handoff_refs = {ref for msg in (*messages, *received) if msg["primitive"] == "HANDOFF"
+                    for ref in msg.get("references", ())}
     for message in received:
         if message["primitive"] == "REQUEST":
             if message["message_id"] in requests:
@@ -394,7 +389,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                 focus.update(message.get("references", ()))
         else:
             focus.update(message.get("references", ()))
-    handoff = any(event.get("message", {}).get("primitive") == "HANDOFF" for event in events)
+    handoff = any(msg["primitive"] == "HANDOFF" for msg in messages)
     assigned = {pin: row for pin in targets if (row := state.pinned_hypothesis(pin))}
     if verification:
         targets.update(p for p in focus if p.startswith(("hyp:", "claim:")))
@@ -422,8 +417,15 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             if statement := statement_at(tx, case_id, actor, pin):
                 source_refs.update(statement[2])
     for pin in selected:
-        for support in topology_pins[pin]["supports"]:
-            source_refs.update(ref for ref in support["sources"] if ref.startswith("E"))
+        row = topology_pins[pin]
+        supports = list(row["supports"])
+        # A current or replayed HANDOFF exposes property sources as locators only.
+        if pin in handoff_refs:
+            for values in row.get("properties", {}).values():
+                if isinstance(values, list):
+                    supports.extend(value for value in values if isinstance(value, dict))
+        for support in supports:
+            source_refs.update(ref for ref in support.get("sources", ()) if ref.startswith("E"))
 
     def can_view(pin):
         # Graph evidence contributes a verified locator, never a raw delivery receipt.
@@ -447,7 +449,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     incoming = incoming_relations(state) if role != SCOPING else {}
     dependencies = set()
     for event in events:
-        pins = _message_evidence(event.get("message", {}), topology_pins, state, available, incoming)
+        pins = _message_evidence(event.get("message", {}), state, available, incoming)
         if pins:
             by_message[event["sequence"]].update(pins)
             dependencies.update(pins)
