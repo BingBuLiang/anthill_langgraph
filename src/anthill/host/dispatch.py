@@ -188,6 +188,9 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
             tx, case_id, actor, instances, journal,
             authorize(tx, case_id, actor, "menu", "read_observation"),
         )
+        if rows is None:
+            return {"outcome": "REJECTED", "reason_code": "INVESTIGATION_PENDING",
+                    "guidance": gap}
     if review := _coverage_review(tx, case_id, actor, journal, rows):
         return review
     if gap:

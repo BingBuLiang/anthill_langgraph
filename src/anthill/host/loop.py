@@ -20,6 +20,7 @@ from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 from anthill.host.budget import BudgetResource, reserve, settle
+from anthill.host.coverage import restore_ledger_devices
 from anthill.host.dispatch import (
     REPEATED_READ,
     complete_external,
@@ -372,6 +373,7 @@ class PreparedTurn:
     initial: bool
     handoff: dict | None
     cost: Callable
+    authorize: Callable
 
 
 def _prepare_turn(
@@ -396,9 +398,11 @@ def _prepare_turn(
             terminate(tx, case_id, actor, "HANDOFF_ATTEMPTS_EXHAUSTED")
             return
         try:
+            if project:
+                restore_ledger_devices(tx, case_id, row["task_id"])
             context = load_context(tx, case_id, actor, roles, authorize, resolve, project)
         except (ContractViolation, PermissionDenied) as exc:
-            if str(exc) == "CONTEXT_CHECKPOINT_INVALID":
+            if str(exc) in {"CONTEXT_CHECKPOINT_INVALID", "LEDGER_SCOPE_UNVERIFIED"}:
                 tx.record(case_id, kind="context_blocked", actor=actor, reason_code=str(exc))
                 terminate(tx, case_id, actor, "CONTEXT_BLOCKED")
                 return
@@ -523,7 +527,8 @@ def _prepare_turn(
             **({"bindings": bindings} if bindings else {}),
         )
 
-    return PreparedTurn(actor, turn, definition, context, menu, limits, initial, handoff, cost)
+    return PreparedTurn(actor, turn, definition, context, menu, limits, initial, handoff,
+                        cost, authorize)
 
 
 async def _infer(prepared, attempt, invoke):
@@ -568,6 +573,7 @@ def _prepare_retry(store, case_id, prepared, first, project):
     second = Attempt(turn, 2, key)
     context = prepared.context
     with store.transaction() as tx, second.activate():
+        restore_ledger_devices(tx, case_id, tx.instances(case_id)[actor]["task_id"])
         if rejected:
             ledger = tx.budget(case_id)[1]
             context = {**context, "remaining_budget": {
@@ -658,6 +664,7 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
             tx.record(case_id, kind="model_failure", actor=actor, turn=turn, reason_code=error,
                       **({"finish_reason": "length"} if truncated else {}))
             tx.end_turn(case_id, turn)
+            retry_truncated = False
             if error in {"CANCELLED", "STORAGE_ERROR", "BUDGET_EXHAUSTED"}:
                 terminate(tx, case_id, owner, error)
             elif error == "LLM_CASE_DEADLINE" or time() >= limits["deadline"]:
@@ -672,6 +679,7 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
                         guidance="Retry one complete, concise handoff.",
                     )
                     tx.enqueue(case_id, actor, sequence)
+                    retry_truncated = truncated
             elif not handoff and truncated and error == "INVALID_MODEL_OUTPUT" and not correcting:
                 sequence = tx.record(
                     case_id, kind="retry", actor=actor, turn=turn, reason_code="OUTPUT_TRUNCATED",
@@ -683,10 +691,14 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
                     ),
                 )
                 tx.enqueue(case_id, actor, sequence)
+                retry_truncated = True
             elif error == "PROVIDER_ERROR" and retry and retry(tx, case_id, actor, error):
                 tx.record(case_id, kind="retry", actor=actor, turn=turn, reason_code=error)
             else:
                 terminate(tx, case_id, actor, error)
+            if retry_truncated:
+                # No action batch will run for this confirmed input.
+                retry_features(tx, case_id, prepared.authorize, turn=turn)
         else:
             record_reply(tx, case_id, actor, turn, message)
 

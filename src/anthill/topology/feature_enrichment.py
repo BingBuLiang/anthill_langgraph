@@ -8,12 +8,12 @@ from anthill.topology.pool import ValueRecord
 from anthill.topology.versions import topology_version
 
 
-def merge_features(tx, graph, device, detected=None, *, task_id=None):
+def merge_features(tx, graph, device, detected=None, *, task_id=None, sources=None):
     """Keep the previous pending snapshot until both storage and notification succeed."""
     from anthill.host.features import publish_features
 
     case_id = graph.case_id
-    pending = tx.pending_features(case_id, device)
+    pending, hits = tx.pending_feature_snapshot(case_id, device)
     # The later creator of a node need not belong to the task that read the window.
     candidates = pending.copy()
     for name, oid in (detected or {}).items():
@@ -49,8 +49,16 @@ def merge_features(tx, graph, device, detected=None, *, task_id=None):
             if not candidates:
                 # A no-hit window still checks for missing rows of previously known hints.
                 candidates = {r.value: [r.sources[0], task_id] for r in records if r.sources}
-    if candidates != pending:
-        tx.record(case_id, kind="pending_features", device=device, features=candidates)
+    changed = candidates != pending
+    for name, incoming in (sources or {}).items():
+        previous = hits.setdefault(name, [])
+        for hit in incoming:
+            if hit not in previous:
+                previous.append(hit)
+                changed = True
+    if changed:
+        tx.record(case_id, kind="pending_features", device=device, features=candidates,
+                  **({"sources": hits} if hits else {}))
     return graph
 
 
@@ -82,7 +90,8 @@ def _window(tx, case_id, actor, origin, retry):
 
 def confirmed_features(tx, case_id, actor, origins, *, retry=False):
     """Process a batch of fresh or explicitly pending origins independently."""
-    detected, failed = {}, set()
+    detected, failed, sources = {}, set(), {}
+    task_id = tx.instances(case_id)[actor]["task_id"]
     for origin in sorted(origins):
         try:
             window = _window(tx, case_id, actor, origin, retry)
@@ -95,15 +104,18 @@ def confirmed_features(tx, case_id, actor, origins, *, retry=False):
             features = detected.setdefault(device, {})
             for name in names:
                 features.setdefault(name, oid)
+                sources.setdefault(device, {}).setdefault(name, []).append(
+                    {"task_id": task_id, "actor": actor, "origin": list(origin)}
+                )
         except Exception:
             logging.exception("Could not detect configuration features for %s", origin)
             failed.add(origin)
     transition = None
     if detected:
         before = graph = tx.topology(case_id)
-        task_id = tx.instances(case_id)[actor]["task_id"]
         for device, features in detected.items():
-            graph = merge_features(tx, graph, device, features, task_id=task_id)
+            graph = merge_features(tx, graph, device, features, task_id=task_id,
+                                   sources=sources.get(device))
         if graph is not before:
             transition = [topology_version(g.model_dump(mode="json")) for g in (before, graph)]
     return transition, failed

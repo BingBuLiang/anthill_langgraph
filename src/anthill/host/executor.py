@@ -26,6 +26,7 @@ from anthill.evidence.tools import (
     search_evidence,
 )
 from anthill.host import policy
+from anthill.host.coverage import orphan_devices
 from anthill.host.inference import current_attempt
 from anthill.host.report_authority import admit_report
 from anthill.host.results import propose_result
@@ -184,4 +185,6 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
                 or time() >= limits["deadline"]
                 or not authorize(tx, case_id, actor, "invoke", rows[actor]["capability"])):
             raise PermissionDenied("MODEL_INPUT_INACTIVE")
+        if project and orphan_devices(tx, case_id, rows[actor]["task_id"]):
+            raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
         validate_projection(tx, case_id, actor, owner, context, resolve, authorize, project)

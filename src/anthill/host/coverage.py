@@ -1,4 +1,4 @@
-"""Complete-only checks within the Host's terminal action transaction."""
+"""Host checks for investigation scope, ledger integrity and complete closure."""
 
 from functools import partial
 
@@ -10,9 +10,13 @@ from anthill.case.ledger import (
     visible_features,
 )
 from anthill.case.records import current_epochs
+from anthill.contracts.errors import ContractViolation
+from anthill.evidence.anchors import window_ref
+from anthill.evidence.capture import is_configuration_source
 from anthill.evidence.sources import material
 from anthill.host.history import SCOPING
 from anthill.host.instances import ROOT_TASK
+from anthill.host.policy import authorized_stdout
 from anthill.host.tools import tool_arguments
 from anthill.topology.query import source_lookup
 
@@ -44,15 +48,56 @@ def outstanding_work(tx, case_id, actor, instances):
             return "Investigation is still in progress. Await and review its findings."
 
 
-def _scope(tx, case_id, actor, journal, graph, readable):
+def _pending_config(tx, case, actor, instances, journal, devices):
+    """Only the latest response batch can still be a peer's next tool feedback."""
+    readers = {
+        key for key, row in instances.items()
+        if key != actor and row["status"] == "RUNNING"
+        and (row["task_id"] == ROOT_TASK
+             or (row["task_id"] is None and row["capability"] == SCOPING))
+    }
+    delivered = set()
+    for event in reversed(journal):
+        if not readers:
+            break
+        reader = event.get("actor")
+        if reader not in readers:
+            continue
+        if event["kind"] == "response":
+            readers.remove(reader)
+        elif event["kind"] == "material_delivered":
+            delivered.update((reader, turn, ordinal, pin)
+                             for turn, ordinal, pin in event.get("origins", ())
+                             if pin in event.get("raw_spans", ()))
+        elif (event["kind"] == "action" and event["outcome"] == "EXECUTED"
+              and event["name"] in {"read_cli", "read_observation"}):
+            result = event["result"]
+            if (not result.get("text") or result.get("raw_delivery", "ATTACHED") != "ATTACHED"
+                    or result.get("status") in {"FAILED", "ALREADY_VISIBLE"}):
+                continue
+            oid = result["observation_id"]
+            pin = window_ref(oid, result["start_byte"], result["end_byte"])
+            if (result.get("material_ref") != pin
+                    or (reader, event["turn"], event["ordinal"], pin) in delivered):
+                continue
+            source = tx.observation(case.case_id, oid)
+            if (authorized_stdout(case, source) and source.device.upper() in devices
+                    and is_configuration_source(source)):
+                return f"Await delivery of configuration feedback on {source.device}."
+
+
+def _scope(tx, case_id, actor, journal, graph, readable, *, before_input=False):
     pins = tx.tasks(case_id)[ROOT_TASK]
     if not any(e["kind"] == "started" and e["actor"] == actor for e in journal):
         # An early INFORM can create an empty task before the actual transfer.
+        transfers = tx.confirmed(case_id, actor)
+        if before_input:
+            transfers.extend(tx.pending(case_id, actor))
         if not any(
             event["kind"] == "sent"
             and (msg := tx.message(case_id, event["message_id"]))["primitive"] == "HANDOFF"
             and tuple(msg["references"]) == pins
-            for _, event in tx.confirmed(case_id, actor)
+            for _, event in transfers
         ):
             raise ValueError("UNVERIFIED_HANDOFF")
     accepted = set(pins)
@@ -80,7 +125,34 @@ def _scope(tx, case_id, actor, journal, graph, readable):
     return devices
 
 
-def _sync_gap(tx, case_id, instances, devices):
+def orphan_devices(tx, case_id, task):
+    if task is None:
+        return set()
+    rows = tx.ledger_entries(case_id, task)
+    return {r["device"] for r in rows} - {r["device"] for r in rows if r["feature"] is None}
+
+
+def restore_ledger_devices(tx, case_id, task):
+    """Repair only verified parents, before either GDA or HVA projects the task."""
+    missing = orphan_devices(tx, case_id, task)
+    if not missing:
+        return
+    owner, _ = tx.execution(case_id)
+    if task == ROOT_TASK and tx.instances(case_id)[owner]["task_id"] == task:
+        try:
+            devices = _scope(tx, case_id, owner, tx.diagnosis_events(case_id),
+                             tx.topology(case_id), tx.get(case_id).task.readable_devices,
+                             before_input=True)
+        except (KeyError, IndexError, ValueError) as exc:
+            raise ContractViolation("LEDGER_SCOPE_UNVERIFIED") from exc
+        if missing <= devices:
+            tx.ensure_ledger_devices(case_id, task, missing)
+            return
+    raise ContractViolation("LEDGER_SCOPE_UNVERIFIED")
+
+
+def _sync_gap(tx, case, instances, devices, graph, visible, synchronized):
+    case_id = case.case_id
     windows, staged = tx.feature_backlog(case_id)
     for reader, origins in windows.items():
         if instances[reader]["task_id"] not in (None, ROOT_TASK):
@@ -91,10 +163,26 @@ def _sync_gap(tx, case_id, instances, devices):
                 return "A pending configuration window cannot be verified."
             if source.device.upper() in devices:
                 return f"Configuration feature detection is incomplete on {source.device}."
+    if visible is None:
+        return
     for device in sorted(staged & devices):
-        staged_features = tx.pending_features(case_id, device)
-        if any(task in (None, ROOT_TASK) for _, task in staged_features.values()):
-            return f"Detected features on {device} have not been synchronized."
+        node = next((n for n in graph.nodes.values() if n.id.upper() == device
+                     and not n.retracted and n.type.lower() != "interface"), None)
+        if node and node.id not in visible.nodes:
+            continue
+        pending, sources = tx.pending_feature_snapshot(case_id, device)
+        for name, (oid, task) in pending.items():
+            source = tx.observation(case_id, oid)
+            if (not authorized_stdout(case, source) or not is_configuration_source(source)
+                    or source.device.upper() != device):
+                continue
+            # Discovery and enrollment are independent. An existing fact already
+            # synchronized here can still be awaiting another task's supplement.
+            own = task in (None, ROOT_TASK) or any(
+                hit["task_id"] in (None, ROOT_TASK) for hit in sources.get(name, ())
+            )
+            if own or (device, name) not in synchronized:
+                return f"Detected features on {device} have not been synchronized."
 
 
 def complete_coverage(tx, case_id, actor, instances, journal, allow_text):
@@ -103,17 +191,23 @@ def complete_coverage(tx, case_id, actor, instances, journal, allow_text):
     graph = tx.topology(case_id)
     try:
         devices = _scope(tx, case_id, actor, journal, graph, case.task.readable_devices)
-        gap = _sync_gap(tx, case_id, instances, devices)
+        if allow_text and (work := _pending_config(tx, case, actor, instances, journal, devices)):
+            return None, work
+        epochs = current_epochs(tx, case_id)
+        _, select = source_lookup(tx, case, epochs, allow_text)
+        visible = select(graph)
+        rows = tx.ledger_entries(case_id, ROOT_TASK)
+        actual = {(row["device"], row["feature"]) for row in rows}
+        expected = set(visible_features(devices, visible))
+        gap = _sync_gap(tx, case, instances, devices, graph,
+                        visible if allow_text else None, expected & actual)
     except (KeyError, IndexError, ValueError):
         return [], "The investigation scope or a pending configuration window cannot be verified."
 
-    epochs = current_epochs(tx, case_id)
-    _, select = source_lookup(tx, case, epochs, allow_text)
-    visible = select(graph)
-    rows = tx.ledger_entries(case_id, ROOT_TASK)
-    actual = {(row["device"], row["feature"]) for row in rows}
+    if any(d not in devices and (d, None) not in actual for d, _ in actual):
+        return rows, "An orphaned ledger entry is outside the verified investigation scope."
     missing_devices = {d for d in devices if (d, None) not in actual}
-    missing_features = set(visible_features(devices, visible)) - actual
+    missing_features = expected - actual
     if missing_devices or missing_features:
         tx.ensure_ledger_devices(case_id, ROOT_TASK, missing_devices)
         tx.ensure_ledger_features(case_id, ROOT_TASK, missing_features)

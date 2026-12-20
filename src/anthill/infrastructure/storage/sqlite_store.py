@@ -790,13 +790,20 @@ class DomainTransaction:
 
     def pending_features(self, case_id: str, device: str) -> dict[str, list[str | None]]:
         """Latest Case-local feature -> [observation, task] snapshot, including a clear."""
+        return self.pending_feature_snapshot(case_id, device)[0]
+
+    def pending_feature_snapshot(self, case_id: str, device: str):
+        """Keep legacy first sources and optional exact hits from the same event."""
         row = self._db.execute(
             """SELECT payload FROM diagnosis_events WHERE case_id=?
                AND json_extract(payload,'$.kind')='pending_features'
                AND json_extract(payload,'$.device')=? ORDER BY sequence DESC LIMIT 1""",
             (case_id, device),
         ).fetchone()
-        return loads(row["payload"])["features"] if row else {}
+        if not row:
+            return {}, {}
+        event = loads(row["payload"])
+        return event["features"], event.get("sources", {})
 
     def topology(self, case_id: str) -> TopologyPool:
         self._one("SELECT case_id FROM cases WHERE case_id = ?", case_id)
