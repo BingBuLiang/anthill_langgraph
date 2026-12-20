@@ -14,7 +14,7 @@ from anthill.context.feedback import (
 )
 from anthill.context.history import message_view, project_message, record_coverage, segment
 from anthill.context.ledger import compact_ledger, investigation_view
-from anthill.context.observation import evidence_metadata, observation_index
+from anthill.context.observation import evidence_metadata, observation_index, visible_observations
 from anthill.context.topology import focused_devices
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.anchors import capture_for, verify_slice
@@ -49,7 +49,8 @@ def model_input(context):
     """Expose IDs from the authorized selection. Leave its receipt order and pins with Host."""
     events = [{**item, "message": message_view(item["message"])} if "message" in item else item
               for item in context["events"]]
-    visible = {**context, "events": events, "projection": _model_projection(context["projection"])}
+    projection = _model_projection(context["projection"], context.get("capability"))
+    visible = {**context, "events": events, "projection": projection}
     if (context.get("capability") == GENERAL and context.get("owner")
             and context["owner"] == context.get("instance_handle")):
         if guidance := diagnostic_read_guidance(visible):
@@ -57,9 +58,14 @@ def model_input(context):
     return public_refs(visible, context["projection"].get("_cognition_ids"))
 
 
-def _model_projection(original):
+def _model_projection(original, capability):
     projection = original.copy()
     projection.pop("_cognition_ids", None)
+    if capability == GENERAL and original.get("observation_summary"):
+        manifest = original["source_revision"]["presentation"]
+        projection["observation_summary"] = visible_observations(
+            original["observation_summary"], manifest["resident"],
+        )
     if original.get("evidence_index"):
         manifest = original["source_revision"]["presentation"]
         states = manifest["evidence_states"]
@@ -590,7 +596,9 @@ def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, 
         if public_refs(message_view(expected), aliases) != message:
             raise PermissionDenied("MODEL_INPUT_REPORT_CHANGED" if expected.get("verdict")
                                    else "MODEL_INPUT_REFERENCE_CHANGED")
-    if project and public_refs(_model_projection(current), aliases) != projection:
+    if project and public_refs(
+        _model_projection(current, context["capability"]), aliases
+    ) != projection:
         raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
     for pin in current.get("material_refs", ()):
         if pin.startswith("E"):

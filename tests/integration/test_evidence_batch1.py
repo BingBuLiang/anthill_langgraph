@@ -71,6 +71,11 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
                 assert item["version"]["observed_at"]
             if actor == GDA:
                 expected = {"E1"}
+                [summary] = view["observation_summary"]
+                if pressure:
+                    assert "visible_ranges" not in summary
+                else:
+                    assert summary["visible_ranges"] == [[0, len(lines[0] + "\r\n")]]
                 derived = next(row for row in view["evidence_index"] if row["version_ref"] == "E3")
                 assert derived["consumption"] == "INDEX_ONLY" and not derived["referenceable"]
                 assert "E3" not in view["material_refs"]

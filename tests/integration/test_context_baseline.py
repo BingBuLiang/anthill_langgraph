@@ -105,6 +105,9 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
             return [read("ip addr", "OTHER")]
         if n == 4:
             assert "sample-EXAMPLE" not in wire and wire.count("sample-OTHER") == 1
+            rows = {r["device"]: r for r in view["observation_summary"]}
+            assert "visible_ranges" not in rows["EXAMPLE"]
+            assert rows["OTHER"]["visible_ranges"] == [[0, len("sample-OTHER\n")]]
             past = json.loads(wires[-1]["messages"][2]["content"])["result"]
             return [("read_observation", past["restore"])]
         if n == 5:
@@ -112,6 +115,9 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
             assert result["text"] == "sample-EXAMPLE\n" and result["reused"]
             assert not {"request", "physical_reads", "raw_delivery"} & result.keys()
             assert wire.count("sample-EXAMPLE") == 1 and "sample-OTHER" not in wire
+            rows = {r["device"]: r for r in view["observation_summary"]}
+            assert rows["EXAMPLE"]["visible_ranges"] == [[0, len("sample-EXAMPLE\n")]]
+            assert "visible_ranges" not in rows["OTHER"]
             return [RECORD_SAMPLE]
         if n == 6:
             return [("record_evidence", {"observation_id": "O2", "line_ranges": [[1, 1]]})]
@@ -166,6 +172,9 @@ async def test_message_focus_survives_followup_with_scoped_receipts(tmp_path, mo
         assert locator["version_ref"] == "E1" and locator["observation_id"] == "O1"
         assert "E1" not in view["material_refs"]
         assert locator["consumption"] == "INDEX_ONLY" and not locator["referenceable"]
+        if role == GDA:
+            [summary] = view["observation_summary"]
+            assert "visible_ranges" not in summary
         if role == HVA:
             assert view["cognition"]["nodes"][0]["communication_id"] == "H1"
             if n == 1:

@@ -11,6 +11,8 @@ from test_runtime_evaluation import CASE, GDA, WAIT
 
 from anthill.context.capacity import Measurement
 from anthill.context.checkpoint import checkpoint, prepare
+from anthill.context.observation import visible_observations
+from anthill.context.projection import model_input
 from anthill.host.budget import BudgetResource as Budget
 from anthill.host.exceptions import ModelCallFailed
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -32,6 +34,46 @@ def fit(store, actor, context, project, limit, **options):
 
     with store.transaction() as tx:
         return prepare(tx, "case:access", actor, context, project, cost, **options)
+
+
+def test_observation_ranges_do_not_mix_streams():
+    rows = [{"observation_id": "O1"}, {"observation_id": "O2", "source_in": "O1"}]
+    resident = [
+        ["O1", "stdout", 0, 4, "window:O1:0:4"],
+        ["O1", "stderr", 4, 9, "E2"],
+        ["O2", "stderr", 0, 4, "E3"],
+    ]
+    assert visible_observations(rows, resident) == [
+        {"observation_id": "O1", "visible_ranges": [[0, 4]]}, rows[1],
+    ]
+
+
+async def test_visible_ranges_follow_live_stdout_per_observation(tmp_path):
+    store = SQLiteDomainStore(tmp_path / "ranges.db")
+    record, call, context, *_ = archive_case(store)
+    raw = b"first\nsecond\nthird\n"
+    case = record(data=raw, stderr=raw).case_id
+    record("O2", data=raw)
+
+    def ranges():
+        original = context()
+        rows = model_input(original)["projection"]["observation_summary"]
+        assert all("visible_ranges" not in r for r in original["projection"]["observation_summary"])
+        return {r["observation_id"]: r.get("visible_ranges") for r in rows}
+
+    assert ranges() == {"O1": None, "O2": None}
+    await call(byte_range=[13, len(raw)])
+    await call(byte_range=[2, 7])
+    await call(byte_range=[5, 9])
+    await call(observation="O2", byte_range=[0, 2])
+    assert ranges() == {"O1": [[2, 9], [13, len(raw)]], "O2": [[0, 2]]}
+    await call("record_evidence", observation_id="O1", line_ranges=[[1, 2]])
+    current = context()
+    assert current["projection"]["evidence_bodies"][0]["byte_range"] == [0, 13]
+    assert ranges() == {"O1": [[0, len(raw)]], "O2": [[0, 2]]}
+    with store.transaction() as tx:
+        tx.record(case, kind="runtime_epochs", config_epoch="new", state_epoch="state")
+    assert ranges() == {"O1": None, "O2": None}
 
 
 async def test_retry_reserves_only_its_own_delivery(tmp_path, monkeypatch):
@@ -62,6 +104,8 @@ async def test_retry_reserves_only_its_own_delivery(tmp_path, monkeypatch):
     assert len(gda) >= 2, result.termination
     assert gda[0]["evidence_bodies"][0]["text"] == raw
     assert gda[1]["evidence_bodies"][0]["text"] == raw[:1000]
+    assert gda[0]["observation_summary"][0]["visible_ranges"] == [[0, len(raw)]]
+    assert gda[1]["observation_summary"][0]["visible_ranges"] == [[0, 1000]]
     with store.transaction(write=False) as tx:
         requests = [
             e["payload"]
@@ -198,6 +242,9 @@ async def test_fold_keeps_resident_original_and_later_evicts_only_body(tmp_path)
     view = folded["projection"]
     assert view["history_index"][0]["actions"][0]["name"] == "read_observation"
     assert view["resident_material"][0]["text"] == "original " * 500
+    assert model_input(folded)["projection"]["observation_summary"][0]["visible_ranges"] == [
+        [0, 4500]
+    ]
     assert json.dumps(view).count("original " * 500) == 1
     assert view["material_refs"] == initial["projection"]["material_refs"]
     await call("query_topology", presented=folded)
@@ -205,6 +252,7 @@ async def test_fold_keeps_resident_original_and_later_evicts_only_body(tmp_path)
         assert "window:O1:0:4500" in material_delivered(tx, row.case_id, actor)
     smaller = fit(store, actor, context(), hooks["project"], len(json.dumps(context())) - 3000)
     assert "original " not in str(smaller)
+    assert "visible_ranges" not in model_input(smaller)["projection"]["observation_summary"][0]
     assert smaller["projection"]["history_index"][0]["actions"][0]["result"]["restore"][
         "byte_range"
     ] == [0, 4500]

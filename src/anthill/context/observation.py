@@ -2,6 +2,7 @@
 
 
 from anthill.case.records import current_epochs
+from anthill.evidence.coverage import range_gaps
 from anthill.evidence.sources import verified_restore
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, ObservationRecord
 from anthill.evidence.pool import EvidenceSpan
@@ -45,6 +46,31 @@ def observation_index(observations, *, actor: str, verification: bool) -> list[d
         }
         for row in observations if not verification or row.initiator == actor
     ]
+
+
+def visible_observations(summary, resident):
+    """Current stdout bytes [start, end). Omission means no confirmed visible range."""
+    # The presentation already separates historical versions from live, immutable captures.
+    spans = {}
+    for oid, stream, start, end, pin in resident:
+        if stream == "stdout" and start < end:
+            spans.setdefault(oid, []).append((start, end, pin))
+
+    rows = []
+    for row in summary:
+        windows = spans.get(row["observation_id"])
+        if not windows:
+            rows.append(row)
+            continue
+        start = min(a for a, _, _ in windows)
+        end = max(b for _, b, _ in windows)
+        ranges = []
+        for left, right in range_gaps((start, end), windows):
+            ranges.append([start, left])
+            start = right
+        ranges.append([start, end])
+        rows.append({**row, "visible_ranges": ranges})
+    return rows
 
 
 def deliver_stdout(
