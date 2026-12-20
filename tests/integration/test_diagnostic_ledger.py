@@ -75,10 +75,12 @@ async def test_handoff_batch_and_replay(tmp_path, monkeypatch, refs):
             return {1: [topology()], 2: [query()], 3: [handoff(*refs)]}[n]
         if n == 1:
             assert rows(store) == initial
-            return [batch, batch]
+            return [batch, batch, read(COMMAND, "B")]
         if n == 2:
             assert len(rows(store)) == 6
-            return [update(item(status="INVESTIGATED", note="done"))]
+            return [RECORD_SAMPLE]
+        if n == 3:
+            return [update(item(status="INVESTIGATED", note="B interface down", refs=["E1"]))]
         return [WAIT]
 
     await scenario(store, monkeypatch, respond, submitted=bodies)
@@ -92,7 +94,7 @@ async def test_handoff_batch_and_replay(tmp_path, monkeypatch, refs):
         assert loop.dispatch(tx, CASE, event["turn"], event["ordinal"],
                              roles=None, authorize=None, resolve=None) == event
     assert rows(store) == [
-        initial[0], item(status="INVESTIGATED", note="done", refs=[]),
+        initial[0], item(status="INVESTIGATED", note="B interface down", refs=["E1"]),
         *(item("B", f, refs=[], note="") for f in ("NAT", "PBR", "Routing")), initial[2],
     ]
     with sqlite3.connect(store.path) as db:
@@ -111,7 +113,7 @@ async def test_handoff_batch_and_replay(tmp_path, monkeypatch, refs):
 async def test_atomic_rejections_and_reopening(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "edits.db")
     turns = Counter()
-    first = item("D", "NAT", "INVESTIGATED")
+    first = item("D", "NAT", "IRRELEVANT", note="Outside task scope")
     invalid = [
         (update(first, item("d", " NAT ")), "items[1].feature"),
         (update(first, item("X")), "items[1].device"),
@@ -135,12 +137,13 @@ async def test_atomic_rejections_and_reopening(tmp_path, monkeypatch):
             return [call for call, _ in invalid[(n-1)*5:n*5]]
         if n == 3:
             assert rows(store) == [item(refs=[], note="")]
-            return [update(first, item("D", status="IRRELEVANT")),
-                    update(item("E", status="UNRESOLVED"), item("E", "Routing")),
-                    update(item("A", "Routing", "INVESTIGATED"))]
+            return [update(first, item("D", status="IRRELEVANT", note="Outside task scope")),
+                    update(item("E", status="UNRESOLVED", note="Unknown return path"),
+                           item("E", "Routing")),
+                    update(item("A", "Routing", "IRRELEVANT", note="Outside task scope"))]
         if n == 4:
             assert [r["status"] for r in rows(store)] == [
-                "PENDING", "INVESTIGATED", "PENDING", "IRRELEVANT", "INVESTIGATED",
+                "PENDING", "IRRELEVANT", "PENDING", "IRRELEVANT", "IRRELEVANT",
                 "UNRESOLVED", "PENDING",
             ]
             return [update(item("D", "NAT"), item("D", "地址转换"), item("D", "nat"))]
@@ -226,8 +229,9 @@ async def test_wire_authority_and_knowledge(tmp_path, monkeypatch):
             }
             return [update(item(refs=[pins["h"]])), update(item(note=""))]
         if n == 8:
-            assert feedback[0]["outcome"] == "REJECTED"
-            assert rows(store) == [item(refs=[pins["h"]], note="")]
+            assert [event["outcome"] for event in feedback] == ["REJECTED", "REJECTED"]
+            assert "refs: []" in feedback[1]["detail"][0]["message"]
+            assert rows(store) == [item(refs=[pins["h"]], note="revised")]
             return [update(item(refs=[], note="kept")), update(item(refs=[]))]
         return [WAIT]
 
@@ -276,7 +280,7 @@ async def test_transaction_fault_and_committed_prefix(tmp_path, monkeypatch):
             return {1: [topology()], 2: [query()], 3: [handoff("B")]}[n]
         if n == 1:
             return [update(item(status="UNRESOLVED", note="open")),
-                    update(item(status="INVESTIGATED"), item("D", "NAT"))]
+                    update(item(status="INVESTIGATING"), item("D", "NAT"))]
         assert ctx["projection"]["diagnostic_ledger"] == {
             "B": {"status": "UNRESOLVED", "note": "open"},
         }

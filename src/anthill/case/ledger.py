@@ -1,13 +1,15 @@
-"""Task investigation coverage. Only explicit GDA updates change existing entries."""
+"""Host seeds coverage. GDA judges relevance, supplements scope and revises progress."""
 
+from functools import cache
 from typing import Literal
 
 from pydantic import Field
 
+from anthill.case.provenance import response_sources
 from anthill.case.records import current_epochs
 from anthill.contracts.base import StrictModel
-from anthill.contracts.errors import PermissionDenied
-from anthill.contracts.references import ReferenceIssue
+from anthill.contracts.errors import DomainError, PermissionDenied
+from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.host.history import material_delivered
 from anthill.host.policy import owns_diagnostic_task
 from anthill.reasoning.graph import load_task_graph
@@ -16,35 +18,36 @@ from anthill.topology.query import source_lookup
 from anthill.topology.versions import topology_id, topology_version
 
 LedgerStatus = Literal["PENDING", "INVESTIGATING", "INVESTIGATED", "UNRESOLVED", "IRRELEVANT"]
+_JUDGMENTS = {"INVESTIGATED", "IRRELEVANT", "UNRESOLVED"}
 
 
 class LedgerEntry(StrictModel):
     device: str = Field(description="Authorized topology device ID.")
     feature: str | None = Field(
-        description=(
-            "A task-relevant network function, policy, or "
-            "configuration object to investigate. "
-            "Include its scope when useful, such as VRRP on "
-            "VLAN110 or IPv4 routing for 10.1.110.0/24. "
-            "Use null for device-level investigation progress."
-        )
+        description="Null for device progress. Reuse the exact feature name or add a distinct "
+        "expected function or investigation object.",
     )
-    status: LedgerStatus = Field(description="Current investigation coverage.")
+    status: LedgerStatus = Field(
+        description="Only INVESTIGATED and IRRELEVANT close a row. UNRESOLVED means a gap "
+        "may change the diagnosis.",
+    )
     refs: list[str] = Field(
         default_factory=list,
-        description="Replace with delivered Evidence IDs or exact current Claim/Hypothesis "
-        "version_refs. Omit to retain, use [] to clear.",
+        description="Delivered Evidence IDs or exact current Claim/Hypothesis version_refs. "
+        "Omit to retain. Replace stale refs or clear with [] to reopen.",
     )
-    note: str = Field("", description="Replace the note. Omit to retain, use '' to clear.")
+    note: str = Field(
+        "", description="On entering INVESTIGATED, IRRELEVANT or UNRESOLVED, give findings "
+        "and scope, exclusion grounds or the gap and impact. Omit to retain. Clear with '' "
+        "only in PENDING or INVESTIGATING.",
+    )
 
 
 class UpdateLedger(StrictModel):
-    """
-    Record or update the investigation progress of task-relevant devices and network features.
-    Register relevant investigation objects as they are identified and update their status as the investigation progresses. 
-    Registering a feature for a device automatically creates a PENDING device-level entry if one does not already exist.
-    Device-level and feature-level progress are maintained independently. Updating a feature does not update the overall investigation status of the device.
-    Reuse existing feature names. Record investigation findings and conclusions in note rather than in the feature name.
+    """Host adds PENDING rows for registered devices and their detected features.
+    INVESTIGATED and factual exclusions need Evidence or a grounded Claim. Hypotheses
+    only link investigations. Only explicit task scope permits IRRELEVANT without refs.
+    Cite available evidence for UNRESOLVED.
     """
 
     items: list[LedgerEntry] = Field(
@@ -102,12 +105,83 @@ def ensure_visible_features(tx, case_id, task_id, devices, pool):
     ))
 
 
+def _reference_checker(tx, case_id, actor, pool, material):
+    """Share delivery, graph and source verification within this transaction only."""
+    delivered = material_delivered(tx, case_id, actor)
+    graph = load_task_graph(tx, case_id, actor)
+    assert graph is not None
+
+    def bind_version(ref, field, current, kind):
+        if ref != f"{canonical_ref(ref)}@{current}":
+            raise ReferenceIssue(kind, "STALE", field, ref)
+
+    basis = pool.citation_basis() if graph.claims else {}
+
+    bind, _ = response_sources(
+        tx, case_id, actor, current_epochs(tx, case_id), graph, bind_version,
+        topology_version=lambda ref: topology_version(basis[ref]) if ref in basis else None,
+    )
+
+    @cache
+    def check(ref):
+        if ref not in delivered:
+            return None
+        if ref.startswith("E"):
+            return "evidence" if material(tx, case_id, ref) == ref else None
+        key = canonical_ref(ref)
+        if hyp := graph.hypothesis(key):
+            return "hypothesis" if ref == f"{key}@{hyp.version}" else None
+        if key in graph.claims:
+            try:
+                bind(ref, "refs")
+            except DomainError:
+                return None
+            return "claim"
+        return None
+
+    return check
+
+
+def _validate_entries(tx, case_id, actor, entries, pool, material):
+    check = None
+    for i, item in enumerate(entries):
+        if item.status in _JUDGMENTS and not item.note.strip():
+            raise ReferenceIssue(
+                "LEDGER", "NOTE_REQUIRED", f"items[{i}].note", "",
+                guidance=f"Provide a nonblank note explaining the {item.status} judgment.",
+            )
+        factual = False
+        for j, ref in enumerate(item.refs):
+            if check is None:
+                check = _reference_checker(tx, case_id, actor, pool, material)
+            kind = check(ref)
+            if kind is None:
+                raise ReferenceIssue(
+                    "REFERENCE", "NOT_CURRENT_OR_DELIVERED", f"items[{i}].refs[{j}]", ref,
+                    guidance="Replace invalid or inherited refs with delivered current Evidence, "
+                    "grounded Claim or Hypothesis version_refs. To reopen, send refs: [].",
+                )
+            if kind in {"evidence", "claim"}:
+                factual = True
+        if not factual and (item.status == "INVESTIGATED"
+                            or (item.status == "IRRELEVANT" and item.refs)):
+            raise ReferenceIssue(
+                "LEDGER", "BASIS_REQUIRED", f"items[{i}].refs", "",
+                guidance="Cite current Evidence or a grounded Claim. A Hypothesis alone cannot "
+                "close an investigation." + (
+                    " For exclusion solely by task scope, explain and use refs: []."
+                    if item.status == "IRRELEVANT" else ""
+                ),
+            )
+
+
 def update_ledger(tx, case_id, actor, request, *, snapshot, material):
     if not owns_diagnostic_task(tx, case_id, actor):
         raise PermissionDenied("POLICY_DENIED")
     task_id = tx.instances(case_id)[actor]["task_id"]
     case, pool, _ = snapshot(tx, case_id)
     allowed = {_device(node, case.task.readable_devices) for node in pool.nodes.values()}
+    previous = {(row["device"], row["feature"]): row for row in tx.ledger_entries(case_id, task_id)}
     entries = {}
     for i, item in enumerate(request.items):
         device = item.device.strip().upper()
@@ -121,27 +195,20 @@ def update_ledger(tx, case_id, actor, request, *, snapshot, material):
         if (device, feature) in entries:
             raise ReferenceIssue("LEDGER", "DUPLICATE", f"items[{i}].feature", "",
                                  guidance="Submit each device and feature pair only once.")
-        entries[device, feature] = item.model_copy(update={"device": device, "feature": feature})
+        old = previous.get((device, feature), {})
+        if (item.status in _JUDGMENTS
+                and item.status != old.get("status")
+                and ("note" not in item.model_fields_set or not item.note.strip())):
+            raise ReferenceIssue(
+                "LEDGER", "NOTE_REQUIRED", f"items[{i}].note", "",
+                guidance=f"Supply this assessment's note when entering {item.status}.",
+            )
+        entries[device, feature] = item.model_copy(update={
+            "device": device, "feature": feature,
+            **{k: old[k] for k in ("note", "refs") if k in old and k not in item.model_fields_set},
+        })
 
-    if any(item.refs for item in request.items):
-        delivered = material_delivered(tx, case_id, actor)
-        graph = load_task_graph(tx, case_id, actor)
-        assert graph is not None  # The executing GDA is bound to a diagnostic task.
-        for i, item in enumerate(request.items):
-            for j, ref in enumerate(item.refs):
-                key = ref.rpartition("@")[0]
-                subject = graph.hypothesis(key) or graph.claims.get(key)
-                if ref in delivered and (
-                    (ref.startswith("E") and material(tx, case_id, ref) == ref)
-                    or (subject and ref == f"{key}@{subject.version}")
-                ):
-                    continue
-                raise ReferenceIssue(
-                    "REFERENCE", "NOT_CURRENT_OR_DELIVERED", f"items[{i}].refs[{j}]", ref,
-                    guidance="Use a delivered current Evidence ID or exact current Claim or "
-                    "Hypothesis version_ref. No items were updated.",
-                )
-
+    _validate_entries(tx, case_id, actor, entries.values(), pool, material)
     before = tx.changes
     missing = {device for device, _ in entries if (device, None) not in entries}
     tx.ensure_ledger_devices(case_id, task_id, missing)

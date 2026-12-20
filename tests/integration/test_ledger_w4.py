@@ -71,11 +71,12 @@ async def test_restart_review(tmp_path, monkeypatch, stage):
 
     monkeypatch.setattr(runtime, "run_case", restart)
     respond = script(
-        [update(item(status="INVESTIGATED"), item("B", "NAT")), ABSTAIN],
+        [update(item(status="IRRELEVANT", note="Outside scope"), item("B", "NAT")), ABSTAIN],
         [close("R999")],
-        [FINISH, update(item("B", "NAT", "INVESTIGATED")), FINISH, WAIT],
+        [FINISH, update(item("B", "NAT", "IRRELEVANT", note="Outside scope")), FINISH, WAIT],
         [
-            update(item("B", "NAT", note="reopened"), item("B", "VPN", "UNRESOLVED")),
+            update(item("B", "NAT", note="reopened"),
+                   item("B", "VPN", "UNRESOLVED", note="Tunnel unknown")),
             ("save_diagnosis", dict(ABSTAIN[1], reason="Still missing return path.")),
         ],
         [close("R2")],
@@ -151,7 +152,10 @@ async def test_review_capacity(tmp_path, monkeypatch, limit):
 
     monkeypatch.setattr(httpx.MockTransport, "handle_async_request", capture)
     features = [item("B", f"Candidate {i:03}") for i in range(60)]
-    respond = script([update(item(status="INVESTIGATED"), *features), ABSTAIN], [FINISH], [FINISH])
+    respond = script(
+        [update(item(status="IRRELEVANT", note="Outside scope"), *features), ABSTAIN],
+        [FINISH], [FINISH],
+    )
     _, wires, _ = await scenario(
         store, monkeypatch, respond, provider_options={"max_input_bytes": limit}
     )
@@ -189,9 +193,9 @@ async def test_only_root_open_items_trigger(tmp_path, monkeypatch):
     root = script(
         [
             update(
-                item(status="INVESTIGATED"),
-                item("B", "NAT", "UNRESOLVED"),
-                item("B", "PBR", "IRRELEVANT"),
+                item(status="IRRELEVANT", note="Outside scope"),
+                item("B", "NAT", "UNRESOLVED", note="Mapping unknown"),
+                item("B", "PBR", "IRRELEVANT", note="Outside scope"),
             ),
             ABSTAIN,
         ],

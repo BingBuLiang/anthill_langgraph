@@ -266,7 +266,8 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                 update(
                     item("B", "PBR", "INVESTIGATING", refs=[refs["h2"], refs["c2"]]),
                     item(
-                        "B", "Security Policy", "INVESTIGATED", refs=[refs["h1"]], note="owner-only"
+                        "B", "Security Policy", "INVESTIGATING",
+                        refs=[refs["h1"]], note="owner-only"
                     ),
                 ),
                 save(refs["h2"]),
@@ -680,7 +681,8 @@ async def test_shared_nat_candidates_keep_independent_claims(tmp_path, monkeypat
             findings[report["request_id"]] = pin
             if n == 5:
                 return [request(targets[1], "E1"), WAIT]
-            return [update(item("B", "NAT", "UNRESOLVED", refs=[*targets, *findings.values()]))]
+            return [update(item("B", "NAT", "UNRESOLVED", refs=[*targets, *findings.values()],
+                                note="Return translation remains unknown."))]
         return [WAIT]
 
     _, _, reads = await run_captures(
@@ -694,7 +696,8 @@ async def test_shared_nat_candidates_keep_independent_claims(tmp_path, monkeypat
     assert reads == [("B", COMMAND)]
     assert len(set(targets)) == len(set(findings.values())) == 2
     assert rows(store)[1] == item(
-        "B", "NAT", "UNRESOLVED", refs=[*targets, *findings.values()], note=""
+        "B", "NAT", "UNRESOLVED", refs=[*targets, *findings.values()],
+        note="Return translation remains unknown."
     )
     with store.transaction(write=False) as tx:
         graph = load_task_graph(tx, CASE, tx.execution(CASE)[0])

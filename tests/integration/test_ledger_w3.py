@@ -26,7 +26,7 @@ async def test_long_ledger_wire_budget(tmp_path, monkeypatch, limit):
 
     monkeypatch.setattr(httpx.MockTransport, "handle_async_request", capture)
     closed = [
-        item("B", f"Completed feature {i:02}", "INVESTIGATED", note="detail " * 8)
+        item("B", f"Completed feature {i:02}", "IRRELEVANT", note="detail " * 8)
         for i in range(40)
     ]
 
@@ -39,9 +39,9 @@ async def test_long_ledger_wire_budget(tmp_path, monkeypatch, limit):
             return [
                 update(
                     *closed,
-                    item(status="INVESTIGATED"),
+                    item(status="IRRELEVANT", note="Outside scope"),
                     item("B", "NAT"),
-                    item("B", "Routing", "UNRESOLVED"),
+                    item("B", "Routing", "UNRESOLVED", note="Return path unknown"),
                     item("B", "VPN", "INVESTIGATING"),
                 )
             ]
@@ -59,11 +59,11 @@ async def test_long_ledger_wire_budget(tmp_path, monkeypatch, limit):
         return
     assert views[1]["C"] == {"status": "PENDING"}
     device = views[1]["B"]
-    assert device["status"] == "INVESTIGATED"
+    assert device["status"] == "IRRELEVANT"
     if limit == 52_500:
         assert "features" not in device
         assert device["omitted_features"] == {
-            "INVESTIGATED": 40,
+            "IRRELEVANT": 40,
             "UNRESOLVED": 1,
             "PENDING": 1,
             "INVESTIGATING": 1,
@@ -74,8 +74,8 @@ async def test_long_ledger_wire_budget(tmp_path, monkeypatch, limit):
     if limit == 100_000:
         assert len(device["features"]) == 43 and device["features"][3]["note"] == "detail " * 8
     else:
-        assert device["omitted_features"] == {"INVESTIGATED": 40}
-        assert device["omitted_details"] == {"notes": 40}
+        assert device["omitted_features"] == {"IRRELEVANT": 40}
+        assert device["omitted_details"] == {"notes": 42}
 
 
 async def test_indirect_claim_index_then_inspect_and_supplement(tmp_path, monkeypatch):
@@ -182,7 +182,7 @@ async def test_ledger_does_not_renew_expired_evidence(tmp_path, monkeypatch):
         assert device == {"status": "PENDING", "unavailable_refs": ["E1"]}
         assert "E1" not in view["material_refs"]
         if n == 5:
-            return [update(item(refs=["E1"], status="INVESTIGATED"))]
+            return [update(item(refs=["E1"], status="INVESTIGATED", note="Route checked"))]
         return [WAIT]
 
     await scenario(store, monkeypatch, respond)
@@ -210,7 +210,7 @@ async def test_folded_ledger_update_does_not_recreate_closed_state(tmp_path, mon
         if role == SCOPING:
             return {1: [topology()], 2: [query()], 3: [handoff("B")]}[n]
         if n == 1:
-            return [update(item("B", "NAT", "INVESTIGATED", note="previous")), query()]
+            return [update(item("B", "NAT", "IRRELEVANT", note="previous")), query()]
         view = ctx["projection"]
         [feature] = view["diagnostic_ledger"]["B"]["features"]
         if n == 2:
