@@ -3,7 +3,7 @@ import json
 
 import pytest
 from test_ca_a_structural_discovery import query, read, run_captures
-from test_host_read_loop import A, CAPTURE
+from test_host_read_loop import A, B, CAPTURE
 from test_host_rejected_loop import BLOCK, PAIR, events
 from test_hva_runtime import hypotheses, request
 from test_runtime_evaluation import GDA, WAIT, inconclusive
@@ -329,7 +329,8 @@ async def test_same_identity_multiple_results(tmp_path, monkeypatch, command, re
 
 
 @pytest.mark.parametrize("new", [SEARCH, query()])
-async def test_joint_exhaustion_delivers_first_result_once(tmp_path, monkeypatch, new):
+@pytest.mark.parametrize("first", [A, B])
+async def test_first_locator_requires_remaining_read_budget(tmp_path, monkeypatch, new, first):
     store = SQLiteDomainStore(tmp_path / "joint.db")
     seen = []
 
@@ -340,15 +341,25 @@ async def test_joint_exhaustion_delivers_first_result_once(tmp_path, monkeypatch
         if n == 1:
             return [read("ip addr")]
         if n == 2:
-            return [A]
+            return [first]
         return [MISS, A] + ([new] if n >= 9 else [])
 
     await run_captures(store, monkeypatch, respond, CAPTURE)
-    assert len(seen) == 10 and events(store)[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"
-    miss, repeat, result = seen[-1]["projection"]["feedback"]
+    log = events(store)
+    assert log[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"
+    assert [ctx["stall_feedback"]["remaining_corrections"] for ctx in seen[-3:]] == [3, 2, 1]
+    if first == A:
+        # With both limits spent, the old tenth request had zero read corrections.
+        assert len(seen) == 9
+        miss, repeat, result = [e for e in log if e["kind"] == "action"][-3:]
+    else:
+        # Starting A one turn later leaves a real correction to consume the locator.
+        assert len(seen) == 10
+        miss, repeat, result = seen[-1]["projection"]["feedback"]
     assert (miss["reason_code"], repeat["reason_code"]) == (BLOCK, "REPEATED_READ_NO_NEW_MATERIAL")
     assert result["name"] == new[0] and result["outcome"] == "EXECUTED"
-    assert result["result"]["matches" if new == SEARCH else "nodes"] is not None
+    matches = "match_locations" if first == A else "matches"
+    assert result["result"][matches if new == SEARCH else "nodes"] is not None
 
 
 @pytest.mark.parametrize("remaining", [0, 1])

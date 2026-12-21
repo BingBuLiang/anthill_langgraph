@@ -6,7 +6,7 @@ from collections import Counter
 import httpx
 import pytest
 from test_ca_a_structural_discovery import query, read, run_captures
-from test_host_read_loop import BLOCK, CAPTURE, A
+from test_host_read_loop import BLOCK, CAPTURE, A, B, window
 from test_hva_runtime import hypotheses, request
 from test_runtime_evaluation import CASE, HVA, RECORD_SAMPLE, WAIT
 from test_runtime_p2a import ABSTAIN
@@ -23,6 +23,157 @@ def journal(store):
 
 def stalled(log):
     return [e for e in log if e.get("reason_code") == "EXECUTION_LOOP_STALLED"]
+
+
+async def test_q37_visible_subwindows_exhaust_one_interval(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "windows.db")
+    # Q37 O21 selectors, after the initial CLI page and a full observation read.
+    spans = [
+        (1, 120), (120, 375), (300, 375), (330, 375), (340, 375), (345, 375),
+        (350, 375), (355, 375), (360, 375), (1, 60), (240, 300), (280, 300),
+        (300, 340), *([(300, 375)] * 7),
+    ]
+    text = "".join(f"{i:04} configuration line\n" for i in range(1, 376))
+    steps = iter([[read("ip addr")], [("read_observation", {"observation": "O1"})],
+                  *([window(*span)] for span in spans)])
+    _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps),
+                                     {"EXAMPLE": {"ip addr": text}})
+    log = journal(store)
+    reads = [e for e in log if e["kind"] == "action" and e["name"] == "read_observation"]
+    assert reads[0]["result"]["text"] == text
+    assert [e["outcome"] for e in reads[1:]] == ["EXECUTED"] * 8
+    assert all(e["result"]["_redelivered"] for e in reads[1:])
+    turns = [e for e in log if e["kind"] == "invoked"][2:]
+    assert [e.get("no_progress_rounds", 0) for e in turns] == list(range(8))
+    assert all("stall_feedback" not in ctx for ctx in wires[:5])
+    notices = [ctx["stall_feedback"] for ctx in wires[5:]]
+    assert [n["reason_code"] for n in notices] == ["REPEATED_NO_PROGRESS"] * 5
+    assert [n["repeated_rounds"] for n in notices] == [3, 4, 5, 6, 7]
+    assert [n.get("remaining_corrections") for n in notices] == [None, None, 3, 2, 1]
+    assert len(stalled(log)) == 1
+
+
+MISSING = ("read_observation", {"observation": "O99"})
+
+
+@pytest.mark.parametrize("last", [[A], [A, B], [A, MISSING], [A, RECORD_SAMPLE]])
+async def test_read_limits_coincide_without_progress(tmp_path, monkeypatch, last):
+    store = SQLiteDomainStore(tmp_path / "fixed.db")
+    prefix = [[read("ip addr")]]
+    if RECORD_SAMPLE in last:
+        prefix.append([RECORD_SAMPLE])
+    steps = iter([*prefix, *([[A]] * 7), last, [WAIT], [WAIT]])
+    _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
+    log = journal(store)
+    assert len(wires) == len(prefix) + 8
+    turns = [e for e in log if e["kind"] == "invoked"][len(prefix):]
+    assert [e.get("no_progress_rounds", 0) for e in turns] == list(range(8))
+    notices = [ctx["stall_feedback"] for ctx in wires[-5:]]
+    assert [n["reason_code"] for n in notices] == ["REPEATED_READ"] * 5
+    assert [n["repeated_rounds"] for n in notices] == [3, 4, 5, 5, 5]
+    assert [n.get("remaining_corrections") for n in notices] == [None, None, 3, 2, 1]
+    reads = [e for e in log if e.get("name") == "read_observation" and e["kind"] == "action"]
+    assert [e.get("reason_code") for e in reads[:8]] == [None] * 5 + [BLOCK] * 3
+    if MISSING in last:
+        assert reads[8]["reason_code"] == "ARCHIVE_SOURCE_UNAVAILABLE"
+    elif RECORD_SAMPLE in last:
+        assert [e["result"]["status"] for e in log if e.get("name") == "record_evidence"] == [
+            "RECORDED", "UNCHANGED",
+        ]
+    else:
+        assert [e["outcome"] for e in reads[8:]] == ["EXECUTED"] * (len(last) - 1)
+    assert len(stalled(log)) == 1
+
+
+@pytest.mark.parametrize("corrections", [
+    [[A], [A], [A, B]], [[A], [A], [B]], [[A], [B], [A]],
+])
+async def test_first_receipt_does_not_renew_read_corrections(tmp_path, monkeypatch, corrections):
+    store = SQLiteDomainStore(tmp_path / "special.db")
+    steps = iter([[read("ip addr")], *([[A]] * 4), [A, MISSING], *corrections, [WAIT], [WAIT]])
+    _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
+    log = journal(store)
+    assert len(wires) == 9 and len(stalled(log)) == 1
+    turns = [e for e in log if e["kind"] == "invoked"][-3:]
+    assert [e.get("no_progress_rounds", 0) for e in turns] == [0, 1, 2]
+    assert [e["blocked_rounds"] for e in turns] == [0, 1, 2]
+    assert [ctx["stall_feedback"]["remaining_corrections"] for ctx in wires[-3:]] == [3, 2, 1]
+
+
+@pytest.mark.parametrize("write", [RECORD_SAMPLE, hypotheses(1)])
+async def test_last_read_correction_accepts_diagnostic_progress(tmp_path, monkeypatch, write):
+    store = SQLiteDomainStore(tmp_path / "write.db")
+    steps = iter([[read("ip addr")], *([[A]] * 7), [A, write], [A], [WAIT], [WAIT]])
+    _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
+    log = journal(store)
+    assert len(wires) == 12 and not stalled(log)
+    assert [ctx["stall_feedback"]["remaining_corrections"] for ctx in wires[6:9]] == [3, 2, 1]
+    assert "stall_feedback" not in wires[9]
+    denied, result, review = [e for e in log if e["kind"] == "action" and e["name"] != "wait"][-3:]
+    assert denied["reason_code"] == BLOCK
+    assert result["name"] == write[0] and result["outcome"] == "EXECUTED"
+    assert review["name"] == A[0] and review["outcome"] == "EXECUTED"
+
+
+async def test_visible_reads_alternate_with_existing_evidence(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "alternate.db")
+    # Consume the first UNCHANGED receipt before starting the alternating no-op interval.
+    steps = iter([[read("ip addr")], [RECORD_SAMPLE], [RECORD_SAMPLE],
+                  *([item] for i in range(1, 5) for item in (window(i, i), RECORD_SAMPLE))])
+    _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
+    log = journal(store)
+    turns = [e for e in log if e["kind"] == "invoked"][3:]
+    assert [e.get("no_progress_rounds", 0) for e in turns] == list(range(8))
+    notices = [ctx["stall_feedback"] for ctx in wires[-5:]]
+    assert [n["reason_code"] for n in notices] == ["REPEATED_NO_PROGRESS"] * 5
+    assert [n["repeated_rounds"] for n in notices] == [3, 4, 5, 6, 7]
+    assert [n.get("remaining_corrections") for n in notices] == [None, None, 3, 2, 1]
+    assert len(stalled(log)) == 1
+
+
+async def test_changing_windows_does_not_restart_read_recovery(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "interleaved.db")
+    steps = iter([[read("ip addr")], [A], [B], [A], [A], [A], [A], [A], [window(2, 3)]])
+    _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
+    log = journal(store)
+    reads = [e for e in log if e["kind"] == "action" and e["name"] == "read_observation"]
+    assert [e.get("reason_code") for e in reads] == [None] * 6 + [BLOCK, None]
+    assert [ctx["stall_feedback"]["remaining_corrections"] for ctx in wires[-3:]] == [3, 2, 1]
+    assert wires[-1]["stall_feedback"]["reason_code"] == "REPEATED_READ"
+    assert wires[-1]["stall_feedback"]["repeated_rounds"] == 5
+    assert len(stalled(log)) == 1
+
+
+@pytest.mark.parametrize("receipt", [RECORD_SAMPLE, MISSING])
+async def test_first_receipt_cannot_restart_guarded_corrections(tmp_path, monkeypatch, receipt):
+    store = SQLiteDomainStore(tmp_path / "switch.db")
+    steps = iter([[read("ip addr")], [RECORD_SAMPLE], *([[A]] * 6), [receipt],
+                  [A], [WAIT], [WAIT]])
+    _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
+    log = journal(store)
+    assert len(wires) == 10 and len(stalled(log)) == 1
+    assert [ctx["stall_feedback"]["remaining_corrections"] for ctx in wires[-3:]] == [3, 2, 1]
+    assert wires[-1]["stall_feedback"]["reason_code"] == "REPEATED_NO_PROGRESS"
+    assert wires[-1]["stall_feedback"]["repeated_rounds"] == 7
+
+
+async def test_new_bytes_in_overlapping_sibling_reset_last_correction(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "overlap.db")
+    captures = CAPTURE | {"PE3": {"ip addr": "x" * 8192 + "tail"}}
+    cli = [read("ip addr", device) for device in captures]
+    overlap = ("read_observation", {"observation": "O2", "byte_range": [8190, 8196]})
+    steps = iter([cli, *([[A]] * 7), [A, overlap], [A], [WAIT], [WAIT]])
+    _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps), captures)
+    assert len(wires) == 12
+    assert [ctx["stall_feedback"]["remaining_corrections"] for ctx in wires[6:9]] == [3, 2, 1]
+    log = journal(store)
+    reads = [e for e in log if e["kind"] == "action" and e["name"] == "read_observation"]
+    blocked, fresh, review = reads[-3:]
+    assert blocked["reason_code"] == BLOCK and fresh["result"]["text"] == "xxtail"
+    assert not fresh["result"]["_redelivered"]
+    assert "stall_feedback" not in wires[9]
+    assert review["outcome"] == "EXECUTED"
+    assert not stalled(log)
 
 
 def test_suggestions_follow_effective_menu_and_visible_versions():
@@ -85,16 +236,23 @@ async def test_equivalent_success_stalls_even_across_tools(tmp_path, monkeypatch
     if scenario == "topology":
         assert "\n- read_cli " in guidance
     if scenario == "blocked":
-        assert sum(e.get("reason_code") == BLOCK for e in log) >= 3
-        assert max(e.get("blocked_rounds", 0) for e in log) == 1
-        assert [ctx["stall_feedback"]["repeated_rounds"] for ctx in wires[-5:]] == [3, 4, 5, 6, 7]
+        # Five visible reviews leave three turns: blocked read, unchanged save, blocked read.
+        assert sum(e.get("reason_code") == BLOCK for e in log) == 2
+        # Only isolated denials, but the intervening no-op also spent a correction.
+        reasons = [e.get("reason_code") for e in log if e["kind"] == "action"]
+        assert reasons[-3:] == [BLOCK, None, BLOCK]
+        turns = [e for e in log if e["kind"] == "invoked"][3:]
+        assert [e["blocked_rounds"] for e in turns[-3:]] == [0, 1, 2]
+        assert [e.get("no_progress_rounds", 0) for e in turns] == list(range(8))
+        assert [ctx["stall_feedback"]["repeated_rounds"] for ctx in wires[-5:]] == [3, 4, 5, 5, 7]
+        assert [ctx["stall_feedback"]["remaining_corrections"] for ctx in wires[-3:]] == [3, 2, 1]
     if scenario == "save":
         assert {e["result"] for e in log if e.get("name") == "save_diagnosis"} == {"R1"}
         assert "R1" in guidance and "\n- finish_diagnosis " in guidance
 
 
 @pytest.mark.parametrize("new", [
-    query(address="192.0.2.1"), RECORD_SAMPLE, ("read_observation", {"observation": "O99"}),
+    query(address="192.0.2.1"), RECORD_SAMPLE, MISSING,
 ])
 async def test_new_sibling_on_last_correction_resets_interval(tmp_path, monkeypatch, new):
     store = SQLiteDomainStore(tmp_path / "mixed.db")

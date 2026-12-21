@@ -53,7 +53,10 @@ def complete_captures(wire):
     return complete
 
 
-async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path, monkeypatch):
+@pytest.mark.parametrize("correct", [False, True], ids=["original", "corrected"])
+async def test_q1_sdk_replay_retains_observations_and_allows_correction(
+    tmp_path, monkeypatch, correct,
+):
     directory = Path(".anthill/ctbench/20261216-024958-Q1/sdk")
     if not directory.is_dir():
         pytest.skip("Local Q1 SDK archive unavailable")
@@ -93,6 +96,7 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path
         commands[args["command"]] = "Mock physical interface example0 up\n"
     store = SQLiteDomainStore(tmp_path / "q1.db")
     wires, turns = [], Counter()
+    reviews = iter(range(13, 31))
 
     def respond(ctx):
         role = ctx["capability"]
@@ -142,20 +146,32 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path
                 "Mock physical interface example0 up\n"
             )
             return actions(12)
-        if n <= 21:
+        if n <= 12:
             assert expected.items() <= current.items()
         else:
             assert current == expected  # Selecting O1 and O2 leaves all four windows visible.
-        if n <= 20:
-            return actions(n + 10)
-        if n == 21:
+        if not correct:
+            assert n <= 12
+            if n >= 8:
+                notice = ctx["stall_feedback"]
+                assert notice["reason_code"] == "REPEATED_NO_PROGRESS"
+                assert notice["repeated_rounds"] == n - 5
+                assert notice.get("remaining_corrections") == (13 - n if n >= 10 else None)
+            return actions(next(reviews))
+        # The archived reviews now exhaust the shared limit. Use the last correction
+        # for each planned write, keeping all original reads in their original order.
+        if n in (12, 20):
+            assert ctx["stall_feedback"]["remaining_corrections"] == 1
+        if n == 12:
             return [("record_evidence", {"observation_id": oid, "line_ranges": [[1, 1]]})
                     for oid in ("O1", "O2")]
-        if n == 22:
+        if n == 20:
             return [("record_hypotheses", {"hypotheses": [{
                 "sources": ["E2", "E3"],
                 "mechanism": "A local condition could interrupt forwarding.",
             }]})]
+        if n <= 22:
+            return actions(next(reviews))
         assert len(ctx["projection"]["cognition"]["nodes"]) == 1
         return [WAIT]
 
@@ -166,6 +182,12 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(tmp_path
     assert physical == [(device, cmd) for cmd in commands]
     with store.transaction(write=False) as tx:
         assert "example0" in tx.topology(CASE).nodes
+        if not correct:
+            log = tx.diagnosis_events(CASE)
+            assert turns[GDA] == 12 and log[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"
+            rounds = [e.get("no_progress_rounds", 0) for e in log if e["kind"] == "invoked"]
+            assert rounds[-8:] == list(range(8))
+            return
         state = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE), task_id="T0")
         assert not state.claims and len(state.hypothesis_refs) == 1
         assert {edge.source.ref for edge in state.relations} == {"E2", "E3"}
