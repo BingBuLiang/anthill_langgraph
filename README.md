@@ -43,6 +43,7 @@ JSON 保留结构、属性和来源引用，不包含原始命令回显。拓扑
     │   ├── general_diagnosis/            # Supervisor 提出、修订假设并直接委派验证
     │   └── hypothesis_verification/      # 独立调查目标并返回验证报告
     ├── evidence/                         # 保存原始观测与证据片段，校验归档、锚点和覆盖范围
+    ├── gns3/                             # GNS3 v3 只读适配：客户端、策略、控制台与环境
     ├── infrastructure/agent_backends/    # 线上结构化模型适配器与独立 Agents SDK 工厂
     ├── network/
     │   ├── environment.py                # 只读网络会话契约和采集版本
@@ -183,6 +184,42 @@ Case 授权决定可读取设备，实际读取形成调查足迹。Scoping 通�
 `--exclude-fault-target Core_SW_02` 表示“可以读它作对照，但不能把故障归因到它”。
 它与禁止读取是两个维度：`excluded_fault_targets` 只影响故障归因，
 `denied_read_devices` 才影响读取。
+
+## GNS3 适配、用例实例化与命令下发
+
+`src/anthill/gns3/` 是只读的 GNS3 v3 适配层（`client`、`policy`、`console`、`environment`）：
+发现和认证只发 GET，设备命令只经已核定的节点 telnet 控制台发送白名单命令
+（VPCS 仅 `show` 系列），原始回显可归档到 `--run-dir`。账号配置写在 `.env`
+（参考 `.env.example` 的 `GNS3_*` 与 `ANTHILL_GNS3_*` 变量）。
+
+脚本与只读层分离，写路径使用独立的 provision 客户端：
+
+```bash
+# 只读检查与探测（需 GNS3 项目处于 opened 状态）
+uv run python scripts/run_gns3.py --check --project <项目名>
+uv run python scripts/run_gns3.py --probe <节点名> "show ip" --run-dir <归档目录>
+
+# 从 CTBench 捕获推断拓扑，生成 lab.json（接口描述、LLDP 等）
+uv run python scripts/ctbench_to_lab.py --question 37 --output .anthill/gns3/lab.json
+
+# 新建占位骨架项目（不启动设备）
+uv run python scripts/provision_gns3.py --lab .anthill/gns3/lab.json --project <项目名> --apply
+
+# 用例实例化：建项目/节点/链路 -> 启动主机 -> 经控制台下发捕获配置 -> 读回校验
+uv run python scripts/gns3_case.py instantiate --lab .anthill/gns3/lab.json \
+  --project <项目名> --run-dir .anthill/gns3/<实例目录> --apply
+
+# 在已实例化项目里下发只读命令（默认每台主机 show ip，也可显式 DEVICE=COMMAND）
+uv run python scripts/gns3_case.py dispatch \
+  --instance .anthill/gns3/<实例目录>/instance.json [--command DEVICE=COMMAND]
+```
+
+- 实例化把结果写入 `<run-dir>/instance.json`（节点状态、下发命令、观测和归档引用）；
+  有节点下发失败或观测未成功时退出码为 2。
+- Linux 主机先建为内置 `vpcs` 占位节点，按 `ip_addr.txt` / `ip_route.txt` 生成
+  `set pcname`、`ip`、`save` 并通过控制台下发；VPCS 主机名上限 12 字符，超长时跳过改名并记录 warning，提示符仍为 `VPCS>`。
+- 网络设备当前只能建为内置 `ethernet_switch` 占位（无 CLI、`console_type=none`），捕获的配置不会假装下发，报告里标记 `not_deployable` / `placeholder_has_no_os` 并保留 `config_source`，待接入真实厂商模板或镜像后扩展。
+- 归档依赖 POSIX 目录语义：无法建归档时用 `--no-archive` 只返回观测元数据（不含回显原文）；需要归档时在 WSL/Linux 下用 `--run-dir` 指向 Linux 本机目录。
 
 ## 离线检查
 
