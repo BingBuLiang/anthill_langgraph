@@ -25,6 +25,7 @@ from anthill.communication.tools import (
     communication_rejection,
     send,
 )
+from anthill.context.feedback import REPEATED_DENIAL, action_identity
 from anthill.context.tools import PERMISSION_GUIDANCE as CONTEXT_GUIDANCE
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue
@@ -241,9 +242,32 @@ def _visible_repeat(tx, case_id, actor, invocation, args):
     return False
 
 
+def _still_denied(tx, case_id, call, denials):
+    key, args = action_identity(call, exact=True)
+    code = denials.get(key)
+    if code in {"ARCHIVE_SOURCE_UNAVAILABLE", "EVIDENCE_UNAVAILABLE"}:
+        # Recheck inside this action's transaction, including earlier writes in this batch.
+        if key[0] == "inspect_evidence":
+            span = tx.span(case_id, args["ref"])
+            if not span:
+                return True
+            ids = [span.observation_id]
+        elif key[0] == "search_observations":
+            ids = args["observations"]
+        elif key[0] in {"read_observation", "record_evidence"}:
+            ids = [args.get("observation") or args["observation_id"]]
+        else:
+            return False
+        case = tx.get(case_id)
+        return any(not authorized_stdout(case, tx.observation(case_id, oid)) for oid in ids)
+    if code == "DEVICE_OUTSIDE_SCOPE":
+        return args.get("device") not in tx.get(case_id).task.readable_devices
+    return bool(code)
+
+
 def dispatch(
     tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=None,
-    validate_report=None, admit_finish=None, progressed=False,
+    validate_report=None, admit_finish=None, progressed=False, denials=None,
 ):
     """Only the persisted response supplies the actor and original action arguments."""
     actor, reply, finished = tx.turn(case_id, turn)
@@ -275,6 +299,8 @@ def dispatch(
             raise ContractViolation("HANDOFF_REQUIRED")
         if not authorize(tx, case_id, actor, "dispatch", name):
             raise ValueError("POLICY_DENIED")
+        if not handoff_only and denials and _still_denied(tx, case_id, call, denials):
+            raise ContractViolation(REPEATED_DENIAL)
         tags = roles.get(instances[actor]["capability"]).tool_tags
         exposed = enabled_actions(tags) | (tools.keys() & set(tags))
         name, args = tool_arguments(
@@ -374,7 +400,12 @@ def dispatch(
             code if isinstance(code, str) and fullmatch("[A-Z][A-Z0-9_]{1,95}", code)
             else "CONTRACT_DENIED"
         )}
-        if isinstance(error, EvidenceRangeError):
+        if code == REPEATED_DENIAL:
+            feedback["guidance"] = (
+                "Blocked after repeated identical rejections. Stop repeating this request. "
+                "Choose a different valid action now."
+            )
+        elif isinstance(error, EvidenceRangeError):
             feedback["detail"] = [error.detail]
         elif isinstance(error, HandoffReferencesDenied):
             feedback["detail"] = error.detail

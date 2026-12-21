@@ -1,16 +1,25 @@
 """History-derived feedback for the next decision, without scheduling changes."""
 
-from json import dumps, loads
+from json import dumps
 
 from pydantic import ValidationError
 
+from anthill.contracts.base import strict_json
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
-from anthill.evidence.tools import ReadObservation, SearchObservations
+from anthill.evidence.tools import (
+    InspectEvidenceAction,
+    ReadObservation,
+    RecordEvidence,
+    SearchObservations,
+)
 from anthill.host.history import CANCEL_EVENTS, COGNITION_WRITE_EVENTS
 from anthill.host.tools import ACTIONS
 from anthill.network.tools import new_observation
 from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
+
+STALL_ROUNDS = 3
+REPEATED_DENIAL = "REPEATED_ACTION_DENIED"
 
 
 def diagnostic_read_guidance(visible):
@@ -183,12 +192,46 @@ def topology_discovery_feedback(journal, actor):
     }
 
 
+def action_identity(call, *, exact=False):
+    fn = call["function"]
+    name = fn["name"]
+    try:
+        args = strict_json(fn["arguments"])
+    except (TypeError, ValueError, RecursionError):
+        return (name, fn["arguments"]), {}
+    # Keep every field for admission unless the tool schema proves equivalence.
+    archive = name in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS
+    if isinstance(args, dict) and (not exact or archive):
+        if name in {"read_cli"}:
+            args.pop("purpose", None)
+            if args.pop("refresh_reason", None):
+                args["refresh_reason"] = True
+            if args.get("hypothesis_refs") == []:
+                args.pop("hypothesis_refs")
+        if archive:
+            try:
+                model = ReadObservation if name in OBSERVATION_READ_ACTIONS else SearchObservations
+                internal = model.model_validate(args)
+                args = internal.model_dump(mode="json", exclude_none=True)
+            except ValidationError:
+                pass  # Preserve the rejected payload's identity without treating it as executable.
+        elif name in {"recall_context", "query_topology"}:
+            args = {k: v for k, v in args.items() if v is not None}
+        if name == "finish_diagnosis":
+            args.pop("note", None)  # FINISH selects immutable Results.
+        if name in ACTIONS:
+            for field in ("references", "targets"):
+                if isinstance(args.get(field), list):
+                    args[field] = sorted(args[field], key=str)
+    return (name, dumps(args, sort_keys=True)), args
+
+
 def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds=False,
-                     occurrences=None, cognition_ids=None):
+                     occurrences=None, cognition_ids=None, rejection_rounds=False):
     """Yield equivalent calls, their latest event and count. Never expose private events on wire.
 
     Feedback counts occurrences of the last batch's actions. For Host admission count
-    distinct completed rounds across all interleaved reads in the supplied interval.
+    distinct rounds across interleaved reads or consecutive identical denials.
     """
     if not history:
         return
@@ -280,37 +323,6 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                     pending.extend(dependencies.get(ref, ()))
         return start
 
-    def identify(call):
-        fn = call["function"]
-        name = fn["name"]
-        try:
-            args = loads(fn["arguments"])
-        except (TypeError, ValueError, RecursionError):
-            return (current_name(name), fn["arguments"]), {}
-        if isinstance(args, dict):
-            if name in {"read_cli"}:
-                args.pop("purpose", None)
-                if args.pop("refresh_reason", None):
-                    args["refresh_reason"] = True
-                if args.get("hypothesis_refs") == []:
-                    args.pop("hypothesis_refs")
-            if name in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS:
-                try:
-                    model = ReadObservation if name in OBSERVATION_READ_ACTIONS else SearchObservations
-                    internal = model.model_validate(args)
-                    args = internal.model_dump(mode="json", exclude_none=True)
-                except ValidationError:
-                    pass  # Preserve the rejected payload's identity without treating it as executable.
-            elif name in {"recall_context", "query_topology"}:
-                args = {k: v for k, v in args.items() if v is not None}
-            if name == "finish_diagnosis":
-                args.pop("note", None)  # FINISH selects immutable Results.
-            if name in ACTIONS:
-                for field in ("references", "targets"):
-                    if isinstance(args.get(field), list):
-                        args[field] = sorted(args[field], key=str)
-        return (current_name(name), dumps(args, sort_keys=True)), args
-
     def outcome(event):
         name, result = event["name"], event.get("result")
         fresh = False
@@ -359,13 +371,16 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                 continue
             if not read_rounds and offset and current_name(call["function"]["name"]) not in tools:
                 continue
-            key, args = identify(call)
-            if key[0] == "request" and i < len(events) and isinstance(args, dict):
+            (name, payload), args = action_identity(call, exact=rejection_rounds)
+            key = current_name(name), payload
+            if (not rejection_rounds and key[0] == "request" and i < len(events)
+                    and isinstance(args, dict)):
                 issue = next(iter(events[i].get("detail") or ()), {})
                 if events[i]["outcome"] == "REJECTED" and issue.get("reference"):
                     # Changing unrelated arguments cannot repair the same rejected reference.
                     key = ("request", args.get("receiver"), issue["field_path"], issue["reference"])
-            if key[0] == "request" and i < len(events) and events[i].get("request_id"):
+            if (not rejection_rounds and key[0] == "request" and i < len(events)
+                    and events[i].get("request_id")):
                 # The accepted ID captures exact bindings and changes on reopening.
                 key = ("request", events[i]["request_id"])
             if key in stopped or (not read_rounds and offset and key not in latest):
@@ -374,6 +389,15 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                 stopped.add(key)
                 continue
             event = events[i]
+            if rejection_rounds and offset > last_round.get(key, -1) + 1:
+                stopped.add(key)
+                continue
+            # A Host block preserves the streak but supplies neither a result nor a vote.
+            if event.get("reason_code") == REPEATED_DENIAL:
+                latest.setdefault(key, (call, None, None, 0))
+                counts.setdefault(key, 0)
+                last_round[key] = offset
+                continue
             signature, fresh = outcome(event)
             if read_rounds:
                 result = event.get("result") or {}
@@ -381,12 +405,14 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                              result.get("_source_digest"), result.get("_archive_stamp"),
                              result.get("_redelivered"), result.get("window_truncated"),
                              result.get("continuation"))
-            if key not in latest:
+            if key not in latest or latest[key][1] is None:
                 if fresh or (
                     key[0] in ACTIONS and key[0] != "request" and event["outcome"] == "ACCEPTED"
                 ):
                     stopped.add(key)
                     continue
+                if key in latest:
+                    call = latest[key][0]
                 latest[key] = call, event, signature, since(key[0], args, event.get("result"))
                 counts[key] = 0
             _, _, expected, start = latest[key]
@@ -395,8 +421,8 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                 stopped.add(key)
                 continue
             if occurrences is not None:
-                occurrences.setdefault(key, []).append((event["turn"], event["ordinal"]))
-            if not read_rounds or last_round.get(key) != offset:
+                occurrences.setdefault(key, []).append((event["turn"], event.get("ordinal", i)))
+            if not (read_rounds or rejection_rounds) or last_round.get(key) != offset:
                 counts[key] += 1
                 last_round[key] = offset
             if fresh:
@@ -412,9 +438,10 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
                         cognition_ids=None):
     """Count equivalent executions of the latest actions without inferring cognitive progress."""
     notices = []
+    occurrences = {}
     for key, call, event, count in repeated_actions(
         history, journal=journal, actor=actor, task_id=task_id, execution=execution,
-        cognition_ids=cognition_ids,
+        cognition_ids=cognition_ids, occurrences=occurrences,
     ):
         name, status = key[0], event["outcome"]
         result = event.get("result")
@@ -494,6 +521,33 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
             notice.update(reason="Same execution result. No distinct result recorded.")
         if result.get("cli_status"):
             notice["cli_status"] = result["cli_status"]
+        if status == "REJECTED":
+            model = {
+                "read_observation": ReadObservation, "search_observations": SearchObservations,
+                "record_evidence": RecordEvidence, "inspect_evidence": InspectEvidenceAction,
+            }.get(name)
+            if model:
+                try:
+                    proposal = model.model_validate_json(call["function"]["arguments"])
+                except ValidationError:
+                    pass
+                else:
+                    target = proposal.model_dump(
+                        mode="json", exclude_none=True,
+                        include={"observation", "observations", "observation_id", "ref",
+                                 "lines", "byte_range"},
+                    )
+                    if len(dumps(target)) <= 256:
+                        notice["arguments"] = target
+            # Keep the existing advisory occurrence count, but escalate by distinct turns.
+            turns = {turn for turn, _ in occurrences[key]}
+            if len(turns) >= STALL_ROUNDS and (
+                event["turn"] != history[-1][1][0]["turn"]  # Latest call was blocked.
+                or all(rows and rows[0]["turn"] in turns for _, rows in history[-STALL_ROUNDS:])
+            ):
+                notice["guidance"] = (
+                    "Stop repeating this request. " + notice.get("guidance", "")
+                ).strip()
         notices.append(notice)
     if not notices:
         return None
