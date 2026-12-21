@@ -18,7 +18,7 @@ OBS = "O1"
 def test_public_selectors_preserve_internal_search_and_implicit_read():
     search = SearchObservations.model_json_schema()
     read = ReadObservation.model_json_schema()
-    assert set(search["properties"]) == {"observations", "query", "cursor"}
+    assert set(search["properties"]) == {"observations", "query", "regex", "ignore_case", "page"}
     assert search["required"] == ["observations", "query"]
     assert set(read["properties"]) == {"observation", "lines", "byte_range"}
     assert read["required"] == ["observation"]
@@ -26,15 +26,18 @@ def test_public_selectors_preserve_internal_search_and_implicit_read():
 
     ids = (OBS, "O2", "O3", "O4")
     query = "网" * 85 + " "
-    request = SearchObservations(observations=ids, query=query, cursor="c" * 80)
+    request = SearchObservations(observations=ids, query=query)
+    assert request.page == 1
     assert request.observations == ids and request.query == query
+    assert request.regex is False and request.ignore_case is False
     assert ReadObservation(observation=OBS).byte_range is None
 
 
 @pytest.mark.parametrize("changes", [
     {"observations": []}, {"observations": [OBS, OBS]},
     {"observations": ["a", "b", "c", "d", "e"]}, {"observations": ["x" * 129]},
-    {"cursor": "x" * 81}, {"query": ""}, {"query": "网" * 86}, {"byte_range": [0, 1]},
+    {"page": 0}, {"page": -1}, {"page": True}, {"page": 1.5}, {"page": "2"}, {"page": None},
+    {"cursor": "x"}, {"query": ""}, {"query": "网" * 86}, {"byte_range": [0, 1]},
 ])
 def test_search_contract_rejects_unsupported_or_out_of_bound_fields(changes):
     with pytest.raises(ValidationError):

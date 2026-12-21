@@ -114,11 +114,14 @@ def delivered_archive_ranges(tx, case_id, actor, observation_id, stream, blob_di
                     and span.stream == stream and span.blob_digest == blob_digest):
                 captures[span.start_byte] = max(captures.get(span.start_byte, 0), span.end_byte)
         result = event.get("result")
-        if (isinstance(result, dict) and result.get("observation_id") == observation_id
-                and result.get("stream") == stream and result.get("_archive_digest") == blob_digest
-                and result.get("material_ref") and "text" in result):
-            start = result["start_byte"]
-            captures[start] = max(captures.get(start, 0), result["end_byte"])
+        if not isinstance(result, dict):
+            continue
+        for window in result.get("_search_windows", (result,)):
+            if (window.get("observation_id") == observation_id and window.get("stream") == stream
+                    and window.get("_archive_digest") == blob_digest
+                    and window.get("material_ref") and "text" in window):
+                start = window["start_byte"]
+                captures[start] = max(captures.get(start, 0), window["end_byte"])
     windows = []
     for pin in shown:
         if not pin.startswith(f"window:{observation_id}:"):

@@ -1,26 +1,36 @@
-"""Bind literal locator pages to current captures and the original actor."""
+"""Bind search locator pages to current captures and the original actor."""
 
 from datetime import UTC, datetime
 from hashlib import sha256
 from json import dumps
 from uuid import uuid4
 
+import re2
 from pydantic import ValidationError
 
 from anthill.case.records import current_epochs
 from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.evidence.anchors import window_ref
 from anthill.evidence.capture import capture_matches_request
+from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.raw_outputs import MAX_CAPTURE_BYTES, RawOutputError
 from anthill.evidence.read_reuse import observation_fresh
+from anthill.evidence.windows import metered_ranges
 from anthill.host.budget import BudgetResource, reserve_tool, settle_tool
 from anthill.host.policy import ReadPermissionPolicy, authorized_stdout
+from anthill.host.tools import tool_failure
+
+SEARCH_PAGE_SIZE = 10
 
 
 def search_locator_current(tx, case_id, result):
-    """Recheck that locator-only feedback still identifies the original capture."""
+    """Recheck the authorized captures behind the matching lines."""
     if "observation_id" not in result:
         return result.get("status") == "ARCHIVE_SOURCE_STALE" and set(result) == {"status"}
+    if not all(search_locator_current(tx, case_id, item)
+               for item in result.get("_other_sources", ())):
+        return False
     oid = result["observation_id"]
     row = tx.observation(case_id, oid)
     if not authorized_stdout(tx.get(case_id), row):
@@ -39,6 +49,56 @@ def search_locator_current(tx, case_id, result):
     return sha256(dumps(stamp).encode()).hexdigest() == result["archive_revision"]
 
 
+def _matching_lines(data, pattern, regex):
+    """Yield the first match touching each LF-delimited line, including multiline hits."""
+    start = through = 0
+    while match := pattern.search(data, start):
+        left, right = match.span()
+        if right > left and right > through:
+            begin = max(through, data.rfind(b"\n", through, left) + 1)
+            while begin < right:
+                through = data.find(b"\n", begin) + 1 or len(data)
+                yield left, right, begin, through
+                begin = through
+        start = right if regex and right > left else left + 1
+        if not regex and b"\n" not in pattern.pattern:
+            start = max(start, through)
+        if start >= len(data):
+            break
+
+
+def _attach_lines(tx, case_id, actor, result, lines, refs):
+    """Meter whole lines at commit. A locator alone never grants a raw receipt."""
+    available = tx.budget(case_id)[1].available(BudgetResource.MODEL_RAW_BYTES)
+    prior, windows, cost = {}, [], 0
+    pairs = zip(result["match_locations"], lines, strict=True)
+    for index, (location, (start, data)) in enumerate(pairs):
+        oid = location["restore"]["observation_id"]
+        ref = refs[oid]
+        if oid not in prior:
+            prior[oid] = metered_ranges(tx, case_id, actor, oid, ref)
+        end = start + len(data)
+        required = sum(b - a for a, b in range_gaps((start, end), prior[oid]))
+        if cost + required > available:
+            location["raw_delivery"] = "ARCHIVE_DELIVERY_BUDGET"
+            continue
+        try:
+            text = data.decode()
+        except UnicodeDecodeError:
+            location["raw_delivery"] = "ARCHIVE_INVALID_UTF8_RANGE"
+            continue
+        cost += required
+        windows.append({
+            "index": index, "observation_id": oid, "stream": "stdout",
+            "start_byte": start, "end_byte": end, "text": text,
+            "material_ref": window_ref(oid, start, end), "_archive_digest": ref.digest,
+        })
+    if cost:
+        reserve_tool(tx, case_id, {BudgetResource.MODEL_RAW_BYTES: cost}, uuid4().hex, settle=True)
+    result["_search_windows"] = windows
+    return result
+
+
 def prepare_search(
     tx,
     case_id,
@@ -49,7 +109,7 @@ def prepare_search(
     feedback,
     epochs,
 ):
-    """Prepare a verified literal locator page; it is not delivery of raw evidence."""
+    """Locate matching lines and prepare authorized text for delivery."""
     def source(current, oid):
         case = current.get(case_id)
         row = current.observation(case_id, oid)
@@ -76,41 +136,17 @@ def prepare_search(
         return ref
 
     captures = tuple(source(tx, oid) for oid in proposal.observations)
-    needle = proposal.query.encode()
-    key = (
-        case_id,
-        actor,
-        proposal.model_dump(mode="json", exclude={"cursor"}),
-        tuple(ref.digest for ref in captures),
-    )
-
-    def cursor(index, position):
-        signature = sha256(dumps((key, index, position), sort_keys=True).encode()).hexdigest()[:32]
-        return f"{index}.{position}.{signature}"
-
-    index = offset = 0
-    if proposal.cursor:
-        parts = proposal.cursor.split(".")
-        if len(parts) != 3 or not parts[0].isdecimal() or not parts[1].isdecimal():
-            raise PermissionDenied("ARCHIVE_CURSOR_INVALID")
-        index, offset = map(int, parts[:2])
-        if not (
-            index < len(captures)
-            and proposal.cursor == cursor(index, offset)
-            and any(
-                event.get("result", {}).get("next_cursor") == proposal.cursor
-                for _, events in tx.history(case_id, actor)
-                for event in events
-                if event.get("name") in OBSERVATION_SEARCH_ACTIONS
-                and isinstance(event.get("result"), dict)
-            )
-        ):
-            raise PermissionDenied("ARCHIVE_CURSOR_INVALID")
-    ref, oid = captures[index], proposal.observations[index]
-    start, end = (0, ref.captured_bytes)
-    start = offset or start
-    if not 0 <= start < end <= ref.captured_bytes:
-        raise ContractViolation("ARCHIVE_RANGE_INVALID")
+    options = re2.Options()
+    options.literal = not proposal.regex
+    options.case_sensitive = not proposal.ignore_case
+    options.log_errors = False
+    try:
+        pattern = re2.compile(proposal.query.encode(), options=options)
+    except re2.error as exc:
+        raise tool_failure(
+            "INVALID_REGEX", "query", "Use a valid RE2 pattern or set regex=false."
+        ) from exc
+    scan_limit = sum(ref.captured_bytes for ref in captures)
     case = tx.get(case_id)
     lease = f"archive:{actor}:{uuid4().hex}"
     acknowledged = next(
@@ -131,6 +167,8 @@ def prepare_search(
                 item["name"] not in OBSERVATION_SEARCH_ACTIONS
                 or not isinstance(result, dict)
                 or [item["turn"], ordinal] not in acknowledged
+                or "page" not in result
+                or "_search_windows" not in result
                 or "archive_revision" not in result
             ):
                 continue
@@ -144,25 +182,53 @@ def prepare_search(
                 break
     quotas = {BudgetResource.EVIDENCE_ACCESS: 1}
     if cached is None:
-        quotas[BudgetResource.ARCHIVE_SCAN_BYTES] = ref.captured_bytes
+        quotas[BudgetResource.ARCHIVE_SCAN_BYTES] = scan_limit
     reserve_tool(tx, case_id, quotas, lease)
     scanned = 0
 
     def account(count):
         nonlocal scanned
-        if scanned + count > ref.captured_bytes:
+        if scanned + count > scan_limit:
             raise PermissionDenied("ARCHIVE_SCAN_BUDGET")
         scanned += count
+
+    lines = []
 
     async def perform():
         if cached is not None:
             return cached
         archive = store.raw_outputs(case_id)
-        before = archive.archive_stamp(ref.digest, ref.captured_bytes)
-        page = store.search_raw_output(case, oid, "stdout", needle, start, end, account=account)
-        if archive.archive_stamp(ref.digest, ref.captured_bytes) != before:
-            raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
-        return page, sha256(dumps(before).encode()).hexdigest()
+        sources, locations = [], []
+        skip = (proposal.page - 1) * SEARCH_PAGE_SIZE
+        for oid, ref in zip(proposal.observations, captures, strict=True):
+            _, current = store.authorized_raw_ref(case, oid, "stdout")
+            if current != ref:
+                raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
+            before = archive.archive_stamp(ref.digest, ref.captured_bytes)
+            data = archive.read_capture(ref.digest, ref.captured_bytes, account=account)
+            if archive.archive_stamp(ref.digest, ref.captured_bytes) != before:
+                raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
+            sources.append({
+                "observation_id": oid, "stream": "stdout", "blob_digest": ref.digest,
+                "archive_revision": sha256(dumps(before).encode()).hexdigest(),
+                "scanned_range": [0, len(data)], "truncated": ref.truncated,
+            })
+            for left, right, begin, end in _matching_lines(data, pattern, proposal.regex):
+                if skip:
+                    skip -= 1
+                    continue
+                if len(locations) == SEARCH_PAGE_SIZE:
+                    sources[-1]["scanned_range"][1] = right
+                    return feedback(sources, locations, proposal, has_more=True)
+                lines.append((begin, data[begin:end]))
+                locations.append({
+                    "match_range": [left, right],
+                    "restore": {
+                        "observation_id": oid, "line": data.count(b"\n", 0, begin) + 1,
+                        "before": 1, "after": 1,
+                    },
+                })
+        return feedback(sources, locations, proposal, has_more=False)
 
     def commit(fresh, value, error):
         used = {BudgetResource.EVIDENCE_ACCESS: 1}
@@ -170,34 +236,16 @@ def prepare_search(
             used[BudgetResource.ARCHIVE_SCAN_BYTES] = scanned
         settle_tool(fresh, case_id, lease, used)
         try:
-            current = source(fresh, oid) == ref
+            current = tuple(source(fresh, oid) for oid in proposal.observations) == captures
         except PermissionDenied:
             current = False
         if value is None or not current:
             return {"status": error or "ARCHIVE_SOURCE_STALE"}
-        if cached is not None:
-            if not search_locator_current(fresh, case_id, cached):
-                return {"status": "ARCHIVE_SOURCE_STALE"}
-            return {**cached, "status": "REUSED_QUERY"}
-        page, stamp = value
-        if not search_locator_current(
-            fresh,
-            case_id,
-            {
-                "observation_id": oid,
-                "stream": "stdout",
-                "blob_digest": ref.digest,
-                "archive_revision": stamp,
-            },
-        ):
+        if not search_locator_current(fresh, case_id, value):
             return {"status": "ARCHIVE_SOURCE_STALE"}
-        next_cursor = (
-            cursor(index, page.next_offset)
-            if page.next_offset is not None
-            else cursor(index + 1, 0)
-            if index + 1 < len(captures)
-            else None
-        )
-        return feedback(page, stamp, oid, ref, start, needle, next_cursor)
+        if cached is not None:
+            return {**value, "status": "REUSED_QUERY"}
+        refs = dict(zip(proposal.observations, captures, strict=True))
+        return _attach_lines(fresh, case_id, actor, value, lines, refs)
 
     return perform, commit

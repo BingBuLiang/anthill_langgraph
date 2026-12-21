@@ -52,16 +52,41 @@ COGNITION_WRITE_TOOLS = frozenset({"record_claims", "retract_relation", "record_
 COGNITION_WRITE_EVENTS = COGNITION_WRITE_TOOLS | {"submit_claims", "propose_hypotheses"}
 
 
-def projected_results(projection):
+def search_hits(action):
+    """Only matching lines actually present in the model input."""
+    if action.get("name") == "search_observations":
+        for hit in action.get("result", {}).get("matches", ()):
+            if "text" in hit:
+                yield hit["read"]["observation"], hit["line"], hit["text"]
+
+
+def search_index(actions):
+    """Resolve delivered lines against this actor's private, metered search windows."""
+    index = {}
+    for action in actions:
+        if action.get("name") != "search_observations":
+            continue
+        result = action.get("result") or {}
+        for window in result.get("_search_windows", ()):
+            line = result["match_locations"][window["index"]]["restore"]["line"]
+            index[window["observation_id"], line, window["text"]] = window
+    return index
+
+
+def projected_results(projection, searches):
+    hits = []
     candidates = [event.get("result") for event in projection.get("feedback", ())]
     for item in projection.get("native_history", ()):
         if item["role"] == "tool":
-            candidates.append(loads(item["content"]).get("result"))
+            action = loads(item["content"])
+            candidates.append(action.get("result"))
+            hits.extend(search_hits(action))
     candidates.extend(projection.get("evidence_bodies", ()))
     resident = (row for row in projection.get("resident_material", ()) if "material_ref" in row)
     body = next(resident, None)
     for record in projection.get("history_index", ()):
         for action in record["actions"]:
+            hits.extend(search_hits(action))
             value = action.get("result")
             if not isinstance(value, dict):
                 continue
@@ -70,12 +95,18 @@ def projected_results(projection):
             if body and value.get("resident_body") and value.get("material_ref") == body["material_ref"]:
                 candidates.append({**value, **body})
                 body = next(resident, None)
+    if hits:
+        index = searches()
+        candidates.extend(index[key] for key in hits if key in index)
     return candidates
 
 
-def _confirmed_material(tx, case_id, projection, materials):
+def _confirmed_material(tx, case_id, actor, projection, materials):
     """Archive only exact delivered topology rows and mark actually present raw text."""
-    candidates = projected_results(projection)
+    def searches():
+        return search_index(row for _, row in tx.actor_events(case_id, actor, kinds=("action",)))
+
+    candidates = projected_results(projection, searches)
     pending = {ref for ref in materials if ref.startswith("topology:")}
     if pending:
         for row in tx.diagnosis_events(case_id):
@@ -239,7 +270,7 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
                   **({"dependencies": dependencies} if dependencies else {}),
                   **({"outstanding": outstanding} if receipts and outstanding else {}))
     if materials:
-        raw = _confirmed_material(tx, case_id, context["projection"], set(materials))
+        raw = _confirmed_material(tx, case_id, actor, context["projection"], set(materials))
         bodies = context["projection"].get("evidence_bodies", ())
         shared = [b["material_ref"] for b in bodies if b["material_ref"] in raw
                   and b["material_ref"].startswith("E")]

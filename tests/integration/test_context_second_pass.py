@@ -165,8 +165,10 @@ async def test_search_and_nested_recall_preserve_coverage(tmp_path):
     recalled = await call("recall_context", ref=first["turn"])
     await call("recall_context", ref=recalled["turn"])
     search, page, nested = [item["result"] for item in results(context())]
-    assert search["scanned_range"] == first["result"]["scanned_range"]
-    assert search["truncated"] and search["matches"][0]["match_range"] == [6, 10]
+    assert "scanned_range" not in search and "match_range" not in search["matches"][0]
+    assert search["truncated"] and search["matches"][0]["line"] == 1
+    assert page["interactions"][-1]["result"]["scanned_range"] == first["result"]["scanned_range"]
+    assert first["result"]["match_locations"][0]["match_range"] == [6, 10]
     assert page["interactions"][-1]["result"]["matching"] == "literal"
     assert nested["interactions"][-1]["result"] == page
 

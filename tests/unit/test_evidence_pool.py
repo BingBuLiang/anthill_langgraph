@@ -31,9 +31,9 @@ async def test_search_does_not_register_evidence(tmp_path):
     record("O2", b"one needle")
     query = dict(observations=["O1", "O2"], query="needle")
     first = (await call("search_observations", **query))["result"]
-    assert not first["match_locations"]
-    second = (await call("search_observations", cursor=first["next_cursor"], **query))["result"]
-    assert second["observation_id"] == "O2" and second["match_locations"]
+    assert first["next_page"] is None and first["search_complete"]
+    [hit] = first["match_locations"]
+    assert hit["restore"]["observation_id"] == "O2" and hit["match_range"] == [4, 10]
     with store.transaction(write=False) as tx:
         assert not tx.spans(row.case_id)
 

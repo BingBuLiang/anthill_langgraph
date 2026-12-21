@@ -9,6 +9,7 @@ from anthill.context.history import (
     historical_item,
     historical_sources,
     historical_views,
+    search_without_text,
 )
 from anthill.context.ledger import compact_ledger
 from anthill.contracts.base import strict_json
@@ -23,6 +24,8 @@ from anthill.host.history import (
     material_delivered,
     projected_results,
     raw_spans,
+    search_hits,
+    search_index,
     source_only_refs,
 )
 from anthill.topology.versions import topology_version
@@ -160,6 +163,9 @@ def _valid_boundary(tx, case_id, actor, events, state, units):
                 instance = acquisition(event["turn"], event["ordinal"])
                 ranges[instance] = ranges[pin] = len(result["text"].encode())
                 first_bytes[instance] = first_bytes[pin] = len(result["text"][:1].encode())
+            if result.get("_search_windows"):
+                # A search page can leave as a unit, never as a shortened line.
+                ranges[acquisition(event["turn"], event["ordinal"])] = 1
             if result.get("status") == "HISTORICAL_ONLY":
                 ranges["historical:" + result["evidence_id"]] = len(result["text"].encode())
     for key, row in historical_sources(events).items():
@@ -339,6 +345,9 @@ def _compact(record, index=()):
         value = action.get("result")
         name = action["name"]
         if action["outcome"] == "EXECUTED" and isinstance(value, dict):
+            if name == "search_observations" and any(search_hits(action)):
+                actions.append(action)
+                continue
             if name in {"query_topology", "search_observations", "search_evidence"}:
                 # Only exact, still visible results of the same tool may be shared.
                 origin = next(
@@ -701,8 +710,11 @@ def _historical_ranges(view):
             yield [turn, ordinal, row["evidence_id"], *piece["byte_range"]]
 
 
-def _origins(view):
+def _origins(view, searches):
     for turn, ordinal, action in _actions(view):
+        for hit in search_hits(action):
+            if hit in searches:
+                yield [turn, ordinal, searches[hit]["material_ref"]]
         result = action.get("result")
         if (
             isinstance(result, dict)
@@ -745,7 +757,7 @@ def _valid_bodies(before, after):
     return next(bodies, None) is None
 
 
-def _preserves_material(tx, case_id, actor, before, after, change, candidate, journal):
+def _preserves_material(tx, case_id, actor, before, after, change, candidate, journal, searches):
     manifest = after["source_revision"]["presentation"]
     expected = historical_sources(journal)
     keys = dict(_historical_rows(before))
@@ -755,7 +767,8 @@ def _preserves_material(tx, case_id, actor, before, after, change, candidate, jo
     historical_views(rows, candidate)
     if rows != dict(_historical_rows(after)):
         return False
-    prior, proposed = projected_results(before), projected_results(after)
+    prior = projected_results(before, lambda: searches)
+    proposed = projected_results(after, lambda: searches)
     originals, _ = raw_spans(tx, case_id, prior, before["material_refs"])
     pins = {p for p in after["material_refs"] if p.startswith(("window:", "E"))}
     resident_ranges = []
@@ -799,6 +812,9 @@ def _preserves_material(tx, case_id, actor, before, after, change, candidate, jo
         if isinstance(r, dict) and r.get("partial_for")
     }
     allowed = set(change.get("exits", ()))
+    for turn, ordinal, action in _actions(before):
+        if acquisition(turn, ordinal) in allowed:
+            allowed.update(searches[h]["material_ref"] for h in search_hits(action) if h in searches)
     pending = {}
     for row in after.get("undelivered", ()):
         pin = row["ref"]
@@ -870,7 +886,8 @@ def _preserves(tx, case_id, actor, before, after, change, candidate, journal):
         return False
     revision = after["source_revision"]
     manifest = revision["presentation"]
-    if revision.get("origins") != list(_origins(after)) or manifest.get("historical", []) != list(
+    searches = search_index(row for _, row in journal)
+    if revision.get("origins") != list(_origins(after, searches)) or manifest.get("historical", []) != list(
         _historical_ranges(after)
     ):
         return False
@@ -886,7 +903,7 @@ def _preserves(tx, case_id, actor, before, after, change, candidate, journal):
     ):
         return False
     if material_change and not _preserves_material(
-        tx, case_id, actor, before, after, change, candidate, journal
+        tx, case_id, actor, before, after, change, candidate, journal, searches
     ):
         return False
     sources = candidate.get("repeated_content_sources", {})
@@ -922,7 +939,7 @@ def _preserves(tx, case_id, actor, before, after, change, candidate, journal):
             return False
         if len(left) != len(right):
             return False
-        for prior, proposed in zip(left, right, strict=True):
+        for ordinal, (prior, proposed) in enumerate(zip(left, right, strict=True)):
             if prior == proposed:
                 continue
             a, b = prior.copy(), proposed.copy()
@@ -946,6 +963,10 @@ def _preserves(tx, case_id, actor, before, after, change, candidate, journal):
                         k: v for k, v in x.items() if k != "interactions"
                     } != {k: v for k, v in y.items() if k != "interactions"}:
                         return False
+                    continue
+                if (a == b and a.get("name") == "search_observations"
+                        and acquisition(turn, ordinal) in change.get("exits", ())
+                        and "matches" in x and y == search_without_text(x)):
                     continue
                 if "restore" in y:
                     original = x.get("partial_for", x.get("material_ref", ""))
@@ -1190,6 +1211,13 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             while needs_space() and length > 1:
                 length //= 2
                 trial(segments={**state["segments"], pin: length})
+
+    if needs_space():
+        for turn, ordinal, action in _actions(context["projection"]):
+            if not needs_space():
+                break
+            if any(search_hits(action)):
+                trial(exits=[*state["exits"], acquisition(turn, ordinal)])
 
     if needs_space() and context["events"] and context["projection"].get("evidence_bodies"):
         dependencies = source.get("dependencies", ())

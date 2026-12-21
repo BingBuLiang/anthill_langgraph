@@ -15,7 +15,7 @@ from anthill.evidence.coverage import range_gaps
 from anthill.evidence.pool import register_span
 from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES, MissingLine
 from anthill.evidence.read_reuse import observation_fresh
-from anthill.evidence.search import prepare_search
+from anthill.evidence.search import SEARCH_PAGE_SIZE, prepare_search
 from anthill.evidence.windows import (
     cached_window,
     delivered_before,
@@ -33,22 +33,23 @@ Offset = Annotated[int, Field(strict=True, ge=0)]
 
 
 class SearchObservations(StrictModel):
-    """Locate literal text in archived stdout, one observation per page. Use matches[].read
-    with read_observation for context. Empty matches apply only to this page.
-    Follow next_cursor. Locations are not citations."""
+    """Search full stdout. Return 10 matching lines at most, with text and line numbers.
+    Counts apply only to this page. Use page to jump directly. Pass matches[].read to
+    read_observation for context."""
 
     observations: tuple[ObservationId, ...] = Field(
         min_length=1,
         max_length=4,
-        description="Distinct O IDs (e.g. O1) with archived stdout, in search order.",
+        description="Distinct O IDs in search order.",
     )
     query: str = Field(
-        min_length=1, max_length=256, description="Literal text, up to 256 UTF-8 bytes."
+        min_length=1, max_length=256, description="Literal by default, ≤256 UTF-8 bytes."
     )
-    cursor: str | None = Field(
-        default=None,
-        max_length=80,
-        description="Use next_cursor with the same ordered observations and query.",
+    regex: bool = Field(default=False, description="Use RE2 syntax.")
+    ignore_case: bool = Field(default=False, description="Ignore case.")
+    page: int = Field(
+        default=1, ge=1, strict=True,
+        description="1-based page. Use next_page to continue with the same inputs.",
     )
 
     @field_validator("observations")
@@ -500,29 +501,29 @@ def read_observation(
     return run, commit
 
 
-def search_feedback(page, stamp, oid, ref, start, needle, next_cursor):
+def search_feedback(sources, locations, proposal, *, has_more):
+    truncated = any(item["truncated"] for item in sources)
     return {
         "status": "OK",
-        "observation_id": oid,
-        "stream": "stdout",
-        "blob_digest": ref.digest,
-        "archive_revision": stamp,
-        "matching": "literal",
-        "scanned_range": [start, page.scanned_until],
-        "truncated": ref.truncated,
-        "next_cursor": next_cursor,
-        "match_locations": [
-            {
-                "match_range": [match, match + len(needle)],
-                "restore": {"observation_id": oid, "line": line, "before": 1, "after": 1},
-            }
-            for (match, _), line in zip(page.windows, page.match_lines, strict=True)
-        ],
+        **sources[0],
+        "_other_sources": sources[1:],
+        "matching": "regex" if proposal.regex else "literal",
+        "ignore_case": proposal.ignore_case,
+        "truncated": truncated,
+        "page": proposal.page,
+        "page_size": SEARCH_PAGE_SIZE,
+        "has_more": has_more,
+        "next_page": proposal.page + 1 if has_more else None,
+        "search_complete": not has_more,
+        "match_locations": locations,
         "meaning": (
-            "Literal locations in the verified capture only, not a citation or absence."
-            + (" Capture truncated." if ref.truncated else "")
-            + (" Search incomplete. Pass next_cursor as cursor with the same inputs."
-               if next_cursor else "")
+            "Search complete. No matching text was found in the entire archived output. "
+            "This does not establish the absence of the underlying network event."
+            if not locations and not truncated and proposal.page == 1
+            else "Locations in verified captures only, not a citation or absence."
+            + (" Capture truncated." if truncated else "")
+            + (" More matches. Use next_page as page with the same inputs." if has_more else "")
+            + (" Page out of range. Try page 1." if not locations and proposal.page > 1 else "")
         ),
     }
 
@@ -535,7 +536,6 @@ def prepare_archive_search(tx, case_id, actor, proposal: SearchObservations, *, 
 
 
 PERMISSION_GUIDANCE = {
-    "ARCHIVE_CURSOR_INVALID": "Restart the search or use the cursor returned for the same query.",
     "ARCHIVE_SOURCE_STALE": "Obtain current authorized evidence before restoring this text.",
     "ARCHIVE_SOURCE_UNAVAILABLE": "Use another authorized observation or obtain current evidence.",
     "ARCHIVE_TEXT_DISABLED": "Raw archive text is unavailable; use authorized structured evidence.",

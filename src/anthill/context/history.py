@@ -16,7 +16,11 @@ from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 from anthill.evidence.search import search_locator_current
 from anthill.evidence.sources import inspection_visible, source_is_current, verified_restore
-from anthill.host.history import COGNITION_WRITE_EVENTS, material_delivered, source_only_refs
+from anthill.host.history import (
+    COGNITION_WRITE_EVENTS,
+    material_delivered,
+    source_only_refs,
+)
 from anthill.host.policy import cli_allowed
 from anthill.knowledge.tools import SkillLoadProposal, skill_identity
 from anthill.topology.versions import topology_id, topology_rows, topology_version
@@ -153,6 +157,20 @@ def historical_item(result):
 
 def acquisition(turn, ordinal):
     return f"historical:{turn}:{ordinal}"
+
+
+def search_without_text(result):
+    """Keep exact read locators when whole search lines cannot fit the context."""
+    matches = []
+    for hit in result["matches"]:
+        if "text" in hit:
+            hit = dict(hit, raw_delivery="CONTEXT_LIMIT")
+            del hit["text"]
+        matches.append(hit)
+    meaning = "Line text omitted for context limits. Use matches[].read with read_observation."
+    if result.get("next_page"):
+        meaning += " More matching lines. Use next_page as page with the same inputs."
+    return {**result, "matches": matches, "meaning": meaning}
 
 
 def historical_views(rows, state):
@@ -399,6 +417,17 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     has_body = raw and isinstance(result, dict) and "text" in result and "material_ref" in result
                     safe = can_replay(tx, case_id, actor, event, structure)
                     value = _project_feedback(event) if safe else {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
+                    if (safe and event["name"] == "search_observations"
+                            and isinstance(result, dict) and result.get("_search_windows")):
+                        if acquisition(*key) in state["exits"]:
+                            value["result"] = search_without_text(value["result"])
+                        for window in result["_search_windows"]:
+                            hit = value["result"]["matches"][window["index"]]
+                            if hit.get("text") != window["text"]:
+                                continue
+                            refs.add(window["material_ref"])
+                            origins.append([event["turn"], ordinal, window["material_ref"]])
+                            record_coverage(window, coverage)
                     if safe and event["name"] == "load_skill" and "result" in value:
                         value = {**value, "result": _project_skill_result(
                             value["result"], call, visible_bodies, event["turn"], ordinal,
@@ -564,7 +593,7 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
         # Legacy mutation payloads have no currently verifiable public view.
         return False
     if event["name"] in OBSERVATION_SEARCH_ACTIONS:
-        return search_locator_current(tx, case_id, result)
+        return allow_text and search_locator_current(tx, case_id, result)
     if event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"} and "text" in result:
         return allow_text and verified_restore(tx, case_id, result, material) is not None
     if pin := result.get("material_ref"):
@@ -673,21 +702,45 @@ def _project_feedback(event):
         observation = result["observation_id"]
         value = {
             "status": result["status"], "observation": observation,
-            "scanned_range": result["scanned_range"], "matching": result["matching"],
+            "matching": result["matching"],
             "truncated": result["truncated"], "stream": result["stream"],
             "matches": [{
-                "match_range": row["match_range"], "line": row["restore"]["line"],
-                "read": {"observation": observation,
+                "line": row["restore"]["line"],
+                "read": {"observation": row["restore"]["observation_id"],
                          "lines": [max(1, row["restore"]["line"] - row["restore"]["before"]),
                                    row["restore"]["line"] + row["restore"]["after"]]},
             } for row in result["match_locations"]],
-            "next_cursor": result["next_cursor"], "meaning": result["meaning"],
+            "meaning": result["meaning"],
         }
-        if result["status"] == "REUSED_QUERY":
+        if "page" in result:
+            for key in ("page", "page_size", "has_more", "next_page"):
+                value[key] = result[key]
+        for match, location in zip(value["matches"], result["match_locations"], strict=True):
+            if "raw_delivery" in location:
+                match["raw_delivery"] = location["raw_delivery"]
+        for window in result.get("_search_windows", ()):
+            value["matches"][window["index"]]["text"] = window["text"]
+        if result.get("_search_windows"):
+            value["meaning"] = (
+                "Matching lines are shown with original line numbers. "
+                "Use read_observation for surrounding context if needed."
+                + (" Capture truncated." if result["truncated"] else "")
+                + (" More matching lines. Use next_page as page with the same inputs."
+                   if result.get("next_page") else " Search complete.")
+            )
+        if result.get("next_cursor"):
+            value["meaning"] = "Historical search page. Restart at page 1 to browse matching lines."
+        if any(m.get("raw_delivery") == "ARCHIVE_DELIVERY_BUDGET" for m in value["matches"]):
+            value["meaning"] += " Raw output budget insufficient for some matching lines."
+        value["search_complete"] = result.get("search_complete", not result.get("next_cursor"))
+        value["ignore_case"] = result.get("ignore_case", False)
+        if result.get("_other_sources"):
+            del value["observation"]
+        if result["status"] == "REUSED_QUERY" and "page" in result:
             value["new_material"] = False
             value["guidance"] = (
-                "Same page. Pass next_cursor as cursor with the same observations and query."
-                if result["next_cursor"] else
+                "Same page. Use next_page as page with the same inputs."
+                if result.get("next_page") else
                 "Same page. No next page in this search. Use existing matches or change the query."
             )
     return {**event, "result": value}

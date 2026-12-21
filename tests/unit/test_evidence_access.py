@@ -181,32 +181,32 @@ async def test_utf8_boundaries_retry_and_incomplete_coverage(tmp_path):
         assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == 3
 
 
-async def test_search_overlap_cursor_and_actual_read_budget(tmp_path):
+async def test_search_overlap_pages_and_actual_read_budget(tmp_path):
     store = SQLiteDomainStore(tmp_path / "pages.db")
     record, call, _, actor, _ = archive_case(store)
-    record(data=b"a" * 17)
+    data = b"aaaaa\n" * 15
+    record(data=data)
     result = (await call("search_observations", query="aaa"))["result"]
-    cursor = result["next_cursor"]
-    assert cursor and "text" not in result and "material_ref" not in result
-    record(oid="O2", data=b"a" * 17)
-    for args in ({"query": "aa"}, {"query": "aaa", "observations": ["O2"]}):
-        rejected = await call("search_observations", cursor=cursor, **args)
-        assert rejected["outcome"] == "REJECTED" and rejected["reason_code"] == "ARCHIVE_CURSOR_INVALID"
-    extra = await call("search_observations", query="aaa", cursor=cursor, byte_range=[0, 12])
+    assert result["page"] == 1 and result["next_page"] == 2
+    assert "text" not in result and "material_ref" not in result
+    for args in ({"page": 0}, {"cursor": "old"}):
+        rejected = await call("search_observations", query="aaa", **args)
+        assert rejected["outcome"] == "REJECTED" and rejected["reason_code"] == "INVALID_ACTION"
+    extra = await call("search_observations", query="aaa", page=result["next_page"], byte_range=[0, 12])
     assert extra["outcome"] == "REJECTED" and extra["reason_code"] == "INVALID_ACTION"
-    page = (await call("search_observations", query="aaa", cursor=cursor))["result"]
-    assert page["next_cursor"] is None
+    page = (await call("search_observations", query="aaa", page=result["next_page"]))["result"]
+    assert page["next_page"] is None
     assert [m["match_range"] for m in result["match_locations"] + page["match_locations"]] == [
-        [i, i + 3] for i in range(15)
+        [i, i + 3] for i in range(0, len(data), 6)
     ]
     with store.transaction() as tx:
-        assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 34
+        assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 2 * len(data)
         assert not material_delivered(tx, CASE, actor)
         tx.record(CASE, kind="runtime_epochs", config_epoch="new", state_epoch="state")
-    stale = await call("search_observations", query="aaa", cursor=cursor)
+    stale = await call("search_observations", query="aaa", page=result["next_page"])
     assert stale["outcome"] == "REJECTED" and stale["reason_code"] == "ARCHIVE_SOURCE_STALE"
     with store.transaction(write=False) as tx:
-        assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 34
+        assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 2 * len(data)
         assert not tx.spans(CASE) and not material_delivered(tx, CASE, actor)
 
 
@@ -275,20 +275,156 @@ def test_span_storage_preserves_limits_per_window_and_case(tmp_path):
         assert len(tx.observation_spans(CASE, "O1")) == 10
 
 
-async def test_empty_first_search_page_preserves_later_hit(tmp_path):
+async def test_search_finds_late_hit_without_empty_page(tmp_path):
     store = SQLiteDomainStore(tmp_path / "later.db")
     record, call, context, _, _ = archive_case(store)
     row = record(data=b"x" * 109405 + b"VRRP", truncated=True)
-    await call("search_observations", query="VRRP")
+    action = await call("search_observations", query="VRRP")
     first = loads(context()["projection"]["native_history"][-1]["content"])["result"]
-    assert first["matches"] == [] and first["next_cursor"]
-    assert "Search incomplete" in first["meaning"] and "Capture truncated" in first["meaning"]
-    await call("search_observations", query="VRRP", cursor=first["next_cursor"])
-    last = loads(context()["projection"]["native_history"][-1]["content"])["result"]
-    assert last["matches"] and last["next_cursor"] is None
-    assert "Capture truncated" in last["meaning"]
+    assert action["result"]["match_locations"][0]["match_range"] == [109405, 109409]
+    assert first["matches"][0]["line"] == 1 and "match_range" not in first["matches"][0]
+    assert first["next_page"] is None and first["search_complete"]
+    assert "scanned_range" not in first and action["result"]["scanned_range"] == [0, 109409]
+    assert "Capture truncated" in first["meaning"]
     with store.transaction(write=False) as tx:
         assert tx.observation(CASE, "O1") == row and not tx.spans(CASE)
+
+
+@pytest.mark.parametrize("count", [0, 10, 11, 20])
+async def test_search_pages_only_for_actual_extra_matches(tmp_path, count):
+    store = SQLiteDomainStore(tmp_path / "matches.db")
+    record, call, _, _, _ = archive_case(store)
+    data = b"x" * 65535 + b"10.1.110\n" * count + b"10x1y110" + b"x" * 70000
+    record(data=data)
+    hits = []
+    for page in (1, 2):
+        result = (await call("search_observations", query="10.1.110", page=page))["result"]
+        assert len(result["match_locations"]) == min(10, count - len(hits))
+        hits.extend(result["match_locations"])
+        assert result["page"] == page and result["page_size"] == 10
+        assert result["has_more"] == (len(hits) < count)
+        assert result["next_page"] == (page + 1 if len(hits) < count else None)
+        assert result["search_complete"] == (len(hits) == count)
+        if not result["has_more"]:
+            assert result["scanned_range"][1] == len(data)
+            break
+    assert [m["match_range"][0] for m in hits] == [65535 + 9 * i for i in range(count)]
+
+
+async def test_regex_flags_and_cross_observation_jump(tmp_path):
+    store = SQLiteDomainStore(tmp_path / "regex.db")
+    record, call, context, _, _ = archive_case(store)
+    record(data="前缀\n".encode() + b"HRP-1\n" * 9)
+    record("O2", b"hrp-23\nHrP-456\n")
+    query = dict(observations=["O1", "O2"], query=r"hrp-\d+", regex=True, ignore_case=True)
+    await call("search_observations", page=2, **query)
+    last = loads(context()["projection"]["native_history"][-1]["content"])["result"]
+    assert last["search_complete"] and last["next_page"] is None
+    [hit] = last["matches"]
+    assert set(hit) == {"line", "read", "text"} and hit["line"] == 2
+    assert hit["text"] == "HrP-456\n"
+    assert last["page"] == 2 and not last["has_more"] and "next_cursor" not in last
+    with store.transaction(write=False) as tx:
+        assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == len(hit["text"].encode())
+    assert "HrP-456" in (await call(**hit["read"]))["result"]["text"]
+    with store.transaction(write=False) as tx:
+        assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == len(b"hrp-23\nHrP-456\n")
+    await call("search_observations", **query)
+    first = loads(context()["projection"]["native_history"][-1]["content"])["result"]
+    assert first["matching"] == "regex" and first["ignore_case"]
+    assert len(first["matches"]) == 10 and first["matches"][0]["line"] == 2
+    assert first["matches"][-1]["read"] == {"observation": "O2", "lines": [1, 2]}
+    assert first["page"] == 1 and first["next_page"] == 2 and first["has_more"]
+    for flag in ("regex", "ignore_case"):
+        outside = await call("search_observations", page=2, **(query | {flag: False}))
+        assert not outside["result"]["match_locations"]
+        assert "Page out of range" in outside["result"]["meaning"]
+
+
+async def test_search_checks_remaining_sources_and_rejects_stale_page(tmp_path):
+    store = SQLiteDomainStore(tmp_path / "sources.db")
+    record, call, context, *_ = archive_case(store)
+    record(data=b"hit\n" * 10)
+    other = record("O2", b"x" * 70000)
+    query = dict(observations=["O1", "O2"], query="hit")
+    action = await call("search_observations", **query)
+    result = loads(context()["projection"]["native_history"][-1]["content"])["result"]
+    assert not {"scanned_range", "scanned_ranges", "observation"} & result.keys()
+    assert action["result"]["scanned_range"] == [0, 40]
+    assert action["result"]["_other_sources"][0]["scanned_range"] == [0, 70000]
+    assert len(result["matches"]) == 10 and result["next_page"] is None
+    assert "_other_sources" not in result and "blob_digest" not in result
+    with store.transaction(write=False) as tx:
+        assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 70040
+
+    def change_second_source():
+        [path] = tmp_path.rglob(other.raw_output_refs[0].digest)
+        path.write_bytes(b"y" * 70000)
+
+    stale = await call("search_observations", pause=change_second_source, **query)
+    assert stale["result"] == {"status": "ARCHIVE_SOURCE_STALE"}
+
+
+async def test_search_returns_exact_distinct_lines_and_meters_only_new_bytes(tmp_path):
+    store = SQLiteDomainStore(tmp_path / "grep.db")
+    lines = ["  接口 HRP HRP\r\n", "private\n", "HRP tail"]
+    data = "".join(lines).encode()
+    first = len(lines[0].encode())
+    last = data.index(b"HRP tail")
+    cost = first + len(data) - last
+    record, call, context, actor, _ = archive_case(store, quotas={Budget.MODEL_RAW_BYTES: cost})
+    record(data=data)
+    await call("search_observations", query="HRP")
+    view = context()
+    result = loads(view["projection"]["native_history"][-1]["content"])["result"]
+    assert [(m["line"], m["text"]) for m in result["matches"]] == [(1, lines[0]), (3, lines[2])]
+    assert set(result) == {
+        "status", "observation", "matching", "truncated", "stream", "matches", "meaning",
+        "page", "page_size", "has_more", "next_page", "search_complete", "ignore_case",
+    }
+    assert all(set(hit) == {"line", "text", "read"} for hit in result["matches"])
+    assert result["matches"][1]["read"] == {"observation": "O1", "lines": [2, 4]}
+    assert "private" not in str(result) and "read_observation" in result["meaning"]
+    with store.transaction(write=False) as tx:
+        assert not material_delivered(tx, CASE, actor) and not tx.spans(CASE)
+    again = await call("search_observations", query="HRP", presented=view)
+    assert again["outcome"] == "EXECUTED"
+    repeated = loads(context()["projection"]["native_history"][-1]["content"])["result"]
+    assert repeated["matches"] == result["matches"]
+    with store.transaction(write=False) as tx:
+        assert material_delivered(tx, CASE, actor) == {
+            f"window:O1:0:{first}", f"window:O1:{last}:{len(data)}",
+        }
+    saved = await call("record_evidence", observation_id="O1", line_ranges=[[1, 1], [3, 3]])
+    assert saved["result"]["evidence_refs"] == ["E1", "E2"]
+    with store.transaction(write=False) as tx:
+        assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == cost
+
+
+async def test_multiline_search_resumes_inside_one_match(tmp_path):
+    record, call, context, *_ = archive_case(SQLiteDomainStore(tmp_path / "multi.db"))
+    lines = [f"row {n}\n" for n in range(1, 13)]
+    record(data="".join(lines).encode())
+    args = dict(query=r"(?s)row 1\n.*row 12", regex=True)
+    await call("search_observations", **args)
+    first = loads(context()["projection"]["native_history"][-1]["content"])["result"]
+    assert len(first["matches"]) == 10 and first["next_page"]
+    await call("search_observations", **args, page=first["next_page"])
+    last = loads(context()["projection"]["native_history"][-1]["content"])["result"]
+    assert last["search_complete"] and not last["next_page"]
+    assert [(m["line"], m["text"]) for m in first["matches"] + last["matches"]] == list(
+        enumerate(lines, 1)
+    )
+
+
+async def test_search_literal_case_and_invalid_regex(tmp_path):
+    record, call, *_ = archive_case(SQLiteDomainStore(tmp_path / "flags.db"))
+    record(data=b"HRP.1 hrpx1")
+    assert not (await call("search_observations", query="hrp.1"))["result"]["match_locations"]
+    hit = await call("search_observations", query="hrp.1", ignore_case=True)
+    assert [m["match_range"] for m in hit["result"]["match_locations"]] == [[0, 5]]
+    invalid = await call("search_observations", query="[", regex=True)
+    assert invalid["outcome"] == "REJECTED" and "RE2" in str(invalid["detail"])
 
 
 async def test_truncated_line_continuation_ignores_visible_suffix(tmp_path):

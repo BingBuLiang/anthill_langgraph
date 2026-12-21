@@ -94,7 +94,8 @@ async def test_first_result_reaches_next_turn_once(tmp_path, monkeypatch, new):
     result = seen[-1]["projection"]["feedback"][1]
     assert result["name"] == new[0] and result["outcome"] == "EXECUTED"
     if new == SEARCH:
-        assert result["result"]["matches"][0]["match_range"] == [0, 7]
+        hit = result["result"]["matches"][0]
+        assert hit["line"] == 1 and hit["text"] == "command\n"
     assert events(store)[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"
 
 

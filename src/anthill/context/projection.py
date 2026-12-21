@@ -30,6 +30,7 @@ from anthill.host.history import (
     assigned_hypotheses,
     covered_spans,
     projected_results,
+    search_index,
     raw_spans,
     delivered_requests,
     replyable_requests,
@@ -273,7 +274,7 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
 
 
 def _project_evidence(tx, case_id, actor, output, refs, material, delivered, source_refs,
-                      shared, chosen, excluded, segments):
+                      shared, chosen, excluded, segments, searches):
     source_refs = source_refs | shared | chosen
     # Additional visible spans are locators only and never grant another actor a receipt.
     index = output.setdefault("evidence_index", [])
@@ -287,7 +288,7 @@ def _project_evidence(tx, case_id, actor, output, refs, material, delivered, sou
     pins = ((shared | chosen) & indexed) - excluded - partial
     if pins and output["_coverage"]:
         # Check the independent tool results before staging any automatic copies.
-        slices = raw_spans(tx, case_id, projected_results(output), refs)
+        slices = raw_spans(tx, case_id, projected_results(output, searches), refs)
         pins.difference_update(covered_spans(tx, case_id, slices, pins))
     if pins:
         _share_bodies(tx, case_id, actor, output, pins, refs, delivered | chosen, segments)
@@ -343,11 +344,14 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
               for pin in (*entry.get("resident_evidence", ()), *entry.get("evidence_prefixes", {}).values())
               if pin not in excluded}
 
+    def searches():
+        return search_index(action for _, actions in history for action in actions)
+
     def presentation():
         view = present(output, units, boundary)
         if view.get("evidence_index"):
             pins = set(view["material_refs"])
-            slices = raw_spans(tx, case_id, projected_results(view), pins)
+            slices = raw_spans(tx, case_id, projected_results(view, searches), pins)
             # An authorized locator can be fully present in this request's windows.
             # Only verified spans join the manifest used for delivery confirmation.
             indexed = {row["version_ref"] for row in view["evidence_index"]}
@@ -383,7 +387,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             )
         if "inspect_evidence" in roles.get(role).tool_tags or chosen:
             _project_evidence(tx, case_id, actor, output, refs, material, delivered, locators,
-                              shared, chosen, excluded, boundary["segments"])
+                              shared, chosen, excluded, boundary["segments"], searches)
         output["material_refs"] = sorted(refs)
         return presentation()
 
@@ -536,7 +540,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         output.update(diagnostic)
         refs.update(row["result_ref"] for row in diagnostic.get("diagnostic_coverage", ()))
     _project_evidence(tx, case_id, actor, output, refs, material, delivered, source_refs,
-                      shared, chosen, excluded, boundary["segments"])
+                      shared, chosen, excluded, boundary["segments"], searches)
     request = None
     if verification and assigned:
         active = tx.active_request(case_id, actor)

@@ -250,8 +250,13 @@ def metered_ranges(tx, case_id, actor, observation_id, ref):
     selected = set()
     for _, event in tx.actor_events(case_id, actor, kinds=("action",)):
         result = event.get("result")
-        if (event["outcome"] != "EXECUTED" or not isinstance(result, dict)
-                or result.get("observation_id") != observation_id):
+        if event["outcome"] != "EXECUTED" or not isinstance(result, dict):
+            continue
+        for window in result.get("_search_windows", ()):
+            if (window["observation_id"] == observation_id
+                    and window["_archive_digest"] == ref.digest):
+                prior.append((window["start_byte"], window["end_byte"], ""))
+        if result.get("observation_id") != observation_id:
             continue
         if event["name"] == "record_evidence":
             selected.update(result["evidence_refs"])

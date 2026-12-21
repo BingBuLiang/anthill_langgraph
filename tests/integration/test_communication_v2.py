@@ -195,7 +195,7 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
     for menu in menus.values():
         search = menu["search_observations"]
         assert "only to this page" in search["description"]
-        assert "next_cursor" in search["parameters"]["properties"]["cursor"]["description"]
+        assert "next_page" in search["parameters"]["properties"]["page"]["description"]
         for name in {"request", "report"} & menu.keys():
             assert not {"if", "then", "else", "oneOf", "allOf"} & menu[name]["parameters"].keys()
     report = menus[HVA]["report"]["parameters"]["properties"]
