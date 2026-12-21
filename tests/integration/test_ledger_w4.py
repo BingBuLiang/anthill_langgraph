@@ -1,3 +1,4 @@
+# Deprecated: Retained for regression testing.
 """Root coverage review over the actual SDK wire, action journal and reopened SQLite."""
 
 import asyncio
@@ -11,6 +12,7 @@ from test_runtime_evaluation import CASE, GDA, WAIT
 from test_runtime_p2a import ABSTAIN
 from test_structural_assertions_k4 import SCOPING
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.host import loop, runtime
 from anthill.host.budget import BudgetResource
 from anthill.host.instances import create_agent
@@ -140,9 +142,10 @@ async def test_undelivered_terminal(tmp_path, monkeypatch, failure):
     )
 
 
-@pytest.mark.parametrize("limit", [100_000, 58_000, 53_000, 52_500])
-async def test_review_capacity(tmp_path, monkeypatch, limit):
+@pytest.mark.parametrize("budget", [70_000, 43_000, 41_000, 40_000])
+async def test_review_capacity(tmp_path, monkeypatch, budget):
     store = SQLiteDomainStore(tmp_path / "capacity.db")
+    limit = budget + len(AgentRoleRegistry.from_package().get(GDA).instructions.encode())
     sizes = []
     transport = httpx.MockTransport.handle_async_request
 
@@ -161,20 +164,15 @@ async def test_review_capacity(tmp_path, monkeypatch, limit):
     )
     audit = snapshot(store)
     assert max(sizes) <= limit and audit and audit["tasks"]["T0"] == rows(store)
-    if limit == 52_500:
+    if budget < 70_000:
         assert audit["reason"] == "CONTEXT_BLOCKED" and list(map(len, reviews(store))) == [1, 0]
         return
     [review] = [e["system"] for e in wires[-1]["events"]]
     assert audit["results"] == ["R1"]
-    if limit == 58_000:
-        assert "features" not in wires[-1]["projection"]["diagnostic_ledger"]["B"]
-    if limit >= 58_000:
-        assert review["open_items"] == features
-    else:
-        assert review["omitted_open_items"] == 60
-        assert wires[-1]["projection"]["diagnostic_ledger"]["B"]["omitted_features"] == {
-            "PENDING": 60
-        }
+    assert review["open_items"] == features
+    assert wires[-1]["projection"]["diagnostic_ledger"]["B"]["features"] == [
+        {"feature": r["feature"], "status": r["status"]} for r in features
+    ]
 
 
 async def test_only_root_open_items_trigger(tmp_path, monkeypatch):

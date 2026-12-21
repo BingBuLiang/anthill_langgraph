@@ -253,12 +253,20 @@ def _read_progress(action, invocation, confirmed):
         return True
     # A cache hit can restore bytes missing from this invocation's confirmed input.
     result = action.get("result")
-    if (action["name"] not in OBSERVATION_READ_ACTIONS | {"read_cli"}
+    if (action["name"] not in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS | {"read_cli"}
             or action["outcome"] != "EXECUTED" or not isinstance(result, dict)
-            or result.get("status") not in {"OK", "SUCCEEDED"} or not result.get("text")
             or result.get("error_code")):
         return False
     resident = invocation["basis"].get("presentation", {}).get("resident", ())
+    if action["name"] in OBSERVATION_SEARCH_ACTIONS:
+        if result.get("status") not in {"OK", "REUSED_QUERY"}:
+            return False
+        return any(
+            window.get("text") and not window_visible(window, resident, confirmed)
+            for window in result.get("_search_windows", ())
+        )
+    if result.get("status") not in {"OK", "SUCCEEDED"} or not result.get("text"):
+        return False
     return not window_visible(result, resident, confirmed)
 
 

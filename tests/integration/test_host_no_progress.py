@@ -13,6 +13,7 @@ from test_runtime_p2a import ABSTAIN
 
 from anthill.context.projection import model_input
 from anthill.host import loop, runtime
+from anthill.host.budget import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
@@ -174,6 +175,84 @@ async def test_new_bytes_in_overlapping_sibling_reset_last_correction(tmp_path, 
     assert "stall_feedback" not in wires[9]
     assert review["outcome"] == "EXECUTED"
     assert not stalled(log)
+
+
+@pytest.mark.parametrize("scenario", ["new", "mixed", "first", "visible", "miss", "locator"])
+async def test_search_on_last_read_correction(tmp_path, monkeypatch, scenario):
+    store = SQLiteDomainStore(tmp_path / "search.db")
+    head = "route existing\n"
+    prefix = head.ljust(8191, "x") + "\n"
+    tail = "route tail-marker\n"
+    term = {"mixed": "route", "visible": "existing", "miss": "absent"}.get(scenario, "tail")
+    search = ("search_observations", {"observations": ["O1"], "query": term})
+    review = ("read_observation", {"observation": "O1", "byte_range": [0, len(head)]})
+    last = [search, review] if scenario == "first" else [review, search]
+    record = ("record_evidence", {"observation_id": "O1", "line_ranges": [[3, 3]]})
+    steps = iter([[read("ip addr")], *([[review]] * 7), last, [record], [WAIT], [WAIT]])
+    submitted = []
+    limit = len(prefix) if scenario == "locator" else len(prefix + tail)
+    _, wires, _ = await run_captures(
+        store, monkeypatch, lambda _: next(steps), {"EXAMPLE": {"ip addr": prefix + tail}},
+        quotas={BudgetResource.NETWORK_READ: 1, BudgetResource.MODEL_RAW_BYTES: limit},
+        submitted=submitted,
+    )
+    log = journal(store)
+    turns = [e for e in log if e["kind"] == "invoked"]
+    assert [ctx["stall_feedback"]["remaining_corrections"] for ctx in wires[6:9]] == [3, 2, 1]
+    assert "tail-marker" not in str(submitted[8])
+    batch = [e for e in log if e["kind"] == "action" and e["turn"] == turns[8]["turn"]]
+    reviewed, hit = batch[::-1] if scenario == "first" else batch
+    if scenario == "first":
+        assert reviewed["outcome"] == "EXECUTED"
+    else:
+        assert reviewed["reason_code"] == BLOCK
+    result = hit["result"]
+    assert result["status"] == "OK"
+    if scenario in {"visible", "miss", "locator"}:
+        assert len(wires) == 9 and len(stalled(log)) == 1
+        assert len(result["match_locations"]) == (0 if scenario == "miss" else 1)
+        assert len(result["_search_windows"]) == (1 if scenario == "visible" else 0)
+        return
+
+    assert len(wires) == 12 and not stalled(log)
+    assert [w["text"] for w in result["_search_windows"]] == (
+        [head, tail] if scenario == "mixed" else [tail]
+    )
+    assert "tail-marker" in str(submitted[9]) and "stall_feedback" not in wires[9]
+    assert "read_guard" not in turns[9] and "no_progress_rounds" not in turns[9]
+    receipt = next(e for e in log if e["kind"] == "material_delivered"
+                   and e["turn"] == turns[9]["turn"])
+    assert result["_search_windows"][-1]["material_ref"] in receipt["raw_spans"]
+    [saved] = [e for e in log if e.get("name") == "record_evidence"]
+    assert saved["result"]["status"] == "RECORDED"
+
+
+async def test_search_restores_evicted_line_then_visible_cache_hit_counts_as_review(
+    tmp_path, monkeypatch,
+):
+    store = SQLiteDomainStore(tmp_path / "restore-search.db")
+    submitted = []
+
+    def count(messages, tools):
+        return 8192 if len(submitted) == 8 and "tail-marker" in str(messages) else 100
+
+    captures = CAPTURE | {"OTHER": {"ip addr": "route tail-marker\n"}}
+    search = ("search_observations", {"observations": ["O2"], "query": "tail"})
+    cli = [read("ip addr", device) for device in captures]
+    steps = iter([cli, *([[A]] * 7), [A, search], [search], [WAIT], [WAIT]])
+    _, wires, _ = await run_captures(
+        store, monkeypatch, lambda _: next(steps), captures, submitted=submitted,
+        provider_options={"provider_input_token_count": count},
+    )
+    log = journal(store)
+    assert [("tail-marker" in str(w)) for w in submitted[7:10]] == [True, False, True]
+    assert wires[8]["stall_feedback"]["remaining_corrections"] == 1
+    assert "stall_feedback" not in wires[9] and not stalled(log)
+    searches = [e for e in log if e["kind"] == "action" and e["name"] == "search_observations"]
+    assert [e["result"]["status"] for e in searches] == ["OK", "REUSED_QUERY"]
+    turns = [e for e in log if e["kind"] == "invoked"]
+    assert [t.get("no_progress_rounds", 0) for t in turns[9:11]] == [0, 1]
+    assert all("read_guard" not in t for t in turns[9:11])
 
 
 def test_suggestions_follow_effective_menu_and_visible_versions():

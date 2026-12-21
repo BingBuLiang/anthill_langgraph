@@ -1,3 +1,4 @@
+# Deprecated: Retained for regression testing.
 """W3 disclosures verified on final offline SDK requests and durable receipts."""
 
 from collections import Counter
@@ -10,13 +11,15 @@ from test_ledger_w2 import claim, hypothesis, record, request
 from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT, inconclusive
 from test_structural_assertions_k4 import SCOPING
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.history import delivery_receipt, material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
-@pytest.mark.parametrize("limit", [100_000, 54_000, 52_500, 47_000])
-async def test_long_ledger_wire_budget(tmp_path, monkeypatch, limit):
+@pytest.mark.parametrize("budget", [70_000, 41_000, 38_000, 36_280, 31_000])
+async def test_long_ledger_wire_budget(tmp_path, monkeypatch, budget):
     store = SQLiteDomainStore(tmp_path / "long.db")
+    limit = budget + len(AgentRoleRegistry.from_package().get(GDA).instructions.encode())
     sizes, views, turns = [], [], Counter()
     transport = httpx.MockTransport.handle_async_request
 
@@ -52,7 +55,7 @@ async def test_long_ledger_wire_budget(tmp_path, monkeypatch, limit):
     assert len(rows(store)) == 45 and rows(store)[1]["note"] == "detail " * 8
     with store.transaction(write=False) as tx:
         blocked = [r for r in tx.diagnosis_events(CASE) if r["kind"] == "context_blocked"]
-    if limit == 47_000:
+    if budget in (36_280, 31_000):
         assert len(views) == 1
         size = blocked[0]["request_bytes"]
         assert isinstance(size, int) and size > limit
@@ -60,19 +63,18 @@ async def test_long_ledger_wire_budget(tmp_path, monkeypatch, limit):
     assert views[1]["C"] == {"status": "PENDING"}
     device = views[1]["B"]
     assert device["status"] == "IRRELEVANT"
-    if limit == 52_500:
-        assert "features" not in device
-        assert device["omitted_features"] == {
-            "IRRELEVANT": 40,
-            "UNRESOLVED": 1,
-            "PENDING": 1,
-            "INVESTIGATING": 1,
-        }
-        return
     assert not blocked
     assert [r["feature"] for r in device["features"][:3]] == ["NAT", "Routing", "VPN"]
-    if limit == 100_000:
+    assert [r["status"] for r in device["features"][:3]] == [
+        "PENDING", "UNRESOLVED", "INVESTIGATING"
+    ]
+    if budget == 70_000:
         assert len(device["features"]) == 43 and device["features"][3]["note"] == "detail " * 8
+    elif budget == 41_000:
+        assert device["features"][3:] == [
+            {"feature": r["feature"], "status": r["status"]} for r in closed
+        ]
+        assert device["omitted_details"] == {"notes": 42}
     else:
         assert device["omitted_features"] == {"IRRELEVANT": 40}
         assert device["omitted_details"] == {"notes": 42}

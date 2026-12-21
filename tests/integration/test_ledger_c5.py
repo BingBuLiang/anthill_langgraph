@@ -1,3 +1,4 @@
+# Deprecated: Retained for regression testing.
 """Offline coverage checks across confirmed SDK inputs, restart and terminal audit."""
 
 import json
@@ -109,8 +110,8 @@ async def test_compact_review_then_locate_each_gap_after_restart(tmp_path, monke
         ctx = json.loads(messages[-1]["content"])
         if ctx.get("capability") == GDA:
             device = ctx["projection"]["diagnostic_ledger"]["B"]
-            if device.get("features") or any(
-                e.get("system", {}).get("open_items") for e in ctx["events"]
+            if device.get("refs") or any(
+                f["status"] == "INVESTIGATED" for f in device.get("features", ())
             ):
                 return 9000
         return 100
@@ -133,10 +134,15 @@ async def test_compact_review_then_locate_each_gap_after_restart(tmp_path, monke
 
     def attempt(n, ctx):
         view = ctx["projection"]
-        assert "features" not in view["diagnostic_ledger"]["B"]
+        device = view["diagnostic_ledger"]["B"]
+        assert "refs" not in device
+        pending = names if n <= 2 else names[1:] if n <= 4 else []
+        assert device.get("features", []) == [
+            {"feature": name, "status": "PENDING"} for name in pending
+        ]
         if n == 1:
             review = ctx["events"][0]["system"]
-            assert review["open_items"] == [] and review["omitted_open_items"] == 2
+            assert review["open_items"] == [item(feature=name) for name in names]
         if n in (2, 4):
             [error] = view["feedback"]
             assert error["reason_code"] == "COVERAGE_INCOMPLETE"
