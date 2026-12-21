@@ -1,6 +1,7 @@
 """History-derived feedback for the next decision, without scheduling changes."""
 
 from json import dumps
+from re import fullmatch
 
 from pydantic import ValidationError
 
@@ -192,23 +193,21 @@ def topology_discovery_feedback(journal, actor):
     }
 
 
-def action_identity(call, *, exact=False):
+def action_identity(call):
     fn = call["function"]
     name = fn["name"]
     try:
         args = strict_json(fn["arguments"])
     except (TypeError, ValueError, RecursionError):
         return (name, fn["arguments"]), {}
-    # Keep every field for admission unless the tool schema proves equivalence.
-    archive = name in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS
-    if isinstance(args, dict) and (not exact or archive):
+    if isinstance(args, dict):
         if name in {"read_cli"}:
             args.pop("purpose", None)
             if args.pop("refresh_reason", None):
                 args["refresh_reason"] = True
             if args.get("hypothesis_refs") == []:
                 args.pop("hypothesis_refs")
-        if archive:
+        if name in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS:
             try:
                 model = ReadObservation if name in OBSERVATION_READ_ACTIONS else SearchObservations
                 internal = model.model_validate(args)
@@ -224,6 +223,12 @@ def action_identity(call, *, exact=False):
                 if isinstance(args.get(field), list):
                     args[field] = sorted(args[field], key=str)
     return (name, dumps(args, sort_keys=True)), args
+
+
+def rejection_signature(event):
+    # SQLite restores JSON arrays as lists, including validation tuples.
+    payload = dumps((event.get("detail"), event.get("result")), sort_keys=True)
+    return event["outcome"], event.get("reason_code"), event.get("guidance"), payload
 
 
 def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds=False,
@@ -324,6 +329,8 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
         return start
 
     def outcome(event):
+        if event["outcome"] == "REJECTED":
+            return rejection_signature(event), False
         name, result = event["name"], event.get("result")
         fresh = False
         if isinstance(result, dict):
@@ -350,16 +357,19 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
             elif name in OBSERVATION_SEARCH_ACTIONS | {"query_topology"}:
                 ignored = {"reused_result", "_selection_version"}
                 result = {k: v for k, v in result.items() if k not in ignored}
+                if result.get("status") == "REUSED_QUERY":
+                    result["status"] = "OK"
         signature = (event["outcome"], event.get("reason_code"), event.get("detail"),
                      event.get("guidance"), result)
         return signature, fresh
 
-    # Scan backwards once for the latest distinct actions. A changed result or actual
-    # acquisition starts a new series for that key only. Include its first execution.
+    # Match each latest outcome independently. Only a complete round can establish
+    # that an action changed results: siblings may have different admission outcomes.
     counts, latest, stopped = {}, {}, set()
     last_round = {}
     tools = {current_name(event["name"]) for event in history[-1][1]}
     for offset, (reply, events) in enumerate(reversed(history)):
+        seen = set()
         calls = reply.get("tool_calls", ())
         if not offset and len(calls) != len(events):
             return
@@ -371,7 +381,7 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                 continue
             if not read_rounds and offset and current_name(call["function"]["name"]) not in tools:
                 continue
-            (name, payload), args = action_identity(call, exact=rejection_rounds)
+            (name, payload), args = action_identity(call)
             key = current_name(name), payload
             if (not rejection_rounds and key[0] == "request" and i < len(events)
                     and isinstance(args, dict)):
@@ -383,14 +393,23 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                     and events[i].get("request_id")):
                 # The accepted ID captures exact bindings and changes on reopening.
                 key = ("request", events[i]["request_id"])
-            if key in stopped or (not read_rounds and offset and key not in latest):
-                continue
+            identity = key
+            seen.add(identity)
             if i >= len(events) or current_name(events[i]["name"]) != key[0]:
-                stopped.add(key)
+                if read_rounds:
+                    stopped.add(key)
                 continue
             event = events[i]
-            if rejection_rounds and offset > last_round.get(key, -1) + 1:
-                stopped.add(key)
+            signature, fresh = outcome(event)
+            if not read_rounds:
+                if event["outcome"] == "REJECTED":
+                    # A protective receipt retains detail/result but replaces code and guidance.
+                    marker = (*identity, (REPEATED_DENIAL, signature[-1]))
+                    key = (marker if event.get("reason_code") == REPEATED_DENIAL or marker in latest
+                           else (*identity, signature))
+                else:
+                    key = (*identity, dumps(signature, sort_keys=True))
+            if key in stopped or (not read_rounds and offset and key not in latest):
                 continue
             # A Host block preserves the streak but supplies neither a result nor a vote.
             if event.get("reason_code") == REPEATED_DENIAL:
@@ -398,7 +417,6 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                 counts.setdefault(key, 0)
                 last_round[key] = offset
                 continue
-            signature, fresh = outcome(event)
             if read_rounds:
                 result = event.get("result") or {}
                 signature = (signature, result.get("status"), result.get("_archive_digest"),
@@ -427,11 +445,19 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                 last_round[key] = offset
             if fresh:
                 stopped.add(key)
+        if not read_rounds:
+            for key in latest.keys() - stopped:
+                if (rejection_rounds or key[:-1] in seen) and last_round.get(key) != offset:
+                    stopped.add(key)
 
     for key in reversed(latest):
         if counts[key] >= 2:
             call, event, _, _ = latest[key]
-            yield key, call, event, counts[key]
+            # Protected turns extend the consecutive interval, not the real call count.
+            if rejection_rounds:
+                yield key[:-1], call, event, last_round[key] + 1
+            else:
+                yield key, call, event, counts[key]
 
 
 def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execution=None,
@@ -454,7 +480,7 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
                 (row for row in result.get("operations", ()) if row.get("code")), detail,
             ))
         code = event.get("reason_code") or detail.get("code") or result.get("error_code")
-        notice = {"tool": name, "last_tool_call_id": call["id"], "count": count,
+        notice = {"tool": name, "last_tool_call_id": call["id"], "count": count, "count_unit": "calls",
                   "outcome": status, "status": result.get("status", status)}
         if result.get("status") == "ALL_OBSERVATION_TEXT_DELIVERED":
             notice.update(new_material=False, reason="No unseen capture text remains.",
@@ -522,6 +548,17 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
         if result.get("cli_status"):
             notice["cli_status"] = result["cli_status"]
         if status == "REJECTED":
+            if name == "read_cli" and detail.get("device") and code == "COMMAND_FAMILY_DENIED":
+                # Only echo short public command names, never free-form operands or purposes.
+                _, args = action_identity(call)
+                device, command = detail["device"], args.get("command", "")
+                if fullmatch(r"[a-zA-Z0-9_.:-]{1,64}", device):
+                    notice["arguments"] = {"device": device}
+                    if fullmatch(
+                        r"(?i)(display|show) (clock|version|interfaces?|ip|route|arp|lldp|bgp|ospf|vlan)"
+                        r"|ip (addr|route|link)", command,
+                    ):
+                        notice["arguments"]["command"] = command
             model = {
                 "read_observation": ReadObservation, "search_observations": SearchObservations,
                 "record_evidence": RecordEvidence, "inspect_evidence": InspectEvidenceAction,

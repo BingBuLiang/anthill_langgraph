@@ -13,7 +13,13 @@ from uuid import uuid4
 from anthill.agents.models import AgentBlueprint
 from anthill.communication.tools import correctable_report
 from anthill.context.checkpoint import prepare
-from anthill.context.feedback import REPEATED_DENIAL, STALL_ROUNDS, repeated_actions
+from anthill.context.feedback import (
+    REPEATED_DENIAL,
+    STALL_ROUNDS,
+    action_identity,
+    rejection_signature,
+    repeated_actions,
+)
 from anthill.context.projection import load_context, model_input
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.coverage import range_gaps
@@ -773,36 +779,41 @@ async def _turn(
                           validate_report, admit_finish)
 
 
-def _denial_guard(tx, case_id, actor, task_id, turn):
-    """Only stable admission failures. Transient errors and pending work keep their retry paths."""
-    history = tx.history(case_id, actor)
-    if len(history) < READ_BLOCK_ROUNDS:
-        return {}, False
-    previous = history[-1][1]
-    if not any(e["outcome"] == "REJECTED" for e in previous):
-        return {}, False
-    invocation = tx.invocation(case_id, turn)
-    basis = invocation.get("basis") or {}
-    guarded = {
-        key: event["reason_code"]
-        for key, _, event, count in repeated_actions(
-            history, journal=tx.diagnosis_events(case_id), actor=actor, task_id=task_id,
-            execution=basis.get("execution"), rejection_rounds=True,
-        )
-        if count >= READ_BLOCK_ROUNDS and event["outcome"] == "REJECTED"
-        and event.get("reason_code") in {
+def _denial_guard(history, journal, actor, task_id, execution):
+    """Only stable, observed rejections qualify for finite recovery."""
+    denials = {}
+    for key, _, event, count in repeated_actions(
+        history, journal=journal, actor=actor, task_id=task_id,
+        execution=execution, rejection_rounds=True,
+    ):
+        if count < READ_BLOCK_ROUNDS or event["outcome"] != "REJECTED":
+            continue
+        if correctable_report(event) or event.get("reason_code") in {
             "ARCHIVE_SOURCE_UNAVAILABLE", "EVIDENCE_UNAVAILABLE", "COMMAND_FAMILY_DENIED",
             "DEVICE_OUTSIDE_SCOPE", "INVALID_ACTION", "json_invalid", "duplicate_json_key",
             "UNSAFE_SYNTAX", "INVALID_COMMAND", "EMPTY_COMMAND", "COMMAND_TOO_LONG",
-            "MODE_SWITCH_OR_WRITE_DENIED", "SENSITIVE_COMMAND_DENIED",
-        }
-        and not (key[0] in invocation.get("menu", ()) and any(
-            issue.get("error_type") == "TOOL_NOT_EXPOSED" for issue in event.get("detail", ())
-        ))
-    }
-    correcting = (any(e.get("reason_code") == REPEATED_DENIAL for e in previous)
-                  and not any(map(_read_progress, previous)))
-    return guarded, correcting
+            "MODE_SWITCH_OR_WRITE_DENIED", "SENSITIVE_COMMAND_DENIED", "FINISH_PROPOSAL_REQUIRED",
+        }:
+            denials.setdefault(key, []).append((event, count))
+    return denials
+
+
+def _new_batch_result(history, journal, actor, task_id, execution):
+    """Give an unseen successful result a turn, irrespective of its diagnostic value."""
+    actions = history[-1][1]
+    successes = {e["ordinal"] for e in actions if e["outcome"] in {"EXECUTED", "ACCEPTED"}
+                 and e["name"] != "wait"}
+    if not successes:
+        return False
+    occurrences = {}
+    for key, _, _, _ in repeated_actions(
+        history, journal=journal, actor=actor, task_id=task_id, execution=execution,
+        occurrences=occurrences,
+    ):
+        matches = occurrences[key]
+        if any(t != actions[0]["turn"] for t, _ in matches):
+            successes.difference_update(i for t, i in matches if t == actions[0]["turn"])
+    return bool(successes)
 
 
 async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, resolve, available,
@@ -811,20 +822,30 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
         _, message, _ = tx.turn(case_id, turn)
         _, limits = tx.execution(case_id)
         wait = not message["tool_calls"]
-        denials, correcting = _denial_guard(tx, case_id, actor, row.get("task_id"), turn)
+        history = tx.history(case_id, actor)
+        execution = (tx.turn_basis(case_id, turn) or {}).get("execution")
+        task_id = row.get("task_id")
+        denials = {}
+        if len(history) >= READ_BLOCK_ROUNDS and any(
+            e["outcome"] == "REJECTED" for e in history[-1][1]
+        ):
+            denials = _denial_guard(history, tx.diagnosis_events(case_id), actor, task_id, execution)
     handed_off = reported = False
     finish_rejected = False
     corrections = set()
     progressed = False
-    blocked_read = blocked_denial = False
-    for ordinal in range(len(message["tool_calls"])):
+    blocked_read = exhausted_denial = False
+    for ordinal, call in enumerate(message["tool_calls"]):
+        candidates = denials.get(action_identity(call)[0], ()) if denials else ()
+        # A malformed sibling must not hide the domain rejection from dispatch.
+        previous = next((e for e, _ in candidates if e["reason_code"] != "INVALID_ACTION"), None)
         with store.transaction() as tx:
             if tx.instances(case_id)[actor]["status"] == "DONE":
                 break
             event = dispatch(
                 tx, case_id, turn, ordinal, roles=roles, authorize=authorize, resolve=resolve,
                 tools=available, validate_report=validate_report, admit_finish=admit_finish,
-                progressed=progressed, denials=denials,
+                progressed=progressed, previous_denial=previous,
             )
             if event is None or tx.instances(case_id)[actor]["status"] == "DONE":
                 break
@@ -855,7 +876,13 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
                 break
         progressed |= _read_progress(event)
         blocked_read |= event.get("reason_code") == REPEATED_READ
-        blocked_denial |= event.get("reason_code") == REPEATED_DENIAL
+        # After five original denials and one intervention, this is the correction turn.
+        if candidates and event["outcome"] == "REJECTED":
+            original = previous if event.get("reason_code") == REPEATED_DENIAL else event
+            exhausted_denial |= any(
+                rounds > READ_BLOCK_ROUNDS and rejection_signature(prior) == rejection_signature(original)
+                for prior, rounds in candidates
+            )
         if correctable_report(event):
             # Recompute from the durable call even when replaying a committed prefix.
             try:
@@ -874,19 +901,6 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
             actor in pair for pair in tx.relations(case_id).values()
         ):
             wait = True
-        exhausted = (blocked_denial and correcting) or (
-            blocked_read
-            and tx.invocation(case_id, turn)["blocked_rounds"] + 1 >= READ_RECOVERY_ROUNDS
-        )
-        if (exhausted and not progressed and not wait
-                and len(tx.actions(case_id, turn)) == len(message["tool_calls"])
-                and not tx.pending(case_id, actor)):
-            if any(caller == actor for caller, _ in tx.relations(case_id).values()):
-                wait = True
-            else:
-                tx.end_turn(case_id, turn)
-                terminate(tx, case_id, actor, "EXECUTION_LOOP_STALLED")
-                return
         if wait and corrections:
             # Another report in this batch may already have closed the same request.
             delivered = delivered_requests(tx, case_id, actor)
@@ -899,6 +913,21 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
             owner, _ = tx.execution(case_id)
             if actor != owner or not _handoff_offer(tx, case_id, owner):
                 tx.change_status(case_id, actor, "RUNNING", "SUSPENDED")
+        # FINISH and REPORT corrections may have cancelled the requested wait.
+        exhausted_read = (blocked_read and not progressed
+                          and tx.invocation(case_id, turn)["blocked_rounds"] + 1 >= READ_RECOVERY_ROUNDS)
+        if ((exhausted_read or exhausted_denial) and tx.instances(case_id)[actor]["status"] == "RUNNING"
+                and not tx.pending(case_id, actor)):
+            actions = tx.actions(case_id, turn)
+            if len(actions) == len(message["tool_calls"]) and not _new_batch_result(
+                [*history, (message, actions)], tx.diagnosis_events(case_id), actor, task_id, execution,
+            ):
+                if any(caller == actor for caller, _ in tx.relations(case_id).values()):
+                    tx.change_status(case_id, actor, "RUNNING", "SUSPENDED")
+                else:
+                    tx.end_turn(case_id, turn)
+                    terminate(tx, case_id, actor, "EXECUTION_LOOP_STALLED")
+                    return
         tx.end_turn(case_id, turn)
 
 

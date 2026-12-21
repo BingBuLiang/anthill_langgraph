@@ -25,7 +25,7 @@ from anthill.communication.tools import (
     communication_rejection,
     send,
 )
-from anthill.context.feedback import REPEATED_DENIAL, action_identity
+from anthill.context.feedback import REPEATED_DENIAL, rejection_signature
 from anthill.context.tools import PERMISSION_GUIDANCE as CONTEXT_GUIDANCE
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue
@@ -242,32 +242,9 @@ def _visible_repeat(tx, case_id, actor, invocation, args):
     return False
 
 
-def _still_denied(tx, case_id, call, denials):
-    key, args = action_identity(call, exact=True)
-    code = denials.get(key)
-    if code in {"ARCHIVE_SOURCE_UNAVAILABLE", "EVIDENCE_UNAVAILABLE"}:
-        # Recheck inside this action's transaction, including earlier writes in this batch.
-        if key[0] == "inspect_evidence":
-            span = tx.span(case_id, args["ref"])
-            if not span:
-                return True
-            ids = [span.observation_id]
-        elif key[0] == "search_observations":
-            ids = args["observations"]
-        elif key[0] in {"read_observation", "record_evidence"}:
-            ids = [args.get("observation") or args["observation_id"]]
-        else:
-            return False
-        case = tx.get(case_id)
-        return any(not authorized_stdout(case, tx.observation(case_id, oid)) for oid in ids)
-    if code == "DEVICE_OUTSIDE_SCOPE":
-        return args.get("device") not in tx.get(case_id).task.readable_devices
-    return bool(code)
-
-
 def dispatch(
     tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=None,
-    validate_report=None, admit_finish=None, progressed=False, denials=None,
+    validate_report=None, admit_finish=None, progressed=False, previous_denial=None,
 ):
     """Only the persisted response supplies the actor and original action arguments."""
     actor, reply, finished = tx.turn(case_id, turn)
@@ -299,8 +276,6 @@ def dispatch(
             raise ContractViolation("HANDOFF_REQUIRED")
         if not authorize(tx, case_id, actor, "dispatch", name):
             raise ValueError("POLICY_DENIED")
-        if not handoff_only and denials and _still_denied(tx, case_id, call, denials):
-            raise ContractViolation(REPEATED_DENIAL)
         tags = roles.get(instances[actor]["capability"]).tool_tags
         exposed = enabled_actions(tags) | (tools.keys() & set(tags))
         name, args = tool_arguments(
@@ -318,6 +293,12 @@ def dispatch(
                 for event in prior
             ):
                 raise ValueError("POLICY_DENIED")
+        # Only this archive denial has a side-effect-free authoritative preflight.
+        if (previous_denial and name == "read_observation"
+                and previous_denial["reason_code"] == "ARCHIVE_SOURCE_UNAVAILABLE"):
+            oid = ReadObservation.model_validate(args).observation
+            if not authorized_stdout(tx.get(case_id), tx.observation(case_id, oid)):
+                raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
         # Topology scans charge the Case before the graph delta's own savepoint.
         topology_write = name in {"record_topology", "correct_topology"}
         with nullcontext() if topology_write else tx.savepoint():
@@ -400,12 +381,7 @@ def dispatch(
             code if isinstance(code, str) and fullmatch("[A-Z][A-Z0-9_]{1,95}", code)
             else "CONTRACT_DENIED"
         )}
-        if code == REPEATED_DENIAL:
-            feedback["guidance"] = (
-                "Blocked after repeated identical rejections. Stop repeating this request. "
-                "Choose a different valid action now."
-            )
-        elif isinstance(error, EvidenceRangeError):
+        if isinstance(error, EvidenceRangeError):
             feedback["detail"] = [error.detail]
         elif isinstance(error, HandoffReferencesDenied):
             feedback["detail"] = error.detail
@@ -444,6 +420,14 @@ def dispatch(
     if name in COGNITION_WRITE_TOOLS and feedback["outcome"] == "REJECTED":
         cognition_rejection(feedback)
     event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal, name=name, **feedback)
+    # Keep the existing protective receipt only after the current admission failed.
+    if (previous_denial and event.get("reason_code") in {
+        "ARCHIVE_SOURCE_UNAVAILABLE", "EVIDENCE_UNAVAILABLE", "COMMAND_FAMILY_DENIED",
+    } and rejection_signature(previous_denial) == rejection_signature(event)):
+        event.update(reason_code=REPEATED_DENIAL, guidance=(
+            f"Repeated rejection ({event['reason_code']}). Stop repeating this request. "
+            "Choose a different valid action now."
+        ))
     return _record_action(tx, case_id, event)
 
 
