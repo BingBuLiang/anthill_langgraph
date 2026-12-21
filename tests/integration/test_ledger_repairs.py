@@ -1,3 +1,4 @@
+# Deprecated: Retained for regression testing.
 """Offline regression cases for gaps between acquisition, delivery and closure."""
 
 import json
@@ -496,15 +497,18 @@ async def test_folded_review_then_expired_basis(tmp_path, monkeypatch):
 
     def count(messages, tools):
         ctx = json.loads(messages[-1]["content"])
-        if ctx.get("capability") == GDA and (
-            ctx["projection"]["diagnostic_ledger"]["B"].get("features")
-            or any(e.get("system", {}).get("open_items") for e in ctx["events"])
-        ):
-            return 9000
+        if ctx.get("capability") == GDA:
+            device = ctx["projection"]["diagnostic_ledger"]["B"]
+            if device.get("refs") or any(
+                f["status"] == "INVESTIGATED" for f in device.get("features", ())
+            ):
+                return 9000
         return 100
 
     def attempt(n, ctx):
-        assert "features" not in ctx["projection"]["diagnostic_ledger"]["B"]
+        device = ctx["projection"]["diagnostic_ledger"]["B"]
+        assert "refs" not in device
+        assert all(f["status"] != "INVESTIGATED" for f in device.get("features", ()))
         if n == 0:
             return [read(COMMAND, "D")]
         if n == 1:
@@ -513,7 +517,8 @@ async def test_folded_review_then_expired_basis(tmp_path, monkeypatch):
             return [update(item(feature="NAT"), dict(checked(feature="Peer"), refs=["E2"]))]
         if n == 4:
             review = ctx["events"][0]["system"]
-            assert review["open_items"] == [] and review["omitted_open_items"] == 1
+            assert review["open_items"] == [item(feature="NAT")]
+            assert device["features"] == [{"feature": "NAT", "status": "PENDING"}]
             return [update(checked(feature="NAT"))]
         if n == 5:
             assert all(row["status"] == "INVESTIGATED" for row in rows(store))
