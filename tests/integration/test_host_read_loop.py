@@ -148,6 +148,10 @@ async def test_owner_waits_for_verifier_then_reviews_same_material(tmp_path, mon
                 return [A]
             if n == 2:
                 assert ctx["projection"]["feedback"][0]["outcome"] == "EXECUTED"
+            if n == 10:
+                # Keep the verifier active while the owner waits for its report.
+                assert ctx["stall_feedback"]["remaining_corrections"] == 1
+                return [query(address="192.0.2.1")]
             if n < 11:
                 return [query()]
             return [inconclusive(ctx["inbound"][0], "Needs another observation."), WAIT]
@@ -222,17 +226,33 @@ async def test_byte_ranges_count_rounds_across_interleaving(tmp_path, monkeypatc
     assert [e.get("reason_code") for e in reads] == [None] * 7 + [BLOCK]
 
 
+@pytest.mark.parametrize("size", [8191, 8192, 8193, 9258, 32767, 32768])
+async def test_complete_default_window_is_guarded(tmp_path, monkeypatch, size):
+    store = SQLiteDomainStore(tmp_path / "complete.db")
+    auto = ("read_observation", {"observation": "O1"})
+    steps = iter([[read("ip addr")], *([[auto]] * 9)])
+    captures = {"EXAMPLE": {"ip addr": "v" * size}}
+    await run_captures(store, monkeypatch, lambda _: next(steps), captures)
+    with store.transaction(write=False) as tx:
+        log = tx.diagnosis_events(CASE)
+    reads = [e for e in log if e["kind"] == "action" and e["name"] == "read_observation"]
+    assert reads[0]["result"]["byte_range"] == [0, size]
+    assert [e.get("reason_code") for e in reads] == [None] * (5 + (size > 8192)) + [BLOCK] * 3
+    assert any(e.get("reason_code") == "EXECUTION_LOOP_STALLED" for e in log)
+
+
 async def test_long_first_window_and_explicit_paging_are_not_blocked(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "pages.db")
     auto = ("read_observation", {"observation": "O1"})
-    page = ("read_observation", {"observation": "O1", "byte_range": [8192, 8206]})
+    page = ("read_observation", {"observation": "O1", "byte_range": [32768, 32769]})
     steps = iter([[read("ip addr")], [A], [A], *([[auto]] * 7), [page], [A], [WAIT], [WAIT]])
-    captures = {"EXAMPLE": {"ip addr": "command\n" + "v" * 8183 + "\nnew interface\n"}}
+    captures = {"EXAMPLE": {"ip addr": "command\n" + "v" * 32759 + "\nx"}}
     await run_captures(store, monkeypatch, lambda _: next(steps), captures)
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
     assert not any(e.get("read_guard") or e.get("reason_code") == BLOCK for e in log)
-    assert any(e.get("result", {}).get("text") == "new interface\n" for e in log)
+    assert any(e.get("result", {}).get("continuation") for e in log)
+    assert any(e.get("result", {}).get("text") == "x" for e in log)
 
 
 @pytest.mark.parametrize("review", [A, ("read_observation", {"observation": "O1"})])

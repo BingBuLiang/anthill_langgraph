@@ -76,6 +76,74 @@ def diagnostic_read_guidance(visible):
             "若已有可检验的因果解释，可先登记假设。若仍有缺口，可针对影响判断的条件继续调查。")
 
 
+def recovery_guidance(visible, menu):
+    """Suggest only available actions, using the same receipts the model can see."""
+    notice = visible.get("stall_feedback") or {}
+    if (notice.get("reason_code") not in {"REPEATED_READ", "REPEATED_NO_PROGRESS"}
+            or visible["events"] or visible.get("backlog") or visible.get("handoff")
+            or visible.get("report_opportunity")):
+        return None
+    view = visible["projection"]
+    receipts = view.get("feedback", ())
+    names = {r["name"] for r in receipts}
+    ids = {r["native_tool_call_id"] for r in receipts
+           if r["name"] in {"record_evidence", "save_diagnosis"} and "native_tool_call_id" in r}
+    writes = [strict_json(m["content"]) for m in view.get("native_history", ())
+              if m.get("tool_call_id") in ids]
+    writes.extend(r for r in receipts if r["name"] in {"record_evidence", "save_diagnosis"}
+                  and "result" in r)
+    evidence, saved = [], []
+    for row in writes:
+        result = row.get("result")
+        if (row["name"] == "record_evidence" and isinstance(result, dict)
+                and result.get("status") == "UNCHANGED"):
+            evidence.extend(result.get("evidence_refs", ()))
+        if row["name"] == "save_diagnosis" and row.get("status") == "UNCHANGED" and result:
+            saved.append(result)
+    lines = [notice["guidance"]]
+    if notice["reason_code"] == "REPEATED_NO_PROGRESS":
+        if "query_topology" in names:
+            lines.append("相同的拓扑查询未提供新信息。")
+        if names & {"read_cli", "read_observation"}:
+            lines.append("重复读取未提供新材料，请核对已有内容或调查未覆盖的范围。")
+    if evidence:
+        lines.append(f"证据 {'、'.join(dict.fromkeys(evidence))} 已存在，请直接复用。")
+    if saved:
+        lines.append(f"结果 {'、'.join(dict.fromkeys(saved))} 已保存，请核对覆盖情况。")
+    if notice.get("remaining_corrections") == 1 and notice["reason_code"] == "REPEATED_NO_PROGRESS":
+        lines.append("仅剩一次纠正机会。继续重复可能进入等待或因停滞而终止。")
+
+    available = {item["function"]["name"] for item in menu}
+    suggestions = []
+
+    def suggest(tool, condition):
+        if tool in available and tool not in names:
+            suggestions.append(f"- {tool}  {condition}")
+
+    if visible.get("outbound"):
+        suggest("wait", "仅在只能靠在途回复推进时等待。")
+    elif saved:
+        suggest("finish_diagnosis", "若满足结案条件，单独一轮提交仍有效的结果。")
+    if visible.get("inbound"):
+        suggest("report", "若已能评估委托问题，报告证据、反证与未决条件。")
+    candidates = view.get("diagnostic_hypotheses", ())
+    if candidates:
+        if not visible.get("outbound") and any(
+            not any(r.get("applicable") for r in item.get("reports", ())) for item in candidates
+        ):
+            suggest("request", "若已有版本仍待独立验证且尚未委托，发起验证。")
+        suggest("revise_hypothesis", "若现有假设的机制、对象或依据有变化，修订该假设。")
+    elif not saved:
+        suggest("record_hypotheses", "若已有可检验的因果解释，登记假设。")
+    if "query_topology" in names:
+        suggest("read_cli", "若仍缺设备事实，选择能区分候选解释的新命令。")
+    if names & {"read_cli", "read_observation"}:
+        suggest("record_evidence", "仅保存尚未登记且能支持判断的片段。")
+    if view.get("observation_summary"):
+        suggest("search_observations", "若仍缺事实，定位尚未核实的配置或状态。")
+    return "\n".join(lines + suggestions[:3])
+
+
 def _visible_read(action, resident, confirmed):
     result = action.get("result") or {}
     if (action["outcome"] != "EXECUTED" or not isinstance(result, dict)
@@ -103,11 +171,15 @@ def _visible_read(action, resident, confirmed):
             return False
     else:
         return False
+    return window_visible(result, resident, confirmed)
+
+
+def window_visible(result, resident, confirmed):
     # Intersect the input manifest with its own delivery receipt, not all prior deliveries.
     spans = [(a, b, pin) for oid, stream, a, b, pin in resident
              if oid == result.get("observation_id") and stream == result.get("stream")
              and pin in confirmed]
-    return not range_gaps((start, end), spans)
+    return not range_gaps((result["start_byte"], result["end_byte"]), spans)
 
 
 def diagnostic_read_feedback(history, journal, actor, task_id, basis):

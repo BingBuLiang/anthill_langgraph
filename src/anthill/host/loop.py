@@ -19,12 +19,13 @@ from anthill.context.feedback import (
     action_identity,
     rejection_signature,
     repeated_actions,
+    window_visible,
 )
 from anthill.context.projection import load_context, model_input
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
-from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
+from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES
 from anthill.host.budget import BudgetResource, reserve, settle
 from anthill.host.coverage import restore_ledger_devices
 from anthill.host.dispatch import (
@@ -47,6 +48,7 @@ from anthill.host.history import (
     delivered_requests,
     replyable_requests,
     record_reply,
+    source_revision,
 )
 from anthill.host.inference import Attempt
 from anthill.host.instances import Agent
@@ -66,6 +68,7 @@ HANDOFF_ATTEMPTS = 3
 SCOPING_CORRECTIONS = 2
 READ_BLOCK_ROUNDS = 5
 READ_RECOVERY_ROUNDS = 3
+NO_PROGRESS_LIMIT = READ_BLOCK_ROUNDS + READ_RECOVERY_ROUNDS
 
 
 def scoping_handoff(journal, *, actor, observations=(), notice=None):
@@ -241,9 +244,10 @@ def _read_progress(action):
     return action["name"] != "query_topology" and _recovery_progress(action)
 
 
-def _read_guard(tx, case_id, actor, task_id, basis):
+def _read_guard(tx, case_id, actor, task_id, basis, *, history=None):
     """Rebuild the no-progress interval from committed exchanges, including after restart."""
-    history = tx.history(case_id, actor)
+    if history is None:
+        history = tx.history(case_id, actor)
     if (len(history) < STALL_ROUNDS or not basis.get("execution")
             or any(map(_read_progress, history[-1][1]))):
         return [], 0
@@ -291,10 +295,47 @@ def _read_guard(tx, case_id, actor, task_id, basis):
             complete = args["lines"] == result.get("lines_read")
         else:
             size = result["captured_bytes"]
-            complete = size <= MAX_WINDOW_BYTES and result.get("byte_range") == [0, size]
+            complete = size <= OBSERVATION_WINDOW_BYTES and result.get("byte_range") == [0, size]
         if complete:
             guards.append({"turn": event["turn"], "ordinal": event["ordinal"], "rounds": count})
     return guards, blocked
+
+
+def _no_progress_rounds(tx, case_id, actor, task_id, history, basis, menu):
+    """Extend the last invocation's count only for a complete, equivalent no-op batch."""
+    if len(history) < 2 or not basis.get("execution"):
+        return 0
+    reply, actions = history[-1]
+    if (not actions or len(actions) != len(reply["tool_calls"]) or any(map(_read_progress, actions))
+            or any(a["name"] == "wait" for a in actions)
+            or not any(a["outcome"] in {"EXECUTED", "ACCEPTED"}
+                       or a.get("reason_code") == REPEATED_READ for a in actions)):
+        return 0
+    turn = actions[0]["turn"]
+    invocation = tx.invocation(case_id, turn)
+    previous = invocation.get("basis") or {}
+    if (invocation["selected"] or set(invocation["menu"]) != set(menu)
+            or any(previous.get(k) != basis.get(k)
+                   for k in ("case", "execution", "dependencies", "topology"))):
+        return 0
+    rounds = invocation.get("no_progress_rounds", 0)
+    # Pure observation reviews retain the existing per-range rejection and correction policy.
+    if not rounds and all(a["name"] == "read_observation" for a in actions):
+        return 0
+    journal = tx.diagnosis_events(case_id)
+    windows = [r for a in actions if a["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}
+               and isinstance(r := a.get("result"), dict) and r.get("text")]
+    if windows:
+        resident = previous.get("presentation", {}).get("resident", ())
+        receipt = next((e for e in reversed(journal) if e["kind"] == "material_delivered"
+                        and e["turn"] == turn), {})
+        confirmed = set(receipt.get("raw_spans", ()))
+        if not all(window_visible(r, resident, confirmed) for r in windows):
+            return 0  # Restoring evicted bytes is useful even on a cache hit.
+    if _new_batch_result(history, journal, actor, task_id, basis["execution"],
+                         include_rejections=True):
+        return 0
+    return rounds + 1
 
 
 def _voluntary_handoff(calls):
@@ -469,10 +510,11 @@ def _prepare_turn(
         if actor != owner:
             hidden.update(("handoff", "save_diagnosis", "finish_diagnosis"))
         guarded, blocked = [], 0
-        if not handoff and not context["events"] and "read_observation" in tools:
+        basis = context["projection"].get("source_revision", {})
+        history = tx.history(case_id, actor) if not handoff and not selected and basis else []
+        if history and "read_observation" in tools:
             repeated, blocked = _read_guard(
-                tx, case_id, actor, row.get("task_id"),
-                context["projection"].get("source_revision", {}),
+                tx, case_id, actor, row.get("task_id"), basis, history=history,
             )
             guarded = [item for item in repeated if item["rounds"] >= READ_BLOCK_ROUNDS]
             if repeated and not notice:
@@ -484,8 +526,6 @@ def _prepare_turn(
                 )
                 if guarded:
                     notice["remaining_corrections"] = READ_RECOVERY_ROUNDS - blocked
-        if notice and not handoff:
-            context["stall_feedback"] = notice
         if handoff:
             context.pop("investigation_feedback", None)
             context["handoff"] = {
@@ -500,9 +540,21 @@ def _prepare_turn(
         else:
             menu = [item for item in menu if item["function"]["name"] not in hidden]
             menu.extend(t[0] for name, t in tools.items() if name not in hidden)
+        names = [item["function"]["name"] for item in menu]
+        rounds = _no_progress_rounds(tx, case_id, actor, row.get("task_id"), history, basis, names)
+        if rounds >= STALL_ROUNDS and (not notice or notice["reason_code"] == "REPEATED_READ"):
+            remaining = NO_PROGRESS_LIMIT - rounds
+            if guarded:
+                remaining = min(remaining, READ_RECOVERY_ROUNDS - blocked)
+            notice = dict(reason_code="REPEATED_NO_PROGRESS", repeated_rounds=rounds,
+                          guidance="重复操作未产生新结果，请改用能推进调查的行动。")
+            if remaining <= READ_RECOVERY_ROUNDS:
+                notice["remaining_corrections"] = remaining
+        if notice and not handoff:
+            context["stall_feedback"] = notice
 
         def cost(candidate):
-            return measure(definition, model_input(candidate), menu, limits["token_bound"])
+            return measure(definition, model_input(candidate, menu), menu, limits["token_bound"])
 
         if measure and project:
             try:
@@ -525,7 +577,8 @@ def _prepare_turn(
                 return
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
-            menu=[item["function"]["name"] for item in menu],
+            menu=names,
+            **({"no_progress_rounds": rounds} if rounds else {}),
             **({"read_guard": guarded, "blocked_rounds": blocked} if guarded else {}),
             **({"handoff": handoff} if handoff else {}),
             **({"report_opportunity": "advisory"} if "report_opportunity" in context else {}),
@@ -546,7 +599,7 @@ async def _infer(prepared, attempt, invoke):
                     attempt.authorized = False
                     await asyncio.sleep(attempt.backoff)
                     attempt.authorized = None
-                visible = model_input(prepared.context)
+                visible = model_input(prepared.context, prepared.menu)
                 reply = await invoke(prepared.definition, visible, prepared.menu,
                                      prepared.limits["token_bound"])
                 message, finish, attempt.tokens, confirmed, materials = reply
@@ -854,12 +907,14 @@ def _denial_guard(history, journal, actor, task_id, execution):
     return denials
 
 
-def _new_batch_result(history, journal, actor, task_id, execution):
-    """Give an unseen successful result a turn, irrespective of its diagnostic value."""
+def _new_batch_result(history, journal, actor, task_id, execution, *, include_rejections=False):
+    """Allow a new outcome to be consumed. Existing denial guards count only successes."""
     actions = history[-1][1]
-    successes = {e["ordinal"] for e in actions if e["outcome"] in {"EXECUTED", "ACCEPTED"}
-                 and e["name"] != "wait"}
-    if not successes:
+    unseen = {e["ordinal"] for e in actions if e["name"] != "wait" and (
+        e["outcome"] in {"EXECUTED", "ACCEPTED"}
+        or (include_rejections and e.get("reason_code") not in {REPEATED_READ, REPEATED_DENIAL})
+    )}
+    if not unseen:
         return False
     occurrences = {}
     for key, _, _, _ in repeated_actions(
@@ -868,8 +923,8 @@ def _new_batch_result(history, journal, actor, task_id, execution):
     ):
         matches = occurrences[key]
         if any(t != actions[0]["turn"] for t, _ in matches):
-            successes.difference_update(i for t, i in matches if t == actions[0]["turn"])
-    return bool(successes)
+            unseen.difference_update(i for t, i in matches if t == actions[0]["turn"])
+    return bool(unseen)
 
 
 async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, resolve, available,
@@ -879,7 +934,8 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
         _, limits = tx.execution(case_id)
         wait = not message["tool_calls"]
         history = tx.history(case_id, actor)
-        execution = (tx.turn_basis(case_id, turn) or {}).get("execution")
+        invocation = tx.invocation(case_id, turn)
+        execution = (invocation.get("basis") or {}).get("execution")
         task_id = row.get("task_id")
         denials = {}
         if len(history) >= READ_BLOCK_ROUNDS and any(
@@ -971,13 +1027,23 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
                 tx.change_status(case_id, actor, "RUNNING", "SUSPENDED")
         # FINISH and REPORT corrections may have cancelled the requested wait.
         exhausted_read = (blocked_read and not progressed
-                          and tx.invocation(case_id, turn)["blocked_rounds"] + 1 >= READ_RECOVERY_ROUNDS)
-        if ((exhausted_read or exhausted_denial) and tx.instances(case_id)[actor]["status"] == "RUNNING"
+                          and invocation["blocked_rounds"] + 1 >= READ_RECOVERY_ROUNDS)
+        last_correction = invocation.get("no_progress_rounds", 0) + 1 >= NO_PROGRESS_LIMIT
+        if ((exhausted_read or exhausted_denial or last_correction)
+                and tx.instances(case_id)[actor]["status"] == "RUNNING"
                 and not tx.pending(case_id, actor)):
             actions = tx.actions(case_id, turn)
-            if len(actions) == len(message["tool_calls"]) and not _new_batch_result(
-                [*history, (message, actions)], tx.diagnosis_events(case_id), actor, task_id, execution,
-            ):
+            batch = [*history, (message, actions)]
+            if exhausted_read or exhausted_denial:
+                stalled = len(actions) == len(message["tool_calls"]) and not _new_batch_result(
+                    batch, tx.diagnosis_events(case_id), actor, task_id, execution,
+                )
+            else:
+                basis = invocation["basis"] | source_revision(tx, case_id)
+                stalled = _no_progress_rounds(
+                    tx, case_id, actor, task_id, batch, basis, invocation["menu"],
+                ) >= NO_PROGRESS_LIMIT
+            if stalled:
                 if any(caller == actor for caller, _ in tx.relations(case_id).values()):
                     tx.change_status(case_id, actor, "RUNNING", "SUSPENDED")
                 else:

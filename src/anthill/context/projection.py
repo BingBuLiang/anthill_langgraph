@@ -11,6 +11,7 @@ from anthill.context.cognition import diagnosis_context, incoming_relations, pro
 from anthill.context.feedback import (
     diagnostic_read_feedback,
     diagnostic_read_guidance,
+    recovery_guidance,
     repetition_feedback,
     topology_discovery_feedback,
 )
@@ -48,7 +49,7 @@ from anthill.reasoning.graph import load_task_graph, resolve_target, statement_a
 from anthill.topology.versions import entity_ref, topology_id, topology_version
 
 
-def model_input(context):
+def model_input(context, menu=()):
     """Expose IDs from the authorized selection. Leave its receipt order and pins with Host."""
     events = [{**item, "message": message_view(item["message"])} if "message" in item else item
               for item in context["events"]]
@@ -58,6 +59,8 @@ def model_input(context):
             and context["owner"] == context.get("instance_handle")):
         if guidance := diagnostic_read_guidance(visible):
             visible["stall_feedback"] = {**context["stall_feedback"], "guidance": guidance}
+    if menu and (guidance := recovery_guidance(visible, menu)):
+        visible["stall_feedback"] = {**context["stall_feedback"], "guidance": guidance}
     return public_refs(visible, context["projection"].get("_cognition_ids"))
 
 
