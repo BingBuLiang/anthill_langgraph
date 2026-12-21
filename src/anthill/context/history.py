@@ -464,6 +464,8 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                             locators.add(pin)
                             if pin in limits:
                                 output_partial.add(pin)
+                        if event["name"] == "read_cli":
+                            _cli_output(value["result"], result)
                         visible = value["result"]["material_ref"]
                         refs.add(visible)
                         origins.append([event["turn"], ordinal, visible])
@@ -511,7 +513,10 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                 if cli_denial(row) and (row["turn"], row["ordinal"]) not in replayed:
                     continue  # Its historical command catalog is no longer authorized.
                 if _feedback_current(row, material, tx, case_id, structure, actor, allow_text):
-                    feedback.append(_project_feedback(row))
+                    projected = _project_feedback(row)
+                    if row["name"] == "read_cli" and "result" in projected:
+                        _cli_output(projected["result"], row["result"])
+                    feedback.append(projected)
                 elif row["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}:
                     feedback.append({**row, "result": {"status": "ARCHIVE_SOURCE_UNAVAILABLE",
                         "guidance": "The previous result cannot be safely delivered; obtain current evidence."}})
@@ -674,6 +679,39 @@ def _public_action(event):
         if value.get("status") == "PARTIAL":
             value["guidance"] = "Kept successful changes. Retry only paths listed in errors."
     return {**event, "result": value}
+
+
+def _cli_output(value, source):
+    """Describe the bytes actually shown, after any context shortening."""
+    if (value.get("status") != "SUCCEEDED" or value.get("raw_delivery") != "ATTACHED"
+            or "text" not in value or "guidance" in value):
+        return
+    end, size = value["end_byte"], value["captured_bytes"]
+    truncated = source.get("truncated") or source.get("_capture_incomplete")
+    value["output_complete"] = not truncated and end == size
+    if value["output_complete"]:
+        return
+    notice = f"Command output is incomplete. Showing {end} of {size} captured bytes."
+    if truncated:
+        notice += " The capture itself is incomplete."
+    if end < size:
+        value["next_byte"] = end
+        following = source.get("_next_window_end_byte")
+        oid = value["observation_id"]
+        if end < source["end_byte"]:
+            # Recover the hidden part of the first page before advancing.
+            if following:
+                value["after_window"] = {
+                    "observation": oid, "byte_range": [source["end_byte"], following],
+                }
+            following = source["end_byte"]
+        if following:
+            value["continuation"] = {"observation": oid, "byte_range": [end, following]}
+            notice += " Call read_observation with the continuation arguments for the next page."
+            if "after_window" in value:
+                notice += " Then use after_window for the following page."
+        notice += " Repeating read_cli does not advance the page."
+    value["guidance"] = notice
 
 
 def _project_feedback(event):

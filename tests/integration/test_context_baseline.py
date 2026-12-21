@@ -3,12 +3,15 @@
 import json
 from collections import Counter
 
+import pytest
+
 from test_ca_a_structural_discovery import query, read, run_captures
 from test_runtime_evaluation import RECORD_SAMPLE
 from test_runtime_evaluation import CANDIDATE, CASE, GDA, HVA, WAIT, inconclusive
 from test_runtime_p2a import ABSTAIN, finish
 from test_structural_assertions_k4 import SCOPING, interface, record_nodes
 
+from anthill.context.history import _cli_output, segment
 from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
@@ -26,6 +29,12 @@ async def test_repeated_first_window_guides_explicit_continuation(tmp_path, monk
         if n == 5:
             return [finish(ctx["projection"]["feedback"])]
         result = ctx["projection"]["feedback"][0]["result"]
+        if n in (2, 3):
+            assert result["output_complete"] is False
+            assert "incomplete" in result["guidance"] and "read_observation" in result["guidance"]
+            assert result["continuation"] == {
+                "observation": "O1", "byte_range": [8192, 8192 + len(tail)],
+            }
         if n == 2:
             assert result["next_byte"] == 8192 and result["truncated"] is False
             assert tail not in result["text"]
@@ -34,9 +43,7 @@ async def test_repeated_first_window_guides_explicit_continuation(tmp_path, monk
             assert result["raw_delivery"] == "ATTACHED" and result["reused"]
             assert result["text"] == "x" * 8191 + "\n" and result["next_byte"] == 8192
             assert ctx["repetition_feedback"]["new_material"] is False
-            return [("read_observation", {
-                "observation": "O1", "byte_range": [result["next_byte"], result["captured_bytes"]],
-            })]
+            return [("read_observation", result["continuation"])]
         assert n == 4
         assert result["start_byte"] == 8192 and result["text"] == tail
         return [ABSTAIN]
@@ -50,6 +57,70 @@ async def test_repeated_first_window_guides_explicit_continuation(tmp_path, monk
     assert "continuation" in descriptions["read_observation"]
     assert "32768 bytes" in descriptions["read_observation"]
     assert "next_byte" in descriptions["read_observation"]
+
+
+def test_cli_shortened_page_restores_hidden_bytes_before_next_page():
+    source = {
+        "status": "SUCCEEDED", "raw_delivery": "ATTACHED", "observation_id": "O1",
+        "text": "x" * 8192, "material_ref": "window:O1:0:8192", "captured_bytes": 9258,
+        "start_byte": 0, "end_byte": 8192, "_next_window_end_byte": 9258,
+    }
+    shown = segment(source, 1000)
+    _cli_output(shown, source)
+    assert shown["output_complete"] is False and shown["next_byte"] == 1000
+    assert shown["continuation"] == {"observation": "O1", "byte_range": [1000, 8192]}
+    assert shown["after_window"] == {"observation": "O1", "byte_range": [8192, 9258]}
+
+
+def test_cli_incomplete_capture_does_not_offer_missing_bytes():
+    source = {
+        "status": "SUCCEEDED", "raw_delivery": "ATTACHED", "text": "partial",
+        "start_byte": 0, "end_byte": 7, "captured_bytes": 7, "truncated": True,
+    }
+    shown = source.copy()
+    _cli_output(shown, source)
+    assert shown["output_complete"] is False and "capture" in shown["guidance"]
+    assert "continuation" not in shown
+
+
+@pytest.mark.parametrize("size", [100, 8191, 8192, 8193, 9258, 104197])
+async def test_cli_output_pages_on_wire(tmp_path, monkeypatch, size):
+    store = SQLiteDomainStore(tmp_path / "pages.db")
+    wires = []
+    data = "x" * size
+    if size == 9258:
+        data = "x" * 8192 + "rule name to_internet\n".ljust(1066, "y")
+    if size == 104197:
+        # Both the CLI and first archive page would split a UTF-8 character.
+        data = "x" * 8191 + "界" + "y" * 32764 + "界" + "z" * (size - 40961)
+    pages = []
+
+    def respond(ctx):
+        if len(wires) == 1:
+            return [read("ip addr")]
+        if pages and sum(map(len, pages)) == size:
+            return [finish(ctx["projection"]["feedback"])]
+        message = next(m for m in reversed(wires[-1]["messages"]) if m["role"] == "tool")
+        result = json.loads(message["content"])["result"]
+        if not pages:
+            assert result["output_complete"] is (size <= 8192)
+            if size <= 8192:
+                assert "guidance" not in result
+            else:
+                assert result["continuation"]["byte_range"] == (
+                    [8191, 40958] if size == 104197 else [8192, size]
+                )
+        assert result["start_byte"] == sum(map(len, pages))
+        pages.append(result["text"].encode())
+        if result["end_byte"] < size:
+            return [("read_observation", result["continuation"])]
+        assert "continuation" not in result
+        return [ABSTAIN]
+
+    captures = {"EXAMPLE": {"ip addr": data}}
+    _, _, reads = await run_captures(store, monkeypatch, respond, captures, submitted=wires)
+    assert reads == [("EXAMPLE", "ip addr")]
+    assert b"".join(pages) == data.encode()
 
 
 async def test_cli_cache_does_not_limit_observation_window(tmp_path, monkeypatch):

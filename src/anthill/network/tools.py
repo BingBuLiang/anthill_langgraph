@@ -18,6 +18,7 @@ from anthill.evidence.observations import (
     ObservationRecord,
     ObservationStatus,
 )
+from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 from anthill.evidence.read_reuse import reusable_observation
 from anthill.host.budget import BudgetResource, charge, reservation_key, reserve_tool, settle_tool
 from anthill.host.history import delivered_requests
@@ -107,20 +108,25 @@ _HypothesisRefs = Annotated[
 ]
 
 
+_CLI_OUTPUT = (
+    f"Return full command output up to {MAX_WINDOW_BYTES} bytes, otherwise the first window. "
+    "If output_complete is false, check guidance. For the next page pass continuation "
+    "directly to read_observation as arguments with an explicit range starting at next_byte. "
+    "Repeating read_cli does not advance. Failed, empty or incomplete output cannot prove absence."
+)
+
 STATIC_CLI_DESCRIPTION = (
-    "Read the first window of an exact command in the authorized static replay catalog. "
-    "Repeating a command on that device returns the same captured state and never advances "
-    "the window, even if purpose changes. next_byte means the capture extends beyond it even when "
-    "truncated is false. Use read_observation with an explicit range for more archived output. "
-    "Failed, empty or incomplete output "
-    "cannot establish absence. Use record_evidence to save relevant lines by observation ID."
+    "Execute an exact command in the authorized static replay catalog. "
+    "Repeating a command on that device returns the same captured state even if purpose changes. "
+    f"{_CLI_OUTPUT} Use record_evidence to save relevant lines by observation ID."
 )
 
 
 class AttributedRead(CliReadProposal):
-    """Read or reuse the first window of authorized CLI output. Check status, cli_status
-    and raw_delivery. next_byte marks the window boundary, not unseen content.
-    Repeating read_cli does not advance. Failed, empty or incomplete output cannot prove absence."""
+    __doc__ = (
+        "Read or reuse authorized CLI output. Check status, cli_status and raw_delivery. "
+        + _CLI_OUTPUT
+    )
 
     hypothesis_refs: _HypothesisRefs = ()
 

@@ -267,7 +267,8 @@ class RawOutputStore:
         page_end = _window_end(data, start, size, window_bytes)
         following = None
         if end < size and end >= page_end:
-            following = _window_end(data, page_end, size, window_bytes)
+            # Both CLI and archive pages are continued via read_observation.
+            following = _window_end(data, page_end, size, OBSERVATION_WINDOW_BYTES)
         return RawOutputWindow(start, data[start:end], size, data.count(b"\n", 0, start) + 1,
                                next_window_end_byte=following)
 

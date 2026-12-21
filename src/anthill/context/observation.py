@@ -110,6 +110,8 @@ def deliver_stdout(
         or raw is None
     ):
         return {**result, "raw_delivery": "ARCHIVE_SOURCE_UNAVAILABLE"}
+    if raw.truncated or raw.capture_complete is False:
+        result = {**result, "_capture_incomplete": True}
     end = min(raw.captured_bytes, MAX_WINDOW_BYTES)
     # Reuse verified prior windows without charging new raw bytes or rereading the archive.
     for _, events in reversed(tx.history(case_id, actor)):
@@ -121,6 +123,7 @@ def deliver_stdout(
                 or old.get("observation_id") != oid
                 or old.get("start_byte") != 0
                 or old.get("end_byte") != end
+                or (end < raw.captured_bytes and not old.get("_next_window_end_byte"))
                 or not old.get("material_ref")
             ):
                 continue
@@ -128,6 +131,7 @@ def deliver_stdout(
                 fields = (
                     "stream", "start_byte", "end_byte", "material_ref", "lines_read", "text",
                     "_archive_digest", "_archive_stamp", "_source_digest", "_slice_digest",
+                    "_next_window_end_byte",
                 )
                 return {
                     **result,
