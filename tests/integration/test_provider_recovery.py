@@ -1,0 +1,321 @@
+"""Offline fault injection at the SDK transport and the production Host boundary."""
+
+from collections import Counter
+from pathlib import Path
+
+import httpx
+import pytest
+from test_ca_a_structural_discovery import read, run_captures
+from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose, inconclusive
+
+from anthill.ctbench import CTBenchCase
+from anthill.host import loop
+from anthill.host.budget import BudgetResource
+from anthill.host.history import SCOPING, formal_reports
+from anthill.host.inference import current_attempt
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    monkeypatch.setattr(loop, "PROVIDER_BACKOFF", (0.001, 0.002))
+    return SQLiteDomainStore(tmp_path / "retry.db")
+
+
+@pytest.mark.parametrize(
+    "limit,failures,revise",
+    [(1, 1, False), (2, 2, False), (1, 3, False), (2, 3, False), (2, 3, True)],
+)
+async def test_q37_verifier_connect_timeout(store, monkeypatch, limit, failures, revise):
+    root = Path(__file__).resolve().parents[2] / "CTBench_question"
+    case = CTBenchCase.load(root / "q37_full_question_information.json")
+    device = "BJHQ_CSR1000V_GW_01"
+    mechanism = "Gi1 faces the Internet but has ip nat inside, preventing source translation."
+    command = "show running-config"
+    config = (root / "37" / device / "show_running-config.txt").read_text()
+    calls = Counter()
+    attempts = []
+    transport = httpx.MockTransport.handle_async_request
+
+    async def inject(self, wire):
+        attempt = current_attempt.get()
+        if (
+            attempt
+            and attempt.binding["actor"] == "A3"
+            and calls[HVA] == 1
+            and (not attempts or attempt.turn == attempts[0][0])
+        ):
+            attempts.append((attempt.turn, attempt.number, attempt.reservation))
+            if len(attempts) <= failures:
+                raise httpx.ConnectTimeout("private network detail", request=wire)
+        return await transport(self, wire)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", inject)
+
+    def verify(version):
+        return (
+            "request",
+            {
+                "receiver": HVA,
+                "hypothesis": f"H1@{version}",
+                "instruction": "Verify NAT for 114.114.114.114.",
+            },
+        )
+
+    def respond(ctx):
+        role = ctx["capability"]
+        calls[role] += 1
+        n = calls[role]
+        if role == SCOPING:
+            return [("handoff", {"receiver": GDA, "references": []})]
+        if role == HVA:
+            assert ctx["instance_handle"] == "A3"
+            [rid] = ctx["inbound"]
+            if n == 1:
+                assert rid == "Q1"
+                return [read(command, device)]
+            assert rid == ("Q2" if failures == 3 else "Q1")
+            if rid == "Q2" and n == 2:
+                assert ctx["events"][0]["message"]["hypothesis"] == ("H1@2" if revise else "H1@1")
+                return [inconclusive("Q1", "Stale report.")]
+            if rid == "Q2":
+                assert ctx["projection"]["feedback"][0]["reason_code"] == "REQUEST_CLOSED"
+            return [inconclusive(rid, "Packet handling remains unobserved."), WAIT]
+        if n == 1:
+            return [
+                (
+                    "record_hypotheses",
+                    {
+                        "hypotheses": [
+                            {"mechanism": mechanism, "fault_targets": [device]},
+                        ]
+                    },
+                )
+            ]
+        if n == 2:
+            return [verify(1), WAIT]
+        if n == 3 and failures == 3:
+            [notice] = ctx["events"]
+            assert notice["system"]["request_id"] == "Q1"
+            assert notice["system"]["reason_code"] == "PROVIDER_ERROR"
+            with store.transaction(write=False) as tx:
+                assert tx.instances(CASE)["A3"]["status"] == "SUSPENDED"
+                assert not tx.relations(CASE)
+            if revise:
+                return [
+                    ("revise_hypothesis", {"ref": "H1@1", "mechanism": mechanism + " Check Gi1."})
+                ]
+            return [verify(1), WAIT]
+        if revise and n == 4:
+            return [verify(2), WAIT]
+        if ctx["projection"]["feedback"][0]["name"] == "save_diagnosis":
+            return [("finish_diagnosis", {"results": ["R1"]})]
+        [report] = ctx["events"]
+        assert report["message"]["request_id"] == ("Q2" if failures == 3 else "Q1")
+        return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "Insufficient evidence."})]
+
+    result, _, reads = await run_captures(
+        store,
+        monkeypatch,
+        respond,
+        {device: {command: config}},
+        root=SCOPING,
+        question=case.question,
+        max_concurrent_model_calls=limit,
+    )
+    assert result.status == "ABSTAINED"
+    assert reads == [(device, command)]
+    turn = attempts[0][0]
+    assert [(t, n) for t, n, _ in attempts] == [
+        (turn, n) for n in range(1, min(failures + 1, 3) + 1)
+    ]
+    with store.transaction(write=False) as tx:
+        events = tx.diagnosis_events(CASE)
+        assert "private network detail" not in str(events)
+        errors = [e["payload"] for e in events if e["kind"] == "provider_failure"]
+        assert len(errors) == failures
+        assert len({e["reservation"] for e in errors}) == failures
+        assert all(
+            e["error_type"] == "CONNECT_TIMEOUT" and e["retryable"] and e["elapsed_ms"] >= 0
+            for e in errors
+        )
+        assert len(tx.instances(CASE)) == 3 and not tx.relations(CASE)
+        assert not any(e["kind"] == "agent_failed" for e in events)
+        assert [(e["request_id"], e["outcome"]) for e in events if e["kind"] == "closed"] == (
+            [("Q1", "FAILED"), ("Q2", "REPORTED")] if failures == 3 else [("Q1", "REPORTED")]
+        )
+        assert [r["request_id"] for r in formal_reports(tx, CASE)] == [
+            "Q2" if failures == 3 else "Q1"
+        ]
+        held = tx.budget(CASE)[1].reservations
+        assert {k for k, v in held.items() if v.get(BudgetResource.LLM_CALL)} == {
+            key for _, _, key in attempts[:failures]
+        }
+
+
+@pytest.mark.parametrize(
+    "status,code,retryable",
+    [
+        (401, "invalid_api_key", False),
+        (429, "insufficient_quota", False),
+        (429, "rate_limit_exceeded", True),
+        (503, "overloaded", True),
+    ],
+)
+async def test_retry_classification_and_accounting(store, monkeypatch, status, code, retryable):
+    calls = []
+
+    def respond(ctx):
+        calls.append(ctx)
+        return httpx.Response(status, json={"error": {"code": code, "message": "secret detail"}})
+
+    result, _ = await diagnose(store, monkeypatch, respond)
+    assert result.termination["reason_code"] == "PROVIDER_ERROR"
+    errors = [e["payload"] for e in result.diagnosis_trace if e["kind"] == "provider_failure"]
+    assert len(errors) == len(calls) == (3 if retryable else 1)
+    assert all(e["http_status"] == status and e["retryable"] == retryable for e in errors)
+    assert "secret detail" not in str(errors)
+    assert len({e["turn"] for e in errors}) == 1
+    assert len({e["reservation"] for e in errors}) == len(errors)
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+async def test_retry_after_stops_at_deadline(store, monkeypatch, limit):
+    def respond(ctx):
+        return httpx.Response(429, headers={"Retry-After": "30"}, json={"error": {"code": "busy"}})
+
+    result, wires = await diagnose(
+        store, monkeypatch, respond, case_timeout_seconds=1, max_concurrent_model_calls=limit
+    )
+    assert result.termination["reason_code"] == "CASE_DEADLINE_REACHED"
+    assert len(wires) == 1
+    [retry] = [e for e in result.diagnosis_trace if e["kind"] == "retry"]
+    assert retry["delay_seconds"] == 30
+    with store.transaction(write=False) as tx:
+        ledger = tx.budget(CASE)[1]
+        assert retry["reservation"] in ledger.released
+        assert retry["turn"] in ledger.reservations
+
+
+async def test_retry_budget_exhaustion(store, monkeypatch):
+    result, wires = await diagnose(
+        store, monkeypatch, lambda ctx: httpx.Response(503), quotas={BudgetResource.LLM_CALL: 1}
+    )
+    assert len(wires) == 1
+    assert result.termination["reason_code"] == "BUDGET_EXHAUSTED"
+    [error] = [e["payload"] for e in result.diagnosis_trace if e["kind"] == "provider_failure"]
+    assert error["http_status"] == 503 and error["retryable"]
+    assert not any(e["kind"] == "retry" for e in result.diagnosis_trace)
+
+
+async def test_verifier_failure_rollback(store, monkeypatch):
+    from test_hva_runtime import hypotheses, request
+
+    fail = loop._fail_verification
+
+    def interrupt(tx, case, actor, context):
+        fail(tx, case, actor, context)
+        assert tx.instances(case)[actor]["status"] == "SUSPENDED"
+        assert not tx.relations(case)
+        raise RuntimeError("interrupt after suspend")
+
+    monkeypatch.setattr(loop, "_fail_verification", interrupt)
+
+    def respond(ctx):
+        if ctx["capability"] == HVA:
+            return httpx.Response(503)
+        if not ctx["projection"]["feedback"]:
+            return [hypotheses(1)]
+        return [request("H1", "Check."), WAIT]
+
+    with pytest.raises(RuntimeError, match="interrupt after suspend"):
+        await diagnose(store, monkeypatch, respond)
+    with SQLiteDomainStore(store.path).transaction(write=False) as tx:
+        assert tx.relations(CASE) == {"Q1": ("A1", "A2")}
+        assert tx.instances(CASE)["A2"]["status"] == "RUNNING"
+        assert not any(e["kind"] == "closed" for e in tx.diagnosis_events(CASE))
+
+
+@pytest.mark.parametrize("statuses", [(400, 503, 503), (503, 400, 503)])
+async def test_capacity_and_transport_share_attempt_bound(store, monkeypatch, statuses):
+    from test_ca_a_structural_discovery import query
+
+    calls = []
+
+    def respond(ctx):
+        calls.append(ctx)
+        if len(calls) == 1:
+            return [read("ip addr")]
+        if len(calls) == 2:
+            return [query()]
+        status = statuses[len(calls) - 3]
+        return httpx.Response(status, json={"error": {"code": "context_length_exceeded"}})
+
+    result, _, reads = await run_captures(
+        store,
+        monkeypatch,
+        respond,
+        {"EXAMPLE": {"ip addr": "local sample\n"}},
+    )
+    assert len(reads) == 1 and len(calls) == 5
+    assert result.termination["reason_code"] == "PROVIDER_ERROR"
+    failures = [e["payload"] for e in result.diagnosis_trace if e["kind"] == "provider_failure"]
+    assert [e["attempt"] for e in failures] == [1, 2, 3]
+    assert len({e["reservation"] for e in failures}) == 3
+    assert {e["turn"] for e in result.diagnosis_trace if e["kind"] == "usage_uncertain"} == {
+        e["reservation"] for e in failures
+    }
+
+
+async def test_cancel_during_backoff_preserves_next_request(store, monkeypatch):
+    import asyncio
+
+    from test_hva_runtime import hypotheses, request
+
+    sleeping = asyncio.Event()
+    launch = loop._launch
+    transport = httpx.MockTransport.handle_async_request
+    calls = Counter()
+
+    async def observe(inflight, prepared, tools, attempt, invoke):
+        await launch(inflight, prepared, tools, attempt, invoke)
+        if attempt.backoff:
+            sleeping.set()
+
+    async def gate(self, wire):
+        attempt = current_attempt.get()
+        if attempt and attempt.binding["actor"] == "A1" and calls[GDA] == 2:
+            await sleeping.wait()
+        return await transport(self, wire)
+
+    monkeypatch.setattr(loop, "_launch", observe)
+    monkeypatch.setattr(loop, "PROVIDER_BACKOFF", (0.15, 0.3))
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", gate)
+
+    def respond(ctx):
+        role = ctx["capability"]
+        calls[role] += 1
+        if role == HVA:
+            if calls[role] == 1:
+                assert ctx["inbound"] == ["Q1"]
+                return httpx.Response(503)
+            assert ctx["inbound"] == ["Q2"]
+            return [inconclusive("Q2", "More evidence needed."), WAIT]
+        if calls[role] == 1:
+            return [hypotheses(1)]
+        if calls[role] == 2:
+            return [request("H1", "First"), request("H1", "Next")]
+        if calls[role] == 3:
+            return [("cancel_request", {"request_id": "Q1"}), WAIT]
+        return [WAIT]
+
+    async with asyncio.timeout(5):
+        result, _ = await diagnose(store, monkeypatch, respond, max_concurrent_model_calls=2)
+    events = result.diagnosis_trace
+    assert calls[HVA] == 2
+    assert [(e["request_id"], e["outcome"]) for e in events if e["kind"] == "closed"] == [
+        ("Q1", "CANCELLED"),
+        ("Q2", "REPORTED"),
+    ]
+    [retry] = [e for e in events if e["kind"] == "retry"]
+    assert any(e["kind"] == "not_dispatched" and e["turn"] == retry["reservation"] for e in events)

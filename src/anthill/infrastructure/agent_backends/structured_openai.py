@@ -2,10 +2,12 @@
 
 import asyncio
 from collections.abc import Callable
+from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from json import dumps, loads
 from re import match
 from sqlite3 import DatabaseError
+from time import monotonic, time
 from typing import Protocol
 from urllib.parse import urlsplit
 
@@ -16,7 +18,7 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.context.capacity import MAX_INPUT_BYTES, check_wire_size, measure_request
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.host.exceptions import AgentBackendUnavailable, ModelCallFailed
+from anthill.host.exceptions import AgentBackendUnavailable, ModelCallFailed, ProviderError
 from anthill.host.inference import current_attempt
 from anthill.host.tools import native_actions
 from anthill.host.validation import compact_schema
@@ -41,6 +43,35 @@ def _unsupported_outputs(message: BaseModel) -> set[str]:
             and type(audio["expires_at"]) is int):
         unsupported.discard("audio")
     return unsupported
+
+
+def _provider_error(error, started):
+    import httpx
+
+    status = getattr(error, "status_code", None)
+    delay = 0
+    if status is not None:
+        kind = f"HTTP_{status}"
+        retryable = status in {408, 429, 500, 502, 503, 504}
+        quota_errors = ("insufficient_quota", "billing_hard_limit_reached", "insufficient_balance")
+        if status == 429 and (error.code in quota_errors or error.type in quota_errors):
+            retryable = False
+        value = error.response.headers.get("retry-after")
+        if value:
+            try:
+                delay = (int(value) if value.isdecimal()
+                         else parsedate_to_datetime(value).timestamp() - time())
+            except (ValueError, OverflowError, TypeError):
+                pass
+    else:
+        kinds = {
+            httpx.ConnectTimeout: "CONNECT_TIMEOUT", httpx.ReadTimeout: "READ_TIMEOUT",
+            httpx.NetworkError: "NETWORK_ERROR", httpx.RemoteProtocolError: "REMOTE_PROTOCOL_ERROR",
+        }
+        kind = next((label for cls, label in kinds.items()
+                     if isinstance(error.__cause__, cls)), "UNKNOWN")
+        retryable = kind != "UNKNOWN"
+    return ProviderError(kind, retryable, status, int((monotonic() - started) * 1000), delay)
 
 
 def _context_rejected(error) -> bool:
@@ -327,6 +358,7 @@ class OpenAIStructuredModel:
                 if attempt.launched is not None:
                     attempt.launched.set_result(None)
 
+        started = monotonic()
         try:
             # The enclosing Case bounds the full call; the transport also bounds connect.
             async with AsyncOpenAI(
@@ -358,9 +390,10 @@ class OpenAIStructuredModel:
                 if attempt is None:
                     self._trace.append("provider_failure", {**binding, "reason_code": "LLM_INPUT_LIMIT"})
                 raise ModelCallFailed("LLM_INPUT_LIMIT", stage="PROVIDER_REJECTED") from None
+            failure = _provider_error(error, started)
             if attempt is None:
-                self._trace.append("provider_failure", binding)
-            raise RuntimeError("PROVIDER_ERROR") from None
+                self._trace.append("provider_failure", {**binding, **failure.audit})
+            raise failure from None
         if len(response.choices) != 1:
             raise ModelCallFailed("INVALID_MODEL_OUTPUT")
         choice = response.choices[0]

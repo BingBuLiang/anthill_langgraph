@@ -193,9 +193,9 @@ async def test_saved_faults_on_wire_and_at_exit(tmp_path, monkeypatch, mode):
             elif mode == "multi":
                 args["locations"].append({**args["locations"][0], "object": "input"})
             return [(name, args)]
+        if mode == "provider" and n >= 4:
+            return httpx.Response(503, json={"error": {"message": "offline failure"}})
         if n == 4:
-            if mode == "provider":
-                return httpx.Response(503, json={"error": {"message": "offline failure"}})
             saved = json.loads(wires[-1]["messages"][-2]["content"])
             assert wires[-1]["messages"][-2]["role"] == "tool"
             assert saved["result"] == "R1" and saved["checks"]["result_admitted"]
@@ -273,6 +273,7 @@ async def test_saved_faults_on_wire_and_at_exit(tmp_path, monkeypatch, mode):
         if mode == "budget":
             assert result.termination["reason_code"] == "BUDGET_EXHAUSTED"
         if mode == "provider":
+            assert turns[GDA] == 6
             assert any(e["kind"] == "model_failure" for e in result.diagnosis_trace)
         recovered = recover_diagnosis_trace(SQLiteDomainStore(store.path, read_only=True), CASE)
         assert recovered["investigation_snapshot"] == result.investigation_snapshot

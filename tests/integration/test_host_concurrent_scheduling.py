@@ -222,7 +222,12 @@ async def test_overlapping_delegation(store, monkeypatch, transport, mode):
     if mode in {"failure", "early_failure", "denied"}:
         if mode == "early_failure":
             assert trace.index(("end", "A2", 1)) < trace.index(("end", "A1", 0), 4)
-        assert any(e["kind"] == "agent_failed" and e["actor"] == "A2" for e in events)
+        if mode == "denied":
+            assert any(e["kind"] == "agent_failed" and e["actor"] == "A2" for e in events)
+        else:
+            assert not any(e["kind"] == "agent_failed" for e in events)
+            assert [e["attempt"] for e in events if e["kind"] == "retry"] == [2, 3]
+            assert [e["request_id"] for e in events if e["kind"] == "closed"] == ["Q1"]
         assert any(e.get("system", {}).get("outcome") == "FAILED"
                    for view in owner_views for e in view["events"])
         if mode == "denied":

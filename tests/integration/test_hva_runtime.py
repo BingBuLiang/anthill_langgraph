@@ -204,7 +204,7 @@ async def test_queued_intents_and_sibling_progress(tmp_path, monkeypatch, mode):
         assert (
             calls
             == {
-                "failure": ["Q1", "Q3"],
+                "failure": ["Q1", "Q1", "Q1", "Q3", "Q2"],
                 "cancel": ["Q2", "Q3"],
                 "cancel_tail": ["Q1", "Q3"],
                 "reopen": ["Q1", "Q3", "Q2"],
@@ -212,9 +212,9 @@ async def test_queued_intents_and_sibling_progress(tmp_path, monkeypatch, mode):
         )
         closed = [e for e in events if e["kind"] == "closed"]
         assert sorted(e["request_id"] for e in closed) == ["Q1", "Q2", "Q3"]
-        assert len([e for e in notices if "system" in e]) == (2 if mode == "failure" else 0)
+        assert len([e for e in notices if "system" in e]) == (1 if mode == "failure" else 0)
         assert [rid for rid, _ in delivered_messages(tx, CASE, first)] == [
-            rid for rid in calls if rid != "Q3" and mode != "failure"
+            rid for rid in calls if rid != "Q3" and not (mode == "failure" and rid == "Q1")
         ]
 
 

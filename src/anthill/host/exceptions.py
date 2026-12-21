@@ -13,6 +13,18 @@ class AgentBackendUnavailable(DomainError):
     """The requested agent SDK could not be imported."""
 
 
+class ProviderError(RuntimeError):
+    """Sanitized transport failure. Only explicitly transient failures may be retried."""
+
+    def __init__(self, error_type: str, retryable: bool, status: int | None, elapsed_ms: int,
+                 retry_after: float = 0) -> None:
+        super().__init__("PROVIDER_ERROR")
+        self.retryable = retryable
+        self.retry_after = retry_after
+        self.audit = {"error_type": error_type, "retryable": retryable,
+                      "http_status": status, "elapsed_ms": elapsed_ms}
+
+
 class ModelCallFailed(DomainError, ValueError):
     """A bounded model request failed or produced an invalid proposal."""
 

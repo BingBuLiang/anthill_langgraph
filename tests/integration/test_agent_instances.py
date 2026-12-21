@@ -173,7 +173,7 @@ async def test_failure_boundary_and_unbound_inform(tmp_path, monkeypatch, failur
             if failure == "model":
                 import httpx
 
-                return httpx.Response(503, json={"error": "offline failure"})
+                return httpx.Response(401, json={"error": "invalid credentials"})
             if failure in {"io_timeout", "io_storage"}:
                 assert not attempts
                 attempts.append(ctx)

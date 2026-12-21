@@ -19,6 +19,7 @@ class Attempt:
     reply: tuple | None = None
     error: BaseException | None = None
     launched: Future | None = None
+    backoff: float = 0
 
     @contextmanager
     def activate(self):

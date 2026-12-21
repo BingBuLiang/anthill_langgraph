@@ -27,8 +27,8 @@ MESSAGE = {
     (400, {"message": "Invalid max_tokens parameter"}, "ordinary"),
     (400, {"message": "This model's maximum context length is 8192 tokens."}, "ordinary"),
     (400, {"code": "invalid_request_error", "message": "Missing messages"}, "ordinary"),
-    (429, LIMIT, "ordinary"),
-    (503, MESSAGE, "ordinary"),
+    (429, LIMIT, "transient"),
+    (503, MESSAGE, "transient"),
 ])
 async def test_capacity_retry(tmp_path, monkeypatch, status, error, outcome):
     store = SQLiteDomainStore(tmp_path / "capacity.db")
@@ -45,6 +45,10 @@ async def test_capacity_retry(tmp_path, monkeypatch, status, error, outcome):
             assert [r["material_ref"] for r in bodies(wires[-1])] == ["window:O1:0:13"]
             if error:
                 return httpx.Response(status, json={"error": error})
+        if n == 4 and outcome == "transient":
+            assert bodies(wires[-1]) == bodies(wires[-2])
+            assert wires[-1]["tools"] == wires[-2]["tools"]
+            return [WAIT]
         if n == 4 and error:
             assert not bodies(wires[-1])
             assert "window:O1:0:13" not in ctx["projection"]["material_refs"]
@@ -63,20 +67,24 @@ async def test_capacity_retry(tmp_path, monkeypatch, status, error, outcome):
     assert result.termination["reason_code"] == {
         "retain": "GLOBAL_QUIESCENCE", "fold": "GLOBAL_QUIESCENCE",
         "twice": "LLM_INPUT_LIMIT", "budget": "BUDGET_EXHAUSTED",
-        "ordinary": "PROVIDER_ERROR",
+        "ordinary": "PROVIDER_ERROR", "transient": "GLOBAL_QUIESCENCE",
     }[outcome]
-    assert len(wires) == {"retain": 4, "fold": 5, "twice": 4}.get(outcome, 3)
+    assert len(wires) == {"retain": 4, "fold": 5, "twice": 4, "transient": 5}.get(outcome, 3)
     with store.transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
         assert "private provider detail" not in str(events)
         turns = [e["turn"] for e in events if e["kind"] == "invoked"]
-        if error:
+        if outcome == "transient":
+            assert any(e["kind"] == "material_delivered" and e["turn"] == turns[2] for e in events)
+        elif error:
             assert not any(e["kind"] == "material_delivered" and e["turn"] == turns[2]
                            for e in events)
         retries = [e for e in events if e["kind"] == "retry"]
-        assert len(retries) == int(outcome in ("fold", "twice"))
+        assert len(retries) == int(outcome in ("fold", "twice", "transient"))
         ledger = tx.budget(CASE)[1]
-        if outcome == "fold":
+        if outcome == "transient":
+            assert retries[0]["reason_code"] == "PROVIDER_ERROR"
+        if outcome in ("fold", "transient"):
             assert turns[2] in ledger.reservations
             assert retries[0]["reservation"] in ledger.completed
         assert ledger.used[BudgetResource.LLM_CALL] + len(ledger.reservations) == len(wires)
