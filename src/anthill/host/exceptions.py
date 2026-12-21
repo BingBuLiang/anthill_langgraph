@@ -28,11 +28,27 @@ class ProviderError(RuntimeError):
 class ModelCallFailed(DomainError, ValueError):
     """A bounded model request failed or produced an invalid proposal."""
 
+    @classmethod
+    def authority_changed(cls, cause):
+        code = str(cause)
+        known = {
+            "MODEL_INPUT_LEDGER_CHANGED", "MODEL_INPUT_VIEW_CHANGED", "MODEL_INPUT_INACTIVE",
+            "MODEL_INPUT_POLICY_CHANGED", "MODEL_INPUT_REFERENCE_CHANGED", "MODEL_INPUT_CHANGED",
+            "MODEL_INPUT_REPORT_CHANGED", "MODEL_INPUT_SKILLS_CHANGED",
+            "MODEL_INPUT_EVIDENCE_CHANGED", "MODEL_INPUT_TARGET_UNAVAILABLE",
+            "WORKING_SET_BUDGET_BLOCKED",
+        }
+        failure = cls("MODEL_WIRE_AUTHORITY_CHANGED", code="MODEL_WIRE_AUTHORITY_CHANGED",
+                      stage="BEFORE_DISPATCH", retryable=code == "MODEL_INPUT_LEDGER_CHANGED")
+        failure.cause_code = code if code in known else None
+        return failure
+
     def __init__(
         self, message: str, *, detail: tuple[dict[str, JsonValue], ...] = (),
         stage: str = "MODEL_DISPATCH", retryable: bool = False, code: str | None = None,
     ) -> None:
         super().__init__(message)
+        self.cause_code: str | None = None
         self.detail = detail
         self.stage = stage
         self.retryable = retryable

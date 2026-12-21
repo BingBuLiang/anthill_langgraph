@@ -324,8 +324,8 @@ class OpenAIStructuredModel:
                     self.validate_input(wire_context)
                 except DatabaseError:
                     raise _unsent("STORAGE_ERROR") from None
-                except (ContractViolation, PermissionDenied):
-                    raise _unsent("MODEL_WIRE_AUTHORITY_CHANGED") from None
+                except (ContractViolation, PermissionDenied) as exc:
+                    raise ModelCallFailed.authority_changed(exc) from None
             binding["wire_sha256"] = sha256(request.content).hexdigest()
             manifest = {}
             if revision and "presentation" in revision:

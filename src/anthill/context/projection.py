@@ -671,7 +671,10 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     return presentation()
 
 
-def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, project):
+def validate_projection(
+    tx, case_id, actor, owner, context, resolve, authorize, project, *, refresh=False,
+):
+    """Refresh only the authorized ledger view, preserving the frozen batch and selection."""
     pending = dict(tx.pending(case_id, actor))
     events = []
     messages = []
@@ -720,10 +723,6 @@ def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, 
         if public_refs(message_view(expected), aliases) != message:
             raise PermissionDenied("MODEL_INPUT_REPORT_CHANGED" if expected.get("verdict")
                                    else "MODEL_INPUT_REFERENCE_CHANGED")
-    if project and public_refs(
-        _model_projection(current, context["capability"]), aliases
-    ) != projection:
-        raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
     for pin in current.get("material_refs", ()):
         if pin.startswith("E"):
             try:
@@ -732,3 +731,13 @@ def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, 
                 raise PermissionDenied("MODEL_INPUT_EVIDENCE_CHANGED") from exc
         elif pin.startswith(("hyp:", "claim:")) and resolve_target(tx, case_id, actor, pin) != pin:
             raise PermissionDenied("MODEL_INPUT_TARGET_UNAVAILABLE")
+    if project:
+        visible = public_refs(_model_projection(current, context["capability"]), aliases)
+        if visible != projection:
+            # Only investigation progress can change independently of this frozen input.
+            if visible | {"diagnostic_ledger": None} != projection | {"diagnostic_ledger": None}:
+                raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
+            if not refresh:
+                raise PermissionDenied("MODEL_INPUT_LEDGER_CHANGED")
+        if refresh:
+            return current

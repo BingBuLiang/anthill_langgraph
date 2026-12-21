@@ -319,3 +319,179 @@ async def test_cancel_during_backoff_preserves_next_request(store, monkeypatch):
     ]
     [retry] = [e for e in events if e["kind"] == "retry"]
     assert any(e["kind"] == "not_dispatched" and e["turn"] == retry["reservation"] for e in events)
+
+
+async def test_q37_concurrent_ledger_refresh(store, monkeypatch):
+    import asyncio
+
+    from test_diagnostic_ledger import item, update
+
+    device = "BJHQ_CSR1000V_GW_01"
+    root = Path(__file__).resolve().parents[2] / "CTBench_question"
+    case = CTBenchCase.load(root / "q37_full_question_information.json")
+    calls = Counter()
+    updated = asyncio.Event()
+    transport = httpx.MockTransport.handle_async_request
+    attempts = []
+
+    async def inject(self, wire):
+        attempt = current_attempt.get()
+        if attempt and attempt.binding["actor"] == "A3":
+            attempts.append((attempt.turn, attempt.number))
+            if len(attempts) == 1:
+                await updated.wait()
+                raise httpx.ConnectTimeout("offline", request=wire)
+        return await transport(self, wire)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", inject)
+
+    def respond(ctx):
+        role = ctx["capability"]
+        calls[role] += 1
+        if role == SCOPING:
+            from test_structural_assertions_k4 import record_nodes
+            if calls[role] == 1:
+                return [record_nodes(["task:question"], dict(id=device, type="device"),
+                                     basis="unresolved", note="Check NAT.")]
+            if calls[role] == 2:
+                return [("query_topology", {})]
+            return [("handoff", {"receiver": GDA, "references": [device]})]
+        if role == HVA:
+            assert ctx["inbound"] == ["Q1"]
+            assert ctx["projection"]["diagnostic_ledger"][device]["status"] == "INVESTIGATING"
+            return [inconclusive("Q1", "More evidence needed."), WAIT]
+        if calls[GDA] == 1:
+            return [("record_hypotheses", {"hypotheses": [
+                {"mechanism": "NAT inside on Internet port.", "fault_targets": [device]}
+            ]})]
+        if calls[GDA] == 2:
+            return [("request", {"receiver": HVA, "hypothesis": "H1@1",
+                                 "instruction": "Verify NAT."})]
+        if calls[GDA] == 3:
+            return [update(item(device, status="INVESTIGATING"))]
+        if calls[GDA] == 4:
+            assert ctx["projection"]["feedback"][0]["outcome"] == "EXECUTED"
+            updated.set()
+        return [WAIT]
+
+    async with asyncio.timeout(10):
+        result, _, _ = await run_captures(
+            store, monkeypatch, respond, {device: {"show running-config": "hostname offline"}},
+            root=SCOPING, question=case.question, max_concurrent_model_calls=2,
+        )
+    assert [(e["request_id"], e["outcome"]) for e in result.diagnosis_trace
+            if e["kind"] == "closed"] == [("Q1", "REPORTED")]
+    assert attempts == [(attempts[0][0], 1), (attempts[0][0], 2)]
+    events = result.diagnosis_trace
+    assert [e["reason_code"] for e in events if e["kind"] == "retry"] == ["PROVIDER_ERROR"]
+    assert sum(e.get("name") == "update_ledger" for e in events) == 1
+    assert sum(e.get("name") == "report" for e in events) == 1
+    for kind in ("invoked", "delivery", "response"):
+        assert sum(e["kind"] == kind and e["turn"] == attempts[0][0] for e in events) == 1
+
+
+@pytest.mark.parametrize("role,changes", [(GDA, [1]), (HVA, [1]), (HVA, [2]), (HVA, [1, 2])])
+async def test_wire_ledger_race_is_bounded_per_turn(store, monkeypatch, role, changes):
+    from test_diagnostic_ledger import handoff, scenario, topology
+    from test_hva_runtime import request
+
+    from anthill.case.ledger import LedgerEntry
+    from anthill.context.working_set_facts import read_attempts
+    from anthill.host import runtime
+
+    validate = runtime.validate_runtime_input
+    transport = httpx.MockTransport.handle_async_request
+    calls = Counter()
+    sent, rejected = [], []
+    actor = "A2" if role == GDA else "A3"
+
+    def race(db, case, ctx, *args, **kwargs):
+        attempt = current_attempt.get()
+        if (ctx["instance_handle"] == actor and attempt.number in changes
+                and attempt.number not in rejected):
+            rejected.append(attempt.number)
+            with db.transaction() as tx:
+                status = "INVESTIGATING" if len(rejected) == 1 else "PENDING"
+                tx.upsert_ledger(case, tx.instances(case)[actor]["task_id"],
+                                 [LedgerEntry(device="B", feature=None, status=status)])
+        return validate(db, case, ctx, *args, **kwargs)
+
+    async def inject(self, wire):
+        attempt = current_attempt.get()
+        if attempt and attempt.binding["actor"] == actor:
+            sent.append((attempt.turn, attempt.number, attempt.reservation))
+            if attempt.number == 1 and 2 in changes:
+                raise httpx.ConnectTimeout("offline", request=wire)
+        return await transport(self, wire)
+
+    monkeypatch.setattr(runtime, "validate_runtime_input", race)
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", inject)
+
+    def respond(ctx):
+        current = ctx["capability"]
+        calls[current] += 1
+        if current == SCOPING:
+            return {1: [topology()], 2: [("query_topology", {})], 3: [handoff("B")]}[calls[current]]
+        if current == role:
+            assert ctx["projection"]["diagnostic_ledger"]["B"]["status"] == "INVESTIGATING"
+            if role == GDA:
+                return [WAIT]
+            assert ctx["inbound"] == ["Q1"]
+            return [inconclusive("Q1", "More evidence needed."), WAIT]
+        if calls[GDA] == 1:
+            return [("record_hypotheses", {"hypotheses": [
+                {"mechanism": "Routing loop at B.", "fault_targets": ["B"]}
+            ]})]
+        if calls[GDA] == 2:
+            return [request("H1", "Verify routing."), WAIT]
+        if len(changes) == 2:
+            with store.transaction(write=False) as tx:
+                assert tx.instances(CASE)[actor]["status"] == "SUSPENDED"
+        return [WAIT]
+
+    result, _, _ = await scenario(store, monkeypatch, respond)
+    events = result.diagnosis_trace
+    assert rejected == changes
+    turn = sent[0][0]
+    assert [n for t, n, _ in sent if t == turn] == ([1, 2] if changes == [2] else [1])
+    blocked = [e["payload"] for e in events if e["kind"] == "provider_failure"
+               and e["payload"].get("cause_code") == "MODEL_INPUT_LEDGER_CHANGED"]
+    assert [e["attempt"] for e in blocked] == changes
+    assert all(e["stage"] == "BEFORE_DISPATCH" for e in blocked)
+    assert sum(e["kind"] == "retry" and e["reason_code"] == "MODEL_INPUT_LEDGER_CHANGED"
+               for e in events) == 1
+    assert all(e["turn"] == turn for e in blocked)
+    assert sum(e["kind"] == "invoked" and e["turn"] == turn for e in events) == 1
+    with store.transaction(write=False) as tx:
+        if len(changes) == 2:
+            assert blocked[-1]["reservation"] in tx.budget(CASE)[1].released
+            assert not tx.relations(CASE)
+            assert not any(e["kind"] == "agent_failed" for e in events)
+        else:
+            attempts = read_attempts(tx, CASE, actor, require_protection=True)
+            turns = list(dict.fromkeys(t for t, _, _ in sent))
+            assert [a.turn for a in attempts if a.completed] == turns
+            assert sum(e["kind"] == "delivery" and e["turn"] == turn for e in events) == 1
+
+
+@pytest.mark.parametrize("reason", [
+    "MODEL_INPUT_VIEW_CHANGED", "MODEL_INPUT_POLICY_CHANGED", "MODEL_INPUT_REFERENCE_CHANGED",
+    "MODEL_INPUT_EVIDENCE_CHANGED", "MODEL_INPUT_INACTIVE", "private unknown failure",
+])
+async def test_no_refresh_for_unauthorized_input(store, monkeypatch, reason):
+    from anthill.contracts.errors import PermissionDenied
+    from anthill.host import runtime
+
+    def deny(*args, **kwargs):
+        raise PermissionDenied(reason)
+
+    monkeypatch.setattr(runtime, "validate_runtime_input", deny)
+    result, _ = await diagnose(store, monkeypatch, lambda _: pytest.fail("unauthorized dispatch"))
+    events = result.diagnosis_trace
+    [failure] = [e["payload"] for e in events if e["kind"] == "provider_failure"]
+    assert failure["reason_code"] == "MODEL_WIRE_AUTHORITY_CHANGED"
+    assert not any(e["kind"] in {"retry", "provider_request", "delivery"} for e in events)
+    if reason.startswith("MODEL_"):
+        assert failure["cause_code"] == reason
+    else:
+        assert reason not in str(events)

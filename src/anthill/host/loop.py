@@ -22,7 +22,7 @@ from anthill.context.feedback import (
 )
 from anthill.context.history import historical_sources
 from anthill.context.material_ranges import Ranges, Source, Span
-from anthill.context.projection import load_context, model_input
+from anthill.context.projection import load_context, model_input, validate_projection
 from anthill.context.working_set_facts import (
     read_attempts,
     read_event,
@@ -518,6 +518,8 @@ class PreparedTurn:
     handoff: dict | None
     cost: Callable
     authorize: Callable
+    resolve: Callable
+    rebuilt: bool = False
 
 
 def _prepare_turn(
@@ -692,7 +694,7 @@ def _prepare_turn(
         )
 
     return PreparedTurn(actor, turn, definition, context, menu, limits, initial, handoff,
-                        cost, authorize)
+                        cost, authorize, resolve)
 
 
 async def _infer(prepared, attempt, invoke):
@@ -700,10 +702,6 @@ async def _infer(prepared, attempt, invoke):
     try:
         with attempt.activate():
             async with asyncio.timeout(prepared.limits["deadline"] - time()):
-                if attempt.backoff:
-                    attempt.authorized = False
-                    await asyncio.sleep(attempt.backoff)
-                    attempt.authorized = None
                 visible = model_input(prepared.context, prepared.menu)
                 reply = await invoke(prepared.definition, visible, prepared.menu,
                                      prepared.limits["token_bound"])
@@ -730,6 +728,8 @@ def _audit(tx, case_id, attempt, error):
         event = trace_event("provider_failure", {
             **attempt.binding,
             **(attempt.error.audit if isinstance(attempt.error, ProviderError) else {}),
+            **({"cause_code": attempt.error.cause_code}
+               if isinstance(attempt.error, ModelCallFailed) and attempt.error.cause_code else {}),
             "stage": stage, "reason_code": error, "usage_tokens": attempt.tokens,
         })
     tx.record(case_id, **event)
@@ -792,12 +792,44 @@ def _provider_retry(store, case_id, prepared, failed):
     return Attempt(turn, number, key, backoff=delay)
 
 
-def _fail_verification(tx, case_id, actor, context):
+def _refresh_input(store, case_id, prepared, attempt, project):
+    """Revalidate the original batch and selection under the existing reservation."""
+    context, actor = prepared.context, prepared.actor
+    attempt.backoff = 0
+    try:
+        with store.transaction() as tx, attempt.activate():
+            if (context["capability"] == VERIFIER and context["inbound"]
+                    and tx.active_request(case_id, actor) not in context["inbound"]):
+                settle(tx, case_id, attempt.reservation, None, dispatched=False)
+                tx.end_turn(case_id, prepared.turn)
+                return False
+            if project:
+                owner, _ = tx.execution(case_id)
+                view = validate_projection(
+                    tx, case_id, actor, owner, model_input(context), prepared.resolve,
+                    prepared.authorize, project, refresh=True,
+                )
+                if view != context["projection"]:
+                    context = prepare(tx, case_id, actor, {**context, "projection": view},
+                                      project, prepared.cost)
+        prepared.context = context
+    except (ContractViolation, PermissionDenied) as exc:
+        attempt.error = ModelCallFailed.authority_changed(exc)
+    except (ModelCallFailed, BudgetExceeded, DatabaseError) as exc:
+        attempt.error = exc
+    if attempt.error:
+        attempt.authorized = False
+        attempt.binding = dict(actor=actor, role=context["capability"], turn=attempt.turn,
+                               attempt=attempt.number, reservation=attempt.reservation)
+    return True
+
+
+def _fail_verification(tx, case_id, actor, context, reason="PROVIDER_ERROR"):
     # A concurrent cancellation may already have advanced the assignment.
     rid = tx.active_request(case_id, actor)
     if rid and rid in context["inbound"]:
         caller, _ = tx.relations(case_id)[rid]
-        close_request(tx, case_id, actor, rid, caller, outcome="FAILED", reason_code="PROVIDER_ERROR")
+        close_request(tx, case_id, actor, rid, caller, outcome="FAILED", reason_code=reason)
     if not tx.pending(case_id, actor) and not tx.active_request(case_id, actor):
         tx.change_status(case_id, actor, "RUNNING", "SUSPENDED")
 
@@ -900,6 +932,8 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
                   and outcome.error.retryable and context["capability"] == VERIFIER
                   and context["inbound"]):
                 _fail_verification(tx, case_id, actor, context)
+            elif _stale_input(outcome) and context["capability"] == VERIFIER and context["inbound"]:
+                _fail_verification(tx, case_id, actor, context, error)
             elif error == "PROVIDER_ERROR" and retry and retry(tx, case_id, actor, error):
                 tx.record(case_id, kind="retry", actor=actor, turn=turn, reason_code=error)
             else:
@@ -925,14 +959,43 @@ async def _invoke(
         return
     result = Attempt(prepared.turn, 1, prepared.turn)
     while isinstance(result, Attempt):
-        outcome = await _infer(prepared, result, invoke)
+        if result.backoff:
+            try:
+                async with asyncio.timeout(prepared.limits["deadline"] - time()):
+                    await asyncio.sleep(result.backoff)
+            except (asyncio.CancelledError, TimeoutError) as exc:
+                result.authorized, result.error = False, exc
+            else:
+                if not _refresh_input(store, case_id, prepared, result, project):
+                    return
+        outcome = result if result.error else await _infer(prepared, result, invoke)
         result = _handle_outcome(store, case_id, prepared, outcome, retry, project, measure)
     return result
+
+
+def _stale_input(attempt):
+    error = attempt.error
+    return (attempt.authorized is False and isinstance(error, ModelCallFailed)
+            and error.stage == "BEFORE_DISPATCH" and error.code == "MODEL_WIRE_AUTHORITY_CHANGED"
+            and error.retryable and error.cause_code == "MODEL_INPUT_LEDGER_CHANGED")
 
 
 def _handle_outcome(store, case_id, prepared, first, retry, project, measure):
     """Return the saved turn, a reserved retry in the same slot, or no action batch."""
     exc = first.error
+    if _stale_input(first) and not prepared.rebuilt and project and measure:
+        prepared.rebuilt = True
+        with store.transaction() as tx:
+            _audit(tx, case_id, first, exc.code)
+            tx.record(case_id, kind="retry", actor=prepared.actor, turn=first.turn,
+                      reason_code="MODEL_INPUT_LEDGER_CHANGED", reservation=first.reservation,
+                      attempt=first.number)
+        again = Attempt(first.turn, first.number, first.reservation)
+        if not _refresh_input(store, case_id, prepared, again, project):
+            return None
+        if again.error:
+            return _commit_model(store, case_id, prepared, again, retry)
+        return again
     if (isinstance(exc, ProviderError) and exc.retryable and first.authorized is True
             and first.tokens is None and first.number <= len(PROVIDER_BACKOFF)):
         try:
@@ -1381,16 +1444,15 @@ async def run_case(
                     actor = prepared.actor
                     if completed.attempt.backoff:
                         attempt = completed.attempt
-                        context = prepared.context
-                        if context["capability"] == VERIFIER and context["inbound"]:
-                            with store.transaction() as tx:
-                                if tx.active_request(case_id, actor) not in context["inbound"]:
-                                    settle(tx, case_id, attempt.reservation, None, dispatched=False)
-                                    tx.end_turn(case_id, prepared.turn)
-                                    del inflight[actor]
-                                    continue
-                        attempt.backoff = 0
-                        await _launch(inflight, prepared, completed.tools, attempt, invoke)
+                        if not _refresh_input(store, case_id, prepared, attempt, project):
+                            del inflight[actor]
+                            continue
+                        if attempt.error:
+                            _commit_model(store, case_id, prepared, attempt, retry)
+                        else:
+                            await _launch(inflight, prepared, completed.tools, attempt, invoke)
+                            continue
+                        del inflight[actor]
                         continue
                     try:
                         result = _handle_outcome(
