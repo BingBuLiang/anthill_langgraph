@@ -12,8 +12,25 @@ from test_runtime_p2a import ABSTAIN, finish
 from test_structural_assertions_k4 import SCOPING, interface, record_nodes
 
 from anthill.context.history import _cli_output, segment
+from anthill.context.projection import model_input
 from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+
+
+def test_folded_cli_keeps_body_link_and_private_receipt():
+    pin = "window:O1:0:2"
+    result = {"observation_id": "O1", "material_ref": pin, "resident_body": True}
+    actions = [{"name": name, "result": result} for name in ("read_observation", "read_cli")]
+    body = {"material_ref": pin, "text": "ok"}
+    original = {"history_index": [{"sequence": 7, "actions": actions}],
+                "resident_material": [body, body]}
+    visible = model_input({"events": [], "projection": original})["projection"]
+    first, second = visible["history_index"][0]["actions"]
+    assert first == actions[0] and first["result"]["material_ref"] == pin
+    assert second["result"] == {"observation_id": "O1", "resident_body": True}
+    assert visible["resident_material"] == [body, {"action": [7, 1], "text": "ok"}]
+    assert original["resident_material"][1]["material_ref"] == pin
+    assert actions[1]["result"]["material_ref"] == pin
 
 
 async def test_repeated_first_window_guides_explicit_continuation(tmp_path, monkeypatch):
@@ -36,12 +53,12 @@ async def test_repeated_first_window_guides_explicit_continuation(tmp_path, monk
                 "observation": "O1", "byte_range": [8192, 8192 + len(tail)],
             }
         if n == 2:
-            assert result["next_byte"] == 8192 and result["truncated"] is False
+            assert "next_byte" not in result and result["truncated"] is False
             assert tail not in result["text"]
             return [read("ip addr")]
         if n == 3:
-            assert result["raw_delivery"] == "ATTACHED" and result["reused"]
-            assert result["text"] == "x" * 8191 + "\n" and result["next_byte"] == 8192
+            assert "raw_delivery" not in result and result["reused"]
+            assert result["text"] == "x" * 8191 + "\n" and "next_byte" not in result
             assert ctx["repetition_feedback"]["new_material"] is False
             return [("read_observation", result["continuation"])]
         assert n == 4
@@ -51,7 +68,7 @@ async def test_repeated_first_window_guides_explicit_continuation(tmp_path, monk
     _, _, reads = await run_captures(store, monkeypatch, respond, captures, submitted=wires)
     assert reads == [("EXAMPLE", "ip addr")]
     descriptions = {t["function"]["name"]: t["function"]["description"] for t in wires[0]["tools"]}
-    assert "first window" in descriptions["read_cli"] and "next_byte" in descriptions["read_cli"]
+    assert "first window" in descriptions["read_cli"] and "continuation" in descriptions["read_cli"]
     assert "explicit range" in descriptions["read_cli"]
     assert "first window" in descriptions["read_observation"]
     assert "continuation" in descriptions["read_observation"]
@@ -104,15 +121,28 @@ async def test_cli_output_pages_on_wire(tmp_path, monkeypatch, size):
         result = json.loads(message["content"])["result"]
         if not pages:
             assert result["output_complete"] is (size <= 8192)
-            if size <= 8192:
-                assert "guidance" not in result
-            else:
+            fields = {"status", "cli_status", "observation_id", "captured_bytes",
+                      "lines_read", "truncated", "output_complete", "text"}
+            if size > 8192:
+                fields.update({"guidance", "continuation"})
+            assert set(result) == fields
+            assert result["captured_bytes"] == size
+            if size > 8192:
+                delivered = len(result["text"].encode())
+                assert result["guidance"] == (
+                    f"Command output is incomplete. Showing {delivered} of {size} captured bytes. "
+                    "Call read_observation with the continuation arguments for the next page. "
+                    "Repeating read_cli does not advance the page."
+                )
                 assert result["continuation"]["byte_range"] == (
                     [8191, 40958] if size == 104197 else [8192, size]
                 )
-        assert result["start_byte"] == sum(map(len, pages))
+        else:
+            assert result["start_byte"] == sum(map(len, pages))
+            assert result["end_byte"] == result["start_byte"] + len(result["text"].encode())
         pages.append(result["text"].encode())
-        if result["end_byte"] < size:
+        if sum(map(len, pages)) < size:
+            assert result["continuation"]["byte_range"][0] == sum(map(len, pages))
             return [("read_observation", result["continuation"])]
         assert "continuation" not in result
         return [ABSTAIN]
@@ -171,7 +201,7 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
             return [read("ip addr")]
         if n == 3:
             result = view["feedback"][0]["result"]
-            assert result["raw_delivery"] == "ATTACHED" and result["text"] == "sample-EXAMPLE\n"
+            assert result["output_complete"] and result["text"] == "sample-EXAMPLE\n"
             assert wire.count("sample-EXAMPLE") == 2
             return [read("ip addr", "OTHER")]
         if n == 4:

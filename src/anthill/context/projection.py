@@ -1,7 +1,9 @@
 """Rebuild the instance view from current authorities and its presentation boundary."""
 
 from hashlib import sha256
-from json import dumps
+from json import dumps, loads
+
+from pydantic_core import to_json
 
 from anthill.case.records import current_epochs
 from anthill.context.checkpoint import checkpoint, present
@@ -59,9 +61,64 @@ def model_input(context):
     return public_refs(visible, context["projection"].get("_cognition_ids"))
 
 
+def _visible_cli(action):
+    """Keep receipt coordinates in the Host projection, never in the CLI response."""
+    result = action.get("result")
+    if action.get("name") != "read_cli" or not isinstance(result, dict):
+        return action
+    hidden = {
+        "material_ref", "physical_reads", "stream", "start_byte", "end_byte", "next_byte",
+        "partial_for", "byte_range", "window_truncated",
+    }
+    if result.get("raw_delivery") == "ATTACHED":
+        hidden.add("raw_delivery")
+    if not result.get("reused"):
+        hidden.add("reused")
+    return {**action, "result": {k: v for k, v in result.items() if k not in hidden}}
+
+
+def _visible_tool_message(message):
+    if message["role"] != "tool" or '"read_cli"' not in message["content"]:
+        return message
+    action = loads(message["content"])
+    visible = _visible_cli(action)
+    if visible is action:
+        return message
+    return {**message, "content": to_json(visible).decode()}
+
+
 def _model_projection(original, capability):
     projection = original.copy()
     projection.pop("_cognition_ids", None)
+    if original.get("native_history"):
+        projection["native_history"] = [
+            _visible_tool_message(message) for message in original["native_history"]
+        ]
+    if any(
+        action["name"] == "read_cli"
+        for record in original.get("history_index", ()) for action in record["actions"]
+    ):
+        projection["history_index"] = []
+        # Folded CLI text is detached. Link it by action, like other detached bodies.
+        bodies = list(original.get("resident_material", ()))
+        pinned = (i for i, body in enumerate(bodies) if "material_ref" in body)
+        for record in original["history_index"]:
+            actions = []
+            for ordinal, action in enumerate(record["actions"]):
+                result = action.get("result")
+                if (isinstance(result, dict) and result.get("resident_body")
+                        and result.get("material_ref")):
+                    i = next(pinned, None)
+                    if i is None or bodies[i]["material_ref"] != result["material_ref"]:
+                        raise ContractViolation("INVALID_NATIVE_HISTORY")
+                    if action["name"] == "read_cli":
+                        body = bodies[i].copy()
+                        del body["material_ref"]
+                        bodies[i] = {**body, "action": [record["sequence"], ordinal]}
+                actions.append(_visible_cli(action))
+            projection["history_index"].append({**record, "actions": actions})
+        if bodies:
+            projection["resident_material"] = bodies
     if original.get("observation_summary"):
         resident = ()
         if capability == GENERAL:

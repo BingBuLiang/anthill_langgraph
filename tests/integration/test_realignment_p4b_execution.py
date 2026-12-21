@@ -119,9 +119,13 @@ async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkey
             assert restored["status"] == "OK" and restored["text"] == MARKER + "\n"
             assert by_kind["cached"]["outcome"] == "EXECUTED"
             cached = by_kind["cached"]["result"]
-            assert cached["reused"] and cached["physical_reads"] == 0
-            assert cached["material_ref"] == restored["material_ref"]
-            assert cached["raw_delivery"] == "ATTACHED" and cached["text"] == restored["text"]
+            assert cached["reused"] and "physical_reads" not in cached
+            assert cached["observation_id"] == restored["observation_id"]
+            assert "raw_delivery" not in cached and cached["text"] == restored["text"]
+            with store.transaction(write=False) as tx:
+                saved = tx.actions(CASE, items[0]["turn"])[order.index("cached")]["result"]
+                assert saved["physical_reads"] == 0 and saved["raw_delivery"] == "ATTACHED"
+                assert saved["material_ref"] == restored["material_ref"]
             assert str(wires[-1]).count(MARKER) == 2
             assert by_kind["refresh"]["outcome"] == "REJECTED"
             assert by_kind["denied"]["outcome"] == "REJECTED"

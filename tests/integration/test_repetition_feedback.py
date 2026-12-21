@@ -106,7 +106,8 @@ async def test_real_model_input_warns_after_two_without_blocking(tmp_path, monke
             [read] = feedback_from_wire(ctx, wires[-1])
             window = read["result"]
             calls = ("read_observation", {
-                "observation": window["observation_id"], "byte_range": [window["start_byte"], window["end_byte"]],
+                "observation": window["observation_id"],
+                "byte_range": [0, len(window["text"].encode())],
             })
         if n < 5:
             assert feedback is None if n < 4 else feedback["count"] == 2
@@ -318,11 +319,12 @@ async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypa
         else:
             assert hint is None
         if n == 2:
-            assert all(row["result"]["physical_reads"] == 1 for row in feedback_from_wire(ctx, wires[-1]))
+            assert all(not {"physical_reads", "reused"} & row["result"].keys()
+                       for row in feedback_from_wire(ctx, wires[-1]))
         if 3 <= n <= 7:
             visible = feedback_from_wire(ctx, wires[-1])
             assert len(visible) == 4 and all(
-                row["result"]["raw_delivery"] == "ATTACHED" and row["result"]["physical_reads"] == 0
+                not {"physical_reads", "raw_delivery"} & row["result"].keys()
                 and row["result"]["reused"] and row["result"]["text"].endswith("route recorded\n")
                 for row in visible
             )
@@ -337,7 +339,8 @@ async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypa
         if n == 7:
             return [ask(devices[0], alternative)]
         if n == 8:
-            assert feedback_from_wire(ctx, wires[-1])[0]["result"]["physical_reads"] == 1
+            [row] = feedback_from_wire(ctx, wires[-1])
+            assert not {"physical_reads", "reused"} & row["result"].keys()
         return [WAIT]
 
     _, _, physical = await run_captures(

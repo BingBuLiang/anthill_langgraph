@@ -63,8 +63,9 @@ async def test_archive_locator_differs_from_authorized_restored_material(
             first = ctx["projection"]["feedback"][0]["result"]
             assert json.dumps(calls[-1]).count(MARKER) == int(allow_raw)
             if allow_raw:
-                assert first["raw_delivery"] == "ATTACHED"
-                pin = first["material_ref"]
+                assert "raw_delivery" not in first and first["text"] == MARKER + "\n"
+                assert "material_ref" not in first
+                pin = f"window:{first['observation_id']}:0:{len(first['text'].encode())}"
                 assert pin.startswith("window:") and pin in ctx["projection"]["material_refs"]
                 refs.append(pin)
             else:
@@ -165,10 +166,11 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
         if n == 2:
             assert [m["role"] for m in calls[-1]["messages"]] == ["system", "assistant", "tool", "user"]
             first = feedback[0]["result"]
-            assert first["raw_delivery"] == "ATTACHED" and first["text"] == MARKER + "\n"
-            pins.append(first["material_ref"])
+            assert "raw_delivery" not in first and first["text"] == MARKER + "\n"
+            size = len(first["text"].encode())
+            pins.append(f"window:{first['observation_id']}:0:{size}")
             return [("read_observation", {
-                "observation": first["observation_id"], "byte_range": [first["start_byte"], first["end_byte"]],
+                "observation": first["observation_id"], "byte_range": [0, size],
             })]
         if n == 3:
             repeated = feedback[0]["result"]
@@ -299,7 +301,9 @@ async def test_interface_only_catalog_limits_read_and_restore(tmp_path, monkeypa
             return [("read_cli", {**READ[1], "command": scoped})]
         if len(wires) == 4:
             assert event["result"]["text"] == local
-            assert event["result"]["material_ref"] in ctx["projection"]["material_refs"]
+            assert "material_ref" not in event["result"]
+            pin = f"window:{event['result']['observation_id']}:0:{len(local.encode())}"
+            assert pin in ctx["projection"]["material_refs"]
             return [("read_observation", {
                 "observation": event["result"]["observation_id"], "byte_range": [0, len(local.encode())],
             })]

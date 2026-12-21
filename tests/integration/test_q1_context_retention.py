@@ -18,11 +18,22 @@ from anthill.reasoning.graph import EpistemicState
 
 
 def bodies(wire):
-    return [
-        result for message in wire["messages"] if message["role"] == "tool"
-        and isinstance(result := json.loads(message["content"]).get("result"), dict)
-        and "text" in result and "material_ref" in result
-    ]
+    rows = []
+    for message in wire["messages"]:
+        if message["role"] != "tool":
+            continue
+        action = json.loads(message["content"])
+        result = action.get("result")
+        if not isinstance(result, dict) or "text" not in result:
+            continue
+        if action.get("name") == "read_cli" and "material_ref" not in result:
+            # Derive the expected private receipt from the bytes actually visible on the wire.
+            end = len(result["text"].encode())
+            result = dict(result, start_byte=0, end_byte=end,
+                          material_ref=f"window:{result['observation_id']}:0:{end}")
+        if "material_ref" in result:
+            rows.append(result)
+    return rows
 
 
 def complete_captures(wire):

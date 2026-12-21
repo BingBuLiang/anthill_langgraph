@@ -108,7 +108,7 @@ async def test_only_real_topology_delta_resets_new_observation_count(tmp_path, m
             result = noop["result"]
             assert result["status"] == "PARTIAL" and result["nodes_changed"] == 0
             assert result["errors"][0]["path"].startswith("nodes[1]")
-            assert cached["result"]["reused"] and cached["result"]["physical_reads"] == 0
+            assert cached["result"]["reused"] and "physical_reads" not in cached["result"]
             assert (failed["result"].get("status") != "SUCCEEDED"
                     or failed["result"].get("cli_status") == "COMMAND_ERROR")
             assert denied["outcome"] == "REJECTED"

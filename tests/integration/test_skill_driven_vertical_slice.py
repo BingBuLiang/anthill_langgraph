@@ -86,7 +86,7 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
                 )
             ]
         if turn == 5:
-            assert feedback[0]["result"]["physical_reads"] == 1
+            assert not {"physical_reads", "reused"} & feedback[0]["result"].keys()
             assert saved["skill"] not in ctx["projection"]["material_refs"]
             return [
                 (

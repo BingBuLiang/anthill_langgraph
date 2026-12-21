@@ -113,7 +113,9 @@ async def test_partial_window_and_explicit_continuation(tmp_path, monkeypatch):
             return [read("ip addr")]
         if n == 2:
             result = ctx["projection"]["feedback"][0]["result"]
-            assert 0 < result["end_byte"] < len(text.encode())
+            assert 0 < len(result["text"].encode()) < len(text.encode())
+            assert not result["output_complete"] and "end_byte" not in result
+            assert result["continuation"]["byte_range"][0] == len(result["text"].encode())
             calls.append(result["text"])
             return [("read_observation", result["continuation"])]
         if n == 3:

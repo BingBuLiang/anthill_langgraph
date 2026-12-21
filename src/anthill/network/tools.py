@@ -46,7 +46,7 @@ class ListCommands(StrictModel):
 
 
 class CliReadProposal(StrictModel):
-    """Read authorized CLI output. Check raw_delivery for stdout availability. Command errors
+    """Read authorized CLI output. Check raw_delivery if text is missing. Command errors
     and empty responses leave network state unknown. Select citable lines with record_evidence."""
 
     device: _Device
@@ -111,7 +111,7 @@ _HypothesisRefs = Annotated[
 _CLI_OUTPUT = (
     f"Return full command output up to {MAX_WINDOW_BYTES} bytes, otherwise the first window. "
     "If output_complete is false, check guidance. For the next page pass continuation "
-    "directly to read_observation as arguments with an explicit range starting at next_byte. "
+    "directly to read_observation as arguments without changing the explicit range. "
     "Repeating read_cli does not advance. Failed, empty or incomplete output cannot prove absence."
 )
 
@@ -124,7 +124,8 @@ STATIC_CLI_DESCRIPTION = (
 
 class AttributedRead(CliReadProposal):
     __doc__ = (
-        "Read or reuse authorized CLI output. Check status, cli_status and raw_delivery. "
+        "Read or reuse authorized CLI output. Check status and cli_status. "
+        "If text is missing, check raw_delivery. "
         + _CLI_OUTPUT
     )
 

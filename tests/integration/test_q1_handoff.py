@@ -58,8 +58,8 @@ async def test_archived_overview_handoff(tmp_path, monkeypatch, last):
             assert len(feedback) == 2
             for item in feedback:
                 result = item["result"]
-                assert result["reused"] and result["physical_reads"] == 0
-                assert result["raw_delivery"] == "ATTACHED"
+                assert result["reused"] and "physical_reads" not in result
+                assert "raw_delivery" not in result
                 assert result["observation_id"] in {row["observation_id"] for row in rows}
                 assert result["text"]
         if n in (16, 17):
