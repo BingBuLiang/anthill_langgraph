@@ -14,7 +14,7 @@ from anthill.evidence.tools import (
     RecordEvidence,
     SearchObservations,
 )
-from anthill.host.history import CANCEL_EVENTS, COGNITION_WRITE_EVENTS
+from anthill.host.history import COGNITION_WRITE_EVENTS
 from anthill.host.tools import ACTIONS
 from anthill.network.tools import new_observation
 from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
@@ -288,19 +288,6 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
         elif kind == "closed":
             changed[row["request_id"]] = pos
 
-    def current_name(name):
-        if name in CANCEL_EVENTS:
-            return "cancel_request"
-        if name == "finish":
-            return "finish_diagnosis"
-        if name == "propose_result":
-            return "save_diagnosis"
-        if name == "submit_claims":
-            return "record_claims"
-        if name == "propose_hypotheses":
-            return "record_hypotheses"
-        return name
-
     def since(name, args, result):
         start = max(boundary, changed.get(name, 0))
         pending, seen = [args], set()
@@ -367,7 +354,7 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
     # that an action changed results: siblings may have different admission outcomes.
     counts, latest, stopped = {}, {}, set()
     last_round = {}
-    tools = {current_name(event["name"]) for event in history[-1][1]}
+    tools = {event["name"] for event in history[-1][1]}
     for offset, (reply, events) in enumerate(reversed(history)):
         seen = set()
         calls = reply.get("tool_calls", ())
@@ -379,10 +366,9 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
             call = calls[i]
             if read_rounds and call["function"]["name"] != "read_observation":
                 continue
-            if not read_rounds and offset and current_name(call["function"]["name"]) not in tools:
+            if not read_rounds and offset and call["function"]["name"] not in tools:
                 continue
-            (name, payload), args = action_identity(call)
-            key = current_name(name), payload
+            key, args = action_identity(call)
             if (not rejection_rounds and key[0] == "request" and i < len(events)
                     and isinstance(args, dict)):
                 issue = next(iter(events[i].get("detail") or ()), {})
@@ -395,7 +381,7 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                 key = ("request", events[i]["request_id"])
             identity = key
             seen.add(identity)
-            if i >= len(events) or current_name(events[i]["name"]) != key[0]:
+            if i >= len(events) or events[i]["name"] != key[0]:
                 if read_rounds:
                     stopped.add(key)
                 continue

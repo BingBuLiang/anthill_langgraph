@@ -12,12 +12,56 @@ from test_runtime_p2a import ABSTAIN, finish
 from anthill.context.feedback import rejection_signature
 from anthill.ctbench.session import CTBenchReadPolicy
 from anthill.host import executor, policy
+from anthill.host.budget import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 MISS = PAIR[0]
 CATALOG = "list_commands", {"device": "EXAMPLE"}
 BAD_FINISH = "finish_diagnosis", {}
 SEARCH = "search_observations", {"observations": ["O1"], "query": "command"}
+
+
+@pytest.mark.parametrize("name", [
+    "finish", "cancel", "submit_claims", "propose_result", "propose_hypotheses", "does_not_exist",
+])
+async def test_unexposed_name_stalls_under_its_requested_name(tmp_path, monkeypatch, name):
+    store = SQLiteDomainStore(tmp_path / "unexposed.db")
+    _, wires, _ = await run_captures(
+        store, monkeypatch, lambda _: [(name, {})], CAPTURE, quotas={BudgetResource.LLM_CALL: 12},
+    )
+    log = events(store)
+    assert len(wires) == 7 and log[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"
+    actions = [e for e in log if e["kind"] == "action"]
+    assert len(actions) == 7
+    for event in actions:
+        assert event["name"] == name and event["outcome"] == "REJECTED"
+        assert event["reason_code"] == "INVALID_ACTION"
+        assert event["detail"][0]["error_type"] == "TOOL_NOT_EXPOSED"
+    for count, wire in enumerate(wires[2:], 2):
+        hint = wire["repetition_feedback"]
+        assert (hint["tool"], hint["count"]) == (name, count)
+
+
+async def test_unexposed_names_do_not_share_denials(tmp_path, monkeypatch):
+    # Neither name is exposed to GDA. Identical arguments and errors must remain separate.
+    store = SQLiteDomainStore(tmp_path / "distinct.db")
+    names = iter(["submit_claims"] * 6 + ["record_claims"] * 7)
+    _, wires, _ = await run_captures(store, monkeypatch, lambda _: [(next(names), {})], CAPTURE)
+    assert len(wires) == 13 and events(store)[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"
+    assert "repetition_feedback" not in wires[7]
+    assert wires[8]["repetition_feedback"]["count"] == 2
+
+
+async def test_current_finish_after_rejected_old_name(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "current.db")
+    args = {"results": ["R1"]}
+    steps = iter([[ABSTAIN]] + [[("finish", args)]] * 6 + [[("finish_diagnosis", args)]])
+    _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
+    log = events(store)
+    assert len(wires) == 8 and any(e["kind"] == "finished" for e in log)
+    assert [(e["name"], e["outcome"]) for e in log if e["kind"] == "action"][1:] == (
+        [("finish", "REJECTED")] * 6 + [("finish_diagnosis", "ACCEPTED")]
+    )
 
 
 @pytest.mark.parametrize("batch", [

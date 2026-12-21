@@ -129,11 +129,8 @@ async def test_real_model_input_warns_after_two_without_blocking(tmp_path, monke
 
 @pytest.mark.parametrize("tool", list(ACTIONS))
 def test_communication_failures_and_accepted_request_facts(tool):
-    # Old journal entries retain their exact tool name; advice uses today's SDK name.
-    internal = "cancel" if tool == "cancel_request" else tool
-    public = "cancel_request" if internal == "cancel" else tool
     args = {field: [] if field == "references" else "example"
-            for field in ACTIONS[public].model_fields}
+            for field in ACTIONS[tool].model_fields}
 
     def detect(outcome, *, changed_error=False):
         trials = []
@@ -145,8 +142,8 @@ def test_communication_failures_and_accepted_request_facts(tool):
             trials.append((reply, [action]))
         return repetition_feedback(trials)
 
-    assert detect("REJECTED")["tool"] == public
-    assert detect("FAILED")["tool"] == public
+    assert detect("REJECTED")["tool"] == tool
+    assert detect("FAILED")["tool"] == tool
     if tool == "request":
         assert detect("ACCEPTED")["count"] == 3
         assert "Equivalent REQUEST" in detect("ACCEPTED")["reason"]
@@ -424,10 +421,23 @@ def test_q37_exact_interleaved_history_and_terminal_error(tmp_path):
                 assert after(15) is None
                 for count in range(2, 12):
                     item = after(14 + count)
-                    assert item["tool"] == "finish_diagnosis" and item["count"] == count
+                    assert item["tool"] == "finish" and item["count"] == count
                     assert item["reason_code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED"
-                    assert item["field_path"] == "basis[6]" and item["repair"] == "Result"
-                    assert "unchanged" in item["reason"] and "save_diagnosis" in item["guidance"]
+                    assert item["field_path"] == item["repair"] == "basis[6]"
+                    detail = history[13 + count][1][-1]["detail"][0]
+                    assert "basis[6]" in item["reason"] and detail["next_step"] in item["guidance"]
+
+
+def test_finish_feedback_keeps_distinct_names_for_the_same_error():
+    args = {"results": ["R1"]}
+    code = "DIAGNOSIS_BASIS_NOT_DELIVERED"
+    history = [exchange("a", "finish", args, error=code),
+               exchange("b", "finish_diagnosis", args, error=code)]
+    assert repetition_feedback(history) is None
+    item = repetition_feedback([*history, exchange("c", "finish_diagnosis", args, error=code)])
+    assert item["tool"] == "finish_diagnosis" and item["count"] == 2
+    assert item["repair"] == "Result"
+    assert "unchanged" in item["reason"] and "save_diagnosis" in item["guidance"]
 
 
 async def test_interleaving_on_actual_sdk_wire(tmp_path, monkeypatch):
