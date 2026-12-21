@@ -553,7 +553,9 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
         elif "ALREADY_VISIBLE" in (result.get("raw_delivery"), result.get("status")):
             notice.update(
                 status="ALREADY_VISIBLE", new_material=False,
-                reason="The same material is already visible. No new text or observation.",
+                reason=("The first window was already visible when requested. No new text or observation."
+                        if name == "read_cli" else
+                        "The same material is already visible. No new text or observation."),
             )
         elif name == "request" and status == "ACCEPTED":
             notice.update(reason="Equivalent REQUEST accepted again.")

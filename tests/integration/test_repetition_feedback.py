@@ -324,11 +324,21 @@ async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypa
                        for row in feedback_from_wire(ctx, wires[-1]))
         if 3 <= n <= 7:
             visible = feedback_from_wire(ctx, wires[-1])
-            assert len(visible) == 4 and all(
-                not {"physical_reads", "raw_delivery"} & row["result"].keys()
-                and row["result"]["reused"] and row["result"]["text"].endswith("route recorded\n")
-                for row in visible
-            )
+            assert len(visible) == 4
+            for row in visible:
+                result = row["result"]
+                assert "physical_reads" not in result and result["reused"]
+                if n <= 5:
+                    assert "raw_delivery" not in result and result["text"].endswith("route recorded\n")
+                else:
+                    assert result["raw_delivery"] == "ALREADY_VISIBLE" and "text" not in result
+                    assert result["status"] == "SUCCEEDED" and result["output_complete"]
+            if n >= 6:
+                assert all(item["status"] == "ALREADY_VISIBLE" for item in hint["actions"])
+                before = json.dumps(wires[4]["messages"]).count("route recorded")
+                assert json.dumps(wires[-1]["messages"]).count("route recorded") == before > 0
+            if root == GDA and n >= 5:
+                assert ctx["stall_feedback"]["repeated_rounds"] == n - 2
         if root != GDA and n in (5, 6):
             assert ctx["stall_feedback"]["remaining_corrections"] == 7 - n
         if root != GDA and n == 7:

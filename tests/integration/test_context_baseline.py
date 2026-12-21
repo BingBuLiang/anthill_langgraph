@@ -76,6 +76,105 @@ async def test_repeated_first_window_guides_explicit_continuation(tmp_path, monk
     assert "next_byte" in descriptions["read_observation"]
 
 
+async def test_unrelated_stall_keeps_visible_cached_cli_body(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "unrelated.db")
+    cli = [read("ip addr")]
+    steps = iter([cli, *([[query()]] * 4), cli, [WAIT], [WAIT]])
+    data = "route recorded\n"
+    submitted = []
+    _, wires, reads = await run_captures(
+        store, monkeypatch, lambda _: next(steps), {"EXAMPLE": {"ip addr": data}}, submitted=submitted,
+    )
+    assert wires[5]["stall_feedback"]["reason_code"] == "REPEATED_NO_PROGRESS"
+    assert data.strip() in json.dumps(submitted[5]["messages"])
+    result = json.loads(submitted[6]["messages"][-2]["content"])["result"]
+    assert result["text"] == data and result["reused"]
+    assert reads == [("EXAMPLE", "ip addr")]
+
+
+@pytest.mark.parametrize("first", [8192, 8191])
+async def test_stalled_cli_keeps_exact_continuation(tmp_path, monkeypatch, first):
+    store = SQLiteDomainStore(tmp_path / "stalled-page.db")
+    submitted = []
+    tail = "界tail\n"
+    data = "x" * first + tail
+
+    def respond(ctx):
+        n = len(submitted)
+        if n <= 5:
+            return [read("ip addr")]
+        if n == 6:
+            result = ctx["projection"]["feedback"][0]["result"]
+            assert result["raw_delivery"] == "ALREADY_VISIBLE" and "text" not in result
+            assert result["output_complete"] is False
+            assert result["restore"] == {"observation": "O1", "byte_range": [0, first]}
+            assert result["continuation"] == {
+                "observation": "O1", "byte_range": [first, len(data.encode())],
+            }
+            assert "read_observation" in result["guidance"]
+            return [("recall_context", {"ref": "T5"})]
+        if n == 7:
+            recalled = ctx["projection"]["feedback"][0]["result"]["actions"][0]["result"]
+            assert "text" not in recalled and not recalled["output_complete"]
+            assert recalled["restore"] == {"observation": "O1", "byte_range": [0, first]}
+            return [("read_observation", recalled["continuation"])]
+        if n == 8:
+            assert ctx["projection"]["feedback"][0]["result"]["text"] == tail
+            assert "stall_feedback" not in ctx
+        return [WAIT]
+
+    _, _, reads = await run_captures(store, monkeypatch, respond, {"EXAMPLE": {"ip addr": data}},
+                                     submitted=submitted)
+    assert len(submitted) >= 8 and reads == [("EXAMPLE", "ip addr")]
+
+
+@pytest.mark.parametrize("partial, explicit", [(True, False), (False, False), (False, True)])
+async def test_stalled_cli_restores_shortened_or_evicted_window(tmp_path, monkeypatch, partial, explicit):
+    store = SQLiteDomainStore(tmp_path / "stalled-restore.db")
+    submitted = []
+    data = "head-marker" + "x" * 4000 + "tail-marker\n"
+    if explicit:
+        data = data.ljust(8191, "x")
+    tail = "界tail\n" if explicit else ""
+    # Trim the last full read, or evict the window after a no-body cache receipt.
+    cut = 5 if partial else 6
+
+    def count(messages, tools):
+        if len(submitted) == cut - 1 and "tail-marker" in json.dumps(messages):
+            return 8192
+        return 100
+
+    def respond(ctx):
+        n = len(submitted)
+        if n == cut:
+            wire = json.dumps(submitted[-1])
+            assert "tail-marker" not in wire and ("head-marker" in wire) == partial
+            assert ctx["stall_feedback"]["reason_code"] == "REPEATED_NO_PROGRESS"
+            if explicit:
+                result = ctx["projection"]["feedback"][0]["result"]
+                assert result["raw_delivery"] == "ALREADY_VISIBLE"
+                assert "read_observation" in result["guidance"]
+                assert "when requested" in ctx["repetition_feedback"]["reason"]
+                return [("read_observation", result[key]) for key in ("restore", "continuation")]
+        if n <= cut:
+            return [read("ip addr")]
+        if n == cut + 1:
+            result = ctx["projection"]["feedback"][0]["result"]
+            assert result["text"] == data
+            if explicit:
+                assert ctx["projection"]["feedback"][1]["result"]["text"] == tail
+            else:
+                assert result["reused"]
+            assert "stall_feedback" not in ctx
+        return [WAIT]
+
+    _, _, reads = await run_captures(
+        store, monkeypatch, respond, {"EXAMPLE": {"ip addr": data + tail}}, submitted=submitted,
+        provider_options={"provider_input_token_count": count},
+    )
+    assert len(submitted) > cut and reads == [("EXAMPLE", "ip addr")]
+
+
 def test_cli_shortened_page_restores_hidden_bytes_before_next_page():
     source = {
         "status": "SUCCEEDED", "raw_delivery": "ATTACHED", "observation_id": "O1",

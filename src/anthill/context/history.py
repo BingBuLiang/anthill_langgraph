@@ -214,6 +214,9 @@ def _recall_cli(tx, case_id, actor, event, result):
         "status", "cli_status", "observation_id", "error_code", "captured_bytes",
         "truncated", "reused",
     ) if k in result}
+    if result.get("raw_delivery") == "ALREADY_VISIBLE":
+        _visible_cli_window(value, event["result"])
+        return value
     value["output_complete"] = False
     if "text" not in result or not result.get("material_ref"):
         value["guidance"] = (
@@ -773,6 +776,23 @@ def _public_action(event):
     return {**event, "result": value}
 
 
+def _visible_cli_window(value, source):
+    """Preserve both the requested window and its exact UTF-8 successor without its body."""
+    notice = "The first window was already visible when requested."
+    if not {"observation_id", "end_byte", "captured_bytes"} <= source.keys():
+        value["guidance"] = notice
+        return
+    oid, end = source["observation_id"], source["end_byte"]
+    value["restore"] = {"observation": oid, "byte_range": [0, end]}
+    incomplete = source.get("truncated") or source.get("_capture_incomplete")
+    value["output_complete"] = not incomplete and end == source["captured_bytes"]
+    notice += " If no longer visible, pass restore to read_observation."
+    if following := source.get("_next_window_end_byte"):
+        value["continuation"] = {"observation": oid, "byte_range": [end, following]}
+        notice += " Pass continuation to read_observation for the next page."
+    value["guidance"] = notice
+
+
 def _cli_output(value, source):
     """Describe the bytes actually shown, after any context shortening."""
     if (value.get("status") != "SUCCEEDED" or value.get("raw_delivery") != "ATTACHED"
@@ -827,7 +847,7 @@ def _project_feedback(event):
     if event["name"] == "read_cli" and result.get("raw_delivery") == "ARCHIVE_DELIVERY_BUDGET":
         value["guidance"] = "Observation recorded. Text delivery exceeds budget. Do not repeat the command."
     if event["name"] == "read_cli" and result.get("raw_delivery") == "ALREADY_VISIBLE":
-        value["guidance"] = "The first window is already visible. Use its existing text."
+        _visible_cli_window(value, result)
     if event["name"] == "search_observations" and "match_locations" in result:
         observation = result["observation_id"]
         value = {

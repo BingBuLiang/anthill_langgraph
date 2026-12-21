@@ -2,12 +2,14 @@
 
 
 from anthill.case.records import current_epochs
+from anthill.context.feedback import STALL_ROUNDS
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.sources import verified_restore
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, ObservationRecord
 from anthill.evidence.pool import EvidenceSpan
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 from anthill.evidence.windows import delivered_before, first_window
+from anthill.host.history import raw_span_visible
 from anthill.host.policy import authorized_stdout
 
 Source = tuple[ObservationRecord, EvidenceSpan]
@@ -113,8 +115,25 @@ def deliver_stdout(
     if raw.truncated or raw.capture_complete is False:
         result = {**result, "_capture_incomplete": True}
     end = min(raw.captured_bytes, MAX_WINDOW_BYTES)
+    history = tx.history(case_id, actor)
+
+    def repeated_visible(pin):
+        # An unrelated stall or an earlier delivery cannot establish current visibility.
+        turn = tx.instances(case_id)[actor]["turn"]
+        rounds = tx.invocation(case_id, turn).get("no_progress_rounds", 0) if turn else 0
+        return rounds >= STALL_ROUNDS and raw_span_visible(tx, case_id, actor, pin) and any(
+            action["name"] == "read_cli" and action.get("result", {}).get("material_ref") == pin
+            for _, batch in history[-rounds:] for action in batch
+        )
+
+    def publish(window):
+        if result.get("reused") and window.get("_redelivered") and repeated_visible(window["material_ref"]):
+            del window["text"], window["_redelivered"]
+            window["raw_delivery"] = "ALREADY_VISIBLE"
+        return {**result, **window}
+
     # Reuse verified prior windows without charging new raw bytes or rereading the archive.
-    for _, events in reversed(tx.history(case_id, actor)):
+    for _, events in reversed(history):
         for event in reversed(events):
             old = event.get("result")
             if (
@@ -133,12 +152,11 @@ def deliver_stdout(
                     "_archive_digest", "_archive_stamp", "_source_digest", "_slice_digest",
                     "_next_window_end_byte",
                 )
-                return {
-                    **result,
+                return publish({
                     **{key: old[key] for key in fields},
                     "raw_delivery": "ATTACHED",
                     "_redelivered": delivered_before(tx, case_id, actor, old),
                     "captured_bytes": raw.captured_bytes,
                     "next_byte": end if end < raw.captured_bytes else None,
-                }
-    return {**result, **first_window(tx, case_id, actor, oid, raw, end, store, material)}
+                })
+    return publish(first_window(tx, case_id, actor, oid, raw, end, store, material))
