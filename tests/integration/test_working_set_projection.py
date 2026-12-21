@@ -20,11 +20,6 @@ from anthill.host import loop, runtime
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
-@pytest.fixture(autouse=True)
-def enable_m2(monkeypatch):
-    monkeypatch.setattr("anthill.context.projection.WORKING_SET_ENABLED", True)
-
-
 def forbid_body(*args, **kwargs):
     pytest.fail("Empty intersection attempted an archive read")
 
@@ -36,9 +31,8 @@ def observe_production(monkeypatch, inspect):
         bound = original(**kwargs)
         project = bound["project"]
 
-        def render(tx, case, actor, history, *, events, authorize, state=None):
-            view = project(tx, case, actor, history, events=events, authorize=authorize,
-                           state=state)
+        def render(tx, case, actor, history, *, events, state=None):
+            view = project(tx, case, actor, history, events=events, state=state)
             if state is not None:
                 return view
             request = view["source_revision"].request
@@ -47,8 +41,7 @@ def observe_production(monkeypatch, inspect):
                 test = replace(request, choice=selection,
                                access=changes.pop("_access", request.access))
                 local = {**checkpoint(tx, case, actor), "_request": test, **changes}
-                return project(tx, case, actor, history, events=events, state=local,
-                               authorize=authorize)
+                return project(tx, case, actor, history, events=events, state=local)
 
             inspect(tx, request.facts, request.choice, candidate, view, request.access)
             return view
@@ -269,7 +262,7 @@ async def test_soft_capacity_preserves_bytes(tmp_path, monkeypatch, pressure):
         attempts = read_attempts(tx, CASE, actor)
         assert attempts[2].actual == attempts[1].actual
         state = checkpoint(tx, CASE, actor)
-        assert not state["exits"] and not state["segments"]
+        assert not {"exits", "segments", "deferred"} & state.keys()
         assert bool(state["folded"]) == (pressure == 85)
 
 
@@ -306,8 +299,13 @@ async def test_measured_reductions_do_not_change_original_choice(tmp_path, monke
         assert fit_selected(choice, access, render, measure) == (view, (), measure(view))
         if facts.t == 2:
             assert choice.pending_delivery == choice.selected_ranges
+            split, cuts, final = fit_selected(choice, access, render, hard)
+            assert [cut.step for cut in cuts] == [7] and not final.blocked
+            [prefix] = split["source_revision"]["presentation"]["resident"]
+            assert prefix[2] == 0 and 0 < prefix[3] < len(raw.encode())
+            assert split["material_refs"] == [f"window:O1:0:{prefix[3]}"]
             with pytest.raises(ModelCallFailed, match="CONTEXT_BLOCKED"):
-                fit_selected(choice, access, render, hard)
+                fit_selected(choice, access, render, lambda output: measure(output, 1))
             with pytest.raises(ContractViolation, match="INVALID_REDUCTION"):
                 render((Reduction(6, choice.selected_ranges, hard(view)),))
             return
@@ -468,3 +466,90 @@ async def test_sdk_byte_limit_segments_only_new_delivery(tmp_path, monkeypatch):
         [first] = attempts[1].actual.spans
         assert first.start == 0 and first.end == len(prefix.encode())
         assert attempts[2].actual.covers(cuts[-1].removed)
+
+
+async def test_large_explicit_read_keeps_longest_utf8_prefix(tmp_path):
+    from test_context_second_pass import results
+
+    from anthill.context.capacity import Measurement
+    from anthill.context.checkpoint import prepare
+    from tests.archive_fixture import archive_case
+
+    store = SQLiteDomainStore(tmp_path / "long.db")
+    record, call, context, actor, hooks = archive_case(store, CASE)
+    data = "路".encode() * 8000
+    record(data=data)
+    await call(byte_range=[0, len(data)])
+    original = context()
+
+    def measure(candidate):
+        size = sum(b - a for _, _, a, b, _ in
+                   candidate["projection"]["source_revision"]["presentation"]["resident"])
+        return Measurement(size, len(json.dumps(candidate)), 16_001, 16_001, 1_000_000, "test")
+
+    with store.transaction() as tx:
+        fitted = prepare(tx, CASE, actor, original, hooks["project"], measure)
+    [action] = results(fitted)
+    result = action["result"]
+    assert result["text"].encode() == data[:15_999]
+    assert result["remaining_ranges"] == [[15_999, len(data)]]
+    assert result["continuation"] == {"observation": "O1", "byte_range": [15_999, len(data)]}
+    revision = fitted["projection"]["source_revision"]
+    assert revision.request is original["projection"]["source_revision"].request
+    assert [cut.step for cut in revision.reductions] == [7]
+    await call("query_topology", presented=fitted)
+    with store.transaction(write=False) as tx:
+        facts = request_facts(tx, CASE, actor, [])
+        [seen] = facts.previous.spans
+        assert (seen.start, seen.end) == (0, 15_999)
+        assert [(part.start, part.end) for _, r in facts.pending
+                for part in r.spans] == [(15_999, len(data))]
+
+
+async def test_hard_pressure_keeps_unrelated_protected_window(tmp_path, monkeypatch):
+    """A token threshold on O2 cannot justify a redundant cut to O1."""
+    store = SQLiteDomainStore(tmp_path / "minimal.db")
+    wires = []
+    captures = {"EXAMPLE": {"ip addr": "first\n"}, "SECOND": {"ip addr": "second\n"}}
+
+    def count(messages, tools):
+        return 8192 if len(wires) == 2 and "second" in json.dumps(messages) else 100
+
+    steps = iter([[read("ip addr", device) for device in captures], [query()]])
+    _, contexts, _ = await run_captures(
+        store, monkeypatch, lambda _: next(steps, [WAIT]), captures, submitted=wires,
+        provider_options={"provider_input_token_count": count},
+    )
+    rows = contexts[2]["projection"]["observation_summary"]
+    assert [row["visible_ranges"] for row in rows] == [[[0, 6]], [[0, 5]]]
+    with store.transaction(write=False) as tx:
+        actor = tx.execution(CASE)[0]
+        attempts = read_attempts(tx, CASE, actor)
+        assert attempts[2].protection == attempts[1].actual
+        assert [(s.source.observation_id, s.start, s.end)
+                for s in attempts[2].actual.spans] == [("O1", 0, 6), ("O2", 0, 5)]
+
+
+@pytest.mark.parametrize("after_fold", [55, 60])
+async def test_soft_target_after_history_fold(tmp_path, monkeypatch, after_fold):
+    """After T2's grace expires, step 5 may finish the original soft optimization."""
+    store = SQLiteDomainStore(tmp_path / "target.db")
+    submitted = []
+    data = "marker-raw\n" * 150
+
+    def count(messages, tools):
+        if len(submitted) != 4 or "marker-raw" not in str(messages):
+            return 100
+        return 1918 * after_fold // 100 if "history_index" in messages[-1]["content"] else 1700
+
+    steps = iter([[read("ip addr"), query(), query()], [query()], [query()], [query()]])
+    await run_captures(store, monkeypatch, lambda _: next(steps, [WAIT]),
+                       {"EXAMPLE": {"ip addr": data}}, submitted=submitted,
+                       provider_options={"provider_input_token_count": count})
+    assert "history_index" in submitted[4]["messages"][-1]["content"]
+    with store.transaction(write=False) as tx:
+        actor = tx.execution(CASE)[0]
+        attempts = read_attempts(tx, CASE, actor)
+        assert attempts[3].actual and not attempts[4].protection
+        assert attempts[4].actual == (attempts[3].actual if after_fold == 55 else Ranges())
+        assert attempts[5].actual == attempts[4].actual

@@ -4,29 +4,17 @@ from dataclasses import asdict
 from hashlib import sha256
 from json import dumps, loads
 
-from anthill.context.history import (
-    acquisition,
-    historical_item,
-    historical_sources,
-    historical_views,
-    search_without_text,
-)
+from anthill.context.history import historical_item
 from anthill.context.ledger import compact_ledger
 from anthill.context.working_set_projection import RequestRevision
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.anchors import window_ref
 from anthill.evidence.coverage import range_gaps
-from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES, RawOutputError
-from anthill.evidence.sources import outstanding_ranges
+from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.history import (
-    covered_spans,
     material_delivered,
-    projected_results,
-    raw_spans,
     search_hits,
-    search_index,
     source_only_refs,
 )
 from anthill.topology.versions import topology_version
@@ -91,11 +79,13 @@ def _valid_boundary(tx, case_id, actor, events, state, units):
     boundary = state.get("boundary")
     if type(boundary) is not int or boundary < 0:
         return False
-    if not all(isinstance(state.get(k), list) for k in ("folded", "compact", "exits", "deferred")):
+    if any(key in state for key in ("exits", "segments", "deferred")):
         return False
-    if not isinstance(state.get("segments"), dict) or not isinstance(state.get("pending"), dict):
+    if not all(isinstance(state.get(k), list) for k in ("folded", "compact")):
         return False
-    if not all(isinstance(p, str) for p in state["folded"] + state["compact"] + state["exits"]):
+    if not isinstance(state.get("pending"), dict):
+        return False
+    if not all(isinstance(p, str) for p in state["folded"] + state["compact"]):
         return False
     if not set(state["compact"]) <= set(state["folded"]):
         return False
@@ -110,8 +100,7 @@ def _valid_boundary(tx, case_id, actor, events, state, units):
         return False
     protected = set(sources.values())
     originals = {}
-    turns, ranges, recorded = set(), {}, []
-    first_bytes = {}
+    turns, recorded = set(), []
     last = 0
     for sequence, event in events:
         if event["kind"] in {"response", "action", "delivery"}:
@@ -159,60 +148,24 @@ def _valid_boundary(tx, case_id, actor, events, state, units):
             ):
                 return False
             turns.add(turn)
-        if event["kind"] == "action" and isinstance(result := event.get("result"), dict):
-            if "text" in result and (pin := result.get("material_ref")):
-                instance = acquisition(event["turn"], event["ordinal"])
-                ranges[instance] = ranges[pin] = len(result["text"].encode())
-                first_bytes[instance] = first_bytes[pin] = len(result["text"][:1].encode())
-            if result.get("_search_windows"):
-                # A search page can leave as a unit, never as a shortened line.
-                ranges[acquisition(event["turn"], event["ordinal"])] = 1
-            if result.get("status") == "HISTORICAL_ONLY":
-                ranges["historical:" + result["evidence_id"]] = len(result["text"].encode())
-    for key, row in historical_sources(events).items():
-        ranges[acquisition(*key)] = len(row["text"].encode())
-        first_bytes[acquisition(*key)] = len(row["text"][:1].encode())
     if sources and (not recorded or recorded[-1][0] in sources):
         return False
     if units is not None and units != recorded:
         return False
     if boundary != last or turns != set(state["folded"]) or len(turns) != len(state["folded"]):
         return False
-    for pin in set(state["exits"]) | state["segments"].keys() | state["pending"].keys():
-        if not isinstance(pin, str):
-            return False
-        if pin.startswith("E") and (span := tx.span(case_id, pin)):
-            ranges[pin] = span.end_byte - span.start_byte
-        if pin not in ranges:
-            return False
-        if pin in state["segments"]:
-            size = state["segments"][pin]
-            if type(size) is not int or not first_bytes.get(pin, 1) <= size < ranges[pin]:
-                return False
-    for entry in state["deferred"]:
-        if type(entry) is int:  # Earlier snapshots deferred a whole message.
-            continue
-        if not (
-            isinstance(entry, list)
-            and len(entry) == 2
-            and type(entry[0]) is int
-            and isinstance(entry[1], str)
-            and tx.span(case_id, entry[1])
-        ):
-            return False
+    if any(not isinstance(pin, str) or not tx.span(case_id, pin) for pin in state["pending"]):
+        return False
     return type(state.get("light")) is bool
 
 
 def checkpoint(tx, case_id, actor):
-    """A later explicit read/selection opens a new instance at the same coordinates."""
+    """Restore presentation compression and outstanding delivery locators only."""
     state = {
         "version": 2,
         "folded": [],
         "compact": [],
-        "exits": [],
-        "segments": {},
         "light": False,
-        "deferred": [],
         "pending": {},
     }
     state["checkpoint_ref"] = _digest(case_id, actor, state)[:24]
@@ -256,16 +209,6 @@ def checkpoint(tx, case_id, actor):
             boundary_state = {k: v for k, v in saved.items() if k != "checkpoint_ref"}
             if saved["checkpoint_ref"] != _digest(case_id, actor, boundary_state)[:24]:
                 continue
-            if not isinstance(saved.get("deferred"), list) or not isinstance(
-                source.get("dependencies"), list
-            ):
-                continue
-            if any(
-                pair not in source["dependencies"]
-                for pair in saved["deferred"]
-                if isinstance(pair, list)
-            ):
-                continue
         saved = {"compact": [], "pending": {}, **saved}
         if _valid_boundary(tx, case_id, actor, events[:index], saved, units):
             state, cursor = saved, index + 1
@@ -273,69 +216,13 @@ def checkpoint(tx, case_id, actor):
     else:
         if invalid:
             raise ContractViolation("CONTEXT_CHECKPOINT_INVALID")
-    # Translate pre-instance checkpoints once at the read boundary.
-    for key, item in reversed(historical_sources(events[:cursor]).items()):
-        if "turn" in item:
-            continue
-        old = "historical:" + item["evidence_id"]
-        if old in state["segments"]:
-            state["segments"][acquisition(*key)] = state["segments"].pop(old)
-        if item["evidence_id"] in state["exits"]:
-            state["exits"].remove(item["evidence_id"])
-            state["exits"].append(acquisition(*key))
-
-    def reopen(restored, *, clear_segments):
-        # Reopening a pin must not expand earlier acquisitions behind the checkpoint.
-        exits, segments = state["exits"], state["segments"]
-        limited = restored.intersection(exits)
-        if clear_segments:
-            limited.update(restored.intersection(segments))
-        if not limited:
-            return
-        for _, event in events[:cursor]:
-            result = event.get("result")
-            if event["kind"] != "action" or not isinstance(result, dict) or "text" not in result:
-                continue
-            pin = result.get("material_ref")
-            if pin not in limited:
-                continue
-            instance = acquisition(event["turn"], event["ordinal"])
-            if pin in exits and instance not in exits:
-                exits.append(instance)
-            if clear_segments and pin in segments:
-                segments[instance] = min(segments.get(instance, segments[pin]), segments[pin])
-        state["exits"] = [p for p in exits if p not in restored]
-        if clear_segments:
-            for pin in limited:
-                segments.pop(pin, None)
-
     for _, row in events[cursor:]:
         if row["kind"] == "delivery":
-            state["deferred"] = [
-                p
-                for p in state["deferred"]
-                if (p if type(p) is int else p[0]) not in row["confirmed"]
-            ]
             for pin, reason in row.get("outstanding", {}).items():
                 state["pending"][pin] = reason
         elif row["kind"] == "material_delivered":
             for pin in row.get("raw_spans", ()):
                 state["pending"].pop(pin, None)
-            restored = set(row.get("resident_evidence", ())) | set(
-                row.get("evidence_prefixes", {}).values()
-            )
-            reopen(restored, clear_segments=False)
-        elif (
-            row["kind"] == "action"
-            and (state["exits"] or state["segments"])
-            and row["outcome"] == "EXECUTED"
-        ):
-            result = row.get("result")
-            if isinstance(result, dict):
-                restored = set(result.get("evidence_refs", ()))
-                if "text" in result and result.get("material_ref"):
-                    restored.add(result["material_ref"])
-                reopen(restored, clear_segments=True)
     return state
 
 
@@ -542,7 +429,6 @@ def present(output, units, state):
     """Apply one deterministic view to both preparation and SDK revalidation."""
     coverage = output.pop("_coverage")
     outstanding = _finish_segments(output, coverage)
-    output.pop("_partial", None)
     output["source_revision"]["units"] = [[t, seq] for t, seq, _, _ in units]
     messages = output["native_history"]
     folded = set(state["folded"])
@@ -582,7 +468,6 @@ def present(output, units, state):
         "boundary": state.get("boundary", 0),
         "folded": [row["turn"] for row in index],
         "compact": state["compact"],
-        "exits": state["exits"],
         "light": state["light"],
         "resident": [
             [oid, stream, a, b, pin]
@@ -714,31 +599,9 @@ def _historical_ranges(view):
             yield [turn, ordinal, row["evidence_id"], *piece["byte_range"]]
 
 
-def _origins(view, searches):
-    for turn, ordinal, action in _actions(view):
-        for hit in search_hits(action):
-            if hit in searches:
-                yield [turn, ordinal, searches[hit]["material_ref"]]
-        result = action.get("result")
-        if (
-            isinstance(result, dict)
-            and result.get("material_ref")
-            and any(
-                k in result
-                for k in ("text", "text_segments", "resident_body", "text_in_observation")
-            )
-        ):
-            yield [turn, ordinal, result["material_ref"]]
-
-
-def _valid_bodies(before, after):
+def _valid_bodies(after):
     """Bind each detached payload to exactly one displayed action."""
 
-    def skills(view):
-        return [r for r in view.get("resident_material", ()) if "content" in r]
-
-    if skills(before) != skills(after):
-        return False
     bodies = iter(after.get("resident_material", ()))
     for item in after.get("history_index", ()):
         for ordinal, action in enumerate(item["actions"]):
@@ -761,157 +624,21 @@ def _valid_bodies(before, after):
     return next(bodies, None) is None
 
 
-def _preserves_material(tx, case_id, actor, before, after, change, candidate, journal, searches):
-    manifest = after["source_revision"]["presentation"]
-    expected = historical_sources(journal)
-    keys = dict(_historical_rows(before))
-    if not keys.keys() <= expected.keys():
-        return False
-    rows = {key: expected[key] for key in keys}
-    historical_views(rows, candidate)
-    if rows != dict(_historical_rows(after)):
-        return False
-    prior = projected_results(before, lambda: searches)
-    proposed = projected_results(after, lambda: searches)
-    originals, _ = raw_spans(tx, case_id, prior, before["material_refs"])
-    pins = {p for p in after["material_refs"] if p.startswith(("window:", "E"))}
-    resident_ranges = []
-    outstanding = list(after.get("undelivered", ()))
-    for row in proposed:
-        if not isinstance(row, dict) or row.get("material_ref") not in pins:
-            continue
-        if row.get("partial_for"):
-            outstanding.extend(
-                {"ref": row["partial_for"], "byte_range": gap, "reason": "CONTEXT_LIMIT"}
-                for gap in row.get("remaining_ranges", ())
-            )
-        pieces = row.get("text_segments", ())
-        if "text" in row:
-            pieces = (row,)
-        for piece in pieces:
-            bounds = piece.get("byte_range") or [row["start_byte"], row["end_byte"]]
-            resident_ranges.append(
-                [
-                    row["observation_id"],
-                    row.get("stream", "stdout"),
-                    *bounds,
-                    row["material_ref"],
-                ]
-            )
-    if sorted(resident_ranges) != sorted(manifest["resident"]) or sorted(
-        outstanding, key=repr
-    ) != sorted(manifest["outstanding"], key=repr):
-        return False
-
-    if not _valid_bodies(before, after):
-        return False
-    slices = raw_spans(tx, case_id, proposed, pins, expected=originals)
-    parts, _ = slices
-    if set(covered_spans(tx, case_id, slices, pins)) != pins:
-        return False
-    # A shortened window has a new pin, but keeps its acquisition and restore target.
-    parents = {
-        r["material_ref"]: r["partial_for"]
-        for r in prior
-        if isinstance(r, dict) and r.get("partial_for")
-    }
-    allowed = set(change.get("exits", ()))
-    for turn, ordinal, action in _actions(before):
-        if acquisition(turn, ordinal) in allowed:
-            allowed.update(searches[h]["material_ref"] for h in search_hits(action) if h in searches)
-    pending = {}
-    for row in after.get("undelivered", ()):
-        pin = row["ref"]
-        if row.get("inspect_evidence") != {"ref": pin}:
-            return False
-        pending.setdefault(pin, []).append(tuple(row["byte_range"]))
-    for pin, ranges in pending.items():
-        span = tx.span(case_id, pin)
-        if not span or ranges != outstanding_ranges(tx, case_id, actor, span, parts):
-            return False
-        allowed.add(pin)
-    for row in proposed:
-        if not isinstance(row, dict) or not (pin := row.get("partial_for")):
-            continue
-        if row.get("material_ref") not in pins:
-            return False
-        if pin.startswith("E"):
-            span = tx.span(case_id, pin)
-            oid, start, end = span.observation_id, span.start_byte, span.end_byte
-        else:
-            _, oid, first, last = pin.split(":")
-            start, end = int(first), int(last)
-        if (
-            row["observation_id"] != oid
-            or row["start_byte"] != start
-            or not start < row["end_byte"] < end
-        ):
-            return False
-        key = oid, row.get("stream", "stdout")
-        gaps = range_gaps((start, end), parts.get(key, ()))
-        if row.get("remaining_ranges") != [list(gap) for gap in gaps]:
-            return False
-        if gaps:
-            a, b = gaps[0]
-            raw = next(
-                (
-                    ref
-                    for ref in tx.observation(case_id, oid).raw_output_refs
-                    if ref.stream == key[1]
-                ),
-                None,
-            )
-            if not raw:
-                return False
-            try:
-                data = (
-                    tx.raw_outputs(case_id)
-                    .read_range(raw.digest, raw.captured_bytes, a, min(b, a + MAX_WINDOW_BYTES))
-                    .data
-                )
-            except RawOutputError:
-                return False
-            if row.get("next_byte") != a or row.get("continuation") != _continuation(oid, a, data):
-                return False
-        elif "continuation" in row or "next_byte" in row:
-            return False
-        if pin in change.get("segments", {}):
-            allowed.add(pin)
-    if any(
-        parents.get(pin, pin) not in allowed
-        for pin in set(before["material_refs"]) - set(after["material_refs"])
-    ):
-        return False
-    return True
-
-
-def _preserves(tx, case_id, actor, before, after, change, candidate, journal):
+def _preserves(before, after, change, candidate):
+    """Compression may rearrange a candidate but cannot alter its raw coverage."""
     if _protected(before) != _protected(after):
         return False
     revision = after["source_revision"]
     manifest = revision["presentation"]
-    searches = search_index(row for _, row in journal)
-    # A split acquisition can also own detached, independently verified windows.
-    origins = (before["source_revision"]["origins"] if isinstance(revision, RequestRevision)
-               else list(_origins(after, searches)))
-    if revision.get("origins") != origins or manifest.get("historical", []) != list(
-        _historical_ranges(after)
-    ):
+    if revision.get("origins") != before["source_revision"]["origins"]:
         return False
-    material_change = change.keys() & {"exits", "segments", "deferred"}
-    if not material_change and any(
-        manifest.get(k) != before["source_revision"]["presentation"].get(k)
-        for k in ("resident", "outstanding")
-    ):
+    if manifest.get("historical", []) != list(_historical_ranges(after)):
         return False
-    if not material_change and any(
-        before.get(key) != after.get(key)
-        for key in ("material_refs", "undelivered", "evidence_bodies")
-    ):
+    if any(manifest.get(k) != before["source_revision"]["presentation"].get(k)
+           for k in ("resident", "outstanding", "historical", "ws_protected_before")):
         return False
-    if material_change and not _preserves_material(
-        tx, case_id, actor, before, after, change, candidate, journal, searches
-    ):
+    if any(before.get(k) != after.get(k)
+           for k in ("material_refs", "undelivered", "evidence_bodies")):
         return False
     sources = candidate.get("repeated_content_sources", {})
     originals = {}
@@ -935,82 +662,13 @@ def _preserves(tx, case_id, actor, before, after, change, candidate, journal):
                 old, after.get("history_index", ())
             ):
                 continue
-            if not material_change:
-                return False
-            left, right = old["actions"], new["actions"]
-        elif (
-            isinstance(old, list) and isinstance(new, list) and material_change and old[0] == new[0]
-        ):
-            left, right = ([loads(m["content"]) for m in batch[1:]] for batch in (old, new))
-        else:
-            return False
-        if len(left) != len(right):
-            return False
-        for ordinal, (prior, proposed) in enumerate(zip(left, right, strict=True)):
-            if prior == proposed:
-                continue
-            a, b = prior.copy(), proposed.copy()
-            x, y = a.pop("result", None), b.pop("result", None)
-            if isinstance(x, dict) and isinstance(y, dict):
-                for field in (
-                    "status",
-                    "version",
-                    "stream",
-                    "capture_complete",
-                    "coverage",
-                    "coverage_domain",
-                    "negative_proof",
-                    "truncated",
-                    "evidence_id",
-                ):
-                    if x.get(field) != y.get(field):
-                        return False
-                if a == b and historical_item(x) is not None and historical_item(y) is not None:
-                    if x.get("interactions") and {
-                        k: v for k, v in x.items() if k != "interactions"
-                    } != {k: v for k, v in y.items() if k != "interactions"}:
-                        return False
-                    continue
-                if (a == b and a.get("name") == "search_observations"
-                        and acquisition(turn, ordinal) in change.get("exits", ())
-                        and "matches" in x and y == search_without_text(x)):
-                    continue
-                if "restore" in y:
-                    original = x.get("partial_for", x.get("material_ref", ""))
-                    locator = y["restore"]
-                    start, end = locator["byte_range"]
-                    if original != f"window:{locator['observation']}:{start}:{end}":
-                        return False
-            if (
-                a != b
-                or not isinstance(x, dict)
-                or not isinstance(y, dict)
-                or not x.get("material_ref")
-                or not any(
-                    k in y
-                    for k in (
-                        "restore",
-                        "inspect_evidence",
-                        "text",
-                        "text_segments",
-                        "text_in_observation",
-                        "material_ref",
-                    )
-                )
-            ):
-                return False
-    if not material_change:
-
-        def key(body):
-            return dumps(body, sort_keys=True)
-
-        if sorted(resident, key=key) != sorted(after.get("resident_material", ()), key=key):
-            return False
-    return True
+        return False
+    return (sorted(resident, key=repr) == sorted(after.get("resident_material", ()), key=repr)
+            and _valid_bodies(after))
 
 
 def fit_selected(choice, access, render, measure, *, provider_limit=False, cuts=(),
-                 segment_delivery=False, optimize=False, initial=None):
+                 initial=None, trigger=None):
     """Fit the frozen upper bound after steps 1–4. Only accepted cuts survive a rebuild."""
     from anthill.context.material_ranges import Ranges, Span
     from anthill.context.working_set import capacity_ranges
@@ -1020,33 +678,47 @@ def fit_selected(choice, access, render, measure, *, provider_limit=False, cuts=
     removed = checked_omissions(choice, access, cuts)
     view = render(cuts) if initial is None else initial
     cost = measure(view)
-    if not (provider_limit or cost.blocked or optimize or cost.reached(70)):
+    if not (provider_limit or cost.blocked or (trigger or cost).reached(70)):
         return view, cuts, cost
     if unprotected - removed:
-        cut = Reduction(5, unprotected - removed, cost, provider_limit)
+        cut = Reduction(5, unprotected - removed, cost, provider_limit, trigger)
         proposed = render((*cuts, cut))
         measured = measure(proposed)
-        if measured.improves(cost, rejected=provider_limit):
+        # The new locator may cost more bytes even as a hard token limit clears.
+        # A still-blocked intermediate trial is never submitted.
+        if measured.improves(cost, rejected=provider_limit) or (cost.blocked and not provider_limit):
             cuts, view, cost = (*cuts, cut), proposed, measured
             provider_limit = False
-        elif cost.blocked or provider_limit:
+        elif provider_limit:
             raise ModelCallFailed("CONTEXT_BLOCKED", code="CONTEXT_BLOCKED", stage="BEFORE_DISPATCH")
 
-    stages = [(6, conditional - removed)]
-    if segment_delivery:
-        stages.append((7, deferrable(choice, access) - removed))
+    stages = ((6, conditional - removed), (7, deferrable(choice, access) - removed))
     for step, eligible in stages:
-        for span in eligible.spans:
+        # A token counter can be insensitive to one source, or change only after
+        # several cuts. Retry ineffective cuts only if the others did not suffice.
+        spans = list(eligible.spans)
+        for index, span in enumerate(spans):
             if not cost.blocked and not provider_limit:
                 return view, cuts, cost
             # A provider rejection has no numeric threshold. Use a bounded half-window
             # for new reads, or defer an indivisible attachment with a restore target.
             lo, hi = span.start, span.end - 1
-            if provider_limit and step == 7:
-                hi = (span.start + span.end) // 2
-                if any(body.get("observation_id") == span.source.observation_id
-                       for body in view.get("projection", {}).get("evidence_bodies", ())):
+            if step == 7:
+                projection = view.get("projection", view)
+                manifest = projection["source_revision"]["presentation"]
+                # Preserve line and evidence identities. Only plain observation
+                # windows have a byte continuation; defer indivisible acquisitions.
+                oid = span.source.observation_id
+                pins = {pin for obs, _, a, b, pin in manifest["resident"]
+                        if obs == oid and a < span.end and b > span.start}
+                origins = {(turn, ordinal) for turn, ordinal, pin in
+                           projection["source_revision"]["origins"] if pin in pins}
+                if (not pins or any(pin.startswith("E") for pin in pins)
+                        or any((turn, ordinal) in origins and any(search_hits(action))
+                               for turn, ordinal, action in _actions(projection))):
                     hi = lo
+                elif provider_limit:
+                    hi = (span.start + span.end) // 2
             best = None
             while lo <= hi:
                 pivot = (lo + hi) // 2
@@ -1065,18 +737,24 @@ def fit_selected(choice, access, render, measure, *, provider_limit=False, cuts=
                     lo = pivot + 1
                     continue
                 measured = measure(proposed)
-                if not measured.improves(cost, rejected=provider_limit):
-                    hi = start - 1
-                elif measured.blocked:
-                    if start == span.start:
-                        best = cut, proposed, measured
+                if measured.blocked and start == span.start:
+                    # Several independent ranges can be needed before a token
+                    # counter crosses a threshold. Never submit the intermediate view.
+                    best = cut, proposed, measured
+                    break
+                if measured.blocked or (provider_limit and not measured.improves(cost, rejected=True)):
                     hi = start - 1
                 else:
                     best = cut, proposed, measured
                     lo = pivot + 1
             if best is None:
                 raise ModelCallFailed("CONTEXT_BLOCKED", code="CONTEXT_BLOCKED", stage="BEFORE_DISPATCH")
-            cut, view, cost = best
+            cut, proposed, measured = best
+            if (step == 6 and index < len(eligible.spans) - 1 and measured.blocked
+                    and not measured.improves(cost)):
+                spans.append(span)
+                continue
+            view, cost = proposed, measured
             cuts = (*cuts, cut)
             provider_limit = False
     if cost.blocked or provider_limit:
@@ -1112,14 +790,17 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
         return context
 
     ledger_level = source.get("presentation", {}).get("ledger_level", 0)
-    request = source.request if isinstance(source, RequestRevision) else None
-    cuts = source.reductions if isinstance(source, RequestRevision) else ()
+    if not isinstance(source, RequestRevision):
+        raise ContractViolation("WORKING_SET_REQUIRED")
+    request, cuts = source.request, source.reductions
 
     def render(candidate, *, reductions=None):
-        if request is not None:
-            candidate = {**candidate, "_request": request,
-                         "_reductions": cuts if reductions is None else reductions}
+        candidate = {**candidate, "_request": request,
+                     "_reductions": cuts if reductions is None else reductions}
         view = project(tx, case_id, actor, history, events=context["events"], state=candidate)
+        revision = view["source_revision"]
+        if not isinstance(revision, RequestRevision) or revision.request is not request or not revision.matches(view):
+            raise ModelCallFailed("CONTEXT_BLOCKED", code="CONTEXT_BLOCKED", stage="BEFORE_DISPATCH")
         view = compact_ledger(view, ledger_level)
         # A candidate may change delivery charges, never the task or source snapshot.
         if any(
@@ -1159,14 +840,12 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
         manifest = view["source_revision"]["presentation"]
         if any(
             manifest.get(k) != candidate[k]
-            for k in ("checkpoint_ref", "boundary", "light", "exits", "compact")
+            for k in ("checkpoint_ref", "boundary", "light", "compact")
         ):
             return False
         if manifest.get("folded") != [item["turn"] for item in view.get("history_index", ())]:
             return False
-        if not _preserves(
-            tx, case_id, actor, context["projection"], view, change, candidate, journal
-        ):
+        if not _preserves(context["projection"], view, change, candidate):
             return False
         measured = measure(proposed)
         attempts += 1
@@ -1220,7 +899,7 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
 
     # Prefer dropping ledger detail to evicting resident material. Retry the full
     # authoritative view next turn, even if this turn also folds native history.
-    if (needs_space() or request and not target_met()) and context["projection"].get("diagnostic_ledger"):
+    if not target_met() and context["projection"].get("diagnostic_ledger"):
         full = context["projection"]
         if ledger_level:
             # On provider retry, recover the full view before counting omissions again.
@@ -1233,11 +912,10 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             attempts += 1
             if measured.improves(cost, rejected=rejected):
                 ledger_level, context, cost = level, candidate, measured
-                if target_met() or (request is None and not needs_space()):
+                if target_met():
                     break
 
-    if request is not None and not target_met():
-        outstanding = sorted(context["projection"]["material_refs"])
+    if not target_met():
 
         def measure_trial(candidate):
             nonlocal attempts
@@ -1248,113 +926,11 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             context, cuts, cost = fit_selected(
                 request.choice, request.access, lambda trial: render(state, reductions=trial),
                 measure_trial, provider_limit=rejected and needs_space(), cuts=cuts, initial=context,
-                segment_delivery=True, optimize=cost.reached(70),
+                trigger=initial,
             )
         except ModelCallFailed as error:
             if str(error) != "CONTEXT_BLOCKED":
                 raise
-    if request is None and needs_space():
-        delivered = material_delivered(tx, case_id, actor)
-        outstanding = set(context["projection"]["material_refs"]) - delivered
-        # Map each shortened receipt back to its original action, even after restart.
-        latest, order, instances = set(), {}, {}
-        historical = {
-            acquisition(turn, ordinal)
-            for turn, ordinal, *_ in context["projection"]["source_revision"][
-                "presentation"
-            ].get("historical", ())
-        }
-        for _, event in journal:
-            result = event.get("result")
-            if not isinstance(result, dict):
-                continue
-            pins = list(result.get("evidence_refs", ()))
-            if (key := acquisition(event["turn"], event["ordinal"])) in historical:
-                pins.append(key)
-            if "text" in result and result.get("material_ref"):
-                pins.append(result["material_ref"])
-                instances[event["turn"], event["ordinal"]] = result["material_ref"]
-            for pin in pins:
-                order.pop(pin, None)
-                order[pin] = pin
-                if responses and event["turn"] == responses[-1]:
-                    latest.add(pin)
-        view = context["projection"]
-        for turn, ordinal, visible in view["source_revision"]["origins"]:
-            pin = instances.get((turn, ordinal))
-            if pin:
-                order[pin] = visible
-        for body in view.get("evidence_bodies", ()):
-            pin = body["material_ref"]
-            order[body.get("partial_for", pin)] = pin
-        for pin, visible in order.items():
-            if not needs_space():
-                break
-            if pin in latest or pin in state["exits"]:
-                continue
-            if pin in historical or (visible in view["material_refs"] and visible in delivered):
-                trial(exits=[*state["exits"], pin])
-
-        # An exact window and its Evidence can each restore the other's text.
-        # If neither exit alone saved space, try the same delivered bytes together.
-        for row in view.get("evidence_index", ()):
-            if not needs_space():
-                break
-            window = window_ref(row["observation_id"], *row["byte_range"])
-            pin = row["version_ref"]
-            pair = {window, pin}
-            if (row["stream"] == "stdout" and pair <= delivered and not pair & latest
-                    and pair.issubset(context["projection"]["material_refs"])
-                    and all(order.get(ref) == ref for ref in pair)):
-                trial(exits=[*state["exits"], window, pin])
-
-        # Only Observation windows can be shortened. Evidence is restored as a whole.
-        for pin, visible in order.items():
-            if not needs_space():
-                break
-            if not pin.startswith("window:") or visible not in context["projection"][
-                "material_refs"
-            ]:
-                continue
-            _, _, start, end = visible.split(":")
-            length = int(end) - int(start)
-            while needs_space() and length > 1:
-                length //= 2
-                trial(segments={**state["segments"], pin: length})
-
-    if request is None and needs_space():
-        for turn, ordinal, action in _actions(context["projection"]):
-            if not needs_space():
-                break
-            if any(search_hits(action)):
-                trial(exits=[*state["exits"], acquisition(turn, ordinal)])
-
-    if request is None and needs_space() and context["events"] and context["projection"].get("evidence_bodies"):
-        dependencies = source.get("dependencies", ())
-        # Several removals can be needed to cross a single token-count boundary.
-        deferred = state["deferred"]
-        for body in reversed(context["projection"]["evidence_bodies"]):
-            if not needs_space():
-                break
-            pin = body.get("partial_for", body["material_ref"])
-            if pin not in delivered and any(ref == pin for _, ref in dependencies):
-                deferred = [*deferred, *(item for item in dependencies if item[1] == pin)]
-                trial(deferred=deferred)
-
-    if request is None and needs_space():
-        # Keep an explicit restore target when even a new span cannot fit.
-        exits = state["exits"]
-        for pin in reversed(order):
-            if not needs_space():
-                break
-            if pin not in latest or pin in state["exits"]:
-                continue
-            if pin in historical or (
-                pin.startswith("E") and pin in context["projection"]["material_refs"]
-            ):
-                exits = [*exits, pin]
-                trial(exits=exits)
-
     if needs_space():
         tx.record(
             case_id,
@@ -1367,7 +943,7 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             method=cost.method,
             token_limit=cost.hard,
             byte_limit=cost.byte_limit,
-            pending_materials=sorted(outstanding),
+            pending_materials=sorted(context["projection"]["material_refs"]),
             outstanding=context["projection"]["source_revision"]["presentation"]["outstanding"],
         )
         code = "LLM_INPUT_LIMIT" if rejected else "CONTEXT_BLOCKED"

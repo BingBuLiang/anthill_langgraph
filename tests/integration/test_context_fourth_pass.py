@@ -10,7 +10,7 @@ from anthill.evidence.pool import register_span
 from anthill.host.budget import BudgetResource as Budget
 from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from tests.archive_fixture import archive_case
+from tests.archive_fixture import archive_case, capacity_candidate
 
 
 @pytest.mark.parametrize("quota, deferred", [(6000, False), (5999, False), (6000, True)])
@@ -24,10 +24,11 @@ async def test_shared_overlapping_metered_window(tmp_path, quota, deferred):
     with store.transaction() as tx:
         register_span(tx, case, "O1", row.raw_output_refs[0], 0, data[:6000])
         state = checkpoint(tx, case, actor)
-        if deferred:
-            state["deferred"] = [[11, "E1"]]
-        events = [{"sequence": 11, "message": {"primitive": "REQUEST", "references": ["E1"]}}]
+        events = [{"sequence": 11, "message": {"primitive": "REQUEST", "message_id": "Q1", "references": ["E1"]}}]
         v = hooks["project"](tx, case, actor, tx.history(case, actor), events=events, state=state)
+        if deferred:
+            v = capacity_candidate(tx, case, actor, hooks["project"], v,
+                                   [("O1", 0, 3000), ("O1", 4000, 6000)], events=events)
         rev = v["source_revision"]
         assert not material_delivered(tx, case, actor)
         assert tx.budget(case)[1].available(Budget.MODEL_RAW_BYTES) == quota - 1000
@@ -54,7 +55,7 @@ async def historical_case(store):
         tx.record(case, kind="runtime_epochs", config_epoch="new", state_epoch="state")
     first = await call("inspect_evidence", ref="E1")
     reduced = fit(store, actor, context(), hooks["project"], 15000)
-    assert reduced == context()
+    assert "路" not in str(reduced) and "路" * 7000 in str(context())
     return call, context, actor, hooks["project"], first, reduced
 
 
@@ -66,13 +67,17 @@ async def test_reinspect_after_folding_uses_new_acquisition(tmp_path):
     assert first["turn"] in folded["projection"]["source_revision"]["presentation"]["folded"]
     second = await call("inspect_evidence", ref="E1", presented=folded)
     limited = fit(store, actor, context(), project, 15000)
-    assert limited == context()
+    assert "路" * 7000 in str(context())
     v = limited["projection"]
-    assert not v["source_revision"]["presentation"].get("historical")
-    assert "text" not in results(limited)[-1]["result"]
+    [resident] = v["source_revision"]["presentation"]["historical"]
+    assert resident[:4] == [second["turn"], 0, "E1", 0]
+    end = resident[-1]
+    assert 0 < end < 21000 and end % 3 == 0
+    [body] = results(limited)[-1]["result"]["text_segments"]
+    assert body == {"byte_range": [0, end], "text": "路" * (end // 3)}
     assert "E1" not in v["material_refs"]
     assert results(limited)[-1]["result"]["recall_context"]["ref"] == (
-        f"historical:{second['turn']}:0:0"
+        f"historical:{second['turn']}:0:{end}"
     )
 
 
@@ -87,7 +92,8 @@ async def test_page_residency_independent_of_history(tmp_path):
     page = await call("recall_context", presented=context(), **next_page)
     view = context()
     ranges = view["projection"]["source_revision"]["presentation"]["historical"]
-    assert len(ranges) == 2 and ranges[-1][0] == page["turn"]
+    assert len(ranges) == 3 and ranges[-1][0] == page["turn"]
+    assert sorted(r[3:] for r in ranges) == [[0, 1599], [1599, 3198], [3198, 21000]]
     await call("query_topology", presented=view)
     for _ in range(10):
         view = fit(store, actor, context(), project, 100000, rejected=True)
@@ -184,14 +190,14 @@ async def test_checkpoint_rejects_mismatched_acquisition(tmp_path):
     with store.transaction() as tx:
         _, row = list(tx.actor_events(case, actor, kinds=("context_checkpoint",)))[-1]
         state = row["state"]
-        [pin] = state["exits"]
-        state["segments"][pin] = 1  # cannot contain even one character
+        state["segments"] = {"historical:E1": 1}  # invalid UTF-8 cut, never a valid boundary
         state["checkpoint_ref"] = _digest(
             case, actor, {k: v for k, v in state.items() if k != "checkpoint_ref"}
         )[:24]
         row["digest"] = _digest(case, actor, [state, row["source_boundary"], row["input_digest"]])
         tx.record(case, **row)
-    assert context() == reduced
+    assert "segments" not in context()["projection"]["source_revision"]["presentation"]
+    assert "路" * 7000 in str(context()) and "路" not in str(reduced)
 
 
 def test_fragmented_nested_recall_binds_identity_but_refreshes_epoch():
@@ -341,7 +347,7 @@ async def test_equal_bytes_from_different_observations_do_not_share_budget(tmp_p
     await call(observation="O2", byte_range=[3000, 4000])
     with store.transaction() as tx:
         register_span(tx, row.case_id, "O1", row.raw_output_refs[0], 0, data[:6000])
-        events = [{"sequence": 11, "message": {"primitive": "REQUEST", "references": ["E1"]}}]
+        events = [{"sequence": 11, "message": {"primitive": "REQUEST", "message_id": "Q1", "references": ["E1"]}}]
         v = hooks["project"](tx, row.case_id, actor, tx.history(row.case_id, actor), events=events)
         [gap] = v["undelivered"]
         assert gap["reason"] == "BUDGET_BLOCKED" and gap["byte_range"] == [0, 6000]
@@ -396,7 +402,7 @@ def test_blocked_span_cannot_pay_for_sibling_capture(tmp_path, large_first):
         for a, b in ranges if large_first else reversed(ranges):
             pins[a] = register_span(tx, case, "O1", row.raw_output_refs[0], a, data[a:b]).span_id
         state = checkpoint(tx, case, actor)
-        message = {"primitive": "REQUEST", "references": list(pins.values())}
+        message = {"primitive": "REQUEST", "message_id": "Q1", "references": list(pins.values())}
         view = hooks["project"](
             tx, case, actor, [], events=[{"sequence": 11, "message": message}], state=state
         )

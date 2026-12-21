@@ -81,32 +81,43 @@ async def test_selection_allows_capacity_exit_and_restore(
         if n == 1:
             return [read("ip addr")]
         if n == 2:
-            text = bodies(wires[-1])[0]["text"]
+            [body] = bodies(wires[-1])
+            text = body["text"]
+            assert text == raw[:len(text)] and bool(len(text) < len(raw)) == paged
             if paged:
-                assert text == raw[:len(raw) // 2]
-            else:
-                assert text == raw
+                assert body["remaining_ranges"] == [[len(text), len(raw)]]
+                assert body["continuation"] == {"observation": "O1", "byte_range": [len(text), len(raw)]}
             return [select([1, 1])]
         if n == 3:
             view = ctx["projection"]
-            if retained:
-                assert not view.get("evidence_bodies") and "E1" in view["material_refs"]
-                [entry] = view["evidence_index"]
+            [entry] = view["evidence_index"]
+            [summary] = view["observation_summary"]
+            [start, end] = summary["visible_ranges"][0]
+            assert start == 0 and 0 < end < len(raw)
+            # The smallest budget on the longer capture misses E1's final newline.
+            if (padding, budget) == (5600, 32_403):
+                assert end == 17
+                assert entry["consumption"] == "INDEX_ONLY" and not entry["referenceable"]
+                assert "E1" not in view["material_refs"] and "byte_range" not in entry
+            else:
+                assert end >= 18
                 assert entry["consumption"] == "RESIDENT" and entry["referenceable"]
-                text = bodies(wires[-1])[0]["text"]
-                assert text == raw[:len(raw) // 2]
-                assert text[slice(*entry["byte_range"])] == "nat outbound 2000\n"
-                return [WAIT]
-            [span] = view["evidence_bodies"]
-            assert span["material_ref"] == "E1" and span["text"] == "nat outbound 2000\n"
-            assert "acl number" not in str(wires[-1])
-            assert "E1" in ctx["projection"]["material_refs"]
-            prior = next(json.loads(m["content"])["result"] for m in wires[-1]["messages"]
-                         if m["role"] == "tool")
-            assert prior["restore"]["observation"] == "O1"
-            return [("read_observation", {"observation": "O1", "lines": [2, 2]})]
+                assert "E1" in view["material_refs"] and entry["byte_range"] == [0, 18]
+            parts = bodies(wires[-1]) + view.get("evidence_bodies", [])
+            for part in parts:
+                a, b = part["byte_range"] if "byte_range" in part else (part["start_byte"], part["end_byte"])
+                assert part["text"] == raw[a:b] and part["observation_id"] == "O1"
+            assert sum(len(r["text"]) for r in parts) == sum(b - a for a, b in summary["visible_ranges"])
+            assert json.dumps(wires[-1]).count("nat outbound 2000") == int(end >= 17)
+            if paged:
+                stop = len(bodies(wires[1])[0]["text"])
+                assert summary["visible_ranges"] == [[0, end], [stop, len(raw)]]
+                assert end < stop
+            if not retained:
+                return [("read_observation", {"observation": "O1", "lines": [2, 2]})]
         if n == 4 and not retained:
-            assert bodies(wires[-1])[0]["text"] == "acl number 2000\n"
+            assert ctx["projection"]["feedback"][0]["result"]["text"] == "acl number 2000\n"
+            assert json.dumps(wires[-1]).count("acl number 2000") == 1
         return [WAIT]
 
     _, _, reads = await run_captures(

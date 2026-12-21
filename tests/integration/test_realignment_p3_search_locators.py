@@ -120,7 +120,8 @@ async def test_search_line_delivery_under_context_pressure(tmp_path):
     await call("query_topology", presented=limited)
     with store.transaction(write=False) as tx:
         assert not material_delivered(tx, "case:access", actor)
-    assert "x" * 40000 not in str(context())
+    [retry] = results(context())[0]["result"]["matches"]
+    assert retry == hit
 
 
 async def test_search_receipts_require_exact_visible_line_and_source(tmp_path):
@@ -160,9 +161,11 @@ async def test_search_wire_reuses_cli_prefix_and_records_tail(tmp_path, monkeypa
             assert result["text"] == prefix
             return [("search_observations", {"observations": ["O1"], "query": "HRP"})]
         if n == 3:
-            assert [(m["line"], m["text"]) for m in result["matches"]] == [
-                (1, "HRP first\n"), (3, tail),
-            ]
+            first, last = result["matches"]
+            assert first["line"] == 1 and "text" not in first
+            assert first["read"] == {"observation": "O1", "lines": [1, 2]}
+            assert last["line"] == 3 and last["text"] == tail
+            assert str(wires[-1]).count("HRP first") == 1
             assert "not delivered" not in str(wires[-1])
             for field in ("_search_windows", "scanned_range", "match_range", "line_byte_range"):
                 assert field not in str(wires[-1])

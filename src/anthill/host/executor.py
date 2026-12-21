@@ -107,7 +107,7 @@ def runtime_hooks(
         allow_text=allow_model_raw_output,
     )
     project = partial(
-        project_context, snapshot=snapshot, project_history=project_history,
+        project_context, snapshot=snapshot, project_history=project_history, authorize=authorize,
         material=material, skills=skills, roles=roles, epochs=epochs,
     )
 

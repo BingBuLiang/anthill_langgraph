@@ -38,7 +38,8 @@ def segment(result, limit, sources=None):
     if limit is None:
         return result
     data = result["text"].encode()
-    prefix = data[:min(limit, MAX_WINDOW_BYTES)].decode("utf-8", errors="ignore")
+    # The acquisition already enforces its own window limit (CLI or explicit read).
+    prefix = data[:limit].decode("utf-8", errors="ignore")
     if not prefix:
         return result
     start, end = result["start_byte"], result["end_byte"]
@@ -172,58 +173,41 @@ def acquisition(turn, ordinal):
     return f"historical:{turn}:{ordinal}"
 
 
-def search_without_text(result):
-    """Keep exact read locators when whole search lines cannot fit the context."""
-    matches = []
-    for hit in result["matches"]:
-        if "text" in hit:
-            hit = dict(hit, raw_delivery="CONTEXT_LIMIT")
-            del hit["text"]
-        matches.append(hit)
-    meaning = "Line text omitted for context limits. Use matches[].read with read_observation."
-    if result.get("next_page"):
-        meaning += " More matching lines. Use next_page as page with the same inputs."
-    return {**result, "matches": matches, "meaning": meaning}
-
-
-def historical_views(rows, state, *, tx=None, case_id=None):
+def historical_views(rows, state, *, tx, case_id):
     """Keep the latest acquisition of each range. Never mix stale and live coverage."""
     latest = {}
     for key, row in rows.items():
         latest[row["evidence_id"], *row["byte_range"]] = key
     coverage = {}
-    for key, row in rows.items():
+    for key, row in reversed(rows.items()):
         turn, ordinal = key
         pin = acquisition(turn, ordinal)
         evidence = row["evidence_id"]
         start, end = row["byte_range"]
         source = row.get("turn", turn)
         source_ordinal = row.get("source_ordinal", ordinal)
-        if pin in state["exits"] or latest[evidence, start, end] != key:
+        if latest[evidence, start, end] != key:
             row.pop("text")
             if source == turn:
                 row["inspect_evidence"] = {"ref": evidence}
-            if source != turn or pin in state["exits"]:
+            if source != turn:
                 row["recall_context"] = {"ref": f"historical:{source}:{source_ordinal}:{start}"}
             continue
-        if (limit := state["segments"].get(pin)) and limit < end - start:
-            if page := historical_page(row, source, source_ordinal, start, limit):
-                row.update(page)
-        if "_allowed_ranges" in state:
-            if tx is None or case_id is None:
-                raise PermissionDenied("WORKING_SET_HISTORICAL_BINDING_REQUIRED")
-            span = tx.span(case_id, evidence)
-            identity = Source(case_id, span.observation_id, span.blob_digest, span.stream)
-            pieces = remaining(state["_allowed_ranges"], coverage, identity, start, end)
-            if sum(p.end - p.start for p in pieces.spans) < end - start:
-                row.pop("text")
-                row["inspect_evidence"] = {"ref": evidence}
-                for body in fragments(tx, pieces):
-                    row.setdefault("text_segments", []).append({
-                        "byte_range": body["byte_range"], "text": body["text"],
-                    })
-                    record_coverage(body, coverage)
-                continue
+        span = tx.span(case_id, evidence)
+        identity = Source(case_id, span.observation_id, span.blob_digest, span.stream)
+        pieces = remaining(state["_allowed_ranges"], coverage, identity, start, end)
+        if sum(p.end - p.start for p in pieces.spans) < end - start:
+            row.pop("text")
+            row["inspect_evidence"] = {"ref": evidence}
+            missing = Ranges([Span(identity, start, end)]) - state["_allowed_ranges"]
+            offset = missing.spans[0].start if missing else start
+            row["recall_context"] = {"ref": f"historical:{source}:{source_ordinal}:{offset}"}
+            for body in fragments(tx, pieces):
+                row.setdefault("text_segments", []).append({
+                    "byte_range": body["byte_range"], "text": body["text"],
+                })
+                record_coverage(body, coverage)
+            continue
         unique_text(row, coverage, acquisition=pin)
 
 
@@ -500,21 +484,20 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                 if event["name"] == "record_evidence" and event["outcome"] == "EXECUTED":
                     selected.update(event["result"]["evidence_refs"])
         coverage, origins, sources = {}, [], {}
-        allowed = state.get("_allowed_ranges")
+        allowed = state["_allowed_ranges"]
         detached, bounded = [], {}
-        lookup = evidence_locator if allow_text and allowed is not None else material
+        lookup = evidence_locator if allow_text else material
         # Keep the newest explicit read paired with its result. Earlier aliases
         # retain their locators and can only present the non-overlapping remainder.
         reserved = Ranges()
-        if allowed is not None:
-            for key in latest:
-                action = actions[key]
-                result = action.get("result")
-                if (action["name"] in _RAW_ACTIONS and isinstance(result, dict)
-                        and result.get("text") and result.get("material_ref")):
-                    source = Source(case_id, result["observation_id"], result["_archive_digest"],
-                                    result["stream"])
-                    reserved |= Ranges([Span(source, result["start_byte"], result["end_byte"])])
+        for key in latest:
+            action = actions[key]
+            result = action.get("result")
+            if (action["name"] in _RAW_ACTIONS and isinstance(result, dict)
+                    and result.get("text") and result.get("material_ref")):
+                source = Source(case_id, result["observation_id"], result["_archive_digest"],
+                                result["stream"])
+                reserved |= Ranges([Span(source, result["start_byte"], result["end_byte"])])
 
         def attach(pieces, key):
             for body in fragments(tx, pieces):
@@ -528,7 +511,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
             if event["name"] == "search_observations" and result.get("_search_windows"):
                 if not allow_text or not search_locator_current(tx, case_id, result):
                     return event
-                windows = []
+                windows, hidden = [], set()
                 for w in result["_search_windows"]:
                     source = Source(case_id, w["observation_id"], w["_archive_digest"], w["stream"])
                     left, right = w["start_byte"], w["end_byte"]
@@ -537,7 +520,14 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         windows.append(w)
                     else:
                         attach(pieces, key)
+                        if not allowed.covers(Ranges([Span(source, left, right)])):
+                            hidden.add(w["index"])
                 value = {**result, "_search_windows": windows}
+                if state.get("_reductions"):
+                    value["match_locations"] = [
+                        {**loc, "raw_delivery": "CONTEXT_LIMIT"} if i in hidden else loc
+                        for i, loc in enumerate(result["match_locations"])
+                    ]
                 if not windows:
                     value["meaning"] = (
                         "Matching locations only. Restore lines with read_observation."
@@ -599,11 +589,12 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         or sha256(result["text"].encode()).hexdigest() != bound.slice_digest):
                     raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
                 locators.add(pin)
+                _delivery_ranges(tx, case_id, actor, event, value)
                 value["inspect_evidence"] = {"ref": pin}
             attach(pieces, key)
             return {**event, "result": value}
 
-        locators, output_partial = set(), set()
+        locators = set()
         received_messages = []
         historical = {}
         for entry in read(tx, case_id, actor, kinds=("delivery", "response")):
@@ -637,18 +628,16 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     key = entry["turn"], ordinal
                     raw = event["name"] in _RAW_ACTIONS
                     result = event.get("result")
-                    if allowed is not None and isinstance(result, dict):
+                    if isinstance(result, dict):
                         event = selected_action(event, result, key)
                         result = event["result"]
                         bounded[key] = event
                     has_body = raw and isinstance(result, dict) and "text" in result and "material_ref" in result
-                    limited = allowed is not None and raw and event is not actions[key]
+                    limited = raw and event is not actions[key]
                     safe = limited or can_replay(tx, case_id, actor, event, structure, lookup)
                     value = _project_feedback(event) if safe else {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
                     if (safe and event["name"] == "search_observations"
                             and isinstance(result, dict) and result.get("_search_windows")):
-                        if acquisition(*key) in state["exits"]:
-                            value["result"] = search_without_text(value["result"])
                         for window in result["_search_windows"]:
                             hit = value["result"]["matches"][window["index"]]
                             if hit.get("text") != window["text"]:
@@ -680,18 +669,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         historical[key] = item
                     # Legacy v3 copies were already folded with restore locators.
                     legacy_copy = entry["turn"] in state.get("repeated_content_sources", {})
-                    instance = acquisition(*key)
-                    if (safe and has_body and not legacy_copy and result["material_ref"] not in state["exits"]
-                            and instance not in state["exits"]):
-                        pin = result["material_ref"]
-                        limits = state["segments"]
-                        limit = min((limits[p] for p in (instance, pin) if p in limits), default=None)
-                        if limit:
-                            value["result"] = segment(value["result"], limit, sources)
-                        if pin.startswith("E") and "partial_for" in value["result"]:
-                            locators.add(pin)
-                            if pin in limits:
-                                output_partial.add(pin)
+                    if safe and has_body and not legacy_copy:
                         if event["name"] == "read_cli":
                             _cli_output(value["result"], result)
                         visible = value["result"]["material_ref"]
@@ -703,7 +681,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                         del value["result"]["text"]
                         value["result"].pop("raw_delivery", None)
                         _delivery_ranges(tx, case_id, actor, event, value["result"])
-                        reason = "REPLACED" if legacy_copy else "CONTEXT_LIMIT"
+                        reason = "REPLACED"
                         closed.append([*key, result["material_ref"], reason,
                                        value["result"].get("remaining_ranges", [])])
                         if result["material_ref"].startswith("E"):
@@ -808,7 +786,6 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
         output["_units"] = units
         output["_coverage"] = coverage
         output["_locators"] = locators
-        output["_partial"] = output_partial
         return output, refs, received_messages
 
     return project_history, recalled_message, interaction

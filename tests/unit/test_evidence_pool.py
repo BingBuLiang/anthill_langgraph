@@ -1,8 +1,7 @@
 """Offline regression through the same journal, tool dispatcher and SQLite archive."""
 
-from anthill.context.checkpoint import checkpoint
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from tests.archive_fixture import archive_case
+from tests.archive_fixture import archive_case, capacity_candidate
 
 
 async def test_exact_anchor_reused_across_restart(tmp_path):
@@ -46,11 +45,9 @@ async def test_historical_inspection_is_not_a_current_grant(tmp_path):
     await call("query_topology")
     # A locator-only wire still cannot turn an unconfirmed read into a grant.
     with store.transaction(write=False) as tx:
-        state = checkpoint(tx, row.case_id, actor)
-        state["exits"] = ["E1"]
         folded = context()
-        folded["projection"] = hooks["project"](
-            tx, row.case_id, actor, tx.history(row.case_id, actor), events=[], state=state,
+        folded["projection"] = capacity_candidate(
+            tx, row.case_id, actor, hooks["project"], folded["projection"], [("O1", 0, 10)],
         )
     assert "old config" not in str(folded)
     assert (await call("inspect_evidence", ref="E1", presented=folded))["result"]["text"] == "old config"
@@ -183,9 +180,11 @@ async def test_global_lines_and_explicit_large_selection(tmp_path):
         result = await call("record_evidence", observation_id="O1", line_ranges=[bad])
         assert result["outcome"] == "REJECTED"
     result = await call("record_evidence", observation_id="O1", line_ranges=[[2, 3]])
-    [body] = context()["projection"]["evidence_bodies"]
-    assert body["byte_range"] == [4, 4 + len(middle.encode())]
-    assert body["text"] == middle
+    view = context()["projection"]
+    [body] = view["evidence_bodies"]
+    assert "E1" in view["material_refs"]
+    assert body["byte_range"] == [window["result"]["end_byte"], 4 + len(middle.encode())]
+    assert window["result"]["text"] + body["text"] == middle
     assert window["result"]["text"].encode() == middle.encode()[:window["result"]["end_byte"] - 4]
     restored = await call("inspect_evidence", ref="E1")
     assert restored["result"]["text"] == middle

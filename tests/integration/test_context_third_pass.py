@@ -8,7 +8,7 @@ from test_context_second_pass import fit, results
 from anthill.context.checkpoint import _FOLDABLE, checkpoint, present
 from anthill.host.exceptions import ModelCallFailed
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from tests.archive_fixture import archive_case
+from tests.archive_fixture import archive_case, capacity_candidate
 
 
 @pytest.mark.parametrize("unit", ["abcd", "路"])
@@ -29,10 +29,18 @@ async def test_continuation_tracks_all_current_windows(tmp_path, unit):
     pos = 0
     while pos < len(data):
         view = current["projection"]
-        assert "E1" not in view["material_refs"] and not view.get("evidence_bodies")
-        [missing] = view["undelivered"]
-        assert missing["byte_range"] == [pos, len(data)]
-        assert view["source_revision"]["presentation"]["outstanding"] == [missing]
+        if not pos:
+            assert "E1" not in view["material_refs"] and not view.get("evidence_bodies")
+            [missing] = view["undelivered"]
+            assert missing["byte_range"] == [0, len(data)]
+            assert view["source_revision"]["presentation"]["outstanding"] == [missing]
+        else:
+            # With pressure released, the unserved evidence tail is eligible again.
+            [tail] = view["evidence_bodies"]
+            assert tail["byte_range"] == [pos, len(data)]
+            assert tail["text"].encode() == data[pos:]
+            assert "E1" in view["material_refs"]
+            assert not view["source_revision"]["presentation"]["outstanding"]
         end = min(len(data), pos + 8192 // len(unit.encode()) * len(unit.encode()))
         more = await call(presented=current, observation="O1", byte_range=[pos, end])
         assert more["result"]["text"].encode() == data[pos:end]
@@ -144,14 +152,15 @@ async def test_gaps_skip_island_and_keep_message_dependencies_separate(tmp_path)
         for a, b in [(0, 6000), (6000, 8000)]:
             register_span(tx, row.case_id, "O1", raw, a, data[a:b])
         state = checkpoint(tx, row.case_id, actor)
-        state["deferred"] = [[11, "E1"], [12, "E2"]]
         events = [
-            {"sequence": seq, "message": {"primitive": "REQUEST", "references": [ref]}}
+            {"sequence": seq, "message": {"primitive": "REQUEST", "message_id": f"Q{seq}", "references": [ref]}}
             for seq, ref in [(11, "E1"), (12, "E2")]
         ]
         view = hooks["project"](
             tx, row.case_id, actor, tx.history(row.case_id, actor), events=events, state=state
         )
+        view = capacity_candidate(tx, row.case_id, actor, hooks["project"], view,
+                                  [("O1", 2000, 3000), ("O1", 4000, 8000)], events=events)
     assert view["source_revision"]["dependencies"] == [[11, "E1"], [12, "E2"]]
     assert not view.get("evidence_bodies")
     assert [(row["ref"], row["byte_range"]) for row in view["undelivered"]] == [
@@ -227,15 +236,21 @@ async def test_empty_selection_preserves_partial_window_and_unseen_range(tmp_pat
     original = context()
     partial = fit(store, actor, original, hooks["project"], len(json.dumps(original)) - 1000)
     await call("record_evidence", observation_id="O1", line_ranges=[], presented=partial)
-    manifest = context()["projection"]["source_revision"]["presentation"]
-    assert manifest["resident"] == [["O1", "stdout", 0, 2000, "window:O1:0:2000"]]
-    assert manifest["outstanding"] == [
-        {"ref": "window:O1:0:4000", "byte_range": [2000, 4000], "reason": "CONTEXT_LIMIT"}
+    original_manifest = partial["projection"]["source_revision"]["presentation"]
+    [row] = original_manifest["resident"]
+    end = row[3]
+    assert 0 < end < 4000 and row == ["O1", "stdout", 0, end, f"window:O1:0:{end}"]
+    assert original_manifest["outstanding"] == [
+        {"ref": "window:O1:0:4000", "byte_range": [end, 4000], "reason": "CONTEXT_LIMIT"}
     ]
-    assert not manifest.get("closed")
     with store.transaction(write=False) as tx:
-        _, event = list(tx.actor_events(case, actor, kinds=("context_checkpoint",)))[-1]
-        assert manifest["checkpoint_ref"] == event["state"]["checkpoint_ref"]
+        from anthill.context.working_set_facts import request_facts
+
+        facts = request_facts(tx, case, actor, [])
+        assert [(s.start, s.end) for _, r in facts.pending for s in r.spans] == [(end, 4000)]
+    manifest = context()["projection"]["source_revision"]["presentation"]
+    assert manifest["resident"] == [["O1", "stdout", 0, 4000, "window:O1:0:4000"]]
+    assert not manifest["outstanding"] and not manifest.get("closed")
 
 
 def test_local_counter_applies_chat_and_tools_without_network(monkeypatch, tmp_path):

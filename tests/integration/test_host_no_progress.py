@@ -63,7 +63,9 @@ async def test_read_limits_coincide_without_progress(tmp_path, monkeypatch, last
     prefix = [[read("ip addr")]]
     if RECORD_SAMPLE in last:
         prefix.append([RECORD_SAMPLE])
-    steps = iter([*prefix, *([[A]] * 7), last, [WAIT], [WAIT]])
+    # Keep the final sibling inside the focused range through background cleanup.
+    review = window(1, 3) if B in last else A
+    steps = iter([*prefix, *([[review]] * 7), [review, *last[1:]], [WAIT], [WAIT]])
     _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
     log = journal(store)
     assert len(wires) == len(prefix) + 8
@@ -86,12 +88,27 @@ async def test_read_limits_coincide_without_progress(tmp_path, monkeypatch, last
     assert len(stalled(log)) == 1
 
 
+async def test_background_exit_requires_explicit_restore_before_host_resets(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "restore-after-cleanup.db")
+    steps = iter([[read("ip addr")], *([[A]] * 7), [A, B], [WAIT], [WAIT]])
+    _, wires, reads = await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
+    assert reads == [("EXAMPLE", "ip addr")]
+    ranges = [ctx["projection"]["observation_summary"][0]["visible_ranges"] for ctx in wires[1:]]
+    assert ranges == [[[0, 34]]] * 5 + [[[0, 8]]] * 3 + [[[0, 16]]] * 2
+    assert wires[8]["stall_feedback"]["remaining_corrections"] == 1
+    turns = [e for e in journal(store) if e["kind"] == "invoked"]
+    assert [e.get("no_progress_rounds", 0) for e in turns[1:10]] == [*range(8), 0]
+    assert "stall_feedback" not in wires[9]
+
+
 @pytest.mark.parametrize("corrections", [
     [[A], [A], [A, B]], [[A], [A], [B]], [[A], [B], [A]],
 ])
 async def test_first_receipt_does_not_renew_read_corrections(tmp_path, monkeypatch, corrections):
     store = SQLiteDomainStore(tmp_path / "special.db")
-    steps = iter([[read("ip addr")], *([[A]] * 4), [A, MISSING], *corrections, [WAIT], [WAIT]])
+    review = window(1, 3)
+    visible = [[review if action == A else action for action in batch] for batch in corrections]
+    steps = iter([[read("ip addr")], *([[review]] * 4), [review, MISSING], *visible, [WAIT], [WAIT]])
     _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
     log = journal(store)
     assert len(wires) == 9 and len(stalled(log)) == 1
@@ -120,7 +137,7 @@ async def test_visible_reads_alternate_with_existing_evidence(tmp_path, monkeypa
     store = SQLiteDomainStore(tmp_path / "alternate.db")
     # Consume the first UNCHANGED receipt before starting the alternating no-op interval.
     steps = iter([[read("ip addr")], [RECORD_SAMPLE], [RECORD_SAMPLE],
-                  *([item] for i in range(1, 5) for item in (window(i, i), RECORD_SAMPLE))])
+                  *([item] for i in range(1, 5) for item in (window(i, 4), RECORD_SAMPLE))])
     _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
     log = journal(store)
     turns = [e for e in log if e["kind"] == "invoked"][3:]
@@ -134,7 +151,8 @@ async def test_visible_reads_alternate_with_existing_evidence(tmp_path, monkeypa
 
 async def test_changing_windows_does_not_restart_read_recovery(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "interleaved.db")
-    steps = iter([[read("ip addr")], [A], [B], [A], [A], [A], [A], [A], [window(2, 3)]])
+    review = window(1, 4)
+    steps = iter([[read("ip addr")], [review], [B], *([[review]] * 5), [window(2, 3)]])
     _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
     log = journal(store)
     reads = [e for e in log if e["kind"] == "action" and e["name"] == "read_observation"]
@@ -245,7 +263,7 @@ async def test_search_restores_evicted_line_then_visible_cache_hit_counts_as_rev
         provider_options={"provider_input_token_count": count},
     )
     log = journal(store)
-    assert [("tail-marker" in str(w)) for w in submitted[7:10]] == [True, False, True]
+    assert [("tail-marker" in str(w)) for w in submitted[5:10]] == [True, False, False, False, True]
     assert wires[8]["stall_feedback"]["remaining_corrections"] == 1
     assert "stall_feedback" not in wires[9] and not stalled(log)
     searches = [e for e in log if e["kind"] == "action" and e["name"] == "search_observations"]

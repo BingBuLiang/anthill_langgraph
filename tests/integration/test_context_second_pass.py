@@ -96,7 +96,8 @@ async def test_visible_ranges_follow_live_stdout_per_observation(tmp_path):
     assert ranges() == {"O1": [[2, 9], [13, len(raw)]], "O2": [[0, 2]]}
     await call("record_evidence", observation_id="O1", line_ranges=[[1, 2]])
     current = context()
-    assert current["projection"]["evidence_bodies"][0]["byte_range"] == [0, 13]
+    assert [b["byte_range"] for b in current["projection"]["evidence_bodies"]] == [[0, 2], [9, 13]]
+    assert "E1" in current["projection"]["material_refs"]
     assert ranges() == {"O1": [[0, len(raw)]], "O2": [[0, 2]]}
     with store.transaction() as tx:
         tx.record(case, kind="runtime_epochs", config_epoch="new", state_epoch="state")
@@ -196,17 +197,23 @@ async def test_receipt_survives_empty_selection_and_recall(tmp_path):
     action = await call(byte_range=[0, 2400])
     initial = context()
     prefix = fit(store, actor, initial, hooks["project"], len(json.dumps(initial)) - 900)
-    assert prefix["projection"]["material_refs"] == ["window:O1:0:1200"]
+    stop = len(results(prefix)[0]["result"]["text"])
+    assert 0 < stop < 2400
+    assert prefix["projection"]["material_refs"] == [f"window:O1:0:{stop}"]
+    assert results(prefix)[0]["result"]["remaining_ranges"] == [[stop, 2400]]
     await call("record_evidence", observation_id="O1", line_ranges=[], presented=prefix)
-    await call("recall_context", ref=action["turn"])
+    await call("recall_context", ref=action["turn"], presented=context())
     rows = results(context())
     assert rows[1]["result"]["status"] == "UNCHANGED"
-    assert rows[0]["result"]["byte_range"] == [0, 1200]
-    assert rows[0]["result"]["remaining_ranges"] == [[1200, 2400]]
+    assert rows[0]["result"]["byte_range"] == [0, 2400]
+    assert rows[0]["result"]["text"] == "ABCDEF" * 400
     recalled = rows[-1]["result"]["actions"][-1]["result"]
     assert recalled["byte_range"] == [0, 2400]
-    assert recalled["delivered_ranges"] == [[0, 1200]]
-    assert recalled["remaining_ranges"] == [[1200, 2400]]
+    assert "remaining_ranges" not in recalled
+    with store.transaction(write=False) as tx:
+        delivered = [r["raw_spans"] for _, r in tx.actor_events("case:access", actor,
+                                                                  kinds=("material_delivered",))]
+        assert delivered == [[f"window:O1:0:{stop}"], ["window:O1:0:2400"]]
 
 
 async def test_large_evidence_continues_with_bounded_range(tmp_path):
@@ -264,7 +271,7 @@ async def test_budget_admits_only_complete_evidence(tmp_path, quota):
             row.case_id,
             actor,
             [],
-            events=[{"sequence": 1, "message": {"primitive": "REQUEST", "references": [pin]}}],
+            events=[{"sequence": 1, "message": {"primitive": "REQUEST", "message_id": "Q1", "references": [pin]}}],
             state=state,
         )
         if quota < len(data):
@@ -300,12 +307,16 @@ async def test_fold_keeps_resident_original_and_later_evicts_only_body(tmp_path)
     with store.transaction(write=False) as tx:
         assert "window:O1:0:4500" in material_delivered(tx, row.case_id, actor)
     smaller = fit(store, actor, context(), hooks["project"], len(json.dumps(context())) - 3000)
-    assert "original " not in str(smaller)
-    assert "visible_ranges" not in model_input(smaller)["projection"]["observation_summary"][0]
-    assert smaller["projection"]["history_index"][0]["actions"][0]["result"]["restore"][
-        "byte_range"
-    ] == [0, 4500]
-    assert smaller == context()
+    view = smaller["projection"]
+    [body] = view["resident_material"]
+    result = view["history_index"][0]["actions"][0]["result"]
+    a, b = result["byte_range"]
+    assert a == 0 and 0 < b < 4500 and body["text"] == ("original " * 500)[:b]
+    assert body["material_ref"] == result["material_ref"] == f"window:O1:0:{b}"
+    assert model_input(smaller)["projection"]["observation_summary"][0]["visible_ranges"] == [[a, b]]
+    assert result["partial_for"] == "window:O1:0:4500"
+    assert result["continuation"] == {"observation": "O1", "byte_range": [b, 4500]}
+    assert "original " * 500 in str(context())
 
 
 async def test_rejection_stops_at_first_gain_below_target(tmp_path):
@@ -393,7 +404,7 @@ async def test_historical_body_recall_and_eviction_do_not_grant_current_evidence
     assert "old config" in str(view)
     small = fit(store, actor, view, hooks["project"], len(json.dumps(view)) - 3000)
     assert "old config" not in str(small)
-    assert small == context()
+    assert "old config" in str(context()) and "E1" not in context()["projection"]["material_refs"]
     await call("inspect_evidence", ref="E1")
     restored = context()
     assert "old config" in str(restored)

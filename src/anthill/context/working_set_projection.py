@@ -1,12 +1,15 @@
 """One candidate's authorized raw slices, shared by history and evidence projection."""
 
 from dataclasses import dataclass
+from hashlib import sha256
 from json import loads
 from typing import TYPE_CHECKING
 
+from pydantic_core import to_json
+
 from anthill.context.capacity import Measurement
 from anthill.context.material_ranges import Ranges, Source, Span
-from anthill.contracts.errors import ContractViolation, DomainError
+from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.anchors import window_ref
 from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES
 from anthill.evidence.sources import evidence_source
@@ -33,6 +36,14 @@ class RequestRevision(dict):
         self.request = request
         self.reductions = reductions
 
+    def seal(self, view):
+        # Bind the complete validated candidate, including locators and the manifest.
+        # This digest is private to the request, never serialized or reused across turns.
+        self.validated = sha256(to_json(view)).digest()
+
+    def matches(self, view):
+        return self.validated == sha256(to_json(view)).digest()
+
 
 def freeze(tx, case, actor, events, roles, authorize, *, expected=None):
     from anthill.context.working_set import K, select
@@ -44,7 +55,7 @@ def freeze(tx, case, actor, events, roles, authorize, *, expected=None):
         batch = tuple(e["sequence"] for e in events)
         if expected is not None:
             if (facts, access, batch) != (expected.facts, expected.access, expected.batch):
-                raise ContractViolation("MODEL_INPUT_VIEW_CHANGED")
+                raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
             return expected
         return RequestSelection(facts, access, select(facts, K, access), batch)
     except Indeterminate as error:
@@ -57,6 +68,8 @@ class Reduction:
     removed: Ranges
     before: Measurement
     provider_limit: bool = False
+    # Steps 1–4 may bring the original soft pressure below 70% but not to 55%.
+    trigger: Measurement | None = None
 
 
 def deferrable(choice, access):
@@ -79,7 +92,9 @@ def checked_omissions(choice, access, reductions):
     removed = Ranges()
     for cut in reductions:
         hard = cut.before.blocked or cut.provider_limit
-        if cut.step == 5 and (hard or cut.before.reached(70)):
+        soft = ((cut.trigger or cut.before).reached(70)
+                and cut.before.tokens * 100 > cut.before.work * 55)
+        if cut.step == 5 and (hard or soft):
             eligible = unprotected
         elif cut.step == 6 and hard and not (unprotected - removed):
             eligible = conditional

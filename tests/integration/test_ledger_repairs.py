@@ -22,7 +22,6 @@ from anthill.entrypoints.application import VerificationCaseApplication
 from anthill.evidence import anchors
 from anthill.host import executor, features, loop, runtime
 from anthill.host.budget import BudgetResource as Budget
-from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.topology import feature_enrichment
 from tests.archive_fixture import archive_case
@@ -621,20 +620,20 @@ async def test_staged_feature_blocks_only_affected_scope(tmp_path, monkeypatch, 
             return [FINISH]
         return [WAIT]
 
-    # Withhold the GDA's SDK acknowledgment of O2, preserving the peer's receipt.
-    if mode in {"peer_only", "legacy", "non_config"}:
-        invoke = OpenAIStructuredModel.invoke
+    # Withhold O2 before dispatch. Dropping receipts after a successful SDK
+    # submission would leave an inconsistent input journal on the next turn.
+    withhold = mode in {"peer_only", "legacy", "non_config"}
 
-        async def withhold(*args):
-            *reply, materials = await invoke(*args)
-            if any(pin.startswith("window:O2:") for pin in materials):
-                return *reply, ()
-            return *reply, materials
+    def count(messages, tools):
+        view = json.loads(messages[-1]["content"])["projection"]
+        return 8192 if withhold and any(
+            pin.startswith("window:O2:") for pin in view["material_refs"]
+        ) else 100
 
-        monkeypatch.setattr(OpenAIStructuredModel, "invoke", withhold)
     result, _, reads = await run_captures(
         store, monkeypatch, workflow(attempt, initial=[update(checked(), checked(feature="OSPF"))]),
         captures, root=SCOPING, question="A cannot reach B via C.",
+        provider_options={"provider_input_token_count": count},
     )
     [finish] = actions(store, "finish_diagnosis")
     if mode in {"outside", "unrelated", "non_config"}:

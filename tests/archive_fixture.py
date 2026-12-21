@@ -2,6 +2,7 @@
 
 import json
 from datetime import UTC, datetime
+from hashlib import sha256
 from time import time
 from uuid import uuid4
 
@@ -64,12 +65,25 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None,
             args.setdefault("observations", ["O1"])
         with store.transaction() as tx:
             tx.claim_turn(case_id, actor, turn)
+            # A tool-only fixture round has no model-visible bytes unless the caller
+            # submitted a projection. Pair exactly that input with the recorded reply.
+            basis = presented["projection"]["source_revision"] if presented else {
+                "presentation": {"resident": [], "ws_protected_before": []}
+            }
+            tx.record(case_id, kind="invoked", turn=turn, actor=actor, selected=[], visible=[],
+                      basis=basis)
+            wire = json.dumps(presented, sort_keys=True).encode()
+            attempt = dict(actor=actor, turn=turn, attempt=1, wire_sha256=sha256(wire).hexdigest())
+            tx.record(case_id, kind="provider_request",
+                      payload=dict(attempt, presentation=basis["presentation"]))
+            feedback = presented["projection"]["feedback"] if presented else []
+            tx.record(case_id, kind="provider_response", payload=dict(
+                attempt, acknowledged_feedback=[[f["turn"], f["ordinal"]] for f in feedback],
+            ))
             if presented is not None:
                 assert confirm_delivery(tx, case_id, actor, turn, presented, (), presented["projection"]["material_refs"])
-            tx.record(case_id, kind="invoked", turn=turn, actor=actor, selected=[], visible=[],
-                      basis=presented["projection"]["source_revision"] if presented else {})
             record_reply(tx, case_id, actor, turn, {"role": "assistant", "tool_calls": [{
-                "type": "function", "id": turn, "function": {"name": name, "arguments": json.dumps(args)},
+                "type": "function", "id": f"call_{turn}", "function": {"name": name, "arguments": json.dumps(args)},
             }]})
             event = dispatch(tx, case_id, turn, 0, roles=roles, authorize=hooks["authorize"],
                              resolve=hooks["resolve"], tools=hooks["tools"])
@@ -93,3 +107,25 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None,
             return load_context(tx, case_id, actor, roles, hooks["authorize"], hooks["resolve"], hooks["project"])
 
     return record, call, context, actor, hooks
+
+
+def capacity_candidate(tx, case, actor, project, view, omitted, *, events=(), state=None):
+    """Exercise a specific capacity cut against the projection's real frozen choice."""
+    from anthill.context.capacity import Measurement
+    from anthill.context.checkpoint import checkpoint
+    from anthill.context.material_ranges import Ranges, Span
+    from anthill.context.working_set import capacity_ranges
+    from anthill.context.working_set_projection import Reduction, deferrable
+
+    request = view["source_revision"].request
+    choice, access = request.choice, request.access
+    sources = {s.source.observation_id: s.source for s in choice.selected_ranges.spans}
+    missing = Ranges(Span(sources[oid], a, b) for oid, a, b in omitted)
+    assert choice.selected_ranges.covers(missing)
+    steps = (*capacity_ranges(choice, access), deferrable(choice, access))
+    before = Measurement(1200, len(json.dumps(view)), 1000, 1000, 100000, "test")
+    cuts = tuple(Reduction(i, eligible & missing, before)
+                 for i, eligible in enumerate(steps, 5) if eligible & missing)
+    boundary = state or checkpoint(tx, case, actor)
+    return project(tx, case, actor, tx.history(case, actor), events=events,
+                   state={**boundary, "_request": request, "_reductions": cuts})

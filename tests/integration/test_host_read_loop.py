@@ -121,7 +121,12 @@ async def test_evicted_range_can_be_restored_despite_guard(tmp_path, monkeypatch
         i = len(wires) - 1
         if i == 0:
             return [read("ip addr"), read("ip addr", "OTHER")]
+        if reviews == 5 and i == 4:
+            # Keep O2 resident until its no-op review, independently of O1 pressure.
+            return [review, window(1, 1, "O2")]
         if i == restore - 1:
+            rows = ctx["projection"]["observation_summary"]
+            assert next(r for r in rows if r["observation_id"] == "O2")["visible_ranges"] == [[0, 6]]
             return [window(1, 1, "O2")]
         if i == restore:
             assert "command-marker" not in json.dumps(wires[-1])

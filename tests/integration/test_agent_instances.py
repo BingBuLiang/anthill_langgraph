@@ -76,15 +76,17 @@ async def test_workspace_history_receipts_and_checkpoint_survive_reopen(tmp_path
         return Measurement(tokens, len(str(view)), 1100, 1000, 99999, "test")
 
     with store.transaction() as tx:
-        prepare(tx, case, owner, initial, hooks["project"], limit)
+        reduced = prepare(tx, case, owner, initial, hooks["project"], limit)
+        assert "E1" not in reduced["projection"]["material_refs"]
+        assert reduced["projection"]["source_revision"]["presentation"]["outstanding"]
         seq = tx.record(case, kind="retry", actor=owner, reason_code="OUTPUT_TRUNCATED")
         tx.enqueue(case, owner, seq)
     with SQLiteDomainStore(store.path).transaction(write=False) as tx:
-        assert checkpoint(tx, case, owner)["exits"] == ["E1"]
+        assert "exits" not in checkpoint(tx, case, owner)
         assert "E1" in material_delivered(tx, case, owner)
         assert tx.pending(case, owner) and tx.history(case, owner)
         other = sibling.agent_id
-        assert not checkpoint(tx, case, other)["exits"]
+        assert "exits" not in checkpoint(tx, case, other)
         assert not material_delivered(tx, case, other)
         assert not sibling.workspace.pending(tx) and not sibling.workspace.history(tx)
         view = load_context(

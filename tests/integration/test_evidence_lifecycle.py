@@ -80,7 +80,7 @@ async def test_batch_selection_keeps_prior_windows(tmp_path, monkeypatch):
             return [select(oid="O2"), restore()]
         if n == 5:
             assert other in shown and "private-middle" in shown
-            assert shown.count("keep-first") == 2
+            assert shown.count("keep-first") == 1
             empty, reread = view["feedback"]
             assert empty["outcome"] == "EXECUTED"
             assert empty["result"]["status"] == "UNCHANGED"
@@ -90,7 +90,7 @@ async def test_batch_selection_keeps_prior_windows(tmp_path, monkeypatch):
             return [select([3, 3]), ("record_claims", {"claims": [
                 {"statement": "First sample.", "sources": ["E1"]}]})]
         if n == 6:
-            assert "放弃" in shown and shown.count("private-middle") == 2
+            assert "放弃" in shown and shown.count("private-middle") == 1
             assert view["feedback"][1]["outcome"] == "EXECUTED"
             assert set(view["material_refs"]) >= {"E1", "E2", "E3"}
             return [select([1, 2], [2, 3], [2, 2]), select([], oid="O2")]
@@ -150,8 +150,11 @@ async def test_three_writers_one_pool_and_reverse_report(tmp_path, monkeypatch):
                 assert "E3" in view["material_refs"]
                 return [select(), ("inspect_evidence", {"ref": "E3"})]
             if n == 6:
-                assert "untouched-item" in sent and sent.count("verifier-item") == 3
-                assert not view.get("evidence_bodies") and "E3" in view["material_refs"]
+                assert "untouched-item" in sent and sent.count("verifier-item") == 1
+                assert "E3" in view["material_refs"]
+                pieces = view["evidence_bodies"]
+                assert [b["text"] for b in pieces] == ["scope-item\ngeneral-item\n", "untouched-item"]
+                assert all(b["observation_id"] == "O1" for b in pieces)
                 assert feedback[0]["result"]["evidence_refs"] == []
                 assert feedback[1]["result"]["text"] == "verifier-item\n"
             return [WAIT]

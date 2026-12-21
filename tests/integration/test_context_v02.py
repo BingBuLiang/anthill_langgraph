@@ -196,7 +196,7 @@ async def test_oversize_evidence_stays_index_only_until_explicitly_restored(tmp_
     limit = cost(initial).size - 800
     with store.transaction() as tx:
         prepared = prepare(tx, case, actor, initial, hooks["project"], cost)
-    assert context() == prepared
+    assert context()["projection"]["material_refs"] == ["E1"]
     from anthill.context.projection import model_input
 
     view = model_input(prepared)["projection"]
@@ -210,7 +210,7 @@ async def test_oversize_evidence_stays_index_only_until_explicitly_restored(tmp_
     assert result["result"]["text"].encode() == data
     with store.transaction(write=False) as tx:
         assert not material_delivered(tx, case, actor)
-        assert not checkpoint(tx, case, actor)["segments"]
+        assert "segments" not in checkpoint(tx, case, actor)
     complete = context()
     assert "E1" in complete["projection"]["material_refs"]
     await call("query_topology", presented=complete)
@@ -236,7 +236,7 @@ async def test_multiple_oversize_spans_preserve_each_restore_target(tmp_path):
     initial = context()
     with store.transaction() as tx:
         reduced = prepare(tx, case, actor, initial, hooks["project"], cost)
-    assert reduced == context()
+    assert set(context()["projection"]["material_refs"]) == {"E1", "E2"}
     view = reduced["projection"]
     assert not view["material_refs"] and not view.get("evidence_bodies")
     assert [(r["inspect_evidence"]["ref"], r["byte_range"]) for r in view["undelivered"]] == [
@@ -279,11 +279,11 @@ async def test_no_gain_cache_and_durable_eviction(tmp_path):
     [entry] = model_input(compact)["projection"]["evidence_index"]
     assert entry["consumption"] == "PREVIOUSLY_DELIVERED" and entry["referenceable"]
     assert "original-value" not in str(compact)
-    assert context() == compact
+    assert "original-value" in str(context())
     await call("query_topology", presented=compact)
     assert "original-value" not in str(context())
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-        assert checkpoint(tx, case, actor)["exits"] == ["E1"]
+        assert "exits" not in checkpoint(tx, case, actor)
         assert "E1" in material_delivered(tx, case, actor)
     await call("inspect_evidence", ref="E1", presented=context())
     assert "original-value" in str(context())
@@ -394,13 +394,17 @@ async def test_fold_keeps_selected_span_and_explicit_reread_keeps_old_prefix(tmp
     with store.transaction() as tx:
         short = prepare(tx, case, actor, initial, hooks["project"], cost)
     prefix = json.loads(short["projection"]["native_history"][1]["content"])["result"]
-    assert prefix["text"].encode() == data[:2000]
+    end = prefix["end_byte"]
+    assert 9 < end < 4000 and prefix["text"].encode() == data[:end]
+    assert prefix["remaining_ranges"] == [[end, 4000]]
     await call(byte_range=[0, 4000], presented=short)
     await call("record_evidence", observation_id="O1", line_ranges=[[1, 1]], presented=context())
     initial = context()
     first, second, _ = [json.loads(m["content"])["result"]
                         for m in initial["projection"]["native_history"] if m["role"] == "tool"]
-    assert first["text"] == prefix["text"] and second["text"].encode() == data
+    assert first["text"].encode() == data
+    assert second["restore"] == {"observation": "O1", "byte_range": [0, 4000]}
+    assert "text" not in second
 
     def pressure(view):
         tokens = 550 if view["projection"].get("history_index") else 850
@@ -411,7 +415,7 @@ async def test_fold_keeps_selected_span_and_explicit_reread_keeps_old_prefix(tmp
     assert folded == context()
     view = folded["projection"]
     assert view["history_index"][0]["turn"] == read["turn"]
-    assert view["resident_material"][0]["text"] == prefix["text"]
+    assert view["resident_material"][0]["text"].encode() == data
     assert not view.get("evidence_bodies") and "E1" in view["material_refs"]
     [span] = view["evidence_index"]
     assert span["version_ref"] == "E1" and span["byte_range"] == [0, 9]

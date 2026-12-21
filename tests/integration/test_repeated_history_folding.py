@@ -56,12 +56,18 @@ async def test_native_history_and_p0_receipts(tmp_path, monkeypatch, percent):
     with SQLiteDomainStore(store.path).transaction(write=False) as tx:
         state = checkpoint(tx, CASE, tx.execution(CASE)[0])
     assert state["version"] == 2 and not state["folded"]
-    assert not state["light"] and not state["exits"]
+    assert not state["light"] and "exits" not in state
     assert len(wires) == 9
     manifest = events(log, "provider_request")[6]["payload"]["presentation"]
     assert manifest["native"] == turns[:6] and not manifest["folded"]
     rows = [json.loads(m["content"])["result"] for m in wires[6]["messages"] if m["role"] == "tool"]
-    assert [r["text"] for r in rows] == [CAPTURE["EXAMPLE"]["ip addr"], *(["command\n", "command\nversion\n"] * 5)]
+    assert len(rows) == 11
+    assert rows[0]["restore"] == {"observation": "O1", "byte_range": [0, 34]}
+    for i, row in enumerate(rows[1:9]):
+        assert row["restore"] == {"observation": "O1", "byte_range": [0, 16 if i % 2 else 8]}
+    assert rows[-2]["text"] == "command\n"
+    assert rows[-1]["text_segments"] == [{"byte_range": [8, 16], "text": "version\n"}]
+    assert rows[-1]["covered_by"] == ["window:O1:0:8"]
     assert sum(e.get("reason_code") == BLOCK for e in events(log, "action")) == 6
     assert events(log, "stopped")[0]["reason_code"] == "EXECUTION_LOOP_STALLED"
 

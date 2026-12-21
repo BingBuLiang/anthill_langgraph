@@ -17,6 +17,7 @@ from test_runtime_evaluation import (
 
 from anthill.context.capacity import Measurement
 from anthill.context.checkpoint import checkpoint
+from anthill.context.working_set_facts import read_attempts
 from anthill.contracts.errors import ContractViolation
 from anthill.host import loop, runtime
 from anthill.host.budget import BudgetResource
@@ -79,10 +80,15 @@ async def test_two_tasks_four_verifiers_share_facts_only(tmp_path, monkeypatch):
         with reopened.transaction(write=False) as tx:
             assert len(tx.relations(case)) == 4
             first = tx.message(case, "Q1")["receiver"]
-            assert checkpoint(tx, case, first)["exits"] == ["E1"]
-            assert all(
-                not checkpoint(tx, case, worker)["exits"] for worker in claims if worker != first
-            )
+            # Only the second submission of this verifier is constrained.
+            requests = read_attempts(tx, case, first)
+            [short] = requests[1].actual.spans
+            assert (short.source.observation_id, short.start, short.end) == ("O1", 0, 18)
+            for worker in claims:
+                if worker != first:
+                    [full] = read_attempts(tx, case, worker)[1].actual.spans
+                    assert (full.source, full.start, full.end) == (short.source, 0, 19)
+            assert all("exits" not in checkpoint(tx, case, worker) for worker in claims)
         kwargs["recover"] = True
         return await run(reopened, case, **kwargs)
 

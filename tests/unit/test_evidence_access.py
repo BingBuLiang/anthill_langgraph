@@ -8,7 +8,7 @@ import pytest
 from anthill.host.history import material_delivered
 from anthill.host.budget import BudgetResource as Budget
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from tests.archive_fixture import archive_case
+from tests.archive_fixture import archive_case, capacity_candidate
 
 CASE = "case:access"
 
@@ -44,7 +44,11 @@ async def test_unconfirmed_retry_overlap_and_exact_coverage(tmp_path):
         expected.append((list(bounds), result["text"]))
         rows = [loads(msg["content"])["result"] for msg in prepared["native_history"]
                 if msg["role"] == "tool"]
-        assert [(r["byte_range"], r["text"]) for r in rows] == expected
+        assert [r.get("restore", r)["byte_range"] for r in rows] == [b for b, _ in expected]
+        assert rows[-1]["text"] == result["text"] and rows[-1]["material_ref"] == pin
+        resident = prepared["source_revision"]["presentation"]["resident"]
+        indices = [i for oid, stream, a, b, _ in resident for i in range(a, b)]
+        assert sorted(indices) == sorted({i for (a, b), _ in expected for i in range(a, b)})
     assert (await call(byte_range=(11, 13)))["reason_code"] == "BUDGET_EXHAUSTED"
     with store.transaction(write=False) as tx:
         assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 4 * 16
@@ -118,14 +122,11 @@ async def test_exact_native_restore_replays_trace_with_explicit_reread(tmp_path)
     latest = loads(visible["projection"]["native_history"][-1]["content"])
     assert latest["result"]["text"] == first["text"]
     await call("query_topology", presented=visible)
-    from anthill.context.checkpoint import checkpoint
-
+    visible = context()
     with store.transaction(write=False) as tx:
-        state = checkpoint(tx, CASE, actor)
-        state["exits"] = [first["material_ref"]]
-        visible = context()
-        visible["projection"] = hooks["project"](
-            tx, CASE, actor, tx.history(CASE, actor), events=[], state=state,
+        visible["projection"] = capacity_candidate(
+            tx, CASE, actor, hooks["project"], visible["projection"],
+            [(first["observation_id"], first["start_byte"], first["end_byte"])],
         )
     past = loads(visible["projection"]["native_history"][1]["content"])["result"]
     assert "text" not in past and past["restore"] == {
@@ -389,8 +390,14 @@ async def test_search_returns_exact_distinct_lines_and_meters_only_new_bytes(tmp
         assert not material_delivered(tx, CASE, actor) and not tx.spans(CASE)
     again = await call("search_observations", query="HRP", presented=view)
     assert again["outcome"] == "EXECUTED"
-    repeated = loads(context()["projection"]["native_history"][-1]["content"])["result"]
-    assert repeated["matches"] == result["matches"]
+    searches = [loads(m["content"])["result"] for m in context()["projection"]["native_history"]
+                if m["role"] == "tool"]
+    original, repeated = searches
+    assert original["matches"] == result["matches"]
+    assert [(hit["line"], hit["read"]) for hit in repeated["matches"]] == [
+        (hit["line"], hit["read"]) for hit in original["matches"]
+    ]
+    assert all("text" not in hit for hit in repeated["matches"])
     with store.transaction(write=False) as tx:
         assert material_delivered(tx, CASE, actor) == {
             f"window:O1:0:{first}", f"window:O1:{last}:{len(data)}",
@@ -511,7 +518,7 @@ async def test_trimmed_first_page_never_satisfies_invalid_explicit_range(tmp_pat
     first = (await call(presented=context()))["result"]
     assert first["byte_range"] == [0, 32767] and not first["_redelivered"]
     assert first["continuation"]["byte_range"] == [32767, len(data)]
-    invalid = (await call(byte_range=[0, 32768]))["result"]
+    invalid = (await call(presented=context(), byte_range=[0, 32768]))["result"]
     assert invalid["reason_code"] == "ARCHIVE_INVALID_UTF8_RANGE"
     again = (await call(presented=context()))["result"]
     assert again["reused"] and again["_redelivered"] and again["text"] == first["text"]

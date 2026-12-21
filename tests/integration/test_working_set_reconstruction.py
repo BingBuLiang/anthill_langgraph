@@ -176,13 +176,29 @@ async def test_waiting_owner_and_ten_verifier_turns(tmp_path, monkeypatch):
         assert [e.kind for e in events] == ["create", "delegate"]
 
 
-async def test_unpaired_invocation_is_not_a_first_round(tmp_path):
+async def test_unpaired_invocation_is_not_a_first_round(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "unpaired.db")
     record, call, _, actor, _ = archive_case(store)
     case = record().case_id
     await call(byte_range=[0, 4])
     with store.transaction(write=False) as tx, pytest.raises(Indeterminate, match="Unpaired"):
+        journal = [row for row in tx.diagnosis_events(case) if row["kind"] != "provider_response"]
+        monkeypatch.setattr(type(tx), "diagnosis_events", lambda self, cid: journal)
         read_attempts(tx, case, actor)
+
+
+async def test_successful_wire_requires_its_material_receipt(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "unconfirmed.db")
+    record, call, context, actor, _ = archive_case(store)
+    case = record().case_id
+    await call(byte_range=[0, 4])
+    await call("query_topology", presented=context())
+    with store.transaction(write=False) as tx:
+        assert read_attempts(tx, case, actor)[-1].actual
+        journal = [row for row in tx.diagnosis_events(case) if row["kind"] != "material_delivered"]
+        monkeypatch.setattr(type(tx), "diagnosis_events", lambda self, cid: journal)
+        with pytest.raises(Indeterminate, match="Unconfirmed resident coverage"):
+            read_attempts(tx, case, actor)
 
 
 async def test_formal_assignment_and_disclosed_report(tmp_path, monkeypatch):

@@ -136,7 +136,7 @@ async def test_stalled_cli_restores_shortened_or_evicted_window(tmp_path, monkey
     if explicit:
         data = data.ljust(8191, "x")
     tail = "界tail\n" if explicit else ""
-    # Trim the last full read, or evict the window after a no-body cache receipt.
+    # Trim only the blocking suffix, including after a locator-only cache receipt.
     cut = 5 if partial else 6
 
     def count(messages, tools):
@@ -148,7 +148,9 @@ async def test_stalled_cli_restores_shortened_or_evicted_window(tmp_path, monkey
         n = len(submitted)
         if n == cut:
             wire = json.dumps(submitted[-1])
-            assert "tail-marker" not in wire and ("head-marker" in wire) == partial
+            assert "tail-marker" not in wire and "head-marker" in wire
+            [row] = ctx["projection"]["observation_summary"]
+            assert row["visible_ranges"] == [[0, data.index("tail-marker") + len("tail-marker") - 1]]
             assert ctx["stall_feedback"]["reason_code"] == "REPEATED_NO_PROGRESS"
             if explicit:
                 result = ctx["projection"]["feedback"][0]["result"]
@@ -286,8 +288,8 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
 
     def count(messages, tools):
         # Force pressure only on the request containing both observations.
-        raw = json.dumps(messages)
-        return 8192 if "sample-EXAMPLE" in raw and "sample-OTHER" in raw else 100
+        rows = json.loads(messages[-1]["content"])["projection"]["observation_summary"]
+        return 8192 if sum("visible_ranges" in row for row in rows) == 2 else 100
 
     def respond(ctx):
         n = len(wires)
@@ -301,7 +303,7 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
         if n == 3:
             result = view["feedback"][0]["result"]
             assert result["output_complete"] and result["text"] == "sample-EXAMPLE\n"
-            assert wire.count("sample-EXAMPLE") == 2
+            assert wire.count("sample-EXAMPLE") == 1
             return [read("ip addr", "OTHER")]
         if n == 4:
             assert "sample-EXAMPLE" not in wire and wire.count("sample-OTHER") == 1
@@ -322,21 +324,24 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
         if n == 6:
             return [("record_evidence", {"observation_id": "O2", "line_ranges": [[1, 1]]})]
         if n == 7:
-            assert view["material_refs"] == ["E2"]
-            [body] = view["evidence_bodies"]
-            assert body["material_ref"] == "E2" and body["text"] == "sample-OTHER\n"
-            assert body["byte_range"] == [0, 13] and "partial_for" not in body
+            # Registering a span for an evicted, previously seen window does not reload it.
+            assert "E1" in view["material_refs"] and "E2" not in view["material_refs"]
+            assert "sample-OTHER" not in wire and wire.count("sample-EXAMPLE") == 1
             assert {r["version_ref"]: r["consumption"] for r in view["evidence_index"]} == {
-                "E1": "PREVIOUSLY_DELIVERED", "E2": "RESIDENT",
+                "E1": "RESIDENT", "E2": "INDEX_ONLY",
             }
-        if n in (7, 8):
+            return [("inspect_evidence", {"ref": "E2"})]
+        if n == 8:
+            assert view["feedback"][0]["result"]["text"] == "sample-OTHER\n"
+            assert "E2" in view["material_refs"] and "E1" not in view["material_refs"]
+        if n in (8, 9):
             return [("save_diagnosis", {
-                "kind": "PARTIAL", "summary": f"Observed sample {n - 6}.",
-                "sources": [f"E{n - 6}"], "unresolved": ["Cause remains unknown."],
+                "kind": "PARTIAL", "summary": f"Observed sample {n - 7}.",
+                "sources": [f"E{n - 7}"], "unresolved": ["Cause remains unknown."],
             })]
-        if n == 9:
+        if n == 10:
             return [query()]
-        assert n == 10
+        assert n == 11
         ids = [r["result_ref"] for r in view["submitted_results"]]
         assert ids == ["R1", "R2"] and "diagnostic_coverage" not in view
         return [("finish_diagnosis", {"results": ids, "note": "Two partial findings."})]
@@ -588,10 +593,24 @@ async def test_native_windows_and_evidence_stay_independent(tmp_path, monkeypatc
                        {"EXAMPLE": {"ip addr": raw, "ip route": raw}}, submitted=wires,
                        provider_options={"provider_input_token_count": count})
     assert wires[4]["messages"] in measured
-    expected = [("O1", raw), ("O2", raw), ("O1", "one\ntwo\n"), ("O1", "two\nthree\n")]
+    expected = [("O1", 0, len(raw)), ("O2", 0, len(raw)), ("O1", 0, 8), ("O1", 4, 14)]
     for wire, length in zip(wires[1:5], [2, 3, 4, 4], strict=True):
         rows = [json.loads(m["content"])["result"] for m in wire["messages"] if m["role"] == "tool"]
-        assert [(r["observation_id"], r["text"]) for r in rows[:length]] == expected[:length]
+        projection = json.loads(wire["messages"][-1]["content"])["projection"]
+        for row, (oid, start, end) in zip(rows[:length], expected[:length], strict=True):
+            if "restore" in row:
+                assert row["restore"] == {"observation": oid, "byte_range": [start, end]}
+            else:
+                assert row["observation_id"] == oid and row["text"] == raw[start:end]
+        assert [m["tool_call_id"] for m in wire["messages"] if m["role"] == "tool"] == [
+            c["id"] for m in wire["messages"] for c in m.get("tool_calls", ())
+        ]
+        assert [r["visible_ranges"] for r in projection["observation_summary"]] == [
+            [[0, len(raw)]], [[0, len(raw)]],
+        ]
+        for word in raw.splitlines():
+            assert sum(row.get("text", "").splitlines().count(word)
+                       for row in rows + projection.get("evidence_bodies", [])) == 2
         calls = next(m["tool_calls"] for m in wire["messages"] if m["role"] == "assistant")
         assert [json.loads(c["function"]["arguments"])["command"] for c in calls] == ["ip addr", "ip route"]
     view = json.loads(wires[4]["messages"][-1]["content"])["projection"]

@@ -36,20 +36,31 @@ def bodies(wire):
     return rows
 
 
-def complete_captures(wire):
+def complete_captures(wire, expected=None):
     """Check every acquisition against the wire's complete original capture."""
     complete = {}
-    for row in bodies(wire):
+    parts = {}
+    projection = json.loads(wire["messages"][-1]["content"])["projection"]
+    for row in bodies(wire) + projection.get("evidence_bodies", []):
         if not row["material_ref"].startswith("window:"):
             continue
         oid = row["observation_id"]
         data = row["text"].encode()
         start, end = row["start_byte"], row["end_byte"]
         assert len(data) == end - start
-        if oid not in complete:
-            assert (start, end) == (0, row["captured_bytes"])
-            complete[oid] = row["text"]
-        assert data == complete[oid].encode()[start:end]
+        parts.setdefault(oid, []).append((start, end, data))
+    for oid, spans in parts.items():
+        data = b""
+        stop = 0
+        for start, end, chunk in sorted(spans):
+            assert stop <= start < end
+            if expected and oid in expected:
+                assert chunk == expected[oid].encode()[start:end]
+            else:
+                assert stop == start
+            data += chunk
+            stop = end
+        complete[oid] = data.decode()
     return complete
 
 
@@ -104,16 +115,29 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(
         n = turns[role]
         wire = wires[-1]
         menu = {tool["function"]["name"] for tool in wire["tools"]}
-        current = complete_captures(wire)
+        current = complete_captures(wire, expected)
         for msg in wire["messages"]:
             if msg["role"] == "tool":
                 action = json.loads(msg["content"])
                 if action.get("name") in {"read_cli", "read_observation"} and action["outcome"] == "EXECUTED":
-                    assert "text" in action["result"]
+                    row = action["result"]
+                    if "text" not in row:
+                        locator = row["restore"]
+                        assert locator["observation"].startswith("O")
+                        a, b = locator["byte_range"]
+                        assert 0 <= a < b
         if role == SCOPING:
             if n <= 4:
                 return actions(n)
-            assert expected.items() <= current.items()
+            if n < 10:
+                assert expected.items() <= current.items()
+            elif n < 13:
+                assert {oid: current.get(oid) for oid in expected} == {
+                    **expected, "O2": expected["O2"].encode()[:4398].decode(),
+                }
+            else:
+                assert expected.keys().isdisjoint(current)
+                assert {"O5", "O6"} <= current.keys()
             if n <= 7:
                 return actions(n)
             if n in (8, 9):
@@ -146,10 +170,22 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(
                 "Mock physical interface example0 up\n"
             )
             return actions(12)
-        if n <= 12:
+        if n < 10:
             assert expected.items() <= current.items()
+        elif n > 12:
+            ranges = {item["observation_id"]: item.get("visible_ranges", [])
+                      for item in ctx["projection"]["observation_summary"]}
+            assert {oid: ranges[oid] for oid in expected} == {
+                "O1": [[0, 2634]], "O2": [[43 if n == 13 else 0, 2588]],
+                "O3": [[0, 1754]], "O4": [],
+            }
+            assert current == {
+                oid: b"".join(data.encode()[a:b] for a, b in ranges[oid]).decode()
+                for oid, data in expected.items() if ranges[oid]
+            }
         else:
-            assert current == expected  # Selecting O1 and O2 leaves all four windows visible.
+            assert current == {"O1": expected["O1"].encode()[:2634].decode(),
+                               "O2": expected["O2"], "O3": expected["O3"]}
         if not correct:
             assert n <= 12
             if n >= 8:
@@ -158,14 +194,14 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(
                 assert notice["repeated_rounds"] == n - 5
                 assert notice.get("remaining_corrections") == (13 - n if n >= 10 else None)
             return actions(next(reviews))
-        # The archived reviews now exhaust the shared limit. Use the last correction
+        # T14 restores the missing O2 prefix, starting a fresh interval. Use the last correction
         # for each planned write, keeping all original reads in their original order.
-        if n in (12, 20):
+        if n in (12, 21):
             assert ctx["stall_feedback"]["remaining_corrections"] == 1
         if n == 12:
             return [("record_evidence", {"observation_id": oid, "line_ranges": [[1, 1]]})
                     for oid in ("O1", "O2")]
-        if n == 20:
+        if n == 21:
             return [("record_hypotheses", {"hypotheses": [{
                 "sources": ["E2", "E3"],
                 "mechanism": "A local condition could interrupt forwarding.",
@@ -202,7 +238,8 @@ async def test_implicit_restore_after_pressure_uses_current_wire(tmp_path, monke
     def count(messages, tools):
         # Only the third request is under pressure. The unsent projection
         # must not generate a receipt, a second model charge or a new read.
-        return 8192 if len(wires) == 2 and "first record" in str(messages) else 100
+        view = json.loads(messages[-1]["content"])["projection"]
+        return 8192 if len(wires) == 2 and view["material_refs"] else 100
 
     def respond(ctx):
         n = len(wires)
@@ -286,8 +323,8 @@ async def test_over_limit_initial_request_never_reaches_transport(tmp_path, monk
         assert blocked["request_bytes"] > blocked["byte_limit"] == limit
 
 
-@pytest.mark.parametrize("width, end", [(6, 7800), (2, 3900)])
-async def test_sdk_body_limit_folds_only_before_transport(tmp_path, monkeypatch, width, end):
+@pytest.mark.parametrize("width", [6, 2])
+async def test_sdk_body_limit_folds_only_before_transport(tmp_path, monkeypatch, width):
     store = SQLiteDomainStore(tmp_path / "bytes.db")
     wires = []
     limit = instruction_bytes() + 43_000
@@ -299,12 +336,30 @@ async def test_sdk_body_limit_folds_only_before_transport(tmp_path, monkeypatch,
         n = len(wires)
         if n == 1:
             return [read("ip addr")]
-        if n == 2:
-            assert [r["material_ref"] for r in bodies(wires[-1])] == [f"window:O1:0:{end}"]
-            return [read("ip route")]
-        if n == 3:
-            assert [r["material_ref"] for r in bodies(wires[-1])] == [f"window:O2:0:{end}"]
-            assert ctx["projection"]["material_refs"] == [f"window:O2:0:{end}"]
+        if n in (2, 3):
+            projection = ctx["projection"]
+            rows = bodies(wires[-1]) + projection.get("evidence_bodies", [])
+            assert {r["material_ref"] for r in rows} == set(projection["material_refs"])
+            for row in rows:
+                a, b = row["start_byte"], row["end_byte"]
+                cmd = {"O1": "ip addr", "O2": "ip route"}[row["observation_id"]]
+                assert 0 <= a < b <= 7800 and row["text"] == captures["EXAMPLE"][cmd][a:b]
+            if n == 2:
+                [first] = rows
+                assert first["start_byte"] == 0 and first["observation_id"] == "O1"
+                assert (first["end_byte"] == 7800) == (width == 6)
+                if width == 2:
+                    assert first["remaining_ranges"] == [[first["end_byte"], 7800]]
+                return [read("ip route")]
+            [second] = [r for r in rows if r["observation_id"] == "O2"]
+            assert second["start_byte"] == 0
+            if width == 6:
+                [prior] = [r for r in rows if r["observation_id"] == "O1"]
+                assert prior["start_byte"] == 0 < prior["end_byte"] < 7800
+                assert second["end_byte"] == 7800
+            else:
+                assert rows == [second] and 0 < second["end_byte"] < 7800
+                assert second["remaining_ranges"] == [[second["end_byte"], 7800]]
         return [WAIT]
 
     result, _, _ = await run_captures(

@@ -21,11 +21,6 @@ from anthill.host import loop, runtime
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
-@pytest.fixture(autouse=True)
-def enable_m2(monkeypatch):
-    monkeypatch.setattr("anthill.context.projection.WORKING_SET_ENABLED", True)
-
-
 def observe(monkeypatch, probe):
     """Observe the same admitted message batch, transaction and real Host permissions."""
     original = loop.load_context
@@ -332,7 +327,6 @@ async def resume_clone(path):
 
     submitted = []
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr("anthill.context.projection.WORKING_SET_ENABLED", True)
         patch.setattr(VerificationCaseApplication, "start", recover)
         await diagnose(SQLiteDomainStore(path), patch, lambda _: [WAIT], submitted=submitted)
     return submitted
@@ -411,3 +405,46 @@ print(json.dumps(asyncio.run(resume_clone(Path(sys.argv[1])))))
                     facts.t, facts.grace, facts.protected, facts.pending, facts.events, state)
 
     assert summary(clone) == summary(store.path)
+
+
+@pytest.mark.parametrize("restore", [False, True])
+async def test_background_boundary_without_capacity_pressure(tmp_path, monkeypatch, restore):
+    """WS-18 control. Only an explicit read can bring back the retired window."""
+    store = SQLiteDomainStore(tmp_path / "background.db")
+    submitted = []
+    data = "route-marker\n"
+    requests = {7, 13, 19} if restore else set()
+
+    def respond(ctx):
+        n = len(submitted)
+        if n == 1:
+            return [read("ip addr")]
+        if n in requests:
+            return [("read_observation", {"observation": "O1", "lines": [1, 1]})]
+        return [query()] if n < 21 else [WAIT]
+
+    _, _, reads = await run_captures(
+        store, monkeypatch, respond, {"EXAMPLE": {"ip addr": data}}, submitted=submitted,
+    )
+    assert reads == [("EXAMPLE", "ip addr")]
+    with store.transaction(write=False) as tx:
+        actor = tx.execution(CASE)[0]
+        attempts = read_attempts(tx, CASE, actor, require_protection=True)
+        log = tx.diagnosis_events(CASE)
+        turns = [event for event in log if event["kind"] == "invoked"]
+        assert len(attempts) == len(submitted) == len(turns)
+        assert not any(e["kind"] == "context_blocked" for e in log)
+        starts = [2, *(n + 1 for n in sorted(requests))]
+        for n, attempt in enumerate(attempts, 1):
+            resident = any(start <= n < start + 5 for start in starts)
+            assert bool(attempt.actual) == resident
+            assert str(submitted[n - 1]).count("route-marker") == int(resident)
+        if restore:
+            assert len(attempts) >= 21
+            # The first topology query makes progress once. Later queries are repeats.
+            assert [turns[n - 1]["no_progress_rounds"] for n in sorted(requests)] == [4, 5, 5]
+            for n in requests:
+                assert turns[n].get("no_progress_rounds", 0) == 0
+                assert attempts[n].actual == attempts[1].actual
+        else:
+            assert len(attempts) == 10 and log[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"

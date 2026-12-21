@@ -160,7 +160,11 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
             {"E1"}, {"E3"}, set(),
         ]
         assert delivery_receipt(tx, CASE, hva, "E2")
-        assert bool(delivery_receipt(tx, CASE, hva, "E4")) == (not pressure)
+        assert delivery_receipt(tx, CASE, hva, "E4")
+        requests = [e["payload"]["presentation"] for e in tx.diagnosis_events(CASE)
+                    if e["kind"] == "provider_request" and e["payload"]["actor"] == hva]
+        assert ("E4" in [r[4] for r in requests[0]["resident"]]) == (not pressure)
+        assert "E4" in [r[4] for r in requests[1]["resident"]]
         assert len(tx.spans(CASE)) == 4
         graph = recover_cognition(tx, CASE)["T0"]
         [claim] = graph.claims.values()
@@ -252,7 +256,7 @@ async def test_handoff_source_locators_survive_restore(tmp_path, monkeypatch, ta
         assert not any(delivery_receipt(tx, CASE, actor, pin) for pin in ("E2", "E3"))
         deliveries = tx.actor_events(CASE, actor, kinds=("delivery",))
         assert not any(e.get("dependencies") for _, e in deliveries)
-        hooks = runtime_hooks(roles=AgentRoleRegistry.from_package(), read_gateway=None,
+        hooks = runtime_hooks(roles=AgentRoleRegistry.from_package(), read_gateway=None, store=store,
                               epochs=current_epochs(tx, CASE), allow_model_raw_output=True)
         restored = hooks["project"](tx, CASE, actor, tx.history(CASE, actor), events=[])
         assert {r["version_ref"] for r in restored["evidence_index"]} == expected
@@ -321,7 +325,7 @@ async def test_window_backed_receipt_uses_only_confirmed_candidate(tmp_path):
     from anthill.context.projection import model_input
     from anthill.evidence.pool import register_span
     from anthill.host.history import confirm_delivery
-    from tests.archive_fixture import archive_case
+    from tests.archive_fixture import archive_case, capacity_candidate
 
     store = SQLiteDomainStore(tmp_path / "trial.db")
     record, call, _, actor, hooks = archive_case(store)
@@ -334,12 +338,14 @@ async def test_window_backed_receipt_uses_only_confirmed_candidate(tmp_path):
     with store.transaction() as tx:
         register_span(tx, case, "O1", row.raw_output_refs[0], 6, data[6:])
         register_span(tx, case, "O1", row.raw_output_refs[0], 0, data[:6])
-        window = f"window:O1:0:{len(data)}"
 
-        def candidate(expected, **change):
+        def candidate(expected, keep=len(data)):
             state = checkpoint(tx, case, actor)
-            state.update(pending={"E1": "CONTEXT_LIMIT"}, **change)
+            state.update(pending={"E1": "CONTEXT_LIMIT"})
             view = hooks["project"](tx, case, actor, tx.history(case, actor), events=[], state=state)
+            if keep < len(data):
+                view = capacity_candidate(tx, case, actor, hooks["project"], view,
+                                          [("O1", keep, len(data))], state=state)
             ctx = {"events": [], "projection": view}
             [entry] = model_input(ctx)["projection"]["evidence_index"]
             assert entry["version_ref"] == "E1" and entry["consumption"] == expected
@@ -351,14 +357,14 @@ async def test_window_backed_receipt_uses_only_confirmed_candidate(tmp_path):
         full = candidate("RESIDENT")
         assert not confirm_delivery(tx, case, actor, "invalid", full, (), ["E2"])
         assert not delivery_receipt(tx, case, actor, "E1")
-        short = candidate("INDEX_ONLY", segments={window: 8})
+        short = candidate("INDEX_ONLY", keep=8)
         assert confirm_delivery(tx, case, actor, "short", short, (), short["projection"]["material_refs"])
         assert not delivery_receipt(tx, case, actor, "E1")
-        candidate("INDEX_ONLY", exits=[window])
+        candidate("INDEX_ONLY", keep=0)
         restored = candidate("RESIDENT")
         assert confirm_delivery(tx, case, actor, "full", restored, (), restored["projection"]["material_refs"])
-        candidate("PREVIOUSLY_DELIVERED", segments={window: 8})
-        candidate("PREVIOUSLY_DELIVERED", exits=[window])
+        candidate("PREVIOUSLY_DELIVERED", keep=8)
+        candidate("PREVIOUSLY_DELIVERED", keep=0)
         assert delivery_receipt(tx, case, actor, "E1") == "full"
         assert not delivery_receipt(tx, case, actor, "E2")
 
