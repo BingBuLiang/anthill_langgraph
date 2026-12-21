@@ -245,7 +245,7 @@ async def test_repeat_results_can_share_details_without_losing_attempts(tmp_path
         if "result_in" in r["actions"][0]:
             await call("recall_context", ref=r["turn"])
             assert (
-                results(context())[-1]["result"]["interactions"][-1]["result"]
+                results(context())[-1]["result"]["actions"][-1]["result"]
                 == results(initial)[turns.index(r["turn"])]["result"]
             )
             break

@@ -23,6 +23,13 @@ class RecallTarget(StrictModel):
     )
 
 
+def turn_refs(tx, case_id, actor):
+    """Number this instance's completed replies in journal order, independent of folding."""
+    turns = (row["turn"] for _, row in tx.actor_events(case_id, actor, kinds=("response",))
+             if tx.turn(case_id, row["turn"])[2])
+    return {turn: f"T{i}" for i, turn in enumerate(turns, 1)}
+
+
 def actor_recall(tx, case_id, actor, selection, *, structure=None, message=None, interaction=None):
     """Project current actor-readable records; never replay native history or receipts."""
     ref = selection.ref
@@ -41,6 +48,9 @@ def actor_recall(tx, case_id, actor, selection, *, structure=None, message=None,
         kinds.append("structure")
     if any(row.symptom_id == ref for row in case.task.goal.symptoms):
         kinds.append("symptom")
+    if interaction and ref.startswith("T") and ref[1:].isdecimal():
+        ref = next((turn for turn, short in turn_refs(tx, case_id, actor).items()
+                    if short == ref), ref)
     if interaction and (ref == "history" or ref.startswith("historical:") or any(
         row.get("turn") == ref
         for _, row in tx.actor_events(case_id, actor, kinds=("delivery", "response"))
@@ -196,13 +206,11 @@ def _stable_interaction(row, *, largest=False):
                 for card in result["observations"]
             ],
         }
-    if "interactions" in result:
-        result = {
-            **result,
-            "interactions": [
-                _stable_interaction(item, largest=largest) for item in result["interactions"]
-            ],
-        }
+    for section in ("actions", "interactions"):
+        if section in result:
+            result = {**result, section: [
+                _stable_interaction(item, largest=largest) for item in result[section]
+            ]}
     return {**row, "result": result}
 
 
@@ -229,7 +237,7 @@ def _bounded_rows(rows):
             encoded = encoded.replace(
                 current, current.ljust(len('"epoch_match": "HISTORICAL_OR_UNKNOWN"'))
             )
-        identity = {"turn": row["turn"]} if section == "interactions" else {"section": section}
+        identity = {} if section == "interactions" else {"section": section}
         for start in range(0, len(encoded), 1600):
             pages.append(
                 {
@@ -263,14 +271,20 @@ def _interaction_rows(rows):
     return _bounded_rows(entries)
 
 
-def interaction_page(case_id, actor, ref, rows, locator):
+def interaction_page(case_id, actor, ref, rows, locator, *, short_ref=None):
     offset, digest, count = locator
     pages = _interaction_rows(rows[:count])
     if digest != _page_key(case_id, actor, ref, pages, offset):
         return None
     page, following = recall_page(RecallTarget(kind="interaction", ref=ref), pages, offset)
     end = following or len(pages)
-    page.update(item_range=[offset, end], remaining=len(pages) - end)
+    page["remaining"] = len(pages) - end
+    if ref == "history" or short_ref:
+        del page["target"]
+        page["ref"] = short_ref or ref
+        page["history" if ref == "history" else "actions"] = page.pop("interactions", [])
+    else:
+        page["item_range"] = [offset, end]
     if following is not None:
         page["next_cursor"] = _page_key(case_id, actor, ref, pages, following)
     return page

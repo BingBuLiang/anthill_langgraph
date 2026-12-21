@@ -199,9 +199,14 @@ async def test_restart_recalls_original_turn_without_synthetic_calls(tmp_path, m
             assert "repeated_content_sources" not in json.dumps(ctx)
             return [("recall_context", {"ref": row["turn"]})]
         if n == 6:
-            rows = ctx["projection"]["feedback"][0]["result"]["interactions"]
-            assert rows[0]["assistant"] == wires[3]["messages"][-4]
-            assert rows[0]["turn"] == target[0]
+            recalled = ctx["projection"]["feedback"][0]["result"]
+            rows = recalled["actions"]
+            original = wires[3]["messages"][-4]
+            assert rows[0]["assistant"] == original["content"]
+            assert [r["arguments"] for r in rows[1:]] == [
+                json.loads(c["function"]["arguments"]) for c in original["tool_calls"]
+            ]
+            assert recalled["ref"] == "T3"
         return [WAIT]
 
     def reply(ctx, payload):

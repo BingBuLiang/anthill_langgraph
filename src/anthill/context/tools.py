@@ -18,7 +18,7 @@ class RecallContext(StrictModel):
 
     ref: Annotated[str, StringConstraints(min_length=1, max_length=400)] = Field(
         description=(
-            "Use 'history' to list your completed turns, or a turn ID for original calls and outcomes. "
+            "Use 'history' to list your completed turns, or T1, T2, etc. for calls and outcomes. "
             "Also accepts message or request ID, symptom ID, observation ID or exact delivered "
             "version of a claim or hypothesis, or a delivered topology node or edge ID."
         ),

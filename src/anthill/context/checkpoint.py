@@ -372,7 +372,7 @@ def _compact(record, index=()):
                 del value["commands"]
             elif (
                 name == "recall_context"
-                and "item_range" in value
+                and ("item_range" in value or "history" in value or "actions" in value)
                 and historical_item(value) is None
             ):
                 value = {
@@ -381,6 +381,7 @@ def _compact(record, index=()):
                     if k
                     in {
                         "target",
+                        "ref",
                         "item_range",
                         "remaining",
                         "next_cursor",

@@ -8,7 +8,8 @@ from pydantic import ValidationError
 
 from anthill.case.records import current_epochs
 from anthill.case.tools import public_result_issue
-from anthill.context.recall import interaction_page, observation_card
+from anthill.context.recall import interaction_page, observation_card, turn_refs
+from anthill.contracts.base import strict_json
 from anthill.contracts.errors import DomainError, PermissionDenied
 from anthill.evidence.anchors import window_ref
 from anthill.evidence.coverage import range_gaps
@@ -199,6 +200,69 @@ def historical_views(rows, state):
         unique_text(row, coverage, acquisition=pin)
 
 
+def _recall_arguments(call):
+    raw = call["function"]["arguments"]
+    try:
+        return strict_json(raw)
+    except (ValueError, RecursionError):
+        return raw
+
+
+def _recall_cli(tx, case_id, actor, event, result):
+    """Describe confirmed delivery for this acquisition without replaying its text."""
+    value = {k: result[k] for k in (
+        "status", "cli_status", "observation_id", "error_code", "captured_bytes",
+        "truncated", "reused",
+    ) if k in result}
+    value["output_complete"] = False
+    if "text" not in result or not result.get("material_ref"):
+        value["guidance"] = (
+            "Output delivery was blocked by the archive budget."
+            if result.get("raw_delivery") == "ARCHIVE_DELIVERY_BUDGET"
+            else "No usable command output was confirmed for this action."
+        )
+        return value
+
+    _delivery_ranges(tx, case_id, actor, event, result)
+    oid, end = result["observation_id"], result["end_byte"]
+    delivered = result["remaining_ranges"][0][0] if "remaining_ranges" in result else end
+    value["read_observation"] = {"observation": oid, "byte_range": [0, delivered or end]}
+    if not delivered:
+        value["guidance"] = "Delivery unconfirmed. Use read_observation to retrieve the first page."
+        return value
+    size = result["captured_bytes"]
+    incomplete = result.get("truncated") or event["result"].get("_capture_incomplete")
+    value["output_complete"] = not incomplete and delivered == size
+    if not value["output_complete"]:
+        notice = f"Confirmed delivery of {delivered} of {size} captured bytes for this action."
+        if incomplete:
+            notice += " The capture itself is incomplete."
+        following = end if delivered < end else event["result"].get("_next_window_end_byte")
+        if delivered < size and following:
+            value["continuation"] = {"observation": oid, "byte_range": [delivered, following]}
+            notice += " Pass continuation to read_observation for the next window."
+        value["guidance"] = notice
+    return value
+
+
+def _recall_search(event):
+    """Use the direct tool's public locators without reattaching archived lines."""
+    result = _project_feedback(event)["result"]
+    for hit in result["matches"]:
+        hit.pop("text", None)
+        hit.pop("raw_delivery", None)
+    if result["matches"]:
+        notice = "Historical matches. Pass matches[].read to read_observation for original text."
+        if result["truncated"]:
+            notice += " Capture truncated."
+        if page := result.get("next_page"):
+            notice += f" Use search_observations with page={page} to continue."
+        elif not result["search_complete"]:
+            notice += " Restart the historical search at page 1."
+        result["meaning"] = notice
+    return result
+
+
 def history_hooks(*, authorize, resolve, material, catalog, allow_text):
     """Bind message recall and history rendering to the same disclosure rules."""
     def cli_denial(event):
@@ -269,15 +333,17 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
         result = event["result"]
         ref = result["target"]["ref"]
         if "_interaction_page" in result:
-            rows = interaction(tx, case_id, actor, ref, structure)
-            return interaction_page(case_id, actor, ref, rows, result["_interaction_page"])
+            refs = {} if ref.startswith("historical:") else turn_refs(tx, case_id, actor)
+            rows = interaction(tx, case_id, actor, ref, structure, refs=refs)
+            return interaction_page(case_id, actor, ref, rows, result["_interaction_page"],
+                                    short_ref=refs.get(ref))
         if "observations" in value:
             epochs = current_epochs(tx, case_id)
             value["observations"] = [observation_card(tx.observation(case_id, item["observation_id"]), epochs)
                                      for item in value["observations"]]
         return value
 
-    def interaction(tx, case_id, actor, turn, structure):
+    def interaction(tx, case_id, actor, turn, structure, *, refs=None):
         """Only the actor's own public envelope and reauthorized public outcomes."""
         if match := fullmatch(r"historical:([^:]+):([0-9]+):([0-9]+)", turn):
             source, ordinal, offset = match.groups()
@@ -293,22 +359,38 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                                        ordinal, int(offset), 1600)
                 return [{"turn":source, **page}] if page else []
             return []
+        if refs is None:
+            refs = turn_refs(tx, case_id, actor)
         if turn == "history":
-            directory = {}
-            for sequence, entry in tx.actor_events(case_id, actor, kinds=("response", "action")):
-                key = entry["turn"]
-                if entry["kind"] == "response" and tx.turn(case_id, key)[2]:
-                    directory[key] = {"turn": key, "sequence": sequence, "actions": []}
-                elif key in directory and entry["kind"] == "action":
-                    action = {k: entry[k] for k in ("name", "outcome")}
-                    if can_replay(tx, case_id, actor, entry, structure):
-                        result = entry.get("result")
+            directory = {key: {"ref": short, "actions": []} for key, short in refs.items()}
+            selectors = {
+                "read_cli": ("device", "command"),
+                "search_observations": ("observations", "query", "page"),
+                "read_observation": ("observation", "lines", "byte_range"),
+            }
+            for _, entry in tx.actor_events(case_id, actor, kinds=("action",)):
+                key, name = entry["turn"], entry["name"]
+                if key not in directory:
+                    continue
+                action = {k: entry[k] for k in ("name", "outcome")}
+                if can_replay(tx, case_id, actor, entry, structure):
+                    result = entry.get("result")
+                    if name in selectors:
+                        call = tx.turn(case_id, key)[1]["tool_calls"][entry["ordinal"]]
+                        args = _recall_arguments(call)
+                        if isinstance(args, dict):
+                            action.update({k: args[k] for k in selectors[name] if k in args})
                         if isinstance(result, dict):
-                            for field in ("observation_id", "material_ref", "message_id", "request_id",
-                                          "evidence_refs", "hypotheses", "claims"):
-                                if result.get(field):
-                                    action[field] = result[field]
-                    directory[key]["actions"].append(action)
+                            if name == "search_observations" and "page" in result:
+                                action["page"] = result["page"]
+                            if name == "read_cli" and "observation_id" in result:
+                                action["observation_id"] = result["observation_id"]
+                    elif isinstance(result, dict):
+                        for field in ("observation_id", "material_ref", "message_id", "request_id",
+                                      "evidence_refs", "hypotheses", "claims"):
+                            if result.get(field):
+                                action[field] = result[field]
+                directory[key]["actions"].append(action)
             return list(directory.values())
         rows = []
         for event in read(tx, case_id, actor, kinds=("delivery", "response", "action")):
@@ -318,22 +400,26 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                 for item in event["received"]:
                     mid = item.get("message_id")
                     if mid and recalled_message(tx, case_id, actor, mid):
-                        rows.append({"turn": turn, "message_id": mid})
+                        rows.append({"message_id": mid})
                     elif not mid:
-                        rows.append({"turn": turn, "system": item})
+                        rows.append({"system": item})
             elif event["kind"] == "response":
                 if not event["finished"]:
                     raise PermissionDenied("RECALL_UNAVAILABLE")
-                rows.append({"turn": turn, "sequence": event["sequence"],
-                             "assistant": event["message"]})
+                if content := event["message"].get("content"):
+                    rows.append({"assistant": content})
             else:
-                row = {k: event[k] for k in ("turn", "sequence", "ordinal", "name", "outcome")}
+                args = _recall_arguments(event["call"])
+                if event["name"] == "recall_context" and isinstance(args, dict):
+                    if isinstance(args.get("ref"), str) and args["ref"] in refs:
+                        args["ref"] = refs[args["ref"]]
+                row = {"name": event["name"], "arguments": args, "outcome": event["outcome"]}
                 if not can_replay(tx, case_id, actor, event, structure):
                     row["status"] = "HISTORICAL_SOURCE_UNAVAILABLE"
                 else:
                     value = _public_action(event)
-                    row.update({k: v for k, v in value.items()
-                                if k not in {"actor", "kind", "call", "result"}})
+                    hidden = {"actor", "kind", "call", "result", "turn", "sequence", "ordinal"}
+                    row.update({k: v for k, v in value.items() if k not in hidden})
                     result = value.get("result")
                     if isinstance(result, dict):
                         if event["name"] == "recall_context":
@@ -347,7 +433,11 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                             result = _project_skill_result(
                                 result, event["call"], {}, turn, event["ordinal"],
                             )
-                        if "text" in result and event["name"] in _RAW_ACTIONS:
+                        if event["name"] == "read_cli" and event["outcome"] == "EXECUTED":
+                            result = _recall_cli(tx, case_id, actor, event, result)
+                        elif event["name"] == "search_observations" and "match_locations" in result:
+                            result = _recall_search(event)
+                        elif "text" in result and event["name"] in _RAW_ACTIONS:
                             # Do not bypass raw access budgets/receipts via historical recall.
                             result.pop("text")
                             if result.get("material_ref"):

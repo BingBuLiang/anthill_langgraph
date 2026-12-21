@@ -104,7 +104,7 @@ async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monke
                 assert ctx["inbound"] == [ids["last"]]
                 return [inconclusive(ids["last"], "Reviewed 1. Limits remain."), WAIT]
             assert ctx["inbound"] == [ids["first"]]
-            assert feedback[0]["result"]["interactions"][0]["message_id"] == ids["first"]
+            assert feedback[0]["result"]["actions"][0]["message_id"] == ids["first"]
             return [inconclusive(ref, f"Reviewed {i}. Limits remain.")
                     for i, ref in enumerate(ctx["inbound"])] + [WAIT]
         if n == 1:

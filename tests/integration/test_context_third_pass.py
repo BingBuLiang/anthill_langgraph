@@ -94,7 +94,7 @@ async def test_nested_card_refreshes_epoch(tmp_path):
     await call("recall_context", ref=card["turn"])
     with store.transaction() as tx:
         tx.record(case, kind="runtime_epochs", config_epoch="new", state_epoch="state")
-    row = results(context())[-1]["result"]["interactions"][-1]
+    row = results(context())[-1]["result"]["actions"][-1]
     assert row["result"]["observations"][0]["epoch_match"] == "HISTORICAL_OR_UNKNOWN"
 
 
@@ -216,7 +216,7 @@ async def test_skill_fold_keeps_body_and_recovers_exact_text(tmp_path):
     assert "content" not in view["history_index"][0]["actions"][0]["result"]
     assert "content_digest" not in str(view)
     await call("recall_context", ref=first["turn"])
-    assert results(context())[-1]["result"]["interactions"][-1]["result"]["content"] == original
+    assert results(context())[-1]["result"]["actions"][-1]["result"]["content"] == original
 
 
 async def test_empty_selection_preserves_partial_window_and_unseen_range(tmp_path):
@@ -291,8 +291,8 @@ async def test_rejected_action_round_trip_for_every_foldable_tool(tmp_path, name
     assert json.loads(action["arguments"]) == args
     assert {k: v for k, v in action.items() if k != "arguments"} == original
     await call("recall_context", ref=failed["turn"])
-    reply, outcome = results(context())[-1]["result"]["interactions"]
-    assert json.loads(reply["assistant"]["tool_calls"][0]["function"]["arguments"]) == args
+    [outcome] = results(context())[-1]["result"]["actions"]
+    assert outcome["arguments"] == args
     assert all(outcome[k] == v for k, v in original.items())
     with store.transaction(write=False) as tx:
         assert len(tx.history("case:access", actor)) == 3
@@ -304,6 +304,7 @@ async def test_recall_search_keeps_original_public_restore_arguments(tmp_path):
     record()
     original = await call("search_observations", query="beta")
     await call("recall_context", ref=original["turn"])
-    public = results(context())[-1]["result"]["interactions"][-1]["result"]
-    assert public["match_locations"] == original["result"]["match_locations"]
+    public = results(context())[-1]["result"]["actions"][-1]["result"]
+    assert public["matches"] == [{"line": 1, "read": {"observation": "O1", "lines": [1, 2]}}]
+    assert not {"match_locations", "scanned_range", "scanned_ranges"} & public.keys()
     assert "blob_digest" not in public and "archive_revision" not in public

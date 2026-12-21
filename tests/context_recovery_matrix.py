@@ -4,15 +4,18 @@
   tests/integration/test_{agent_tool_interface_consolidation,ca_a_return_only_projection}.py \
   tests/integration/test_{ca_a_skill_delivery_progress,context_baseline,context_second_pass}.py \
   tests/integration/test_{evidence_lifecycle,p2_material_visibility,structural_rca}.py \
+  tests/integration/test_diagnostic_ledger.py::test_handoff_batch_and_replay \
   tests/integration/test_communication_v2.py::test_separate_requests_invalid_reports_and_inform \
   tests/integration/test_communication_v2.py::test_new_version_opens_another_request_and_cancel_is_local
 """
 
 
+from json import loads
+
 import pytest
 
 from anthill.context.checkpoint import _FOLDABLE, _compact, _record, checkpoint
-from anthill.context.recall import _interaction_rows, _page_key, interaction_page
+from anthill.context.recall import _interaction_rows, _page_key, interaction_page, turn_refs
 from anthill.host import executor
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 
@@ -48,39 +51,54 @@ def verify_recovery():
                 rows = interaction(tx, case, actor, turn, structure)
                 pages = _interaction_rows(rows)
                 locator = [0, _page_key(case, actor, turn, pages, 0), len(rows)]
-                page = interaction_page(case, actor, turn, rows, locator)
+                refs = turn_refs(tx, case, actor)
+                page = interaction_page(case, actor, turn, rows, locator, short_ref=refs[turn])
                 if not page or page["remaining"]:
                     continue
-                restored = page["interactions"]
+                assert page["ref"] == refs[turn]
+                restored = [r for r in page["actions"] if "name" in r]
                 reply = tx.turn(case, turn)[1]
-                if not any(r.get("assistant") == reply for r in restored):
-                    continue
                 assert reply == batch[0]
+                if reply.get("content"):
+                    assert {"assistant": reply["content"]} in page["actions"]
+                assert len(restored) == len(actions)
                 for i in wanted:
                     original = actions[i]
-                    item = next((r for r in restored if r.get("ordinal") == i), None)
-                    if not item or item.get("status") == "HISTORICAL_SOURCE_UNAVAILABLE":
+                    item = restored[i]
+                    if item.get("status") == "HISTORICAL_SOURCE_UNAVAILABLE":
                         continue
                     folded = compact["actions"][i]
                     assert (
                         packed[0]["actions"][i]["arguments"]
                         == reply["tool_calls"][i]["function"]["arguments"]
                     )
+                    args = loads(packed[0]["actions"][i]["arguments"])
+                    if original["name"] == "recall_context" and args["ref"] in refs:
+                        args["ref"] = refs[args["ref"]]
+                    assert item["arguments"] == args
                     for field in ("name", "outcome"):
                         assert item[field] == folded[field] == original[field]
                     result = original.get("result")
                     if isinstance(result, dict):
+                        if original["name"] == "search_observations" and (
+                            "match_locations" in result
+                        ):
+                            assert [m["line"] for m in item["result"]["matches"]] == [
+                                loc["restore"]["line"] for loc in result["match_locations"]
+                            ]
+                            assert "scanned_range" not in item["result"]
+                            if not result.get("_other_sources"):
+                                assert item["result"]["observation"] == result["observation_id"]
+                        elif "observation_id" in result:
+                            assert item["result"]["observation_id"] == result["observation_id"]
                         for k in (
                             "status",
-                            "observation_id",
                             "evidence_refs",
                             "message_id",
                             "request_id",
                             "version",
                             "claims",
                             "hypotheses",
-                            "scanned_range",
-                            "match_locations",
                             "byte_range",
                             "truncated",
                             "negative_proof",

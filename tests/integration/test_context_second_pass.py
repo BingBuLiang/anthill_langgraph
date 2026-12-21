@@ -167,10 +167,13 @@ async def test_search_and_nested_recall_preserve_coverage(tmp_path):
     search, page, nested = [item["result"] for item in results(context())]
     assert "scanned_range" not in search and "match_range" not in search["matches"][0]
     assert search["truncated"] and search["matches"][0]["line"] == 1
-    assert page["interactions"][-1]["result"]["scanned_range"] == first["result"]["scanned_range"]
+    assert "scanned_range" not in page["actions"][-1]["result"]
+    assert page["actions"][-1]["result"]["matches"] == [
+        {"line": 1, "read": {"observation": "O1", "lines": [1, 2]}}
+    ]
     assert first["result"]["match_locations"][0]["match_range"] == [6, 10]
-    assert page["interactions"][-1]["result"]["matching"] == "literal"
-    assert nested["interactions"][-1]["result"] == page
+    assert page["actions"][-1]["result"]["matching"] == "literal"
+    assert nested["actions"][-1]["result"] == page
 
 
 async def test_epoch_change_refreshes_old_and_new_cards(tmp_path):
@@ -200,7 +203,7 @@ async def test_receipt_survives_empty_selection_and_recall(tmp_path):
     assert rows[1]["result"]["status"] == "UNCHANGED"
     assert rows[0]["result"]["byte_range"] == [0, 1200]
     assert rows[0]["result"]["remaining_ranges"] == [[1200, 2400]]
-    recalled = rows[-1]["result"]["interactions"][-1]["result"]
+    recalled = rows[-1]["result"]["actions"][-1]["result"]
     assert recalled["byte_range"] == [0, 2400]
     assert recalled["delivered_ranges"] == [[0, 1200]]
     assert recalled["remaining_ranges"] == [[1200, 2400]]
@@ -384,7 +387,7 @@ async def test_historical_body_recall_and_eviction_do_not_grant_current_evidence
     assert "E1" not in context()["projection"]["material_refs"]
     await call("recall_context", ref=previous["turn"])
     view = context()
-    result = results(view)[-1]["result"]["interactions"][-1]["result"]
+    result = results(view)[-1]["result"]["actions"][-1]["result"]
     assert result["inspect_evidence"] == {"ref": "E1"}
     assert result["current_citation"] is False
     assert "old config" in str(view)
@@ -411,11 +414,11 @@ async def test_compact_page_rehydrates_from_own_original(tmp_path):
         row for row in reduced["projection"]["history_index"] if row["turn"] == page["turn"]
     )
     brief = record["actions"][0]["result"]
-    assert brief["target"] == original["target"]
-    assert brief["item_range"] == original["item_range"]
-    assert "interactions" not in brief
+    assert brief["ref"] == original["ref"] == "history"
+    assert brief["remaining"] == original["remaining"]
+    assert "history" not in brief
     await call("recall_context", ref=page["turn"])
-    assert results(context())[-1]["result"]["interactions"][-1]["result"] == original
+    assert results(context())[-1]["result"]["actions"][-1]["result"] == original
 
 
 def test_effective_provider_ceiling():

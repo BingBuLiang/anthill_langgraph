@@ -64,11 +64,15 @@ async def test_complete_batch_checkpoint_and_recall_without_sdk_archive(tmp_path
             return [("recall_context", {"ref": turns[0]})]
         if n == 4:
             assert view["history_index"][0]["turn"] == turns[0]
-            rows = view["feedback"][0]["result"]["interactions"]
-            assert rows[0]["assistant"] == wires[1]["messages"][1]
-            assert rows[1]["result"] == json.loads(wires[1]["messages"][2]["content"])["result"]
+            assert view["feedback"][0]["result"]["ref"] == "T1"
+            rows = view["feedback"][0]["result"]["actions"]
+            calls = wires[1]["messages"][1]["tool_calls"]
+            assert [(r["name"], r["arguments"]) for r in rows] == [
+                (c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls
+            ]
+            assert rows[0]["result"] == json.loads(wires[1]["messages"][2]["content"])["result"]
             assert (
-                rows[2]["reason_code"]
+                rows[1]["reason_code"]
                 == json.loads(wires[1]["messages"][3]["content"])["reason_code"]
             )
         return [WAIT]
@@ -154,9 +158,9 @@ async def test_capacity_retry_with_unchanged_references_and_history_directory(
             return [("recall_context", {"ref": "history"})]
         if n == 5:
             page = view["feedback"][0]["result"]
-            assert page["item_range"] == [0, 2] and page["remaining"] == 0
-            assert page["interactions"][0]["turn"] == view["history_index"][0]["turn"]
-            assert page["interactions"][1]["actions"][0]["name"] == "query_topology"
+            assert page["ref"] == "history" and page["remaining"] == 0
+            assert [r["ref"] for r in page["history"]] == ["T1", "T2"]
+            assert page["history"][1]["actions"][0]["name"] == "query_topology"
         return [WAIT]
 
     result, _, reads = await run_captures(
@@ -298,9 +302,9 @@ async def test_history_directory_has_stable_pages(tmp_path):
     assert first["remaining"] == 2
     await call("recall_context", ref="history", cursor=first["next_cursor"])
     last = latest()
-    assert last["remaining"] == 0 and last["item_range"] == [8, 10]
-    turns = first["interactions"] + last["interactions"]
-    assert len({r["turn"] for r in turns}) == 10
+    assert last["remaining"] == 0 and len(last["history"]) == 2
+    turns = first["history"] + last["history"]
+    assert [r["ref"] for r in turns] == [f"T{i}" for i in range(1, 11)]
     assert all(r["actions"][0]["name"] == "query_topology" for r in turns)
 
 
@@ -330,15 +334,14 @@ async def test_large_rejected_arguments_round_trip_without_reexecution(tmp_path)
         await call("recall_context", ref=turn, **cursor)
         message = context()["projection"]["native_history"][-1]
         page = json.loads(message["content"])["result"]
-        pages.extend(page["interactions"])
+        pages.extend(page["actions"])
         if "next_cursor" not in page:
             break
         cursor = {"cursor": page["next_cursor"]}
     assert len(pages) > 2 and not page["remaining"]
     restored = json.loads("".join(part["json_fragment"] for part in pages if part.get("item") == 0))
-    [original] = restored["assistant"]["tool_calls"]
-    assert json.loads(original["function"]["arguments"]) == args
-    assert pages[-1]["reason_code"] == action["reason_code"]
+    assert restored["arguments"] == args
+    assert restored["reason_code"] == action["reason_code"]
     with store.transaction(write=False) as tx:
         actions = tx.actor_events("case:access", actor, kinds=("action",))
         assert sum(row["name"] == "query_topology" for _, row in actions) == 1
