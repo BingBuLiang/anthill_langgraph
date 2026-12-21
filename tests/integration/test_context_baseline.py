@@ -467,14 +467,18 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
                 ]
             if n == 5:
                 recorded, inspect, write, _ = ctx["projection"]["feedback"]
-                assert recorded["outcome"] == "EXECUTED"
-                assert nodes["C1"]["statement"] == "Shared source."
+                assert recorded["reason_code"] == "EVIDENCE_CONTENT_REQUIRED"
+                assert "C1" not in nodes
                 assert inspect["result"]["text"] == "private-owner-output"
                 assert "HYPOTHESIS_OUTSIDE_SCOPE" in str(write)
                 return [
                     ("record_evidence", {"observation_id": "O2", "line_ranges": [[1, 1]]}),
-                    ("record_claims", {"claims": [{"statement": "Local.", "sources": ["E1"]}]}),
+                    ("record_claims", {"claims": [
+                        {"statement": "Shared source.", "sources": ["E1"]},
+                        {"statement": "Local.", "sources": ["E1"]},
+                    ]}),
                 ]
+            assert nodes["C1"]["statement"] == "Shared source."
             if n == 6 and "C3" not in nodes:
                 claim = {"statement": "Peer fact.", "sources": ["E1", "E2"]}
                 return [("record_claims", {"claims": [claim]})]

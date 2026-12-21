@@ -63,68 +63,49 @@ def _walk(root, relations, known_claims, *, include_refutations=False):
     return Trace(tuple(claims), tuple(evidence), tuple(edges))
 
 
-def unverified_neutral(state, relations, *, proven=()):
-    """Only a live, exact proof can discharge a neutral Evidence leaf."""
-    pending = {edge.ref: edge.source.ref for edge in relations
-               if edge.relation == "GROUNDS" and edge.source.ref.startswith("E")
-               and edge.ref not in proven}
-    if not pending:
-        return ()
-    # Reconstruct each direction's original dependency scope. Re-submitting the
-    # same edge never extends its proof to later additions on the same version.
-    prefix = {}
-    for batch in state.relation_batches():
-        roots = set()
-        for edge in batch:
-            key = edge.ref
-            if key in state.retracted or key in prefix:
-                continue
-            prefix[key] = edge
-            if edge.relation != "GROUNDS" and edge.source.ref.startswith("claim:"):
-                target = state.claims.get(edge.target.ref) or state.hypothesis(edge.target.ref)
-                if target.version == edge.target.version:
-                    roots.add(edge.source)
-        for root in roots:
-            basis = _walk(root, prefix.values(), state.claims)
-            if all(state.claims[p.ref].version == p.version for p in basis.claims):
-                for row in basis.relations:
-                    pending.pop(row.ref, None)
-        if not pending:
-            break
-    return tuple(dict.fromkeys(pending.values()))
-
-
 def check_directions(state, commit, fields, validate, structure_version, require):
     """Check the bound delta before publishing any Claim or relation."""
     existing = {edge.ref for edge in state.relations}
-    directions = [edge for edge in commit.relations
-                  if edge.relation != "GROUNDS" and edge.ref not in existing]
-    if not directions:
+    added = [edge for edge in commit.relations if edge.ref not in existing]
+    if not added:
         return
-    relations = (*state.active_relations, *(e for e in commit.relations if e.ref not in existing))
+    relations = (*state.active_relations, *added)
     claims = {**state.claims, **{c.ref: c for c in commit.claims}}
-    dependencies, direct = {}, {}
-    for edge in directions:
+    direct = {}
+    for edge in added:
         field = fields[edge]
-        if edge.source.ref.startswith("E"):
-            direct.setdefault(edge.source.ref, field)
-            continue
-        basis = _walk(edge.source, relations, claims)
-        _check_versions(basis, claims, structure_version, field, edge.source.ref)
-        for pin in basis.evidence:
-            validate(pin.ref, field)
-        for row in basis.relations:
-            dependencies.setdefault(row, field)
-    needed = set(unverified_neutral(state, dependencies))
-    for row, field in dependencies.items():
-        if row.source.ref in needed:
-            direct.setdefault(row.source.ref, field)
+        if edge.source.ref in claims:
+            if edge.relation != "GROUNDS":
+                basis = _walk(edge.source, relations, claims)
+                _check_versions(basis, claims, structure_version, field, edge.source.ref)
+                for pin in basis.evidence:
+                    validate(pin, field)
+        elif not topology_ref(edge.source.ref):
+            validate(edge.source, field)
+            if edge.target.ref in claims or edge.relation != "GROUNDS":
+                direct.setdefault(edge.source.ref, field)
     if direct:
         require(direct)
 
 
-def active_refutations(state, target, material):
-    """Retain current objections unless their sole historical grounding was withdrawn."""
+def _relation_order(state, events):
+    """First insertion and withdrawal positions in this task's ordered journal."""
+    added, withdrawn = {}, {}
+    for index, event in enumerate(events):
+        if event["kind"] == "relation_retracted":
+            withdrawn[event["relation_ref"]] = index
+        elif event["kind"] == "cognition_committed" and event["payload"].get("relations"):
+            payload = event["payload"]
+            commit = state.committed((payload["invocation"], payload["tool_call_id"]))
+            for edge in commit.relations:
+                added.setdefault(edge.ref, index)
+    return added, withdrawn
+
+
+def active_refutations(state, target, material, events):
+    """An originally grounded objection needs a surviving path from its first batch."""
+    order = None
+    current = set()
     for edge in state.active_relations:
         if edge.relation != "REFUTES" or f"{edge.target.ref}@{edge.target.version}" != target:
             continue
@@ -132,11 +113,16 @@ def active_refutations(state, target, material):
         if (source.version if source else material(edge.source.ref)) != edge.source.version:
             continue
         if source:
-            historical = trace(state, edge.source, historical=True, include_refutations=False)
-            live = trace(state, edge.source, material=material, include_refutations=False)
-            # A withdrawn sole basis no longer contests. Preserve independent live
-            # objections, including ungrounded objections and hidden REPORTs.
-            if historical.evidence and not live.evidence:
+            if order is None:
+                order = _relation_order(state, events)
+                current.update(r.ref for r in state.current_relations(material))
+            added, withdrawn = order
+            cutoff = added[edge.ref]
+            original = (r for r in state.relations
+                        if added[r.ref] <= cutoff < withdrawn.get(r.ref, len(events)))
+            basis = _walk(edge.source, original, state.claims)
+            surviving = (r for r in basis.relations if r.ref in current)
+            if basis.evidence and not _walk(edge.source, surviving, state.claims).evidence:
                 continue
         yield edge
 

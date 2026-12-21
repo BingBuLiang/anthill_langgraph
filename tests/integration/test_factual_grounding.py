@@ -97,9 +97,6 @@ async def test_three_agents_admission_before_publication(tmp_path, monkeypatch, 
                 if basis == "direction":
                     edges = [relation("local:fact")]
             return [("record_claims", dict(claims=[claim], relations=edges))]
-        if basis == "unread-neutral" and n == 2:
-            assert feedback[0]["outcome"] == "EXECUTED"
-            return [report()]
         if unread:
             assert ctx["inbound"] == ["Q1"]
             assert feedback[0]["reason_code"] == CONTENT
@@ -112,18 +109,14 @@ async def test_three_agents_admission_before_publication(tmp_path, monkeypatch, 
         store, monkeypatch, respond, {"EXAMPLE": {"ip addr": "x" * 52 + "\n"}},
         root=SCOPING, provider_options=pressure(*roles),
     )
-    assert len(reads) == 1 and turns[HVA] == (3 if basis == "unread-neutral" else 2)
+    assert len(reads) == 1 and turns[HVA] == 2
     with SQLiteDomainStore(store.path).transaction(write=False) as tx:
         assert not any(a.actual for a in read_attempts(tx, CASE, "A2"))
         assert received_content(tx, CASE, "A3")("E1") == (not unread)
         [review] = list(formal_reports(tx, CASE))
         if unread:
             graph = recover_cognition(tx, CASE)["T0"]
-            if basis == "unread-neutral":
-                assert len(graph.claims) == 1
-                assert [r.relation for r in graph.relations] == ["GROUNDS"]
-            else:
-                assert not graph.claims and not graph.relations
+            assert not graph.claims and not graph.relations
             assert review["verdict"] == "UNDETERMINED"
             assert not tx.saved_result(CASE, "R1")
         else:
@@ -217,39 +210,38 @@ async def test_bound_directions_are_atomic_and_require_each_source(tmp_path, mon
                 return [request("H1", "Check link."), WAIT]
             return [WAIT]
         if n == 1:
-            return [write(claims=[original, dict(statement="Chain.", sources=["local:a"])])]
+            return [write(claims=[original, dict(statement="Chain.", sources=["local:a"])]),
+                    write(claims=[original | direction]), INSPECT, write(relation("E1", kind=kind))]
         if n == 2:
-            assert feedback[0]["result"]["claims"] == ["C1@1", "C2@1"]
-            return [
-                *(write(relation("E1", target, kind)) for target in targets),
-                write(relation("C1@1", kind=kind)), write(relation("C2@1", kind=kind)),
-                write(relation("C2@1", "C1@1", kind)),
-                write(claims=[original | direction]),
-                write(claims=[dict(statement="Changed.", revise="C1@1", sources=["E1"],
-                                   **direction)]),
-                report(),
-            ]
-        if n == 3:
-            assert [r.get("reason_code") for r in feedback] == [CONTENT] * 8, feedback
+            assert [r.get("reason_code") for r in feedback] == [CONTENT, CONTENT, None, CONTENT]
+            assert "claims[0].sources[0]" in str(feedback[0])
             assert ctx["inbound"] == ["Q1"]
-            edges = ctx["projection"]["cognition"]["relations"]
-            assert [e["relation"] for e in edges] == ["GROUNDS"] * 4
-            return [INSPECT, write(relation("E1", kind=kind))]
-        if n == 4:
-            assert feedback[1]["reason_code"] == CONTENT
+            assert len(ctx["projection"]["cognition"]["relations"]) == 2
+            return [write(claims=[original, dict(statement="Chain.", sources=["local:a"])])]
+        if n == 3:
+            assert feedback[0]["result"]["claims"] == ["C1@1", "C2@1"]
             return [
                 write(relation("E1", "local:a", kind), relation("E2", kind=kind),
                       claims=[original, {"statement": "Must not survive."}]),
+                write(claims=[dict(statement="Changed.", revise="C1@1", sources=["E2"],
+                                   **direction)]),
+                write(relation("E2", "C1@1", "GROUNDS")),
+                *(write(relation("E2", target, kind)) for target in targets),
+            ]
+        if n == 4:
+            assert [r.get("reason_code") for r in feedback] == [CONTENT] * 5
+            assert all("E2" in str(r) for r in feedback)
+            assert "relations[0].source" in str(feedback[2])
+            assert len(ctx["projection"]["cognition"]["relations"]) == 4
+            return [
                 write(*(relation("E1", target, kind) for target in targets)),
                 write(relation("C2@1", kind=kind)),
-                write(relation("E2", "C1@1", "GROUNDS")),
+                write(relation("C1@1", kind=kind)),
+                write(relation("C2@1", "C1@1", kind)),
+                report(refs=["E1"]),
             ]
-        if n == 5:
-            assert feedback[0]["reason_code"] == CONTENT and "E2" in str(feedback[0])
-            assert [r["outcome"] for r in feedback[1:]] == ["EXECUTED"] * 3
-            return [write(relation("C1@1", kind=kind)), report(), report(refs=["E1"])]
-        assert n == 6 and [r["reason_code"] for r in feedback] == [
-            CONTENT, CONTENT, "REPORT_EVIDENCE_DENIED",
+        assert n == 5 and [r.get("reason_code") for r in feedback] == [
+            None, None, None, None, "REPORT_EVIDENCE_DENIED",
         ], feedback
         return [report(verdict="PROVISIONAL"), WAIT]
 
@@ -257,12 +249,12 @@ async def test_bound_directions_are_atomic_and_require_each_source(tmp_path, mon
     with SQLiteDomainStore(store.path).transaction(write=False) as tx:
         graph = recover_cognition(tx, CASE)["T0"]
         assert [c.version for c in graph.claims.values()] == [1, 1]
-        assert len(graph.relations) == 8
+        assert len(graph.relations) == 9
         [review] = formal_reports(tx, CASE)
         assert review["verdict"] == "PROVISIONAL"
         assert len([r for r in tx.cognition_events(CASE, "T0")
                     if r["kind"] == "cognition_committed"
-                    and r["payload"]["producer"]["role"] == HVA]) == 4
+                    and r["payload"]["producer"]["role"] == HVA]) == 5
 
 
 async def test_unread_topology_and_ordinary_references(tmp_path, monkeypatch):
@@ -462,7 +454,7 @@ def test_q37_truncated_window_checks_all_spans_once(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("change", ["append", "revise", "retract"])
-async def test_proof_scope_follows_exact_prior_batch(tmp_path, monkeypatch, change):
+async def test_reuse_claim_after_source_or_relation_change(tmp_path, monkeypatch, change):
     store = SQLiteDomainStore(tmp_path / "scope.db")
     turns = Counter()
     reviews = {}
@@ -491,8 +483,9 @@ async def test_proof_scope_follows_exact_prior_batch(tmp_path, monkeypatch, chan
                     action["reports"] = reviews
                 return [("save_diagnosis", action)]
             if n == 5:
-                assert feedback[0]["reason_code"] == CONTENT
-                assert ("E2" if change == "append" else "E1") in str(feedback[0])
+                saved = "R1" if change == "retract" else "R2"
+                assert feedback[0]["result"] == saved
+                return [("finish_diagnosis", {"results": [saved]})]
             return [WAIT]
         if n == 1:
             return [select([1, 1], [2, 2])]
@@ -517,10 +510,13 @@ async def test_proof_scope_follows_exact_prior_batch(tmp_path, monkeypatch, chan
         assert n == 5 and feedback[0]["outcome"] == "EXECUTED"
         return [report("Q2", "UNDETERMINED", refs=()), WAIT]
 
-    await diagnose(store, monkeypatch, respond, provider_options=pressure(GDA))
+    result, _ = await diagnose(store, monkeypatch, respond, provider_options=pressure(GDA))
     assert turns[GDA] >= 5 and len(records(store, "save_diagnosis")) == 2
     with store.transaction(write=False) as tx:
-        assert not tx.saved_result(CASE, "R2")
+        assert bool(tx.saved_result(CASE, "R2")) == (change != "retract")
+        first = next(iter(formal_reports(tx, CASE)))
+        assert [b["evidence"] for b in first["claim_basis"].values()] == [["E1"]]
+        assert result.status == "COMPLETED"
         assert not any(a.actual for a in read_attempts(tx, CASE, "A1"))
 
 
@@ -553,3 +549,39 @@ def test_old_receipt_never_reauthorizes_a_source(tmp_path, monkeypatch, change):
         with pytest.raises(ContractViolation, match=code[change]):
             propose_result(tx, CASE, actor, PARTIAL)
         assert not tx.saved_result(CASE, "R1")
+
+
+async def test_shared_reference_guidance_on_sdk_wire(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "feedback.db")
+    wires = []
+    partial = dict(kind="PARTIAL", summary="Link.", unresolved=["Peer."])
+
+    def respond(ctx):
+        if len(wires) == 1:
+            append_observation(store)
+            return [hypotheses(1), RECORD_SAMPLE]
+        if len(wires) == 2:
+            return [
+                ("request", dict(receiver=HVA, hypothesis="H1@1", references=["O1"])),
+                ("save_diagnosis", partial),
+                ("save_diagnosis", partial | {"sources": ["E987"]}),
+            ]
+        if len(wires) == 3:
+            return [("save_diagnosis", dict(kind="ABSTAIN", reason="No evidence."))]
+        return [("finish_diagnosis", {"results": ["R1"]})]
+
+    await diagnose(store, monkeypatch, respond, submitted=wires)
+    tools = {t["function"]["name"]: t["function"] for t in wires[1]["tools"]}
+    assert "without reading" in tools["record_evidence"]["description"]
+    assert "authorized Evidence IDs" in tools["request"]["parameters"]["properties"][
+        "references"]["description"]
+    request_error, missing, invalid = [json.loads(m["content"]) for m in wires[2]["messages"]
+                                       if m["role"] == "tool"][-3:]
+    assert request_error["detail"][0]["field_path"] == "references[0]"
+    assert "authorized Evidence IDs" in request_error["detail"][0]["message"]
+    assert "you have read" in missing["detail"][0]["message"]
+    assert invalid["reason_code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED"
+    issue = invalid["detail"][0]
+    assert issue["field_path"] == "sources[0]" and issue["referenceable"] is False
+    assert "unavailable" in issue["message"] and "Correct the source" in issue["next_step"]
+    assert invalid["result"]["errors"][0]["guidance"] == issue["next_step"]

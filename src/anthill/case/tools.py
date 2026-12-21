@@ -91,9 +91,9 @@ def finish_result_field(tx, case_id, actor, args, error):
 
 
 _PARTIAL_BASIS = (
-    "Provide current delivered Evidence IDs or exact grounded Claim versions in sources, "
-    "or map exact current hypothesis versions to delivered verification reports with "
-    "substantive evidence in reports. No Result was saved."
+    "In sources, cite Evidence excerpts you have read or exact delivered grounded Claim versions. "
+    "In reports, you may map exact current hypothesis versions to delivered reports with "
+    "substantive evidence. No Result was saved."
 )
 
 
@@ -192,10 +192,10 @@ def reject_result(error, field, result_ref, action, current, delivered, report_g
         repair = "reasoning"
         guidance = "Check the Claim grounding or submit a different lawful basis with save_diagnosis."
     elif code == "DIAGNOSIS_BASIS_NOT_DELIVERED":
-        message = "The cited evidence was not delivered to the current GDA."
+        message = "This Evidence ID is unavailable for this citation."
         guidance = (
-            "Obtain authorized delivery or submit a corrected save_diagnosis with a delivered basis. "
-            "Repeating finish_diagnosis or editing finish_diagnosis.results alone cannot repair this Result."
+            "Correct the source in save_diagnosis. "
+            "Use a valid Evidence ID or a delivered grounded Claim version."
         )
     elif code == "CTBENCH_ANSWER_FIELDS":
         guidance = "Correct the output selection with save_diagnosis. Changing finish_diagnosis.note cannot change it."

@@ -151,7 +151,7 @@ class ReadObservation(StrictModel):
 class RecordEvidence(StrictModel):
     """Record minimal sufficient excerpts from an authorized observation in the shared
     Evidence Pool. Use separate ranges for disjoint excerpts. Invalid ranges reject
-    the whole batch. Cite returned Evidence IDs only after delivery.
+    the whole batch. You can share valid Evidence IDs without reading the text.
     An empty selection records no evidence and does not establish absence.
     Recording evidence never releases observation windows. Context limits still apply."""
 
@@ -202,7 +202,8 @@ def search_evidence(tx, case_id, actor, args: SearchEvidence, *, material):
 class InspectEvidenceAction(StrictModel):
     """Restore original text for an authorized Evidence ID even if already referenceable.
     If visible, the result may point to the observation instead. Check citation status.
-    Index entries alone do not grant citation. HISTORICAL_ONLY cannot be cited as current."""
+    A referenceable ID can be shared without its text.
+    HISTORICAL_ONLY cannot be cited as current."""
 
     ref: Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")] = Field(description="Evidence ID, e.g. E7.")
 

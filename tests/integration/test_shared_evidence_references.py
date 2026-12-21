@@ -97,6 +97,8 @@ async def test_shared_claim_report_and_reverse_reference_across_restart(tmp_path
 
     monkeypatch.setattr(runtime, "run_case", restart)
 
+    shared = ("record_claims", {"claims": [{"statement": "Shared basis.", "sources": ["E1"]}]})
+
     def respond(ctx):
         role = ctx["capability"]
         actors[role] = ctx["instance_handle"]
@@ -135,24 +137,28 @@ async def test_shared_claim_report_and_reverse_reference_across_restart(tmp_path
             assert "owner-marker" not in wire and "E1" not in view["material_refs"]
             assert index["E1"]["consumption"] == "INDEX_ONLY" and index["E1"]["referenceable"]
         if n == 1:
-            return [("record_claims", {"claims": [{"statement": "Shared basis.", "sources": ["E1"]}]}),
-                    read("ip route")]
+            return [shared, read("ip route")]
         if n == 2:
-            assert feedback[0]["outcome"] == "EXECUTED"
+            assert feedback[0]["reason_code"] == "EVIDENCE_CONTENT_REQUIRED"
+            assert {x["communication_id"] for x in view["cognition"]["nodes"]} == {"H1", "H2"}
             return [select([1, 1], oid="O2")]
         if n == 3:
             return [("record_claims", {"claims": [{"statement": "Route.", "sources": ["E2"]}]})]
-        report = ("report", {"request_id": "Q1", "references": ["C1@1"], "coverage": "PARTIAL",
-                             "verdict": "SUPPORTED", "reason": "Review C2 as well."})
         if n == 4:
-            assert feedback[0]["outcome"] == "EXECUTED"
-            return [report]
+            assert feedback[0]["result"]["claims"] == ["C1@1"]
+            return [shared]
         if n == 5:
             assert feedback[0]["reason_code"] == "EVIDENCE_CONTENT_REQUIRED"
             assert ctx["inbound"] == ["Q1"]
             return [("inspect_evidence", {"ref": "E1"})]
-        assert n == 6 and feedback[0]["result"]["text"] == "owner-marker\n"
-        return [report, WAIT]
+        if n == 6:
+            assert feedback[0]["result"]["text"] == "owner-marker\n"
+            return [shared]
+        assert n == 7
+        refs = feedback[0]["result"]["claims"]
+        assert refs == ["C2@1"]
+        return [("report", {"request_id": "Q1", "references": refs, "coverage": "PARTIAL",
+                            "verdict": "SUPPORTED", "reason": "Review C1 as well."}), WAIT]
 
     captures = {"EXAMPLE": {"ip addr": "owner-marker\n", "ip route": "route-marker\n"}}
     _, _, reads = await run_captures(store, monkeypatch, respond, captures, submitted=wires)
@@ -165,7 +171,9 @@ async def test_shared_claim_report_and_reverse_reference_across_restart(tmp_path
         graph = recover_cognition(tx, CASE)["T0"]
         unseen = [edge for edge in graph.relations if edge.source.ref in ("E1", "E2")
                   and edge.producer.instance_handle == actors[HVA if edge.source.ref == "E1" else GDA]]
-        assert len(unseen) == 2 and all(not edge.citation_receipt_ids for edge in unseen)
+        assert len(unseen) == 2
+        for edge in unseen:
+            assert bool(edge.citation_receipt_ids) == (edge.source.ref == "E1")
 
 
 @pytest.mark.parametrize("failure", ["unknown", "foreign", "denied", "corrupt", "stale"])

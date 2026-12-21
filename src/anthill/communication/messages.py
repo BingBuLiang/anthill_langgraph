@@ -38,7 +38,7 @@ class Request(StrictModel):
     references: list[Text] = Field(
         default_factory=list,
         description=(
-            "Share relevant delivered Evidence IDs, including conflicting findings "
+            "Share relevant authorized Evidence IDs, including conflicting findings "
             "when available. The recipient can independently obtain more evidence."
         ),
     )
@@ -95,6 +95,8 @@ class Report(StrictModel):
     verdict: Verdict | None = Field(
         None,
         description="Required for HVA. Omit for Scoping. Judge the assessed scope independently. "
+        "For SUPPORTED or REFUTED, you must have received at least one complete Evidence "
+        "excerpt underlying the cited Claims. "
         "SUPPORTED means sufficient support. REFUTED means contradicted by evidence. "
         "PROVISIONAL means directional support with material gaps. UNDETERMINED means "
         "no reliable directional judgment.",
@@ -118,8 +120,8 @@ class Inform(StrictModel):
     )
     references: list[Text] = Field(
         default_factory=list,
-        description="Current delivered Evidence IDs, topology IDs, Claim versions or Hypothesis "
-        "versions authorized for the recipient.",
+        description="Share authorized Evidence IDs or current, delivered topology IDs, Claim "
+        "versions or Hypothesis versions permitted for the recipient.",
     )
     note: Text | None = Field(None, description="Describe the finding and why it matters to the recipient.")
 

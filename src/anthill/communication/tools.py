@@ -186,7 +186,7 @@ def _request(tx, case_id, actor, target, args, resolve):
     for index, ref in enumerate(references):
         if not ref.startswith("E") or not ref[1:].isdigit():
             raise ReferenceIssue("REFERENCE", "DENIED", f"references[{index}]", ref,
-                                 guidance="Use delivered Evidence IDs or omit references.")
+                                 guidance="Use authorized Evidence IDs or omit references.")
     return {
         **({"references": message_pins(tx, case_id, actor, references, resolve)}
            if references else {}),

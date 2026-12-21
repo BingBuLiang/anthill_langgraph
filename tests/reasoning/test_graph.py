@@ -32,7 +32,7 @@ def bind(ref, field, version, kind):
     raise ContractViolation("not delivered")
 
 
-def write(s, n, actor=G, material=M, **data):
+def write(s, n, actor=G, material=M, validate_relations=None, **data):
     def resolve(ref, field):
         if ref not in material:
             raise ContractViolation("unavailable")
@@ -45,6 +45,7 @@ def write(s, n, actor=G, material=M, **data):
         tool_call=("turn", str(n)),
         allowed_targets={"r", "s"},
         resolve_material=resolve,
+        validate_relations=validate_relations,
         bind_version=bind,
         citation_receipts=lambda ref, field: ("receipt:1",),
     )
@@ -275,3 +276,124 @@ def test_schema_and_ownership_rejection_is_atomic(s):
     with pytest.raises(ContractViolation):
         write(s, 3, relations=[edge("E1", a.claims[0].ref + "@1") | {"producer": G.model_dump()}])
     assert not s.relations and len(s.claims) == 1
+
+
+@pytest.mark.parametrize("scenario, expected", [
+    ("withdraw-before", 1), ("withdraw-after", 0), ("reversed", 0),
+    ("append", 0), ("repeat", 0), ("same-leaf", 0), ("independent", 1),
+    ("withdraw-objection", 0), ("empty", 1), ("direct", 0),
+])
+def test_refutation_original_paths(s, scenario, expected):
+    from anthill.reasoning.provenance import active_refutations
+
+    events = []
+
+    def add(*relations, **data):
+        commit = write(s, len(events), relations=list(relations), **data)
+        events.append(dict(kind="cognition_committed", task_id=s.task_id,
+                           payload=commit.model_dump(mode="json")))
+        return commit
+
+    def withdraw(row):
+        assert s.retract(row.ref, "g", "invalid")
+        events.append(dict(kind="relation_retracted", task_id=s.task_id,
+                           actor="g", relation_ref=row.ref, reason="invalid"))
+
+    initial = add(claims=[C, dict(C, ref="local:d")], hypotheses=[H])
+    c, d = [x.ref + "@1" for x in initial.claims]
+    h = initial.hypotheses[0].ref + "@1"
+    objection = edge(c, h, "REFUTES", "contradiction")
+    grounding = edge("E1", c)
+    live = dict(M)
+    if scenario == "direct":
+        add(edge("E1", h, "REFUTES", "direct"))
+        del live["E1"]
+    elif scenario == "empty":
+        add(objection)
+    elif scenario == "reversed":
+        add(objection, grounding)
+        del live["E1"]
+    else:
+        g, = add(grounding).relations
+        if scenario == "withdraw-before":
+            withdraw(g)
+        if scenario == "independent":
+            add(edge("E2", d), edge(d, c))
+        r, = add(objection).relations
+        if scenario in {"withdraw-after", "same-leaf"}:
+            withdraw(g)
+            if scenario == "same-leaf":
+                add(edge("E1", d), edge(d, c))
+        elif scenario == "withdraw-objection":
+            withdraw(r)
+        else:
+            del live["E1"]
+            if scenario in {"append", "repeat"}:
+                add(edge("E2", c))
+                if scenario == "repeat":
+                    add(objection)
+    replay = EpistemicState.from_events(s.case_id, events, task_id=s.task_id)
+    assert len(list(active_refutations(replay, h, live.get, events))) == expected
+
+
+@pytest.mark.parametrize("source", ["E1", "claim"])
+@pytest.mark.parametrize("kind", ["GROUNDS", "SUPPORTS", "REFUTES"])
+@pytest.mark.parametrize("target", ["claim", "hypothesis"])
+@pytest.mark.parametrize("read", [False, True])
+def test_new_relation_content_matrix(s, source, kind, target, read):
+    from anthill.host.grounding import require_content
+    from anthill.reasoning.provenance import check_directions
+
+    first = write(s, 1, claims=[C], hypotheses=[H], relations=[edge("E1", "local:c")])
+    src = first.claims[0].ref + "@1" if source == "claim" else source
+    dst = first.hypotheses[0].ref + "@1" if target == "hypothesis" else "local:d"
+
+    def validate(commit, fields):
+        check_directions(s, commit, fields, lambda pin, field: M[pin.ref], M.get,
+                         lambda refs: require_content(lambda ref, _: read, refs))
+
+    def submit():
+        write(s, 2, claims=[dict(C, ref="local:d")], validate_relations=validate,
+              relations=[edge(src, dst, kind, "observed")])
+
+    if not read and source == "E1" and (target == "claim" or kind != "GROUNDS"):
+        with pytest.raises(ContractViolation, match="EVIDENCE_CONTENT_REQUIRED"):
+            submit()
+        assert len(s.claims) == len(s.relations) == 1
+    else:
+        submit()
+        assert len(s.claims) == len(s.relations) == 2
+
+
+def test_bound_evidence_cannot_resolve_to_delivered_topology(s, monkeypatch):
+    from unittest.mock import Mock
+
+    from anthill.reasoning import tools
+    from anthill.topology.pool import TopologyPool, UpsertNode, content
+    from anthill.topology.versions import entity_ref, topology_version
+
+    first = write(s, 1, claims=[C], relations=[edge("E1", "local:c", "SUPPORTS", "fact")])
+    c = first.claims[0].ref + "@1"
+    pool = TopologyPool(case_id=s.case_id)
+    pool.apply(UpsertNode(id="E1", type="interface", sources=["E2"], basis="observed"))
+    key = entity_ref("node", "E1")
+    basis = {key: content(pool.nodes["E1"])}
+    delivered = {c, key + "@" + topology_version(basis[key])}
+    tx = Mock()
+    tx.instances.return_value = {"v": {"capability": V.role, "turn": "T2"}}
+    tx.turn.return_value = ("v", {"tool_calls": [{"id": "c"}]}, False)
+    tx.actions.return_value = []
+    material = Mock(return_value=None)
+    monkeypatch.setattr(tools, "load_task_graph", lambda *a: s)
+    monkeypatch.setattr(tools, "material_delivered", lambda *a: delivered)
+    monkeypatch.setattr(tools, "assigned_hypotheses", lambda *a: ())
+    proposal = tools.RecordClaims.model_validate(dict(
+        claims=[dict(statement="d", name="d")],
+        relations=[dict(source=c, target="local:d", relation="SUPPORTS", reason="r")],
+    ))
+    with pytest.raises(ContractViolation, match="COGNITION_MATERIAL_NOT_DELIVERED"):
+        tools.commit_cognition(tx, s.case_id, "v", proposal, material=material,
+                               topology_basis=lambda: basis)
+    material.assert_called_once_with(tx, s.case_id, "E1")
+    tx.record.assert_not_called()
+    assert len(s.claims) == len(s.relations) == 1

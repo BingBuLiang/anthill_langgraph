@@ -92,6 +92,8 @@ class RecordClaims(StrictModel):
     Relevant discoveries outside the hypothesis need no link to it. Revise only your own
     claims. This does not replace a report. Links are optional. SUPPORTS backs the target.
     REFUTES contradicts it. Ruling out a competitor does not refute the target.
+    When linking Evidence to a Claim or using it to support or refute a hypothesis,
+    you must have received the complete excerpt. Original observation text counts.
     Success returns claim versions and link count. A rejected batch saves nothing."""
 
     claims: tuple[ClaimProposal, ...] = Field(

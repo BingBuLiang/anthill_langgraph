@@ -31,7 +31,7 @@ from anthill.host.report_authority import (
 )
 from anthill.host.validation import report_paths
 from anthill.reasoning.graph import load_task_graph
-from anthill.reasoning.provenance import active_refutations, result_hypothesis, unverified_neutral
+from anthill.reasoning.provenance import active_refutations, result_hypothesis
 from anthill.reasoning.records import BoundRef
 from anthill.topology.versions import topology_ref, topology_version
 
@@ -85,7 +85,9 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
     """Use one graph, report set and verified byte cache for this transaction."""
     case_id = case.case_id
     epochs = current_epochs(tx, case_id)
-    state = load_task_graph(tx, case_id, actor)
+    task_id = tx.instances(case_id)[actor]["task_id"]
+    events = tx.cognition_events(case_id, task_id) if task_id is not None else ()
+    state = load_task_graph(tx, case_id, actor, events=events)
     if state is None:
         raise ContractViolation("DIAGNOSTIC_TASK_REQUIRED")
     received = material_delivered(tx, case_id, actor)
@@ -160,7 +162,7 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                 require_selected_reports(
                     target, action.reports, field, current=current, delivered=delivered,
                 )
-                conflicts = list(active_refutations(state, target, material))
+                conflicts = list(active_refutations(state, target, material, events))
                 if conflicts:
                     ids = {ref: name for name, ref in state.relation_ids().items()}
                     rows = []
@@ -244,10 +246,6 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
             adopted = [(ref, target) for target, refs in reports.items() for ref in refs]
             if len(adopted) > 16 or len(set(adopted)) != len(adopted):
                 raise ContractViolation("RCA_INVALID_REPORT_SELECTION")
-            # Keep direct assertions distinct from exact Claim and REPORT citations
-            # until all selected reviews have passed their delivery/target checks.
-            claims = {pin for citation in citations for pin in citation.claims}
-            proven, tentative = set(), set()
             paths = report_paths(action.reports) if action.kind == "PARTIAL" else {}
             for target, refs in reports.items():
                 path = paths.get(target, "reports")
@@ -255,23 +253,10 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                     field = f"{path}[{i}]"
                     if citation := adopt_report(ref, target):
                         citations.append(citation)
-                        review = current[ref, target]
-                        checked = review["verdict"] in {"SUPPORTED", "REFUTED"}
-                        scope = proven if checked else tentative
-                        for pin in review["references"]:
-                            scope.update(review["claim_basis"][pin]["relations"])
             if action.kind == "PARTIAL" and not citations:
                 field = "basis"
                 raise ContractViolation("PARTIAL_SUBSTANTIVE_BASIS_REQUIRED")
             require_content(received_span, direct, result_ref=result_ref)
-            if claims or tentative:
-                edges = (e for e in state.active_relations
-                         if e.target in claims or e.ref in tentative)
-                required = unverified_neutral(state, edges, proven=proven)
-                require_content(
-                    received_span, required, "basis" if claims else "reports",
-                    result_ref=result_ref,
-                )
         except (PermissionDenied, ContractViolation) as error:
             if isinstance(error, RawOutputError) or str(error).startswith("EVIDENCE_ARCHIVE_INTEGRITY"):
                 raise

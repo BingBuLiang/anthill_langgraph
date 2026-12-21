@@ -775,11 +775,15 @@ def test_shared_claim_checks_original_delivery_without_granting_source_access(
     with store.transaction() as tx:
         pin = independent_capture(tx)
         if producer_received:
-            tx.record(CASE, kind="material_delivered", actor=ROOT, turn="root-turn", refs=[pin],raw_spans=[pin])
+            tx.end_turn(CASE, "root-turn")
+            show_windows(tx, ROOT, "read-source", tx.span(CASE, pin))
+            tx.claim_turn(CASE, ROOT, "root-write")
+            tx.record(CASE, kind="material_delivered", actor=ROOT, turn="root-write",
+                      refs=[pin], raw_spans=[pin])
         producer = Producer(role="diagnosis.general", instance_handle=ROOT)
         claim = Claim(ref="claim:shared", statement="Closed.", version=1, producer=producer)
         edge = Relation(
-            source=BoundRef(ref=pin, version=pin), citation_receipt_ids=("root-turn",),
+            source=BoundRef(ref=pin, version=pin), citation_receipt_ids=("root-write",),
             target=BoundRef(ref=claim.ref, version=1),
             relation="GROUNDS",
             producer=producer,
@@ -787,7 +791,7 @@ def test_shared_claim_checks_original_delivery_without_granting_source_access(
         commit = CognitionCommit(
             case_id=CASE,
             producer=producer,
-            invocation="root-turn",
+            invocation="root-write",
             tool_call_id="shared",
             request_digest="shared",
             claims=(claim,),
@@ -798,7 +802,7 @@ def test_shared_claim_checks_original_delivery_without_granting_source_access(
             CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=["claim:shared@1"]
         )
         if producer_received:
-            with pytest.raises(ContractViolation, match="EVIDENCE_CONTENT_REQUIRED"):
+            with pytest.raises(ContractViolation, match="REPORT_INDEPENDENT_EVIDENCE_REQUIRED"):
                 assess(tx, "claim:shared@1")
             show_windows(tx, HVA, "review-read", tx.span(CASE, pin))
             ref = assess(tx, "claim:shared@1")
@@ -1321,3 +1325,82 @@ def test_result_reference_precedes_support_and_basis(authority):
             propose_result(tx, CASE, ROOT, action)
         assert not tx.saved_result(CASE, "R1")
         assert sum(e["kind"] == "cognition_committed" for e in tx.diagnosis_events(CASE)) == 4
+
+
+def test_shared_parallel_edges_freeze_and_withdraw_independently(authority):
+    from anthill.host.report_authority import current_reports
+    from anthill.reasoning.graph import load_task_graph
+
+    store, _ = authority
+    with store.transaction() as tx:
+        pin = independent_capture(tx)
+        show_windows(tx, HVA, "read-second", tx.span(CASE, pin))
+        producer = Producer(role="diagnosis.verifier", instance_handle=HVA)
+        c = BoundRef(ref="claim:parallel", version=1)
+        ref = c.ref + "@1"
+        g = Relation(source=BoundRef(ref=pin, version=pin), target=c,
+                     producer=producer, relation="GROUNDS")
+        support = g.model_copy(update={"relation": "SUPPORTS", "reason": "Observed."})
+
+        def add(name, *edges, claims=()):
+            batch = CognitionCommit(case_id=CASE, producer=producer, invocation="read-second",
+                                    tool_call_id=name, request_digest=name,
+                                    claims=claims, relations=edges)
+            tx.record(CASE, kind="cognition_committed", task_id="T0",
+                      payload=batch.model_dump(mode="json"))
+
+        claim = Claim(ref=c.ref, statement="Observed.", version=1, producer=producer)
+        add("parallel", support, g, claims=[claim])
+        for actor in (ROOT, HVA):
+            tx.record(CASE, kind="material_delivered", actor=actor, turn="claims", refs=[ref])
+        assert pin not in material_delivered(tx, CASE, ROOT)
+        action = dict(kind="PARTIAL", summary="Link.", unresolved=["Peer."], basis=[ref])
+        saved = propose_result(tx, CASE, ROOT, action)
+        assert admit_finish(tx, CASE, ROOT, [saved]).evidence_ids == (pin,)
+        mid = assess(tx, ref)
+        add("append", g.model_copy(update={"source": BoundRef(ref=FACT, version=FACT)}))
+        state = load_task_graph(tx, CASE, ROOT)
+        assert current_reports(tx, CASE, ROOT, state)[mid, TARGET]["source_pins"] == (pin,)
+        tx.record(CASE, kind="relation_retracted", task_id="T0", actor=HVA,
+                  relation_ref=g.ref, reason="Wrong basis.")
+    with SQLiteDomainStore(store.path).transaction(write=False) as tx:
+        state = load_task_graph(tx, CASE, ROOT)
+        assert state is not None
+        assert support in state.active_relations and g not in state.active_relations
+        assert not current_reports(tx, CASE, ROOT, state)
+
+
+@pytest.mark.parametrize("cycle", [False, True])
+def test_unsubstantiated_claim_cannot_hide_behind_valid_report_source(authority, cycle):
+    from anthill.evidence.sources import evidence_source
+    from anthill.reasoning.proposals import RecordClaims
+    from anthill.reasoning.tools import commit_cognition
+
+    store, _ = authority
+    with store.transaction() as tx:
+        raw = tx.observation(CASE, "O1").raw_output_refs[0]
+        pin = register_span(tx, CASE, "O1", raw, 0, b"observed").span_id
+        claims = [dict(name="fact", statement="Fact.", sources=[pin]),
+                  dict(name="a", statement="Candidate.", sources=["local:b"] if cycle else [],
+                       supports=[dict(target=TARGET, reason="Possible link.")])]
+        if cycle:
+            claims.append(dict(name="b", statement="Other.", sources=["local:a"]))
+        tx.save_reply(CASE, "root-turn", dict(tool_calls=[dict(id="write")]))
+        result = commit_cognition(
+            tx, CASE, ROOT, RecordClaims.model_validate(dict(claims=claims)),
+            material=lambda tx, case, ref: evidence_source(tx, case, ref)[1].span_id,
+            topology_basis=dict,
+        )
+        fact, empty = result["claims"][:2]
+        assert pin not in material_delivered(tx, CASE, ROOT)
+        for actor in (HVA, ROOT):
+            tx.record(CASE, kind="material_delivered", actor=actor, turn="claims",
+                      refs=[fact, empty])
+        args = dict(coverage="PARTIAL", verdict="SUPPORTED", reason="Check.",
+                    references=[fact, empty])
+        with pytest.raises(ContractViolation, match="REPORT_EVIDENCE_DENIED"):
+            validate_report(tx, CASE, HVA, REQUEST, args, resolve=lambda *a: a[-1])
+        with pytest.raises(ContractViolation, match="CLAIM_NO_EVIDENCE_BASIS"):
+            propose_result(tx, CASE, ROOT, dict(kind="PARTIAL", summary="Link.",
+                                                unresolved=["Peer."], basis=[empty]))
+        assert assess(tx, fact)

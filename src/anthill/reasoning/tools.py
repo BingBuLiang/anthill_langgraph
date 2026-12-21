@@ -123,14 +123,17 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
             if not basis or topology_version(basis) != version:
                 raise ReferenceIssue("STRUCTURE", "STALE", field, ref)
             return BoundRef(ref=key, version=version)
-        pin = material(tx, case_id, ref)
-        if pin is None or (pin not in delivered and not (ref.startswith("E") and pin == ref)):
+        return evidence(BoundRef(ref=ref, version=ref), field)
+
+    def evidence(pin, field):
+        ref = pin.ref
+        if pin.version != ref or material(tx, case_id, ref) != ref:
             raise ReferenceIssue(
                 "COGNITION_MATERIAL", "NOT_DELIVERED", field, ref,
                 guidance=f"{ref} is unavailable. Use a current authorized Evidence ID or a delivered source.",
                 details={"referenceable": False},
             )
-        return BoundRef(ref=ref, version=pin)
+        return pin
 
     def structure_version(ref):
         basis = topology_basis().get(ref)
@@ -138,7 +141,7 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
 
     def validate_relations(commit, fields):
         check_directions(
-            state, commit, fields, bound, structure_version,
+            state, commit, fields, evidence, structure_version,
             partial(require_content, received_content(tx, case_id, actor)),
         )
 
