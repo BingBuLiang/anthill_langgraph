@@ -621,13 +621,15 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
             if call_id is None:
                 index.append(event)
                 continue
-            # Surface no-change outcomes immediately, without copying the tool payload.
+            # Surface save and no-change outcomes without copying the tool payload.
             receipt = {
                 "turn": event["turn"], "ordinal": event["ordinal"], "name": event["name"],
                 "native_tool_call_id": call_id,
             }
             result = event.get("result")
-            if isinstance(result, dict):
+            if event["name"] == "save_diagnosis" and event.get("status") in {"SAVED", "UNCHANGED"}:
+                receipt["status"] = event["status"]
+            elif isinstance(result, dict):
                 status = result.get("status")
                 if result.get("raw_delivery") == "ALREADY_VISIBLE":
                     status = "ALREADY_VISIBLE"

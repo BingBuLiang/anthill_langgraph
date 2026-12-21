@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from test_p2_material_visibility import READ, READ_POLICY, Replay
 from test_runtime_evaluation import CASE, GDA, WAIT, diagnose, feedback_from_wire
+from test_runtime_p2a import ABSTAIN
 
 from anthill.host.tools import ACTIONS
 from anthill.context.feedback import repetition_feedback
@@ -429,6 +430,40 @@ def test_q37_exact_interleaved_history_and_terminal_error(tmp_path):
                     assert item["field_path"] == item["repair"] == "basis[6]"
                     detail = history[13 + count][1][-1]["detail"][0]
                     assert "basis[6]" in item["reason"] and detail["next_step"] in item["guidance"]
+
+
+async def test_q58_repeated_save_status_on_wire(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "save.db")
+    changed = ("save_diagnosis", {"kind": "ABSTAIN", "reason": "The required capture is missing."})
+    steps = iter([[ABSTAIN], [ABSTAIN], [ABSTAIN], [changed],
+                  [("finish_diagnosis", {"results": ["R2"]})]])
+    submitted = []
+    result, wires = await diagnose(store, monkeypatch, lambda _: next(steps), submitted=submitted)
+    assert result.status == "ABSTAINED"
+    saved = [e["ref"] for e in result.diagnosis_trace if e["kind"] == "result_proposed"]
+    assert saved == ["R1", "R2"]
+
+    # Inspect the index separately. Merging the native receipt would mask a missing status.
+    expected = [("R1", "SAVED"), ("R1", "UNCHANGED"), ("R1", "UNCHANGED"), ("R2", "SAVED")]
+    for i, (ref, status) in enumerate(expected, 1):
+        [receipt] = wires[i]["projection"]["feedback"]
+        native = json.loads(submitted[i]["messages"][-2]["content"])
+        assert native["result"] == ref and native["status"] == status
+        assert receipt["status"] == status and "result" not in receipt
+        if status == "SAVED":
+            assert "repetition_feedback" not in wires[i]
+        else:
+            hint = wires[i]["repetition_feedback"]
+            assert hint["tool"] == "save_diagnosis" and hint["count"] == i
+            assert hint["outcome"] == "EXECUTED" and hint["status"] == "UNCHANGED"
+            assert "finish_diagnosis" in hint["guidance"]
+
+
+def test_rejected_save_keeps_its_error_without_finish_advice():
+    history = [exchange(turn, "save_diagnosis", {}, error="INVALID_ACTION") for turn in ("a", "b")]
+    hint = repetition_feedback(history)
+    assert hint["status"] == "REJECTED" and hint["reason_code"] == "INVALID_ACTION"
+    assert "finish_diagnosis" not in hint.get("guidance", "")
 
 
 def test_finish_feedback_keeps_distinct_names_for_the_same_error():

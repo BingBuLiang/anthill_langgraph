@@ -540,6 +540,9 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
         code = event.get("reason_code") or detail.get("code") or result.get("error_code")
         notice = {"tool": name, "last_tool_call_id": call["id"], "count": count, "count_unit": "calls",
                   "outcome": status, "status": result.get("status", status)}
+        if name == "save_diagnosis" and status == "EXECUTED":
+            # The result is a Result ID. The save status lives on the receipt itself.
+            notice["status"] = event.get("status", notice["status"])
         if result.get("status") == "ALL_OBSERVATION_TEXT_DELIVERED":
             notice.update(new_material=False, reason="No unseen capture text remains.",
                           guidance="Use the delivered text or specify a range to restore it.")
@@ -601,6 +604,12 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
                 notice["guidance"] = advice
             elif detail.get("reason"):
                 notice["guidance"] = "See the admission reason and commands in the tool response."
+        elif name == "save_diagnosis" and notice["status"] == "UNCHANGED":
+            notice.update(
+                reason="This diagnosis result is already saved.",
+                guidance="Reuse the saved Result ID. If the diagnosis is ready to close, "
+                         "use finish_diagnosis in a separate turn.",
+            )
         else:
             notice.update(reason="Same execution result. No distinct result recorded.")
         if result.get("cli_status"):
