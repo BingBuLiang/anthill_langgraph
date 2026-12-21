@@ -95,7 +95,11 @@ async def test_first_result_reaches_next_turn_once(tmp_path, monkeypatch, new):
     assert result["name"] == new[0] and result["outcome"] == "EXECUTED"
     if new == SEARCH:
         hit = result["result"]["matches"][0]
-        assert hit["line"] == 1 and hit["text"] == "command\n"
+        assert hit == {"line": 1, "read": {"observation": "O1", "lines": [1, 2]}}
+        assert seen[-1]["projection"]["observation_summary"][0]["visible_ranges"] == [[0, 8]]
+        assert json.dumps(seen[-1]).count("command\\n") == 1
+        receipt = [e for e in events(store) if e["kind"] == "material_delivered"][-1]
+        assert receipt["raw_spans"] == ["window:O1:0:8"]
     assert events(store)[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"
 
 

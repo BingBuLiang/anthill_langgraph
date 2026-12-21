@@ -133,27 +133,25 @@ async def test_evicted_range_can_be_restored_despite_guard(tmp_path, monkeypatch
         if i == restore + 1:
             result = ctx["projection"]["feedback"][0]["result"]
             assert result["text"] == "command-marker\n"
-        return [review] if i <= restore + 3 else [WAIT]
+        assert i <= loop.NO_PROGRESS_LIMIT
+        return [review]
 
     captures = {"EXAMPLE": {"ip addr": "command-marker\n"}, "OTHER": {"ip addr": "other\n"}}
     _, contexts, _ = await run_captures(
         store, monkeypatch, respond, captures, submitted=wires,
         provider_options={"provider_input_token_count": count},
     )
-    assert len(wires) == restore + 6
+    assert len(wires) == 1 + loop.NO_PROGRESS_LIMIT
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
-    assert not any(e.get("reason_code") == BLOCK for e in log)
     turns = [e for e in log if e["kind"] == "invoked"]
     assert bool(turns[restore].get("read_guard")) == (reviews == 5)
     assert turns[restore]["no_progress_rounds"] == reviews + 1
-    after = turns[restore + 1:restore + 5]
-    assert [t.get("no_progress_rounds", 0) for t in after] == [0, 1, 2, 3]
-    assert all("read_guard" not in t and "blocked_rounds" not in t for t in after)
-    assert all("stall_feedback" not in ctx for ctx in contexts[restore + 1:restore + 4])
-    notice = contexts[restore + 4]["stall_feedback"]
-    assert notice["reason_code"] == "REPEATED_READ" and notice["repeated_rounds"] == 3
-    assert "remaining_corrections" not in notice
+    assert [t.get("no_progress_rounds", 0) for t in turns[1:]] == list(range(8))
+    assert [c["stall_feedback"]["remaining_corrections"] for c in contexts[-3:]] == [3, 2, 1]
+    blocked = [e["turn"] for e in log if e.get("reason_code") == BLOCK]
+    assert blocked == [t["turn"] for t in turns[restore + 1:]]
+    assert log[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"
 
 
 @pytest.mark.parametrize("scenario", ["restore", "restore_first", "cached_cli", "invalid_range"])
@@ -197,7 +195,8 @@ async def test_last_blocked_read_with_evicted_sibling(tmp_path, monkeypatch, sce
     assert [n["reason_code"] for n in notices] == ["REPEATED_READ"] * 3
     assert [n["repeated_rounds"] for n in notices] == [5, 5, 5]
     assert [n["remaining_corrections"] for n in notices] == [3, 2, 1]
-    assert sum(e.get("reason_code") == BLOCK for e in log) == (2 if first else 3)
+    denials = (2 if first else 3) + int(scenario != "invalid_range")
+    assert sum(e.get("reason_code") == BLOCK for e in log) == denials
     batch = [e for e in log if e["kind"] == "action" and e["turn"] == turns[8]["turn"]]
     review, sibling = batch[::-1] if first else batch
     if first:
@@ -209,12 +208,12 @@ async def test_last_blocked_read_with_evicted_sibling(tmp_path, monkeypatch, sce
         assert len(wires) == 9 and log[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"
     else:
         assert sibling["result"]["_redelivered"] and sibling["result"]["text"] == text
-        assert len(wires) == 12 and text.strip() in json.dumps(wires[9])
-        assert all("stall_feedback" not in ctx for ctx in contexts[9:11])
-        assert all("read_guard" not in t for t in turns[9:11])
-        assert [t.get("no_progress_rounds", 0) for t in turns[9:11]] == [0, 1]
+        assert len(wires) == 10 and text.strip() in json.dumps(wires[9])
+        assert contexts[9]["stall_feedback"]["remaining_corrections"] == 0
+        assert turns[9]["read_guard"] and turns[9]["no_progress_rounds"] == 8
         assert [e["outcome"] for e in log if e["kind"] == "action"
-                and e["turn"] == turns[9]["turn"]] == ["EXECUTED"] * 2
+                and e["turn"] == turns[9]["turn"]] == ["REJECTED", "EXECUTED"]
+        assert log[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"
 
 
 async def test_owner_waits_for_verifier_then_reviews_same_material(tmp_path, monkeypatch):
@@ -375,21 +374,22 @@ async def test_partial_visibility_never_blocks_full_review(tmp_path, monkeypatch
             return [B]
         if n == 8:
             assert "tail-marker" in ctx["projection"]["feedback"][0]["result"]["text"]
-            assert "stall_feedback" not in ctx
+            assert ctx["stall_feedback"]["remaining_corrections"] == 10 - n
             return [B]
         if n == 9:
-            assert ctx["projection"]["feedback"][0]["outcome"] == "EXECUTED"
-            assert "stall_feedback" not in ctx
-        return [WAIT]
+            assert ctx["projection"]["feedback"][0]["reason_code"] == BLOCK
+            assert ctx["stall_feedback"]["remaining_corrections"] == 10 - n
+        return [B]
 
     raw = "head-marker" + "x" * 4000 + "\ntail-marker\n"
     await run_captures(store, monkeypatch, respond, {"EXAMPLE": {"ip addr": raw}},
                        submitted=wires, provider_options={"provider_input_token_count": count})
-    assert len(wires) >= 9
+    assert len(wires) == 9
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
     assert any(e.get("read_guard") for e in log)
-    assert not any(e.get("reason_code") == BLOCK for e in log)
+    assert sum(e.get("reason_code") == BLOCK for e in log) == 2
+    assert log[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"
 
 
 async def test_no_progress_mixed_batch_cannot_extend_recovery(tmp_path, monkeypatch):

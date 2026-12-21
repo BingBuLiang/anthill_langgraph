@@ -132,7 +132,7 @@ def test_reused_result_protects_only_latest_submission():
             "diagnostic_coverage": [{"result_ref": "R1"}],
         },
         [("T1", 1, 0, 2), ("T2", 2, 2, 4)],
-        {"folded": ["T1", "T2"], "compact": [], "exits": [], "light": False},
+        {"folded": ["T1", "T2"], "compact": [], "light": False},
     )
     assert view["source_revision"]["presentation"]["folded"] == ["T1"]
     assert view["native_history"] == batch("T2")

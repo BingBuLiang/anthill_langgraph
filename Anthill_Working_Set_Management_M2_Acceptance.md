@@ -1,4 +1,110 @@
-# Anthill Working Set Management · M2 默认启用验收
+# Anthill Working Set Management · M2 最终验收
+
+**总评为部分通过。WS-18 的 R01～R18 和当前版本 M2 功能回归通过。** 默认生产路径原 20 组共 337 项通过。扩大检查仍有三个独立旧库回放失败，修改文件的 Ruff、Pyright 也有基线诊断，不能写成全部检查通过。未发现阻塞新建 Case 或同版本恢复的缺口。建议在单独授权后进入 P7，本轮到 M2 为止。
+
+本节相对 `7b47b658`，依据[详细设计 v1.2](docs/Anthill_Working_Set_Management_Detailed_Design.md)、[实施计划 P6、WS-18](docs/Anthill_Working_Set_Management_Implementation_Plan.md)及下方默认启用验收第 5～8 节。下方原报告保留修复前数据。两次结论不一致时以本节为准。
+
+## 一、生产边界与清理
+
+Working Set 仍是所有新 Case、所有 Agent Instance 唯一的正文选择路径。`load_context → project_context → freeze → select` 在同一快照只选择一次。SCP 容量适配、重投影和重试使用冻结选择。实际覆盖由原 Provider 请求、确认链和有效响应决定。K 仍为 3。Host 只读取既有事实，不驱动 WS-D、WS-C，不写交付回执。未修改 Context、存储结构、工具权限、角色、通信、Graph、Ledger 或任何实验数据。
+
+| 测试或夹具 | 原职责 | 移除内容和原因 | 替代覆盖 |
+|---|---|---|---|
+| [test_evidence_timeline_in_chrome 和 replay_fixture](tests/integration/test_trace_replay_evidence.py) | 展示证据首次注册、确认交付、引用、回退及原始字节 | 移除复制 Q1 v29、删表内片段、改写 user_version、重登记和按旧目录跳过的逻辑。旧实例表没有 i.agent_id，修复前进入时间线前即失败 | 当前 SQLite 新 Case，3 条观测、2 条证据、1 条 GROUNDS，GDA 与 HVA 真实回执。Chrome 离线验证中间无回执状态、引用前后及倒退、命令出错不创建片段、归档与切片 SHA-256 和显示字节 |
+| [test_context_third_pass](tests/integration/test_context_third_pass.py) 的 present 夹具 | 验证折叠时保留待确认的保存结果 | 删除没有调用方读取的空 exits 键 | 保留折叠边界、原生批次断言。检查废弃生命周期键不得写入 Checkpoint 的负向测试仍有效 |
+| [test_resident_count_is_only_a_fact](tests/integration/test_gda_read_recovery.py) 的 context 夹具 | 编号去重、驻留数量与纠正提示 | 原索引只有 version_ref，无法执行 INDEX_ONLY 投影 | 补全当前索引要求的 observation_id、device、command，原断言不变 |
+| [test_first_result_reaches_next_turn_once](tests/integration/test_host_denial_recovery.py) | 首次反馈能被消费一次 | 基线单独复现 matches[0].text 缺失。§7.1 同源正文只出现一次，搜索项可以是定位 | 校验行号、恢复参数、模型输入中的唯一原文、O1 [0,8) 和对应 material_delivered |
+| [test_restores_restart_no_progress_interval](tests/integration/test_working_set_m2.py) 及背景对照 | 复现旧恢复后归零 | 改名 test_periodic_restores_exhaust_no_progress_interval，删除依靠 WAIT 结束的旧预期 | 原始恢复计划、宽限、覆盖和采集次数保留，改验自然停滞 |
+| [Host 无进展](tests/integration/test_host_no_progress.py)、[重复读](tests/integration/test_host_read_loop.py)、[缓存 CLI](tests/integration/test_context_baseline.py)、[Q1 纠正](tests/integration/test_q1_context_retention.py) | 当前不可见时仍允许恢复和消费 | 移除纯历史恢复自动清零、立即解除后续读保护的期望。Q1 T14 复现 O2 前缀，第二次写入的最后机会由 T21 变为 T20 | 保留原始读取顺序、部分可见、原字节、继续页新字节、拒绝数和认知依据检查。恢复后可见的重复请求仍受原守卫约束 |
+
+未删除整个有效用例或文件。原切换开关已不存在。历史折叠夹具仍由重启召回和来源篡改校验调用，予以保留。没有修改旧库或清理共享归档。
+
+## 二、Host 根因和最终判定
+
+修复前 [loop.py](src/anthill/host/loop.py) 的 `_read_progress` 以当前请求不可见作为新进展，未扣除曾经有效交付的范围。该值同时结束 `_read_guard` 的回溯、清零 `_no_progress_rounds`、解除批次中的保护。`_new_batch_result` 还可能把首次出现的搜索词等当作新结果。WS 自身没有无请求循环 Load。
+
+1. [dispatch 和 _visible_repeat](src/anthill/host/dispatch.py#L209) 执行原授权、参数及可见重复检查。只有当前仍完整可见的同源有效缓存命中才受原精确重复拦截。工具执行成功、取得待交付正文和产生调查进展分别判断。
+2. [_read_inputs、_material_action 和 _available](src/anthill/host/loop.py#L257) 复用 [read_attempts、read_event](src/anthill/context/working_set_facts.py#L92)。按 Case 和实例取成功输入前缀，以 Observation、归档摘要、stream 和原始半开字节区间分区。历史页按原 Evidence 绑定。V 为发出动作的实际输入，H 为截至该输入的有效交付并集。拒绝、失败尝试和未来回执不写入 H。只读清单、记录及来源绑定，不重读全部原始配置。
+3. [_read_progress 和 _batch_progress](src/anthill/host/loop.py#L316) 分离 Q−V 和 Q−H。前者产生消费需求，后者才带来原始范围进展。read_observation、缓存 read_cli、inspect_evidence 和历史页按实际范围判断，search_observations 只用附带原文的窗口。新真实采集沿用 new_observation。零命中、定位、ALREADY_VISIBLE、历史恢复或换别名本身不刷新。原请求已记过的即时交付不重复计入，延后首次到达的缺失字节可推进一次。正式协作、认知写入等沿用 [_recovery_progress](src/anthill/host/loop.py#L219) 的原规则。
+4. [_prepare_turn](src/anthill/host/loop.py#L523) 为 [_read_guard](src/anthill/host/loop.py#L332) 和 [_no_progress_rounds](src/anthill/host/loop.py#L396) 共用输入前缀。真实进展和原有执行依据变更、正式事件边界仍能结束旧区间。纯恢复不解除后续轮守卫。[_new_batch_result](src/anthill/host/loop.py#L1015) 保留独立拒绝纠正的首次结果机会，通用计数不再由材料选择器刷新。
+5. [_commit_actions](src/anthill/host/loop.py#L1039) 处理全批，分别汇总可用性差集和进展。最后一次纠正获得旧正文时仍给消费输入，剩余纠正为 0。仍有可交付余段时，对照 WS pending 和现有授权、可恢复性保留交付机会。已耗尽时 [dispatch、complete_external、_record_action](src/anthill/host/dispatch.py#L432) 在动作记账前根据实际结果判断，尚无进展时不接受新的纯旧加载，返回原重复读拒绝码，不留新交付义务。继续处理同批其他行动，包括后续有效写入。工具原有计量保留。
+6. 没有进展和待消费正文时，按原关系等待或以 EXECUTION_LOOP_STALLED 退出。[_quiescence](src/anthill/host/loop.py#L467) 对正文动作也要求能关联有效输入，防止纯恢复续领全局纠正。原等待、消息、协作和退出控制保留。未新增计数器、状态机或持久化字段。
+
+## 三、修复前后及有限退出依据
+
+| 同一受控输入 | 修复前 | 修复后 |
+|---|---|---|
+| 首次 T2 展示，T7 背景退出，无恢复 | T10 停滞 | T10 停滞，实际采集一次 |
+| 计划 T7、T13、T19 恢复 | T8、T14、T20 展示，4、5、5 分别清零，T21 仍能运行 | T7 为 4，T8 为 5，T10 停滞，未到 T13。T8 重新交付 O1 [0,13) |
+| 容量压力下单源和双源交替 | 反例可到 T14，恢复刷新区间 | T3、5、7、9 请求，T4、6、8、10 消费。T10 停滞，采集分别为 1、2 次 |
+| 最后纠正恢复，再请求另一旧行 | 修改前新建的 window、search、inspect 三组均超过断言上界 | 窗口、搜索、缓存 CLI 到 T10，需先登记的 Evidence 到 T11。最后请求被拒，未产生额外待交付正文 |
+
+读保护阈值 5，纠正机会 3，通用上限 8，均未调整。R03～R05 的首次采集和首次拓扑结果占两轮，T3～T10 的入口计数为 0～7，最后三轮反馈为 3、2、1。T9 的材料于 T10 消费，故上界为 2 + 8。R11 在首次采集后连续复查，最后一次纠正才恢复，上界为 1 + 8 + 1，先登记 Evidence 则再加一轮。消费轮入口计数为 8，剩余机会为 0。以上各组均断言真实终止原因 EXECUTION_LOOP_STALLED，没有脚本 WAIT、异常或 SDK 限额代替退出。
+
+这些上界适用于无新进展、无合法等待、必要交付已兑现的指定序列。原材料若被容量延期，继续核验实际余段，不能把首次消费轮当作无条件截止轮。未对永久无容量、无限外部消息或持续产生新材料的场景承诺上述上界。
+
+## 四、R01～R18 实测
+
+主要用例见 [WS-18](tests/integration/test_working_set_ws18.py)、[M2](tests/integration/test_working_set_m2.py)、[Host 无进展](tests/integration/test_host_no_progress.py)和[读保护](tests/integration/test_host_read_loop.py)。使用临时 SQLite、新 Case、RecordedInventory、离线 SDK 与实际 Host、Context。成功输入按 turn、attempt、wire_sha256 配对，核对原始范围、material_delivered 和有效响应。下表轮次按实例计算。
+
+| 编号 | 结果 | 实测依据 |
+|---|---|---|
+| R01 | 通过 | 默认不恢复，T7 后没有自动重载，T10 停滞 |
+| R02 | 通过 | 默认整理后 T7 主动请求，T8 原文完整出现一次且有效消费 |
+| R03 | 通过 | 原周期计划 T10 退出，首次恢复未清零，仍只采集一次 |
+| R04 | 通过 | 双源交替，首次补回 O1 [9,11)，之后依次恢复 O2、O1、O2 的 [0,11)，T10 停滞 |
+| R05 | 通过 | 交替读取和搜索 [0,10)、[10,20)，两个关键词，共四次恢复，一次采集，T10 停滞 |
+| R06 | 通过 | 剩余 0 次纠正的消费轮成功登记新假设，下一轮计数归零并继续调查 |
+| R07 | 通过 | O2 [8190,8196) 跨越旧前缀，新尾段生效。另验 [10,22) 中仅 [20,22) 为新字节 |
+| R08 | 通过 | 搜索恢复旧行得到有效回执，REUSED_QUERY 与换关键词不能刷新预算 |
+| R09 | 通过 | 新命中及混合命中的尾段有原始正文和对应回执，后续能登记证据。零命中和仅定位对照停滞 |
+| R10 | 通过 | 仍可见的精确重复读受原保护。部分可见可恢复，补全后继续拦截重复 |
+| R11 | 通过 | 末轮恢复 O2 第一行 [0,8)，下一输入只有第一行，第二行未进入，消费后停滞 |
+| R12 | 通过 | 恢复前后两种批次顺序都成功登记假设。混合无意义复查的批次仍有限退出 |
+| R13 | 通过 | 503 重试反馈和预算一致，同一轮一次确认。原 M2 容量重试另验改变输入后成功尝试的范围和保护 |
+| R14 | 通过 | 末次纠正已提交动作前缀、最终消费已保存响应两处中断，重开 SQLite 后逐轮范围、计数、动作数和停滞原因与连续执行一致。原 M2 独立子进程恢复也通过 |
+| R15 | 通过 | 所有者已见 O1 [0,34)，接收者首次得到 [0,8) 后从 1 归零，共一次物理采集 |
+| R16 | 通过 | 两次独立采集具有相同正文摘要，不同 Observation 和采集时间，第二次继续产生进展 |
+| R17 | 通过 | 所有者等待期间验证者继续执行并提交有效报告。合法协作没有误触停滞 |
+| R18 | 通过 | 新尾段实际补齐仅计一次。旧范围末轮分段或整段延期，T11、T12 剩余均为 0，T12 完成消费后停滞 |
+
+## 五、回归、静态检查和遗留项
+
+| 范围 | 结果 |
+|---|---|
+| 默认生产路径原 20 组，含 host_no_progress、host_read_loop、Context、SCP、Provider | 337 通过 |
+| 全部 Working Set 单元和集成 | 76 通过，含 16 项 WS-18 专项参数化场景 |
+| 额外 Evidence、denial recovery、search、provider、history、协作与相关回归 | 379 通过，显式排除 3 个历史 Q37 回放参数 |
+| 当前适用 Trace Replay | 9 通过，含离线 Chrome、并行 SDK 归档与无归档、实例过滤、请求核对 |
+| 扩大到旧归档的独立探测 | 9 通过、3 失败、6 个原有条件跳过、1 个 Q37 用例排除。旧 Q1 v25 的 test_current_complete 和 test_sdk_request_and_provider_usage_match_original_records、v30 的 test_topology_layers_in_chrome 被 v35 存储版本检查拒绝。另 6 项依赖缺失的 12 月 8 日归档。均未计入通过 |
+| 修改的 Python 文件 | Ruff 49 → 46，Pyright 264 → 262。按文件与诊断消息多重集对比无新增，全量仍未清零。F401、F821 和两份 Working Set 专项文件 Ruff、Pyright 通过。git diff --check 通过 |
+
+各组有交集，不累计。扩大探测中三个旧库用例不属于本轮 v29 Evidence Timeline 夹具，保留用例及归档，未新增跳过、伪造版本或迁移。历史不可恢复范围、容量中间试算仍受原审计限制。未运行正式 Q37、付费模型或真实设备实验。
+
+相对本轮基线，生产代码仅 Host 两文件，**新增 177 行、删除 66 行**。测试 **新增 455 行、删除 130 行**，含新增专项文件 297 行。按 git diff --numstat 与新文件对 /dev/null 计数，排除报告和既有无关修改。未暂存或提交。
+
+复现命令在仓库根目录执行。
+
+```bash
+export PYTHONPATH=.
+uv run pytest -q tests/integration/test_{context_baseline,context_second_pass,context_third_pass,context_fourth_pass,context_v02,provider_capacity,provider_recovery,evidence_lifecycle,evidence_residency,host_concurrent_scheduling,host_no_progress,hva_runtime,working_set_m2,working_set_projection,working_set_reconstruction,runtime_evaluation,host_read_loop,recall_context,scp_default_retain,q1_context_retention}.py --tb=short
+uv run pytest -q tests/integration/test_working_set*.py tests/unit/test_working_set*.py --tb=short
+uv run pytest -q tests/unit/test_{*evidence*,context_knowledge}.py tests/integration/test_{evidence_batch1,agent_instances,realignment_p3_search_locators,repeated_history_folding,interaction_history_completion,ledger_repairs,task_graph_runtime,host_denial_recovery,host_rejected_loop,runtime_provider,gda_read_recovery}.py -k 'not test_q37_sdk_history' --tb=short
+uv run --with playwright pytest -q tests/integration/test_trace_replay_{evidence,instances,concurrent}.py tests/integration/test_trace_replay.py::RequestArchiveTest::test_missing_or_mismatched_request_is_never_projected tests/integration/test_trace_replay.py::RequestArchiveTest::test_recorded_body_is_not_claimed_as_original_wire --tb=short
+# 含三个旧库失败的扩大探测
+uv run --with playwright pytest -q tests/integration/test_trace_replay*.py -k "not test_current_stopped_with_saved_candidate" --tb=short
+files=(src/anthill/host/loop.py tests/integration/test_{host_no_progress,host_read_loop,working_set_m2,trace_replay_evidence,q1_context_retention}.py src/anthill/host/dispatch.py tests/integration/test_{context_third_pass,host_denial_recovery,working_set_ws18}.py tests/integration/test_context_baseline.py tests/integration/test_gda_read_recovery.py)
+uv run ruff check "${files[@]}"
+uv run pyright "${files[@]}"
+uv run ruff check --select F401,F821 "${files[@]}"
+uv run ruff check tests/integration/test_working_set_{ws18,m2}.py
+uv run pyright tests/integration/test_working_set_{ws18,m2}.py
+git diff --check
+```
+
+---
+
+# 历史记录 · M2 默认启用验收（WS-18 修复前）
 
 **Working Set 已成为所有新 Case 和所有实例的唯一生产正文选择路径。** 相对 `4b2a154a`，生产默认路径通过原 20 组集成测试，原 27 项失败全部复测通过。**WS-18 仍未通过**。本轮按明确授权启用，保留 Host 进展判定风险，未进入 P7。旧 Q1 回放工具的独立兼容性失败见第 7 节。
 

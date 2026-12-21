@@ -24,7 +24,11 @@ def context():
         },
         "projection": {
             "diagnostic_hypotheses": [], "feedback": [],
-            "evidence_index": [{"version_ref": f"E{i}"} for i in range(1, 11)],
+            "evidence_index": [
+                {"version_ref": f"E{i}", "observation_id": "O1",
+                 "device": "EXAMPLE", "command": "ip addr"}
+                for i in range(1, 11)
+            ],
             "source_revision": {"presentation": {"evidence_states": ["RESIDENT"] * 10}},
         },
     }

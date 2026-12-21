@@ -165,9 +165,10 @@ async def test_stalled_cli_restores_shortened_or_evicted_window(tmp_path, monkey
             assert result["text"] == data
             if explicit:
                 assert ctx["projection"]["feedback"][1]["result"]["text"] == tail
+                assert "stall_feedback" not in ctx
             else:
                 assert result["reused"]
-            assert "stall_feedback" not in ctx
+                assert ctx["stall_feedback"]["repeated_rounds"] == cut - 1
         return [WAIT]
 
     _, _, reads = await run_captures(

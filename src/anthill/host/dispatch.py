@@ -245,6 +245,7 @@ def _visible_repeat(tx, case_id, actor, invocation, args):
 def dispatch(
     tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=None,
     validate_report=None, admit_finish=None, progressed=False, previous_denial=None,
+    admit_read=None,
 ):
     """Only the persisted response supplies the actor and original action arguments."""
     actor, reply, finished = tx.turn(case_id, turn)
@@ -428,10 +429,10 @@ def dispatch(
             f"Repeated rejection ({event['reason_code']}). Stop repeating this request. "
             "Choose a different valid action now."
         ))
-    return _record_action(tx, case_id, event)
+    return _record_action(tx, case_id, event, admit_read)
 
 
-def complete_external(tx, case_id, turn, ordinal, commit, value, error):
+def complete_external(tx, case_id, turn, ordinal, commit, value, error, *, admit_read=None):
     """Settle an authorized external read without reviving an ended instance."""
     actor, reply, ended = tx.turn(case_id, turn)
     if ended or not tx.external_started(case_id, turn, ordinal):
@@ -475,11 +476,15 @@ def complete_external(tx, case_id, turn, ordinal, commit, value, error):
         )}
     event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal,
                  name=reply["tool_calls"][ordinal]["function"]["name"], **feedback)
-    return _record_action(tx, case_id, event)
+    return _record_action(tx, case_id, event, admit_read)
 
 
-def _record_action(tx, case_id, event):
+def _record_action(tx, case_id, event, admit_read):
     """Commit a local failure and its system receipts with the failed action."""
+    if admit_read and not admit_read(tx, event):
+        event = {k: event[k] for k in ("kind", "actor", "turn", "ordinal", "name")}
+        event.update(outcome="REJECTED", reason_code=REPEATED_READ,
+                     guidance="No further corrections remain for restoring prior material.")
     tx.record(case_id, **event)
     actor = event["actor"]
     if (event["outcome"] == "FAILED" and event.get("reason_code") in {"TOOL_ERROR", "TIMEOUT"}

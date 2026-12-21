@@ -19,9 +19,16 @@ from anthill.context.feedback import (
     action_identity,
     rejection_signature,
     repeated_actions,
-    window_visible,
 )
+from anthill.context.history import historical_sources
+from anthill.context.material_ranges import Ranges, Source, Span
 from anthill.context.projection import load_context, model_input
+from anthill.context.working_set_facts import (
+    read_attempts,
+    read_event,
+    request_access,
+    request_facts,
+)
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
@@ -239,52 +246,100 @@ def _recovery_progress(event):
     )
 
 
-def _confirmed_spans(events, turn):
-    """Match raw delivery to the input of this turn only."""
-    return next((set(e.get("raw_spans", ())) for e in events
-                 if e["kind"] == "material_delivered" and e["turn"] == turn), set())
+@dataclass(frozen=True)
+class _ReadBasis:
+    visible: Ranges
+    seen: Ranges
+    pending: Ranges
+    supplement: bool
 
 
-def _read_progress(action, invocation, confirmed):
-    # An unchanged topology lookup is a locator, not a change to the execution basis.
+def _read_inputs(tx, case_id, actor, history):
+    """Freeze each action's own input prefix, including the successful retry only."""
+    actions = {batch[0]["turn"]: batch for _, batch in history if batch}
+    inputs = {}
+    seen = pending = requested = Ranges()
+    for attempt in read_attempts(tx, case_id, actor):
+        if not attempt.completed:
+            continue
+        # The previous action already got credit for its new ranges. Credit
+        # delayed first delivery only once, never a return of historical bytes.
+        actual = attempt.actual
+        supplement = bool((actual - seen - requested) & pending)
+        pending = (pending | requested) - actual
+        seen |= actual
+        prior = _ReadBasis(actual, seen, pending, supplement)
+        inputs[attempt.turn] = prior
+        requested = Ranges()
+        for action in actions.get(attempt.turn, ()):
+            requested |= _available(tx, case_id, action, prior)
+    return inputs
+
+
+def _material_action(action):
+    result = action.get("result")
+    if action["outcome"] != "EXECUTED" or not isinstance(result, dict):
+        return False
+    name = action["name"]
+    return (
+        name in OBSERVATION_SEARCH_ACTIONS
+        or name in OBSERVATION_READ_ACTIONS and result.get("status") == "OK"
+        or (name == "read_cli" and result.get("status") == "SUCCEEDED"
+            and not result.get("error_code"))
+        or name == "inspect_evidence" and result.get("text") is not None
+        or (name == "recall_context" and "_interaction_page" in result
+            and result["target"]["ref"].startswith("historical:"))
+    )
+
+
+def _available(tx, case_id, action, prior):
+    """Only bytes absent from this input can create a new consumption obligation."""
+    if not _material_action(action):
+        return Ranges()
+    result = action["result"]
+    if result.get("status") == "HISTORICAL_ONLY" or action["name"] == "recall_context":
+        page = result
+        if action["name"] == "recall_context":
+            events = tx.actor_events(case_id, action["actor"], kinds=("action",))
+            pages = historical_sources([*events, (None, action)])
+            page = pages.get((action["turn"], action["ordinal"]))
+            if not page:
+                return Ranges()
+        span = tx.span(case_id, page["evidence_id"])
+        source = Source(case_id, span.observation_id, span.blob_digest, span.stream)
+        return Ranges([Span(source, *page["byte_range"])]) - prior.visible
+    event = read_event(case_id, action, prior.visible,
+                       meaningful=result.get("raw_delivery") != "ALREADY_VISIBLE")
+    return event.load if event else Ranges()
+
+
+def _read_progress(action, prior, delta):
     if action["name"] == "query_topology":
         return False
-    if _recovery_progress(action):
-        return True
-    # A cache hit can restore bytes missing from this invocation's confirmed input.
-    result = action.get("result")
-    if (action["name"] not in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS | {"read_cli"}
-            or action["outcome"] != "EXECUTED" or not isinstance(result, dict)
-            or result.get("error_code")):
-        return False
-    resident = invocation["basis"].get("presentation", {}).get("resident", ())
-    if action["name"] in OBSERVATION_SEARCH_ACTIONS:
-        if result.get("status") not in {"OK", "REUSED_QUERY"}:
-            return False
-        return any(
-            window.get("text") and not window_visible(window, resident, confirmed)
-            for window in result.get("_search_windows", ())
-        )
-    if result.get("status") not in {"OK", "SUCCEEDED"} or not result.get("text"):
-        return False
-    return not window_visible(result, resident, confirmed)
+    if _material_action(action):
+        if action["name"] == "read_cli" and new_observation(action["result"]):
+            return True
+        return bool(delta - prior.seen)
+    return _recovery_progress(action)
 
 
-def _read_guard(tx, case_id, actor, task_id, basis, *, history=None):
+def _batch_progress(tx, case_id, actions, prior):
+    return prior.supplement or any(
+        _read_progress(a, prior, _available(tx, case_id, a, prior)) for a in actions
+    )
+
+
+def _read_guard(tx, case_id, actor, task_id, basis, *, history=None, inputs=None):
     """Rebuild the no-progress interval from committed exchanges, including after restart."""
     if history is None:
         history = tx.history(case_id, actor)
     if len(history) < STALL_ROUNDS or not basis.get("execution"):
         return [], 0
     journal = tx.diagnosis_events(case_id)
-    invocations, receipts = {}, {}
-    for event in journal:
-        if event.get("actor") != actor:
-            continue
-        if event["kind"] == "invoked":
-            invocations[event["turn"]] = event
-        elif event["kind"] == "material_delivered":
-            receipts[event["turn"]] = set(event.get("raw_spans", ()))
+    if inputs is None:
+        inputs = _read_inputs(tx, case_id, actor, history)
+    invocations = {e["turn"]: e for e in journal
+                   if e["kind"] == "invoked" and e.get("actor") == actor}
     interval = []
     blocked = 0
     for reply, actions in reversed(history):
@@ -297,8 +352,8 @@ def _read_guard(tx, case_id, actor, task_id, basis, *, history=None):
         previous = invocation.get("basis") or {}
         if any(previous.get(k) != basis.get(k) for k in ("execution", "dependencies", "topology")):
             break
-        confirmed = receipts.get(invocation["turn"], ())
-        if any(_read_progress(a, invocation, confirmed) for a in actions):
+        prior = inputs[invocation["turn"]]
+        if _batch_progress(tx, case_id, actions, prior):
             break
         # Host denials extend the same episode but are never successful reads.
         pairs = [(c, a) for c, a in zip(calls, actions, strict=True)
@@ -335,10 +390,10 @@ def _read_guard(tx, case_id, actor, task_id, basis, *, history=None):
             complete = size <= OBSERVATION_WINDOW_BYTES and result.get("byte_range") == [0, size]
         if complete:
             guards.append({"turn": event["turn"], "ordinal": event["ordinal"], "rounds": count})
-    return guards, blocked
+    return guards, min(blocked, READ_RECOVERY_ROUNDS)
 
 
-def _no_progress_rounds(tx, case_id, actor, task_id, history, basis, menu):
+def _no_progress_rounds(tx, case_id, actor, task_id, history, basis, menu, inputs):
     """Extend the last invocation's count only for a complete, equivalent no-op batch."""
     if len(history) < 2 or not basis.get("execution"):
         return 0
@@ -355,18 +410,17 @@ def _no_progress_rounds(tx, case_id, actor, task_id, history, basis, menu):
         return 0
     rounds = invocation.get("no_progress_rounds", 0)
     journal = tx.diagnosis_events(case_id)
-    confirmed = _confirmed_spans(reversed(journal), turn)
-    if any(_read_progress(a, invocation, confirmed) for a in actions):
+    if _batch_progress(tx, case_id, actions, inputs[turn]):
         return 0
     # During read recovery even a first failure cannot renew the shared budget.
+    if rounds >= NO_PROGRESS_LIMIT:
+        return NO_PROGRESS_LIMIT
     if invocation.get("read_guard"):
         return rounds + 1
     if not any(a["outcome"] in {"EXECUTED", "ACCEPTED"} for a in actions):
         return 0
-    windows = {a["ordinal"] for a in actions if a["name"] == "read_observation"
-               and (a.get("result") or {}).get("text")}
     if _new_batch_result(history, journal, actor, task_id, basis["execution"],
-                         include_rejections=True, visible_windows=windows):
+                         include_rejections=True):
         return 0
     return rounds + 1
 
@@ -430,11 +484,21 @@ def _quiescence(tx, case_id, owner, limits):
             or budget.available(BudgetResource.LLM_TOKEN) < limits["token_bound"]):
         terminate(tx, case_id, owner, "BUDGET_EXHAUSTED")
         return
+    inputs = {}
     for event in reversed(tx.diagnosis_events(case_id)):
         if event["kind"] == "quiescence":
             terminate(tx, case_id, owner, "GLOBAL_QUIESCENCE")
             return
-        if event["kind"] == "action" and _recovery_progress(event):
+        if event["kind"] != "action":
+            continue
+        if _material_action(event):
+            actor = event["actor"]
+            if actor not in inputs:
+                inputs[actor] = _read_inputs(tx, case_id, actor, tx.history(case_id, actor))
+            prior = inputs[actor].get(event["turn"])
+            if prior and _batch_progress(tx, case_id, [event], prior):
+                break
+        elif _recovery_progress(event):
             break
     sequence = tx.record(
         case_id, kind="quiescence", outcome="BLOCKED", reason_code="GLOBAL_QUIESCENCE",
@@ -545,9 +609,12 @@ def _prepare_turn(
         guarded, blocked = [], 0
         basis = context["projection"].get("source_revision", {})
         history = tx.history(case_id, actor) if not handoff and not selected and basis else []
+        inputs = {}
+        if len(history) >= 2 and basis.get("execution"):
+            inputs = _read_inputs(tx, case_id, actor, history)
         if history and "read_observation" in tools:
             repeated, blocked = _read_guard(
-                tx, case_id, actor, row.get("task_id"), basis, history=history,
+                tx, case_id, actor, row.get("task_id"), basis, inputs=inputs, history=history,
             )
             guarded = [item for item in repeated if item["rounds"] >= READ_BLOCK_ROUNDS]
             if repeated and not notice:
@@ -574,7 +641,9 @@ def _prepare_turn(
             menu = [item for item in menu if item["function"]["name"] not in hidden]
             menu.extend(t[0] for name, t in tools.items() if name not in hidden)
         names = [item["function"]["name"] for item in menu]
-        rounds = _no_progress_rounds(tx, case_id, actor, row.get("task_id"), history, basis, names)
+        rounds = _no_progress_rounds(
+            tx, case_id, actor, row.get("task_id"), history, basis, names, inputs,
+        )
         if rounds >= STALL_ROUNDS and (not notice or notice["reason_code"] == "REPEATED_READ"):
             remaining = NO_PROGRESS_LIMIT - rounds
             if guarded:
@@ -585,7 +654,7 @@ def _prepare_turn(
                 notice = dict(reason_code="REPEATED_NO_PROGRESS", repeated_rounds=rounds,
                               guidance="重复操作未产生新结果，请改用能推进调查的行动。")
             if remaining <= READ_RECOVERY_ROUNDS:
-                notice["remaining_corrections"] = remaining
+                notice["remaining_corrections"] = max(0, remaining)
         if notice and not handoff:
             context["stall_feedback"] = notice
 
@@ -943,16 +1012,17 @@ def _denial_guard(history, journal, actor, task_id, execution):
     return denials
 
 
-def _new_batch_result(history, journal, actor, task_id, execution, *, include_rejections=False,
-                      visible_windows=()):
+def _new_batch_result(history, journal, actor, task_id, execution, *, include_rejections=False):
     """Allow a new outcome to be consumed. Existing denial guards count only successes."""
     actions = history[-1][1]
     unseen = {e["ordinal"] for e in actions if e["name"] != "wait" and (
         e["outcome"] in {"EXECUTED", "ACCEPTED"}
         or (include_rejections and e.get("reason_code") not in {REPEATED_READ, REPEATED_DENIAL})
     )}
-    # A new selector over confirmed visible bytes is not a new observation result.
-    unseen.difference_update(visible_windows)
+    # First receipts still get the existing denial repair opportunity. A new
+    # selector, search term or Evidence alias cannot renew the generic interval.
+    if include_rejections:
+        unseen.difference_update(e["ordinal"] for e in actions if _material_action(e))
     if not unseen:
         return False
     occurrences = {}
@@ -982,13 +1052,34 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
         ):
             denials = _denial_guard(history, tx.diagnosis_events(case_id), actor, task_id, execution)
         guarded = bool(invocation.get("read_guard"))
-        if guarded:
-            receipts = tx.actor_events(case_id, actor, kinds=("material_delivered",))
-            confirmed = _confirmed_spans((row for _, row in receipts), turn)
+        rounds = invocation.get("no_progress_rounds", 0)
+        final = (rounds >= NO_PROGRESS_LIMIT
+                 or invocation.get("blocked_rounds", 0) >= READ_RECOVERY_ROUNDS)
+        last_correction = rounds + 1 >= NO_PROGRESS_LIMIT
+        checking = guarded or last_correction or denials
+        inputs = _read_inputs(tx, case_id, actor, history) if execution and checking else {}
+        prior = inputs.get(turn)
     handed_off = reported = False
     finish_rejected = False
     corrections = set()
-    progressed = False
+    progressed = bool(prior and prior.supplement)
+    available_delta = Ranges()
+
+    def admit_read(tx, event):
+        # Once corrections are spent, consume the last restoration without
+        # accepting a further historical-only load that cannot be delivered.
+        assert prior is not None
+        delta = _available(tx, case_id, event, prior)
+        return not delta or bool(delta - prior.seen)
+
+    def account_read(tx, event):
+        nonlocal available_delta, progressed
+        if prior:
+            delta = _available(tx, case_id, event, prior)
+            available_delta |= delta
+            if guarded or final:
+                progressed |= _read_progress(event, prior, delta)
+
     exhausted_denial = False
     for ordinal, call in enumerate(message["tool_calls"]):
         candidates = denials.get(action_identity(call)[0], ()) if denials else ()
@@ -1000,10 +1091,13 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
             event = dispatch(
                 tx, case_id, turn, ordinal, roles=roles, authorize=authorize, resolve=resolve,
                 tools=available, validate_report=validate_report, admit_finish=admit_finish,
-                progressed=progressed, previous_denial=previous,
+                progressed=progressed or bool(available_delta), previous_denial=previous,
+                admit_read=admit_read if final and not progressed else None,
             )
             if event is None or tx.instances(case_id)[actor]["status"] == "DONE":
                 break
+            if not isinstance(event, tuple):
+                account_read(tx, event)
         if isinstance(event, tuple):
             perform, commit = event
             value = error = None
@@ -1022,15 +1116,18 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
                 logging.exception("External execution failed in %s/%s", turn, ordinal)
                 error = "TOOL_ERROR"
             with store.transaction() as tx:
-                event = complete_external(tx, case_id, turn, ordinal, commit, value, error)
+                event = complete_external(
+                    tx, case_id, turn, ordinal, commit, value, error,
+                    admit_read=admit_read if final and not progressed else None,
+                )
+                if event is not None:
+                    account_read(tx, event)
             if error == "CANCELLED":
                 with store.transaction() as tx:
                     tx.end_turn(case_id, turn)
                 raise asyncio.CancelledError
             if event is None:
                 break
-        if guarded:
-            progressed |= _read_progress(event, invocation, confirmed)
         # After five original denials and one intervention, this is the correction turn.
         if candidates and event["outcome"] == "REJECTED":
             original = previous if event.get("reason_code") == REPEATED_DENIAL else event
@@ -1071,7 +1168,6 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
         # FINISH and REPORT corrections may have cancelled the requested wait.
         exhausted_read = (guarded and not progressed
                           and invocation["blocked_rounds"] + 1 >= READ_RECOVERY_ROUNDS)
-        last_correction = invocation.get("no_progress_rounds", 0) + 1 >= NO_PROGRESS_LIMIT
         if ((exhausted_read or exhausted_denial or last_correction)
                 and tx.instances(case_id)[actor]["status"] == "RUNNING"
                 and not tx.pending(case_id, actor)):
@@ -1087,9 +1183,19 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
             if last_correction and not stalled:
                 basis = invocation["basis"] | source_revision(tx, case_id)
                 stalled = _no_progress_rounds(
-                    tx, case_id, actor, task_id, batch, basis, invocation["menu"],
+                    tx, case_id, actor, task_id, batch, basis, invocation["menu"], inputs,
                 ) >= NO_PROGRESS_LIMIT
-            if stalled:
+            if final and complete:
+                stalled = not progressed
+            if stalled and not available_delta and prior and prior.pending:
+                # Only an outstanding, still deliverable read can prolong consumption.
+                facts = request_facts(tx, case_id, actor, ())
+                access = request_access(tx, facts, roles, authorize)
+                stalled = not any(
+                    remaining & prior.pending & access.recoverable
+                    for _, remaining in facts.pending
+                )
+            if stalled and not available_delta:
                 if any(caller == actor for caller, _ in tx.relations(case_id).values()):
                     tx.change_status(case_id, actor, "RUNNING", "SUSPENDED")
                 else:

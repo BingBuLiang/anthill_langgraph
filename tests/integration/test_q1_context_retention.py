@@ -194,14 +194,14 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(
                 assert notice["repeated_rounds"] == n - 5
                 assert notice.get("remaining_corrections") == (13 - n if n >= 10 else None)
             return actions(next(reviews))
-        # T14 restores the missing O2 prefix, starting a fresh interval. Use the last correction
+        # T14 restores the O2 prefix within the same interval. Use the last correction
         # for each planned write, keeping all original reads in their original order.
-        if n in (12, 21):
+        if n in (12, 20):
             assert ctx["stall_feedback"]["remaining_corrections"] == 1
         if n == 12:
             return [("record_evidence", {"observation_id": oid, "line_ranges": [[1, 1]]})
                     for oid in ("O1", "O2")]
-        if n == 21:
+        if n == 20:
             return [("record_hypotheses", {"hypotheses": [{
                 "sources": ["E2", "E3"],
                 "mechanism": "A local condition could interrupt forwarding.",

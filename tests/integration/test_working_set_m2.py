@@ -270,8 +270,8 @@ async def test_truncation_does_not_consume_delivery_or_advance(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("alternate", [False, True])
-async def test_restores_restart_no_progress_interval(tmp_path, monkeypatch, alternate):
-    """Characterize Host without changing its policy or treating a restore as a new capture."""
+async def test_periodic_restores_exhaust_no_progress_interval(tmp_path, monkeypatch, alternate):
+    """Alternating cached captures share one finite investigation interval."""
     store = SQLiteDomainStore(tmp_path / "cycle.db")
     submitted = []
     devices = ["EXAMPLE", "SECOND"] if alternate else ["EXAMPLE"]
@@ -285,7 +285,7 @@ async def test_restores_restart_no_progress_interval(tmp_path, monkeypatch, alte
 
     def count(messages, tools):
         n = len(submitted)
-        if 2 <= n <= 12 and n % 2 == 0:
+        if 2 <= n and n % 2 == 0:
             i = (n // 2 - 1) % len(devices)
             if f"raw-mark-{i}" in str(messages):
                 return 8192
@@ -295,13 +295,12 @@ async def test_restores_restart_no_progress_interval(tmp_path, monkeypatch, alte
         n = len(submitted)
         if n == 1:
             return [read("ip addr", device) for device in devices]
-        if n > 13:
-            return [WAIT]
+        assert n <= 2 + loop.NO_PROGRESS_LIMIT
         if n % 2:
             return [read("ip addr", devices[(n // 2 - 1) % len(devices)])]
         return [query()]
 
-    _, _, reads = await run_captures(
+    _, contexts, reads = await run_captures(
         store, monkeypatch, respond, captures, submitted=submitted,
         provider_options={"provider_input_token_count": count},
     )
@@ -309,12 +308,21 @@ async def test_restores_restart_no_progress_interval(tmp_path, monkeypatch, alte
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
         turns = [e for e in log if e["kind"] == "invoked"]
-        assert len(turns) >= 14
-        for t in range(3, 14, 2):
-            i = (t // 2 - 1) % len(devices)
-            assert f"raw-mark-{i}" not in str(submitted[t - 1])
-            assert f"raw-mark-{i}" in str(submitted[t])
-            assert turns[t].get("no_progress_rounds", 0) == 0
+        attempts = read_attempts(tx, CASE, turns[0]["actor"], require_protection=True)
+    assert len(turns) == len(attempts) == 2 + loop.NO_PROGRESS_LIMIT
+    assert [t.get("no_progress_rounds", 0) for t in turns[2:]] == list(range(8))
+    assert [c["stall_feedback"]["remaining_corrections"] for c in contexts[-3:]] == [3, 2, 1]
+    assert log[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"
+    for t in range(3, len(turns), 2):
+        i = (t // 2 - 1) % len(devices)
+        assert f"raw-mark-{i}" not in str(submitted[t - 1])
+        assert f"raw-mark-{i}" in str(submitted[t])
+        recovered = attempts[t].actual - attempts[t - 1].actual
+        assert [(r.source.observation_id, r.start, r.end) for r in recovered.spans] == [
+            (f"O{i + 1}", 0 if alternate and t > 3 else 9, 11),
+        ]
+        assert attempts[t].completed and not (recovered - attempts[1].actual)
+        if t + 1 < len(turns):
             assert any(start == t + 1 for start, _ in snapshots[t + 1].grace)
 
 
@@ -421,9 +429,10 @@ async def test_background_boundary_without_capacity_pressure(tmp_path, monkeypat
             return [read("ip addr")]
         if n in requests:
             return [("read_observation", {"observation": "O1", "lines": [1, 1]})]
-        return [query()] if n < 21 else [WAIT]
+        assert n <= 2 + loop.NO_PROGRESS_LIMIT
+        return [query()]
 
-    _, _, reads = await run_captures(
+    _, contexts, reads = await run_captures(
         store, monkeypatch, respond, {"EXAMPLE": {"ip addr": data}}, submitted=submitted,
     )
     assert reads == [("EXAMPLE", "ip addr")]
@@ -440,11 +449,12 @@ async def test_background_boundary_without_capacity_pressure(tmp_path, monkeypat
             assert bool(attempt.actual) == resident
             assert str(submitted[n - 1]).count("route-marker") == int(resident)
         if restore:
-            assert len(attempts) >= 21
-            # The first topology query makes progress once. Later queries are repeats.
-            assert [turns[n - 1]["no_progress_rounds"] for n in sorted(requests)] == [4, 5, 5]
-            for n in requests:
-                assert turns[n].get("no_progress_rounds", 0) == 0
-                assert attempts[n].actual == attempts[1].actual
-        else:
-            assert len(attempts) == 10 and log[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"
+            assert turns[6]["no_progress_rounds"] == 4
+            assert turns[7]["no_progress_rounds"] == 5
+            assert attempts[7].actual == attempts[1].actual and attempts[7].completed
+            [span] = attempts[7].actual.spans
+            assert (span.source.observation_id, span.start, span.end) == ("O1", 0, len(data))
+        assert len(attempts) == 2 + loop.NO_PROGRESS_LIMIT
+        assert [t.get("no_progress_rounds", 0) for t in turns[2:]] == list(range(8))
+        assert [c["stall_feedback"]["remaining_corrections"] for c in contexts[-3:]] == [3, 2, 1]
+        assert log[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"

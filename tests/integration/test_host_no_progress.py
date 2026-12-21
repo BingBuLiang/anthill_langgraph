@@ -88,17 +88,18 @@ async def test_read_limits_coincide_without_progress(tmp_path, monkeypatch, last
     assert len(stalled(log)) == 1
 
 
-async def test_background_exit_requires_explicit_restore_before_host_resets(tmp_path, monkeypatch):
+async def test_background_exit_allows_restore_without_reset(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "restore-after-cleanup.db")
-    steps = iter([[read("ip addr")], *([[A]] * 7), [A, B], [WAIT], [WAIT]])
+    steps = iter([[read("ip addr")], *([[A]] * 7), [A, B], [B]])
     _, wires, reads = await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
     assert reads == [("EXAMPLE", "ip addr")]
     ranges = [ctx["projection"]["observation_summary"][0]["visible_ranges"] for ctx in wires[1:]]
-    assert ranges == [[[0, 34]]] * 5 + [[[0, 8]]] * 3 + [[[0, 16]]] * 2
+    assert ranges == [[[0, 34]]] * 5 + [[[0, 8]]] * 3 + [[[0, 16]]]
     assert wires[8]["stall_feedback"]["remaining_corrections"] == 1
     turns = [e for e in journal(store) if e["kind"] == "invoked"]
-    assert [e.get("no_progress_rounds", 0) for e in turns[1:10]] == [*range(8), 0]
-    assert "stall_feedback" not in wires[9]
+    assert [e.get("no_progress_rounds", 0) for e in turns[1:10]] == list(range(9))
+    assert wires[9]["stall_feedback"]["remaining_corrections"] == 0
+    assert len(stalled(journal(store))) == 1
 
 
 @pytest.mark.parametrize("corrections", [
@@ -257,7 +258,7 @@ async def test_search_restores_evicted_line_then_visible_cache_hit_counts_as_rev
     captures = CAPTURE | {"OTHER": {"ip addr": "route tail-marker\n"}}
     search = ("search_observations", {"observations": ["O2"], "query": "tail"})
     cli = [read("ip addr", device) for device in captures]
-    steps = iter([cli, *([[A]] * 7), [A, search], [search], [WAIT], [WAIT]])
+    steps = iter([cli, *([[A]] * 7), [A, search], [search]])
     _, wires, _ = await run_captures(
         store, monkeypatch, lambda _: next(steps), captures, submitted=submitted,
         provider_options={"provider_input_token_count": count},
@@ -265,12 +266,12 @@ async def test_search_restores_evicted_line_then_visible_cache_hit_counts_as_rev
     log = journal(store)
     assert [("tail-marker" in str(w)) for w in submitted[5:10]] == [True, False, False, False, True]
     assert wires[8]["stall_feedback"]["remaining_corrections"] == 1
-    assert "stall_feedback" not in wires[9] and not stalled(log)
+    assert wires[9]["stall_feedback"]["remaining_corrections"] == 0 and len(stalled(log)) == 1
     searches = [e for e in log if e["kind"] == "action" and e["name"] == "search_observations"]
     assert [e["result"]["status"] for e in searches] == ["OK", "REUSED_QUERY"]
     turns = [e for e in log if e["kind"] == "invoked"]
-    assert [t.get("no_progress_rounds", 0) for t in turns[9:11]] == [0, 1]
-    assert all("read_guard" not in t for t in turns[9:11])
+    assert len(turns) == 10 and turns[9]["no_progress_rounds"] == 8
+    assert turns[9]["read_guard"] and turns[9]["blocked_rounds"] == 3
 
 
 def test_suggestions_follow_effective_menu_and_visible_versions():
@@ -370,14 +371,18 @@ async def test_cached_cli_restores_evicted_text_on_last_correction(tmp_path, mon
         return 100
 
     cli = [read("ip addr")]
-    steps = iter([cli, *([[query()]] * 8), cli, [WAIT], [WAIT]])
+    steps = iter([cli, *([[query()]] * 8), cli, [hypotheses(1)], [WAIT], [WAIT]])
     _, wires, reads = await run_captures(
         store, monkeypatch, lambda _: next(steps), {"EXAMPLE": {"ip addr": "evicted-marker\n"}},
         submitted=submitted, provider_options={"provider_input_token_count": count},
     )
     assert wires[9]["stall_feedback"]["remaining_corrections"] == 1
     assert "evicted-marker" not in json.dumps(submitted[9])
-    assert "evicted-marker" in json.dumps(submitted[10]) and "stall_feedback" not in wires[10]
+    assert "evicted-marker" in json.dumps(submitted[10])
+    assert wires[10]["stall_feedback"]["remaining_corrections"] == 0
+    assert "stall_feedback" not in wires[11]
+    [saved] = [e for e in journal(store) if e.get("name") == "record_hypotheses"]
+    assert isinstance(saved["result"], dict) and saved["result"]["status"] == "RECORDED"
     assert len(reads) == 1 and not stalled(journal(store))
 
 
