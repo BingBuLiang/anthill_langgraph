@@ -32,6 +32,7 @@ def stage_cognition(
     assigned_hypotheses=None,
     citation_receipts=None,
     inline_claim_sources=None,
+    validate_relations=None,
 ) -> CognitionCommit:
     """Only the final record_cognition publishes the validated batch to this transaction."""
     inline_claim_sources = inline_claim_sources or {}
@@ -185,7 +186,7 @@ def stage_cognition(
             producer=producer,
             citation_receipt_ids=receipts,
         )
-        relations[row] = None
+        relations.setdefault(row, field)
 
     for args in grounds:
         link(*args)
@@ -221,5 +222,7 @@ def stage_cognition(
         claims=tuple(r for r in edits.values() if isinstance(r, Claim)),
         relations=tuple(relations),
     )
+    if validate_relations:
+        validate_relations(commit, relations)
     state.record_cognition(commit)
     return commit

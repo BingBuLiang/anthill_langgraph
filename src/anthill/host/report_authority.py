@@ -9,6 +9,7 @@ from anthill.communication.messages import VERIFICATION_FIELDS, Coverage, Verdic
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.evidence.sources import source_is_current
+from anthill.host.grounding import received_content, require_content
 from anthill.host.history import (
     VERIFIER,
     delivered_messages,
@@ -18,7 +19,7 @@ from anthill.host.history import (
 )
 from anthill.host.policy import message_pins, require_current_basis
 from anthill.reasoning.graph import load_task_graph
-from anthill.reasoning.provenance import trace
+from anthill.reasoning.provenance import trace, unverified_neutral
 from anthill.reasoning.records import BoundRef
 
 
@@ -49,6 +50,7 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
 
     def freeze_basis(pins):
         closure = {}
+        relations = []
         epochs = current_epochs(tx, case_id)
         if not pins:
             return closure
@@ -64,6 +66,7 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
             except DomainError:
                 raise ContractViolation("REPORT_EVIDENCE_DENIED") from None
             edges = _basis_relations(state, pin)
+            relations.extend(edges)
             dependencies = {edge.source for edge in edges if topology_ref(edge.source.ref)}
             closure[pin] = {
                 **({"structure": {p.ref: p.version for p in dependencies}} if dependencies else {}),
@@ -71,6 +74,20 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
                 "evidence": sources,
                 "relations": [edge.ref for edge in edges],
             }
+        if args["verdict"] in {"SUPPORTED", "REFUTED"}:
+            received = received_content(tx, case_id, actor)
+            require_content(received, unverified_neutral(state, relations), "references")
+            refs = dict.fromkeys(ref for row in closure.values() for ref in row["evidence"])
+            if not any(received(ref) for ref in refs):
+                raise ReferenceIssue(
+                    "REPORT", "INDEPENDENT_EVIDENCE_REQUIRED", "references", "",
+                    guidance=(
+                        "Request remains open. SUPPORTED or REFUTED requires you to receive "
+                        "at least one full span from this report. Use inspect_evidence or "
+                        "read_observation before retrying. Do not re-register. Choose from "
+                        + ", ".join(refs)
+                    ),
+                )
         return closure
 
     original = tx.message(case_id, request_id)

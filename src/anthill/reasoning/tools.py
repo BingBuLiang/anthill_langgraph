@@ -1,10 +1,12 @@
 """Admit cognition writes and audit committed sources during recovery."""
 
+from functools import cache, partial
 from hashlib import sha256
 
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue, bind_delivered_version
 from anthill.evidence.anchors import span_bytes
+from anthill.host.grounding import received_content, require_content
 from anthill.host.history import (
     assigned_hypotheses,
     delivered_messages,
@@ -16,6 +18,7 @@ from anthill.host.report_authority import current_reports
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.graph import load_task_graph
 from anthill.reasoning.proposals import Proposal, RecordClaims, ReviseHypothesis, compile_cognition, inline_sources, proposal_field
+from anthill.reasoning.provenance import check_directions
 from anthill.reasoning.records import BoundRef, Producer
 from anthill.topology.pool import Edge, content
 from anthill.topology.versions import entity_ref, topology_ref, topology_version
@@ -109,6 +112,9 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
                 error.details["current_ref"] = candidate
             raise
 
+    topology_basis = cache(topology_basis)
+    material = cache(material)
+
     def bound(ref, field):
         pin = bind_topology(tx, case_id, actor, ref, delivered, field=field)
         if pin:
@@ -118,22 +124,28 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
                 raise ReferenceIssue("STRUCTURE", "STALE", field, ref)
             return BoundRef(ref=key, version=version)
         pin = material(tx, case_id, ref)
-        if pin is None or pin not in delivered:
+        if pin is None or (pin not in delivered and not (ref.startswith("E") and pin == ref)):
             raise ReferenceIssue(
                 "COGNITION_MATERIAL", "NOT_DELIVERED", field, ref,
-                guidance=(f"{ref} has not been delivered to this agent. Use inspect_evidence before citing it."
-                          if pin and ref.startswith("E") else
-                          f"{ref} is unavailable. Use a current, delivered source."),
+                guidance=f"{ref} is unavailable. Use a current authorized Evidence ID or a delivered source.",
                 details={"referenceable": False},
             )
         return BoundRef(ref=ref, version=pin)
 
+    def structure_version(ref):
+        basis = topology_basis().get(ref)
+        return topology_version(basis) if basis else None
+
+    def validate_relations(commit, fields):
+        check_directions(
+            state, commit, fields, bound, structure_version,
+            partial(require_content, received_content(tx, case_id, actor)),
+        )
+
     def receipts(ref, field):
         if ref.startswith("E"):
             receipt = delivery_receipt(tx, case_id, actor, ref)
-            if not receipt:
-                raise ContractViolation("INVALID_CITATION_RECEIPT")
-            return (receipt,)
+            return (receipt,) if receipt else ()
         return ()
 
     turn = tx.instances(case_id)[actor]["turn"]
@@ -158,6 +170,7 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
             bind_version=bind_version, citation_receipts=receipts,
             assigned_hypotheses=assigned_hypotheses(tx, case_id, actor),
             inline_claim_sources=inline_sources(proposal),
+            validate_relations=validate_relations,
         )
     except ReferenceIssue as error:
         error.field = proposal_field(proposal, error.field, error.ref)
@@ -252,7 +265,8 @@ def _audit_sources(tx, case_id, state):
         if ref.startswith("claim:"):
             continue
         pin = ref if ref.startswith("E") else f"{ref}@{version}"
-        if pin not in material_delivered(tx, case_id, edge.producer.instance_handle):
+        actor = edge.producer.instance_handle
+        if not ref.startswith("E") and pin not in material_delivered(tx, case_id, actor):
             raise ContractViolation("COGNITION_MATERIAL_NOT_DELIVERED")
         if topology_ref(ref):
             entity = tx.topology_at(case_id, pin)
@@ -263,8 +277,9 @@ def _audit_sources(tx, case_id, state):
             row = tx.observation(case_id, span.observation_id) if span else None
             raw = next((r for r in row.raw_output_refs if r.stream == "stdout"
                         and r.digest == span.blob_digest), None) if row else None
-            valid = (raw and ref == version and delivery_receipt(tx, case_id, edge.producer.instance_handle, ref) in edge.citation_receipt_ids
-                     and span.end_byte <= raw.captured_bytes)
+            receipts = edge.citation_receipt_ids
+            valid = (raw and ref == span.span_id == version and span.end_byte <= raw.captured_bytes
+                     and (not receipts or receipts == (delivery_receipt(tx, case_id, actor, ref),)))
             if valid:
                 data = span_bytes(tx.raw_outputs(case_id), raw, span)
                 valid = sha256(data).hexdigest() == span.slice_digest

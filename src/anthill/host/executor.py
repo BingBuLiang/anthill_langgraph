@@ -14,6 +14,7 @@ from anthill.context.tools import RecallContext, recall
 from anthill.context.topology import topology_snapshot
 from anthill.contracts.errors import PermissionDenied
 from anthill.evidence.sources import material as resolve_material
+from anthill.evidence.sources import validation_sources
 from anthill.evidence.tools import (
     InspectEvidenceAction,
     ReadObservation,
@@ -119,7 +120,14 @@ def runtime_hooks(
         read_seconds=read_seconds, epochs=epochs,
         deliver_stdout=partial(deliver_stdout, material=material, **archive),
     )
-    cognition = partial(write_cognition, material=material, snapshot=snapshot)
+
+    def cognition(tx, case_id, actor, proposal):
+        _, read_capture = validation_sources(tx, case_id, epochs)
+        return write_cognition(
+            tx, case_id, actor, proposal, snapshot=snapshot,
+            material=partial(material, read_capture=read_capture),
+        )
+
     topology = partial(update_topology, epochs=epochs, allow_model_raw_output=allow_model_raw_output)
     evidence = partial(inspect, material=material, allow_text=allow_model_raw_output, epochs=epochs)
 

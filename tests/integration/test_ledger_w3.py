@@ -125,7 +125,7 @@ async def test_indirect_claim_index_then_inspect_and_supplement(tmp_path, monkey
         if n == 1:
             assert pins["derived"] in view["material_refs"]
             [index] = view["evidence_index"]
-            assert index["consumption"] == "INDEX_ONLY" and not index["referenceable"]
+            assert index["consumption"] == "INDEX_ONLY" and index["referenceable"]
             assert "E1" not in view["material_refs"] and "upstream marker" not in str(ctx)
             with store.transaction(write=False) as tx:
                 assert delivery_receipt(tx, CASE, actors["Q1"], "E1")
@@ -136,7 +136,7 @@ async def test_indirect_claim_index_then_inspect_and_supplement(tmp_path, monkey
                 ("inspect_evidence", {"ref": index["version_ref"]}),
             ]
         if n == 2:
-            assert feedback[0]["reason_code"] == "COGNITION_MATERIAL_NOT_DELIVERED"
+            assert feedback[0]["outcome"] == "EXECUTED"
             assert feedback[1]["outcome"] == "EXECUTED"
             assert feedback[2]["result"]["text"].strip() == "upstream marker"
             assert "E1" in view["material_refs"]

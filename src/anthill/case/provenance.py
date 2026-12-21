@@ -1,6 +1,5 @@
 """Resolve and bind lawful sources to Result citations under the Case transaction."""
 
-from functools import cache
 from hashlib import sha256
 from json import dumps
 
@@ -14,7 +13,7 @@ from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue
 from anthill.evidence.capture import is_configuration_source
 from anthill.evidence.sources import bind_source, validation_sources
-from anthill.host.history import delivery_receipt, material_delivered
+from anthill.host.history import delivery_receipt
 from anthill.reasoning.provenance import bind_decision_basis
 
 
@@ -33,10 +32,6 @@ def response_sources(
         validation if validation is not None else validation_sources(tx, case_id, epochs)
     )
 
-    @cache
-    def received(reader):
-        return material_delivered(tx, case_id, reader)
-
     def bind_reference(reference, version, receipts, field, *, producer=None):
         reader = actor
         if producer:
@@ -45,26 +40,30 @@ def response_sources(
             if not party or party["capability"] != producer.role:
                 raise ContractViolation("INVALID_CITATION_PRODUCER")
         receipt = delivery_receipt(tx, case_id, reader, reference)
-        if not receipt or version not in (None, reference) or reference not in received(reader):
+        # Only Evidence leaves reach this point. Claim versions are bound separately.
+        if (not reference.startswith("E") or version not in (None, reference)
+                or not tx.span(case_id, reference) or (producer and receipts and not receipt)):
             if producer:
                 raise ReferenceIssue(
                     "CLAIM",
                     "SOURCE_NOT_DELIVERED",
                     field,
                     "",
-                    guidance="The Claim source lacks a confirmed delivery to its original producer.",
+                    guidance="Check the Claim source and any recorded delivery to its producer.",
                 )
             raise ReferenceIssue(
                 "DIAGNOSIS_BASIS",
                 "NOT_DELIVERED",
                 field,
                 reference,
-                guidance="Use a source actually delivered for this citation.",
+                guidance="Use a valid Evidence ID or a delivered grounded Claim version.",
             )
-        if producer and receipt not in receipts:
+        if producer and receipts and receipts != (receipt,):
             raise ContractViolation("INVALID_CITATION_RECEIPT")
+        # Never backfill an earlier Claim edge with a later inspection.
+        ids = receipts if producer else ((receipt,) if receipt else ())
         return bind_source(*lookup(reference)).model_copy(
-            update={"citation_actors": (reader,), "citation_receipt_ids": (receipt,)}
+            update={"citation_actors": (reader,), "citation_receipt_ids": ids}
         )
 
     adopted = {}
@@ -138,8 +137,8 @@ def result_snapshot(case_id, actor, action, locations, mechanisms, reports, stru
     proposal = action.model_dump(mode="json")
     if complete:
         proposal["locations"] = [row.model_dump(mode="json") for row in locations]
-    # Only the first confirmed receipt for each cited source is authoritative.
-    pins = {key: source.model_dump(mode="json")
+    # Later inspection may add a receipt without changing the cited source.
+    pins = {key: source.model_dump(mode="json", exclude={"citation_receipt_ids"})
             for key, source in sources.items()}
     fingerprint = sha256(dumps([
         case_id, actor, proposal, mechanisms, pins, [item.model_dump(mode="json") for item in index],

@@ -241,6 +241,10 @@ async def test_two_verified_results_with_shared_claim(tmp_path, monkeypatch):
                             },
                         )
                     ]
+            if rid == "Q2" and not feedback:
+                with store.transaction(write=False) as tx:
+                    assert "E1" not in material_delivered(tx, CASE, ctx["instance_handle"])
+                return [("inspect_evidence", {"ref": "E1"})]
             authors.append(ctx["instance_handle"])
             return [
                 (
@@ -295,7 +299,7 @@ async def test_two_verified_results_with_shared_claim(tmp_path, monkeypatch):
             tx.execution(CASE)[0],
         )
         assert [msg["sender"] for msg in formal_reports(tx, CASE)] == authors
-        assert "E1" not in material_delivered(tx, CASE, authors[1])
+        assert "E1" in material_delivered(tx, CASE, authors[1])
 
 
 async def test_first_assignment_rolls_back_and_recovers(tmp_path, monkeypatch):

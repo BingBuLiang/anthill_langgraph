@@ -1,5 +1,6 @@
 """Offline regression through the same journal, tool dispatcher and SQLite archive."""
 
+from anthill.host.history import delivery_receipt
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from tests.archive_fixture import archive_case, capacity_candidate
 
@@ -15,7 +16,8 @@ async def test_exact_anchor_reused_across_restart(tmp_path):
     with SQLiteDomainStore(path).transaction(write=False) as tx:
         assert tx.observation(row.case_id, "O1") == row
         assert tx.span(row.case_id, "E1").start_byte == 6
-        assert hooks["resolve"](tx, row.case_id, actor, "E1") is None
+        assert hooks["resolve"](tx, row.case_id, actor, "E1") == "E1"
+        assert not delivery_receipt(tx, row.case_id, actor, "E1")
     same = (await call("record_evidence", presented=context(), observation_id="O1", line_ranges=[[2, 2]]))["result"]
     assert same["evidence_refs"][0] == "E1"
     with store.transaction(write=False) as tx:
@@ -43,7 +45,7 @@ async def test_historical_inspection_is_not_a_current_grant(tmp_path):
     row = record(data=b"old config")
     await call("record_evidence", observation_id="O1", line_ranges=[[1, 1]])
     await call("query_topology")
-    # A locator-only wire still cannot turn an unconfirmed read into a grant.
+    # A referenceable locator alone cannot confirm a read.
     with store.transaction(write=False) as tx:
         folded = context()
         folded["projection"] = capacity_candidate(
@@ -52,7 +54,8 @@ async def test_historical_inspection_is_not_a_current_grant(tmp_path):
     assert "old config" not in str(folded)
     assert (await call("inspect_evidence", ref="E1", presented=folded))["result"]["text"] == "old config"
     with store.transaction(write=False) as tx:
-        assert hooks["resolve"](tx, row.case_id, actor, "E1") is None
+        assert hooks["resolve"](tx, row.case_id, actor, "E1") == "E1"
+        assert not delivery_receipt(tx, row.case_id, actor, "E1")
     await call(byte_range=[0, 10])
     result = await call("inspect_evidence", presented=context(), ref="E1")
     assert result["result"]["status"] == "CURRENT"

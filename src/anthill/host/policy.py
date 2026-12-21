@@ -290,6 +290,8 @@ def resolve(tx, case_id, actor, ref, *, snapshot, material, handoff=False):
         pin = ref
     else:
         pin = material(tx, case_id, ref)
+        if ref.startswith("E"):
+            return pin if pin == ref else None
     if pin is None or pin in material_delivered(tx, case_id, actor):
         return pin
     for _, event in tx.pending(case_id, actor):
@@ -359,7 +361,7 @@ def authorize(
     if op == "disclose":
         ref = target[1]
         if ref.startswith("E"):
-            return ref in material_delivered(tx, case_id, actor) and material(tx, case_id, ref) == ref
+            return material(tx, case_id, ref) == ref
         if ref.startswith("topology:"):
             if tx.instances(case_id)[actor]["capability"] == SCOPING and target == (GENERAL, ref, "handoff"):
                 return resolve(tx, case_id, actor, ref, handoff=True) == ref
@@ -406,7 +408,7 @@ def handoff_pins(tx, case_id, actor, target, refs, authorize):
     candidates = material_delivered(tx, case_id, actor)
     pins, excluded = [], []
     for i, ref in enumerate(refs):
-        if (ref.startswith("E") and ref[1:].isdigit() and ref in candidates
+        if (ref.startswith("E") and ref[1:].isdigit()
                 and authorize(tx, case_id, actor, "disclose", (target, ref))):
             pins.append(ref)
             continue
@@ -473,7 +475,7 @@ def message_pins(tx, case_id, actor, refs, resolve, *, kind=None, field="referen
             elif kind == "hyp":
                 guidance = "Select a current delivered hypothesis with its exact version."
             elif field == "references" and ref.startswith("E"):
-                guidance = "Use a current delivered Evidence ID authorized for sharing."
+                guidance = "Use a current Evidence ID authorized for sharing."
             raise ReferenceIssue("REFERENCE", "DENIED", path, ref, guidance=guidance)
         pins.append(resolved)
     return pins

@@ -63,6 +63,30 @@ def submit_hypothesis(tx, reference, version, text, rationale="The record explai
     tx.record(CASE, kind="cognition_committed", task_id="T0", payload=proposal.model_dump(mode="json"))
 
 
+def show_windows(tx, actor, turn, *spans):
+    """A successful input with raw windows, independently of any E ID receipt."""
+    from hashlib import sha256
+
+    from anthill.host.history import record_reply
+
+    tx.claim_turn(CASE, actor, turn)
+    resident, pins = [], []
+    for span in spans:
+        oid, start, end = span.observation_id, span.start_byte, span.end_byte
+        pin = f"window:{oid}:{start}:{end}"
+        resident.append([oid, span.stream, start, end, pin])
+        pins.append(pin)
+    presentation = {"resident": resident}
+    attempt = dict(actor=actor, turn=turn, attempt=1,
+                   wire_sha256=sha256(repr(resident).encode()).hexdigest())
+    tx.record(CASE, kind="invoked", actor=actor, turn=turn, basis={"presentation": presentation})
+    tx.record(CASE, kind="provider_request", payload=dict(attempt, presentation=presentation))
+    tx.record(CASE, kind="provider_response", payload=attempt)
+    tx.record(CASE, kind="material_delivered", actor=actor, turn=turn, refs=pins, raw_spans=pins)
+    record_reply(tx, CASE, actor, turn, {"tool_calls": []})
+    tx.end_turn(CASE, turn)
+
+
 @pytest.fixture
 def authority(tmp_path, request):
     store = SQLiteDomainStore(tmp_path / "case.db")
@@ -117,6 +141,7 @@ def authority(tmp_path, request):
         )
         seq = tx.record(CASE, kind="sent", message_id=REQUEST)
         tx.enqueue(CASE, HVA, seq)
+        show_windows(tx, ROOT, "root-read", tx.span(CASE, FACT))
         tx.claim_turn(CASE, HVA, "hva-turn")
         tx.confirm(CASE, HVA, "hva-turn", [seq])
         tx.record(
@@ -128,7 +153,15 @@ def authority(tmp_path, request):
             references={str(seq): [TARGET]},
         )
         tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[evidence_ref], raw_spans=[FACT])
-        tx.save_reply(CASE, "hva-turn", {"tool_calls": [{"id": f"write-{FACT}"}]})
+        # This turn also creates the Claim, so keep its original call identity.
+        from anthill.host.history import record_reply
+
+        presentation = {"resident": [["O1", "stdout", 0, len(data), FACT]]}
+        tx.record(CASE, kind="invoked", actor=HVA, turn="hva-turn")
+        attempt = dict(actor=HVA, turn="hva-turn", attempt=1, wire_sha256=raw.digest)
+        tx.record(CASE, kind="provider_request", payload=dict(attempt, presentation=presentation))
+        tx.record(CASE, kind="provider_response", payload=attempt)
+        record_reply(tx, CASE, HVA, "hva-turn", {"tool_calls": [{"id": f"write-{FACT}"}]})
         ground_claim(tx, FACT)
         tx.end_turn(CASE, "hva-turn")
         tx.claim_turn(CASE, ROOT, "root-turn")
@@ -246,10 +279,11 @@ def commit_finish(tx, result):
     import json
 
     args = json.dumps({"results": [row.result_id for row in result.results]})
-    tx.save_reply(CASE, "root-turn", {"tool_calls": [
+    turn = tx.instances(CASE)[ROOT]["turn"]
+    tx.save_reply(CASE, turn, {"tool_calls": [
         {"id": "finish_diagnosis", "function": {"name": "finish_diagnosis", "arguments": args}}
     ]})
-    tx.complete(CASE, ROOT, result, ("root-turn", "finish_diagnosis"))
+    tx.complete(CASE, ROOT, result, (turn, "finish_diagnosis"))
 
 
 @pytest.mark.parametrize("coverage", ["FULL_MECHANISM", "PARTIAL"])
@@ -430,6 +464,7 @@ def test_finish_does_not_substitute_another_delivered_full_support(authority):
     with store.transaction() as tx:
         pin = independent_capture(tx)
         tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[pin],raw_spans=[pin])
+        show_windows(tx, HVA, "second-read", tx.span(CASE, pin))
         ground_claim(tx, pin)
         other = assess(tx, evidence)
         chosen = assess(tx, pin, request=open_parallel_request(tx, target=TARGET, delivered=True))
@@ -524,7 +559,7 @@ def test_unreceived_material_cannot_be_used_even_with_a_resolver(authority):
     "mode,error",
     [
         ("delivered", None),
-        ("undelivered", "DIAGNOSIS_BASIS_NOT_DELIVERED"),
+        ("undelivered", None),
         ("wrong-device", "FAULT_LOCATION_DEVICE_MISMATCH"),
     ],
 )
@@ -564,6 +599,9 @@ def test_t39_config_locations_freeze_only_valid_sources(authority, mode, error):
             refs=delivered,
             raw_spans=delivered,
         )
+        tx.end_turn(CASE, "root-turn")
+        show_windows(tx, ROOT, "config-read", first, second)
+        tx.claim_turn(CASE, ROOT, "config-finish")
         ref = assess(tx, evidence)
         location = {
             "device": "OTHER" if mode == "wrong-device" else "EXAMPLE",
@@ -582,6 +620,7 @@ def test_t39_config_locations_freeze_only_valid_sources(authority, mode, error):
             commit_finish(tx, result)
             assert tx.get(CASE).diagnosis_result == result
             binding = result.source_bindings[first.span_id]
+            assert bool(binding.citation_receipt_ids) == (mode == "delivered")
             assert binding.span == first and result.source_bindings[second.span_id].span == second
             assert binding.span.blob_digest == digest
             assert result.config_epoch == EPOCH
@@ -759,6 +798,9 @@ def test_shared_claim_checks_original_delivery_without_granting_source_access(
             CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=["claim:shared@1"]
         )
         if producer_received:
+            with pytest.raises(ContractViolation, match="EVIDENCE_CONTENT_REQUIRED"):
+                assess(tx, "claim:shared@1")
+            show_windows(tx, HVA, "review-read", tx.span(CASE, pin))
             ref = assess(tx, "claim:shared@1")
             assert pin in finish(tx, [ref]).evidence_ids
         else:
@@ -1055,6 +1097,8 @@ def open_parallel_request(tx, *, target, delivered, visible=True, delivered_by=N
     if target.startswith("hyp:") and target != TARGET:
         worker = tx.add_instance(CASE, "diagnosis.verifier", task_id="T0", fingerprint="fixture",
                                  hypothesis_id=target.partition("@")[0])
+    if worker != HVA and delivered:
+        show_windows(tx, worker, "worker-read", tx.span(CASE, FACT))
     request_id = "r:parallel"
     tx.add_message(CASE, request_id, "REQUEST", ROOT, worker,
                    {"hypothesis": target if target.startswith("hyp:") else None, "targets": []})
@@ -1128,11 +1172,13 @@ def test_shared_claim_in_result_uses_producer_delivery(authority, delivered_to_p
         ref = assess(tx, evidence)
         pin = independent_capture(tx)
         if delivered_to_producer:
+            show_windows(tx, HVA, "producer-read", tx.span(CASE, pin))
             tx.record(CASE, kind="material_delivered", actor=HVA, turn="hva-turn", refs=[pin],raw_spans=[pin])
         producer = Producer(role="diagnosis.verifier", instance_handle=HVA)
         claim = Claim(ref="claim:shared", statement="Independent observation.", version=1, producer=producer)
         edge = Relation(source=BoundRef(ref=pin, version=pin), citation_receipt_ids=("hva-turn",),
-                        target=BoundRef(ref=claim.ref, version=1), relation="GROUNDS", producer=producer)
+                        target=BoundRef(ref=claim.ref, version=1), relation="SUPPORTS",
+                        reason="Independent observation.", producer=producer)
         commit = CognitionCommit(case_id=CASE, producer=producer, invocation="hva-turn",
                                  tool_call_id="shared", request_digest="shared", claims=(claim,), relations=(edge,))
         tx.record(CASE, kind="cognition_committed", task_id="T0", payload=commit.model_dump(mode="json"))

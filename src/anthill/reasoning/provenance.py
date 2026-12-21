@@ -35,8 +35,13 @@ def trace(state, root: BoundRef, *, material=None, historical=False, include_ref
         raise ContractViolation("UNKNOWN_PROPOSITION")
     if not historical and (material is None or root.version != current.version):
         raise ContractViolation("CURRENT_PROPOSITION_AND_MATERIAL_REQUIRED")
+    relations = state.active_relations if historical else state.current_relations(material)
+    return _walk(root, relations, state.claims, include_refutations=include_refutations)
+
+
+def _walk(root, relations, known_claims, *, include_refutations=False):
     incoming = defaultdict(list)
-    for row in state.active_relations if historical else state.current_relations(material):
+    for row in relations:
         if include_refutations or row.relation != "REFUTES":
             incoming[row.target].append(row)
     pending = [root]
@@ -47,15 +52,75 @@ def trace(state, root: BoundRef, *, material=None, historical=False, include_ref
         if pin in visited:
             continue
         visited.add(pin)
-        if pin.ref in state.claims:
+        if pin.ref in known_claims:
             claims.append(pin)
         for row in incoming[pin]:
             edges.append(row)
-            if row.source.ref in state.claims:
+            if row.source.ref in known_claims:
                 pending.append(row.source)
             elif not topology_ref(row.source.ref):
                 evidence[row.source] = None
     return Trace(tuple(claims), tuple(evidence), tuple(edges))
+
+
+def unverified_neutral(state, relations, *, proven=()):
+    """Only a live, exact proof can discharge a neutral Evidence leaf."""
+    pending = {edge.ref: edge.source.ref for edge in relations
+               if edge.relation == "GROUNDS" and edge.source.ref.startswith("E")
+               and edge.ref not in proven}
+    if not pending:
+        return ()
+    # Reconstruct each direction's original dependency scope. Re-submitting the
+    # same edge never extends its proof to later additions on the same version.
+    prefix = {}
+    for batch in state.relation_batches():
+        roots = set()
+        for edge in batch:
+            key = edge.ref
+            if key in state.retracted or key in prefix:
+                continue
+            prefix[key] = edge
+            if edge.relation != "GROUNDS" and edge.source.ref.startswith("claim:"):
+                target = state.claims.get(edge.target.ref) or state.hypothesis(edge.target.ref)
+                if target.version == edge.target.version:
+                    roots.add(edge.source)
+        for root in roots:
+            basis = _walk(root, prefix.values(), state.claims)
+            if all(state.claims[p.ref].version == p.version for p in basis.claims):
+                for row in basis.relations:
+                    pending.pop(row.ref, None)
+        if not pending:
+            break
+    return tuple(dict.fromkeys(pending.values()))
+
+
+def check_directions(state, commit, fields, validate, structure_version, require):
+    """Check the bound delta before publishing any Claim or relation."""
+    existing = {edge.ref for edge in state.relations}
+    directions = [edge for edge in commit.relations
+                  if edge.relation != "GROUNDS" and edge.ref not in existing]
+    if not directions:
+        return
+    relations = (*state.active_relations, *(e for e in commit.relations if e.ref not in existing))
+    claims = {**state.claims, **{c.ref: c for c in commit.claims}}
+    dependencies, direct = {}, {}
+    for edge in directions:
+        field = fields[edge]
+        if edge.source.ref.startswith("E"):
+            direct.setdefault(edge.source.ref, field)
+            continue
+        basis = _walk(edge.source, relations, claims)
+        _check_versions(basis, claims, structure_version, field, edge.source.ref)
+        for pin in basis.evidence:
+            validate(pin.ref, field)
+        for row in basis.relations:
+            dependencies.setdefault(row, field)
+    needed = set(unverified_neutral(state, dependencies))
+    for row, field in dependencies.items():
+        if row.source.ref in needed:
+            direct.setdefault(row.source.ref, field)
+    if direct:
+        require(direct)
 
 
 def active_refutations(state, target, material):
@@ -79,12 +144,16 @@ def active_refutations(state, target, material):
 def claim_ancestry(state, root, topology_version, field, reference):
     """A revised ancestor or a changed topology pin invalidates this citation."""
     ancestry = trace(state, root, historical=True, include_refutations=False)
-    if any(state.claims[pin.ref].version != pin.version for pin in ancestry.claims) or any(
+    _check_versions(ancestry, state.claims, topology_version, field, reference)
+    return ancestry
+
+
+def _check_versions(ancestry, claims, topology_version, field, reference):
+    if any(claims[pin.ref].version != pin.version for pin in ancestry.claims) or any(
         topology_ref(edge.source.ref) and topology_version(edge.source.ref) != edge.source.version
         for edge in ancestry.relations
     ):
         raise ReferenceIssue("CLAIM", "STALE", field, reference)
-    return ancestry
 
 
 def bind_decision_basis(

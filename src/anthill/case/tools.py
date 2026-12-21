@@ -226,7 +226,7 @@ def reject_result(error, field, result_ref, action, current, delivered, report_g
             details["referenceable"] = False
         if error.ref and error.ref != details.get("target"):
             details["reference"] = error.ref
-        if code == "RCA_CONTESTED_MECHANISM":
+        if code in {"RCA_CONTESTED_MECHANISM", "EVIDENCE_CONTENT_REQUIRED"}:
             guidance = error.guidance
     if code == "RCA_INDEPENDENT_HVA_REPORT_REQUIRED":
         details.update(target=action.hypothesis, required="Delivered FULL_MECHANISM SUPPORTED HVA REPORT")

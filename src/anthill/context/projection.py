@@ -140,6 +140,7 @@ def _model_projection(original, capability):
         index = []
         hidden_versions = {}
         for row, state in zip(original["evidence_index"], states, strict=True):
+            referenceable = row["referenceable"]
             if state == "INDEX_ONLY":
                 if "version" in row:
                     hidden_versions[row["version_ref"]] = row["version"]
@@ -150,7 +151,7 @@ def _model_projection(original, capability):
                 # SCP can share a version with an index entry that now hides it.
                 row = row.copy()
                 row["version"] = hidden_versions[row.pop("version_in")]
-            index.append(dict(row, consumption=state, referenceable=state != "INDEX_ONLY"))
+            index.append(dict(row, consumption=state, referenceable=referenceable))
         projection["evidence_index"] = index
     graph = original.get("cognition", {})
     aliases = {}
@@ -422,7 +423,11 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             slices = raw_spans(tx, case_id, projected_results(view, searches), pins)
             # An authorized locator can be fully present in this request's windows.
             # Only verified spans join the manifest used for delivery confirmation.
-            indexed = {row["version_ref"] for row in view["evidence_index"]}
+            indexed = set()
+            for row in view["evidence_index"]:
+                pin = row["version_ref"]
+                row["referenceable"] = material(tx, case_id, pin) == pin
+                indexed.add(pin)
             resident = set(covered_spans(tx, case_id, slices, pins | indexed))
             view["material_refs"] = sorted(pins | resident)
             view["source_revision"]["presentation"]["evidence_states"] = [

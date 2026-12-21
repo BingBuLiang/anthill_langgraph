@@ -51,13 +51,13 @@ def test_only_confirmed_normal_observations_omit_status():
 def test_delivered_version_survives_hidden_index_source():
     locator = {"observation_id": "O1", "device": "A", "command": "ip addr"}
     version = {"observed_at": "2026-12-20T16:21:21Z"}
-    rows = [dict(locator, version_ref="E1", version=version),
-            dict(locator, version_ref="E2", version_in="E1", coverage="PARTIAL")]
+    rows = [dict(locator, version_ref="E1", version=version, referenceable=True),
+            dict(locator, version_ref="E2", version_in="E1", coverage="PARTIAL", referenceable=True)]
     manifest = {"evidence_states": ["INDEX_ONLY", "PREVIOUSLY_DELIVERED"]}
     projection = {"evidence_index": rows, "source_revision": {"presentation": manifest}}
     view = model_input({"events": [], "projection": projection})["projection"]
     first, second = view["evidence_index"]
-    assert first == dict(locator, version_ref="E1", consumption="INDEX_ONLY", referenceable=False)
+    assert first == dict(locator, version_ref="E1", consumption="INDEX_ONLY", referenceable=True)
     assert second == dict(locator, version_ref="E2", version=version, coverage="PARTIAL",
                           consumption="PREVIOUSLY_DELIVERED", referenceable=True)
     assert rows[0]["version"] == version and rows[1]["version_in"] == "E1"
@@ -132,7 +132,8 @@ async def test_retry_reserves_only_its_own_delivery(tmp_path, monkeypatch):
     assert len(gda) >= 2, result.termination
     assert gda[0]["evidence_bodies"][0]["text"] == raw
     assert not gda[1].get("evidence_bodies")
-    assert gda[1]["evidence_index"][0]["referenceable"] is False
+    assert gda[1]["evidence_index"][0]["consumption"] == "INDEX_ONLY"
+    assert gda[1]["evidence_index"][0]["referenceable"] is True
     assert gda[0]["observation_summary"][0]["visible_ranges"] == [[0, len(raw)]]
     assert "visible_ranges" not in gda[1]["observation_summary"][0]
     with store.transaction(write=False) as tx:

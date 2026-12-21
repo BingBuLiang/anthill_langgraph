@@ -97,7 +97,7 @@ async def test_selection_allows_capacity_exit_and_restore(
             # The smallest budget on the longer capture misses E1's final newline.
             if (padding, budget) == (5600, 32_403):
                 assert end == 17
-                assert entry["consumption"] == "INDEX_ONLY" and not entry["referenceable"]
+                assert entry["consumption"] == "INDEX_ONLY" and entry["referenceable"]
                 assert "E1" not in view["material_refs"] and "byte_range" not in entry
             else:
                 assert end >= 18

@@ -11,7 +11,7 @@ from pydantic_core import PydanticCustomError
 from anthill.contracts.base import StrictModel
 from anthill.reasoning.records import Ref, RelationKind, Text
 
-_BASIS = "Current, delivered Evidence IDs (E1), Claim versions (C1@1) or topology node/edge IDs."
+_BASIS = "Valid shared Evidence IDs (E1) or delivered Claim versions (C1@1) or topology IDs."
 _DEVICES = "Allowed fault devices only. Describe interfaces in the mechanism."
 _HYPOTHESIS_REF = (
     "Copy a current delivered version (H1@1) from record_hypotheses or "

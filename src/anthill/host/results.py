@@ -20,6 +20,7 @@ from anthill.contracts.errors import ContractViolation, DomainError, PermissionD
 from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.evidence.raw_outputs import RawOutputError
 from anthill.evidence.sources import bind_source, source_is_current, validation_sources
+from anthill.host.grounding import received_content, require_content
 from anthill.host.history import delivered_messages, material_delivered
 from anthill.host.report_authority import (
     current_reports,
@@ -30,7 +31,7 @@ from anthill.host.report_authority import (
 )
 from anthill.host.validation import report_paths
 from anthill.reasoning.graph import load_task_graph
-from anthill.reasoning.provenance import active_refutations, result_hypothesis
+from anthill.reasoning.provenance import active_refutations, result_hypothesis, unverified_neutral
 from anthill.reasoning.records import BoundRef
 from anthill.topology.versions import topology_ref, topology_version
 
@@ -103,6 +104,8 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
         tx, case_id, actor, epochs, state, bind_version, topology_version=structure_version,
         validation=validation,
     )
+
+    received_span = received_content(tx, case_id, actor)
 
     def adopt_report(ref, target):
         report = delivered_review(state, current, delivered, ref, target)
@@ -185,13 +188,19 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                     field = f"hypotheses[{i}]"
                     mechanisms[ref] = hypothesis(ref, field).mechanism
                 reports = dict(sorted(action.reports.items()))
+            direct = {}
             for i, ref in enumerate(getattr(action, "basis", ())):
                 field = f"basis[{i}]"
                 citations.append(bind_basis(ref, field))
+                if ref.startswith("E"):
+                    direct[ref] = field
             if complete:
                 for i, location in enumerate(action.locations):
                     field = f"locations[{i}]"
                     located, sources = bind_location(location, field)
+                    for j, ref in enumerate(location.references):
+                        if ref.startswith("E"):
+                            direct.setdefault(ref, f"{field}.references[{j}]")
                     field += ".device"
                     if located.device.upper() not in {name.upper() for name in subject.fault_targets}:
                         raise ContractViolation("RCA_LOCATION_OUTSIDE_MECHANISM_FAULT_TARGETS")
@@ -235,6 +244,10 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
             adopted = [(ref, target) for target, refs in reports.items() for ref in refs]
             if len(adopted) > 16 or len(set(adopted)) != len(adopted):
                 raise ContractViolation("RCA_INVALID_REPORT_SELECTION")
+            # Keep direct assertions distinct from exact Claim and REPORT citations
+            # until all selected reviews have passed their delivery/target checks.
+            claims = {pin for citation in citations for pin in citation.claims}
+            proven, tentative = set(), set()
             paths = report_paths(action.reports) if action.kind == "PARTIAL" else {}
             for target, refs in reports.items():
                 path = paths.get(target, "reports")
@@ -242,9 +255,23 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                     field = f"{path}[{i}]"
                     if citation := adopt_report(ref, target):
                         citations.append(citation)
+                        review = current[ref, target]
+                        checked = review["verdict"] in {"SUPPORTED", "REFUTED"}
+                        scope = proven if checked else tentative
+                        for pin in review["references"]:
+                            scope.update(review["claim_basis"][pin]["relations"])
             if action.kind == "PARTIAL" and not citations:
                 field = "basis"
                 raise ContractViolation("PARTIAL_SUBSTANTIVE_BASIS_REQUIRED")
+            require_content(received_span, direct, result_ref=result_ref)
+            if claims or tentative:
+                edges = (e for e in state.active_relations
+                         if e.target in claims or e.ref in tentative)
+                required = unverified_neutral(state, edges, proven=proven)
+                require_content(
+                    received_span, required, "basis" if claims else "reports",
+                    result_ref=result_ref,
+                )
         except (PermissionDenied, ContractViolation) as error:
             if isinstance(error, RawOutputError) or str(error).startswith("EVIDENCE_ARCHIVE_INTEGRITY"):
                 raise

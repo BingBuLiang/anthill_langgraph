@@ -209,7 +209,7 @@ def validation_detail(
                 r"\S": "Supply a non-blank string.",
             }.get(pattern, "Use the format declared for this field.")
             if "claim:" in pattern and "E[" in pattern:
-                message = "Use delivered evidence (E1) or a grounded claim version (C1@1)."
+                message = "Use authorized evidence (E1) or a delivered grounded claim version (C1@1)."
         elif error_type in {"literal_error", "enum"} and isinstance(expected := context.get("expected"), str):
             message = f"Use one of the allowed values for '{path}': {expected}."
         elif error_type in {"greater_than_equal", "less_than_equal", "greater_than", "less_than"}:

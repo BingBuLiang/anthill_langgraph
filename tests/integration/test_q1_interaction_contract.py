@@ -40,7 +40,7 @@ async def test_shared_budget_and_direct_inspection(tmp_path, monkeypatch):
             assert row == {"observation_id": "O1", "device": "EXAMPLE", "command": "ip addr"}
             [locator] = view["evidence_index"]
             assert locator["version_ref"] == "E1" and locator["consumption"] == "INDEX_ONLY"
-            assert not locator["referenceable"] and "N up" not in json.dumps(wires[-1])
+            assert locator["referenceable"] and "N up" not in json.dumps(wires[-1])
             return [("inspect_evidence", {"ref": ref}) for ref in ("E1", "E999")]
         if n == 6:
             known, unknown = view["feedback"]

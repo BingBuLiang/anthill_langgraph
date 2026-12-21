@@ -73,7 +73,7 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
                         "version_ref", "observation_id", "device", "command",
                         "consumption", "referenceable",
                     }
-                    assert item["referenceable"] is False
+                    assert item["referenceable"] is True
                 else:
                     assert item["coverage"] == "PARTIAL" and item["negative_proof"] == "OPEN_WORLD"
                     assert item["version"]["observed_at"]
@@ -85,7 +85,7 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
                 else:
                     assert summary["visible_ranges"] == [[0, len(lines[0] + "\r\n")]]
                 derived = next(row for row in view["evidence_index"] if row["version_ref"] == "E3")
-                assert derived["consumption"] == "INDEX_ONLY" and not derived["referenceable"]
+                assert derived["consumption"] == "INDEX_ONLY" and derived["referenceable"]
                 assert "E3" not in view["material_refs"]
                 assert all(item["ref"] != "E3" for item in view.get("undelivered", ()))
             bodies = view.get("evidence_bodies", [])
@@ -94,7 +94,7 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
                 assert messages.count(line) == int(not pressure and f"E{i}" in expected)
             if actor == HVA and pressure:
                 for row in view["evidence_index"]:
-                    assert not row["referenceable"] and row["consumption"] == "INDEX_ONLY"
+                    assert row["referenceable"] and row["consumption"] == "INDEX_ONLY"
                 assert "inspect_evidence" in {t["function"]["name"] for t in submitted[-1]["tools"]}
             for row in bodies:
                 assert row["device"] == "A" and row["command"] == command
@@ -228,7 +228,7 @@ async def test_handoff_source_locators_survive_restore(tmp_path, monkeypatch, ta
         if n <= 3:
             assert not view.get("evidence_bodies")
             assert not expected.intersection(view["material_refs"])
-            assert all(not r["referenceable"] and r["consumption"] == "INDEX_ONLY" for r in index)
+            assert all(r["referenceable"] and r["consumption"] == "INDEX_ONLY" for r in index)
             if n == 1:
                 return [("search_evidence", {"observation_id": "O1"})]
             if n == 2:
@@ -236,7 +236,8 @@ async def test_handoff_source_locators_survive_restore(tmp_path, monkeypatch, ta
                 return [query()]
             return [("inspect_evidence", {"ref": "E1"})]
         assert "E1" in view["material_refs"]
-        assert {r["version_ref"] for r in index if r["referenceable"]} == {"E1"}
+        assert {r["version_ref"] for r in index if r["referenceable"]} == expected
+        assert {r["version_ref"] for r in index if r["consumption"] == "RESIDENT"} == {"E1"}
         if n == 4:
             result = view["feedback"][0]["result"]
             assert result["text"] == "link-up\n"
@@ -297,7 +298,7 @@ async def test_handoff_locator_covered_by_current_windows(tmp_path, monkeypatch,
         assert row["version_ref"] == "E1" and not view.get("evidence_bodies")
         visible = complete and turns[actor] > 1
         assert row["consumption"] == ("RESIDENT" if visible else "INDEX_ONLY")
-        assert row["referenceable"] is visible
+        assert row["referenceable"] is True
         assert ("E1" in view["material_refs"]) is visible
         with store.transaction(write=False) as tx:
             assert delivery_receipt(tx, CASE, "A1", "E1")
@@ -311,9 +312,8 @@ async def test_handoff_locator_covered_by_current_windows(tmp_path, monkeypatch,
                 {"mechanism": "The route is missing.", "sources": ["E1"]}]})]
         if turns[actor] == 3:
             [feedback] = view["feedback"]
-            assert feedback["outcome"] == ("EXECUTED" if complete else "REJECTED")
-            if not complete:
-                assert feedback["reason_code"] == "COGNITION_MATERIAL_NOT_DELIVERED"
+            assert feedback["outcome"] == "EXECUTED"
+            assert view["cognition"]["relations"][0]["source"]["ref"] == "E1"
         return [WAIT]
 
     await run_captures(store, monkeypatch, respond, {"A": {"ip route": raw}}, root=SCOPING)
@@ -349,7 +349,7 @@ async def test_window_backed_receipt_uses_only_confirmed_candidate(tmp_path):
             ctx = {"events": [], "projection": view}
             [entry] = model_input(ctx)["projection"]["evidence_index"]
             assert entry["version_ref"] == "E1" and entry["consumption"] == expected
-            assert entry["referenceable"] == (expected != "INDEX_ONLY")
+            assert entry["referenceable"] is True
             assert ("E1" in view["material_refs"]) == (expected == "RESIDENT")
             assert "E2" not in view["material_refs"] and not view.get("evidence_bodies")
             return ctx

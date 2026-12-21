@@ -210,11 +210,11 @@ def bounded_lookup(tx, case, epochs, allow_text, reserve=None):
     return lookup
 
 
-def material(tx, case_id, ref, *, epochs, allow_model_raw_output):
+def material(tx, case_id, ref, *, epochs, allow_model_raw_output, read_capture=None):
     if ref.startswith("E") and not allow_model_raw_output:
         return None
     try:
-        _, span = evidence_source(tx, case_id, ref, epochs=epochs)
+        _, span = evidence_source(tx, case_id, ref, epochs=epochs, read_capture=read_capture)
     except (DomainError, KeyError):
         return None
     return span.span_id

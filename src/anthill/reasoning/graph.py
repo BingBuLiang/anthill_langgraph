@@ -65,6 +65,10 @@ class EpistemicState:
         return {f"{prefix}{i}": ref for prefix, rows in (("H", self._hypotheses), ("C", self._claims))
                 for i, ref in enumerate(rows, 1)}
 
+    def relation_batches(self):
+        """Original atomic batches in journal order, including duplicate submissions."""
+        return (commit.relations for commit in self._calls.values() if commit.relations)
+
     def relation_ids(self):
         """Keep IDs stable across filtering and revisions by using first commit order."""
         return {f"rel:{i}": edge.ref for i, edge in enumerate(self._edges.values(), 1)}

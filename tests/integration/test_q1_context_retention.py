@@ -161,7 +161,7 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(
         if n == 1:
             assert not current
             [locator] = ctx["projection"]["evidence_index"]
-            assert locator["version_ref"] == "E1" and not locator["referenceable"]
+            assert locator["version_ref"] == "E1" and locator["referenceable"]
             return [*actions(11), ("inspect_evidence", {"ref": locator["version_ref"]})]
         if n == 2:
             assert set(current) == {"O1", "O2"}

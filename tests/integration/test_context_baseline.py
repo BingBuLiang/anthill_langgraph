@@ -385,7 +385,7 @@ async def test_message_focus_survives_followup_with_scoped_receipts(tmp_path, mo
         [locator] = view["evidence_index"]
         assert locator["version_ref"] == "E1" and locator["observation_id"] == "O1"
         assert "E1" not in view["material_refs"]
-        assert locator["consumption"] == "INDEX_ONLY" and not locator["referenceable"]
+        assert locator["consumption"] == "INDEX_ONLY" and locator["referenceable"]
         if role == GDA:
             [summary] = view["observation_summary"]
             assert "visible_ranges" not in summary
@@ -453,11 +453,11 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
             assert any(r["ref"] == "rel:1" and r["source"]["ref"] == "E1" for r in graph["relations"])
             assert "rel:1" in view["material_refs"]
             entry = next(e for e in view["evidence_index"] if e["version_ref"] == "E1")
-            assert entry["referenceable"] == (n > 4)
+            assert entry["referenceable"] is True
             assert entry["consumption"] == ("RESIDENT" if n > 4 else "INDEX_ONLY")
             if n == 4:
                 return [
-                    ("record_claims", {"claims": [{"statement": "Premature.", "sources": ["E1"]}]}),
+                    ("record_claims", {"claims": [{"statement": "Shared source.", "sources": ["E1"]}]}),
                     ("inspect_evidence", {"ref": "E1"}),
                     ("record_claims", {"relations": [{
                         "source": "E1", "target": versions[0],
@@ -466,24 +466,23 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
                     read("ip route"),
                 ]
             if n == 5:
-                rejected, inspect, write, _ = ctx["projection"]["feedback"]
-                [issue] = rejected["result"]["errors"]
-                assert issue["field"] == "claims[0].sources[0]" and issue["reference"] == "E1"
-                assert not issue["referenceable"]
+                recorded, inspect, write, _ = ctx["projection"]["feedback"]
+                assert recorded["outcome"] == "EXECUTED"
+                assert nodes["C1"]["statement"] == "Shared source."
                 assert inspect["result"]["text"] == "private-owner-output"
                 assert "HYPOTHESIS_OUTSIDE_SCOPE" in str(write)
                 return [
                     ("record_evidence", {"observation_id": "O2", "line_ranges": [[1, 1]]}),
                     ("record_claims", {"claims": [{"statement": "Local.", "sources": ["E1"]}]}),
                 ]
-            if n == 6 and "C2" not in nodes:
+            if n == 6 and "C3" not in nodes:
                 claim = {"statement": "Peer fact.", "sources": ["E1", "E2"]}
                 return [("record_claims", {"claims": [claim]})]
-            assert n == 6 and "C2" in nodes
+            assert n == 6 and "C3" in nodes
             return [inconclusive("Q1", "Mechanism unresolved."), WAIT]
         assert "private-verifier-output" not in json.dumps(wires[-1])
         assert "E2" not in view["material_refs"]
-        assert nodes["C2"]["statement"] == "Peer fact."
+        assert nodes["C3"]["statement"] == "Peer fact."
         assert {r["source"]["ref"] for r in graph["relations"]} == {"E1", "E2"}
         assert {e["version_ref"] for e in view["evidence_index"]} == {"E1", "E2"}
         if n == 7:

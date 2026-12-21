@@ -7,6 +7,7 @@ from uuid import uuid4
 from anthill.contracts.errors import DomainError
 from anthill.evidence.anchors import observation_citation
 from anthill.host.budget import BudgetResource, charge, reserve_tool
+from anthill.host.grounding import received_content, require_content
 from anthill.host.history import material_delivered
 from anthill.host.policy import require_current_basis
 from anthill.topology.feature_enrichment import merge_features
@@ -46,7 +47,8 @@ def limited_topology(bind, tx, case_id, actor, args):
     return result
 
 
-def apply_topology(original, action: RecordTopology | CorrectTopology, *, visible_graph, source):
+def apply_topology(original, action: RecordTopology | CorrectTopology, *, visible_graph, source,
+                   received):
     """Return a changed graph and item feedback. Invalid common sources reject the batch."""
     compile_proposal = (compile_record_topology if isinstance(action, RecordTopology)
                         else compile_correct_topology)
@@ -65,13 +67,18 @@ def apply_topology(original, action: RecordTopology | CorrectTopology, *, visibl
                 return None, {"status": "FAILED", "errors": [{
                     "path": f"sources[{i}]", "code": "SOURCE_UNAVAILABLE",
                     "guidance": (
-                        "Use a current delivered Evidence ID. For a raw observation or window, "
+                        "Use a current authorized Evidence ID. For a raw observation or window, "
                         "call record_evidence with observation_id and supporting line_ranges, "
                         "then retry with the returned E ID instead of the window reference."
                     ),
                 }]}
             ref = pin.partition("@")[0]
         refs.append(ref)
+
+    publishes = (action.basis != "unresolved" if isinstance(action, RecordTopology)
+                 else bool(action.replace_properties or action.replace_relation_properties))
+    if publishes:
+        require_content(received, (ref for ref in refs if ref.startswith("E")), "sources")
 
     graph = original.model_copy(update={"nodes": original.nodes.copy(), "edges": original.edges.copy()})
     errors, results = [], []
@@ -186,6 +193,8 @@ def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology
     )
 
     def source(ref):
+        if ref.startswith("E"):
+            return lookup(ref, explicit=True)
         if ref.startswith("O"):
             pin = observation_citation(
                 tx, case_id, ref, authority, lambda candidate: lookup(candidate, explicit=True),
@@ -195,7 +204,10 @@ def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology
         return pin if pin in authority else None
 
     try:
-        graph, feedback = apply_topology(original, action, visible_graph=visible_graph, source=source)
+        graph, feedback = apply_topology(
+            original, action, visible_graph=visible_graph, source=source,
+            received=received_content(tx, case_id, actor),
+        )
         if graph is not None:
             # Only publishing the graph copy is reversible, not archive I/O.
             with tx.savepoint():

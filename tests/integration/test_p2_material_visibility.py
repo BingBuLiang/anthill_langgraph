@@ -323,9 +323,9 @@ async def test_interface_only_catalog_limits_read_and_restore(tmp_path, monkeypa
         assert outside not in str(tx.spans(CASE,limit=-1))
 
 
-async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path, monkeypatch):
+async def test_shared_basis_remains_valid_after_first_personal_inspection(tmp_path, monkeypatch):
     from test_runtime_evaluation import GDA, feedback_from_wire
-    from test_runtime_p2a import finish
+    from test_structural_assertions_k4 import interface, record_nodes
 
     from anthill.case.records import CaseStatus
 
@@ -348,39 +348,35 @@ async def test_handoff_source_requires_own_delivery_before_direct_basis(tmp_path
         if role == scoping:
             if n == 1:
                 return [READ]
-            if "handoff" in ctx:
-                return [("handoff", {"receiver": GDA, "references": []})]
             if n == 2:
                 return [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})]
-            source["material_ref"] = feedback[0]["result"]["evidence_refs"][0]
-            return [("inform", {
-                "receiver": GDA,
-                "references": [source["material_ref"]],
-            }), WAIT]
+            if n == 3:
+                source["material_ref"] = feedback[0]["result"]["evidence_refs"][0]
+                return [record_nodes([source["material_ref"]], interface("N"))]
+            return [("handoff", {"receiver": GDA, "references": ["N"]})]
         assert role == GDA
         if n == 1:
-            event = ctx["events"][0]
-            assert event["source_only_refs"] == [source["material_ref"]]
+            [index] = ctx["projection"]["evidence_index"]
+            assert index["version_ref"] == source["material_ref"]
+            assert index["consumption"] == "INDEX_ONLY" and index["referenceable"]
             assert MARKER not in json.dumps(calls[-1])
-            assert ctx["owner"] == "A1"
-            return [WAIT]
-        if n == 2:
             assert ctx["owner"] == ctx["instance_handle"]
             return [draft()]
-        if n == 3:
-            [denial] = feedback
-            assert denial["reason_code"] == "DIAGNOSIS_BASIS_NOT_DELIVERED"
-            assert denial["detail"][0]["field_path"] == "sources[0]"
-            assert "save_diagnosis" in denial["detail"][0]["next_step"]
+        if n == 2:
+            assert feedback[0]["outcome"] == "REJECTED"
+            assert feedback[0]["reason_code"] == "EVIDENCE_CONTENT_REQUIRED"
             with store.transaction(write=False) as tx:
-                assert not any(e["kind"] == "result_proposed" for e in tx.diagnosis_events(CASE))
+                assert not tx.saved_result(CASE, "R1")
                 assert source["material_ref"] not in material_delivered(tx, CASE, ctx["instance_handle"])
             return [("inspect_evidence", {"ref": source["material_ref"]})]
-        if n == 4:
+        if n == 3:
             assert MARKER in json.dumps(calls[-1])
-            return [draft()]
-        assert n == 5 and feedback[0]["outcome"] == "EXECUTED"
-        return [finish(feedback)]
+            return [draft(), draft()]
+        assert n == 4 and [row["result"] for row in feedback] == ["R1", "R1"]
+        with store.transaction(write=False) as tx:
+            assert tx.saved_result(CASE, "R1")["actor"] == ctx["instance_handle"]
+            assert not tx.saved_result(CASE, "R2")
+        return [("finish_diagnosis", {"results": ["R1"]})]
 
     result, _ = await diagnose(
         store, monkeypatch, respond, root=scoping, submitted=calls,

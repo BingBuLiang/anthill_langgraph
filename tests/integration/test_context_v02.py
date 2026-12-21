@@ -202,7 +202,7 @@ async def test_oversize_evidence_stays_index_only_until_explicitly_restored(tmp_
     view = model_input(prepared)["projection"]
     assert not view.get("evidence_bodies") and not view["material_refs"]
     assert view["evidence_index"][0]["consumption"] == "INDEX_ONLY"
-    assert view["evidence_index"][0]["referenceable"] is False
+    assert view["evidence_index"][0]["referenceable"] is True
     [missing] = view["undelivered"]
     assert missing == {"ref": "E1", "reason": "CONTEXT_LIMIT", "byte_range": [0, len(data)],
                        "inspect_evidence": {"ref": "E1"}}
