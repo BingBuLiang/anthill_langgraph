@@ -1,0 +1,559 @@
+"""Read-only, instance-local inputs to working set selection. Never infer a receipt
+from a candidate, or a completed interaction from a provider response alone.
+"""
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from anthill.case.records import current_epochs
+from anthill.context.history import historical_sources
+from anthill.context.material_ranges import Ranges, Source, Span
+from anthill.contracts.errors import DomainError
+from anthill.evidence.raw_outputs import RawOutputError
+from anthill.evidence.read_reuse import observation_fresh
+from anthill.evidence.sources import evidence_source
+from anthill.host.dispatch import REPEATED_READ
+from anthill.host.history import (
+    delivered_messages,
+    delivery_receipt,
+    formal_reports,
+    formal_request,
+)
+from anthill.host.policy import authorized_stdout
+from anthill.reasoning.graph import load_task_graph
+
+# (case_id, agent_instance_id). Neither task nor role starts a new clock.
+type Scope = tuple[str, str]
+
+
+class Indeterminate(ValueError):
+    """The journal lacks a unique input or a verifiable source binding."""
+
+
+@dataclass(frozen=True)
+class Attempt:
+    scope: Scope
+    turn: str
+    actual: Ranges
+    completed: bool
+    included: frozenset[str] = frozenset()
+    # Previous resident protected by Keep or authorized Load before capacity adaptation.
+    protection: Ranges | None = None
+    references: tuple[tuple[str, Span], ...] = ()
+
+
+def _resident(tx, case, presentation):
+    if "resident" not in presentation:
+        raise Indeterminate("Missing live or historical source binding")
+    for oid, stream, start, end, pin in presentation["resident"]:
+        observation = tx.observation(case, oid)
+        raw = next((r for r in observation.raw_output_refs if r.stream == stream),
+                   None) if observation else None
+        if raw is None or not 0 <= start < end <= raw.captured_bytes:
+            raise Indeterminate("Missing capture or invalid range")
+        if pin.startswith("E"):
+            evidence = tx.span(case, pin)
+            if not (evidence and evidence.observation_id == oid and evidence.stream == stream
+                    and evidence.blob_digest == raw.digest
+                    and evidence.start_byte <= start < end <= evidence.end_byte):
+                raise Indeterminate("Evidence binding mismatch")
+        elif pin.startswith("window:"):
+            _, window_oid, left, right = pin.split(":")
+            if window_oid != oid or not int(left) <= start < end <= int(right):
+                raise Indeterminate("Window binding mismatch")
+        else:
+            raise Indeterminate("Unknown presentation reference")
+        yield pin, Span(Source(case, oid, raw.digest, stream), start, end)
+
+
+def protection_rows(ranges):
+    return [[s.source.observation_id, s.source.blob_digest, s.source.stream, s.start, s.end]
+            for s in ranges.spans]
+
+
+def _protection(case, presentation, previous):
+    rows = presentation["ws_protected_before"]
+    spans = []
+    if not isinstance(rows, list):
+        raise Indeterminate("Invalid working set protection")
+    for row in rows:
+        if (not isinstance(row, list) or len(row) != 5
+                or not all(isinstance(x, str) for x in row[:3])
+                or type(row[3]) is not int or type(row[4]) is not int or not 0 <= row[3] < row[4]):
+            raise Indeterminate("Invalid working set protection")
+        spans.append(Span(Source(case, *row[:3]), row[3], row[4]))
+    protected = Ranges(spans)
+    # Previous was bound to the immutable capture and this actor's successful receipt.
+    if rows != protection_rows(protected) or not previous.covers(protected):
+        raise Indeterminate("Protection outside previous confirmed resident ranges")
+    return protected
+
+
+def read_attempts(tx, case, actor, *, require_protection=False):
+    """Read one transaction in journal order. Only paired wire traces prove presentation."""
+    if actor not in tx.instances(case):
+        raise Indeterminate("Unknown instance")
+    historical = historical_sources(tx.actor_events(case, actor, kinds=("action",)))
+    requests = {}
+    responses = {}
+    invoked = {}
+    receipts = {}
+    delivered = {}
+    attempts = []
+    previous = Ranges()
+    for event in tx.diagnosis_events(case):
+        kind = event["kind"]
+        row = event["payload"] if kind.startswith("provider_") else event
+        if row.get("actor") != actor or not (turn := row.get("turn")):
+            continue
+        if kind == "invoked":
+            invoked[turn] = (row.get("basis") or {}).get("presentation", {})
+        elif kind == "material_delivered":
+            receipts[turn] = set(row.get("raw_spans", ()))
+        elif kind == "delivery":
+            delivered[turn] = set(row["confirmed"])
+        elif kind in ("provider_request", "provider_response"):
+            key = turn, row.get("attempt"), row.get("wire_sha256")
+            if kind == "provider_request":
+                if key in requests:
+                    raise Indeterminate(f"Ambiguous attempt for {turn}")
+                requests[key] = row.get("presentation")
+            elif key[1] is not None and key[2] and key in requests:
+                if turn in responses:
+                    raise Indeterminate(f"Ambiguous response for {turn}")
+                responses[turn] = requests[key], row
+        elif kind in ("response", "model_failure"):
+            completed = kind == "response"
+            if not completed and not (
+                turn in receipts or turn in responses or delivered.get(turn)
+            ):
+                continue
+            owner, reply, _ = tx.turn(case, turn)
+            presentation, response = responses.get(turn, (None, None))
+            if (turn not in invoked or owner != actor or completed != (reply is not None)
+                    or presentation is None):
+                raise Indeterminate(f"Unpaired model input for {turn}")
+            refs = tuple(_resident(tx, case, presentation))
+            if any(pin not in receipts.get(turn, ()) for pin, _ in refs):
+                raise Indeterminate(f"Unconfirmed resident coverage for {turn}")
+            for origin, ordinal, pin, start, end in presentation.get("historical", ()):
+                item = historical.get((origin, ordinal))
+                if (not item or item["evidence_id"] != pin or item["current_citation"] is not False
+                        or not item["byte_range"][0] <= start < end <= item["byte_range"][1]
+                        or not delivery_receipt(tx, case, actor, pin)):
+                    raise Indeterminate("Missing historical acquisition")
+                bound = _evidence_span(tx, case, pin)
+                if not bound.start <= start < end <= bound.end:
+                    raise Indeterminate("Invalid historical range")
+                # A confirmed historical page is not a live evidence receipt.
+                refs += ((f"historical:{origin}:{ordinal}", Span(bound.source, start, end)),)
+            included = {f"feedback:{t}:{i}" for t, i in response.get("acknowledged_feedback", ())}
+            included.update(f"event:{seq}" for seq in presentation.get("events", ())
+                            if seq in delivered.get(turn, ()))
+            protected = None
+            if "ws_protected_before" in presentation:
+                protected = _protection(case, presentation, previous)
+                if invoked[turn].get("ws_protected_before") != presentation["ws_protected_before"]:
+                    raise Indeterminate("Working set protection changed during retry")
+            elif require_protection:
+                raise Indeterminate("Missing working set protection")
+            actual = Ranges(s for _, s in refs)
+            attempts.append(Attempt((case, actor), turn, actual, completed,
+                                    frozenset(included), protected, refs))
+            if completed:
+                previous = actual
+    if len(tx.history(case, actor)) > sum(a.completed for a in attempts):
+        raise Indeterminate("Missing response markers")
+    return tuple(attempts)
+
+
+@dataclass(frozen=True)
+class Event:
+    """One admitted fact in this instance. Persistent roots are supplied while active."""
+    scope: Scope
+    identity: str
+    kind: str
+    ranges: Ranges = Ranges()
+    load: Ranges = Ranges()
+    old: Ranges = Ranges()
+    gap: bool = False
+
+
+@dataclass(frozen=True)
+class Access:
+    scope: Scope
+    authorized: Ranges
+    recoverable: Ranges
+
+
+@dataclass(frozen=True)
+class Facts:
+    scope: Scope
+    t: int
+    previous: Ranges
+    protected: Ranges
+    unknown: Ranges
+    grace: tuple[tuple[int, Ranges], ...]
+    focus: tuple[tuple[str, int, Ranges], ...]
+    pending: tuple[tuple[str, Ranges], ...]
+    events: tuple[Event, ...]
+    active: tuple[Event, ...]
+    failed: tuple[Attempt, ...]
+
+
+def _check_attempts(scope, attempts):
+    for a in attempts:
+        if a.scope != scope or any(s.source.case_id != scope[0] for s in a.actual.spans):
+            raise Indeterminate("Input belongs to another instance or case")
+
+
+def reconstruct(scope: Scope, attempts, events=(), active=()):
+    """Replay a complete instance prefix and already effective, version-bound facts.
+
+    Only identities actually included in a successful input are consumed. An event
+    arriving during inference can therefore still be new at the next boundary.
+    """
+    attempts, events, active = tuple(attempts), tuple(events), tuple(active)
+    _check_attempts(scope, attempts)
+    for e in events + active:
+        if e.scope != scope or any(s.source.case_id != scope[0]
+                                   for r in (e.ranges, e.load, e.old) for s in r.spans):
+            raise Indeterminate("Event belongs to another instance or case")
+    events = {e.identity: e for e in events}
+    completed = set()
+    consumed = set()
+    failed = []
+    previous = protected = unknown = Ranges()
+    grace = {}
+    starts = {}
+    pending = {}
+    for attempt in attempts:
+        if attempt.turn in completed:
+            continue
+        t = len(completed) + 1
+        actual = attempt.actual
+        for key in attempt.included & events.keys():
+            starts.setdefault(key, t)
+            if key not in consumed:
+                pending[key] = events[key].load
+        if not attempt.completed:
+            failed.append(attempt)
+            if restored := actual - previous:
+                key = f"failed:{attempt.turn}"
+                pending[key] = pending.get(key, Ranges()) | restored
+            continue
+        new = actual - previous
+        grace = {s: kept for s, spans in grace.items() if (kept := spans & actual)}
+        if new:
+            grace[t] = new
+        protected = new | (actual & (attempt.protection or Ranges()))
+        unknown = actual - protected if attempt.protection is None else Ranges()
+        previous = actual
+        completed.add(attempt.turn)
+        consumed.update(attempt.included)
+        pending = {key: left for key, spans in pending.items() if (left := spans - actual)}
+
+    t = len(completed) + 1
+    fresh = tuple(e for key, e in events.items() if key not in consumed)
+    for e in fresh:
+        if e.load:
+            pending[e.identity] = e.load
+    focus = tuple((key, starts.get(key, t), e.ranges - e.load)
+                  for key, e in events.items() if e.kind == "read")
+    return Facts(scope, t, previous, protected, unknown, tuple(grace.items()), focus,
+                 tuple(sorted(pending.items())), fresh, active, tuple(failed))
+
+
+def read_event(case, action, visible, *, requested=None, meaningful):
+    """Use an admitted exact request and visibility at action time. Search may
+    only contribute the windows actually attached after budget checks.
+    """
+    if (not meaningful or action["outcome"] != "EXECUTED"
+            or action.get("reason_code") == REPEATED_READ):
+        return None
+    result = action.get("result") or {}
+    if not isinstance(result, dict) or result.get("error_code"):
+        return None
+    if result.get("status") in {"FAILED", "HISTORICAL_ONLY", "TIMED_OUT", "PERMISSION_DENIED"}:
+        return None
+    if action["name"] == "search_observations":
+        requested = Ranges(
+            Span(Source(case, w["observation_id"], w["_archive_digest"], w["stream"]),
+                 w["start_byte"], w["end_byte"])
+            for w in result.get("_search_windows", ()) if w.get("text")
+        )
+    elif action["name"] not in {"read_cli", "inspect_evidence", "read_observation"}:
+        return None
+    elif requested is None and result.get("text") and result.get("_archive_digest"):
+        source = Source(case, result["observation_id"], result["_archive_digest"], result["stream"])
+        requested = Ranges([Span(source, result["start_byte"], result["end_byte"])])
+    if not requested or any(s.source.case_id != case for s in requested.spans):
+        return None
+    key = f"feedback:{action['turn']}:{action['ordinal']}"
+    return Event((case, action["actor"]), key, "read", requested, requested - visible)
+
+
+def new_delegation(action):
+    return (action["name"] == "request" and action["outcome"] == "ACCEPTED"
+            and action.get("reused") is False and bool(action.get("request_id")))
+
+
+def _pin(bound):
+    return bound.ref if bound.version == bound.ref else f"{bound.ref}@{bound.version}"
+
+
+def direct_evidence(root, relations):
+    """Follow direct supporting claims; never expand claim ancestry or reverse edges."""
+    def incoming(pin):
+        return {_pin(e.source) for e in relations
+                if _pin(e.target) == pin and e.relation in {"SUPPORTS", "GROUNDS"}}
+
+    if root.startswith("E"):
+        return {root}
+    sources = incoming(root)
+    if root.startswith("hyp:"):
+        for claim in tuple(sources):
+            if claim.startswith("claim:"):
+                sources.update(incoming(claim))
+    return {s for s in sources if s.startswith("E") and "@" not in s}
+
+
+def _basis(pins, lookup):
+    spans = []
+    missing = False
+    for pin in pins:
+        span = lookup(pin)
+        if span is None:
+            missing = True
+        else:
+            spans.append(span)
+    return Ranges(spans), missing
+
+
+def conflicts(case, report, relations, lookup, resolved, *, original=None):
+    """A formal, disclosable report and its pinned relation snapshot only.
+    Resolution keys identify individual issues, never a whole hypothesis.
+    """
+    target = report["hypothesis"]
+    claims = report["claim_basis"]
+    issues = {}
+    if report["verdict"] == "REFUTED":
+        issues["verdict"] = report["references"]
+    for edge in relations:
+        if (edge.relation == "REFUTES" and _pin(edge.target) == target
+                and _pin(edge.source) in report["references"]):
+            issues[edge.ref] = (_pin(edge.source),)
+    for issue, counters in issues.items():
+        key = f"{report['message_id']}:{target}:{report['coverage']}:{issue}"
+        if key in resolved:
+            continue
+        pins = direct_evidence(target, original if original is not None else relations)
+        missing = not pins
+        for counter in counters:
+            proof = claims.get(counter, {})
+            edges = relations
+            if "relations" in proof:
+                edges = [edge for edge in relations if edge.ref in proof["relations"]]
+            direct = direct_evidence(counter, edges)
+            direct &= set(proof.get("evidence", ()))
+            missing |= not direct
+            pins.update(direct)
+        ranges, unavailable = _basis(pins, lookup)
+        yield Event((case, report["receiver"]), key, "conflict", ranges, ranges,
+                    gap=missing or unavailable)
+
+
+def communication_roots(tx, case, actor, admitted, resolved, attempts):
+    """Use only formally bound messages admitted for this recipient (including
+    previously disclosed open issues). Message acknowledgement cannot resolve X.
+    """
+    def lookup(pin):
+        try:
+            _, span = evidence_source(tx, case, pin, verify_archive=False)
+        except DomainError:
+            return None
+        source = Source(case, span.observation_id, span.blob_digest, span.stream)
+        return Span(source, span.start_byte, span.end_byte)
+
+    journal = tx.diagnosis_events(case)
+
+    def at_message(mid, kind):
+        for index, event in enumerate(journal):
+            if event["kind"] == kind and event.get("message_id") == mid:
+                graph = load_task_graph(tx, case, actor, events=journal[:index])
+                if graph is not None:
+                    return graph.active_relations
+        raise Indeterminate("Missing message graph prefix")
+
+    _check_attempts((case, actor), attempts)
+    request = tx.active_request(case, actor)
+    if request in admitted and (target := formal_request(tx, case, request)):
+        pins = direct_evidence(target, at_message(request, "sent"))
+        pins.update(tx.message(case, request).get("references", ()))
+        ranges, gap = _basis(pins, lookup)
+        pending = ranges
+        sequences = {f"event:{seq}" for seq, row in tx.confirmed(case, actor)
+                     if row.get("message_id") == request}
+        delivered = False
+        for attempt in attempts:
+            delivered |= bool(sequences & attempt.included)
+            if delivered and attempt.completed:
+                pending -= attempt.actual
+        yield Event((case, actor), request, "assignment", ranges, pending, gap=gap)
+    for report in formal_reports(tx, case, receiver=actor):
+        if report["message_id"] in admitted:
+            relations = at_message(report["message_id"], "closed")
+            original = at_message(report["request_id"], "sent")
+            yield from conflicts(case, report, relations, lookup, resolved, original=original)
+
+
+def _evidence_span(tx, case, pin):
+    span = tx.span(case, pin)
+    if not span:
+        raise Indeterminate("Missing historical evidence")
+    source = Source(case, span.observation_id, span.blob_digest, span.stream)
+    return Span(source, span.start_byte, span.end_byte)
+
+
+def action_events(tx, case, actor, attempts):
+    """Bind committed local actions to their issuing input and graph prefix.
+    Historical coordinates identify a source, never confer current read access.
+    """
+    _check_attempts((case, actor), attempts)
+    visible = {a.turn: a.actual for a in attempts if a.completed}
+    seen = Ranges()
+    issued = None
+    historical = historical_sources(tx.actor_events(case, actor, kinds=("action",)))
+    journal = tx.diagnosis_events(case)
+
+    def lookup(pin):
+        return _evidence_span(tx, case, pin)
+
+    for index, action in enumerate(journal):
+        if (action["kind"] != "action" or action["actor"] != actor
+                or action["turn"] not in visible):
+            continue
+        if issued != action["turn"]:
+            issued = action["turn"]
+            seen |= visible[issued]
+        name = action["name"]
+        result = action.get("result") or {}
+        key = f"feedback:{action['turn']}:{action['ordinal']}"
+        if page := historical.get((action["turn"], action["ordinal"])):
+            span = lookup(page["evidence_id"])
+            part = Ranges([Span(span.source, *page["byte_range"])])
+            yield Event((case, actor), key, "read", part, part - visible[action["turn"]])
+        elif name in {"read_observation", "read_cli", "inspect_evidence", "search_observations"}:
+            if not isinstance(result, dict):
+                continue
+            # Suppressed CLI repeats have no independent positive focus evidence.
+            event = read_event(case, action, visible[action["turn"]],
+                               meaningful=result.get("raw_delivery") != "ALREADY_VISIBLE")
+            if event:
+                yield event
+        elif name == "record_evidence" and action["outcome"] == "EXECUTED":
+            if result.get("status") in {"RECORDED", "UNCHANGED"} and result.get("evidence_refs"):
+                spans = Ranges(map(lookup, result["evidence_refs"]))
+                # The metered line selection can include bytes never shown to this actor.
+                # Registering an alias for previously delivered bytes does not restore them.
+                if result["status"] == "RECORDED":
+                    yield Event((case, actor), key, "evidence", spans, spans - seen)
+                elif unseen := spans - seen:
+                    yield Event((case, actor), key, "delivery", unseen, unseen)
+        elif name in {"request", "record_hypotheses", "revise_hypothesis"}:
+            if name == "request":
+                if not new_delegation(action):
+                    continue
+                rid = action["request_id"]
+                target = formal_request(tx, case, rid)
+                if not target:
+                    continue
+                pins = set(tx.message(case, rid).get("references", ()))
+                targets = [target]
+            elif action["outcome"] == "EXECUTED" and result.get("status") == "RECORDED":
+                pins = set()
+                targets = result["hypotheses"]
+            else:
+                continue
+            graph = load_task_graph(tx, case, actor, events=journal[:index])
+            if graph is None:
+                raise Indeterminate("Missing historical task")
+            for target in targets:
+                pins.update(direct_evidence(target, graph.active_relations))
+            ranges = Ranges(map(lookup, pins))
+            if name == "request":
+                yield Event((case, actor), key, "delegate", ranges)
+            elif name == "revise_hypothesis":
+                old = direct_evidence(result["previous"], graph.active_relations)
+                yield Event((case, actor), key, "revise", ranges, old=Ranges(map(lookup, old)))
+            else:
+                yield Event((case, actor), key, "create", ranges)
+
+
+def request_facts(tx, case, actor, events, *, require_protection=False):
+    """Resolve the recipient's admitted batch and its own confirmed dependencies."""
+    scope = case, actor
+    attempts = read_attempts(tx, case, actor, require_protection=require_protection)
+    actions = list(action_events(tx, case, actor, attempts))
+    admitted = {mid for mid, pins in delivered_messages(tx, case, actor) if pins}
+    dependencies = {}
+    for _, receipt in tx.actor_events(case, actor, kinds=("delivery",)):
+        for seq, pin in receipt.get("dependencies", ()):
+            if seq in receipt["confirmed"]:
+                dependencies.setdefault(seq, set()).add(pin)
+    for item in events:
+        message = item.get("message")
+        if not message or message.get("body_withheld"):
+            continue
+        mid = message["message_id"]
+        admitted.add(mid)
+        pins = {p for p in message.get("references", ()) if p.startswith("E")}
+        if message.get("verdict"):
+            basis = tx.message(case, mid, include_basis=True)["claim_basis"]
+            for claim in message.get("references", ()):
+                pins.update(basis.get(claim, {}).get("evidence", ()))
+        if pins:
+            dependencies[item["sequence"]] = pins
+    for seq, pins in dependencies.items():
+        ranges = Ranges(_evidence_span(tx, case, pin) for pin in pins)
+        actions.append(Event(scope, f"event:{seq}", "delivery", ranges, ranges))
+    active = communication_roots(tx, case, actor, admitted, set(), attempts)
+    return reconstruct(scope, attempts, actions, active)
+
+
+def request_access(tx, facts: Facts, roles, authorize) -> Access:
+    """Resolve current access before body projection, within the caller's transaction."""
+    case_id, actor = facts.scope
+    case = tx.get(case_id)
+    tags = roles.get(tx.instances(case_id)[actor]["capability"]).tool_tags
+    raw_enabled = authorize(tx, case_id, actor, "menu", "read_observation")
+    epochs = current_epochs(tx, case_id)
+    now = datetime.now(UTC)
+    authorized, recoverable = [], []
+    historical = Ranges()
+    for item in historical_sources(tx.actor_events(case_id, actor, kinds=("action",))).values():
+        if delivery_receipt(tx, case_id, actor, item["evidence_id"]):
+            span = _evidence_span(tx, case_id, item["evidence_id"])
+            historical |= Ranges([Span(span.source, *item["byte_range"])]) & Ranges([span])
+    candidates = facts.previous | Ranges(
+        span for _, pending in facts.pending for span in pending.spans
+    ) | Ranges(span for root in facts.active for span in root.load.spans)
+    for span in candidates.spans:
+        key = span.source
+        row = tx.observation(case_id, key.observation_id)
+        if not raw_enabled or key.stream != "stdout" or not authorized_stdout(case, row):
+            continue
+        raw = next(r for r in row.raw_output_refs if r.stream == key.stream)
+        if raw.digest != key.blob_digest or span.end > raw.captured_bytes:
+            continue
+        current = row.matches_epochs(epochs) and observation_fresh(row, now)
+        permitted = Ranges([span]) if current else Ranges([span]) & historical
+        authorized.extend(permitted.spans)
+        restore = "read_observation" if current else "inspect_evidence"
+        if permitted and restore in tags and authorize(tx, case_id, actor, "menu", restore):
+            try:
+                tx.raw_outputs(case_id).assert_archived(raw.digest, raw.captured_bytes)
+            except RawOutputError:
+                continue
+            recoverable.extend(permitted.spans)
+    return Access(facts.scope, Ranges(authorized), Ranges(recoverable))

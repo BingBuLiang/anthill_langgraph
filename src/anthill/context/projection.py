@@ -1,5 +1,6 @@
 """Rebuild the instance view from current authorities and its presentation boundary."""
 
+from functools import partial
 from hashlib import sha256
 from json import dumps, loads
 
@@ -17,8 +18,12 @@ from anthill.context.feedback import (
 )
 from anthill.context.history import message_view, project_message, record_coverage, segment
 from anthill.context.ledger import compact_ledger, investigation_view
+from anthill.context.material_ranges import Source
 from anthill.context.observation import evidence_metadata, observation_index, visible_observations
 from anthill.context.topology import focused_devices
+from anthill.context.working_set_projection import (
+    RequestRevision, checked_omissions, evidence_locator, fragments, freeze, remaining, validate_candidate,
+)
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.anchors import capture_for, verify_slice
 from anthill.evidence.coverage import range_gaps
@@ -47,6 +52,10 @@ from anthill.host.instances import Workspace
 from anthill.host.policy import owns_diagnostic_task
 from anthill.reasoning.graph import load_task_graph, resolve_target, statement_at
 from anthill.topology.versions import entity_ref, topology_id, topology_version
+
+
+# Release P4–P6 together only after the M2 acceptance gate.
+WORKING_SET_ENABLED = False
 
 
 def model_input(context, menu=()):
@@ -274,6 +283,13 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
         for window, pin in receipt.get("evidence_prefixes", {}).items()
         if window in receipt.get("raw_spans", ()) and pin in segments
     } if segments else set()
+    def budget_blocked(pin, pieces):
+        if pieces:
+            if attempt and attempt.number > 1:
+                raise ContractViolation("WORKING_SET_BUDGET_BLOCKED")
+            output.setdefault("_budget_gaps", {})[pin] = pieces
+        output.setdefault("_pending", {})[pin] = "BUDGET_BLOCKED"
+
     costs = {}
     admitted = set()
     for entry in output["evidence_index"]:
@@ -288,6 +304,36 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
             ranges[key] = metered_ranges(tx, case_id, actor, span.observation_id, raw)
         prior = ranges[key]
         interval = (span.start_byte, span.end_byte)
+        pieces = None
+        if "_allowed_ranges" in output:
+            source = Source(case_id, span.observation_id, raw.digest, span.stream)
+            pieces = remaining(output["_allowed_ranges"], output["_coverage"], source, *interval)
+            if not pieces:
+                continue
+            if sum(s.end - s.start for s in pieces.spans) < span.end_byte - span.start_byte:
+                charge = {} if pin in prepaid else {
+                    BudgetResource.MODEL_RAW_BYTES: sum(
+                        b - a for s in pieces.spans
+                        for a, b in range_gaps((s.start, s.end), prior)
+                    ),
+                    BudgetResource.ARCHIVE_SCAN_BYTES: 0 if key in admitted else raw.captured_bytes,
+                }
+                if any(costs.get(k, 0) + v > available(k) for k, v in charge.items()):
+                    budget_blocked(pin, pieces)
+                    continue
+                for body in fragments(tx, pieces):
+                    body.update(device=span.device, command=span.command, inspect_evidence={"ref": pin})
+                    if body["start_byte"] == span.start_byte:
+                        body["partial_for"] = pin
+                    record_coverage(body, output["_coverage"])
+                    refs.add(body["material_ref"])
+                    bodies.append(body)
+                    prior.append((*body["byte_range"], ""))
+                admitted.add(key)
+                for k, v in charge.items():
+                    if v:
+                        costs[k] = costs.get(k, 0) + v
+                continue
         # Already visible bytes incur no new acquisition charge.
         covered = not range_gaps(interval, output["_coverage"].get(key[:2], ()))
         charge = {} if pin in prepaid or covered else {
@@ -298,7 +344,7 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
         }
         if any(costs.get(k, 0) + v > available(k) for k, v in charge.items()
                if k != BudgetResource.MODEL_RAW_BYTES or pin not in segments):
-            output.setdefault("_pending", {})[pin] = "BUDGET_BLOCKED"
+            budget_blocked(pin, pieces)
             continue
         if key not in captures:
             captures[key] = tx.raw_outputs(case_id).read_capture(
@@ -316,7 +362,7 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
             if charge:
                 charge[BudgetResource.MODEL_RAW_BYTES] = sum(b - a for a, b in range_gaps(interval, prior))
         if any(costs.get(k, 0) + v > available(k) for k, v in charge.items()):
-            output.setdefault("_pending", {})[pin] = "BUDGET_BLOCKED"
+            budget_blocked(pin, pieces)
             continue
         # A cached but rejected prefix cannot cover the scan for another span.
         admitted.add(key)
@@ -328,7 +374,7 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid, segments):
         bodies.append(body)
         refs.add(body["material_ref"])
     if bodies:
-        output["evidence_bodies"] = bodies
+        output.setdefault("evidence_bodies", []).extend(bodies)
     if costs:
         output["source_revision"]["delivery_cost"] = costs
 
@@ -375,9 +421,22 @@ def _project_evidence(tx, case_id, actor, output, refs, material, delivered, sou
 
 
 def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, project_history,
-                    material, skills, roles, epochs, state=None) -> dict:
+                    material, skills, roles, epochs, state=None, authorize=None) -> dict:
     """Read existing stores and return only references eligible for wire confirmation."""
     state = checkpoint(tx, case_id, actor) if state is None else state
+    request = state.get("_request")
+    if WORKING_SET_ENABLED and authorize is not None and (request is None or state.get("_revalidate")):
+        request = freeze(tx, case_id, actor, events, roles, authorize, expected=request)
+    choice = request.choice if request else None
+    access = request.access if request else None
+    reductions = state.get("_reductions", ())
+    if choice is not None:
+        if choice.scope != (case_id, actor) or access is None:
+            raise PermissionDenied("WORKING_SET_SCOPE_MISMATCH")
+        # Older capacity choices cannot override the current request.
+        omitted = checked_omissions(choice, access, reductions)
+        state = {**state, "exits": [], "segments": {}, "deferred": [],
+                 "_allowed_ranges": choice.selected_ranges - omitted}
     case, selection, observations = snapshot(tx, case_id)
     instance = tx.instances(case_id)[actor]
     role = instance["capability"]
@@ -385,8 +444,14 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     output, refs, received = project_history(
         tx, case_id, actor, history, structure, state=state,
     )
+    if choice is not None:
+        output["_allowed_ranges"] = state["_allowed_ranges"]
+        if authorize and authorize(tx, case_id, actor, "menu", "read_observation"):
+            material = partial(evidence_locator, epochs=epochs)
     locators = output.pop("_locators", set())
     revision = source_revision(tx, case_id)
+    if request is not None:
+        revision = RequestRevision(revision, request, reductions)
     revision["origins"] = output.pop("_origins")
     if "_visible_skills" in output:
         revision["visible_skills"] = output.pop("_visible_skills")
@@ -404,10 +469,16 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
               for pin in (*entry.get("resident_evidence", ()), *entry.get("evidence_prefixes", {}).values())
               if pin not in excluded}
 
+    if request is not None:
+        shared.update(pin for _, row in tx.actor_events(case_id, actor, kinds=("delivery",))
+                      for seq, pin in row.get("dependencies", ()) if seq in row["confirmed"])
+
     def searches():
         return search_index(action for _, actions in history for action in actions)
 
     def presentation():
+        output.pop("_allowed_ranges", None)
+        blocked = output.pop("_budget_gaps", {})
         view = present(output, units, boundary)
         if view.get("evidence_index"):
             pins = set(view["material_refs"])
@@ -422,6 +493,32 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                 "PREVIOUSLY_DELIVERED" if pin in delivered else "INDEX_ONLY"
                 for pin in (row["version_ref"] for row in view["evidence_index"])
             ]
+        if choice is not None:
+            from anthill.context.working_set_facts import protection_rows
+
+            validate_candidate(tx, choice, view, searches, access=access, reductions=reductions,
+                               budget_gaps=blocked)
+            manifest = revision["presentation"]
+            manifest["ws_protected_before"] = protection_rows(choice.protected_before)
+            for cut in reductions:
+                for part in cut.removed.spans:
+                    oid = part.source.observation_id
+                    bounds = [part.start, part.end]
+                    if any(row["byte_range"] == bounds and row["ref"].startswith(f"window:{oid}:")
+                           for row in manifest["outstanding"]):
+                        continue
+                    pin = next((pin for pin in sorted(shared) if (bound := tx.span(case_id, pin))
+                                and bound.observation_id == oid and bound.blob_digest == part.source.blob_digest
+                                and bound.start_byte <= part.start < part.end <= bound.end_byte), None)
+                    gap = {"ref": pin or f"window:{oid}:{part.start}:{part.end}",
+                           "reason": "CONTEXT_LIMIT", "byte_range": bounds}
+                    if pin:
+                        gap["inspect_evidence"] = {"ref": pin}
+                    else:
+                        gap["restore"] = {"observation": oid, "byte_range": bounds}
+                    manifest["outstanding"].append(gap)
+                    if cut.step == 7:
+                        view.setdefault("undelivered", []).append(gap)
         return view
 
     incoming_evidence, by_message = set(), {}
@@ -524,7 +621,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
 
     def evidence_index(pin):
         try:
-            return evidence_source(tx, case_id, pin, epochs=epochs)
+            return evidence_source(tx, case_id, pin, epochs=epochs, verify_archive=choice is None)
         except (DomainError, KeyError):
             return None
 
@@ -664,8 +761,13 @@ def validate_projection(tx, case_id, actor, owner, context, resolve, authorize, 
     current = projection
     aliases = None
     if project:
+        revision = projection.get("source_revision")
+        options = {}
+        if isinstance(revision, RequestRevision):
+            options["state"] = {**checkpoint(tx, case_id, actor), "_request": revision.request,
+                                "_reductions": revision.reductions, "_revalidate": True}
         current = project(
-            tx, case_id, actor, tx.history(case_id, actor), events=events,
+            tx, case_id, actor, tx.history(case_id, actor), events=events, **options,
         )
         if current.pop("skill_catalog", None) != context.get("skill_catalog"):
             raise PermissionDenied("MODEL_INPUT_SKILLS_CHANGED")

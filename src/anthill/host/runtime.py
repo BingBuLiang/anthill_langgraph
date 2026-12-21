@@ -51,6 +51,8 @@ async def run_diagnosis(
             initiator=initiator,
         ),
     )
+    # Bind the same authority for initial selection, SCP and SDK revalidation.
+    hooks["project"] = partial(hooks["project"], authorize=hooks["authorize"])
     model.validate_input = lambda wire: validate_runtime_input(
         store, case_id, wire, hooks["resolve"], hooks["authorize"], project=hooks["project"],
     )

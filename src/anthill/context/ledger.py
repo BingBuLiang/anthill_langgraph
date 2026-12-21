@@ -1,6 +1,7 @@
 """Read-only investigation progress, independent of material delivery."""
 
 from collections import Counter
+from copy import copy
 
 from anthill.topology.versions import topology_id
 
@@ -92,4 +93,6 @@ def compact_ledger(view: dict, level: int) -> dict:
             group["omitted_details"] = dict(details)
     source = view["source_revision"]
     manifest = dict(source["presentation"], ledger_level=level)
-    return dict(view, diagnostic_ledger=groups, source_revision=dict(source, presentation=manifest))
+    revision = copy(source)
+    revision["presentation"] = manifest
+    return dict(view, diagnostic_ledger=groups, source_revision=revision)
