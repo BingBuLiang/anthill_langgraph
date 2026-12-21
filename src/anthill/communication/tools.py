@@ -100,7 +100,14 @@ def communication_rejection(feedback, actor, tx, case_id, name, args):
                 SCOPING: "Choose GDA.",
             }.get(role, "Choose another available role.")
         if code == "TARGET_UNAVAILABLE":
-            guidance = "Target unavailable or ambiguous. " + guidance
+            receiver = args.get("receiver")
+            if (name == "request" and role == GENERAL
+                    and _RECIPIENTS.get(receiver, receiver) == VERIFIER):
+                guidance = ("You cannot currently request independent verification again for "
+                            "this hypothesis. No request was sent and no REPORT was produced. "
+                            "The hypothesis remains unverified by this attempt.")
+            else:
+                guidance = "Target unavailable or ambiguous. " + guidance
         feedback["detail"] = [{"field_path": "receiver", "next_step": guidance}]
         return
     if name == "request":

@@ -192,10 +192,18 @@ async def test_failure_boundary_and_unbound_inform(tmp_path, monkeypatch, failur
             assert ctx["projection"]["feedback"][0]["reason_code"] == "TARGET_UNAVAILABLE"
             return [("request", {"receiver": HVA, "hypothesis": "H1"}), WAIT]
         if len(calls) == 3:
-            assert ctx["events"][0]["system"]["outcome"] == "FAILED"
+            notice = ctx["events"][0]["system"]
+            assert notice["outcome"] == "FAILED"
+            assert notice["reason_code"] == "VERIFICATION_UNAVAILABLE"
+            assert notice["can_request_again"] is False
+            assert "No REPORT" in notice["guidance"] and "unverified" in notice["guidance"]
             return [("request", {"receiver": HVA, "hypothesis": "H1"})]
         if len(calls) == 4:
-            assert ctx["projection"]["feedback"][0]["reason_code"] == "TARGET_UNAVAILABLE"
+            feedback = ctx["projection"]["feedback"][0]
+            assert feedback["reason_code"] == "TARGET_UNAVAILABLE"
+            guidance = feedback["detail"][0]["next_step"]
+            assert "cannot currently request independent verification again" in guidance
+            assert "no REPORT" in guidance and "unverified" in guidance
             with store.transaction(write=False) as tx:
                 assert len(tx.instances(case)) == 2 and not tx.relations(case)
             return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "Insufficient evidence."})]

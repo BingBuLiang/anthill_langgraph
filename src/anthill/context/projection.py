@@ -17,7 +17,7 @@ from anthill.context.feedback import (
     repetition_feedback,
     topology_discovery_feedback,
 )
-from anthill.context.history import message_view, project_message, record_coverage
+from anthill.context.history import message_view, project_message, record_coverage, system_view
 from anthill.context.ledger import compact_ledger, investigation_view
 from anthill.context.material_ranges import Source
 from anthill.context.observation import evidence_metadata, observation_index, visible_observations
@@ -190,7 +190,7 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
             )
             events.append({"sequence": sequence, "message": message})
         else:
-            events.append({"sequence": sequence, "system": event})
+            events.append({"sequence": sequence, "system": system_view(tx, case_id, event)})
     known = delivered_requests(tx, case_id, actor)
     known.update(item["message"]["message_id"] for item in events if "message" in item)
     task = tx.get(case_id).task

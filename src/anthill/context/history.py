@@ -23,6 +23,7 @@ from anthill.evidence.search import search_locator_current
 from anthill.evidence.sources import evidence_source, inspection_visible, source_is_current, verified_restore
 from anthill.host.history import (
     COGNITION_WRITE_EVENTS,
+    VERIFIER,
     delivery_receipt,
     material_delivered,
     source_only_refs,
@@ -1064,6 +1065,24 @@ def visible_message(message, resolve):
     return visible
 
 
+def system_view(tx, case_id, event, *, historical=False):
+    """Keep execution failures in the audit. Only live notices offer a new delegation."""
+    if event.get("kind") != "closed" or event.get("outcome") != "FAILED":
+        return event
+    target = tx.instances(case_id)[event["actor"]]
+    if target["capability"] != VERIFIER:
+        return event
+    notice = {
+        "kind": "closed", "request_id": event["request_id"], "outcome": "FAILED",
+        "reason_code": "VERIFICATION_UNAVAILABLE",
+        "guidance": "Independent verification did not complete. No REPORT was produced. "
+                    "The hypothesis remains unverified by this request.",
+    }
+    if not historical:
+        notice["can_request_again"] = target["status"] != "DONE"
+    return notice
+
+
 def message_view(message):
     """Only message reference fields contain Host topology pins."""
     return {**message, **{
@@ -1113,7 +1132,7 @@ def read(tx, case_id, actor, *, kinds=None):
                     msg = visible_message(msg, lambda ref, pins=pins: ref if ref in pins else None)
                     received.append(msg)
                 else:
-                    received.append(notice)
+                    received.append(system_view(tx, case_id, notice, historical=True))
             item["received"] = received
         elif "message_id" in event:
             item["message"] = tx.message(case_id, event["message_id"])

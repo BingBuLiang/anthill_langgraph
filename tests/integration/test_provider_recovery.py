@@ -97,7 +97,11 @@ async def test_q37_verifier_connect_timeout(store, monkeypatch, limit, failures,
         if n == 3 and failures == 3:
             [notice] = ctx["events"]
             assert notice["system"]["request_id"] == "Q1"
-            assert notice["system"]["reason_code"] == "PROVIDER_ERROR"
+            assert notice["system"]["reason_code"] == "VERIFICATION_UNAVAILABLE"
+            assert notice["system"]["can_request_again"] is True
+            assert "No REPORT" in notice["system"]["guidance"]
+            assert "unverified" in notice["system"]["guidance"]
+            assert "actor" not in notice["system"]
             with store.transaction(write=False) as tx:
                 assert tx.instances(CASE)["A3"]["status"] == "SUSPENDED"
                 assert not tx.relations(CASE)
@@ -114,6 +118,7 @@ async def test_q37_verifier_connect_timeout(store, monkeypatch, limit, failures,
         assert report["message"]["request_id"] == ("Q2" if failures == 3 else "Q1")
         return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "Insufficient evidence."})]
 
+    submitted = []
     result, _, reads = await run_captures(
         store,
         monkeypatch,
@@ -121,9 +126,17 @@ async def test_q37_verifier_connect_timeout(store, monkeypatch, limit, failures,
         {device: {command: config}},
         root=SCOPING,
         question=case.question,
+        submitted=submitted,
         max_concurrent_model_calls=limit,
     )
     assert result.status == "ABSTAINED"
+    assert "PROVIDER_ERROR" not in str(submitted)
+    assert "CONNECT_TIMEOUT" not in str(submitted)
+    if failures == 3:
+        historical = [m["content"] for body in submitted for m in body["messages"]
+                      if m["role"] == "user" and "historical_events" in m["content"]]
+        assert any("VERIFICATION_UNAVAILABLE" in message for message in historical)
+        assert all("can_request_again" not in message for message in historical)
     assert reads == [(device, command)]
     turn = attempts[0][0]
     assert [(t, n) for t, n, _ in attempts] == [
@@ -133,6 +146,10 @@ async def test_q37_verifier_connect_timeout(store, monkeypatch, limit, failures,
         events = tx.diagnosis_events(CASE)
         assert "private network detail" not in str(events)
         errors = [e["payload"] for e in events if e["kind"] == "provider_failure"]
+        assert [e["reason_code"] for e in events
+                if e["kind"] == "closed" and e["outcome"] == "FAILED"] == (
+            ["PROVIDER_ERROR"] if failures == 3 else []
+        )
         assert len(errors) == failures
         assert len({e["reservation"] for e in errors}) == failures
         assert all(
@@ -444,12 +461,18 @@ async def test_wire_ledger_race_is_bounded_per_turn(store, monkeypatch, role, ch
             ]})]
         if calls[GDA] == 2:
             return [request("H1", "Verify routing."), WAIT]
-        if len(changes) == 2:
+        if len(changes) == 2 and calls[GDA] == 3:
+            [notice] = ctx["events"]
+            assert notice["system"]["reason_code"] == "VERIFICATION_UNAVAILABLE"
+            assert notice["system"]["can_request_again"] is True
             with store.transaction(write=False) as tx:
                 assert tx.instances(CASE)[actor]["status"] == "SUSPENDED"
         return [WAIT]
 
-    result, _, _ = await scenario(store, monkeypatch, respond)
+    submitted = []
+    result, _, _ = await scenario(store, monkeypatch, respond, submitted=submitted)
+    assert "MODEL_WIRE_AUTHORITY_CHANGED" not in str(submitted)
+    assert "MODEL_INPUT_LEDGER_CHANGED" not in str(submitted)
     events = result.diagnosis_trace
     assert rejected == changes
     turn = sent[0][0]
