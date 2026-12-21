@@ -487,17 +487,30 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
         allowed = state["_allowed_ranges"]
         detached, bounded = [], {}
         lookup = evidence_locator if allow_text else material
-        # Keep the newest explicit read paired with its result. Earlier aliases
-        # retain their locators and can only present the non-overlapping remainder.
-        reserved = Ranges()
-        for key in latest:
-            action = actions[key]
-            result = action.get("result")
-            if (action["name"] in _RAW_ACTIONS and isinstance(result, dict)
-                    and result.get("text") and result.get("material_ref")):
+        # Reserve only authorized bytes for the newest explicit read. Calls in
+        # one turn still share the same input and deduplicate in receipt order.
+        available_by_turn = {}
+        unclaimed = allowed
+        for _, batch in reversed(history):
+            reserved = []
+            for action in batch:
+                turn = action["turn"]
+                available_by_turn[turn] = unclaimed
+                result = action.get("result")
+                if (not unclaimed or not allow_text or action["name"] not in _RAW_ACTIONS
+                        or action["outcome"] != "EXECUTED"
+                        or not isinstance(result, dict) or result.get("error_code")
+                        or result.get("status") in {"FAILED", "TIMED_OUT", "PERMISSION_DENIED",
+                                                    "UNSUPPORTED", "HISTORICAL_ONLY"}
+                        or result.get("cli_status") in {"COMMAND_ERROR", "EMPTY_OUTPUT"}
+                        or not result.get("text") or not result.get("material_ref")
+                        or turn in state.get("repeated_content_sources", {})):
+                    continue
                 source = Source(case_id, result["observation_id"], result["_archive_digest"],
                                 result["stream"])
-                reserved |= Ranges([Span(source, result["start_byte"], result["end_byte"])])
+                reserved.append(Span(source, result["start_byte"], result["end_byte"]))
+            if reserved:
+                unclaimed -= Ranges(reserved)
 
         def attach(pieces, key):
             for body in fragments(tx, pieces):
@@ -507,7 +520,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                 origins.append([*key, body["material_ref"]])
 
         def selected_action(event, result, key) -> dict:
-            available = allowed if key in latest else allowed - reserved
+            available = available_by_turn[event["turn"]]
             if event["name"] == "search_observations" and result.get("_search_windows"):
                 if not allow_text or not search_locator_current(tx, case_id, result):
                     return event
