@@ -151,7 +151,6 @@ def result_snapshot(case_id, actor, action, locations, mechanisms, reports, stru
         summary=action.reason if action.kind == "ABSTAIN" else action.summary,
         locations=tuple(locations), output_selections=action.output_selections if complete else (),
         contributions=action.explained_symptoms if complete else (),
-        alternatives=action.alternative_hypotheses if complete else (),
         relation_refs=action.relation_refs if complete else (), basis_bindings=index,
         limitations=action.limitations, unresolved=action.unresolved,
         follow_up=None if complete else action.follow_up,

@@ -111,9 +111,6 @@ class SaveDiagnosis(StrictModel):
     relation_refs: tuple[Text, ...] = Field(
         (), description="Delivered rel: IDs discussed in the conclusion.",
     )
-    alternative_hypotheses: tuple[HypothesisRef, ...] = Field(
-        (), description="Other current delivered hypotheses considered for CONCLUDE.",
-    )
     decisive_counterevidence: bool = Field(
         False, description="True when unresolved contradictions prevent a complete conclusion.",
     )

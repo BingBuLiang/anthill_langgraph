@@ -535,6 +535,31 @@ def test_t40_multiple_mechanisms_require_independent_support_per_exact_version(a
             assert [len(row.locations) for row in result.results] == [1, 1]
 
 
+def test_legacy_cross_references_do_not_block_joint_finish(authority):
+    from anthill.host.results import _LegacyConclude, _result_binder
+
+    store, evidence = authority
+    with store.transaction() as tx:
+        first = assess(tx, evidence)
+        submit_hypothesis(tx, "hyp:two", 1, "A second mechanism.")
+        other = "hyp:two@1"
+        tx.record(CASE, kind="material_delivered", actor=ROOT, turn="root-turn", refs=[other])
+        request = open_parallel_request(tx, target=other, delivered=True)
+        tx.claim_turn(CASE, ROOT, "root-next")
+        second = assess(tx, evidence, actor=tx.message(CASE, request)["receiver"],
+                        target=other, request=request)
+        bind = _result_binder(tx, tx.get(CASE), ROOT, None, None)
+        refs = []
+        for target, report, alternative in [(TARGET, first, other), (other, second, TARGET)]:
+            old = _LegacyConclude(**single_proposal(target, [report]), alternative_hypotheses=[alternative])
+            proposal, fingerprint, _, _ = bind(old)
+            refs.append(tx.save_result(CASE, ROOT, proposal, fingerprint))
+        result = admit_finish(tx, CASE, ROOT, refs)
+        assert result.diagnostic_decision == "complete"
+        assert [row.result_id for row in result.results] == refs
+        assert all("alternatives" not in row.model_dump() for row in result.results)
+
+
 def test_faked_report_without_native_execution_cannot_be_adopted(authority):
     store, evidence = authority
     with store.transaction() as tx:

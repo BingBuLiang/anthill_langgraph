@@ -89,7 +89,6 @@ class RCAResult(StrictModel):
     locations: tuple[FaultLocation, ...] = ()
     output_selections: tuple[TaskOutputSelection, ...] = ()
     contributions: tuple[SymptomContribution, ...] = ()
-    alternatives: tuple[str, ...] = ()
     topology_dependencies: tuple[BoundRef, ...] = ()
     relation_refs: tuple[str, ...] = ()
     basis_bindings: tuple[ResultBasisBinding, ...] = ()
@@ -175,9 +174,6 @@ def check_selection(results, task):
               for pin in row.mechanisms]
     if len(set(chosen)) != len(chosen):
         conflict("Select only one revision of each RCA in finish_diagnosis.results.")
-    selected = {canonical_ref(pin) for row in results for pin in row.mechanisms}
-    if any(canonical_ref(pin) in selected for row in results for pin in row.alternatives):
-        conflict("A selected RCA is also an alternative. Choose consistent Results.")
     if all(row.decision == DiagnosisDecision.CONCLUDE for row in results):
         covered = {item.symptom for row in results for item in row.contributions}
         missing = {s.symptom_id for s in task.goal.symptoms} - covered

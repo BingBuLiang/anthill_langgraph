@@ -23,7 +23,7 @@ from time import monotonic, sleep
 from pydantic import JsonValue, TypeAdapter
 
 from anthill.case.records import CaseRecord, CaseStatus
-from anthill.case.result import DiagnosisDecision
+from anthill.case.result import DiagnosisDecision, DiagnosisResult, RCAResult
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.anchors import RawOutputWindow, capture_for, span_bytes, verify_slice
@@ -42,6 +42,19 @@ from anthill.topology.pool import Edge, Node, TopologyPool, canonical
 
 _BUDGET = TypeAdapter(BudgetLedger)
 _BUSY_TIMEOUT_SECONDS = 5
+
+
+# Preserve the original serialized fields when auditing pre-removal FINISH digests.
+class _LegacyRCAResult(RCAResult):
+    alternatives: tuple[str, ...]
+
+
+class _LegacyDiagnosisResult(DiagnosisResult):
+    results: tuple[_LegacyRCAResult, ...]
+
+
+class _LegacyCaseRecord(CaseRecord):
+    diagnosis_result: _LegacyDiagnosisResult
 
 
 class SQLiteDomainStore:
@@ -209,7 +222,10 @@ class DomainTransaction:
 
     def get(self, case_id: str) -> CaseRecord:
         row = self._one("SELECT payload FROM cases WHERE case_id = ?", case_id)
-        return CaseRecord.model_validate_json(row["payload"])
+        payload = row["payload"]
+        if '"alternatives":' in payload:
+            return _LegacyCaseRecord.model_validate_json(payload)
+        return CaseRecord.model_validate_json(payload)
 
     def case_ids(self) -> tuple[str, ...]:
         return tuple(row["case_id"] for row in self._db.execute(

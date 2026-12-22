@@ -10,7 +10,7 @@ from anthill.reasoning.graph import load_task_graph
 
 _FIELDS = {
     "ref", "version_ref", "revise", "source", "target", "sources", "references", "refs",
-    "hypothesis", "hypotheses", "hypothesis_refs", "alternative_hypotheses", "claims",
+    "hypothesis", "hypotheses", "hypothesis_refs", "claims",
     "material_refs", "source_pins", "source_only_refs", "unavailable_dependencies_of",
     "unavailable_refs", "unavailable_targets", "open_hypotheses", "invalid_refs",
     "report_targets", "current_ref", "reference", "basis", "current", "previous",

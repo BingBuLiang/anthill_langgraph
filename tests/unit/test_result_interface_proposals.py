@@ -38,6 +38,7 @@ def test_wire_uses_one_public_object_and_no_internal_fields():
         "references",
         "explained_symptoms",
         "explanation",
+        "alternative_hypotheses",
     ):
         assert f'"{name}"' not in json.dumps(schema)
     assert set(Finish.model_json_schema()["properties"]) == {"results", "note"}
@@ -47,7 +48,6 @@ def test_wire_uses_one_public_object_and_no_internal_fields():
 def test_single_rca_preserves_unbound_device_and_report_and_all_optional_grounds():
     optional = {
         "relation_refs": ["rel:1"],
-        "alternative_hypotheses": ["hyp:b@3"],
         "decisive_counterevidence": True,
         "limitations": ["Only one snapshot."],
         "unresolved": ["Underlying cause."],

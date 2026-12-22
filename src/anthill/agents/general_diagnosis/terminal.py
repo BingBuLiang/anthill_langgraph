@@ -46,9 +46,6 @@ class ConcludeAction(StrictModel):
         default=(),
         description="Delivered rel: IDs discussed in the summary, including counterarguments.",
     )
-    alternative_hypotheses: tuple[HypothesisRef, ...] = Field(
-        default=(), description="Other candidate versions considered in the summary."
-    )
     decisive_counterevidence: bool = Field(
         default=False,
         description="True when an unresolved contradiction prevents complete diagnosis.",

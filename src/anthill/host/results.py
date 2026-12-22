@@ -5,7 +5,7 @@ from re import fullmatch
 
 from pydantic import TypeAdapter, ValidationError
 
-from anthill.agents.general_diagnosis.terminal import TerminalAction
+from anthill.agents.general_diagnosis.terminal import ConcludeAction, TerminalAction
 from anthill.case.provenance import response_sources, result_snapshot
 from anthill.case.records import CaseStatus, current_epochs
 from anthill.case.result import (
@@ -36,6 +36,12 @@ from anthill.reasoning.records import BoundRef
 from anthill.topology.versions import topology_ref, topology_version
 
 TERMINAL_PROPOSAL = TypeAdapter(TerminalAction)
+
+
+class _LegacyConclude(ConcludeAction):
+    """Read pre-removal proposals with their original fingerprint inputs."""
+
+    alternative_hypotheses: tuple[str, ...]
 
 
 def _structure_version(tx, state, topology_basis):
@@ -151,10 +157,10 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                 target = action.hypothesis
                 subject = hypothesis(target, field)
                 mechanisms[target] = subject.mechanism
-                for i, ref in enumerate(action.alternative_hypotheses):
-                    field = f"alternative_hypotheses[{i}]"
-                    if hypothesis(ref, field).ref == subject.ref:
-                        raise ContractViolation("SELECTED_HYPOTHESIS_IS_ALTERNATIVE")
+                if isinstance(action, _LegacyConclude):
+                    # Old fingerprints include topology dependencies of these references.
+                    for ref in action.alternative_hypotheses:
+                        hypothesis(ref, field)
                 field = "reports"
                 action = select_support(action, current, delivered, result_ref)
                 if len(set(action.reports)) != len(action.reports):
@@ -272,7 +278,11 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
 def _revalidate(candidate, bind, index):
     ref = candidate["ref"]
     try:
-        action = TERMINAL_PROPOSAL.validate_python(candidate["proposal"])
+        proposal = candidate["proposal"]
+        if isinstance(proposal, dict) and "alternative_hypotheses" in proposal:
+            action = _LegacyConclude.model_validate(proposal)
+        else:
+            action = TERMINAL_PROPOSAL.validate_python(proposal)
     except ValidationError as error:
         raise ReferenceIssue(
             "RESULT", "INVALID_STRUCTURE", f"references[{index}]", "",
