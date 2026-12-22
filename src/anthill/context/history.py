@@ -490,12 +490,15 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
         lookup = evidence_locator if allow_text else material
         # Reserve only authorized bytes for the newest explicit read. Calls in
         # one turn still share the same input and deduplicate in receipt order.
+        native = state.get("_native_turns")
         available_by_turn = {}
         unclaimed = allowed
         for _, batch in reversed(history):
             reserved = []
             for action in batch:
                 turn = action["turn"]
+                if native is not None and turn not in native:
+                    continue
                 available_by_turn[turn] = unclaimed
                 result = action.get("result")
                 if (not unclaimed or not allow_text or action["name"] not in _RAW_ACTIONS
@@ -520,8 +523,8 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                 refs.add(body["material_ref"])
                 origins.append([*key, body["material_ref"]])
 
-        def selected_action(event, result, key) -> dict:
-            available = available_by_turn[event["turn"]]
+        def selected_action(event, result, key, *, detached_only=False) -> dict:
+            available = allowed if detached_only else available_by_turn[event["turn"]]
             if event["name"] == "search_observations" and result.get("_search_windows"):
                 if not allow_text or not search_locator_current(tx, case_id, result):
                     return event
@@ -530,7 +533,8 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     source = Source(case_id, w["observation_id"], w["_archive_digest"], w["stream"])
                     left, right = w["start_byte"], w["end_byte"]
                     pieces = remaining(available, coverage, source, left, right)
-                    if sum(s.end - s.start for s in pieces.spans) == right - left:
+                    if (not detached_only
+                            and sum(s.end - s.start for s in pieces.spans) == right - left):
                         windows.append(w)
                     else:
                         attach(pieces, key)
@@ -568,9 +572,9 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
             ):
                 raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
             pieces = remaining(available, coverage, source, left, right)
-            if sum(s.end - s.start for s in pieces.spans) == right - left:
+            if not detached_only and sum(s.end - s.start for s in pieces.spans) == right - left:
                 return event
-            if (event["name"] in OBSERVATION_READ_ACTIONS and pieces
+            if (not detached_only and event["name"] in OBSERVATION_READ_ACTIONS and pieces
                     and available.covers(Ranges([Span(source, left, right)]))):
                 # Retain the acquisition identity when already verified bytes
                 # plus the newly attached pieces cover this whole read.
@@ -579,7 +583,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                 refs.add(pin)
                 origins.append([*key, pin])
                 return {**event, "result": value}
-            if (pin.startswith("window:") and len(pieces.spans) == 1
+            if (not detached_only and pin.startswith("window:") and len(pieces.spans) == 1
                     and pieces.spans[0].start == left and any(
                         cut.step == 7 for cut in state.get("_reductions", ()))):
                 end = pieces.spans[0].end
@@ -611,6 +615,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
         locators = set()
         received_messages = []
         historical = {}
+        expected = iter(state["_decisions"].history.turns) if native is not None else None
         for entry in read(tx, case_id, actor, kinds=("delivery", "response")):
             if entry["kind"] == "delivery":
                 received = []
@@ -626,17 +631,29 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     content = dumps({"historical_events": received}, ensure_ascii=False)
                     messages.append({"role": "user", "content": content})
                 continue
-            if not entry["finished"]:
+            if expected is not None:
+                turn = next(expected, None)
+                if (not turn or turn.turn != entry["turn"] or turn.sequence != entry["sequence"]
+                        or turn.message != entry["message"] or turn.finished != entry["finished"]
+                        or any(actions.get((turn.turn, i)) != action
+                               for i, action in enumerate(turn.actions))):
+                    raise PermissionDenied("DECISION_HISTORY_CHANGED")
+            if not entry["finished"] or (native is not None and entry["turn"] not in native):
                 continue
             reply = entry["message"]
             calls = reply.get("tool_calls", ())
             if not calls and not reply.get("content"):
-                continue
+                if native is None:
+                    continue
+                if not isinstance(reply.get("content"), str):
+                    raise ContractViolation("DECISION_INCOMPLETE_TURN")
             first = len(messages)
             messages.append(reply)
             for ordinal, call in enumerate(calls):
                 event = actions.get((entry["turn"], ordinal))
                 if event is None:
+                    if native is not None:
+                        raise ContractViolation("DECISION_INCOMPLETE_TURN")
                     value = {"status": "HISTORICAL_OUTCOME_UNAVAILABLE"}
                 else:
                     key = entry["turn"], ordinal
@@ -715,6 +732,8 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     if safe and key in latest:
                         replayed[key] = call["id"]
                     if value.get("status") == "HISTORICAL_SOURCE_UNAVAILABLE":
+                        if native is not None:
+                            raise PermissionDenied("DECISION_ACCESS_CHANGED")
                         unavailable.append([*key, value["status"]])
                     if value.get("status") == "HISTORICAL_SOURCE_UNAVAILABLE" and entry["turn"] in state["folded"]:
                         # Preserve the committed envelope without restoring an unauthorized payload.
@@ -724,6 +743,15 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                     if k not in {"actor", "kind", "ordinal", "turn"}
                 }))
             units.append((entry["turn"], entry["sequence"], first, len(messages)))
+        if expected is not None and next(expected, None) is not None:
+            raise PermissionDenied("DECISION_HISTORY_CHANGED")
+        if native is not None:
+            # Retained receipts have first claim. Reuse the same archive and authority
+            # checks for the remaining slices without an index or a synthetic reply.
+            for key, event in reversed(actions.items()):
+                result = event.get("result")
+                if key[0] not in native and isinstance(result, dict):
+                    bounded[key] = selected_action(event, result, key, detached_only=True)
         historical_views(historical, state, tx=tx, case_id=case_id)
         messages = [tool_result(*msg) if isinstance(msg, tuple) else msg for msg in messages]
         topology_pins = {ref: f"{ref}@{topology_version(basis)}" for ref, basis in structure.items()}

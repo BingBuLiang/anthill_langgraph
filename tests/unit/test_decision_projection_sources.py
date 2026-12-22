@@ -1,0 +1,104 @@
+"""Provenance and whole-group validation for fixed M2-B selections."""
+
+from dataclasses import replace
+
+import pytest
+from test_decision_selection import CASE, A, G, assign, decision
+from test_decision_selection import store as store
+
+from anthill.context.decision_history import reconstruct
+from anthill.context.decision_projection import (
+    Decisions,
+    check_pending_saves,
+    investigation,
+    prepare,
+)
+from anthill.context.decision_selection import select
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+
+
+def test_old_request_metadata_stays_with_its_occurrence(store):
+    with store.transaction() as tx:
+        assign(tx, "Q1", "H1@1")
+        decision(tx, 1, A + G, actor="A2", request="Q1")
+        tx.close_request(CASE, "Q1", "A2")
+        assign(tx, "Q2", "H1@2")
+        decision(tx, 2, A + G, actor="A2", request="Q2")
+        history = reconstruct(tx, CASE, "A2")
+        ids = frozenset({"T1", "T2"})
+        selected = select(history, authorized=ids, revisions={})
+        fixed = Decisions(history, selected, ids)
+        native = prepare(tx, history.current.scope, fixed, ())
+        fields, coverage = investigation(fixed, native)
+        assert coverage.covered == {"T2"} and coverage.independent == {"T1"}
+        assert fields["prior_investigation"] == [{
+            "turn": "T1", "request_id": "Q1", "hypothesis": "H1@1", "assessment": "A", "gap": " D ",
+        }]
+        assert "独立验证" in fields["investigation_guidance"]
+        held = replace(fixed, selection=replace(selected, protected=("T1",)))
+        replies = prepare(tx, history.current.scope, held, {"T1"})
+        fields, coverage = investigation(held, replies)
+        assert coverage.covered == ids and "prior_investigation" not in fields
+        assert fields["prior_interactions"] == [{
+            "turn": "T1", "request_id": "Q1", "hypothesis": "H1@1", "assistant_position": 1,
+        }]
+        with pytest.raises(ContractViolation, match="PARTIAL_GROUP"):
+            investigation(fixed, {"T2": {"content": A}})
+        with pytest.raises(PermissionDenied):
+            investigation(replace(fixed, authorized=frozenset({"T2"})), native)
+        tx.close_request(CASE, "Q2", "A2")
+        with pytest.raises(PermissionDenied):
+            prepare(tx, history.current.scope, fixed, ())
+
+
+def test_omission_cannot_split_groups_or_promote_a_predecessor(store):
+    with store.transaction() as tx:
+        decision(tx, 1, A)
+        decision(tx, 2, G)
+        history = reconstruct(tx, CASE, "A1")
+        ids = frozenset({"T1", "T2"})
+        choice = select(history, authorized=ids, revisions={})
+        fixed = Decisions(history, choice, ids, omissions=(("T2", "6C"),))
+        fields, coverage = investigation(fixed, {})
+        assert coverage.omitted == {"T2"} and coverage.independent == {"T1"}
+        assert fields["current_investigation"] == [{"turn": "T1", "assessment": "A"}]
+        assert choice.latest == choice.m[1]
+        fields, coverage = investigation(fixed, {"T2": {"content": G}})
+        assert coverage.covered == {"T2"} and not coverage.omitted
+        with pytest.raises(ContractViolation, match="SOURCE_MISMATCH"):
+            forged = replace(choice.m[0], occurrences=("missing",))
+            groups = (forged, choice.m[1])
+            forged_choice = replace(choice, m=groups, current=groups)
+            investigation(Decisions(history, forged_choice, ids | {"missing"}), {})
+
+
+def test_no_call_plan_and_mandatory_save_receipt(store):
+    with store.transaction() as tx:
+        text = A + "<plan>Still only an intention</plan>"
+        decision(tx, 1, text)
+        save = ("save_diagnosis", {}, {"outcome": "EXECUTED", "result": "R1"})
+        proof = decision(tx, 2, G, [save])
+        decision(tx, 3, A)
+        history = reconstruct(tx, CASE, "A1", deliveries=[proof])
+        ids = frozenset({"T1", "T2", "T3"})
+        choice = select(history, authorized=ids, revisions={})
+        fixed = Decisions(history, choice, ids)
+        native = prepare(tx, history.current.scope, fixed, ())
+        assert native["T1"]["content"] == text
+        native["T2"]["tool_calls"][0]["function"]["arguments"] = "changed"
+        assert history.turns[1].message["tool_calls"][0]["function"]["arguments"] == "{}"
+        notices = [{"result_ref": "R1"}]
+        check_pending_saves(fixed, native, notices)
+        with pytest.raises(ContractViolation, match="PENDING_SAVE"):
+            check_pending_saves(fixed, {"T3"}, notices)
+
+
+def test_unfinished_protection_does_not_authorize_incomplete_messages(store):
+    with store.transaction() as tx:
+        decision(tx, 1, A, [("wait", {}, None)], finish=False)
+        history = reconstruct(tx, CASE, "A1")
+        ids = frozenset({"T1"})
+        choice = select(history, authorized=ids, revisions={})
+        fixed = Decisions(history, choice, ids)
+        with pytest.raises(ContractViolation, match="INCOMPLETE_TURN"):
+            prepare(tx, history.current.scope, fixed, ())

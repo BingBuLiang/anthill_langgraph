@@ -10,6 +10,7 @@ from pydantic_core import to_json
 from anthill.case.records import current_epochs
 from anthill.context.checkpoint import checkpoint, present
 from anthill.context.cognition import diagnosis_context, incoming_relations, project_knowledge
+from anthill.context.decision_projection import check_pending_saves, investigation, prepare
 from anthill.context.feedback import (
     diagnostic_read_feedback,
     diagnostic_read_guidance,
@@ -379,6 +380,14 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     reductions = state.get("_reductions", ())
     omitted = checked_omissions(choice, access, reductions)
     state = {**state, "_allowed_ranges": choice.selected_ranges - omitted}
+    native_replies = {}
+    decisions = state.get("_decisions")
+    if decisions is not None:
+        native_replies = prepare(tx, choice.scope, decisions, state["folded"])
+        # Apply folds once, by original identity. The legacy index builder must
+        # neither re-fold protected turns nor substitute a previous representative.
+        state = {**state, "_native_turns": native_replies, "folded": [], "compact": [],
+                 "repeated_content_sources": {}}
     case, selection, observations = snapshot(tx, case_id)
     instance = tx.instances(case_id)[actor]
     role = instance["capability"]
@@ -439,6 +448,19 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
 
         validate_candidate(tx, choice, view, searches, access=access, reductions=reductions,
                            budget_gaps=blocked)
+        if decisions is not None:
+            if [key for key, _ in revision["units"]] != list(native_replies):
+                raise ContractViolation("DECISION_NATIVE_MISMATCH")
+            check_pending_saves(decisions, native_replies, view.get("diagnostic_coverage", ()))
+            # Pairing and raw bytes were verified against the unmodified journal.
+            # Only the assistant copy may change, before sealing the whole candidate.
+            replies = iter(native_replies.values())
+            view["native_history"] = [
+                next(replies) if item["role"] == "assistant" else item
+                for item in view["native_history"]
+            ]
+            fields, revision.coverage = investigation(decisions, native_replies)
+            view.update(fields)
         manifest = revision["presentation"]
         manifest["ws_protected_before"] = protection_rows(choice.protected_before)
         for cut in reductions:

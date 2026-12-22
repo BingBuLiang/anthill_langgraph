@@ -16,6 +16,7 @@ from anthill.evidence.sources import evidence_source
 from anthill.host.history import covered_spans, projected_results, raw_spans, search_hits
 
 if TYPE_CHECKING:
+    from anthill.context.decision_projection import Coverage
     from anthill.context.working_set import Selection
     from anthill.context.working_set_facts import Access, Facts
 
@@ -30,6 +31,8 @@ class RequestSelection:
 
 class RequestRevision(dict):
     """Non-serialized selection shared by the candidates of one logical input."""
+
+    coverage: "Coverage"
 
     def __init__(self, revision, request, reductions):
         super().__init__(revision)
