@@ -1,0 +1,339 @@
+"""Fixed authoritative events, with independent confirmed-input proofs. No SDK."""
+
+from dataclasses import replace
+from json import dumps
+
+import pytest
+from test_case_runtime import make_task
+
+from anthill.case.records import CaseRecord
+from anthill.context.decision_history import Delivery, Receipt, UnprovenHistory, reconstruct
+from anthill.context.decision_selection import Body, classify, select
+from anthill.host.history import GENERAL, VERIFIER, record_reply
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+
+CASE = "case:m2a"
+A = "<assessment>A</assessment>"
+B = "<assessment>B</assessment>"
+P = "<plan>Read</plan>"
+G = "<gap> D </gap>"
+READ = {"observation": "O1", "purpose": "compare", "lines": [1, 2]}
+DENIED = {"outcome": "REJECTED", "reason_code": "REPEAT", "recovery": ["inspect"]}
+OK = {"outcome": "EXECUTED", "result": {
+    "status": "OK", "observation_id": "O1", "byte_range": [0, 10], "truncated": False,
+}}
+
+
+@pytest.fixture
+def store(tmp_path):
+    db = SQLiteDomainStore(tmp_path / "decisions.db")
+    with db.transaction() as tx:
+        tx.create(CaseRecord(case_id=CASE, task=make_task()))
+        tx.add_task(CASE, "T0", ())
+        for role, hypothesis in ((GENERAL, None), (VERIFIER, "H1")):
+            tx.add_instance(CASE, role, fingerprint="test", task_id="T0", hypothesis_id=hypothesis)
+    return db
+
+
+def decision(tx, n, text: str | None = A, reads=(), *, actor="A1", request=None,
+             execution="e", finish=True):
+    key = f"T{n}"
+    tx.claim_turn(CASE, actor, key)
+    tx.record(CASE, kind="invoked", actor=actor, turn=key, basis={"execution": execution},
+              bindings={"report": request} if request else {})
+    calls = [
+        {"type": "function", "id": f"{key}-{i}",
+         "function": {"name": name, "arguments": dumps(args)}}
+        for i, (name, args, _) in enumerate(reads)
+    ]
+    record_reply(tx, CASE, actor, key, {"role": "assistant", "content": text, "tool_calls": calls})
+    receipts = []
+    for i, (name, _, result) in reversed(list(enumerate(reads))):
+        if result is None:
+            continue
+        seq = tx.record(CASE, kind="action", actor=actor, turn=key, ordinal=i, name=name, **result)
+        receipts.insert(0, Receipt(i, calls[i]["id"], seq))
+    if finish:
+        tx.end_turn(CASE, key)
+    return Delivery((CASE, actor), key, f"input-{key}", tuple(receipts), text, "unchanged")
+
+
+def read(args=READ, result=DENIED):
+    return "read_observation", args, result
+
+
+def choose(tx, proofs=(), actor="A1", *, boundaries=(), **kw):
+    history = reconstruct(tx, CASE, actor, deliveries=proofs, boundaries=boundaries)
+    ids = {t.turn for t in history.turns}
+    kw.setdefault("authorized", ids)
+    kw.setdefault("revisions", dict.fromkeys(ids, "v1"))
+    return select(history, **kw)
+
+
+@pytest.mark.parametrize("text", [
+    "only if " + A, A + "!", "```" + A + "```", A + A, "<gap> \n </gap>",
+    "<assessment>" + G + "</assessment>", "<assessment>X", "<plan x='1'>X</plan>",
+    "<gap><plan>x</gap></plan>", "<Assessment>A</Assessment>",
+])
+def test_whole_content_or_nothing(text):
+    assert classify(text) is None
+    assert classify(" \n" + G + P + A) == Body("A", " D ", "Read")
+
+
+def test_v01_plain_and_ambiguous(store):
+    with store.transaction() as tx:
+        for i in range(100):
+            decision(tx, i, str(i))
+        choice = choose(tx)
+        assert choice.h == ("T95", "T96", "T97", "T98", "T99") and not choice.m
+        proofs = [decision(tx, i, text, [read()]) for i, text in enumerate(
+            ["plain", "plain", "if " + A, "if " + A, None, "", " ", " "], 100)]
+        choice = choose(tx, proofs, h=6)
+        assert choice.h == ("T101", "T102", "T103", "T104", "T105", "T107")
+        assert not choice.m
+
+
+def test_v02_parallel_split_joint_and_incomplete(store):
+    with store.transaction() as tx:
+        d = decision(tx, 1, A + P, [read(result=OK), read()])
+        first = replace(d, receipts=d.receipts[:1])
+        second = replace(d, receipts=d.receipts[1:], content=None, attempt="other")
+        partial = choose(tx, [first])
+        assert not partial.h and partial.protected == ("T1",)
+        assert partial.latest and partial.latest.assessment == "A"
+        split, = reconstruct(tx, CASE, "A1", deliveries=[first, second]).turns
+        assert split.ready and not split.jointly_delivered
+        assert [a["outcome"] for a in split.actions] == ["EXECUTED", "REJECTED"]
+        joint, = reconstruct(tx, CASE, "A1", deliveries=[d]).turns
+        assert joint.jointly_delivered and not joint.deliveries[0].consumption_opportunity
+        plan_only = replace(d, receipts=(), attempt="plan")
+        receipts_only = replace(d, content=None, consumption_opportunity=True)
+        separate, = reconstruct(tx, CASE, "A1", deliveries=[plan_only, receipts_only]).turns
+        assert separate.ready and not separate.jointly_delivered
+        decision(tx, 2, G, [read(result=None)], finish=False)
+        assert choose(tx, [d]).protected == ("T2",)
+
+
+@pytest.mark.parametrize("change", [
+    "order", "purpose", "plan", "range", "reason", "recovery", "source", "execution",
+    "first", "increment", "restore", "unknown", "other_tool", "extra", "equivalent",
+])
+def test_v03_compare_whole_batch(store, change):
+    with store.transaction() as tx:
+        batch: list[tuple[str, dict, dict]] = [
+            read(result=OK), read({**READ, "observation": "O2"}),
+        ]
+        d1 = decision(tx, 1, A + P, batch)
+        if change == "order":
+            batch.reverse()
+        if change == "purpose":
+            batch[0] = read({**READ, "purpose": "compare "}, OK)
+        if change == "range":
+            batch[0] = read(result={**OK, "result": {**OK["result"], "byte_range": [0, 9]}})
+        if change in {"reason", "recovery", "extra"}:
+            field = "reason_code" if change == "reason" else change
+            batch[1] = read(batch[1][1], {**DENIED, field: "changed"})
+        if change == "other_tool":
+            batch[1] = ("read_cli", READ, DENIED)
+        if change == "equivalent":
+            batch[0] = read(dict(reversed(list(READ.items()))), OK)
+        d2 = decision(tx, 2, A + (P if change != "plan" else "<plan>Other</plan>"), batch,
+                      execution="e2" if change == "execution" else "e")
+        if change in {"first", "increment", "restore", "unknown"}:
+            d1 = replace(d1, material=None if change == "unknown" else change)
+        revisions = {"T1": "v1", "T2": "v2" if change == "source" else "v1"}
+        choice = choose(tx, [d1, d2], revisions=revisions)
+        assert choice.h == (("T2",) if change == "equivalent" else ("T1", "T2"))
+        assert choice.latest and choice.latest.occurrences == ("T1", "T2")
+
+
+def test_v04_v05_group_before_authorization_and_before_windowing(store):
+    with store.transaction() as tx:
+        for i, text in enumerate([A, P, None, "plain", A + P, B, A], 1):
+            decision(tx, i, text)
+        choice = choose(tx, m=2)
+        assert choice.h == ("T3", "T4", "T5", "T6", "T7")
+        assert [g.assessment for g in choice.m] == ["B", "A"]
+        choice = choose(tx, authorized={"T1", "T5", "T7"})
+        assert [g.occurrences for g in choice.m] == [("T1", "T5"), ("T7",)]
+        decision(tx, 8, G + A)
+        decision(tx, 9, A + G)
+        decision(tx, 10, G)
+        assert [g.occurrences for g in choose(tx, m=2).m] == [("T8", "T9"), ("T10",)]
+        assert choose(tx, authorized=set()).latest is None
+
+
+def assign(tx, rid, version):
+    tx.add_message(CASE, rid, "REQUEST", "A1", "A2", {"hypothesis": version})
+    tx.open_request(CASE, rid, "A1", "A2")
+    tx.record(CASE, actor="A1", kind="action", turn="send-" + rid, name="request",
+              outcome="ACCEPTED", request_id=rid, ordinal=0)
+
+
+@pytest.mark.parametrize("version", ["H1@1", "H1@2"])
+def test_v06_v07_v11_queued_then_activated(store, version):
+    with store.transaction() as tx:
+        assign(tx, "Q1", "H1@1")
+        for i in range(1, 15):
+            decision(tx, i, f"<gap>{i}</gap>", actor="A2", request="Q1")
+        assign(tx, "Q2", version)
+        report = ("report", {"request_id": "Q1"}, {"outcome": "ACCEPTED", "request_id": "Q1"})
+        d = decision(tx, 15, A, [report],
+                     actor="A2", request="Q1")
+        latest = choose(tx, actor="A2").latest
+        assert latest and latest.task.request == "Q1"
+        tx.close_request(CASE, "Q1", "A2")
+        choice = choose(tx, actor="A2")
+        assert not choice.h and choice.latest is None and len(choice.prior) == 15
+        assert choice.protected == ("T15",) and choice.prior[-1].task.version == "H1@1"
+        for i, text in enumerate([A, B, G, A, B], 16):
+            decision(tx, i, text, actor="A2", request="Q2")
+        choice = choose(tx, [d], "A2")
+        assert len(choice.prior) == 10 and len(choice.current) == 5
+        assert choice.latest and choice.latest.task.version == version
+        assert choice.latest.task.request == "Q2"
+        assert choice.h == ("T16", "T17", "T18", "T19", "T20")
+        assert not choice.protected
+        for i in range(21, 31):
+            decision(tx, i, f"<gap>{i}</gap>", actor="A2", request="Q2")
+        full = choose(tx, [d], "A2")
+        assert not full.prior and len(full.current) == 15
+        with pytest.raises(UnprovenHistory):
+            choose(tx, [replace(d, scope=(CASE, "A1"))], "A2")
+
+
+def test_v18_formal_first_delivery_only(store):
+    with store.transaction() as tx:
+        proofs = [decision(tx, 1, A, [read()])]
+        tx.add_message(CASE, "Q1", "REQUEST", "A1", "A2", {"hypothesis": "H1@1"})
+        tx.add_message(CASE, "M1", "REPORT", "A2", "A1", {}, request_id="Q1")
+        seq = tx.record(CASE, kind="message", actor="A2", message_id="M1")
+        tx.enqueue(CASE, "A1", seq)
+        tx.claim_turn(CASE, "A1", "retry")
+        tx.record(CASE, kind="invoked", actor="A1", turn="retry", selected=[seq])
+        tx.confirm(CASE, "A1", "retry", [seq])
+        tx.record(CASE, kind="delivery", actor="A1", turn="retry", confirmed=[seq])
+        tx.record(CASE, kind="model_failure", actor="A1", turn="retry")
+        tx.end_turn(CASE, "retry")
+        for i in range(2, 12):
+            tx.claim_turn(CASE, "A1", f"retry-{i}")
+            tx.record(CASE, kind="invoked", actor="A1", turn=f"retry-{i}", selected=[seq])
+            tx.record(CASE, kind="model_failure", actor="A1", turn=f"retry-{i}")
+            tx.end_turn(CASE, f"retry-{i}")
+            tx.record(CASE, kind="ledger", actor="A1")
+            proofs.append(decision(tx, i, A, [read()]))
+        choice = choose(tx, proofs)
+        assert choice.h == ("T1", "T11")
+        assert len(choice.m) == 2 and choice.latest
+        assert len(choice.latest.occurrences) == 10
+        assert choose(tx, proofs, boundaries={"T5"}).h == ("T1", "T4", "T11")
+
+
+def test_v19_out_of_order_then_restart(store):
+    with store.transaction() as tx:
+        proofs = [decision(tx, i, A, [read()]) for i in range(1, 4)]
+        choice = choose(tx, proofs[::2])
+        assert choice.h == ("T1",) and choice.protected == ("T2", "T3")
+        assert choice.latest and choice.latest.occurrences == ("T1", "T2", "T3")
+        completed = choose(tx, proofs)
+        assert completed.h == ("T3",) and not completed.protected
+    with SQLiteDomainStore(store.path).transaction(write=False) as tx:
+        assert choose(tx, [proofs[0], proofs[2], proofs[1]]) == completed
+
+
+def test_long_repeat_keeps_all_refusals(store):
+    with store.transaction() as tx:
+        for i in range(1, 6):
+            decision(tx, i, f"<assessment>{i}</assessment>")
+        proofs = [decision(tx, i, P, [read()]) for i in range(6, 21)]
+        before = choose(tx, proofs[:-1])
+        after = choose(tx, proofs)
+        assert before.h == ("T2", "T3", "T4", "T5", "T19") and before.protected == ("T20",)
+        assert after.h == ("T2", "T3", "T4", "T5", "T20") and not after.protected
+        assert before.units == after.units == 6 and len(before.m) == len(after.m) == 5
+        assert len(list(tx.actor_events(CASE, "A1", kinds=("action",)))) == 15
+
+
+@pytest.mark.parametrize("fault", ["wrong_id", "wrong_sequence", "duplicate", "other_case"])
+def test_invalid_delivery_cannot_complete_another_action(store, fault):
+    with store.transaction() as tx:
+        d = decision(tx, 1, A, [read()])
+        r, = d.receipts
+        bad = {
+            "wrong_id": replace(d, receipts=(replace(r, call_id="unrelated"),)),
+            "wrong_sequence": replace(d, receipts=(replace(r, action_sequence=999),)),
+            "duplicate": replace(d, receipts=(r, r)),
+            "other_case": replace(d, scope=("other", "A1")),
+        }[fault]
+        with pytest.raises(UnprovenHistory, match="receipt|proof"):
+            choose(tx, [bad])
+
+
+def test_missing_action_in_finished_batch_blocks_reconstruction(store):
+    with store.transaction() as tx:
+        decision(tx, 1, A, [read(result=None)])
+        with pytest.raises(UnprovenHistory, match="Missing terminal"):
+            choose(tx)
+
+
+def test_never_fill_missing_binding_from_active_request(store):
+    with store.transaction() as tx:
+        assign(tx, "Q1", "H1@1")
+        decision(tx, 1, A, actor="A2")
+        with pytest.raises(UnprovenHistory, match="Missing active assignment"):
+            choose(tx, actor="A2")
+
+
+def test_redelegation_after_failure_and_no_cross_instance_reuse(store):
+    with store.transaction() as tx:
+        assign(tx, "Q1", "H1@1")
+        decision(tx, 1, A, actor="A2", request="Q1")
+        tx.close_request(CASE, "Q1", "A2")
+        assert not choose(tx, actor="A2").m
+        assign(tx, "Q2", "H1@1")
+        decision(tx, 2, A, actor="A2", request="Q2")
+        choice = choose(tx, actor="A2", forced={"T1"})
+        assert choice.h == ("T2",) and choice.protected == ("T1",)
+        assert [g.task.request for g in choice.m] == ["Q1", "Q2"]
+        actor = tx.add_instance(CASE, VERIFIER, fingerprint="test", task_id="T0",
+                                hypothesis_id="H2")
+        assert not choose(tx, actor=actor).m
+
+
+def test_unproven_material_unknown_source_or_missing_receipt_never_fold(store):
+    with store.transaction() as tx:
+        proofs = [decision(tx, n, A, [read()]) for n in range(1, 4)]
+        tx.record(CASE, kind="material_delivered", actor="A1", turn="T3", refs=["O1"])
+        history = reconstruct(tx, CASE, "A1")
+        assert history.turns[0].unconfirmed == (0,)
+        assert choose(tx).protected == ("T1", "T2", "T3")
+        assert choose(tx, proofs, revisions={}).h == ("T1", "T2", "T3")
+        assert choose(tx, proofs, forced={"T1"}).protected == ("T1",)
+        assert choose(tx, proofs).h == ("T3",)
+        for h, m in [(0, 1), (1, -1), (True, 1)]:
+            with pytest.raises(ValueError):
+                choose(tx, proofs, h=h, m=m)
+
+
+def test_only_original_assistant_body_and_exact_group_identity(store):
+    with store.transaction() as tx:
+        decision(tx, 1, G, [read({**READ, "purpose": A}, {**DENIED, "guidance": B})])
+        decision(tx, 2, "<assessment>x < y</assessment>")
+        decision(tx, 3, "<assessment>x < y </assessment>")
+        for n in range(4, 103):
+            decision(tx, n, P)
+        choice = choose(tx)
+        assert choice.protected[0] == "T1" and not choice.h
+        assert [(g.assessment, g.gap) for g in choice.m] == [
+            (None, " D "), ("x < y", None), ("x < y ", None),
+        ]
+
+
+def test_no_crossing_a_non_equivalent_or_unknown_read(store):
+    with store.transaction() as tx:
+        proofs = [decision(tx, n, A, [read({**READ, "purpose": purpose})])
+                  for n, purpose in enumerate(["a", "b", "a", "b", "b"], 1)]
+        assert choose(tx, proofs).h == ("T1", "T2", "T3", "T5")
+        assert choose(tx, proofs, revisions={"T5": "v1"}).units == 5
+        assert choose(tx, proofs, boundaries={"T5"}).units == 5
+        assert len(choose(tx, proofs).m) == 1
