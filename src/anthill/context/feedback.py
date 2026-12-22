@@ -23,6 +23,13 @@ STALL_ROUNDS = 3
 REPEATED_DENIAL = "REPEATED_ACTION_DENIED"
 
 
+def protocol_rejection(event):
+    if event.get("outcome") == "REJECTED":
+        return next((issue for issue in event.get("detail") or ()
+                     if issue.get("error_type") == "tool_protocol_leakage"), None)
+    return None
+
+
 def diagnostic_read_guidance(visible):
     """Describe this authorized view only. The Host owns admission and recovery."""
     notice = visible.get("stall_feedback") or {}
@@ -648,6 +655,11 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
                     )
                     if len(dumps(target)) <= 256:
                         notice["arguments"] = target
+            if issue := protocol_rejection(event):
+                notice.pop("arguments", None)
+                notice.update(guidance=issue["message"], repair=issue["field_path"],
+                              field_path=issue["field_path"],
+                              reason="Repeated malformed tool arguments.")
             # Keep the existing advisory occurrence count, but escalate by distinct turns.
             turns = {turn for turn, _ in occurrences[key]}
             if len(turns) >= STALL_ROUNDS and (

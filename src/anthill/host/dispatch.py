@@ -45,7 +45,7 @@ from anthill.host.history import COGNITION_WRITE_TOOLS, GENERAL, SCOPING, VERIFI
 from anthill.host.instances import ROOT_TASK, create_agent
 from anthill.host.policy import authorized_stdout
 from anthill.host.tools import ACTIONS, enabled_actions, tool_arguments, validate_action
-from anthill.host.validation import rejection_result, validation_detail
+from anthill.host.validation import protocol_issue, rejection_result, validation_detail
 from anthill.network.errors import CliCommandDenied
 from anthill.network.tools import PERMISSION_GUIDANCE as NETWORK_GUIDANCE
 from anthill.network.tools import cli_rejection
@@ -346,6 +346,7 @@ def dispatch(
     tools = tools or {}
     feedback: dict[str, object]
     args = {}
+    argument_issue = None
     try:
         invocation = tx.invocation(case_id, turn)
         handoff_only = instances[actor]["capability"] == SCOPING and invocation.get("handoff")
@@ -416,6 +417,7 @@ def dispatch(
         return None
     except ValidationError as error:
         schema = tools[name][0]["function"]["parameters"] if name in tools else None
+        argument_issue = protocol_issue(args, schema)
         feedback = {
             "outcome": "REJECTED", "reason_code": "INVALID_ACTION",
             "detail": validation_detail(
@@ -434,6 +436,8 @@ def dispatch(
             feedback.update(reason_code=error.code, detail=error.detail)
         elif error.detail:
             feedback["detail"] = error.detail
+            if name in ACTIONS and error.code == "INVALID_ACTION":
+                argument_issue = protocol_issue(args, ACTIONS[name].model_json_schema())
             # Keep existing repair guidance when a malformed pin fails before domain admission.
             if name == "finish_diagnosis":
                 finish_validation(feedback, error)
@@ -525,6 +529,9 @@ def dispatch(
             feedback["result"] = rejection_result(feedback)
     if name in COGNITION_WRITE_TOOLS and feedback["outcome"] == "REJECTED":
         cognition_rejection(feedback)
+    # Domain guidance may replace details. Preserve it and the structural error together.
+    if argument_issue:
+        feedback["detail"] = [*feedback.get("detail", ()), argument_issue]
     event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal, name=name, **feedback)
     # Keep the existing protective receipt only after the current admission failed.
     if (previous_denial and event.get("reason_code") in {

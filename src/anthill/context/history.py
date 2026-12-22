@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from anthill.case.records import current_epochs
 from anthill.case.tools import public_result_issue
+from anthill.context.feedback import protocol_rejection
 from anthill.context.material_ranges import Ranges, Source, Span
 from anthill.context.recall import interaction_page, observation_card, turn_refs
 from anthill.context.working_set_projection import evidence_locator, fragments, remaining
@@ -213,7 +214,9 @@ def historical_views(rows, state, *, tx, case_id):
         unique_text(row, coverage, acquisition=pin)
 
 
-def _recall_arguments(call):
+def _recall_arguments(call, event):
+    if protocol_rejection(event):
+        return {}
     raw = call["function"]["arguments"]
     try:
         return strict_json(raw)
@@ -435,7 +438,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                     result = entry.get("result")
                     if name in selectors:
                         call = tx.turn(case_id, key)[1]["tool_calls"][entry["ordinal"]]
-                        args = _recall_arguments(call)
+                        args = _recall_arguments(call, entry)
                         if isinstance(args, dict):
                             action.update({k: args[k] for k in selectors[name] if k in args})
                         if isinstance(result, dict):
@@ -467,7 +470,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 if content := event["message"].get("content"):
                     rows.append({"assistant": content})
             else:
-                args = _recall_arguments(event["call"])
+                args = _recall_arguments(event["call"], event)
                 if event["name"] == "recall_context" and isinstance(args, dict):
                     if isinstance(args.get("ref"), str) and args["ref"] in refs:
                         args["ref"] = refs[args["ref"]]
@@ -522,7 +525,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
         visible_reports = {}
         actions = {(e["turn"], e["ordinal"]): e for _, batch in history for e in batch}
         selected, units = set(), []
-        closed, unavailable = [], []
+        closed, unavailable, omissions = [], [], []
         for _, batch in history:
             for event in batch:
                 if event["name"] == "record_evidence" and event["outcome"] == "EXECUTED":
@@ -707,6 +710,9 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                     value = {"status": "HISTORICAL_OUTCOME_UNAVAILABLE"}
                 else:
                     key = entry["turn"], ordinal
+                    if issue := protocol_rejection(event):
+                        omissions.append({"turn": entry["turn"], "ordinal": ordinal,
+                                          "reason": issue["error_type"]})
                     raw = event["name"] in _RAW_ACTIONS
                     result = event.get("result")
                     if isinstance(result, dict):
@@ -874,7 +880,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 for skill, section, version, ref, _ in visible_bodies
             ]
         output["_history_status"] = {k:v for k,v in (
-            ("closed", closed), ("unavailable", unavailable)
+            ("closed", closed), ("unavailable", unavailable), ("argument_omissions", omissions)
         ) if v}
         output["_segment_sources"] = sources
         output["_origins"] = origins

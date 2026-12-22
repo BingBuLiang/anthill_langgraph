@@ -72,6 +72,30 @@ from anthill.reasoning.graph import load_task_graph, resolve_target, statement_a
 from anthill.topology.versions import entity_ref, topology_id, topology_version
 
 
+def _omit_arguments(view, revision):
+    """Apply only after the original journal and receipt pairs have been verified."""
+    omitted = {}
+    for entry in revision["presentation"].get("argument_omissions", ()):
+        omitted.setdefault(entry["turn"], []).append(entry["ordinal"])
+    if not omitted:
+        return
+    folded = {row["turn"]: row for row in view.get("history_index", ())}
+    for turn, row in folded.items():
+        for i in omitted.get(turn, ()):
+            row["actions"][i]["arguments"] = {}
+    turns = iter(t for t, _ in revision["units"] if t not in folded)
+    messages = view["native_history"]
+    for pos, reply in enumerate(messages):
+        if reply["role"] != "assistant":
+            continue
+        indices = omitted.get(next(turns))
+        if indices:
+            calls = list(reply["tool_calls"])
+            for i in indices:
+                calls[i] = {**calls[i], "function": {**calls[i]["function"], "arguments": "{}"}}
+            messages[pos] = {**reply, "tool_calls": calls}
+
+
 def model_input(context, menu=()):
     """Expose IDs from the authorized selection. Leave its receipt order and pins with Host."""
     events = [{**item, "message": message_view(item["message"])} if "message" in item else item
@@ -498,6 +522,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                 decisions, native_replies, boundary.get("_investigation_sources")
             )
             view.update(fields)
+        _omit_arguments(view, revision)
         manifest = revision["presentation"]
         manifest["ws_protected_before"] = protection_rows(choice.protected_before)
         for cut in reductions:

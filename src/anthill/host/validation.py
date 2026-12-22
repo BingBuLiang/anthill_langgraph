@@ -101,6 +101,36 @@ def report_paths(targets):
     }
 
 
+_PARAMETER_MARKUP = re.compile(
+    r'<｜｜DSML｜｜\s+parameter\s+name="[^"\r\n]{1,160}"\s+string="(?:true|false)"\s*>'
+)
+
+
+def protocol_issue(arguments, schema):
+    """Explain a rejected proposal without echoing untrusted keys or parsing embedded data."""
+    names, _ = schema_vocabulary(schema)
+    pending = [(arguments, "")]
+    while pending:
+        value, path = pending.pop()
+        if isinstance(value, dict):
+            for key in sorted(value, reverse=True):
+                item = value[key]
+                label = key if key in names else "<field>"
+                pending.append((item, (f"{path}.{label}" if path else label)[:160]))
+        elif isinstance(value, list):
+            pending.extend((value[i], f"{path}[{i}]"[:160]) for i in reversed(range(len(value))))
+        elif isinstance(value, str) and _PARAMETER_MARKUP.search(value):
+            return {
+                **schema_issue("tool_protocol_leakage", path or "$",
+                               "Tool parameter markup was embedded in this value. "
+                               "Malformed arguments are omitted from history. Rebuild the call "
+                               "from the tool schema, supplying each parameter separately."),
+                "stage": "TOOL_ARGUMENT_VALIDATION",
+                "constraint": "argument_structure",
+            }
+    return None
+
+
 def validation_detail(
     exc: ValidationError, schema: JsonValue = None, *, redact_unknown: bool = False,
     report_targets=(),
@@ -253,6 +283,8 @@ def validation_detail(
             if not context["value_present"]:
                 actual = "<omitted>"
             elif isinstance(actual, str):
+                if _PARAMETER_MARKUP.search(actual):
+                    actual = "<omitted>"
                 actual = "".join(c if c.isprintable() else " " for c in actual)
                 actual = actual[:240] + ("…" if len(actual) > 240 else "")
             elif actual is not None and not isinstance(actual, (bool, int, float)):
