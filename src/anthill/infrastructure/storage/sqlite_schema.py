@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 35
+SCHEMA_VERSION = 36
 """Pre-cutover stores require their original Anthill version."""
 
 SCHEMA = """
@@ -52,7 +52,7 @@ SCHEMA = """
         CHECK((status = 'RUNNING') = (ready IS NOT NULL))
     );
     CREATE UNIQUE INDEX verifier_binding ON instances(case_id, task_id, hypothesis_id)
-        WHERE capability='diagnosis.verifier' AND hypothesis_id IS NOT NULL;
+        WHERE capability='diagnosis.verifier' AND hypothesis_id IS NOT NULL AND status <> 'DONE';
     CREATE TABLE messages (
         case_id TEXT NOT NULL,
         message_id TEXT NOT NULL,

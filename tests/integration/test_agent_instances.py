@@ -107,7 +107,7 @@ async def test_workspace_history_receipts_and_checkpoint_survive_reopen(tmp_path
     ],
 )
 async def test_failure_boundary_and_unbound_inform(tmp_path, monkeypatch, failure):
-    from test_runtime_evaluation import CANDIDATE, GDA, HVA, WAIT, diagnose
+    from test_runtime_evaluation import CANDIDATE, GDA, HVA, WAIT, diagnose, inconclusive
     from test_runtime_evaluation import CASE as case
 
     from anthill.host import loop
@@ -117,14 +117,14 @@ async def test_failure_boundary_and_unbound_inform(tmp_path, monkeypatch, failur
     load, prepare, reserve = loop.load_context, loop.prepare, loop.reserve
 
     def load_input(tx, cid, actor, *args):
-        if failure == "checkpoint" and actor != tx.execution(cid)[0]:
+        if failure == "checkpoint" and actor == "A2":
             raise ContractViolation("CONTEXT_CHECKPOINT_INVALID")
         return load(tx, cid, actor, *args)
 
     def prepare_input(tx, cid, actor, *args, **kwargs):
-        if failure == "deadline" and actor != tx.execution(cid)[0]:
+        if failure == "deadline" and actor == "A2":
             raise ModelCallFailed("LLM_CASE_DEADLINE", stage="BEFORE_DISPATCH")
-        if failure == "capacity" and actor != tx.execution(cid)[0]:
+        if failure == "capacity" and actor == "A2":
             raise ModelCallFailed("NO_INPUT_CAPACITY", stage="BEFORE_DISPATCH")
         return prepare(tx, cid, actor, *args, **kwargs)
 
@@ -172,6 +172,10 @@ async def test_failure_boundary_and_unbound_inform(tmp_path, monkeypatch, failur
 
     def respond(ctx):
         if ctx["capability"] == HVA:
+            if ctx["instance_handle"] == "A3":
+                assert ctx["inbound"] == ["Q2"]
+                assert ctx["events"][0]["message"]["hypothesis"] == "H1@2"
+                return [inconclusive("Q2", "The revised path lacks independent observations.")]
             if failure == "model":
                 import httpx
 
@@ -195,17 +199,19 @@ async def test_failure_boundary_and_unbound_inform(tmp_path, monkeypatch, failur
             notice = ctx["events"][0]["system"]
             assert notice["outcome"] == "FAILED"
             assert notice["reason_code"] == "VERIFICATION_UNAVAILABLE"
-            assert notice["can_request_again"] is False
+            assert notice["can_request_again"] is True
             assert "No REPORT" in notice["guidance"] and "unverified" in notice["guidance"]
-            return [("request", {"receiver": HVA, "hypothesis": "H1"})]
+            return [("revise_hypothesis", {"ref": "H1@1", "mechanism": "Changed path."})]
         if len(calls) == 4:
-            feedback = ctx["projection"]["feedback"][0]
-            assert feedback["reason_code"] == "TARGET_UNAVAILABLE"
-            guidance = feedback["detail"][0]["next_step"]
-            assert "cannot currently request independent verification again" in guidance
-            assert "no REPORT" in guidance and "unverified" in guidance
+            return [("request", {"receiver": HVA, "hypothesis": "H1@2"}), WAIT]
+        if len(calls) == 5:
+            report = ctx["events"][0]["message"]
+            assert (report["request_id"], report["sender"]) == ("Q2", "A3")
             with store.transaction(write=False) as tx:
-                assert len(tx.instances(case)) == 2 and not tx.relations(case)
+                assert tx.instances(case)["A2"]["status"] == "DONE"
+                assert not tx.relations(case)
+                assert [(e["request_id"], e["outcome"]) for e in tx.diagnosis_events(case)
+                        if e["kind"] == "closed"] == [("Q1", "FAILED"), ("Q2", "REPORTED")]
             return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "Insufficient evidence."})]
         return [("finish_diagnosis", {"results": ["R1"], "note": "No verified cause."})]
 

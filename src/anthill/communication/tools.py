@@ -294,6 +294,7 @@ def send(
         # Role addressing must never pick an arbitrary same-role instance.
         matches = [key for key, item in rows.items() if item["capability"] == recipient
                    and (recipient == SCOPING or item["task_id"] == task_id)
+                   and (recipient != VERIFIER or item["status"] != "DONE")
                    and (binding is None or item["hypothesis_id"] == binding)]
         if role == VERIFIER and recipient == GENERAL and name == "inform":
             current = tx.active_request(case_id, actor)

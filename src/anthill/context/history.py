@@ -1160,7 +1160,9 @@ def system_view(tx, case_id, event, *, historical=False):
                     "The hypothesis remains unverified by this request.",
     }
     if not historical:
-        notice["can_request_again"] = target["status"] != "DONE"
+        # A fresh request may create a verifier after the previous one terminated.
+        caller = tx.message(case_id, event["request_id"])["sender"]
+        notice["can_request_again"] = tx.instances(case_id)[caller]["status"] != "DONE"
     return notice
 
 
