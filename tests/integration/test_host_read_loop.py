@@ -290,7 +290,7 @@ async def test_verifier_loop_is_local_and_failure_is_not_a_report(tmp_path, monk
         actor = ctx["instance_handle"]
         turns[actor] += 1
         n = turns[actor]
-        assert n < 15
+        assert n <= loop.NO_PROGRESS_LIMIT + 1
         if ctx["capability"] == GDA:
             if n == 1:
                 return [read("ip addr"), hypotheses(2)]
@@ -298,7 +298,9 @@ async def test_verifier_loop_is_local_and_failure_is_not_a_report(tmp_path, monk
                 return [request("H1", "Check one."), request("H2", "Check two."), WAIT]
             return [WAIT]
         rid = ctx["inbound"][0]
-        workers[rid] = actor
+        if workers.setdefault(rid, actor) != actor:
+            assert rid == "Q1" and n == 1
+            return [inconclusive(rid, "Insufficient data."), WAIT]
         if rid == "Q2" and n == 6:
             return [inconclusive(rid, "Insufficient data."), WAIT]
         return [A]
@@ -307,9 +309,15 @@ async def test_verifier_loop_is_local_and_failure_is_not_a_report(tmp_path, monk
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
     assert workers["Q1"] != workers["Q2"]
-    assert [e["actor"] for e in log if e.get("reason_code") == BLOCK] == [workers["Q1"]] * 3
+    # One evicted window was restored in the correction interval without resetting it.
+    assert turns[workers["Q1"]] == 1 + loop.NO_PROGRESS_LIMIT
+    assert [e["actor"] for e in log if e.get("reason_code") == BLOCK] == (
+        [workers["Q1"]] * (loop.READ_RECOVERY_ROUNDS - 1)
+    )
     assert [e["actor"] for e in log if e["kind"] == "agent_failed"] == [workers["Q1"]]
-    assert [e["actor"] for e in log if e.get("name") == "report"] == [workers["Q2"]]
+    [move] = [e for e in log if e["kind"] == "request_reassigned"]
+    assert move["previous_actor"] == workers["Q1"]
+    assert [e["actor"] for e in log if e.get("name") == "report"] == [workers["Q2"], move["actor"]]
 
 
 @pytest.mark.parametrize("end", [8, 8192])

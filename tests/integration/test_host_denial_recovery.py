@@ -167,10 +167,20 @@ async def test_policy_change_without_epoch(tmp_path, monkeypatch):
     assert seen[7]["projection"]["feedback"][0]["outcome"] == "EXECUTED"
 
 
-@pytest.mark.parametrize("correct", [True, False])
-async def test_wait_and_report_correction(tmp_path, monkeypatch, correct):
+@pytest.mark.parametrize("mode", ["correct", "exhaust", "denied", "budget"])
+async def test_wait_and_report_correction(tmp_path, monkeypatch, mode):
     store = SQLiteDomainStore(tmp_path / "report.db")
     turns = []
+    limit = 14 if mode == "exhaust" else 7
+    if mode == "denied":
+        authorize = policy.authorize
+
+        def deny_successor(tx, case, actor, op, target, **kwargs):
+            if actor == "A3" and op == "receive":
+                return False
+            return authorize(tx, case, actor, op, target, **kwargs)
+
+        monkeypatch.setattr(policy, "authorize", deny_successor)
 
     def respond(ctx):
         if ctx["capability"] == GDA:
@@ -182,16 +192,20 @@ async def test_wait_and_report_correction(tmp_path, monkeypatch, correct):
                 return [request("H1", "Verify"), WAIT]
             return [WAIT]
         turns.append(1)
-        assert sum(turns) <= (7 if correct else 14)
-        if correct and sum(turns) == 7:
+        assert sum(turns) <= limit
+        if mode == "correct" and sum(turns) == 7:
             return [inconclusive("Q1", "No capture"), WAIT]
         return [MISS, ("report", {"request_id": "Q1"}), WAIT]
 
-    await run_captures(store, monkeypatch, respond, CAPTURE)
-    assert sum(turns) == (7 if correct else 14)
+    options = {"quotas": {BudgetResource.LLM_CALL: 9}} if mode == "budget" else {}
+    await run_captures(store, monkeypatch, respond, CAPTURE, **options)
+    assert sum(turns) == limit
     closed = [e for e in events(store) if e["kind"] == "closed"]
-    assert [e["outcome"] for e in closed] == ["REPORTED" if correct else "FAILED"]
-    if not correct:
+    assert [e["outcome"] for e in closed] == ["REPORTED" if mode == "correct" else "FAILED"]
+    if mode != "exhaust":
+        assert not any(e["kind"] == "request_reassigned" for e in events(store))
+        assert not any(e["kind"] == "agent_created" and e["actor"] == "A3" for e in events(store))
+    else:
         [move] = [e for e in events(store) if e["kind"] == "request_reassigned"]
         assert move["active_recovery"] and move["request_id"] == "Q1"
         assert [e["actor"] for e in events(store) if e["kind"] == "agent_failed"

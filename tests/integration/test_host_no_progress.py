@@ -420,9 +420,10 @@ async def test_owner_waits_then_receives_local_verifier_failure(tmp_path, monkey
 
     def respond(ctx):
         role = ctx["capability"]
-        turns[role] += 1
-        n = turns[role]
-        assert n <= 14
+        actor = ctx["instance_handle"]
+        turns[actor] += 1
+        n = turns[actor]
+        assert n <= loop.NO_PROGRESS_LIMIT + 5
         if role == HVA:
             if n == 4:
                 return [query(address="192.0.2.1")]
@@ -434,17 +435,20 @@ async def test_owner_waits_then_receives_local_verifier_failure(tmp_path, monkey
             return [hypotheses(1)]
         if n == 2:
             return [request("H1", "Check the path.")]
-        if n <= 11:
-            if n == 11:
+        if n <= 3 + loop.NO_PROGRESS_LIMIT:
+            if n == 3 + loop.NO_PROGRESS_LIMIT:
                 assert "\n- wait " in ctx["stall_feedback"]["guidance"]
             return [query()]
-        if n == 12:
-            assert ctx["events"] and "stall_feedback" not in ctx
+        if n == 4 + loop.NO_PROGRESS_LIMIT:
+            assert ctx["events"][0]["system"]["reason_code"] == "VERIFICATION_UNAVAILABLE"
+            assert "stall_feedback" not in ctx
         return [WAIT]
 
-    _, wires, _ = await run_captures(store, monkeypatch, respond, CAPTURE)
+    _, wires, _ = await run_captures(store, monkeypatch, respond, CAPTURE, quotas={BudgetResource.LLM_CALL: 75})
     log = journal(store)
     failures = [e for e in stalled(log) if e["kind"] == "agent_failed"]
-    assert len(failures) == 1 and failures[0]["actor"] != wires[0]["instance_handle"]
+    [move] = [e for e in log if e["kind"] == "request_reassigned"]
+    assert [e["actor"] for e in failures] == [move["previous_actor"], move["actor"]]
+    assert all(e["actor"] != wires[0]["instance_handle"] for e in failures)
     assert not any(e["kind"] == "stopped" for e in stalled(log))
     assert not any(e.get("name") == "report" for e in log)

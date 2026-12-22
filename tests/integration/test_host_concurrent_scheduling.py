@@ -151,8 +151,13 @@ async def test_actual_overlap_and_refill(store, monkeypatch, transport, limit):
         assert {r["request_id"] for r in formal_reports(tx, CASE)} == {"Q1", "Q2", "Q3", "Q4"}
 
 
-@pytest.mark.parametrize("mode", ["report", "cancel", "revise", "failure", "early_failure", "denied"])
+@pytest.mark.parametrize("mode", [
+    "report", "cancel", "revise", "failure", "early_failure", "denied", "replace_cancel", "replace_revise",
+])
 async def test_overlapping_delegation(store, monkeypatch, transport, mode):
+    replacing = mode.startswith("replace_")
+    mode = mode.removeprefix("replace_")
+    replaced = asyncio.Event()
     committed = asyncio.Event()
     original = loop._commit_actions
     owner_views = []
@@ -184,7 +189,13 @@ async def test_overlapping_delegation(store, monkeypatch, transport, mode):
         monkeypatch.setattr(runtime, "validate_runtime_input", validate)
 
     async def gate(ctx, n, active):
-        if mode in {"report", "early_failure"}:
+        if replacing:
+            if ctx["instance_handle"] == "A3" and n == 1:
+                replaced.set()
+                await committed.wait()
+            elif ctx["capability"] == GDA and n == 3:
+                await replaced.wait()
+        elif mode in {"report", "early_failure"}:
             if ctx["capability"] == HVA:
                 await owner_started.wait()
             elif n == 3:
@@ -200,6 +211,8 @@ async def test_overlapping_delegation(store, monkeypatch, transport, mode):
         if ctx["capability"] == HVA:
             if not ctx["inbound"]:
                 return [WAIT]
+            if replacing and ctx["instance_handle"] == "A2":
+                return [("read_observation", {"observation": "O99", "purpose": "Verify output."})]
             if mode in {"failure", "early_failure"}:
                 return httpx.Response(503)
             return [inconclusive("Q1", "No support."), WAIT]
@@ -235,6 +248,10 @@ async def test_overlapping_delegation(store, monkeypatch, transport, mode):
             assert len(ledger.released) == 1
         return
     [report] = [e for e in events if e.get("name") == "report"]
+    if replacing:
+        [move] = [e for e in events if e["kind"] == "request_reassigned"]
+        assert report["actor"] == move["actor"] == "A3"
+        assert not owner_views[2]["events"]
     if mode == "cancel":
         assert report["reason_code"] == "REQUEST_CLOSED"
         return

@@ -200,14 +200,14 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
     for sequence, event in batch:
         if "message_id" in event:
             message = recipient_message(tx, case_id, event["message_id"])
-            if not authorize(tx, case_id, actor, "receive", message["sender"]):
+            if message["receiver"] != actor or not authorize(tx, case_id, actor, "receive", message["sender"]):
                 raise ContractViolation("POLICY_DENIED")
             message = project_message(
                 tx, case_id, message, lambda ref: resolve(tx, case_id, actor, ref), resolve,
             )
             events.append({"sequence": sequence, "message": message})
         else:
-            events.append({"sequence": sequence, "system": system_view(tx, case_id, event)})
+            events.append({"sequence": sequence, "system": system_view(tx, case_id, event, authorize=authorize)})
     known = delivered_requests(tx, case_id, actor)
     known.update(item["message"]["message_id"] for item in events if "message" in item)
     task = tx.get(case_id).task

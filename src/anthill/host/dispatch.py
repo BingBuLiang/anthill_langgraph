@@ -96,7 +96,7 @@ def _replace_stalled_verifier(tx, case_id, actor, row, roles, authorize, active)
             or budget.available(BudgetResource.LLM_TOKEN) < limits["token_bound"]
             or (BudgetResource.LLM_REGULAR_CALL in budget.limits
                 and budget.available(BudgetResource.LLM_REGULAR_CALL) < 1)
-            or not authorize(tx, case_id, actor, "invoke", VERIFIER)):
+            or not authorize(tx, case_id, owner, "request", VERIFIER)):
         return
 
     successor = None
@@ -109,9 +109,17 @@ def _replace_stalled_verifier(tx, case_id, actor, row, roles, authorize, active)
         if execution.recovered_from is not None:
             continue
         if successor is None:
-            successor = create_agent(
-                tx, case_id, roles.get(VERIFIER), task_id=row["task_id"], hypothesis_id=row["hypothesis_id"],
-            ).agent_id
+            try:
+                with tx.savepoint():
+                    successor = create_agent(
+                        tx, case_id, roles.get(VERIFIER), task_id=row["task_id"],
+                        hypothesis_id=row["hypothesis_id"],
+                    ).agent_id
+                    if (not authorize(tx, case_id, successor, "invoke", VERIFIER)
+                            or not authorize(tx, case_id, successor, "receive", caller)):
+                        raise PermissionDenied("POLICY_DENIED")
+            except PermissionDenied:
+                return
         tx.reassign_request(case_id, rid, actor, successor)
         seq = tx.record(
             case_id, kind="request_reassigned", request_id=rid, message_id=rid,

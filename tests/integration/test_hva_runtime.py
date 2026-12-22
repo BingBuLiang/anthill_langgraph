@@ -348,7 +348,44 @@ async def test_first_assignment_rolls_back_and_recovers(tmp_path, monkeypatch):
 
 
 async def test_queued_verification_survives_multiple_reassignments(tmp_path, monkeypatch):
+    from anthill.contracts.errors import ContractViolation
+    from anthill.infrastructure.storage.sqlite_store import DomainTransaction
+
     store = SQLiteDomainStore(tmp_path / "moved.db")
+    run, enqueue, turn = runtime.run_case, DomainTransaction.enqueue, loop._turn
+
+    def interrupt(tx, case, actor, sequence):
+        enqueue(tx, case, actor, sequence)
+        event = tx.diagnosis_event(case, sequence)
+        if event["kind"] == "request_reassigned" and event["request_id"] == "Q2":
+            raise RuntimeError("during queue transfer")
+
+    async def pause(db, case, actor, *args, **kwargs):
+        if actor == "A3":
+            raise RuntimeError("before new delivery")
+        return await turn(db, case, actor, *args, **kwargs)
+
+    async def restart(db, case, **kwargs):
+        with monkeypatch.context() as fault:
+            fault.setattr(DomainTransaction, "enqueue", interrupt)
+            with pytest.raises(RuntimeError, match="during queue transfer"):
+                await run(db, case, **kwargs)
+        with db.transaction(write=False) as tx:
+            assert len(tx.instances(case)) == 2 and tx.instances(case)["A2"]["status"] == "RUNNING"
+            assert list(tx.relations(case).values()) == [("A1", "A2")] * 3
+            assert not tx.request_transitions(case, "Q1")
+        kwargs["recover"] = True
+        with monkeypatch.context() as fault:
+            fault.setattr(loop, "_turn", pause)
+            with pytest.raises(RuntimeError, match="before new delivery"):
+                await run(SQLiteDomainStore(db.path), case, **kwargs)
+        with db.transaction() as tx:
+            assert list(tx.relations(case).values()) == [("A1", "A3")] * 3
+            with pytest.raises(ContractViolation, match="OPEN_REQUEST_REVISION_CONFLICT"):
+                tx.reassign_request(case, "Q1", "A2", "A1")
+        return await run(SQLiteDomainStore(db.path), case, **kwargs)
+
+    monkeypatch.setattr(runtime, "run_case", restart)
     notices = []
     first = {}
 
@@ -387,7 +424,8 @@ async def test_queued_verification_survives_multiple_reassignments(tmp_path, mon
         ]
 
 
-async def test_stalled_verifier_reuses_investigation_and_finishes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("concurrency", [1, 2])
+async def test_stalled_verifier_reuses_investigation_and_finishes(tmp_path, monkeypatch, concurrency):
     from anthill.host.budget import BudgetResource
     from anthill.host.grounding import received_content
 
@@ -449,7 +487,8 @@ async def test_stalled_verifier_reuses_investigation_and_finishes(tmp_path, monk
         assert n == 3
         return [report, WAIT]
 
-    result, wires = await diagnose(store, monkeypatch, respond, root=SCOPING, wire_reply=content)
+    result, wires = await diagnose(store, monkeypatch, respond, root=SCOPING, wire_reply=content,
+                                   max_concurrent_model_calls=concurrency)
     assert result.status == "COMPLETED"
     with store.transaction(write=False) as tx:
         assert tx.message(CASE, "Q1")["receiver"] == "A3"

@@ -135,8 +135,10 @@ async def test_hva_failure_is_local_and_peer_can_publish_evidence(tmp_path, monk
 
     await run_captures(store, monkeypatch, respond, CAPTURE)
     log = events(store)
-    assert [e["actor"] for e in log if e.get("reason_code") == BLOCK] == [workers["Q1"]] * 2
-    assert [e["actor"] for e in log if e["kind"] == "agent_failed"] == [workers["Q1"]]
+    [move] = [e for e in log if e["kind"] == "request_reassigned"]
+    actors = [move["previous_actor"], workers["Q1"]]
+    assert [e["actor"] for e in log if e.get("reason_code") == BLOCK] == actors[:1] * 2 + actors[1:] * 2
+    assert [e["actor"] for e in log if e["kind"] == "agent_failed"] == actors
     assert [e["actor"] for e in log if e.get("name") == "report"] == [workers["Q2"]]
     assert any(e.get("result", {}).get("status") == "RECORDED" for e in log)
 

@@ -1147,7 +1147,7 @@ def visible_message(message, resolve):
     return visible
 
 
-def system_view(tx, case_id, event, *, historical=False):
+def system_view(tx, case_id, event, *, authorize=None):
     """Keep execution failures in the audit. Only live notices offer a new delegation."""
     if event.get("kind") != "closed" or event.get("outcome") != "FAILED":
         return event
@@ -1160,10 +1160,13 @@ def system_view(tx, case_id, event, *, historical=False):
         "guidance": "Independent verification did not complete. No REPORT was produced. "
                     "The hypothesis remains unverified by this request.",
     }
-    if not historical:
+    if authorize is not None:
         # A fresh request may create a verifier after the previous one terminated.
         caller = tx.message(case_id, event["request_id"])["sender"]
-        notice["can_request_again"] = tx.instances(case_id)[caller]["status"] != "DONE"
+        notice["can_request_again"] = (
+            tx.instances(case_id)[caller]["status"] != "DONE"
+            and authorize(tx, case_id, caller, "request", VERIFIER)
+        )
     return notice
 
 
@@ -1216,7 +1219,7 @@ def read(tx, case_id, actor, *, kinds=None):
                     msg = visible_message(msg, lambda ref, pins=pins: ref if ref in pins else None)
                     received.append(msg)
                 else:
-                    received.append(system_view(tx, case_id, notice, historical=True))
+                    received.append(system_view(tx, case_id, notice))
             item["received"] = received
         elif "message_id" in event:
             item["message"] = tx.message(case_id, event["message_id"])
