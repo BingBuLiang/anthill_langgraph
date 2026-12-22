@@ -3,8 +3,8 @@
 from copy import deepcopy
 from dataclasses import dataclass
 
-from anthill.context.decision_history import History, Turn
-from anthill.context.decision_selection import Selection, classify
+from anthill.context.decision_history import Delivery, History, Turn, UnprovenHistory, reconstruct
+from anthill.context.decision_selection import Selection, classify, select
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 
 _HISTORY = (
@@ -15,6 +15,23 @@ _PRIOR = "此前委托仅供复核。按当前 REQUEST 指定的命题和版本�
 
 
 @dataclass(frozen=True)
+class DecisionInputs:
+    """Verified facts for one instance, never inferred from presentation indexes.
+
+    Recoverable IDs require a usable locator and sufficient budget for the necessary
+    pages. Omit uncertain IDs. Only confirmed input attempts can supply deliveries.
+    """
+
+    authorized: frozenset[str]
+    recoverable: frozenset[str]
+    deliveries: tuple[Delivery, ...]
+    revisions: dict[str, str]
+    boundaries: frozenset[str] = frozenset()
+    forced: frozenset[str] = frozenset()
+    allow_absent_content: bool = False
+
+
+@dataclass(frozen=True)
 class Decisions:
     history: History
     selection: Selection
@@ -22,6 +39,20 @@ class Decisions:
     omissions: tuple[tuple[str, str], ...] = ()  # First occurrence and approved capacity step.
     # Only for backends verified to accept tool calls with the content field absent.
     allow_absent_content: bool = False
+    inputs: DecisionInputs | None = None
+
+
+def freeze_decisions(tx, case, actor, inputs: DecisionInputs):
+    data = deepcopy(inputs)
+    try:
+        history = reconstruct(tx, case, actor, deliveries=data.deliveries,
+                              boundaries=data.boundaries)
+        selection = select(history, authorized=data.authorized, revisions=data.revisions,
+                           forced=data.forced)
+    except UnprovenHistory as error:
+        raise ContractViolation("CONTEXT_CHECKPOINT_INVALID") from error
+    return Decisions(history, selection, data.authorized,
+                     allow_absent_content=data.allow_absent_content, inputs=data)
 
 
 @dataclass(frozen=True)
@@ -100,12 +131,16 @@ def _source(task, ref):
     return row
 
 
-def investigation(decisions: Decisions, messages):
+def investigation_sources(history):
+    turns = {t.turn: t for t in history.turns}
+    return turns, {key: f"T{i}" for i, key in enumerate(turns, 1)}
+
+
+def investigation(decisions: Decisions, messages, sources=None):
     """Rebind complete groups by original occurrences, never by searching for text."""
     history, choice = decisions.history, decisions.selection
     task = history.current
-    turns = {t.turn: t for t in history.turns}
-    refs = {key: f"T{i}" for i, key in enumerate(turns, 1)}
+    turns, refs = sources or investigation_sources(history)
     current = tuple(g for g in choice.m if g.task == task)
     if (current != choice.current or choice.latest != (current[-1] if current else None)
             or choice.prior != tuple(g for g in choice.m if g.task != task)):

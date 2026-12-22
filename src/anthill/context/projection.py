@@ -1,5 +1,6 @@
 """Rebuild the instance view from current authorities and its presentation boundary."""
 
+from dataclasses import replace
 from functools import partial
 from hashlib import sha256
 from itertools import pairwise
@@ -10,7 +11,12 @@ from pydantic_core import to_json
 from anthill.case.records import current_epochs
 from anthill.context.checkpoint import checkpoint, present
 from anthill.context.cognition import diagnosis_context, incoming_relations, project_knowledge
-from anthill.context.decision_projection import check_pending_saves, investigation, prepare
+from anthill.context.decision_projection import (
+    check_pending_saves,
+    freeze_decisions,
+    investigation,
+    prepare,
+)
 from anthill.context.feedback import (
     diagnostic_read_feedback,
     diagnostic_read_guidance,
@@ -18,7 +24,13 @@ from anthill.context.feedback import (
     repetition_feedback,
     topology_discovery_feedback,
 )
-from anthill.context.history import message_view, project_message, record_coverage, system_view
+from anthill.context.history import (
+    material_sources,
+    message_view,
+    project_message,
+    record_coverage,
+    system_view,
+)
 from anthill.context.ledger import compact_ledger, investigation_view
 from anthill.context.material_ranges import Source
 from anthill.context.observation import evidence_metadata, observation_index, visible_observations
@@ -368,9 +380,29 @@ def _project_evidence(tx, case_id, actor, output, refs, material, delivered, sou
 
 
 def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, project_history,
-                    material, skills, roles, epochs, authorize, state=None) -> dict:
+                    material, skills, roles, epochs, authorize, state=None,
+                    decision_source=None) -> dict:
     """Read existing stores and return only references eligible for wire confirmation."""
-    state = checkpoint(tx, case_id, actor) if state is None else state
+    if state is None:
+        state = checkpoint(tx, case_id, actor, decision_mode=decision_source is not None)
+    decisions = state.get("_decisions")
+    if decision_source is not None and (decisions is None or state.get("_revalidate")):
+        inputs = decision_source(tx, case_id, actor)
+        definition = roles.get(tx.instances(case_id)[actor]["capability"])
+        if ("recall_context" not in definition.tool_tags
+                or not authorize(tx, case_id, actor, "menu", "recall_context")
+                or tx.budget(case_id)[1].remaining(BudgetResource.EVIDENCE_ACCESS) == 0):
+            inputs = replace(inputs, recoverable=frozenset())
+        if state.get("_revalidate"):
+            if (decisions is None or inputs != decisions.inputs
+                    or inputs.authorized != decisions.authorized
+                    or inputs.allow_absent_content != decisions.allow_absent_content):
+                raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
+        else:
+            decisions = freeze_decisions(tx, case_id, actor, inputs)
+            state = {**state, "_decisions": decisions}
+    elif state.get("_revalidate") and decisions is not None and decisions.inputs is not None:
+        raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
     request = state.get("_request")
     if request is None or state.get("_revalidate"):
         request = freeze(tx, case_id, actor, events, roles, authorize, expected=request)
@@ -381,9 +413,12 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     omitted = checked_omissions(choice, access, reductions)
     state = {**state, "_allowed_ranges": choice.selected_ranges - omitted}
     native_replies = {}
-    decisions = state.get("_decisions")
     if decisions is not None:
-        native_replies = prepare(tx, choice.scope, decisions, state["folded"])
+        if "_replies" in state:
+            native_replies = {k: v for k, v in state["_replies"].items()
+                              if k not in state["folded"] or k in decisions.selection.protected}
+        else:
+            native_replies = prepare(tx, choice.scope, decisions, state["folded"])
         # Apply folds once, by original identity. The legacy index builder must
         # neither re-fold protected turns nor substitute a previous representative.
         state = {**state, "_native_turns": native_replies, "folded": [], "compact": [],
@@ -400,6 +435,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         material = partial(evidence_locator, epochs=epochs)
     locators = output.pop("_locators", set())
     revision = RequestRevision(source_revision(tx, case_id), request, reductions)
+    revision.decisions = decisions
     revision["origins"] = output.pop("_origins")
     if "_visible_skills" in output:
         revision["visible_skills"] = output.pop("_visible_skills")
@@ -411,14 +447,8 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     chosen = output.pop("_selected")
     boundary = state
     units = output.pop("_units")
-    delivered = material_delivered(tx, case_id, actor)
-    shared = {
-        pin for _, entry in tx.actor_events(case_id, actor, kinds=("material_delivered",))
-        for pin in (*entry.get("resident_evidence", ()), *entry.get("evidence_prefixes", {}).values())
-    }
-
-    shared.update(pin for _, row in tx.actor_events(case_id, actor, kinds=("delivery",))
-                      for seq, pin in row.get("dependencies", ()) if seq in row["confirmed"])
+    sources = state.get("_materials") or material_sources(tx, case_id, actor)
+    delivered, shared = sources[0], sources[1].copy()
 
     def searches():
         return search_index(action for _, actions in history for action in actions)
@@ -459,7 +489,9 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                 next(replies) if item["role"] == "assistant" else item
                 for item in view["native_history"]
             ]
-            fields, revision.coverage = investigation(decisions, native_replies)
+            fields, revision.coverage = investigation(
+                decisions, native_replies, boundary.get("_investigation_sources")
+            )
             view.update(fields)
         manifest = revision["presentation"]
         manifest["ws_protected_before"] = protection_rows(choice.protected_before)
@@ -728,7 +760,9 @@ def validate_projection(
         revision = projection.get("source_revision")
         if not isinstance(revision, RequestRevision):
             raise PermissionDenied("WORKING_SET_REQUIRED")
-        options = {"state": {**checkpoint(tx, case_id, actor), "_request": revision.request,
+        decisions = revision.decisions
+        state = checkpoint(tx, case_id, actor, decision_mode=decisions is not None)
+        options = {"state": {**state, "_request": revision.request, "_decisions": decisions,
                              "_reductions": revision.reductions, "_revalidate": True}}
         current = project(
             tx, case_id, actor, tx.history(case_id, actor), events=events, **options,

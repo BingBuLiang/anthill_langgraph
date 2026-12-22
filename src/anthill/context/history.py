@@ -278,7 +278,39 @@ def _recall_search(event):
     return result
 
 
-def history_hooks(*, authorize, resolve, material, catalog, allow_text):
+def material_sources(tx, case, actor):
+    shared = {
+        pin for _, entry in tx.actor_events(case, actor, kinds=("material_delivered",))
+        for pin in (*entry.get("resident_evidence", ()),
+                    *entry.get("evidence_prefixes", {}).values())
+    }
+    shared.update(pin for _, row in tx.actor_events(case, actor, kinds=("delivery",))
+                  for seq, pin in row.get("dependencies", ()) if seq in row["confirmed"])
+    return material_delivered(tx, case, actor), shared
+
+
+def trial_history(tx, case, actor, history, native, choice):
+    """Only native pairs, selected material sources and latest feedback can vary."""
+    entries = tuple(e for e in read(tx, case, actor, kinds=("response", "delivery"))
+                    if e["kind"] == "delivery" or e["turn"] in native)
+    observations = {s.source.observation_id for s in choice.selected_ranges.spans}
+
+    def needed(event):
+        if event["turn"] in native or event["name"] == "record_evidence":
+            return True
+        result = event.get("result")
+        if not isinstance(result, dict):
+            return False
+        if event["name"] == "search_observations":
+            return any(w["observation_id"] in observations
+                       for w in result.get("_search_windows", ()))
+        return event["name"] in _RAW_ACTIONS and result.get("observation_id") in observations
+
+    batches = [(reply, batch) for reply, batch in history[:-1] if any(map(needed, batch))]
+    return entries, batches + history[-1:]
+
+
+def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision_source=None):
     """Bind message recall and history rendering to the same disclosure rules."""
     def cli_denial(event):
         if event["name"] == "read_cli":
@@ -360,6 +392,16 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
 
     def interaction(tx, case_id, actor, turn, structure, *, refs=None, lookup=material):
         """Only the actor's own public envelope and reauthorized public outcomes."""
+        if decision_source is not None:
+            authorized = decision_source(tx, case_id, actor).authorized
+            if turn == "history":
+                if refs is None:
+                    refs = turn_refs(tx, case_id, actor)
+                refs = {k: ref for k, ref in refs.items() if k in authorized}
+            else:
+                origin = turn.split(":")[1] if turn.startswith("historical:") else turn
+                if origin not in authorized:
+                    raise PermissionDenied("RECALL_UNAVAILABLE")
         if match := fullmatch(r"historical:([^:]+):([0-9]+):([0-9]+)", turn):
             source, ordinal, offset = match.groups()
             for _, action in tx.actor_events(case_id, actor, kinds=("action",)):
@@ -615,8 +657,15 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
         locators = set()
         received_messages = []
         historical = {}
-        expected = iter(state["_decisions"].history.turns) if native is not None else None
-        for entry in read(tx, case_id, actor, kinds=("delivery", "response")):
+        # Private trial inputs have already passed the full pairing check. Repeat
+        # that check against the journal at commit and at the transport boundary.
+        expected = None
+        entries = state.get("_entries")
+        if entries is None:
+            if native is not None:
+                expected = iter(state["_decisions"].history.turns)
+            entries = read(tx, case_id, actor, kinds=("delivery", "response"))
+        for entry in entries:
             if entry["kind"] == "delivery":
                 received = []
                 for item in entry["received"]:
@@ -681,7 +730,11 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text):
                             value["result"], call, visible_bodies, event["turn"], ordinal,
                         )}
                     if safe and event["name"] == "recall_context" and isinstance(result, dict):
-                        page = recall_result(tx, case_id, actor, event, structure, value["result"], lookup)
+                        page = state.get("_pages", {}).get(key)
+                        if page is None:
+                            page = recall_result(
+                                tx, case_id, actor, event, structure, value["result"], lookup,
+                            )
                         if page is None:
                             value = {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
                         else:

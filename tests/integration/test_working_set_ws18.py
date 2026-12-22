@@ -272,9 +272,11 @@ async def test_remainder_after_capacity_cut(tmp_path, monkeypatch, mode):
         assert not attempts[cut].actual
     assert "tail-marker" not in str(submitted[cut])
     assert "tail-marker" in str(submitted[cut + 1])
-    assert ranges(attempts[cut + 1]) == [("O1", 0 if deferred else 10, len(raw))]
+    assert ranges(attempts[cut + 1]) == [("O1", 0, len(raw))]
     if not deferred:
-        assert not attempts[2].actual and not attempts[3].actual
+        # Removing the resident prefix alone never reduces the blocked token count.
+        # The rejected trial cannot evict it from this or subsequent requests.
+        assert ranges(attempts[2]) == ranges(attempts[3]) == [("O1", 0, end_limit)]
         assert (attempts[4].actual - attempts[1].actual).spans[0].start == 20
 
 

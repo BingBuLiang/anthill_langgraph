@@ -57,6 +57,7 @@ from anthill.topology.tools import LIMITED_SOURCES, limited_topology, query_stru
 def runtime_hooks(
     *, roles, read_gateway, epochs, allow_model_raw_output=False,
     skill_registry=None, store=None, read_seconds=None, command_catalog=None, check_output=None,
+    decision_source=None,
 ):
     """Bind one Case's frozen policy and real read gateway; SQLite owns all mutable state."""
     registered = frozenset(roles.ids())
@@ -105,11 +106,12 @@ def runtime_hooks(
 
     project_history, recalled_message, interaction = history_hooks(
         authorize=authorize, resolve=resolve, material=material, catalog=catalog,
-        allow_text=allow_model_raw_output,
+        allow_text=allow_model_raw_output, decision_source=decision_source,
     )
     project = partial(
         project_context, snapshot=snapshot, project_history=project_history, authorize=authorize,
         material=material, skills=skills, roles=roles, epochs=epochs,
+        decision_source=decision_source,
     )
 
     archive = dict(

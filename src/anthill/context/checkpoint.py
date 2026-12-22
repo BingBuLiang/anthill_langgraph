@@ -1,10 +1,13 @@
 """Presentation boundaries. Only IDs, sequence numbers and ranges survive a restart."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 from json import dumps, loads
 
-from anthill.context.history import historical_item
+from anthill.context.decision_projection import investigation_sources
+from anthill.context.decision_projection import prepare as native_messages
+from anthill.context.decision_selection import classify
+from anthill.context.history import historical_item, material_sources, trial_history
 from anthill.context.ledger import compact_ledger
 from anthill.context.working_set_projection import RequestRevision
 from anthill.contracts.base import strict_json
@@ -133,7 +136,12 @@ def _valid_boundary(tx, case_id, actor, events, state, units):
                     return False
             if turn in protected:
                 continue
-            if reply.get("content") and turn not in sources:
+            if state.get("version") == 4 and not reply.get("tool_calls"):
+                if not reply.get("content") or actions:
+                    return False
+                turns.add(turn)
+                continue
+            if state.get("version") != 4 and reply.get("content") and turn not in sources:
                 return False
             calls = reply.get("tool_calls", ())
             if (
@@ -148,6 +156,8 @@ def _valid_boundary(tx, case_id, actor, events, state, units):
             ):
                 return False
             turns.add(turn)
+    if state.get("version") == 4 and recorded and recorded[-1][0] in turns:
+        return False
     if sources and (not recorded or recorded[-1][0] in sources):
         return False
     if units is not None and units != recorded:
@@ -159,7 +169,7 @@ def _valid_boundary(tx, case_id, actor, events, state, units):
     return type(state.get("light")) is bool
 
 
-def checkpoint(tx, case_id, actor):
+def checkpoint(tx, case_id, actor, *, decision_mode=False):
     """Restore presentation compression and outstanding delivery locators only."""
     state = {
         "version": 2,
@@ -189,6 +199,10 @@ def checkpoint(tx, case_id, actor):
         if row["kind"] != "context_checkpoint":
             continue
         saved = row.get("state")
+        # Same journal and exact Turn IDs. Legacy readers cannot interpret a
+        # content-bearing fold without the independent investigation projection.
+        if isinstance(saved, dict) and saved.get("version") == 4 and not decision_mode:
+            continue
         invalid = True
         manifest, units = saved, None
         if "before_tokens" in row:
@@ -198,8 +212,8 @@ def checkpoint(tx, case_id, actor):
             manifest, units = [saved, source, row.get("input_digest")], source["units"]
         if (
             not isinstance(saved, dict)
-            or saved.get("version") not in (2, 3)
-            or (saved["version"] == 3 and (
+            or saved.get("version") not in (2, 3, 4)
+            or (saved["version"] in (3, 4) and (
                 "before_tokens" not in row or "checkpoint_ref" not in saved
             ))
             or row.get("digest") != _digest(case_id, actor, manifest)
@@ -546,6 +560,19 @@ def _protected(view):
     return fixed
 
 
+def _same_facts(before, after):
+    # M2-B verifies the complete partition and exact authorized byte union.
+    # A migration may change their carriers, but never formal facts or feedback.
+    def fixed(view):
+        fields = _protected(view)
+        for name in ("prior_interactions", "prior_investigation", "current_investigation",
+                     "investigation_guidance"):
+            fields.pop(name, None)
+        return fields
+
+    return fixed(before) == fixed(after)
+
+
 def _units(view):
     folded = {item["turn"]: item for item in view.get("history_index", ())}
     messages = view["native_history"]
@@ -668,36 +695,37 @@ def _preserves(before, after, change, candidate):
 
 
 def fit_selected(choice, access, render, measure, *, provider_limit=False, cuts=(),
-                 initial=None, trigger=None):
+                 initial=None, trigger=None, steps=(5, 6, 7), ineffective=None):
     """Fit the frozen upper bound after steps 1–4. Only accepted cuts survive a rebuild."""
     from anthill.context.material_ranges import Ranges, Span
     from anthill.context.working_set import capacity_ranges
     from anthill.context.working_set_projection import Reduction, checked_omissions, deferrable
 
+    if ineffective is None:
+        ineffective = []
     unprotected, conditional = capacity_ranges(choice, access)
     removed = checked_omissions(choice, access, cuts)
     view = render(cuts) if initial is None else initial
     cost = measure(view)
     if not (provider_limit or cost.blocked or (trigger or cost).reached(70)):
         return view, cuts, cost
-    if unprotected - removed:
+    if 5 in steps and unprotected - removed:
         cut = Reduction(5, unprotected - removed, cost, provider_limit, trigger)
         proposed = render((*cuts, cut))
         measured = measure(proposed)
-        # The new locator may cost more bytes even as a hard token limit clears.
-        # A still-blocked intermediate trial is never submitted.
-        if measured.improves(cost, rejected=provider_limit) or (cost.blocked and not provider_limit):
+        if measured.improves(cost, rejected=provider_limit):
             cuts, view, cost = (*cuts, cut), proposed, measured
+            removed |= cut.removed
             provider_limit = False
-        elif provider_limit:
-            raise ModelCallFailed("CONTEXT_BLOCKED", code="CONTEXT_BLOCKED", stage="BEFORE_DISPATCH")
+        elif cost.blocked or provider_limit:
+            ineffective.append((cut.removed, cost, measured, provider_limit))
 
-    stages = ((6, conditional - removed), (7, deferrable(choice, access) - removed))
+    stages = ((6, conditional), (7, deferrable(choice, access)))
     for step, eligible in stages:
-        # A token counter can be insensitive to one source, or change only after
-        # several cuts. Retry ineffective cuts only if the others did not suffice.
-        spans = list(eligible.spans)
-        for index, span in enumerate(spans):
+        if step not in steps:
+            continue
+        eligible -= removed
+        for span in eligible.spans:
             if not cost.blocked and not provider_limit:
                 return view, cuts, cost
             # A provider rejection has no numeric threshold. Use a bounded half-window
@@ -725,7 +753,7 @@ def fit_selected(choice, access, render, measure, *, provider_limit=False, cuts=
                 start = pivot
                 while start >= lo:
                     cut = Reduction(step, Ranges([Span(span.source, start, span.end)]),
-                                    cost, provider_limit)
+                                    cost, provider_limit, ineffective=tuple(ineffective))
                     try:
                         proposed = render((*cuts, cut))
                         break
@@ -737,39 +765,39 @@ def fit_selected(choice, access, render, measure, *, provider_limit=False, cuts=
                     lo = pivot + 1
                     continue
                 measured = measure(proposed)
-                if measured.blocked and start == span.start:
-                    # Several independent ranges can be needed before a token
-                    # counter crosses a threshold. Never submit the intermediate view.
+                improves = measured.improves(cost, rejected=provider_limit)
+                if step == 6 and not improves and start == span.start:
+                    ineffective.append((cut.removed, cost, measured, provider_limit))
+                if improves and (not measured.blocked or start == span.start):
                     best = cut, proposed, measured
-                    break
-                if measured.blocked or (provider_limit and not measured.improves(cost, rejected=True)):
+                if measured.blocked or not improves:
                     hi = start - 1
                 else:
-                    best = cut, proposed, measured
                     lo = pivot + 1
             if best is None:
-                raise ModelCallFailed("CONTEXT_BLOCKED", code="CONTEXT_BLOCKED", stage="BEFORE_DISPATCH")
-            cut, proposed, measured = best
-            if (step == 6 and index < len(eligible.spans) - 1 and measured.blocked
-                    and not measured.improves(cost)):
-                spans.append(span)
                 continue
+            cut, proposed, measured = best
+            removed |= cut.removed
             view, cost = proposed, measured
             cuts = (*cuts, cut)
             provider_limit = False
-    if cost.blocked or provider_limit:
+    if steps == (5, 6, 7) and (cost.blocked or provider_limit):
         raise ModelCallFailed("CONTEXT_BLOCKED", code="CONTEXT_BLOCKED", stage="BEFORE_DISPATCH")
     return view, cuts, cost
 
 
 def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
     """Run in the existing exclusive Case transaction. Never confirm deliveries here."""
+    original_view = context["projection"]
     initial = cost = measure(context)
-    if not rejected and not cost.reached(70):
+    if not rejected and not cost.blocked and not cost.reached(70):
         return context
     history = tx.history(case_id, actor)
-    original = state = checkpoint(tx, case_id, actor)
-    source = context["projection"]["source_revision"]
+    source = original_view["source_revision"]
+    if not isinstance(source, RequestRevision):
+        raise ContractViolation("WORKING_SET_REQUIRED")
+    decisions = source.decisions
+    original = state = checkpoint(tx, case_id, actor, decision_mode=decisions is not None)
     journal = list(tx.actor_events(case_id, actor, kinds=("response", "action", "delivery")))
     boundary = journal[-1][0] if journal else 0
     responses = [r["turn"] for _, r in journal if r["kind"] == "response"]
@@ -780,7 +808,8 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
         [boundary, state, asdict(cost), source],
     )
     if (
-        not rejected
+        decisions is None
+        and not rejected
         and not cost.blocked
         and any(
             row["signature"] == signature
@@ -790,23 +819,50 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
         return context
 
     ledger_level = source.get("presentation", {}).get("ledger_level", 0)
-    if not isinstance(source, RequestRevision):
-        raise ContractViolation("WORKING_SET_REQUIRED")
     request, cuts = source.request, source.reductions
 
-    def render(candidate, *, reductions=None):
+    frozen = {}
+    batches = history
+    if decisions is not None:
+        replies = native_messages(tx, (case_id, actor), decisions, state["folded"])
+        entries, batches = trial_history(tx, case_id, actor, history, replies, request.choice)
+        frozen = {
+            "_entries": entries,
+            "_replies": replies,
+            # A retained directory or private Turn page is invariant within this
+            # selection. Reauthorize it from the journal on the final rebuild.
+            "_pages": {
+                (turn, i): action["result"] for turn, i, action in _actions(original_view)
+                if action.get("name") == "recall_context"
+                and isinstance(action.get("result"), dict) and "ref" in action["result"]
+            },
+            "_materials": material_sources(tx, case_id, actor),
+            "_investigation_sources": investigation_sources(decisions.history),
+        }
+
+    def render(candidate, *, reductions=None, decision_view=None, verify=False):
+        if decisions is not None:
+            candidate = {**candidate, "_decisions": decision_view or decisions,
+                         "_revalidate": verify}
+            if not verify:
+                candidate.update(frozen)
         candidate = {**candidate, "_request": request,
                      "_reductions": cuts if reductions is None else reductions}
-        view = project(tx, case_id, actor, history, events=context["events"], state=candidate)
+        view = project(tx, case_id, actor, history if verify else batches,
+                       events=context["events"], state=candidate)
         revision = view["source_revision"]
-        if not isinstance(revision, RequestRevision) or revision.request is not request or not revision.matches(view):
-            raise ModelCallFailed("CONTEXT_BLOCKED", code="CONTEXT_BLOCKED", stage="BEFORE_DISPATCH")
+        if (not isinstance(revision, RequestRevision) or revision.request is not request
+                or not revision.matches(view)):
+            raise ModelCallFailed(
+                "CONTEXT_BLOCKED", code="CONTEXT_BLOCKED", stage="BEFORE_DISPATCH"
+            )
         view = compact_ledger(view, ledger_level)
         # A candidate may change delivery charges, never the task or source snapshot.
         if any(
             view["source_revision"].get(key) != value
             for key, value in source.items()
             if key not in {"delivery_cost", "origins", "presentation"}
+            and not (decisions is not None and key == "units")
         ):
             raise ContractViolation("MODEL_INPUT_VIEW_CHANGED")
         if view.pop("skill_catalog", None) != context.get("skill_catalog"):
@@ -818,39 +874,51 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
                 event.pop("source_only_refs", None)
                 indirect = source_only_refs(
                     event["message"].get("references", ()),
-                    material_delivered(tx, case_id, actor) | set(view["material_refs"]),
+                    (frozen["_materials"][0] if frozen and not verify
+                     else material_delivered(tx, case_id, actor)) | set(view["material_refs"]),
                 )
                 if indirect:
                     event["source_only_refs"] = indirect
             events.append(event)
         return {**context, "events": events, "projection": view}
 
-    def trial(**change):
-        nonlocal state, context, cost, attempts
-        candidate = {**state, **change, "boundary": boundary}
-        candidate.pop("checkpoint_ref", None)
-        candidate["checkpoint_ref"] = _digest(case_id, actor, candidate)[:24]
+    def trial(*, omit=None, **change):
+        nonlocal state, context, cost, attempts, decisions
+        updated = decisions
+        if omit is not None:
+            assert decisions is not None
+            candidate = state
+            updated = replace(decisions, omissions=(*decisions.omissions, omit))
+        else:
+            candidate = {**state, **change, "boundary": boundary}
+            if decisions is not None:
+                candidate.update(version=4, compact=[])
+                candidate.pop("repeated_content_sources", None)
+            candidate.pop("checkpoint_ref", None)
+            candidate["checkpoint_ref"] = _digest(case_id, actor, candidate)[:24]
         try:
-            proposed = render(candidate)
+            proposed = render(candidate, decision_view=updated)
         except ContractViolation as error:
-            if str(error) == "WORKING_SET_BUDGET_BLOCKED":
+            if str(error) in {"WORKING_SET_BUDGET_BLOCKED", "DECISION_PENDING_SAVE",
+                              "WORKING_SET_UNEXPLAINED_GAP"}:
                 return False
             raise
         view = proposed["projection"]
         manifest = view["source_revision"]["presentation"]
-        if any(
-            manifest.get(k) != candidate[k]
-            for k in ("checkpoint_ref", "boundary", "light", "compact")
-        ):
-            return False
-        if manifest.get("folded") != [item["turn"] for item in view.get("history_index", ())]:
-            return False
-        if not _preserves(context["projection"], view, change, candidate):
+        if decisions is None:
+            if any(manifest.get(k) != candidate[k]
+                   for k in ("checkpoint_ref", "boundary", "light", "compact")):
+                return False
+            if manifest.get("folded") != [item["turn"] for item in view.get("history_index", ())]:
+                return False
+            if not _preserves(context["projection"], view, change, candidate):
+                return False
+        elif not _same_facts(context["projection"], view):
             return False
         measured = measure(proposed)
         attempts += 1
         if measured.improves(cost, rejected=rejected):
-            state, context, cost = candidate, proposed, measured
+            state, context, cost, decisions = candidate, proposed, measured, updated
             return True
         return False
 
@@ -877,17 +945,28 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             ):
                 trial(compact=[*state["compact"], item["turn"]])
 
-    compact_history()
-    if rejected or cost.reached(85):
-        protected = set(state.get("repeated_content_sources", {}).values())
-        for turn in responses[:-1]:
-            if turn in state["folded"] or turn in protected:
-                continue
-            if target_met():
+    def fold_decisions(*, hard_only):
+        assert decisions is not None
+        choice = decisions.selection
+        turns = frozen["_investigation_sources"][0]
+        latest = next(reversed(frozen["_replies"]), None)
+        for key in choice.h:
+            if (hard_only and not needs_space()) or (not hard_only and target_met()):
                 break
-            trial(folded=[*state["folded"], turn])
-
-        compact_history()
+            if key == latest or key in state["folded"] or key in choice.protected:
+                continue
+            text = turns[key].message.get("content")
+            body = classify(text)
+            if body is None or (not text and not turns[key].actions):
+                continue
+            unclassified = bool(text and text.strip()
+                                and not (body.assessment or body.gap or body.plan))
+            if unclassified != hard_only:
+                continue
+            if (not decisions.inputs or key not in decisions.inputs.recoverable
+                    or any(not a or a["name"] not in _FOLDABLE for a in turns[key].actions)):
+                continue
+            trial(folded=[*state["folded"], key])
 
     def needs_space():
         if rejected:
@@ -896,6 +975,20 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             if any(balance.get(k) is not None and v > balance[k] for k, v in charges.items()):
                 return True
         return cost.blocked or rejected and cost == initial
+
+    compact_history()
+    if rejected or cost.reached(85):
+        if decisions is not None:
+            fold_decisions(hard_only=False)
+        else:
+            protected = set(state.get("repeated_content_sources", {}).values())
+            for turn in responses[:-1]:
+                if turn in state["folded"] or turn in protected:
+                    continue
+                if target_met():
+                    break
+                trial(folded=[*state["folded"], turn])
+            compact_history()
 
     # Prefer dropping ledger detail to evicting resident material. Retry the full
     # authoritative view next turn, even if this turn also folds native history.
@@ -919,18 +1012,43 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
 
         def measure_trial(candidate):
             nonlocal attempts
+            if candidate is context:
+                return cost
             attempts += 1
             return measure(candidate)
 
-        try:
+        ineffective = []
+
+        def material(steps):
+            nonlocal context, cuts, cost
             context, cuts, cost = fit_selected(
-                request.choice, request.access, lambda trial: render(state, reductions=trial),
-                measure_trial, provider_limit=rejected and needs_space(), cuts=cuts, initial=context,
-                trigger=initial,
+                request.choice, request.access,
+                lambda trial: render(state, reductions=trial),
+                measure_trial, provider_limit=rejected and needs_space(), cuts=cuts,
+                initial=context, trigger=initial, steps=steps, ineffective=ineffective,
             )
-        except ModelCallFailed as error:
-            if str(error) != "CONTEXT_BLOCKED":
-                raise
+
+        def omit_groups(groups, step):
+            for group in groups:
+                if not needs_space():
+                    break
+                coverage = context["projection"]["source_revision"].coverage
+                origin = group.occurrences[0]
+                if origin in coverage.independent:
+                    trial(omit=(origin, step))
+
+        material((5,))
+        if decisions is not None and needs_space():
+            fold_decisions(hard_only=True)
+            choice = decisions.selection
+            omit_groups(choice.prior, "6A-1")
+            omit_groups(choice.current[:-1], "6A-2")
+        if needs_space():
+            material((6,))
+        if decisions is not None and needs_space() and decisions.selection.latest:
+            omit_groups((decisions.selection.latest,), "6C")
+        if needs_space():
+            material((7,))
     if needs_space():
         tx.record(
             case_id,
@@ -943,13 +1061,17 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             method=cost.method,
             token_limit=cost.hard,
             byte_limit=cost.byte_limit,
-            pending_materials=sorted(context["projection"]["material_refs"]),
-            outstanding=context["projection"]["source_revision"]["presentation"]["outstanding"],
+            pending_materials=sorted(original_view["material_refs"]),
+            outstanding=original_view["source_revision"]["presentation"]["outstanding"],
         )
         code = "LLM_INPUT_LIMIT" if rejected else "CONTEXT_BLOCKED"
         raise ModelCallFailed(code, code=code, stage="BEFORE_DISPATCH")
+    if decisions is not None or state != original:
+        rebuilt = render(state, verify=decisions is not None)
+        if rebuilt != context or measure(rebuilt) != cost:
+            raise ContractViolation("MODEL_INPUT_VIEW_CHANGED")
     if state == original:
-        if cuts:
+        if decisions is not None or cuts:
             return context
         tx.record(
             case_id, kind="context_no_gain", actor=actor, signature=signature, attempts=attempts
@@ -958,14 +1080,16 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
         journal_now = list(
             tx.actor_events(case_id, actor, kinds=("response", "action", "delivery"))
         )
+        units = source["units"]
+        if decisions is not None:
+            units = [[t.turn, t.sequence] for t in decisions.history.turns
+                     if t.finished and (t.message.get("content") or t.actions)]
         if journal_now != journal or not _valid_boundary(
-            tx, case_id, actor, journal_now, state, source["units"]
+            tx, case_id, actor, journal_now, state, units
         ):
             raise ContractViolation("CONTEXT_CHECKPOINT_INVALID")
-        rebuilt = render(state)
-        if rebuilt != context or measure(rebuilt) != cost:
-            raise ContractViolation("MODEL_INPUT_VIEW_CHANGED")
         snapshot = {k: source[k] for k in ("case", "topology", "execution", "units")}
+        snapshot["units"] = units
         snapshot["dependencies"] = source.get("dependencies", [])
         tx.record(
             case_id,

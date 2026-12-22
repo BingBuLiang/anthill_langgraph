@@ -29,18 +29,19 @@ class Measurement:
         return self.tokens * 100 >= self.work * percent or self.size > self.byte_limit
 
     def improves(self, previous, *, rejected=False):
+        if (self.hard, self.byte_limit, self.method) != (
+            previous.hard, previous.byte_limit, previous.method
+        ):
+            return False
+        if rejected and self.wire_digest and self.wire_digest == previous.wire_digest:
+            return False
+        if previous.blocked:
+            before = (max(0, previous.tokens - self.hard), max(0, previous.size - self.byte_limit))
+            after = (max(0, self.tokens - self.hard), max(0, self.size - self.byte_limit))
+            return after != before and all(a <= b for a, b in zip(after, before, strict=True))
         if self.size > previous.size or self.tokens > previous.tokens:
             return False
-        if rejected:
-            return self.tokens < previous.tokens or self.size < previous.size
-        if previous.blocked:
-            return (
-                previous.tokens > previous.hard
-                and self.tokens < previous.tokens
-                or previous.size > previous.byte_limit
-                and self.size < previous.size
-            )
-        return self.tokens < previous.tokens
+        return self.tokens < previous.tokens or (rejected and self.size < previous.size)
 
 
 def measure_request(body, capacity, maximum, byte_limit, count_input, *, planning):

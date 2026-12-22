@@ -16,7 +16,7 @@ from anthill.evidence.sources import evidence_source
 from anthill.host.history import covered_spans, projected_results, raw_spans, search_hits
 
 if TYPE_CHECKING:
-    from anthill.context.decision_projection import Coverage
+    from anthill.context.decision_projection import Coverage, Decisions
     from anthill.context.working_set import Selection
     from anthill.context.working_set_facts import Access, Facts
 
@@ -33,6 +33,7 @@ class RequestRevision(dict):
     """Non-serialized selection shared by the candidates of one logical input."""
 
     coverage: "Coverage"
+    decisions: "Decisions | None" = None
 
     def __init__(self, revision, request, reductions):
         super().__init__(revision)
@@ -73,6 +74,8 @@ class Reduction:
     provider_limit: bool = False
     # Steps 1–4 may bring the original soft pressure below 70% but not to 55%.
     trigger: Measurement | None = None
+    # Measured, ineffective earlier trials explain ordering only. Their bytes stay visible.
+    ineffective: tuple[tuple[Ranges, Measurement, Measurement, bool], ...] = ()
 
 
 def deferrable(choice, access):
@@ -97,11 +100,16 @@ def checked_omissions(choice, access, reductions):
         hard = cut.before.blocked or cut.provider_limit
         soft = ((cut.trigger or cut.before).reached(70)
                 and cut.before.tokens * 100 > cut.before.work * 55)
+        tried = removed
+        for ranges, before, after, rejected in cut.ineffective:
+            if not (before.blocked or rejected) or after.improves(before, rejected=rejected):
+                raise ContractViolation("WORKING_SET_CAPACITY_ORDER")
+            tried |= ranges
         if cut.step == 5 and (hard or soft):
             eligible = unprotected
-        elif cut.step == 6 and hard and not (unprotected - removed):
+        elif cut.step == 6 and hard and not (unprotected - tried):
             eligible = conditional
-        elif cut.step == 7 and hard and not ((unprotected | conditional) - removed):
+        elif cut.step == 7 and hard and not ((unprotected | conditional) - tried):
             eligible = deferrable(choice, access)
         else:
             raise ContractViolation("WORKING_SET_CAPACITY_ORDER")
