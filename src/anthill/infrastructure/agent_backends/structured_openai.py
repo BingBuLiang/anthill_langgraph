@@ -16,6 +16,7 @@ from pydantic import BaseModel, ValidationError
 from anthill.agents.models import AgentBlueprint
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.context.capacity import MAX_INPUT_BYTES, check_wire_size, measure_request
+from anthill.context.decision_source import decision_manifest
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.exceptions import AgentBackendUnavailable, ModelCallFailed, ProviderError
@@ -150,6 +151,8 @@ class ModelTrace(Protocol):
 
 class OpenAIStructuredModel:
     """Metered by the caller; never retries behind the execution ledger."""
+
+    allows_absent_content = True
 
     def __init__(
         self, trace: ModelTrace, *, api_key: str | None, base_url: str | None,
@@ -310,6 +313,7 @@ class OpenAIStructuredModel:
             if self._api_key.encode() in request.content:
                 raise _unsent("MODEL_WIRE_CONTAINS_CREDENTIAL")
             wire_context = strict_json(actual["messages"][-1]["content"])
+            decision = None
             if self.validate_input is not None and wire_context.get("instance_handle"):
                 try:
                     if history:
@@ -322,6 +326,8 @@ class OpenAIStructuredModel:
                     if revision is not None:
                         wire_context["projection"]["source_revision"] = revision
                     self.validate_input(wire_context)
+                    if getattr(revision, "decisions", None) is not None:
+                        decision = decision_manifest(revision, wire_context, actual["tools"])
                 except DatabaseError:
                     raise _unsent("STORAGE_ERROR") from None
                 except (ContractViolation, PermissionDenied) as exc:
@@ -343,6 +349,8 @@ class OpenAIStructuredModel:
                         "output_reserve": max_tokens, "safety_reserve": cost.safety,
                     }
                 }
+                if decision is not None:
+                    manifest["presentation"]["decision"] = decision
             self._trace.append("provider_request", {
                 **manifest,
                 **binding, "request_bytes": len(request.content),

@@ -4,6 +4,7 @@ from functools import partial
 from time import time
 
 from anthill.case.records import CaseRecord, CaseStatus, UserTaskConstraints
+from anthill.context.decision_source import decision_inputs
 from anthill.context.topology import topology_snapshot
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.budget import CASE_MODEL_CALL_LIMIT, BudgetResource, diagnosis_budget
@@ -44,6 +45,9 @@ async def run_diagnosis(
         command_catalog=getattr(network, "command_catalog", None),
         store=store, roles=roles, epochs=epochs,
         read_seconds=read_seconds,
+        decision_source=partial(
+            decision_inputs, allow_absent_content=getattr(model, "allows_absent_content", False),
+        ),
         allow_model_raw_output=allow_model_raw_output,
         read_gateway=lambda active_case, observations, initiator: network.gateway(
             case_id=active_case.case_id, observations=observations,
