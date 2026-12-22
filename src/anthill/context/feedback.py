@@ -286,6 +286,8 @@ def action_identity(call):
                 args = internal.model_dump(mode="json", exclude_none=True)
             except ValidationError:
                 pass  # Preserve the rejected payload's identity without treating it as executable.
+            if name in OBSERVATION_READ_ACTIONS:
+                args.pop("purpose", None)
         elif name in {"recall_context", "query_topology"}:
             args = {k: v for k, v in args.items() if v is not None}
         if name == "finish_diagnosis":

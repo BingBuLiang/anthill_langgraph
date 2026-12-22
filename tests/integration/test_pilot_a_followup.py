@@ -13,7 +13,7 @@ from anthill.topology.pool import Query
 def test_af1_registered_archive_schemas_and_precise_errors():
     schema = ReadObservation.model_json_schema()
     assert "operation" not in schema["properties"]
-    request = {"observation": "O1",
+    request = {"observation": "O1", "purpose": "Check the header.",
                "byte_range": [0, 800]}
     with pytest.raises(ValidationError) as exc:
         ReadObservation.model_validate({**request, "lines": [1, 1]})

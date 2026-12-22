@@ -158,7 +158,7 @@ async def test_cli_and_restored_windows_share_capture_metadata(tmp_path, monkeyp
         if len(wires) == 1:
             return [read(command) for command in captures]
         if len(wires) == 2:
-            return [("read_observation", {"observation": "O2", "byte_range": [9000, 9012]})]
+            return [("read_observation", {"purpose": "Verify output.", "observation": "O2", "byte_range": [9000, 9012]})]
         if len(wires) == 3:
             result = ctx["projection"]["feedback"][0]["result"]
             assert result["text"] == log[9000:9012] and result["lines_read"] == [1501, 1502]

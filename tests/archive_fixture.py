@@ -20,6 +20,16 @@ from anthill.context.projection import load_context
 from anthill.network.reads import ReadRequest
 
 
+def add_replay_purpose(calls):
+    # The recorded SDK replies predate the required purpose field.
+    for call in calls:
+        fn = call["function"]
+        if fn["name"] == "read_observation":
+            args = json.loads(fn["arguments"])
+            args.setdefault("purpose", "Verify output.")
+            fn["arguments"] = json.dumps(args)
+
+
 def archive_case(store, case_id="case:access", *, allow=True, quotas=None,
                  existing=None, epochs=None):
     case = existing or CaseRecord(case_id=case_id, task=TaskContract(
@@ -61,6 +71,7 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None,
         turn = uuid4().hex
         if name == "read_observation":
             args.setdefault("observation", "O1")
+            args.setdefault("purpose", "Verify captured output.")
         elif name == "search_observations":
             args.setdefault("observations", ["O1"])
         with store.transaction() as tx:

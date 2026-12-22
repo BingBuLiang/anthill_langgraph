@@ -373,7 +373,7 @@ async def test_process_resume_matches_continuous_wire(tmp_path, monkeypatch, bou
     def respond(ctx):
         if len(submitted) == 1:
             append_observation(store, data=b"resume-marker\n" * 400)
-            return [("read_observation", {"observation": "O1"}), query(), query()]
+            return [("read_observation", {"purpose": "Verify output.", "observation": "O1"}), query(), query()]
         return [query()] if len(submitted) <= boundary else [WAIT]
 
     def count(messages, tools):
@@ -428,7 +428,7 @@ async def test_background_boundary_without_capacity_pressure(tmp_path, monkeypat
         if n == 1:
             return [read("ip addr")]
         if n in requests:
-            return [("read_observation", {"observation": "O1", "lines": [1, 1]})]
+            return [("read_observation", {"purpose": "Verify output.", "observation": "O1", "lines": [1, 1]})]
         assert n <= 2 + loop.NO_PROGRESS_LIMIT
         return [query()]
 

@@ -13,10 +13,11 @@ from test_runtime_evaluation import CASE, GDA, WAIT, inconclusive
 from anthill.contracts.errors import ContractViolation
 from anthill.host import executor, loop, runtime
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from tests.archive_fixture import add_replay_purpose
 
 DENIED = "ARCHIVE_SOURCE_UNAVAILABLE"
 BLOCK = "REPEATED_ACTION_DENIED"
-PAIR = [("read_observation", {"observation": oid}) for oid in ("O37", "O38")]
+PAIR = [("read_observation", {"purpose": "Verify output.", "observation": oid}) for oid in ("O37", "O38")]
 
 
 def events(store):
@@ -43,6 +44,7 @@ async def test_q37_rejected_batch_stops_after_one_correction(tmp_path, monkeypat
         if sdk.is_dir():
             response = json.loads((sdk / f"{62+n:04}-response.json").read_text())
             payload["choices"] = response["body"]["choices"]
+            add_replay_purpose(payload["choices"][0]["message"].get("tool_calls") or [])
 
     _, wires, reads = await run_captures(
         store, monkeypatch, lambda _: PAIR, CAPTURE, wire_reply=replay,
@@ -52,7 +54,7 @@ async def test_q37_rejected_batch_stops_after_one_correction(tmp_path, monkeypat
     assert "repetition_feedback" not in wires[1]
     for index, count in [(3, 3), (5, 5), (6, 5)]:
         actions = wires[index]["repetition_feedback"]["actions"]
-        assert [a["arguments"] for a in actions] == [args for _, args in PAIR]
+        assert [a["arguments"] for a in actions] == [{"observation": "O37"}, {"observation": "O38"}]
         assert all(a["count"] == count and a["reason_code"] == DENIED
                    and "Stop repeating" in a["guidance"] for a in actions)
     log = events(store)

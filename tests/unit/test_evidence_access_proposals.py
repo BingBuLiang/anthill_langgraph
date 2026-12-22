@@ -15,13 +15,23 @@ from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES, RawOutputError, RawOu
 OBS = "O1"
 
 
+@pytest.mark.parametrize("args", [
+    {}, {"purpose": ""}, {"purpose": " \t\n"}, {"purpose": None}, {"purpose": 1},
+    {"purpose": "x" * 1601},
+])
+def test_read_requires_nonblank_purpose(args):
+    with pytest.raises(ValidationError) as error:
+        ReadObservation(observation=OBS, **args)
+    assert error.value.errors()[0]["loc"] == ("purpose",)
+
+
 def test_public_selectors_preserve_internal_search_and_implicit_read():
     search = SearchObservations.model_json_schema()
     read = ReadObservation.model_json_schema()
     assert set(search["properties"]) == {"observations", "query", "regex", "ignore_case", "page"}
     assert search["required"] == ["observations", "query"]
-    assert set(read["properties"]) == {"observation", "lines", "byte_range"}
-    assert read["required"] == ["observation"]
+    assert set(read["properties"]) == {"observation", "purpose", "lines", "byte_range"}
+    assert read["required"] == ["observation", "purpose"]
     assert search["additionalProperties"] is read["additionalProperties"] is False
 
     ids = (OBS, "O2", "O3", "O4")
@@ -30,7 +40,7 @@ def test_public_selectors_preserve_internal_search_and_implicit_read():
     assert request.page == 1
     assert request.observations == ids and request.query == query
     assert request.regex is False and request.ignore_case is False
-    assert ReadObservation(observation=OBS).byte_range is None
+    assert ReadObservation(purpose="Check output.", observation=OBS).byte_range is None
 
 
 @pytest.mark.parametrize("changes", [
@@ -51,7 +61,7 @@ def test_search_contract_rejects_unsupported_or_out_of_bound_fields(changes):
 ])
 def test_invalid_window_gives_static_field_specific_repair(field, bounds):
     with pytest.raises(ValidationError) as error:
-        ReadObservation.model_validate({"observation": OBS, field: bounds})
+        ReadObservation.model_validate({"observation": OBS, "purpose": "Check output.", field: bounds})
     [issue] = validation_detail(
         error.value, ReadObservation.model_json_schema(), redact_unknown=True
     )
@@ -75,7 +85,7 @@ def test_literal_location_and_inclusive_line_windows_use_original_bytes(tmp_path
     for last, expected in [
         (line, "端口 .*\r\n"), (3, "端口 .*\r\nup\n"), (4, "端口 .*\r\nup\nlast"),
     ]:
-        request = ReadObservation(observation=search.observations[0], lines=(line, last))
+        request = ReadObservation(purpose="Verify match.", observation=search.observations[0], lines=(line, last))
         window = store.read_lines(digest, len(data), **request.line_selector())
         assert window.start_byte == len(b"header\r\n")
         assert window.data == data[window.start_byte:window.end_byte] == expected.encode()
@@ -86,7 +96,7 @@ def test_long_line_begins_at_requested_anchor_then_resumes_at_exact_byte(tmp_pat
     long_line = "é".encode() * 32768
     data = b"first\n" + long_line + b"\n" + b"next\n" * 120
     digest = store.put(data)
-    proposal = ReadObservation(observation=OBS, lines=(2, 122))
+    proposal = ReadObservation(purpose="Check output.", observation=OBS, lines=(2, 122))
     assert proposal.lines == (2, 122)
     assert proposal.line_selector() == {"line": 2, "before": 0, "after": 120}
     with pytest.raises(RawOutputError, match="RAW_OUTPUT_INVALID_LINE"):
@@ -94,7 +104,7 @@ def test_long_line_begins_at_requested_anchor_then_resumes_at_exact_byte(tmp_pat
     first = store.read_lines(digest, len(data), observation_window=True, **proposal.line_selector())
     assert first.start_byte == len(b"first\n") and len(first.data) == 32768
     second = ReadObservation(
-        observation=OBS, byte_range=(first.end_byte, first.end_byte + 32768)
+        purpose="Check output.", observation=OBS, byte_range=(first.end_byte, first.end_byte + 32768)
     )
     assert second.byte_range and second.lines is None
     tail = store.read_range(digest, len(data), *second.byte_range, observation_window=True)

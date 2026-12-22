@@ -114,7 +114,7 @@ async def test_selection_allows_capacity_exit_and_restore(
                 assert summary["visible_ranges"] == [[0, end], [stop, len(raw)]]
                 assert end < stop
             if not retained:
-                return [("read_observation", {"observation": "O1", "lines": [2, 2]})]
+                return [("read_observation", {"purpose": "Verify output.", "observation": "O1", "lines": [2, 2]})]
         if n == 4 and not retained:
             assert ctx["projection"]["feedback"][0]["result"]["text"] == "acl number 2000\n"
             assert json.dumps(wires[-1]).count("acl number 2000") == 1

@@ -8,7 +8,7 @@ from pydantic import Field, StringConstraints, ValidationError, field_validator,
 from pydantic_core import PydanticCustomError
 
 from anthill.case.records import current_epochs
-from anthill.contracts.base import StrictModel
+from anthill.contracts.base import ProposalText, StrictModel
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.anchors import capture_for, verify_slice
 from anthill.evidence.coverage import range_gaps
@@ -34,7 +34,7 @@ Offset = Annotated[int, Field(strict=True, ge=0)]
 
 class SearchObservations(StrictModel):
     """Search full stdout. Return 10 matching lines at most, with text and line numbers.
-    Counts apply only to this page. Use page to jump directly. Pass matches[].read to
+    Counts apply only to this page. Use page to jump directly. Pass matches[].read with purpose to
     read_observation for context."""
 
     observations: tuple[ObservationId, ...] = Field(
@@ -80,6 +80,8 @@ class ReadObservation(StrictModel):
     content even if the device state changes. Without a range, return the first window.
     Use lines or byte_range to read a specific range. Each window is limited to 32768 bytes.
     Follow continuation, when provided, to read additional requested content.
+    Include purpose on every read, including continuation and restore requests.
+    Changing purpose does not bypass repeated read limits.
     next_byte indicates a window boundary in the archive, not unread or currently invisible content.
     Cite via record_evidence using global lines."""
 
@@ -94,6 +96,11 @@ class ReadObservation(StrictModel):
 
     observation: ObservationId = Field(
         description="O ID (e.g. O1) for archived stdout, not an evidence or span reference.",
+    )
+    purpose: ProposalText = Field(
+        max_length=1600,
+        description="What specifically should this read confirm, rule out, or explore further? "
+                    "When reviewing an existing observation, state what to recheck.",
     )
     lines: tuple[Line, Line] | None = Field(
         default=None, description="One-based inclusive [start, end], paged by bytes. "

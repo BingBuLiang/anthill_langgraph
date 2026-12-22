@@ -217,7 +217,8 @@ def _visible_repeat(tx, case_id, actor, invocation, args):
             continue
         call = reply["tool_calls"][item["ordinal"]]
         _, previous = tool_arguments(call, {"read_observation"})
-        if proposal != ReadObservation.model_validate(previous):
+        prior = ReadObservation.model_validate(previous)
+        if proposal.model_dump(exclude={"purpose"}) != prior.model_dump(exclude={"purpose"}):
             continue
         result = tx.actions(case_id, item["turn"])[item["ordinal"]]["result"]
         oid = proposal.observation

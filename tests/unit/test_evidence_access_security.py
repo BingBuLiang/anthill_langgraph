@@ -123,7 +123,7 @@ async def test_wire_rechecks_revoked_observation_authority(tmp_path, name):
                                    "material_ref", "slice_digest", "retained_by", "capture_complete"])
 @pytest.mark.parametrize("model", [ReadObservation, SearchObservations])
 def test_evidence_action_schema_has_no_agent_authority_fields(field, model):
-    request = {"observation": "O1", "byte_range": [0, 1]}
+    request = {"observation": "O1", "purpose": "Verify output.", "byte_range": [0, 1]}
     if model is SearchObservations:
         request = {"observations": ["O1"], "query": "hit"}
     model.model_validate(request)

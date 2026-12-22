@@ -304,7 +304,7 @@ async def test_handoff_locator_covered_by_current_windows(tmp_path, monkeypatch,
             assert delivery_receipt(tx, CASE, "A1", "E1")
             assert bool(delivery_receipt(tx, CASE, actor, "E1")) == (complete and turns[actor] > 2)
         if turns[actor] == 1:
-            return [("read_observation", {"observation": "O1", "byte_range": [a, b]})
+            return [("read_observation", {"purpose": "Verify output.", "observation": "O1", "byte_range": [a, b]})
                     for a, b in ranges]
         if turns[actor] == 2:
             assert [r["result"]["text"] for r in view["feedback"]] == [raw[a:b] for a, b in ranges]

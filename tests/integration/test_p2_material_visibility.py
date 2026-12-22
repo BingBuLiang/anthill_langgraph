@@ -75,6 +75,7 @@ async def test_archive_locator_differs_from_authorized_restored_material(
                 assert observation.raw_output_refs and observation.observation_id == first["observation_id"]
                 assert not material_delivered(tx, CASE, actor).intersection(refs)
             return [("read_observation", {
+                "purpose": "Verify output.",
                 "observation": observation.observation_id, "byte_range": [0, len((MARKER + "\n").encode())],
             })]
         if stage == 3:
@@ -92,7 +93,7 @@ async def test_archive_locator_differs_from_authorized_restored_material(
         if stage == 4 and allow_raw:
             assert MARKER not in json.dumps(calls[-1])
             past = json.loads(calls[-1]["messages"][2]["content"])["result"]
-            return [("read_observation", past["restore"])]
+            return [("read_observation", {**past["restore"], "purpose": "Verify output."})]
         if stage == 5 and allow_raw:
             restored = ctx["projection"]["feedback"][0]["result"]
             assert restored["material_ref"] == refs[0] and restored["text"] == MARKER + "\n"
@@ -170,6 +171,7 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
             size = len(first["text"].encode())
             pins.append(f"window:{first['observation_id']}:0:{size}")
             return [("read_observation", {
+                "purpose": "Verify output.",
                 "observation": first["observation_id"], "byte_range": [0, size],
             })]
         if n == 3:
@@ -252,7 +254,7 @@ async def test_partial_reply_and_out_of_catalog_read_are_not_disclosed(tmp_path,
                 [obs] = tx.observations(CASE)
                 [stream] = obs.raw_output_refs
                 assert stream.stream == "stderr" and not stream.capture_complete
-                return [("read_observation", {"observation": obs.observation_id})]
+                return [("read_observation", {"purpose": "Verify output.", "observation": obs.observation_id})]
         if len(calls) == 4:
             assert feedback[0]["name"] == "read_observation"
             assert feedback[0]["outcome"] == "REJECTED"
@@ -305,6 +307,7 @@ async def test_interface_only_catalog_limits_read_and_restore(tmp_path, monkeypa
             pin = f"window:{event['result']['observation_id']}:0:{len(local.encode())}"
             assert pin in ctx["projection"]["material_refs"]
             return [("read_observation", {
+                "purpose": "Verify output.",
                 "observation": event["result"]["observation_id"], "byte_range": [0, len(local.encode())],
             })]
         if len(wires) == 5:

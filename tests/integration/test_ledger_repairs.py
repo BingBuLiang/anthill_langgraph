@@ -173,7 +173,7 @@ async def test_only_requested_config_feedback_blocks(tmp_path, monkeypatch, mode
     steps = [read(CONFIG, device)]
     if mode == "page":
         page = {"observation": "O2", "byte_range": [8192, 8192 + len(tail)]}
-        steps.append(("read_observation", page))
+        steps.append(("read_observation", {**page, "purpose": "Verify output."}))
     if mode in {"cache", "visible"}:
         steps.append(read(CONFIG, device))
 

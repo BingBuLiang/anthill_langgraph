@@ -248,7 +248,7 @@ async def test_observation_permission_restored_before_correction(tmp_path, monke
         if len(seen) == 1:
             return [read("ip addr")]
         if len(seen) <= 8:
-            return [("read_observation", {"observation": "O1"}), MISS]
+            return [("read_observation", {"purpose": "Verify output.", "observation": "O1"}), MISS]
         return [WAIT]
 
     monkeypatch.setattr(policy, "authorize_observation", permitted)
@@ -265,7 +265,7 @@ async def test_observation_permission_restored_before_correction(tmp_path, monke
 
 @pytest.mark.parametrize(("action", "raw", "code"), [
     (("list_commands", {}), None, "INVALID_ACTION"),
-    (("read_observation", {"observation": "bad"}), None, "INVALID_ACTION"),
+    (("read_observation", {"purpose": "Verify output.", "observation": "bad"}), None, "INVALID_ACTION"),
     (CATALOG, " " * 65536 + json.dumps(CATALOG[1]), "INVALID_ACTION"),
     (CATALOG, "{", "json_invalid"),
     (CATALOG, '{"device":"A","device":"A"}', "duplicate_json_key"),

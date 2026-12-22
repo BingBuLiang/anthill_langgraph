@@ -117,7 +117,7 @@ async def test_partial_window_and_explicit_continuation(tmp_path, monkeypatch):
             assert not result["output_complete"] and "end_byte" not in result
             assert result["continuation"]["byte_range"][0] == len(result["text"].encode())
             calls.append(result["text"])
-            return [("read_observation", result["continuation"])]
+            return [("read_observation", {**result["continuation"], "purpose": "Verify output."})]
         if n == 3:
             result = ctx["projection"]["feedback"][0]["result"]
             assert result["start_byte"] == len(calls[0].encode())
@@ -402,12 +402,12 @@ async def test_fold_keeps_selected_span_and_explicit_reread_keeps_old_prefix(tmp
     initial = context()
     first, second, _ = [json.loads(m["content"])["result"]
                         for m in initial["projection"]["native_history"] if m["role"] == "tool"]
-    assert first["text"].encode() == data
-    assert second["restore"] == {"observation": "O1", "byte_range": [0, 4000]}
-    assert "text" not in second
+    assert second["text"].encode() == data
+    assert first["restore"] == {"observation": "O1", "byte_range": [0, 4000]}
+    assert "text" not in first
 
     def pressure(view):
-        tokens = 550 if view["projection"].get("history_index") else 850
+        tokens = 850 - 150 * len(view["projection"].get("history_index", []))
         return Measurement(tokens, 10000, 1100, 1000, 999999, "test")
 
     with store.transaction() as tx:

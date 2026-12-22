@@ -69,7 +69,7 @@ async def test_recall_cli_and_search_on_wire(tmp_path, monkeypatch, size):
             assert action["result"]["next_page"] is None
             if size > 8192:
                 assert value["continuation"] == {"observation": "O1", "byte_range": [8192, size]}
-                return [("read_observation", value["continuation"])]
+                return [("read_observation", {**value["continuation"], "purpose": "Verify output."})]
             assert "continuation" not in value
             return [ABSTAIN]
         if n == 6 and size > 8192:

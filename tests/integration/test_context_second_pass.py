@@ -96,7 +96,10 @@ async def test_visible_ranges_follow_live_stdout_per_observation(tmp_path):
     assert ranges() == {"O1": [[2, 9], [13, len(raw)]], "O2": [[0, 2]]}
     await call("record_evidence", observation_id="O1", line_ranges=[[1, 2]])
     current = context()
-    assert [b["byte_range"] for b in current["projection"]["evidence_bodies"]] == [[0, 2], [9, 13]]
+    assert results(current)[2]["result"]["text"].encode() == raw[5:9]
+    assert [b["byte_range"] for b in current["projection"]["evidence_bodies"]] == [
+        [2, 5], [0, 2], [9, 13],
+    ]
     assert "E1" in current["projection"]["material_refs"]
     assert ranges() == {"O1": [[0, len(raw)]], "O2": [[0, 2]]}
     with store.transaction() as tx:

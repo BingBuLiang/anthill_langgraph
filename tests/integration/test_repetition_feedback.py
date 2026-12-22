@@ -24,13 +24,13 @@ def exchange(turn, name, arguments, *, result=None, error=None):
 
 
 def test_restore_starts_new_series_without_repeating_text():
-    old = exchange("a", "read_observation", {"observation": "O1", "lines": None, "byte_range": [0, 13]},
+    old = exchange("a", "read_observation", {"purpose": "Verify output.", "observation": "O1", "lines": None, "byte_range": [0, 13]},
                    result={"text": "resident text", "material_ref": "E1", "start_byte": 0, "end_byte": 13})
-    visible = exchange("b", "read_observation", {"observation": "O1", "byte_range": [0, 13]},
+    visible = exchange("b", "read_observation", {"purpose": "Review header.", "observation": "O1", "byte_range": [0, 13]},
                        result={"status": "ALREADY_VISIBLE", "material_ref": "E1",
                                "start_byte": 0, "end_byte": 13})
     assert repetition_feedback([old, visible])["count"] == 2
-    history = [old, visible, exchange("d", "read_observation", {"observation": "O2"},
+    history = [old, visible, exchange("d", "read_observation", {"purpose": "Verify output.", "observation": "O2"},
                                       error="POLICY_DENIED"), visible]
     feedback = repetition_feedback(history)
     assert feedback["count"] == 3 and feedback["status"] == "ALREADY_VISIBLE"
@@ -81,7 +81,8 @@ def test_recorded_q1_action_replays_three_times(tool):
         # Only the frozen SDK archive uses the retired tool name.
         if tool == "restore_evidence":
             tool = "read_observation"
-        args = {"observation": "O1"} if tool == "read_observation" else {"ref": "example"}
+        args = ({"observation": "O1", "purpose": "Verify output."}
+                if tool == "read_observation" else {"ref": "example"})
         samples = [exchange(str(i), tool, args, error="POLICY_DENIED") for i in range(3)]
     assert repetition_feedback(samples[:1]) is None
     message = repetition_feedback(samples)
@@ -107,6 +108,7 @@ async def test_real_model_input_warns_after_two_without_blocking(tmp_path, monke
             [read] = feedback_from_wire(ctx, wires[-1])
             window = read["result"]
             calls = ("read_observation", {
+                "purpose": "Verify output.",
                 "observation": window["observation_id"],
                 "byte_range": [0, len(window["text"].encode())],
             })

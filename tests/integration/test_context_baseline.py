@@ -60,7 +60,7 @@ async def test_repeated_first_window_guides_explicit_continuation(tmp_path, monk
             assert "raw_delivery" not in result and result["reused"]
             assert result["text"] == "x" * 8191 + "\n" and "next_byte" not in result
             assert ctx["repetition_feedback"]["new_material"] is False
-            return [("read_observation", result["continuation"])]
+            return [("read_observation", {**result["continuation"], "purpose": "Verify output."})]
         assert n == 4
         assert result["start_byte"] == 8192 and result["text"] == tail
         return [ABSTAIN]
@@ -117,7 +117,7 @@ async def test_stalled_cli_keeps_exact_continuation(tmp_path, monkeypatch, first
             recalled = ctx["projection"]["feedback"][0]["result"]["actions"][0]["result"]
             assert "text" not in recalled and not recalled["output_complete"]
             assert recalled["restore"] == {"observation": "O1", "byte_range": [0, first]}
-            return [("read_observation", recalled["continuation"])]
+            return [("read_observation", {**recalled["continuation"], "purpose": "Verify output."})]
         if n == 8:
             assert ctx["projection"]["feedback"][0]["result"]["text"] == tail
             assert "stall_feedback" not in ctx
@@ -157,7 +157,7 @@ async def test_stalled_cli_restores_shortened_or_evicted_window(tmp_path, monkey
                 assert result["raw_delivery"] == "ALREADY_VISIBLE"
                 assert "read_observation" in result["guidance"]
                 assert "when requested" in ctx["repetition_feedback"]["reason"]
-                return [("read_observation", result[key]) for key in ("restore", "continuation")]
+                return [("read_observation", {**result[key], "purpose": "Verify output."}) for key in ("restore", "continuation")]
         if n <= cut:
             return [read("ip addr")]
         if n == cut + 1:
@@ -245,7 +245,7 @@ async def test_cli_output_pages_on_wire(tmp_path, monkeypatch, size):
         pages.append(result["text"].encode())
         if sum(map(len, pages)) < size:
             assert result["continuation"]["byte_range"][0] == sum(map(len, pages))
-            return [("read_observation", result["continuation"])]
+            return [("read_observation", {**result["continuation"], "purpose": "Verify output."})]
         assert "continuation" not in result
         return [ABSTAIN]
 
@@ -269,10 +269,10 @@ async def test_cli_cache_does_not_limit_observation_window(tmp_path, monkeypatch
         result = ctx["projection"]["feedback"][0]["result"]
         if n == 2:
             assert result["text"] == data[:8192]
-            return [("read_observation", {"observation": "O1", "byte_range": [0, 8192]})]
+            return [("read_observation", {"purpose": "Verify output.", "observation": "O1", "byte_range": [0, 8192]})]
         if n == 3:
             assert result["text"] == data[:8192] and "continuation" not in result
-            return [("read_observation", {"observation": "O1"})]
+            return [("read_observation", {"purpose": "Verify output.", "observation": "O1"})]
         assert n == 4 and result["text"] == data[:32768]
         assert result["continuation"]["byte_range"] == [32768, len(data)]
         return [ABSTAIN]
@@ -312,7 +312,7 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
             assert "visible_ranges" not in rows["EXAMPLE"]
             assert rows["OTHER"]["visible_ranges"] == [[0, len("sample-OTHER\n")]]
             past = json.loads(wires[-1]["messages"][2]["content"])["result"]
-            return [("read_observation", past["restore"])]
+            return [("read_observation", {**past["restore"], "purpose": "Verify output."})]
         if n == 5:
             result = view["feedback"][0]["result"]
             assert result["text"] == "sample-EXAMPLE\n" and result["reused"]
@@ -541,7 +541,7 @@ async def test_explicit_subset_is_delivered_in_latest_sdk_reply(tmp_path, monkey
     store = SQLiteDomainStore(tmp_path / "subset.db")
     wires = []
     raw = "first line\nsecond line\nthird line\n"
-    request = ("read_observation", {"observation": "O1", "lines": [1, 2]})
+    request = ("read_observation", {"purpose": "Verify output.", "observation": "O1", "lines": [1, 2]})
 
     def respond(ctx):
         n = len(wires)
@@ -581,8 +581,8 @@ async def test_native_windows_and_evidence_stay_independent(tmp_path, monkeypatc
     raw = "one\ntwo\nthree\nfour\n"
     steps = iter([
         [read("ip addr"), read("ip route")],
-        [("read_observation", {"observation": "O1", "lines": [1, 2]})],
-        [("read_observation", {"observation": "O1", "lines": [2, 3]})],
+        [("read_observation", {"purpose": "Verify output.", "observation": "O1", "lines": [1, 2]})],
+        [("read_observation", {"purpose": "Verify output.", "observation": "O1", "lines": [2, 3]})],
         [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 2], [2, 3]]})],
         [WAIT], [WAIT],
     ])
@@ -618,7 +618,10 @@ async def test_native_windows_and_evidence_stay_independent(tmp_path, monkeypatc
         calls = next(m["tool_calls"] for m in wire["messages"] if m["role"] == "assistant")
         assert [json.loads(c["function"]["arguments"])["command"] for c in calls] == ["ip addr", "ip route"]
     view = json.loads(wires[4]["messages"][-1]["content"])["projection"]
-    assert not view.get("evidence_bodies")
+    assert rows[3]["text"] == raw[4:14]
+    assert [(b["observation_id"], b["byte_range"], b["text"]) for b in view["evidence_bodies"]] == [
+        ("O1", [14, 19], "four\n"), ("O1", [0, 4], "one\n"),
+    ]
     assert {"E1", "E2"} <= set(view["material_refs"])
     assert [(r["version_ref"], r["byte_range"], r["consumption"]) for r in view["evidence_index"]] == [
         ("E1", [0, 8], "RESIDENT"), ("E2", [4, 14], "RESIDENT"),

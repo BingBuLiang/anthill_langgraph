@@ -35,7 +35,7 @@ async def test_scoping_cites_evicted_q37_ranges_without_reloading(tmp_path, monk
         [read("ip addr", f"N{i}") for i in range(1, 6)],
         [select([1, 1], [2, 2], [3, 3], [4, 4]), *[read("ip addr", f"N{i}") for i in range(6, 10)]],
         [read("ip addr", f"N{i}") for i in range(10, 15)],
-        [("read_observation", {"observation": "O14", "byte_range": [8192, 13689]})],
+        [("read_observation", {"purpose": "Verify output.", "observation": "O14", "byte_range": [8192, 13689]})],
         [select([1, 21], oid="O5")],
         [record_nodes(["E5"], interface("A"))],
         [select([1, 60], [61, 120], [121, 180], [181, 205], oid="O14")],

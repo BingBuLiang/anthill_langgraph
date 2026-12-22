@@ -15,6 +15,7 @@ from anthill.evidence.raw_outputs import RawOutputStore
 from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.reasoning.graph import EpistemicState
+from tests.archive_fixture import add_replay_purpose
 
 
 def bodies(wire):
@@ -77,6 +78,7 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(
 
     def actions(n):
         calls = archived(n, "response")["choices"][0]["message"]["tool_calls"]
+        add_replay_purpose(calls)
         return [(fn["name"], json.loads(fn["arguments"])) for call in calls
                 if (fn := call["function"])]
 
@@ -253,7 +255,7 @@ async def test_implicit_restore_after_pressure_uses_current_wire(tmp_path, monke
         if n == 3:
             assert not shown
             assert not ctx["projection"]["evidence_index"]
-            return [("read_observation", {"observation": "O1"})]
+            return [("read_observation", {"purpose": "Verify output.", "observation": "O1"})]
         if n == 4:
             restored = ctx["projection"]["feedback"][0]["result"]
             assert restored["text"] == "first record\n" and restored["reused"]
@@ -261,7 +263,7 @@ async def test_implicit_restore_after_pressure_uses_current_wire(tmp_path, monke
             return [read("ip route")]
         assert shown == {"window:O1:0:13", "window:O2:0:14"}
         if n == 5:
-            return [("read_observation", {"observation": "O1", "byte_range": [0, 13]})]
+            return [("read_observation", {"purpose": "Verify output.", "observation": "O1", "byte_range": [0, 13]})]
         if n == 6:
             result = ctx["projection"]["feedback"][0]["result"]
             assert result["status"] == "OK" and result["text"] == "first record\n"

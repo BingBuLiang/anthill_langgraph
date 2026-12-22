@@ -178,6 +178,7 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
     async def mock(request):
         wires.append(json.loads(request.content))
         name, args = ("read_observation", {
+            "purpose": "Verify output.",
             "observation": observation.observation_id, "byte_range": [0, len(data)],
         }) if len(wires) == 1 else ("wait", {})
         return httpx.Response(200, json={
@@ -206,6 +207,8 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
         [restore] = [event for event in rows if event.get("name") == "read_observation"
                      and event["kind"] == "action"]
         [receipt] = [json.loads(row["content"]) for row in wires[1]["messages"] if row["role"] == "tool"]
+        [call] = [call for row in wires[1]["messages"] for call in row.get("tool_calls", [])]
+        assert json.loads(call["function"]["arguments"])["purpose"] == "Verify output."
         assert receipt["outcome"] == restore["outcome"]
         if allow_raw:
             assert restore["outcome"] == "EXECUTED"

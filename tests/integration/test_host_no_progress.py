@@ -35,7 +35,7 @@ async def test_q37_visible_subwindows_exhaust_one_interval(tmp_path, monkeypatch
         (300, 340), *([(300, 375)] * 7),
     ]
     text = "".join(f"{i:04} configuration line\n" for i in range(1, 376))
-    steps = iter([[read("ip addr")], [("read_observation", {"observation": "O1"})],
+    steps = iter([[read("ip addr")], [("read_observation", {"purpose": "Verify output.", "observation": "O1"})],
                   *([window(*span)] for span in spans)])
     _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps),
                                      {"EXAMPLE": {"ip addr": text}})
@@ -54,7 +54,7 @@ async def test_q37_visible_subwindows_exhaust_one_interval(tmp_path, monkeypatch
     assert len(stalled(log)) == 1
 
 
-MISSING = ("read_observation", {"observation": "O99"})
+MISSING = ("read_observation", {"purpose": "Verify output.", "observation": "O99"})
 
 
 @pytest.mark.parametrize("last", [[A], [A, B], [A, MISSING], [A, RECORD_SAMPLE]])
@@ -181,7 +181,7 @@ async def test_new_bytes_in_overlapping_sibling_reset_last_correction(tmp_path, 
     store = SQLiteDomainStore(tmp_path / "overlap.db")
     captures = CAPTURE | {"PE3": {"ip addr": "x" * 8192 + "tail"}}
     cli = [read("ip addr", device) for device in captures]
-    overlap = ("read_observation", {"observation": "O2", "byte_range": [8190, 8196]})
+    overlap = ("read_observation", {"purpose": "Verify output.", "observation": "O2", "byte_range": [8190, 8196]})
     steps = iter([cli, *([[A]] * 7), [A, overlap], [A], [WAIT], [WAIT]])
     _, wires, _ = await run_captures(store, monkeypatch, lambda _: next(steps), captures)
     assert len(wires) == 12
@@ -204,7 +204,7 @@ async def test_search_on_last_read_correction(tmp_path, monkeypatch, scenario):
     tail = "route tail-marker\n"
     term = {"mixed": "route", "visible": "existing", "miss": "absent"}.get(scenario, "tail")
     search = ("search_observations", {"observations": ["O1"], "query": term})
-    review = ("read_observation", {"observation": "O1", "byte_range": [0, len(head)]})
+    review = ("read_observation", {"purpose": "Verify output.", "observation": "O1", "byte_range": [0, len(head)]})
     last = [search, review] if scenario == "first" else [review, search]
     record = ("record_evidence", {"observation_id": "O1", "line_ranges": [[3, 3]]})
     steps = iter([[read("ip addr")], *([[review]] * 7), last, [record], [WAIT], [WAIT]])

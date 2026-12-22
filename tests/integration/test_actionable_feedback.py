@@ -72,11 +72,11 @@ async def test_capture_boundaries_and_recovery(tmp_path, monkeypatch):
             return [read("ip addr")]
         if n == 2:
             return [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1], [2, 3]]}),
-                    ("read_observation", {"observation": "O1", "lines": [3, 6]}),
-                    ("read_observation", {"observation": "O1", "byte_range": [size, size + 1]}),
-                    ("read_observation", {"observation": "O1", "byte_range": [size, size]}),
-                    ("read_observation", {"observation": "O1", "byte_range": [1, 1]}),
-                    ("read_observation", {"observation": "O99", "byte_range": [size, size]})]
+                    ("read_observation", {"purpose": "Verify output.", "observation": "O1", "lines": [3, 6]}),
+                    ("read_observation", {"purpose": "Verify output.", "observation": "O1", "byte_range": [size, size + 1]}),
+                    ("read_observation", {"purpose": "Verify output.", "observation": "O1", "byte_range": [size, size]}),
+                    ("read_observation", {"purpose": "Verify output.", "observation": "O1", "byte_range": [1, 1]}),
+                    ("read_observation", {"purpose": "Verify output.", "observation": "O99", "byte_range": [size, size]})]
         if n == 3:
             events = ctx["projection"]["feedback"]
             issue = events[0]["detail"][0]

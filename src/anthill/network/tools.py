@@ -111,7 +111,7 @@ _HypothesisRefs = Annotated[
 _CLI_OUTPUT = (
     f"Return full command output up to {MAX_WINDOW_BYTES} bytes, otherwise the first window. "
     "If output_complete is false, check guidance. For the next page pass continuation "
-    "directly to read_observation as arguments without changing the explicit range. "
+    "to read_observation with a purpose, keeping the explicit range unchanged. "
     "Repeating read_cli does not advance. Failed, empty or incomplete output cannot prove absence."
 )
 

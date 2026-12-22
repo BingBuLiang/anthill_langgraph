@@ -54,7 +54,7 @@ async def test_archive_rejects_different_executed_command(tmp_path, monkeypatch)
                         payload={"executed_command":"show ip route", "config_epoch":"cfg", "state_epoch":"state"},
                     )
                 )
-            return [("read_observation", {"observation": observation_id})]
+            return [("read_observation", {"purpose": "Verify output.", "observation": observation_id})]
         if n == 2:
             [rejected] = feedback_from_wire(ctx, submitted[-1])
             assert rejected["outcome"] == "REJECTED"

@@ -33,7 +33,7 @@ CONFIG = FIRST + LATER + "return\n"
 
 
 def window(first, last):
-    return "read_observation", {"observation": "O1", "lines": [first, last]}
+    return "read_observation", {"purpose": "Verify output.", "observation": "O1", "lines": [first, last]}
 
 
 def nodes(*names, relations=None):
@@ -512,7 +512,7 @@ async def test_cli_then_explicit_next_window(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "pages.db")
     tail = "nat outbound 2000\nvrrp vrid 1 priority 120\n"
     steps = [nodes("B"), read(COMMAND, "B"), query(),
-             ("read_observation", {"observation": "O1", "byte_range": [8192, 8192 + len(tail)]}),
+             ("read_observation", {"purpose": "Verify output.", "observation": "O1", "byte_range": [8192, 8192 + len(tail)]}),
              query(), handoff("B")]
     snapshots = []
 
@@ -639,7 +639,7 @@ async def test_reread_detects_features_without_another_archive_scan(tmp_path, mo
         return detect(text)
 
     monkeypatch.setattr(feature_enrichment, "detect_features", trace)
-    steps = [read(COMMAND, "B"), ("read_observation", {"observation": "O1"})]
+    steps = [read(COMMAND, "B"), ("read_observation", {"purpose": "Verify output.", "observation": "O1"})]
 
     def respond(ctx):
         return [steps.pop(0)] if steps else [WAIT]

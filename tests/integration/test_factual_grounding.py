@@ -163,7 +163,7 @@ async def test_reviewer_must_personally_receive_one_frozen_span(
         if n == 2:
             assert feedback[0]["reason_code"] == INDEPENDENT
             assert "E1, E2" in str(feedback[0])
-            return [("read_observation", {"observation": "O2"})]
+            return [("read_observation", {"purpose": "Verify output.", "observation": "O2"})]
         if n == 3:
             assert feedback[0]["result"]["text"] == "unrelated\n"
             return [INSPECT, answer]

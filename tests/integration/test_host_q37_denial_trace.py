@@ -13,6 +13,7 @@ from anthill.evidence.raw_outputs import RawOutputStore
 from anthill.host.budget import BudgetResource
 from anthill.host.history import SCOPING
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from tests.archive_fixture import add_replay_purpose
 
 
 async def test_full_q37_denial_trace(tmp_path, monkeypatch):
@@ -44,6 +45,7 @@ async def test_full_q37_denial_trace(tmp_path, monkeypatch):
         actors.append(ctx["instance_handle"])
         assert len(actors) <= 68
         payload["choices"] = sdk(len(actors), "response")["choices"]
+        add_replay_purpose(payload["choices"][0]["message"].get("tool_calls") or [])
 
     _, wires, reads = await run_captures(
         store, monkeypatch, lambda _: [], captures, platforms=platforms, root=SCOPING,

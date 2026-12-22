@@ -115,7 +115,7 @@ async def test_real_windows_reuse_folding_and_recall(tmp_path, monkeypatch):
             payload["choices"][0]["message"]["content"] = "NAT applies only on return traffic."
 
     observe_production(monkeypatch, inspect)
-    steps = iter([[read("ip addr")], [("read_observation", {"observation": "O1"})],
+    steps = iter([[read("ip addr")], [("read_observation", {"purpose": "Verify output.", "observation": "O1"})],
                   [("search_observations", {"observations": ["O1"], "query": "center"})],
                   [evidence([1, 3])], [("inspect_evidence", {"ref": "E1"})],
                   [("recall_context", {"ref": "T1"})], [query()]])
@@ -553,3 +553,57 @@ async def test_soft_target_after_history_fold(tmp_path, monkeypatch, after_fold)
         assert attempts[3].actual and not attempts[4].protection
         assert attempts[4].actual == (attempts[3].actual if after_fold == 55 else Ranges())
         assert attempts[5].actual == attempts[4].actual
+
+
+async def test_latest_read_stays_with_its_turn_after_other_reads(tmp_path):
+    from tests.archive_fixture import archive_case
+
+    store = SQLiteDomainStore(tmp_path / "latest.db")
+    record, call, context, _, _ = archive_case(store, CASE)
+    for oid in ("O2", "O14"):
+        record(oid, data=b"same-body\n")
+    for turn in range(1, 13):
+        if turn in (1, 4, 7, 11, 12):
+            await call(observation="O14" if turn == 12 else "O2", presented=context())
+        else:
+            await call("query_topology", presented=context())
+
+    projection = context()["projection"]
+    messages = projection["native_history"]
+    assert len(messages) == 24
+    for assistant, tool in zip(messages[::2], messages[1::2], strict=True):
+        assert assistant["tool_calls"][0]["id"] == tool["tool_call_id"]
+    rows = [json.loads(m["content"])["result"] for m in messages[1::2]]
+    for turn in (1, 4, 7):
+        assert "text" not in rows[turn - 1]
+        assert rows[turn - 1]["restore"] == {"observation": "O2", "byte_range": [0, 10]}
+    assert [(r["observation_id"], r["text"]) for r in rows[-2:]] == [
+        ("O2", "same-body\n"), ("O14", "same-body\n"),
+    ]
+    revision = projection["source_revision"]
+    assert revision["origins"] == [
+        [revision["units"][10][0], 0, "window:O2:0:10"],
+        [revision["units"][11][0], 0, "window:O14:0:10"],
+    ]
+    for _ in range(6):
+        await call("query_topology", presented=context())
+    assert "same-body" not in json.dumps(context()["projection"])
+
+
+async def test_latest_read_owns_overlap_after_another_turn(tmp_path):
+    from test_context_second_pass import results
+    from tests.archive_fixture import archive_case
+
+    store = SQLiteDomainStore(tmp_path / "overlap.db")
+    record, call, context, _, _ = archive_case(store, CASE)
+    record(data=b"left-mid-right")
+    await call(byte_range=[0, 14], presented=context())
+    await call(byte_range=[5, 8], presented=context())
+    await call("query_topology", presented=context())
+    view = context()
+    first, second, _ = results(view)
+    assert first["result"]["restore"] == {"observation": "O1", "byte_range": [0, 14]}
+    assert second["result"]["text"] == "mid"
+    assert [(b["byte_range"], b["text"]) for b in view["projection"]["evidence_bodies"]] == [
+        ([0, 5], "left-"), ([8, 14], "-right"),
+    ]
