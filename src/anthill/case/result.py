@@ -168,12 +168,18 @@ def check_selection(results, task):
     def conflict(message):
         raise ReferenceIssue("FINISH", "INCOMPATIBLE_RESULTS", "references", "", guidance=message)
 
-    if len(results) > 1 and any(row.decision == DiagnosisDecision.ABSTAIN for row in results):
-        conflict("Select ABSTAIN alone.")
-    chosen = [canonical_ref(pin) for row in results if row.decision == DiagnosisDecision.CONCLUDE
-              for pin in row.mechanisms]
-    if len(set(chosen)) != len(chosen):
-        conflict("Select only one revision of each RCA in finish_diagnosis.results.")
+    abstentions = [row.result_id for row in results if row.decision == DiagnosisDecision.ABSTAIN]
+    if len(results) > 1 and abstentions:
+        conflict(f"ABSTAIN Results {', '.join(abstentions)} cannot be combined. "
+                 "Select one alone or omit all ABSTAIN Results.")
+    chosen = {}
+    for row in results:
+        if row.decision == DiagnosisDecision.CONCLUDE:
+            for pin in row.mechanisms:
+                chosen.setdefault(canonical_ref(pin), []).append(f"{row.result_id} ({pin})")
+    duplicates = [", ".join(group) for group in chosen.values() if len(group) > 1]
+    if duplicates:
+        conflict("Select only one Result per RCA. Overlapping Results: " + " / ".join(duplicates))
     if all(row.decision == DiagnosisDecision.CONCLUDE for row in results):
         covered = {item.symptom for row in results for item in row.contributions}
         missing = {s.symptom_id for s in task.goal.symptoms} - covered

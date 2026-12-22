@@ -18,10 +18,20 @@ from anthill.evidence.raw_outputs import MAX_CAPTURE_BYTES, RawOutputError
 from anthill.evidence.read_reuse import observation_fresh
 from anthill.evidence.windows import metered_ranges
 from anthill.host.budget import BudgetResource, reserve_tool, settle_tool
-from anthill.host.policy import ReadPermissionPolicy, authorized_stdout
+from anthill.host.policy import authorize_observation, authorized_stdout
 from anthill.host.tools import tool_failure
 
 SEARCH_PAGE_SIZE = 10
+
+
+class SearchSourcesDenied(PermissionDenied):
+    def __init__(self, detail, usable):
+        super().__init__(detail[0]["code"])
+        self.detail = detail
+        self.guidance = (
+            f"Search did not run. Retry the same query with observations {', '.join(usable)}."
+            if usable else "Search did not run. Select a current observation with usable stdout."
+        )
 
 
 def search_locator_current(tx, case_id, result):
@@ -110,32 +120,42 @@ def prepare_search(
     epochs,
 ):
     """Locate matching lines and prepare authorized text for delivery."""
-    def source(current, oid):
+    def sources_for(current):
         case = current.get(case_id)
-        row = current.observation(case_id, oid)
-        if (
-            row is None
-            or row.case_id != case_id
-            or not row.usable_stdout
-            or row.request is None
-            or not row.matches_request(row.request)
-            or not capture_matches_request(row)
-        ):
-            raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
-        # Search distinguishes a denied device from an unavailable capture.
-        ReadPermissionPolicy.for_task(case.task).check(case.task, row.request)
-        if (
-            not row.matches_epochs(epochs)
-            or not row.matches_epochs(current_epochs(current, case_id))
-            or not observation_fresh(row, datetime.now(UTC))
-        ):
-            raise PermissionDenied("ARCHIVE_SOURCE_STALE")
-        ref = next((ref for ref in row.raw_output_refs if ref.stream == "stdout"), None)
-        if ref is None or not 0 < ref.captured_bytes <= MAX_CAPTURE_BYTES:
-            raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
-        return ref
+        captures, issues, usable = [], [], []
+        for i, oid in enumerate(proposal.observations):
+            row = current.observation(case_id, oid)
+            code = "ARCHIVE_SOURCE_UNAVAILABLE"
+            if (row is None or row.case_id != case_id or row.request is None
+                    or not row.matches_request(row.request)):
+                message = "No usable output is available. Remove this observation."
+            elif not authorize_observation(case.task, row):
+                code = "POLICY_DENIED"
+                message = "Remove this observation. Its output is outside the current read scope."
+            elif not row.usable_stdout or not capture_matches_request(row):
+                if "COMMAND_ERROR" in (row.error_code, row.payload.get("cli_status")):
+                    message = "The CLI command failed. Remove this observation from the search."
+                else:
+                    message = "No usable stdout was captured. Select a successful observation."
+            elif (not row.matches_epochs(epochs)
+                  or not row.matches_epochs(current_epochs(current, case_id))
+                  or not observation_fresh(row, datetime.now(UTC))):
+                code = "ARCHIVE_SOURCE_STALE"
+                message = "This observation is stale. Replace it with a current read."
+            else:
+                ref = next(r for r in row.raw_output_refs if r.stream == "stdout")
+                if 0 < ref.captured_bytes <= MAX_CAPTURE_BYTES:
+                    usable.append(oid)
+                    captures.append(ref)
+                    continue
+                message = "The stdout capture is empty or exceeds the search limit. Remove it."
+            issues.append({"field_path": f"observations[{i}]", "reference": oid,
+                           "code": code, "message": message, "stage": "HOST_ADMISSION"})
+        if issues:
+            raise SearchSourcesDenied(issues, usable)
+        return tuple(captures)
 
-    captures = tuple(source(tx, oid) for oid in proposal.observations)
+    captures = sources_for(tx)
     options = re2.Options()
     options.literal = not proposal.regex
     options.case_sensitive = not proposal.ignore_case
@@ -238,8 +258,8 @@ def prepare_search(
             used[BudgetResource.ARCHIVE_SCAN_BYTES] = scanned
         settle_tool(fresh, case_id, lease, used)
         try:
-            current = tuple(source(fresh, oid) for oid in proposal.observations) == captures
-        except PermissionDenied:
+            current = sources_for(fresh) == captures
+        except SearchSourcesDenied:
             current = False
         if value is None or not current:
             return {"status": error or "ARCHIVE_SOURCE_STALE"}

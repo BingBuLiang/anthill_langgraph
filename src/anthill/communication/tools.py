@@ -153,8 +153,12 @@ def communication_rejection(feedback, actor, tx, case_id, name, args):
             guidance = SCOPING_REPORT_REFERENCES
         detail = {"field_path": field, "next_step": guidance}
         if prior := feedback.get("detail"):
-            detail["invalid_field"] = prior[0]["field_path"]
-        feedback["detail"] = [detail]
+            feedback["detail"] = [
+                {**row, "invalid_field": row["field_path"], "next_step": guidance}
+                for row in prior
+            ]
+        else:
+            feedback["detail"] = [detail]
 
 
 def close_request(tx, case_id, actor, request, recipient, *, outcome, **detail):

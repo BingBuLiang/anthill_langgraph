@@ -164,7 +164,12 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                 field = "reports"
                 action = select_support(action, current, delivered, result_ref)
                 if len(set(action.reports)) != len(action.reports):
-                    raise ContractViolation("RCA_DUPLICATE_REPORT_REFERENCE")
+                    repeats = [f"reports[{i}] ({pin})" for i, pin in enumerate(action.reports)
+                               if pin in action.reports[:i]]
+                    raise ReferenceIssue(
+                        "RCA", "DUPLICATE_REPORT_REFERENCE", field, "",
+                        guidance="Remove repeated REPORT entries: " + ", ".join(repeats),
+                    )
                 require_selected_reports(
                     target, action.reports, field, current=current, delivered=delivered,
                 )
@@ -211,7 +216,15 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                             direct.setdefault(ref, f"{field}.references[{j}]")
                     field += ".device"
                     if located.device.upper() not in {name.upper() for name in subject.fault_targets}:
-                        raise ContractViolation("RCA_LOCATION_OUTSIDE_MECHANISM_FAULT_TARGETS")
+                        raise ReferenceIssue(
+                            "RCA", "LOCATION_OUTSIDE_MECHANISM_FAULT_TARGETS", field,
+                            located.device, guidance=(
+                                "Select a device targeted by this hypothesis: "
+                                + ", ".join(subject.fault_targets) if subject.fault_targets
+                                else "This hypothesis has no fault targets. Review its targets "
+                                     "before submitting a location."
+                            ),
+                        )
                     case.task.require_fault_targets((located.device,))
                     locations.append(located)
                     citations.extend(sources)
@@ -229,7 +242,11 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                 for i, item in enumerate(action.explained_symptoms):
                     field = f"explained_symptoms[{i}].symptom"
                     if item.symptom not in remaining:
-                        raise ContractViolation("RCA_INVALID_SYMPTOM")
+                        raise ReferenceIssue(
+                            "RCA", "INVALID_SYMPTOM", field, item.symptom,
+                            guidance="Use each task symptom once. Remaining symptom IDs: "
+                                     + (", ".join(sorted(remaining)) or "none"),
+                        )
                     remaining.remove(item.symptom)
                 if action.decisive_counterevidence:
                     field = "decisive_counterevidence"
@@ -250,9 +267,20 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                             )
             field = "reports"
             adopted = [(ref, target) for target, refs in reports.items() for ref in refs]
-            if len(adopted) > 16 or len(set(adopted)) != len(adopted):
-                raise ContractViolation("RCA_INVALID_REPORT_SELECTION")
             paths = report_paths(action.reports) if action.kind == "PARTIAL" else {}
+            if len(adopted) > 16 or len(set(adopted)) != len(adopted):
+                repeats = []
+                for target, refs in reports.items():
+                    seen = set()
+                    for i, ref in enumerate(refs):
+                        if ref in seen:
+                            repeats.append(f"{paths.get(target, 'reports')}[{i}] ({ref})")
+                        seen.add(ref)
+                guidance = f"Selected {len(adopted)} REPORT entries. Use at most 16."
+                if repeats:
+                    guidance += " Remove repeated entries: " + ", ".join(repeats)
+                raise ReferenceIssue("RCA", "INVALID_REPORT_SELECTION", field, "",
+                                     guidance=guidance)
             for target, refs in reports.items():
                 path = paths.get(target, "reports")
                 for i, ref in enumerate(refs):

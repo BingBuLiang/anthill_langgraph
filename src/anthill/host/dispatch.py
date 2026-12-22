@@ -32,6 +32,7 @@ from anthill.contracts.errors import ContractViolation, DomainError, PermissionD
 from anthill.contracts.references import ReferenceIssue
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.read_reuse import observation_fresh
+from anthill.evidence.search import SearchSourcesDenied
 from anthill.evidence.sources import delivered_archive_ranges
 from anthill.evidence.tools import PERMISSION_GUIDANCE as EVIDENCE_GUIDANCE
 from anthill.evidence.tools import EvidenceRangeError, ReadObservation, explain_empty_range
@@ -52,6 +53,22 @@ from anthill.reasoning.tools import cognition_reference, cognition_rejection
 
 REPEATED_READ = "REPEATED_READ_NO_NEW_MATERIAL"
 _PUBLIC_PERMISSION_GUIDANCE = EVIDENCE_GUIDANCE | NETWORK_GUIDANCE | CONTEXT_GUIDANCE
+_REJECTION_GUIDANCE = {
+    "HANDOFF_REQUIRED": "Only handoff is available this turn. Call handoff with receiver GDA "
+                        "and physical topology references. Use references: [] if none.",
+    "STATIC_REPLAY_CATALOG_UNAVAILABLE": "No command catalog is available for this device. "
+                                         "Use existing observations or another readable device.",
+    "MODEL_CASE_CONTEXT_CHANGED": "The case changed after this turn began. Review the latest "
+                                  "case context before submitting an updated action.",
+    "TOPOLOGY_CONTEXT_CHANGED": "The topology changed after this turn began. Refresh the "
+                                "affected nodes and edges with query_topology before retrying.",
+    "ARCHIVE_INVALID_UTF8_RANGE": "The range splits a UTF-8 character. Use complete lines.",
+    "ARCHIVE_SOURCE_CHANGED": "The captured output changed. Obtain a current observation.",
+    "FINISH_ROOT_REQUIRED": "Only the main investigation can finish. Report your findings "
+                            "to the requesting agent.",
+    "POLICY_DENIED": "This action is unavailable in your current scope. Choose a tool from "
+                     "the current menu and use only authorized inputs.",
+}
 _TOOL_FAILURE = {
     "outcome": "FAILED", "reason_code": "TOOL_ERROR",
     "guidance": "The tool failed internally. No input correction is known. Check existing results "
@@ -426,10 +443,28 @@ def dispatch(
         code = str(error)
         guidance = _PUBLIC_PERMISSION_GUIDANCE.get(code)
         feedback = {"outcome": "REJECTED", "reason_code": code if guidance else "POLICY_DENIED"}
-        if guidance:
+        if isinstance(error, SearchSourcesDenied):
+            feedback.update(detail=error.detail, guidance=error.guidance)
+        elif name == "read_cli" and code.startswith((
+            "device read denied:", "device not readable:",
+        )):
+            feedback["detail"] = [{
+                "field_path": "device", "device": args["device"],
+                "message": "This device is outside the task's read scope. Use readable_devices.",
+            }]
+        elif name == "read_cli" and code.startswith(("configuration ", "config section ")):
+            feedback["detail"] = [{
+                "field_path": "command", "device": args["device"],
+                "message": "The requested configuration includes restricted sections. "
+                           "Choose an authorized narrower command for this device.",
+            }]
+        elif guidance:
             feedback["guidance"] = guidance
-            if name == "inspect_evidence":
-                feedback["detail"] = [{"field_path": "ref", "reference": args["ref"], "message": guidance}]
+            field = {"inspect_evidence": "ref", "record_evidence": "observation_id",
+                     "read_observation": "observation", "list_commands": "device"}.get(name)
+            if field and field in args:
+                feedback["detail"] = [{"field_path": field, "reference": args[field],
+                                       "message": guidance}]
     except BudgetExceeded:
         feedback = {
             "outcome": "REJECTED", "reason_code": "BUDGET_EXHAUSTED",
@@ -448,8 +483,10 @@ def dispatch(
         elif isinstance(error, ReferenceIssue):
             detail = {"stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
                       "message": error.guidance[:480] or "Select an authorized, delivered reference."}
-            if name in {"request", "inform", "handoff"}:
+            if name in {"request", "inform", "handoff", "report", "read_cli"} and error.ref:
                 detail["reference"] = error.ref[:160]
+            if name == "read_cli" and "current_ref" in error.details:
+                detail["current_ref"] = error.details["current_ref"]
             if name in COGNITION_WRITE_TOOLS:
                 detail = cognition_reference(error)
             elif name in {"save_diagnosis", "finish_diagnosis"}:
@@ -472,6 +509,15 @@ def dispatch(
             feedback = {"outcome": "REJECTED", "reason_code": code}
     if name in MESSAGE_TOOLS and feedback["outcome"] == "REJECTED":
         communication_rejection(feedback, actor, tx, case_id, name, args)
+    if (feedback["outcome"] == "REJECTED" and not feedback.get("detail")
+            and not feedback.get("guidance")):
+        code = feedback["reason_code"]
+        if code == "POLICY_DENIED" and "menu" in invocation and name not in invocation["menu"]:
+            feedback["guidance"] = f"{name} is not available this turn. Choose a listed tool."
+        elif code == "POLICY_DENIED" and name == "update_ledger":
+            feedback["guidance"] = "Only the owner of this diagnostic task can update its ledger."
+        elif code in _REJECTION_GUIDANCE:
+            feedback["guidance"] = _REJECTION_GUIDANCE[code]
     if name in {"save_diagnosis", "finish_diagnosis"} and feedback["outcome"] == "REJECTED":
         result_rejection(feedback)
     if name in {"read_cli", "cancel_request"} and feedback["outcome"] == "REJECTED":

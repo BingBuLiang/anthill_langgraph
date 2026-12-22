@@ -132,7 +132,7 @@ def validation_detail(
                 path += f"[{item}]"
             else:
                 if error_type == "extra_forbidden" and index == len(loc) - 1:
-                    safe_identifier = not redact_unknown and bool(_SAFE_KEY_RE.fullmatch(item))
+                    safe_identifier = bool(_SAFE_KEY_RE.fullmatch(item))
                     extra_field = item if (item in names or safe_identifier) else None
                     name = extra_field or "<extra>"
                 elif public_labels:
@@ -284,7 +284,7 @@ def bounded_issues(
                 requirement=str(issue["requirement"])[:480],
                 next_step=str(issue["next_step"])[:480],
             )
-    return tuple(ordered[key] for key in sorted(ordered)[:8])
+    return tuple(ordered[key] for key in sorted(ordered))
 
 
 def schema_issue(

@@ -103,7 +103,11 @@ def stage_cognition(
                         guidance="Revise only a current claim or hypothesis that you produced.",
                     )
             if ref in edits and not exact_reuse:
-                raise ContractViolation("DUPLICATE_PROPOSITION")
+                raise ReferenceIssue(
+                    "DUPLICATE", "PROPOSITION", path + ".ref", raw,
+                    guidance="This reference was already edited in this batch. Combine its edits "
+                             "into one entry and resubmit the batch.",
+                )
             if kind == "claim":
                 assert old is None or isinstance(old, Claim)
                 statement = item.get("statement")

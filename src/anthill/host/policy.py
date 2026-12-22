@@ -448,12 +448,18 @@ def message_pins(tx, case_id, actor, refs, resolve, *, kind=None, field="referen
             pin = f"{key}@{subject.version}"
             if (ref not in {pin, key} and ref not in aliases) or pin not in delivered:
                 if kind == "claim":
-                    raise ContractViolation("REPORT_EVIDENCE_DENIED")
+                    raise ReferenceIssue(
+                        "REPORT", "EVIDENCE_DENIED", path, ref,
+                        guidance="Use the current delivered Claim version.",
+                    )
                 raise ReferenceIssue("REQUEST_TARGET", "UNAVAILABLE", path, ref,
                                      guidance="Use a current delivered version of this item.")
         elif kind in {"hyp", "claim"}:
             if kind == "claim":
-                raise ContractViolation("REPORT_EVIDENCE_DENIED")
+                raise ReferenceIssue(
+                    "REPORT", "EVIDENCE_DENIED", path, ref,
+                    guidance="Choose a delivered Claim from this investigation.",
+                )
             raise ReferenceIssue("REQUEST_TARGET", "UNAVAILABLE", path, ref,
                                  guidance="Select the exact current delivered hypothesis version.")
         else:
@@ -464,7 +470,10 @@ def message_pins(tx, case_id, actor, refs, resolve, *, kind=None, field="referen
                     "AMBIGUOUS", "REFERENCE", path, ref, guidance=exc.guidance,
                 ) from exc
         if kind == "claim" and not pin.startswith("claim:"):
-            raise ContractViolation("REPORT_EVIDENCE_DENIED")
+            raise ReferenceIssue(
+                "REPORT", "EVIDENCE_DENIED", path, ref,
+                guidance="A verification report requires a Claim, not a Hypothesis.",
+            )
         matches = not kind or pin.startswith(kind + ":")
         resolved = resolve(tx, case_id, actor, pin) if matches else None
         if not resolved or (kind and resolved != pin):
