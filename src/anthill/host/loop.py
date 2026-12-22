@@ -67,6 +67,10 @@ from anthill.host.tools import (
     tool_arguments,
 )
 from anthill.infrastructure.diagnosis_trace import trace_event
+from anthill.paper_knowledge.runtime import (
+    attach as attach_paper_advice, close as close_paper_knowledge,
+    configured as paper_knowledge_configured, strip as strip_paper_advice,
+)
 from anthill.network.tools import denied_cli_key, new_observation
 from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
 
@@ -520,11 +524,12 @@ class PreparedTurn:
     authorize: Callable
     resolve: Callable
     rebuilt: bool = False
+    paper_delivery: object | None = None
 
 
 def _prepare_turn(
     store, case_id, actor, roles, authorize, resolve, project, tools, measure, *,
-    defer_budget=False,
+    defer_budget=False, knowledge=None,
 ):
     turn = uuid4().hex
     with store.transaction() as tx:
@@ -693,19 +698,25 @@ def _prepare_turn(
             **({"bindings": bindings} if bindings else {}),
         )
 
-    return PreparedTurn(actor, turn, definition, context, menu, limits, initial, handoff,
-                        cost, authorize, resolve)
+    prepared = PreparedTurn(actor, turn, definition, context, menu, limits, initial, handoff,
+                            cost, authorize, resolve)
+    attach_paper_advice(store, case_id, prepared, knowledge, measure)
+    return prepared
 
 
 async def _infer(prepared, attempt, invoke):
     """Only the synchronous SDK launch hook may access shared state here."""
     try:
+        if prepared.paper_delivery is not None:
+            attempt.paper_validate = prepared.paper_delivery.validate
         with attempt.activate():
             async with asyncio.timeout(prepared.limits["deadline"] - time()):
                 visible = model_input(prepared.context, prepared.menu)
                 reply = await invoke(prepared.definition, visible, prepared.menu,
                                      prepared.limits["token_bound"])
                 message, finish, attempt.tokens, confirmed, materials = reply
+                if prepared.paper_delivery is not None and attempt.authorized is True:
+                    prepared.paper_delivery.confirmed()
             # Bind only the confirmed list from the final attempt.
             if materials:
                 shown = visible["projection"].get("material_refs", ())
@@ -738,6 +749,7 @@ def _audit(tx, case_id, attempt, error):
 def _prepare_retry(store, case_id, prepared, first, project):
     """Only a provider rejection consumes a second reservation."""
     turn, actor = prepared.turn, prepared.actor
+    strip_paper_advice(prepared)
     rejected = first.error.stage == "PROVIDER_REJECTED"
     key = f"{turn}:capacity" if rejected else first.reservation
     second = Attempt(turn, first.number + 1, key)
@@ -769,6 +781,7 @@ def _prepare_retry(store, case_id, prepared, first, project):
 
 
 def _provider_retry(store, case_id, prepared, failed):
+    strip_paper_advice(prepared)
     turn, actor = prepared.turn, prepared.actor
     number = failed.number + 1
     delay = max(PROVIDER_BACKOFF[failed.number - 1], failed.error.retry_after)
@@ -794,6 +807,7 @@ def _provider_retry(store, case_id, prepared, failed):
 
 def _refresh_input(store, case_id, prepared, attempt, project):
     """Revalidate the original batch and selection under the existing reservation."""
+    strip_paper_advice(prepared)
     context, actor = prepared.context, prepared.actor
     attempt.backoff = 0
     try:
@@ -952,9 +966,11 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
 
 async def _invoke(
     store, case_id, actor, roles, invoke, authorize, resolve, project, tools, retry, measure,
+    knowledge=None,
 ):
     """Serial Host orchestration for one fresh turn, including at most one capacity retry."""
-    prepared = _prepare_turn(store, case_id, actor, roles, authorize, resolve, project, tools, measure)
+    prepared = _prepare_turn(store, case_id, actor, roles, authorize, resolve, project, tools, measure,
+                             knowledge=knowledge)
     if not prepared:
         return
     result = Attempt(prepared.turn, 1, prepared.turn)
@@ -977,7 +993,9 @@ def _stale_input(attempt):
     error = attempt.error
     return (attempt.authorized is False and isinstance(error, ModelCallFailed)
             and error.stage == "BEFORE_DISPATCH" and error.code == "MODEL_WIRE_AUTHORITY_CHANGED"
-            and error.retryable and error.cause_code == "MODEL_INPUT_LEDGER_CHANGED")
+            and error.retryable and error.cause_code in {
+                  "MODEL_INPUT_LEDGER_CHANGED", "MODEL_INPUT_PAPER_ADVICE_CHANGED",
+              })
 
 
 def _handle_outcome(store, case_id, prepared, first, retry, project, measure):
@@ -988,7 +1006,7 @@ def _handle_outcome(store, case_id, prepared, first, retry, project, measure):
         with store.transaction() as tx:
             _audit(tx, case_id, first, exc.code)
             tx.record(case_id, kind="retry", actor=prepared.actor, turn=first.turn,
-                      reason_code="MODEL_INPUT_LEDGER_CHANGED", reservation=first.reservation,
+                      reason_code=exc.cause_code, reservation=first.reservation,
                       attempt=first.number)
         again = Attempt(first.turn, first.number, first.reservation)
         if not _refresh_input(store, case_id, prepared, again, project):
@@ -1043,12 +1061,13 @@ def _available_tools(store, case_id, actor, row, roles, tools, authorize, select
 
 async def _turn(
     store, case_id, actor, row, roles, invoke, authorize, resolve, project, tools, retry,
-    validate_report, admit_finish, select_tools=None, measure=None,
+    validate_report, admit_finish, select_tools=None, measure=None, knowledge=None,
 ):
     """Resume from the committed action prefix, never by issuing a second model request."""
     available = _available_tools(store, case_id, actor, row, roles, tools, authorize, select_tools)
     turn = row["turn"] or await _invoke(
         store, case_id, actor, roles, invoke, authorize, resolve, project, available, retry, measure,
+        knowledge=knowledge,
     )
     if not turn:
         return
@@ -1390,7 +1409,7 @@ async def run_case(
     store, case_id, *, root, roles, invoke, authorize, resolve, project, limits, quotas,
     tools=None, retry=None, validate_report=None, admit_finish=None, budget=None,
     recover=False, recover_context=None, select_tools=None, measure=None,
-    max_concurrent_model_calls: int = 1,
+    max_concurrent_model_calls: int = 1, knowledge=None,
 ):
     """Run one Case; an explicit restart safely continues its durable execution."""
     if type(max_concurrent_model_calls) is not int or max_concurrent_model_calls < 1:
@@ -1398,6 +1417,7 @@ async def run_case(
     for role in roles.ids():
         if missing := set(roles.get(role).tool_tags) - ACTIONS.keys() - set(tools or {}):
             raise ContractViolation(f"MISSING_REQUIRED_TOOLS {role}: {', '.join(sorted(missing))}")
+    knowledge = paper_knowledge_configured() if knowledge is None else knowledge
     with store.exclusive_execution(case_id):
         with store.transaction() as tx:
             if recover:
@@ -1434,7 +1454,7 @@ async def run_case(
                     actor = active or ready[0]
                     await _turn(
                         store, case_id, actor, rows[actor], roles, invoke, authorize, resolve, project,
-                        tools or {}, retry, validate_report, admit_finish, select_tools, measure,
+                        tools or {}, retry, validate_report, admit_finish, select_tools, measure, knowledge,
                     )
                     continue
 
@@ -1479,7 +1499,7 @@ async def run_case(
                     try:
                         prepared = _prepare_turn(
                             store, case_id, actor, roles, authorize, resolve, project, available,
-                            measure, defer_budget=bool(inflight),
+                            measure, defer_budget=bool(inflight), knowledge=knowledge,
                         )
                     except BudgetExceeded:
                         # The speculative transaction rolled back. Retry after an occupied slot moves.
@@ -1503,6 +1523,7 @@ async def run_case(
         finally:
             # Unexpected exits only join in-memory work. Never finalize a recoverable prefix.
             cancelled |= await _reap(inflight)
+            cancelled |= await close_paper_knowledge(knowledge, case_id)
         result = _finish_terminal(store, case_id, inflight)
         if cancelled:
             raise asyncio.CancelledError

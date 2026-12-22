@@ -20,6 +20,7 @@ class Attempt:
     error: BaseException | None = None
     launched: Future | None = None
     backoff: float = 0
+    paper_validate: object | None = None
 
     @contextmanager
     def activate(self):

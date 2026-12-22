@@ -36,10 +36,12 @@ class ModelCallFailed(DomainError, ValueError):
             "MODEL_INPUT_POLICY_CHANGED", "MODEL_INPUT_REFERENCE_CHANGED", "MODEL_INPUT_CHANGED",
             "MODEL_INPUT_REPORT_CHANGED", "MODEL_INPUT_SKILLS_CHANGED",
             "MODEL_INPUT_EVIDENCE_CHANGED", "MODEL_INPUT_TARGET_UNAVAILABLE",
-            "WORKING_SET_BUDGET_BLOCKED",
+            "WORKING_SET_BUDGET_BLOCKED", "MODEL_INPUT_PAPER_ADVICE_CHANGED",
         }
         failure = cls("MODEL_WIRE_AUTHORITY_CHANGED", code="MODEL_WIRE_AUTHORITY_CHANGED",
-                      stage="BEFORE_DISPATCH", retryable=code == "MODEL_INPUT_LEDGER_CHANGED")
+                      stage="BEFORE_DISPATCH", retryable=code in {
+                          "MODEL_INPUT_LEDGER_CHANGED", "MODEL_INPUT_PAPER_ADVICE_CHANGED",
+                      })
         failure.cause_code = code if code in known else None
         return failure
 

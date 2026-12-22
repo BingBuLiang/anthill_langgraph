@@ -198,3 +198,6 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
         if project and orphan_devices(tx, case_id, rows[actor]["task_id"]):
             raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
         validate_projection(tx, case_id, actor, owner, context, resolve, authorize, project)
+        if "paper_method_advice" in context and (not attempt or not attempt.paper_validate
+                or not attempt.paper_validate(tx, context)):
+            raise PermissionDenied("MODEL_INPUT_PAPER_ADVICE_CHANGED")
