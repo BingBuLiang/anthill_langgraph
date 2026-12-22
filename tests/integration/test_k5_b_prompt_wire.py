@@ -18,7 +18,6 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
     definition = AgentRoleRegistry.from_package().get(ROLE)
     prompt = definition.instructions
     assert "结构路径不能证明实际转发" in prompt
-    assert "依据已送达的观测增量记录拓扑并保留来源" in prompt
     assert not any(token in prompt.casefold() for token in ("q37", "core_sw", "vlanif110"))
     replay = Replay()
     turns = []

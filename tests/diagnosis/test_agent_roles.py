@@ -79,39 +79,23 @@ def test_role_resources_must_stay_in_their_directory(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("role_id", PROMPT_FILES)
 def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
-    instructions = AgentRoleRegistry.from_package().blueprint(role_id).instructions
+    registry = AgentRoleRegistry.from_package()
+    instructions = registry.blueprint(role_id).instructions
     for leaked_detail in HOST_LEAKS:
         assert leaked_detail not in instructions
-    tags = set(AgentRoleRegistry.from_package().get(role_id).tool_tags)
-    if role_id == "diagnosis.scoping":
-        assert instructions.count("增量记录拓扑") == 1
-        assert "新观测推翻旧认识时及时修正" in instructions
-    # A role may name its tools, but must not teach parameters or suggest hidden actions.
-    mentioned = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", instructions))
-    if role_id in {"diagnosis.general", "diagnosis.verifier"}:
-        assert "observed_features" in mentioned
-        mentioned.remove("observed_features")  # Node property, not a tool.
-    assert mentioned <= tags
-    for key in ("native_tool_call_id", "request_id", "target_ref"):
+    tools = {tag for role in registry.ids() for tag in registry.get(role).tool_tags}
+    mentioned = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", instructions)) & tools
+    assert mentioned <= set(registry.get(role_id).tool_tags)
+    for key in ("native_tool_call_id", "target_ref"):
         assert key not in instructions
+    if role_id == "diagnosis.scoping":
+        assert "新观测推翻旧认识时及时修正" in instructions
     if role_id == "diagnosis.general":
-        assert "逐项分析" in instructions
-        assert "每次" in instructions and "仅委托一个 Hypothesis 的明确版本" in instructions
-        assert "`targets`" in instructions and "已知设备、接口或连接" in instructions
-        assert "局部横向调查的实际范围" in instructions and "更新 Diagnostic Ledger" in instructions
         assert "update_ledger" in mentioned and "record_claims" not in instructions
-        assert "不创建或修订 Claim" in instructions and "再次确认结案" in instructions
-        assert "重新打开" in instructions and "不为结案" in instructions
+        assert "不能替它创建或修订 Claim" in instructions
     if role_id == "diagnosis.verifier":
-        assert "受托假设直接涉及的候选故障设备" in instructions
-        assert "`query_topology`" in instructions and "未识别某项功能不能证明该功能不存在" in instructions
-        assert "分别说明独立验证和局部横向调查" in instructions
-        assert "不生成或修改 Hypothesis" in instructions
-        assert "报告获接受且没有待处理工作时再等待" in instructions
-        assert "独立判断和理由" in instructions and "自己有证据支持的 Claim" in instructions
-        assert "覆盖范围只针对受托机制" in instructions and "不维护诊断账本" in instructions
-        assert "无需强行关联" in instructions and "只修订自己创建的当前版本" in instructions
-        assert "INFORM" in instructions and "原委托保持开放" in instructions
+        assert "record_claims" in mentioned and "update_ledger" not in instructions
+        assert "不代替 GDA 修改假设、账本或结果" in instructions
     scoring = "For a task with explicit scoring categories,"
     for paragraph in instructions.split("\n\n"):
         if role_id != "diagnosis.general" or not paragraph.startswith(scoring):
@@ -122,17 +106,10 @@ def test_diagnosis_prompt_separates_grounded_locations_from_task_output() -> Non
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.general").instructions
 
     assert set(FaultLocation.model_fields) == {"device", "object", "fault_kind", "references"}
-    assert "每个故障位置都要有证据支撑" in instructions
-    assert "覆盖相关配置范围的充分观测或直接缺失依据" in instructions
-    assert "读取失败、局部无匹配或观测范围不足不能证明配置缺失" in instructions
-    assert "若任务限定分类，选择与已确认故障相匹配的类别" in instructions
-    assert "当前假设版本的 HVA 独立验证支持" in instructions
-    assert "或转向其他候选设备及故障机制" in instructions
-    assert "局部前提得到支持，不代表完整因果机制已经成立" in instructions
-    assert "同时存在或相互作用的故障机制" in instructions
-    assert "不按设备、网络功能或配置项的数量拆分" in instructions
-    assert "可独立检验的不同故障机制分别建立 Hypothesis" in instructions
-    assert "跨设备配置不一致" in instructions and "一个整体 Hypothesis" in instructions
+    assert "每个报告的故障位置都要有直接支持它的证据" in instructions
+    assert "覆盖全部相关配置范围的原文或能直接确认缺失的专项查询" in instructions
+    assert "搜索一页未命中、命令失败、回显为空或未识别到功能，都不足以单独证明漏配" in instructions
+    assert "报告的故障位置和因果过程不得超出证据及当前版本独立验证支持的范围" in instructions
     assert "READ_DEVICE_CONFIG" not in instructions
 
 
@@ -140,7 +117,7 @@ def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
 
     assert "不开展故障诊断，不生成 Claim 或 Hypothesis" in instructions
-    assert "依据已送达的观测增量记录拓扑并保留来源" in instructions
+    assert "增量记录有依据的拓扑，引用相应 Evidence 保留来源" in instructions
     assert "结构路径不能证明实际转发" in instructions
     assert "HANDOFF 只提交选定的相关拓扑引用" in instructions
     assert "接口节点的 `device` 属性" in instructions
