@@ -274,7 +274,6 @@ def action_identity(call):
         return (name, fn["arguments"]), {}
     if isinstance(args, dict):
         if name in {"read_cli"}:
-            args.pop("purpose", None)
             if args.pop("refresh_reason", None):
                 args["refresh_reason"] = True
             if args.get("hypothesis_refs") == []:
@@ -286,10 +285,12 @@ def action_identity(call):
                 args = internal.model_dump(mode="json", exclude_none=True)
             except ValidationError:
                 pass  # Preserve the rejected payload's identity without treating it as executable.
-            if name in OBSERVATION_READ_ACTIONS:
-                args.pop("purpose", None)
         elif name in {"recall_context", "query_topology"}:
             args = {k: v for k, v in args.items() if v is not None}
+        if name in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS | {
+            "read_cli", "search_evidence", "recall_context", "query_topology",
+        }:
+            args.pop("purpose", None)
         if name == "finish_diagnosis":
             args.pop("note", None)  # FINISH selects immutable Results.
         if name in ACTIONS:

@@ -203,7 +203,7 @@ async def test_search_on_last_read_correction(tmp_path, monkeypatch, scenario):
     prefix = head.ljust(8191, "x") + "\n"
     tail = "route tail-marker\n"
     term = {"mixed": "route", "visible": "existing", "miss": "absent"}.get(scenario, "tail")
-    search = ("search_observations", {"observations": ["O1"], "query": term})
+    search = ("search_observations", {"purpose": "Locate matches.", "observations": ["O1"], "query": term})
     review = ("read_observation", {"purpose": "Verify output.", "observation": "O1", "byte_range": [0, len(head)]})
     last = [search, review] if scenario == "first" else [review, search]
     record = ("record_evidence", {"observation_id": "O1", "line_ranges": [[3, 3]]})
@@ -256,9 +256,10 @@ async def test_search_restores_evicted_line_then_visible_cache_hit_counts_as_rev
         return 8192 if len(submitted) == 8 and "tail-marker" in str(messages) else 100
 
     captures = CAPTURE | {"OTHER": {"ip addr": "route tail-marker\n"}}
-    search = ("search_observations", {"observations": ["O2"], "query": "tail"})
+    search = ("search_observations", {"purpose": "Locate matches.", "observations": ["O2"], "query": "tail"})
     cli = [read("ip addr", device) for device in captures]
-    steps = iter([cli, *([[A]] * 7), [A, search], [search]])
+    steps = iter([cli, *([[A]] * 7), [A, search],
+                  [(search[0], {**search[1], "purpose": "Recheck the tail."})]])
     _, wires, _ = await run_captures(
         store, monkeypatch, lambda _: next(steps), captures, submitted=submitted,
         provider_options={"provider_input_token_count": count},

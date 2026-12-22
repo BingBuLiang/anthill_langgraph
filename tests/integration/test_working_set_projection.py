@@ -116,9 +116,9 @@ async def test_real_windows_reuse_folding_and_recall(tmp_path, monkeypatch):
 
     observe_production(monkeypatch, inspect)
     steps = iter([[read("ip addr")], [("read_observation", {"purpose": "Verify output.", "observation": "O1"})],
-                  [("search_observations", {"observations": ["O1"], "query": "center"})],
+                  [("search_observations", {"purpose": "Locate matches.", "observations": ["O1"], "query": "center"})],
                   [evidence([1, 3])], [("inspect_evidence", {"ref": "E1"})],
-                  [("recall_context", {"ref": "T1"})], [query()]])
+                  [("recall_context", {"purpose": "Recheck prior findings.", "ref": "T1"})], [query()]])
     await run_captures(store, monkeypatch, lambda _: next(steps, [WAIT]),
                        {"EXAMPLE": {"ip addr": text}}, submitted=submitted, wire_reply=analysis)
     assert checked >= {3, 4, 5, 6, 7}
@@ -378,7 +378,7 @@ async def test_historical_page_never_grants_live_receipt(tmp_path, monkeypatch):
     monkeypatch.setattr(loop, "dispatch", change_epoch)
     observe_production(monkeypatch, inspect)
     steps = iter([[read("ip addr")], [evidence([1, 2])], [query()],
-                  [("inspect_evidence", {"ref": "E1"})], [("recall_context", {"ref": "T4"})]])
+                  [("inspect_evidence", {"ref": "E1"})], [("recall_context", {"purpose": "Recheck prior findings.", "ref": "T4"})]])
     await run_captures(store, monkeypatch, lambda _: next(steps, [WAIT]),
                        {"EXAMPLE": {"ip addr": "old-config\nold-tail\n"}}, submitted=submitted)
     assert observed >= {5, 6}

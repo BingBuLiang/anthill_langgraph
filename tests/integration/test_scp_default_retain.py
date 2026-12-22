@@ -24,7 +24,7 @@ async def test_scp_keeps_authorized_capture_without_recharging_and_drops_revocat
         wire = json.dumps(wires[-1])
         if stage == 2:
             assert wire.count(MARKER) == 1
-            return [("query_topology", {})]
+            return [("query_topology", {"purpose": "Check links."})]
         if stage == 3:
             assert wire.count(MARKER) == 1
             assert "window:O1:0:38" in ctx["projection"]["material_refs"]

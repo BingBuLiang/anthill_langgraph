@@ -161,7 +161,7 @@ async def test_three_writers_one_pool_and_reverse_report(tmp_path, monkeypatch):
         assert role == HVA
         if n == 1:
             assert "general-item" in sent and "scope-item" not in sent
-            return [("search_evidence", {"device": "EXAMPLE", "observation_id": "O1"})]
+            return [("search_evidence", {"purpose": "Find saved spans.", "device": "EXAMPLE", "observation_id": "O1"})]
         if n == 2:
             assert [m["ref"] for m in feedback[0]["result"]["matches"]] == ["E1", "E2"]
             assert "scope-item" not in sent
@@ -213,7 +213,7 @@ async def test_registered_evidence_role_without_diagnosis_tools(tmp_path, monkey
         if len(wires) == 3:
             assert "E1" in view["material_refs"] and "first-record" in str(wires[-1]["messages"])
             assert "second-record" in str(wires[-1]["messages"])
-            return [("search_evidence", {}), ("inspect_evidence", {"ref": "E1"})]
+            return [("search_evidence", {"purpose": "Find saved spans."}), ("inspect_evidence", {"ref": "E1"})]
         if len(wires) == 4:
             assert view["feedback"][0]["result"]["matches"][0]["ref"] == "E1"
             assert view["feedback"][1]["result"]["text"] == "first-record\n"

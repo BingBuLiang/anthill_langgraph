@@ -50,7 +50,7 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
         assert all(schemas[name]["description"] for name in named if name in schemas)
         assert "No match does not establish absence" in " ".join(schemas["query_topology"]["description"].split())
         query = schemas["query_topology"]["parameters"]
-        assert set(query["properties"]) == {"node", "address", "relation", "limit"}
+        assert set(query["properties"]) == {"node", "address", "relation", "limit", "purpose"}
         support = {"sources", "basis", "note"}
         assert set(schemas["record_topology"]["parameters"]["properties"]) == support | {"nodes", "relations"}
         assert set(schemas["correct_topology"]["parameters"]["properties"]) == support | {
@@ -62,7 +62,7 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
             "receiver", "references",
         }
         if len(turns) == 1:
-            return response(READ, ("query_topology", {}))
+            return response(READ, ("query_topology", {"purpose": "Check links."}))
         if len(turns) == 2:
             batch = ctx["projection"]["feedback"]
             assert [row["name"] for row in batch] == ["read_cli", "query_topology"]

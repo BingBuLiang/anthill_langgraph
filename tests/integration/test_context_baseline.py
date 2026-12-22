@@ -112,7 +112,7 @@ async def test_stalled_cli_keeps_exact_continuation(tmp_path, monkeypatch, first
                 "observation": "O1", "byte_range": [first, len(data.encode())],
             }
             assert "read_observation" in result["guidance"]
-            return [("recall_context", {"ref": "T5"})]
+            return [("recall_context", {"purpose": "Recheck prior findings.", "ref": "T5"})]
         if n == 7:
             recalled = ctx["projection"]["feedback"][0]["result"]["actions"][0]["result"]
             assert "text" not in recalled and not recalled["output_complete"]
@@ -397,7 +397,7 @@ async def test_message_focus_survives_followup_with_scoped_receipts(tmp_path, mo
             return [inconclusive(ctx["inbound"][0], "Attachment uncertain."), WAIT]
         assert "Inspect attachment." in wire
         if n == 1:
-            return [CANDIDATE, ("recall_context", {"ref": "N"})]
+            return [CANDIDATE, ("recall_context", {"purpose": "Recheck prior findings.", "ref": "N"})]
         if n == 2:
             recall = view["feedback"][1]["result"]
             assert recall["target"] == {"kind": "structure", "ref": "N"}
@@ -494,7 +494,7 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
         assert nodes["H2"]["mechanism"] == "Revised candidate."
         assert versions[0] not in json.dumps(graph)
         if n == 8:
-            return [("recall_context", {"ref": versions[0]})]
+            return [("recall_context", {"purpose": "Recheck prior findings.", "ref": versions[0]})]
         if n == 10:
             return [("finish_diagnosis", {"results": ["R1"]})]
         [old] = ctx["projection"]["feedback"][0]["result"]["cognition_graph"]["nodes"]

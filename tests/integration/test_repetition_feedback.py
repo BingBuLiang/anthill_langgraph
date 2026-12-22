@@ -23,6 +23,20 @@ def exchange(turn, name, arguments, *, result=None, error=None):
     )
 
 
+@pytest.mark.parametrize("name, selectors", [
+    ("search_observations", {"observations": ["O1"], "query": "route"}),
+    ("search_evidence", {"device": "CE"}),
+    ("query_topology", {"node": "CE"}),
+    ("recall_context", {"ref": "T1"}),
+])
+def test_purpose_does_not_change_action_identity(name, selectors):
+    history = [
+        exchange("a", name, {**selectors, "purpose": "Check the route."}, result={}),
+        exchange("b", name, {**selectors, "purpose": "Recheck the next hop."}, result={}),
+    ]
+    assert repetition_feedback(history)["count"] == 2
+
+
 def test_restore_starts_new_series_without_repeating_text():
     old = exchange("a", "read_observation", {"purpose": "Verify output.", "observation": "O1", "lines": None, "byte_range": [0, 13]},
                    result={"text": "resident text", "material_ref": "E1", "start_byte": 0, "end_byte": 13})

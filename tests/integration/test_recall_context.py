@@ -31,9 +31,9 @@ async def test_recall_cli_and_search_on_wire(tmp_path, monkeypatch, size):
         if n == 1:
             return [cli]
         if n == 2:
-            return [("search_observations", search)]
+            return [("search_observations", {**search, "purpose": "Locate HRP."})]
         if n == 3:
-            return [("recall_context", {"ref": "history"})]
+            return [("recall_context", {"purpose": "Recheck prior findings.", "ref": "history"})]
         if n == 4:
             directory = ctx["projection"]["feedback"][0]["result"]
             assert directory["history"] == [
@@ -45,7 +45,7 @@ async def test_recall_cli_and_search_on_wire(tmp_path, monkeypatch, size):
                     "name": "search_observations", "outcome": "EXECUTED", **search,
                 }]},
             ]
-            return [("recall_context", {"ref": ref}) for ref in ("T1", "T2")]
+            return [("recall_context", {"purpose": "Recheck prior findings.", "ref": ref}) for ref in ("T1", "T2")]
         if n == 5:
             first, second = [json.loads(m["content"])["result"] for m in wires[-1]["messages"]
                              if m["role"] == "tool"][-2:]
@@ -61,7 +61,7 @@ async def test_recall_cli_and_search_on_wire(tmp_path, monkeypatch, size):
             assert value["output_complete"] is (size == 8192)
             assert not {"material_ref", "raw_delivery", "physical_reads", "text"} & value.keys()
             [action] = second["actions"]
-            assert action["arguments"] == search
+            assert action["arguments"] == {**search, "purpose": "Locate HRP."}
             assert action["result"]["matches"] == [
                 {"line": i, "read": {"observation": "O1", "lines": [i - 1, i + 1]}}
                 for i in range(11, 21)
@@ -140,7 +140,7 @@ async def test_recall_multisource_locators_without_raw_delivery(tmp_path):
     record, call, context, _, _ = archive_case(store, quotas={BudgetResource.MODEL_RAW_BYTES: 0})
     record(data=b"HRP-12\n")
     record("O2", b"header\nhrp-23\n", truncated=True)
-    args = dict(observations=["O1", "O2"], query=r"hrp-\d+", regex=True, ignore_case=True)
+    args = dict(purpose="Locate HRP.", observations=["O1", "O2"], query=r"hrp-\d+", regex=True, ignore_case=True)
     await call("search_observations", **args)
     await call("recall_context", ref="T1")
     [action] = results(context())[-1]["result"]["actions"]

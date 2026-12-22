@@ -201,7 +201,7 @@ async def test_ordinary_query_filters_unaffordable_source(tmp_path, monkeypatch)
         if len(wires) == 2:
             return [record_nodes(["E1"], interface("port"))]
         if len(wires) == 3:
-            return [("query_topology", {"node": "port"})]
+            return [("query_topology", {"purpose": "Check links.", "node": "port"})]
         if "handoff" in ctx:
             return [("handoff", {"receiver": GDA, "references": []})]
         return [WAIT]

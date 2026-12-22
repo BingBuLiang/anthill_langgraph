@@ -65,7 +65,7 @@ def historical_messages(wire):
 
 
 def recall(ref, kind="message"):
-    return "recall_context", {"ref": ref}
+    return "recall_context", {"purpose": "Recheck prior findings.", "ref": ref}
 
 
 async def test_deliveries_survive_truncation_and_closed_requests(tmp_path, monkeypatch):

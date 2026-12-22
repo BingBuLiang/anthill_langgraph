@@ -3,7 +3,7 @@ from typing import Annotated
 from pydantic import Field, StringConstraints
 
 from anthill.context.recall import actor_recall
-from anthill.contracts.base import StrictModel
+from anthill.contracts.base import ProposalText, StrictModel
 from anthill.host.budget import BudgetResource, charge
 from anthill.host.history import material_delivered
 from anthill.host.policy import bind_topology
@@ -22,6 +22,9 @@ class RecallContext(StrictModel):
             "Also accepts message or request ID, symptom ID, observation ID or exact delivered "
             "version of a claim or hypothesis, or a delivered topology node or edge ID."
         ),
+    )
+    purpose: ProposalText = Field(
+        max_length=1600, description="What should this history help you recheck and why?",
     )
     cursor: Annotated[str, StringConstraints(min_length=32, max_length=32)] | None = Field(
         None, description="Use next_cursor from the previous page for the same ref.",

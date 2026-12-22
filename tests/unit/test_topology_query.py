@@ -77,12 +77,12 @@ def test_node_revisions_and_visibility(graph):
     visible = select_topology(graph, lambda ref, _: ref != "span:b")
     assert visible.nodes["x"].supports[0].basis == "inferred"
     assert visible.nodes["x"].properties["state"] == [states[0], states[2]]
-    assert "span:b" not in str(inspect_topology(visible, Query()))
+    assert "span:b" not in str(inspect_topology(visible, Query(purpose="Check links.")))
     assert not select_topology(graph, lambda ref, _: False).nodes
     result = write(graph, "revise", node_id="x", property="state", value=None)
     assert len(result["old"]) == 3 and graph.nodes["x"].supports == item.supports
     assert graph.nodes["x"].properties["untouched"] == item.properties["untouched"]
-    [row] = inspect_topology(graph, Query(node="x"))["nodes"][0]["properties"]["state"]
+    [row] = inspect_topology(graph, Query(purpose="Check links.", node="x"))["nodes"][0]["properties"]["state"]
     assert row["value"] is None
     assert write(graph, "retract", node_id="x", property="state", reason="removed")["old"][0]["value"] is None
     assert set(graph.nodes["x"].properties) == {"untouched"}
@@ -117,21 +117,21 @@ def test_exact_address_and_filters(graph):
         node(graph, vrf+"/port", ips=["192.0.2.1/24", {"secondary": "2001:db8::1"}])
     assert not graph.edges
     for address in ("192.0.2.1", "2001:0db8::1"):
-        result = inspect_topology(graph, Query(address=address))
+        result = inspect_topology(graph, Query(purpose="Check links.", address=address))
         assert [n["id"] for n in result["nodes"]] == ["blue/port", "red/port"]
-    assert not inspect_topology(graph, Query(address="192.0.2.2"))["nodes"]
+    assert not inspect_topology(graph, Query(purpose="Check links.", address="192.0.2.2"))["nodes"]
     for i in range(12):
         edge(graph, index=i, ip="192.0.2.1")
     edge(graph, "y", "z")
-    result = inspect_topology(graph, Query(node="x", relation="new protocol", address="192.0.2.1", limit=1))
+    result = inspect_topology(graph, Query(purpose="Check links.", node="x", relation="new protocol", address="192.0.2.1", limit=1))
     assert result["truncated"] and len(result["edges"]) == 1
     assert result["nodes"][1] == {"id": "y", "type": "virtual circuit"}
-    assert [e["id"] for e in inspect_topology(graph, Query(node="x"))["edges"]] == [f"e{i}" for i in range(1,13)]
-    assert not inspect_topology(graph, Query(node="x", relation="new"))["nodes"]
-    assert Query().limit == 50 and Query(limit=200).limit == 200
+    assert [e["id"] for e in inspect_topology(graph, Query(purpose="Check links.", node="x"))["edges"]] == [f"e{i}" for i in range(1,13)]
+    assert not inspect_topology(graph, Query(purpose="Check links.", node="x", relation="new"))["nodes"]
+    assert Query(purpose="Check links.").limit == 50 and Query(purpose="Check links.", limit=200).limit == 200
     for bad in ({"limit": True}, {"limit": 201}, {"limit": 0}, {"address": "192.0.2.1/24"}, {"cursor": 2}):
         with pytest.raises(ValueError):
-            Query(**bad)
+            Query(purpose="Check links.", **bad)
 
 
 def test_unambiguous_explicit_targets_and_no_resurrection(graph):
@@ -146,10 +146,10 @@ def test_unambiguous_explicit_targets_and_no_resurrection(graph):
     ):
         with pytest.raises(ValueError):
             operation.validate_python({**({} if "reason" in fields else BASE), **fields})
-    assert inspect_topology(graph, Query())["edges"]
+    assert inspect_topology(graph, Query(purpose="Check links."))["edges"]
     write(graph, "retract", edge_id="e1", reason="wrong")
     write(graph, "retract", node_id="x", reason="wrong")
-    assert inspect_topology(graph, Query(node="x")) == {"nodes": [], "edges": [], "truncated": False}
+    assert inspect_topology(graph, Query(purpose="Check links.", node="x")) == {"nodes": [], "edges": [], "truncated": False}
 
 
 def test_query_limit_error_reports_both_bounds():
@@ -157,7 +157,7 @@ def test_query_limit_error_reports_both_bounds():
     from pydantic import ValidationError
 
     with pytest.raises(ValidationError) as exc:
-        Query(limit=201)
+        Query(purpose="Check links.", limit=201)
     [issue] = validation_detail(exc.value, Query.model_json_schema(), redact_unknown=True)
     assert issue["field_path"] == "limit" and "1 to 200" in issue["message"]
 

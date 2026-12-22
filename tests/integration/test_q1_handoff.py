@@ -211,12 +211,12 @@ async def test_topology_update_requires_current_delivery_before_sharing(tmp_path
         if n in (3, 5):
             return [record_nodes(["E1"], interface("N", properties={"label": str(n)}))]
         if n == 4:
-            return [("query_topology", {"node": "N"})]
+            return [("query_topology", {"purpose": "Check links.", "node": "N"})]
         if n == 6:
             return [("inform", {"receiver": GDA, "references": ["N"]})]
         if n == 7:
             assert ctx["projection"]["feedback"][0]["outcome"] == "REJECTED"
-            return [("query_topology", {"node": "N"})]
+            return [("query_topology", {"purpose": "Check links.", "node": "N"})]
         if n == 8:
             assert "N" in ctx["projection"]["material_refs"]
             return [("inform", {"receiver": GDA, "references": ["N"]})]

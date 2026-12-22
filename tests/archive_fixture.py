@@ -24,7 +24,8 @@ def add_replay_purpose(calls):
     # The recorded SDK replies predate the required purpose field.
     for call in calls:
         fn = call["function"]
-        if fn["name"] == "read_observation":
+        if fn["name"] in {"read_observation", "search_observations", "search_evidence",
+                          "query_topology", "recall_context"}:
             args = json.loads(fn["arguments"])
             args.setdefault("purpose", "Verify output.")
             fn["arguments"] = json.dumps(args)
@@ -74,6 +75,8 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None,
             args.setdefault("purpose", "Verify captured output.")
         elif name == "search_observations":
             args.setdefault("observations", ["O1"])
+        if name in {"search_observations", "search_evidence", "query_topology", "recall_context"}:
+            args.setdefault("purpose", "Check the missing route.")
         with store.transaction() as tx:
             tx.claim_turn(case_id, actor, turn)
             # A tool-only fixture round has no model-visible bytes unless the caller

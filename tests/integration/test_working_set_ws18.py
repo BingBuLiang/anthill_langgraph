@@ -53,7 +53,7 @@ async def test_final_consumption_does_not_admit_another_restore(tmp_path, monkey
             return [A]
         line = n - last + 1
         if mode == "search":
-            action = ("search_observations", {"observations": ["O2"],
+            action = ("search_observations", {"purpose": "Locate matches.", "observations": ["O2"],
                                               "query": ["one", "two"][line - 1]})
         elif mode == "inspect":
             action = ("inspect_evidence", {"ref": f"E{line}"})
@@ -101,7 +101,7 @@ async def test_alternating_windows_and_search_share_one_budget(tmp_path, monkeyp
         if n in (3, 7):
             return [A]
         if n in (5, 9):
-            return [("search_observations", {"observations": ["O1"],
+            return [("search_observations", {"purpose": "Locate matches.", "observations": ["O1"],
                                              "query": "bb" if n == 5 else "bb-mark"})]
         return [query()]
 

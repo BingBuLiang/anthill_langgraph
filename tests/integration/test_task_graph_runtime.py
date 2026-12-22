@@ -203,7 +203,7 @@ async def test_two_tasks_four_verifiers_share_facts_only(tmp_path, monkeypatch):
             foreign_pin = other["H1"] + "@1"
             actions = [
                 request(foreign_pin, "Foreign target."),
-                ("recall_context", {"ref": foreign_pin}),
+                ("recall_context", {"purpose": "Recheck prior findings.", "ref": foreign_pin}),
                 ("retract_relation", {"relation_ref": "rel:1", "reason": "Not my edge."}),
             ]
             if not root:

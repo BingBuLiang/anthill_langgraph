@@ -61,7 +61,7 @@ async def test_complete_batch_checkpoint_and_recall_without_sdk_archive(tmp_path
                 "tool",
                 "user",
             ]
-            return [("recall_context", {"ref": turns[0]})]
+            return [("recall_context", {"purpose": "Recheck prior findings.", "ref": turns[0]})]
         if n == 4:
             assert view["history_index"][0]["turn"] == turns[0]
             assert view["feedback"][0]["result"]["ref"] == "T1"
@@ -157,7 +157,7 @@ async def test_capacity_retry_with_unchanged_references_and_history_directory(
             assert view["material_refs"] == references[0]
             assert view["history_index"]
             assert len(json.dumps(wires[-1])) < len(json.dumps(wires[-2]))
-            return [("recall_context", {"ref": "history"})]
+            return [("recall_context", {"purpose": "Recheck prior findings.", "ref": "history"})]
         if n == 5:
             page = view["feedback"][0]["result"]
             assert page["ref"] == "history" and page["remaining"] == 0
@@ -326,7 +326,7 @@ async def test_large_rejected_arguments_round_trip_without_reexecution(tmp_path)
 
     store = SQLiteDomainStore(tmp_path / "fragment.db")
     _, call, context, actor, _ = archive_case(store)
-    args = {"not_a_parameter": "好多行\n" * 1300}
+    args = {"purpose": "Check links.", "not_a_parameter": "好多行\n" * 1300}
     action = await call("query_topology", **args)
     assert action["outcome"] == "REJECTED"
     turn = action["turn"]

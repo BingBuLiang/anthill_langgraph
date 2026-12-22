@@ -230,7 +230,7 @@ async def test_handoff_source_locators_survive_restore(tmp_path, monkeypatch, ta
             assert not expected.intersection(view["material_refs"])
             assert all(r["referenceable"] and r["consumption"] == "INDEX_ONLY" for r in index)
             if n == 1:
-                return [("search_evidence", {"observation_id": "O1"})]
+                return [("search_evidence", {"purpose": "Find saved spans.", "observation_id": "O1"})]
             if n == 2:
                 assert len(view["feedback"][0]["result"]["matches"]) == 3
                 return [query()]

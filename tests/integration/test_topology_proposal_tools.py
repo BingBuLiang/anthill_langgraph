@@ -31,7 +31,7 @@ async def test_topology_tool_feedback_correction_and_handoff(tmp_path, monkeypat
             if n == 1:
                 assert ctx["events"][0]["message"]["primitive"] == "HANDOFF"
                 assert not projection["topology"]["nodes"]  # Forced empty selection.
-                return [("query_topology", {"node": left})]
+                return [("query_topology", {"purpose": "Check links.", "node": left})]
             if n == 2:
                 delivered = [json.loads(row["content"]) for row in bodies[-1]["messages"]
                              if row["role"] == "tool"]

@@ -76,7 +76,7 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
             if n == 3:
                 assert feedback[0]["result"]["status"] == "UPDATED"
                 assert feedback[0]["result"]["nodes_changed"] == 1
-                return [("query_topology", {"node": interface()["id"]})]
+                return [("query_topology", {"purpose": "Check links.", "node": interface()["id"]})]
             if n == 4:
                 pins["node"] = interface()["id"]
                 assert pins["node"] in ctx["projection"]["material_refs"]

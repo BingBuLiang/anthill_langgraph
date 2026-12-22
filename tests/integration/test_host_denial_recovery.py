@@ -18,7 +18,7 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 MISS = PAIR[0]
 CATALOG = "list_commands", {"device": "EXAMPLE"}
 BAD_FINISH = "finish_diagnosis", {}
-SEARCH = "search_observations", {"observations": ["O1"], "query": "command"}
+SEARCH = "search_observations", {"purpose": "Locate matches.", "observations": ["O1"], "query": "command"}
 
 
 @pytest.mark.parametrize("name", [

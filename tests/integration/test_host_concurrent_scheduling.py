@@ -117,7 +117,7 @@ async def test_actual_overlap_and_refill(store, monkeypatch, transport, limit):
         if ctx["capability"] == HVA:
             [rid] = ctx["inbound"]
             if rid == "Q2" and counts[actor] == 1:
-                return [("query_topology", {})]
+                return [("query_topology", {"purpose": "Check links."})]
             return [inconclusive(rid, "No evidence."), WAIT]
         if counts[actor] == 1:
             return [hypotheses(4)]
@@ -308,7 +308,7 @@ async def test_exit_with_live_slots(store, monkeypatch, transport, mode):
 
     def respond(ctx):
         if ctx["capability"] == SCOPING:
-            return [("query_topology", {}), WAIT]
+            return [("query_topology", {"purpose": "Check links."}), WAIT]
         return [ABSTAIN] if len(attempts) == 1 else [FINISH]
 
     try:

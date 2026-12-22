@@ -188,7 +188,7 @@ async def test_restart_with_blocked_prefix_keeps_one_correction(tmp_path, monkey
 
 async def test_search_target_omits_query_and_new_evidence_is_readable(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "evidence.db")
-    search = ("search_observations", {"observations": ["O37"], "query": "private needle"})
+    search = ("search_observations", {"purpose": "Locate matches.", "observations": ["O37"], "query": "private needle"})
     inspect = ("inspect_evidence", {"ref": "E1"})
     record = ("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})
     steps = iter([[read("ip addr")], *([[search, inspect]] * 6),

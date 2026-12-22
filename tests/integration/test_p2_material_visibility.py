@@ -85,7 +85,7 @@ async def test_archive_locator_differs_from_authorized_restored_material(
                 assert result["status"] == "OK" and result["text"] == MARKER + "\n"
                 assert result["material_ref"] == refs[0]
                 assert json.dumps(calls[-1]).count(MARKER) == 2
-                return [("query_topology", {})]
+                return [("query_topology", {"purpose": "Check links."})]
             else:
                 assert feedback["outcome"] == "REJECTED"
                 assert feedback["reason_code"] == "ARCHIVE_TEXT_DISABLED"
@@ -157,7 +157,7 @@ async def test_case_preserves_native_history_and_scoped_delivery(tmp_path, monke
             if n == 1:
                 request = ctx["events"][0]["message"]
                 assert request["references"] == [pins[1]]
-                return [("recall_context", {"ref": pins[1]})]
+                return [("recall_context", {"purpose": "Recheck prior findings.", "ref": pins[1]})]
             assert feedback[0]["result"]["cognition_graph"]["nodes"][0]["statement"] == "Report available."
             assert pins[0] not in ctx["projection"]["material_refs"]
             return [("inform", {"receiver": GDA, "note": "Only a claim was delivered."}), WAIT]

@@ -242,11 +242,11 @@ async def test_default_selection_and_recall_without_index(tmp_path, monkeypatch)
     ]
     with host.store.transaction() as tx:
         recall = host.hooks["tools"]["recall_context"][1]
-        known = recall(tx, CASE, host.actor, {"ref": "T1"})
+        known = recall(tx, CASE, host.actor, {"ref": "T1", "purpose": "Check history."})
         assert known["target"]["ref"] == "turn0" and not known["new_knowledge"]
         host.inputs = replace(host.inputs, authorized=host.inputs.authorized - {"turn0"})
         with pytest.raises(PermissionDenied, match="RECALL_UNAVAILABLE"):
-            recall(tx, CASE, host.actor, {"ref": "T1"})
+            recall(tx, CASE, host.actor, {"ref": "T1", "purpose": "Check history."})
         with pytest.raises(PermissionDenied):
             host.validate(tx, context)
 
@@ -374,7 +374,7 @@ def test_old_assignment_before_current_and_no_promotion(tmp_path):
         assert restored["projection"]["prior_investigation"] == prior
         assert restored["projection"]["current_investigation"][0]["turn"] == "T5"
         recall = host.hooks["tools"]["recall_context"][1]
-        assert recall(tx, CASE, host.actor, {"ref": "T2"})["target"]["ref"] == "turn1"
+        assert recall(tx, CASE, host.actor, {"ref": "T2", "purpose": "Check history."})["target"]["ref"] == "turn1"
 
 
 async def test_window_advances_without_backfill_and_forced_turn_wins(tmp_path):

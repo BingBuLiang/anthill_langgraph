@@ -228,7 +228,7 @@ async def test_invalidated_source_filters_whole_group_and_exact_delivery(tmp_pat
                 anchors, "observation_fresh",
                 lambda row, now: row.observation_id != observed[0] and fresh(row, now),
             )
-            return [("query_topology", {"node": "N"})]
+            return [("query_topology", {"purpose": "Check links.", "node": "N"})]
         if n == 4:
             [row] = feedback[0]["result"]["nodes"]
             assert list(row["properties"]) == ["retained"]

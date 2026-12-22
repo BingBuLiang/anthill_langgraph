@@ -295,6 +295,8 @@ async def test_rejected_action_round_trip_for_every_foldable_tool(tmp_path, name
         args["observation"] = "O1"
     if name == "search_observations":
         args["observations"] = ["O1"]
+    if name in {"query_topology", "search_observations", "search_evidence", "recall_context"}:
+        args["purpose"] = "Check the missing route."
     failed = await call(name, **args)
     assert failed["outcome"] == "REJECTED"
     original = results(context())[0]

@@ -45,6 +45,9 @@ class SearchObservations(StrictModel):
     query: str = Field(
         min_length=1, max_length=256, description="Literal by default, ≤256 UTF-8 bytes."
     )
+    purpose: ProposalText = Field(
+        max_length=1600, description="What should this search of captured output clarify and why?",
+    )
     regex: bool = Field(default=False, description="Use RE2 syntax.")
     ignore_case: bool = Field(default=False, description="Ignore case.")
     page: int = Field(
@@ -177,6 +180,9 @@ class SearchEvidence(StrictModel):
     Use next_after as after with identical filters. Omit after when changing filters.
     Use inspect_evidence for text. An empty page cannot prove absence."""
 
+    purpose: ProposalText = Field(
+        max_length=1600, description="What question should the saved evidence help answer and why?",
+    )
     observation_id: ObservationId | None = Field(None, description="Exact source observation ID.")
     device: str | None = Field(None, description="Exact device name.")
     command: str | None = Field(None, description="Exact source command.")

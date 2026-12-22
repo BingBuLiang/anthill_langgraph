@@ -5,7 +5,10 @@ import json
 import pytest
 from pydantic import ValidationError
 
+from anthill.context.tools import RecallContext
+from anthill.topology.pool import Query
 from anthill.evidence.tools import (
+    SearchEvidence,
     ReadObservation,
     SearchObservations,
 )
@@ -19,24 +22,31 @@ OBS = "O1"
     {}, {"purpose": ""}, {"purpose": " \t\n"}, {"purpose": None}, {"purpose": 1},
     {"purpose": "x" * 1601},
 ])
-def test_read_requires_nonblank_purpose(args):
+@pytest.mark.parametrize("model, selectors", [
+    (ReadObservation, {"observation": OBS}),
+    (SearchObservations, {"observations": [OBS], "query": "route"}),
+    (SearchEvidence, {}),
+    (Query, {}),
+    (RecallContext, {"ref": "history"}),
+])
+def test_read_requires_nonblank_purpose(model, selectors, args):
     with pytest.raises(ValidationError) as error:
-        ReadObservation(observation=OBS, **args)
+        model(**selectors, **args)
     assert error.value.errors()[0]["loc"] == ("purpose",)
 
 
 def test_public_selectors_preserve_internal_search_and_implicit_read():
     search = SearchObservations.model_json_schema()
     read = ReadObservation.model_json_schema()
-    assert set(search["properties"]) == {"observations", "query", "regex", "ignore_case", "page"}
-    assert search["required"] == ["observations", "query"]
+    assert set(search["properties"]) == {"observations", "query", "regex", "ignore_case", "page", "purpose"}
+    assert search["required"] == ["observations", "query", "purpose"]
     assert set(read["properties"]) == {"observation", "purpose", "lines", "byte_range"}
     assert read["required"] == ["observation", "purpose"]
     assert search["additionalProperties"] is read["additionalProperties"] is False
 
     ids = (OBS, "O2", "O3", "O4")
     query = "网" * 85 + " "
-    request = SearchObservations(observations=ids, query=query)
+    request = SearchObservations(purpose="Find matches.", observations=ids, query=query)
     assert request.page == 1
     assert request.observations == ids and request.query == query
     assert request.regex is False and request.ignore_case is False
@@ -51,7 +61,7 @@ def test_public_selectors_preserve_internal_search_and_implicit_read():
 ])
 def test_search_contract_rejects_unsupported_or_out_of_bound_fields(changes):
     with pytest.raises(ValidationError):
-        SearchObservations.model_validate({"observations": [OBS], "query": "q", **changes})
+        SearchObservations.model_validate({"observations": [OBS], "query": "q", "purpose": "Find matches.", **changes})
 
 
 @pytest.mark.parametrize("field,bounds", [
@@ -78,7 +88,7 @@ def test_literal_location_and_inclusive_line_windows_use_original_bytes(tmp_path
     store = RawOutputStore(tmp_path / "archive", "case:observations")
     data = "header\r\n端口 .*\r\nup\nlast".encode()
     digest = store.put(data)
-    search = SearchObservations(observations=(OBS,), query=".*")
+    search = SearchObservations(purpose="Find matches.", observations=(OBS,), query=".*")
     page = store.search(digest, len(data), search.query.encode(), 0, len(data))
     assert page.match_lines == (2,)
     [line] = page.match_lines

@@ -82,7 +82,7 @@ async def test_pressure_and_repeats_share_checkpoint(tmp_path, monkeypatch):
             return count(messages, tools)
         return 1750 if index else 1900
 
-    initial = [read("ip addr"), ("query_topology", {}), ("query_topology", {})]
+    initial = [read("ip addr"), ("query_topology", {"purpose": "Check links."}), ("query_topology", {"purpose": "Check links."})]
     store, wires, log = await run_reads(
         tmp_path, monkeypatch, "joint.db", counter=pressure,
         script=[initial, *([[A, B]] * 8)],
@@ -133,7 +133,7 @@ async def test_protect_distinct_interactions(tmp_path, monkeypatch, variant):
         script[1] = [B, A]
         script.pop()
     elif variant == "mixed":
-        script = [[A, B, ("query_topology", {})] for _ in range(4)]
+        script = [[A, B, ("query_topology", {"purpose": "Check links."})] for _ in range(4)]
     else:
         script.insert(2, [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})])
     _, _, log = await run_reads(
@@ -203,7 +203,7 @@ async def test_restart_recalls_original_turn_without_synthetic_calls(tmp_path, m
             assert all("restore" in action["result"] for action in row["actions"])
             target.append(row["turn"])
             assert "repeated_content_sources" not in json.dumps(ctx)
-            return [("recall_context", {"ref": row["turn"]})]
+            return [("recall_context", {"purpose": "Recheck prior findings.", "ref": row["turn"]})]
         if n == 6:
             recalled = ctx["projection"]["feedback"][0]["result"]
             rows = recalled["actions"]
@@ -259,7 +259,7 @@ async def test_v2_resumes_without_repeat_upgrade(tmp_path, monkeypatch):
 
     store, _, log = await run_reads(
         tmp_path, monkeypatch, "upgrade.db", counter=pressure,
-        script=[[("query_topology", {})], [read("ip addr")], *([[A, B]] * 8)],
+        script=[[("query_topology", {"purpose": "Check links."})], [read("ip addr")], *([[A, B]] * 8)],
         texts=[None, *(["Read the same lines. " * 10] * 8)],
     )
     cps = events(log, "context_checkpoint")

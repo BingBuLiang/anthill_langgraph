@@ -575,7 +575,7 @@ async def test_short_versions_on_wire_and_exact_pins_in_storage(tmp_path, monkey
             assert {"C1@2", "H1@1", "E1"} <= set(view["material_refs"])
             return [
                 ("record_claims", {"claims": [{"revise": "C1@1", "statement": "Stale"}]}),
-                ("recall_context", {"ref": "C1@1"}),
+                ("recall_context", {"purpose": "Recheck prior findings.", "ref": "C1@1"}),
             ]
         assert n == 4
         assert feedback[0]["reason_code"] == "CLAIM_STALE"

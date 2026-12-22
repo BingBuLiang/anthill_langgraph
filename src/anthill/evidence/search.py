@@ -177,7 +177,9 @@ def prepare_search(
                 previous = type(proposal).model_validate_json(submitted)
             except ValidationError:
                 continue
-            if previous == proposal and search_locator_current(tx, case_id, result):
+            if previous.model_dump(exclude={"purpose"}) != proposal.model_dump(exclude={"purpose"}):
+                continue
+            if search_locator_current(tx, case_id, result):
                 cached = result
                 break
     quotas = {BudgetResource.EVIDENCE_ACCESS: 1}

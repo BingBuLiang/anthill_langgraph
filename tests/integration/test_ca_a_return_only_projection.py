@@ -61,7 +61,7 @@ async def test_scoping_restore_remains_private_after_followup_and_handoff(tmp_pa
                 [action] = projection["feedback"]
                 refs["span"] = action["result"]["evidence_refs"][0]
                 assert projection["evidence_bodies"][0]["text"] == RAW.decode()
-                return [("query_topology", {})]
+                return [("query_topology", {"purpose": "Check links."})]
             if "handoff" in context:
                 return [("handoff", {"receiver": GDA, "references": []})]
             assert n == 3

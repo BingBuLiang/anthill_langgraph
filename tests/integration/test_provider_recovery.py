@@ -371,7 +371,7 @@ async def test_q37_concurrent_ledger_refresh(store, monkeypatch):
                 return [record_nodes(["task:question"], dict(id=device, type="device"),
                                      basis="unresolved", note="Check NAT.")]
             if calls[role] == 2:
-                return [("query_topology", {})]
+                return [("query_topology", {"purpose": "Check links."})]
             return [("handoff", {"receiver": GDA, "references": [device]})]
         if role == HVA:
             assert ctx["inbound"] == ["Q1"]
@@ -448,7 +448,7 @@ async def test_wire_ledger_race_is_bounded_per_turn(store, monkeypatch, role, ch
         current = ctx["capability"]
         calls[current] += 1
         if current == SCOPING:
-            return {1: [topology()], 2: [("query_topology", {})], 3: [handoff("B")]}[calls[current]]
+            return {1: [topology()], 2: [("query_topology", {"purpose": "Check links."})], 3: [handoff("B")]}[calls[current]]
         if current == role:
             assert ctx["projection"]["diagnostic_ledger"]["B"]["status"] == "INVESTIGATING"
             if role == GDA:

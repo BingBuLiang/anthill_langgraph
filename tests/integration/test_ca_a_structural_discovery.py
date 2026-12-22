@@ -60,7 +60,7 @@ async def run_captures(store, monkeypatch, respond, captures, *, readable=None, 
 
 
 def query(**args):
-    return "query_topology", args
+    return "query_topology", {"purpose": "Check links.", **args}
 
 
 def read(command, device=DEVICE):

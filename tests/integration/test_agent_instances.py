@@ -181,7 +181,7 @@ async def test_failure_boundary_and_unbound_inform(tmp_path, monkeypatch, failur
                 attempts.append(ctx)
                 return [("read_observation", {"purpose": "Verify output.", "observation": "O1"})]
             assert failure in {"tool", "sync_timeout"}
-            return [("query_topology", {})]
+            return [("query_topology", {"purpose": "Check links."})]
         assert ctx["capability"] == GDA
         calls.append(ctx)
         if len(calls) == 1:

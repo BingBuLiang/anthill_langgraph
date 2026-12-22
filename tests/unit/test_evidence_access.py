@@ -388,8 +388,9 @@ async def test_search_returns_exact_distinct_lines_and_meters_only_new_bytes(tmp
     assert "private" not in str(result) and "read_observation" in result["meaning"]
     with store.transaction(write=False) as tx:
         assert not material_delivered(tx, CASE, actor) and not tx.spans(CASE)
-    again = await call("search_observations", query="HRP", presented=view)
+    again = await call("search_observations", query="HRP", purpose="Recheck HRP.", presented=view)
     assert again["outcome"] == "EXECUTED"
+    assert again["result"]["status"] == "REUSED_QUERY"
     searches = [loads(m["content"])["result"] for m in context()["projection"]["native_history"]
                 if m["role"] == "tool"]
     original, repeated = searches

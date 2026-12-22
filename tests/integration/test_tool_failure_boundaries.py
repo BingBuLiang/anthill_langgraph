@@ -110,7 +110,7 @@ async def test_internal_value_error_is_not_invalid_input(tmp_path, monkeypatch, 
     await diagnose(
         SQLiteDomainStore(tmp_path / "internal.db"),
         monkeypatch,
-        lambda ctx: [("query_topology", {})] if len(wires) == 1 else [WAIT],
+        lambda ctx: [("query_topology", {"purpose": "Check links."})] if len(wires) == 1 else [WAIT],
         submitted=wires,
     )
     [row] = [json.loads(m["content"]) for m in wires[1]["messages"] if m["role"] == "tool"]

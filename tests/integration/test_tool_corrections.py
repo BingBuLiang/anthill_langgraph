@@ -106,7 +106,7 @@ async def test_public_validation_paths_and_mode_requirements(tmp_path, monkeypat
                 *(("revise_hypothesis", {"ref": "hyp:x@1", **edit}) for edit in (
                     {"mechanism": ""}, {"mechanism": None}, {"fault_targets": ["A", True]},
                 )),
-                ("query_topology", {"limit": True}),
+                ("query_topology", {"purpose": "Check links.", "limit": True}),
                 ("inspect_evidence", {"ref": "O1"}),
                 ("save_diagnosis", {"kind": "BAD"}),
                 ("unknown_tool", {}),

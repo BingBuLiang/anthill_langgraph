@@ -36,7 +36,7 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
             with store.transaction(write=False) as tx:
                 [row] = tx.observations(CASE)
                 saved.append(row)
-            return [("search_observations", {"observations": [row.observation_id], "query": query})]
+            return [("search_observations", {"purpose": "Locate matches.", "observations": [row.observation_id], "query": query})]
         if len(turns) == 3:
             [feedback] = ctx["projection"]["feedback"]
             outcome = feedback["result"]
@@ -59,7 +59,7 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
                     "Search complete. No matching text was found in the entire archived output. "
                     "This does not establish the absence of the underlying network event."
                 )
-            return [("search_observations", {
+            return [("search_observations", {"purpose": "Locate matches.",
                 "observations": [saved[0].observation_id], "query": query,
                 "page": 0,
             })]
@@ -159,7 +159,7 @@ async def test_search_wire_reuses_cli_prefix_and_records_tail(tmp_path, monkeypa
         result = action["result"]
         if n == 2:
             assert result["text"] == prefix
-            return [("search_observations", {"observations": ["O1"], "query": "HRP"})]
+            return [("search_observations", {"purpose": "Locate matches.", "observations": ["O1"], "query": "HRP"})]
         if n == 3:
             first, last = result["matches"]
             assert first["line"] == 1 and "text" not in first

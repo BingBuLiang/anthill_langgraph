@@ -131,6 +131,9 @@ class Query(StrictModel):
     Check truncated. Extra endpoints may have only ID and type.
     No match does not establish absence."""
 
+    purpose: Text = Field(
+        max_length=1600, description="What should these topology relationships clarify and why?",
+    )
     node: Text | None = Field(None, description="Exact node ID or relation endpoint.")
     address: Text | None = Field(None, description="IP address to match against properties.")
     relation: Text | None = Field(None, description="Exact relation name.")
