@@ -1,0 +1,36 @@
+{
+  "assets": {
+    "anthill_papers.sqlite3": "25f9bea26eec3e2a2e97c99cc4f83516345d89fd11a1e9841e84d3bd249f2081",
+    "cards.sqlite3": "5dc9519e095974341c35f644cbaaa92b06ed02235ab862a7512562fdd947d4a4",
+    "coverage.json": "cbab25cebae0b9c1046b99ba4700775973f303d96bf709e8bb80450b94b229ac",
+    "notes.json": "eb5a2ab2d76ffb02f5f948208b94222ddcd793e147811899b6fcb802ea5d6f90"
+  },
+  "card_build_sqlite": "3.21.0",
+  "counts": {
+    "anchors": 1345,
+    "cards": 348,
+    "coverage": {
+      "candidate": 291,
+      "evaluation_only": 17,
+      "insufficient_source": 1,
+      "no_method_found": 5
+    },
+    "documents": 314,
+    "pages": 5059,
+    "passages": 58120
+  },
+  "delivery_assets": {
+    "fulltext_review_notes.json": "8579dd102ff493bb26e41041f5c0cf65558fbf3c1f8d9eebc1dc1effe11c9b42"
+  },
+  "historical_search_sqlite": "3.53.1",
+  "release": "snapshot_06",
+  "schema": "paper-kb/v1",
+  "shards_sha256": {
+    "1.jsonl": "1f961b03cc2a174867388a2480f26b8725792ccffa66974aa54649b546319d1c",
+    "2.jsonl": "2f4daa9c9dae659bd0beac84434449ee29e92c6f7ed0e492061cc4355ee2cfeb",
+    "3.jsonl": "9780ae5ece6c42847e79987ef3207376d3abd086b730c599db678f297c6b20be",
+    "4.jsonl": "5f91d937d50100d5bf1589e476d143f9d54c0757a266ad117da6210e7b000493",
+    "5.jsonl": "b74fcb86df226638115269e7ace581c2d595bb02316c1b0afe1ca933a491f891",
+    "6.jsonl": "a3a4d1286002fb79aff15620638ed9140923b2a0aa3434450ad8fc65ef8c442d"
+  }
+}
