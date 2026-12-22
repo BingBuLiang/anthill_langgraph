@@ -385,7 +385,7 @@ async def test_message_focus_survives_followup_with_scoped_receipts(tmp_path, mo
         [locator] = view["evidence_index"]
         assert locator["version_ref"] == "E1" and locator["observation_id"] == "O1"
         assert "E1" not in view["material_refs"]
-        assert locator["consumption"] == "INDEX_ONLY" and locator["referenceable"]
+        assert locator["consumption"] == "INDEX_ONLY" and not locator["referenceable"]
         if role == GDA:
             [summary] = view["observation_summary"]
             assert "visible_ranges" not in summary
@@ -453,7 +453,7 @@ async def test_shared_graph_beyond_assignment_without_raw_delivery(tmp_path, mon
             assert any(r["ref"] == "rel:1" and r["source"]["ref"] == "E1" for r in graph["relations"])
             assert "rel:1" in view["material_refs"]
             entry = next(e for e in view["evidence_index"] if e["version_ref"] == "E1")
-            assert entry["referenceable"] is True
+            assert entry["referenceable"] is (n > 4)
             assert entry["consumption"] == ("RESIDENT" if n > 4 else "INDEX_ONLY")
             if n == 4:
                 return [

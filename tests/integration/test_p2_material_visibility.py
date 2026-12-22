@@ -361,7 +361,7 @@ async def test_shared_basis_remains_valid_after_first_personal_inspection(tmp_pa
         if n == 1:
             [index] = ctx["projection"]["evidence_index"]
             assert index["version_ref"] == source["material_ref"]
-            assert index["consumption"] == "INDEX_ONLY" and index["referenceable"]
+            assert index["consumption"] == "INDEX_ONLY" and not index["referenceable"]
             assert MARKER not in json.dumps(calls[-1])
             assert ctx["owner"] == ctx["instance_handle"]
             return [draft()]

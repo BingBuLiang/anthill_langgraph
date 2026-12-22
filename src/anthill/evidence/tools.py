@@ -216,7 +216,7 @@ def search_evidence(tx, case_id, actor, args: SearchEvidence, *, material):
 class InspectEvidenceAction(StrictModel):
     """Restore original text for an authorized Evidence ID even if already referenceable.
     If visible, the result may point to the observation instead. Check citation status.
-    A referenceable ID can be shared without its text.
+    INDEX_ONLY IDs can be shared. Inspect them before citing them as evidence.
     HISTORICAL_ONLY cannot be cited as current."""
 
     ref: Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")] = Field(description="Evidence ID, e.g. E7.")

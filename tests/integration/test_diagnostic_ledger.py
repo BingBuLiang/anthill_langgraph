@@ -458,3 +458,52 @@ async def test_handoff_enqueue_failure_rolls_back_task_and_ledger(tmp_path, monk
                        root=SCOPING, question="A cannot reach B via C.")
     assert rows(store) == expected
     assert len(actions(store, "handoff")) == 1
+
+
+async def test_ledger_reports_all_undelivered_refs_atomically(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "batch.db")
+    turns = Counter()
+    refs = ["E1", "E2", "E5"]
+    batch = update(item("C", note="valid"), item("A", "VLAN", refs=refs[:2]),
+                   item("B", refs=refs[2:]))
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        if role == SCOPING:
+            return {
+                1: [read(COMMAND, "A")],
+                2: [("record_evidence", {"observation_id": "O1", "line_ranges": [[i, i]]})
+                    for i in range(1, 6)],
+                3: [record_nodes(refs, *(dict(id=d, type="device") for d in "ABC"))],
+                4: [query()],
+                5: [handoff("A", "B", "C")],
+            }[n]
+        view = ctx["projection"]
+        available = {r["version_ref"] for r in view["evidence_index"] if r["referenceable"]}
+        if n == 1:
+            assert not available
+            return [batch]
+        if n == 2:
+            [error] = view["feedback"]
+            assert error["reason_code"] == "REFERENCE_NOT_CURRENT_OR_DELIVERED"
+            assert [(d["field_path"], d["device"], d["feature"], d["reference"])
+                    for d in error["detail"]] == [
+                ("items[1].refs[0]", "A", "VLAN", "E1"),
+                ("items[1].refs[1]", "A", "VLAN", "E2"),
+                ("items[2].refs[0]", "B", None, "E5"),
+            ]
+            assert all(d["code"] == "EVIDENCE_NOT_DELIVERED" and "inspect_evidence" in d["message"]
+                       for d in error["detail"])
+            assert rows(store) == [item(d, note="", refs=[]) for d in "ABC"]
+            return [("inspect_evidence", {"ref": ref}) for ref in refs]
+        if n == 3:
+            assert available == set(refs)
+            return [batch]
+        return [WAIT]
+
+    await run_captures(store, monkeypatch, respond, {"A": {COMMAND: "a\nb\nc\nd\ne\n"},
+                                                     "B": CAPTURES["B"], "C": CAPTURES["C"]},
+                       root=SCOPING, question="A cannot reach B via C.")
+    assert [e["outcome"] for e in actions(store)] == ["REJECTED", "EXECUTED"]

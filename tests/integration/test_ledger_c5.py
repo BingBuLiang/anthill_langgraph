@@ -344,7 +344,7 @@ async def test_q37_original_actions_cannot_close_detected_features(tmp_path, mon
                         cited.update(hypothesis.get("sources", ()))
             needed = cited & {row["material_ref"] for row in view["evidence_bodies"]}
             index = ctx["projection"]["evidence_index"]
-            assert needed <= {r["version_ref"] for r in index if r["referenceable"] and r["consumption"] == "INDEX_ONLY"}
+            assert needed <= {r["version_ref"] for r in index if not r["referenceable"] and r["consumption"] == "INDEX_ONLY"}
             return [("inspect_evidence", {"ref": ref}) for ref in sorted(needed)]
 
         actor = ctx["instance_handle"]

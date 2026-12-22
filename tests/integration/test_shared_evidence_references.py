@@ -52,7 +52,7 @@ async def test_scoping_cites_evicted_q37_ranges_without_reloading(tmp_path, monk
             expected = {"E5"} if n == 6 else {"E6", "E7", "E8", "E9"}
             index = {row["version_ref"]: row for row in view["evidence_index"]}
             assert not expected.intersection(view["material_refs"])
-            assert all(index[k]["consumption"] == "INDEX_ONLY" and index[k]["referenceable"] for k in expected)
+            assert all(index[k]["consumption"] == "INDEX_ONLY" and not index[k]["referenceable"] for k in expected)
             wire = json.dumps(wires[-1]["messages"])
             assert "a" * 30 not in wire
             if n == 8:
@@ -121,7 +121,7 @@ async def test_shared_claim_report_and_reverse_reference_across_restart(tmp_path
                 return [("request", {"receiver": HVA, "hypothesis": "H1"}), WAIT]
             if n == 5:
                 assert ctx["events"][0]["message"]["primitive"] == "REPORT"
-                assert index["E2"]["consumption"] == "INDEX_ONLY" and index["E2"]["referenceable"]
+                assert index["E2"]["consumption"] == "INDEX_ONLY" and not index["E2"]["referenceable"]
                 assert "route-marker" not in wire and "E2" not in view["material_refs"]
                 return [("revise_hypothesis", {"ref": "H2@1", "mechanism": "Recheck.", "sources": ["E2"]})]
             if n == 6:
@@ -135,7 +135,7 @@ async def test_shared_claim_report_and_reverse_reference_across_restart(tmp_path
         assert role == HVA
         if n <= 5:
             assert "owner-marker" not in wire and "E1" not in view["material_refs"]
-            assert index["E1"]["consumption"] == "INDEX_ONLY" and index["E1"]["referenceable"]
+            assert index["E1"]["consumption"] == "INDEX_ONLY" and not index["E1"]["referenceable"]
         if n == 1:
             return [shared, read("ip route")]
         if n == 2:

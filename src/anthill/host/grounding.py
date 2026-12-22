@@ -58,7 +58,7 @@ def require_content(received, refs, field=None, *, result_ref=None):
         if field is None:
             field = refs[missing[0]]
         guidance = (
-            "These IDs are referenceable. Obtain missing full spans via inspect_evidence "
+            "Obtain missing full spans via inspect_evidence "
             "or read_observation in a model input. Do not re-register or reread complete spans. "
         )
         if result_ref:
@@ -66,5 +66,5 @@ def require_content(received, refs, field=None, *, result_ref=None):
         raise ReferenceIssue(
             "EVIDENCE", "CONTENT_REQUIRED", field, missing[0],
             guidance=guidance + "Missing: " + ", ".join(missing),
-            details={"referenceable": True},
+            details={"referenceable": received(missing[0])},
         )

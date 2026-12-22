@@ -157,7 +157,7 @@ def _model_projection(original, capability):
         index = []
         hidden_versions = {}
         for row, state in zip(original["evidence_index"], states, strict=True):
-            referenceable = row["referenceable"]
+            referenceable = row["referenceable"] and state != "INDEX_ONLY"
             if state == "INDEX_ONLY":
                 if "version" in row:
                     hidden_versions[row["version_ref"]] = row["version"]
@@ -466,12 +466,13 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             slices = raw_spans(tx, case_id, projected_results(view, searches), pins)
             # An authorized locator can be fully present in this request's windows.
             # Only verified spans join the manifest used for delivery confirmation.
-            indexed = set()
+            indexed = {row["version_ref"] for row in view["evidence_index"]}
+            resident = set(covered_spans(tx, case_id, slices, pins | indexed))
             for row in view["evidence_index"]:
                 pin = row["version_ref"]
-                row["referenceable"] = material(tx, case_id, pin) == pin
-                indexed.add(pin)
-            resident = set(covered_spans(tx, case_id, slices, pins | indexed))
+                row["referenceable"] = (
+                    (pin in delivered or pin in resident) and material(tx, case_id, pin) == pin
+                )
             view["material_refs"] = sorted(pins | resident)
             view["source_revision"]["presentation"]["evidence_states"] = [
                 "RESIDENT" if pin in resident else

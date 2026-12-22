@@ -8,7 +8,7 @@ from pydantic import Field
 from anthill.case.provenance import response_sources
 from anthill.case.records import current_epochs
 from anthill.contracts.base import StrictModel
-from anthill.contracts.errors import DomainError, PermissionDenied
+from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.host.history import material_delivered
 from anthill.host.policy import owns_diagnostic_task
@@ -146,49 +146,61 @@ def _reference_checker(tx, case_id, actor, pool, material):
 
     @cache
     def check(ref):
-        if ref not in delivered:
-            return None
         if ref.startswith("E"):
-            return "evidence" if material(tx, case_id, ref) == ref else None
+            if material(tx, case_id, ref) != ref:
+                return "EVIDENCE_UNAVAILABLE", "Use an accessible, current Evidence ID."
+            if ref not in delivered:
+                return "EVIDENCE_NOT_DELIVERED", f"Use inspect_evidence(ref='{ref}') first."
+            return "evidence", ""
+        if ref not in delivered:
+            return "REFERENCE_NOT_DELIVERED", "Use a delivered Claim or Hypothesis version_ref."
         key = canonical_ref(ref)
         if hyp := graph.hypothesis(key):
-            return "hypothesis" if ref == f"{key}@{hyp.version}" else None
+            if ref == f"{key}@{hyp.version}":
+                return "hypothesis", ""
+            return "HYPOTHESIS_STALE", "Use the current Hypothesis version_ref."
         if key in graph.claims:
             try:
                 bind(ref, "refs")
+            except ReferenceIssue as error:
+                return error.code, error.guidance
             except DomainError:
-                return None
-            return "claim"
-        return None
+                return "CLAIM_UNGROUNDED", "Use a current Claim with valid sources."
+            return "claim", ""
+        return "REFERENCE_WRONG_TYPE", "Use Evidence, a grounded Claim or a Hypothesis."
 
     return check
 
 
 def ledger_issue(tx, case_id, actor, entries, pool, material):
-    """Return the first invalid entry and its exact correction, sharing one source cache."""
+    return next(_ledger_issues(tx, case_id, actor, entries, pool, material), None)
+
+
+def _ledger_issues(tx, case_id, actor, entries, pool, material):
     check = None
     for i, item in enumerate(entries):
         if item.status in _JUDGMENTS and not item.note.strip():
-            return item, ReferenceIssue(
+            yield item, ReferenceIssue(
                 "LEDGER", "NOTE_REQUIRED", f"items[{i}].note", "",
                 guidance=f"Provide a nonblank note explaining the {item.status} judgment.",
             )
-        factual = False
+        factual = invalid = False
         for j, ref in enumerate(item.refs):
             if check is None:
                 check = _reference_checker(tx, case_id, actor, pool, material)
-            kind = check(ref)
-            if kind is None:
-                return item, ReferenceIssue(
+            kind, guidance = check(ref)
+            if guidance:
+                invalid = True
+                yield item, ReferenceIssue(
                     "REFERENCE", "NOT_CURRENT_OR_DELIVERED", f"items[{i}].refs[{j}]", ref,
-                    guidance="Replace invalid or inherited refs with delivered current Evidence, "
-                    "grounded Claim or Hypothesis version_refs. To reopen, send refs: [].",
+                    guidance=guidance + " To reopen, send refs: [].", details={"code": kind},
                 )
             if kind in {"evidence", "claim"}:
                 factual = True
-        if not factual and (item.status == "INVESTIGATED"
-                            or (item.status == "IRRELEVANT" and item.refs)):
-            return item, ReferenceIssue(
+        if not invalid and not factual and (
+            item.status == "INVESTIGATED" or (item.status == "IRRELEVANT" and item.refs)
+        ):
+            yield item, ReferenceIssue(
                 "LEDGER", "BASIS_REQUIRED", f"items[{i}].refs", "",
                 guidance="Cite current Evidence or a grounded Claim. A Hypothesis alone cannot "
                 "close an investigation." + (
@@ -198,6 +210,17 @@ def ledger_issue(tx, case_id, actor, entries, pool, material):
             )
 
 
+class LedgerRejected(ContractViolation):
+    def __init__(self, issues):
+        self.code = issues[0][1].code
+        self.detail = [{
+            "stage": "REFERENCE_VALIDATION", "field_path": error.field,
+            "device": item.device, "feature": item.feature, "reference": error.ref,
+            "code": error.details.get("code", error.code), "message": error.guidance,
+        } for item, error in issues]
+        super().__init__(self.code)
+
+
 def update_ledger(tx, case_id, actor, request, *, snapshot, material):
     if not owns_diagnostic_task(tx, case_id, actor):
         raise PermissionDenied("POLICY_DENIED")
@@ -205,38 +228,44 @@ def update_ledger(tx, case_id, actor, request, *, snapshot, material):
     case, pool, _ = snapshot(tx, case_id)
     allowed = {_device(node, case.task.readable_devices) for node in pool.nodes.values()}
     previous = {(row["device"], row["feature"]): row for row in tx.ledger_entries(case_id, task_id)}
-    entries = {}
+    entries = []
+    seen = set()
+    issues = []
     for i, item in enumerate(request.items):
         device = item.device.strip().upper()
         feature = item.feature.strip() if item.feature is not None else None
+        key = device, feature
+        old = previous.get(key, {}) if device in allowed else {}
+        inherited = {k: old[k] for k in ("note", "refs")
+                     if k in old and k not in item.model_fields_set}
+        if item.status in _JUDGMENTS and item.status != old.get("status"):
+            inherited.pop("note", None)
+        item = item.model_copy(update={"device": device, "feature": feature, **inherited})
+        entries.append(item)
         if device not in allowed:
-            raise ReferenceIssue("DEVICE", "OUTSIDE_SCOPE", f"items[{i}].device", device,
-                                 guidance="Choose a readable device ID in the current topology.")
+            issues.append((item, ReferenceIssue(
+                "DEVICE", "OUTSIDE_SCOPE", f"items[{i}].device", device,
+                guidance="Choose a readable device ID in the current topology.",
+            )))
         if feature == "":
-            raise ReferenceIssue("FEATURE", "EMPTY", f"items[{i}].feature", "",
-                                 guidance="Use a nonblank name or null for device progress.")
-        if (device, feature) in entries:
-            raise ReferenceIssue("LEDGER", "DUPLICATE", f"items[{i}].feature", "",
-                                 guidance="Submit each device and feature pair only once.")
-        old = previous.get((device, feature), {})
-        if (item.status in _JUDGMENTS
-                and item.status != old.get("status")
-                and ("note" not in item.model_fields_set or not item.note.strip())):
-            raise ReferenceIssue(
-                "LEDGER", "NOTE_REQUIRED", f"items[{i}].note", "",
-                guidance=f"Supply this assessment's note when entering {item.status}.",
-            )
-        entries[device, feature] = item.model_copy(update={
-            "device": device, "feature": feature,
-            **{k: old[k] for k in ("note", "refs") if k in old and k not in item.model_fields_set},
-        })
+            issues.append((item, ReferenceIssue(
+                "FEATURE", "EMPTY", f"items[{i}].feature", "",
+                guidance="Use a nonblank name or null for device progress.",
+            )))
+        if key in seen:
+            issues.append((item, ReferenceIssue(
+                "LEDGER", "DUPLICATE", f"items[{i}].feature", "",
+                guidance="Submit each device and feature pair only once.",
+            )))
+        seen.add(key)
 
-    if issue := ledger_issue(tx, case_id, actor, entries.values(), pool, material):
-        raise issue[1]
+    issues.extend(_ledger_issues(tx, case_id, actor, entries, pool, material))
+    if issues:
+        raise LedgerRejected(issues)
     before = tx.changes
-    missing = {device for device, _ in entries if (device, None) not in entries}
+    missing = {device for device, _ in seen if (device, None) not in seen}
     tx.ensure_ledger_devices(case_id, task_id, missing)
-    tx.upsert_ledger(case_id, task_id, entries.values())
-    ensure_visible_features(tx, case_id, task_id, {device for device, _ in entries}, pool)
+    tx.upsert_ledger(case_id, task_id, entries)
+    ensure_visible_features(tx, case_id, task_id, {device for device, _ in seen}, pool)
     changed = tx.changes - before
     return {"status": "UPDATED" if changed else "UNCHANGED", "entries_changed": changed}

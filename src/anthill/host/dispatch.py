@@ -9,6 +9,7 @@ from time import time
 
 from pydantic import ValidationError
 
+from anthill.case.ledger import LedgerRejected
 from anthill.case.records import CaseStatus, current_epochs
 from anthill.case.tools import (
     RESULT_WRITE_EVENTS,
@@ -442,7 +443,7 @@ def dispatch(
         )}
         if isinstance(error, EvidenceRangeError):
             feedback["detail"] = [error.detail]
-        elif isinstance(error, HandoffReferencesDenied):
+        elif isinstance(error, (HandoffReferencesDenied, LedgerRejected)):
             feedback["detail"] = error.detail
         elif isinstance(error, ReferenceIssue):
             detail = {"stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
