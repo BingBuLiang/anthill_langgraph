@@ -1,0 +1,405 @@
+"""Read-only Q37 replay. The SDK artifact is parsed JSON, not the original HTTP buffer."""
+
+import json
+import os
+import sqlite3
+from contextlib import closing
+from hashlib import sha256
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from anthill.agents.registry import AgentRoleRegistry
+from anthill.case.records import current_epochs
+from anthill.context.checkpoint import prepare
+from anthill.context.decision_history import Delivery, Receipt, reconstruct
+from anthill.context.decision_projection import DecisionInputs
+from anthill.context.projection import load_context, model_input, validate_projection
+from anthill.context.working_set_facts import read_attempts
+from anthill.evidence.raw_outputs import RawOutputStore
+from anthill.host.executor import runtime_hooks
+from anthill.host.history import covered_spans, projected_results, raw_spans, search_index
+from anthill.host.loop import _no_progress_rounds, _read_guard, _read_inputs
+from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction
+
+RUNS = {"20261222-030432-Q37": range(124, 131), "20261222-104715-Q37": range(130, 135)}
+ACTOR = "A2"
+
+
+def identity(row):
+    return row["actor"], row["turn"], row["attempt"], row["wire_sha256"]
+
+
+def calls(message):
+    return [
+        {**c, "function": {**c["function"], "arguments": json.loads(c["function"]["arguments"])}}
+        for c in message.get("tool_calls", [])
+    ]
+
+
+def proof_inputs(tx, case, artifacts):
+    """Match an actual feedback ACK to its exact native pair in the same successful input."""
+    turns = {t.turn: t for t in reconstruct(tx, case, ACTOR).turns}
+    attempts = {a.turn: a for a in read_attempts(tx, case, ACTOR, require_protection=True)}
+    sequences = {
+        (e["turn"], e["ordinal"]): seq for seq, e in tx.actor_events(case, ACTOR, kinds=("action",))
+    }
+    deliveries, revisions = [], {}
+    for e in tx.diagnosis_events(case):
+        if e["kind"] != "provider_response" or e["payload"]["actor"] != ACTOR:
+            continue
+        response = e["payload"]
+        key = identity(response)
+        request, body = artifacts[key]
+        messages = body["messages"]
+        ctx = json.loads(messages[-1]["content"])
+        current = turns[response["turn"]]
+        # Only compare sources for which revision and scope are recorded.
+        if current.actions and all(a["name"] == "read_observation" for a in current.actions):
+            sources = [a.get("result", {}).get("_source_digest") for a in current.actions]
+            if all(sources):
+                revisions[current.turn] = json.dumps(
+                    [ctx["readable_devices"], request["role"], sources, body["tools"]],
+                    sort_keys=True,
+                )
+        ack = response.get("acknowledged_feedback", [])
+        if not ack:
+            continue
+        origins = {origin for origin, _ in ack}
+        assert len(origins) == 1
+        (origin,) = origins
+        t = turns[origin]
+        native = request["presentation"]["native"]
+        positions = [i for i, m in enumerate(messages) if m["role"] == "assistant"]
+        assert len(native) == len(positions) and native.count(origin) == 1
+        index = positions[native.index(origin)]
+        reply = messages[index]
+        assert reply.get("content") == t.message.get("content")
+        assert calls(reply) == calls(t.message)
+        receipts = []
+        for _, i in ack:
+            call = t.message["tool_calls"][i]
+            action = t.actions[i]
+            wire = messages[index + i + 1]
+            assert wire["role"] == "tool" and wire["tool_call_id"] == call["id"]
+            tool = json.loads(wire["content"])
+            assert (tool["name"], tool["outcome"]) == (action["name"], action["outcome"])
+            assert tool.get("reason_code") == action.get("reason_code")
+            receipts.append(Receipt(i, call["id"], sequences[origin, i]))
+        material = None
+        if origin in revisions:
+            before, after = attempts[origin].actual, attempts[current.turn].actual
+            ranges = [
+                s
+                for s in after.spans
+                if any(
+                    a["result"]["observation_id"] == s.source.observation_id
+                    and s.start <= a["result"]["start_byte"] < a["result"]["end_byte"] <= s.end
+                    for a in t.actions
+                )
+            ]
+            if len(ranges) == len(t.actions) and not (after - before):
+                material = "unchanged"
+        deliveries.append(
+            Delivery(
+                (case, ACTOR), origin, str(key), tuple(receipts), reply.get("content"), material
+            )
+        )
+    return DecisionInputs(frozenset(turns), frozenset(), tuple(deliveries), revisions)
+
+
+def check_o19(tx, case, projection, raw):
+    pin = "window:O19:0:4437"
+    refs = projection["material_refs"]
+    parts = projected_results(
+        projection,
+        lambda: search_index(e for _, e in tx.actor_events(case, ACTOR, kinds=("action",))),
+    )
+    slices = raw_spans(tx, case, parts, refs)
+    assert slices[0]["O19", "stdout"] == [(0, 4437, raw)]
+    assert pin in covered_spans(tx, case, slices, refs)
+
+
+def replay(tx, case, artifacts, request, number, first_run, invocation):
+    inputs = proof_inputs(tx, case, artifacts)
+    roles = AgentRoleRegistry.from_package()
+    hooks = runtime_hooks(
+        roles=roles,
+        read_gateway=None,
+        store=True,
+        allow_model_raw_output=True,
+        epochs=current_epochs(tx, case),
+        decision_source=lambda *_: inputs,
+    )
+    project = hooks["project"]
+    ctx = load_context(tx, case, ACTOR, roles, hooks["authorize"], hooks["resolve"], project)
+    body = artifacts[identity(request)][1]
+    messages = body["messages"]
+    original = json.loads(messages[-1]["content"])
+    assert original["instance_handle"] == ACTOR
+    for name in ("remaining_budget", "stall_feedback"):
+        if name in original:
+            ctx[name] = original[name]
+    backend = OpenAIStructuredModel(
+        Mock(),
+        roles=roles,
+        api_key="offline_key",
+        base_url="https://api.deepseek.com",
+        model=request["model"],
+        deepseek_thinking=body["thinking"]["type"] == "enabled",
+    )
+    manifest = request["presentation"]
+    limit = manifest["input_limit"] + manifest["output_reserve"] + manifest["safety_reserve"]
+
+    def render(context):
+        return backend._render(
+            roles.get(ctx["capability"]),
+            messages[0]["content"],
+            model_input(context),
+            body["tools"],
+            limit,
+        )
+
+    result = prepare(tx, case, ACTOR, ctx, project, lambda c: render(c)[0])
+    cost, candidate, _, _, _, rev = render(result)
+    validate_projection(
+        tx,
+        case,
+        ACTOR,
+        ctx["owner"],
+        model_input(result),
+        hooks["resolve"],
+        hooks["authorize"],
+        project,
+    )
+    assert not cost.blocked and cost.hard == manifest["input_limit"]
+    decisions = rev.decisions
+    choice, coverage = decisions.selection, rev.coverage
+    turns = decisions.history.turns
+    assert len(turns) == len(manifest["native"]) == (number - (60 if first_run else 26))
+    assert [t.turn for t in turns] == manifest["native"]
+    assert coverage.covered | coverage.independent | coverage.omitted == {
+        group.occurrences[0] for group in choice.m
+    }
+    assert len(choice.m) == len(coverage.covered) + len(coverage.independent) + len(
+        coverage.omitted
+    )
+    native = [m for m in candidate["messages"] if m["role"] == "assistant"]
+    by_key = {t.turn: t for t in turns}
+    exits = sum(
+        m.get("content") != by_key[k].message.get("content")
+        for m, (k, _) in zip(native, rev["units"], strict=True)
+    )
+    stats = [
+        len(turns),
+        choice.units,
+        len(native),
+        len(choice.protected),
+        len(choice.m),
+        len(coverage.covered),
+        len(coverage.independent),
+        len(coverage.omitted),
+        exits,
+    ]
+    history = tx.history(case, ACTOR)
+    task = tx.instances(case)[ACTOR]["task_id"]
+    facts = _read_inputs(tx, case, ACTOR, history)
+    basis = invocation["basis"]
+    assert all(
+        basis.get(k) == rev.get(k) for k in ("case", "execution", "topology", "dependencies")
+    )
+    rounds = _no_progress_rounds(tx, case, ACTOR, task, history, basis, invocation["menu"], facts)
+    assert rounds == invocation["no_progress_rounds"]
+    assert rounds == _no_progress_rounds(
+        tx, case, ACTOR, task, history, rev, invocation["menu"], facts
+    )
+    guard = _read_guard(tx, case, ACTOR, task, basis, history=history, inputs=facts)
+    assert guard == _read_guard(tx, case, ACTOR, task, rev, history=history, inputs=facts)
+    assert ctx.get("investigation_feedback") == original.get("investigation_feedback")
+    expected = original.get("repetition_feedback")
+    if first_run and number == 130:
+        # A pre-purpose request fails today's ReadObservation schema. It loses
+        # only the optional echo of the selector, in either display mode.
+        expected = expected.copy()
+        assert expected.pop("arguments") == {"observation": "O19", "lines": [1, 63]}
+    assert ctx.get("repetition_feedback") == expected
+    positions = [manifest["native"].index(k) + 1 for k, _ in rev["units"]]
+    print(
+        number,
+        stats,
+        positions,
+        len(messages),
+        len(candidate["messages"]),
+        cost.size,
+        rounds,
+        flush=True,
+    )
+    assert len(native) == 6
+    if first_run:
+        assert choice.units == len(turns) - 1
+        assert positions == list(range(len(turns) - 5, len(turns) + 1))
+    else:
+        assert choice.units == min(number - 31, 100)
+        assert positions == (
+            [98, 100, 101, 102, 103, 104]
+            if number == 130
+            else [100, 101, 102, 103, len(turns) - 1, len(turns)]
+        )
+        repeated = turns[103:]
+        for t in repeated:
+            assert not t.boundary and t.task == turns[103].task
+            assert t.execution == turns[103].execution
+            assert t.message["content"] == turns[103].message["content"]
+            assert [c["function"] for c in calls(t.message)] == [
+                c["function"] for c in calls(turns[103].message)
+            ]
+            assert [c["function"]["arguments"]["observation"] for c in calls(t.message)] == [
+                "O25",
+                "O26",
+            ]
+            assert all(c["function"]["arguments"]["purpose"] for c in calls(t.message))
+            if t is turns[-1]:
+                assert not t.ready
+            else:
+                assert t.ready and t.deliveries[0].material == "unchanged"
+                assert inputs.revisions[t.turn] == inputs.revisions[turns[103].turn]
+            if number == 134 and t is turns[-1]:
+                assert all(a["reason_code"] == "REPEATED_READ_NO_NEW_MATERIAL" for a in t.actions)
+            else:
+                assert all(
+                    a["outcome"] == "EXECUTED" and a["result"]["_redelivered"] for a in t.actions
+                )
+                assert [{k: v for k, v in a.items() if k != "turn"} for a in t.actions] == [
+                    {k: v for k, v in a.items() if k != "turn"} for a in turns[103].actions
+                ]
+    assert not choice.m and not exits and choice.protected == (turns[-1].turn,)
+    assert rev["presentation"]["resident"] == manifest["resident"]
+    if first_run:
+        row = tx.observation(case, "O19")
+        (ref,) = [s for s in row.raw_output_refs if s.stream == "stdout"]
+        raw = tx.raw_outputs(case).read_capture(
+            ref.digest, ref.captured_bytes, account=lambda _: None
+        )
+        assert len(raw) == 4437 and sha256(raw).hexdigest() == ref.digest
+        check_o19(tx, case, {**original["projection"], "native_history": messages[1:-1]}, raw)
+        check_o19(tx, case, result["projection"], raw)
+        (origin,) = [k for k, _, pin in manifest["origins"] if pin == "window:O19:0:4437"]
+        assert any(
+            "window:O19:0:4437" in e.get("raw_spans", ())
+            for _, e in tx.actor_events(case, ACTOR, kinds=("material_delivered",))
+        )
+        if origin not in choice.protected:
+            detached = project(
+                tx,
+                case,
+                ACTOR,
+                history,
+                events=ctx["events"],
+                state={
+                    "_request": rev.request,
+                    "_decisions": decisions,
+                    "folded": [origin],
+                    "light": False,
+                    "pending": {},
+                    "compact": [],
+                },
+            )
+            assert origin not in dict(detached["source_revision"]["units"])
+            check_o19(tx, case, detached, raw)
+    else:
+        assert {"E14", "E15"} <= {
+            e["version_ref"] for e in original["projection"]["evidence_index"]
+        }
+        if number == 134:
+            assert len(messages) == 321
+
+
+@pytest.mark.parametrize("run", RUNS)
+def test_archived_requests(run):
+    root = Path(os.environ.get("ANTHILL_TRACE_ROOT", ".anthill/ctbench")) / run
+    if not root.is_dir():
+        pytest.skip("Private Q37 trace unavailable")
+    uri = (root / "state.sqlite3").resolve().as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as archive:
+        (case,) = [r[0] for r in archive.execute("select case_id from cases")]
+        events = [
+            (seq, json.loads(v))
+            for seq, v in archive.execute(
+                "select sequence,payload from diagnosis_events order by sequence"
+            )
+        ]
+        requests = [e["payload"] for _, e in events if e["kind"] == "provider_request"]
+        artifacts = {}
+        for i, request in enumerate(requests, 1):
+            data = json.loads((root / "sdk" / f"{i:04}-request.json").read_bytes())
+            assert data["body_sha256"] == request["wire_sha256"]
+            assert data["body_bytes"] == request["request_bytes"]
+            assert identity(request) not in artifacts
+            artifacts[identity(request)] = request, data["body"]
+        for number in RUNS[run]:
+            request = requests[number - 1]
+            assert request["actor"] == ACTOR
+            responses = [
+                e["payload"]
+                for _, e in events
+                if e["kind"] == "provider_response" and identity(e["payload"]) == identity(request)
+            ]
+            receipts = [
+                e
+                for _, e in events
+                if e["kind"] == "material_delivered"
+                and e["turn"] == request["turn"]
+                and e["actor"] == ACTOR
+            ]
+            if number == 134:
+                assert not responses and not receipts
+                assert any(
+                    e["kind"] == "provider_failure"
+                    and e["payload"].get("wire_sha256") == request["wire_sha256"]
+                    and e["payload"]["reason_code"] == "CANCELLED"
+                    for _, e in events
+                )
+            else:
+                assert len(responses) == len(receipts) == 1
+                assert {row[-1] for row in request["presentation"]["resident"]} <= set(
+                    receipts[0]["raw_spans"]
+                )
+
+            (cut,) = [
+                seq for seq, e in events if e["kind"] == "invoked" and e["turn"] == request["turn"]
+            ]
+            # These tails contain only reads. No later task, evidence or ledger edits.
+            assert all(
+                e["name"] == "read_observation"
+                for seq, e in events
+                if seq >= cut and e["kind"] == "action"
+            )
+            with closing(sqlite3.connect(":memory:")) as db:
+                archive.backup(db)
+                db.row_factory = sqlite3.Row
+                db.execute("delete from diagnosis_events where sequence>=?", (cut,))
+                db.execute("""delete from model_turns where turn not in
+                    (select json_extract(payload,'$.turn') from diagnosis_events
+                    where json_extract(payload,'$.kind')='invoked')""")
+                db.execute("""create index by_turn on diagnosis_events
+                    (case_id, json_extract(payload,'$.turn'),json_extract(payload,'$.kind'))""")
+                # Undo only the final STOPPED transition in this disposable copy.
+                invocation = next(e for seq, e in events if seq == cut)
+                version = invocation["basis"]["case"]
+                assert db.execute("select revision from cases").fetchone()[0] == version + 1
+                assert any(seq > cut and e["kind"] == "stopped" for seq, e in events)
+                db.execute(
+                    """update cases set revision=?,payload=json_set(
+                    payload,'$.revision',?,'$.status','RUNNING')""",
+                    (version, version),
+                )
+                assert DomainTransaction(db).change_status(case, ACTOR, "DONE", "RUNNING")
+                db.execute("pragma query_only=on")
+                tx = DomainTransaction(
+                    db, raw_for=lambda c: RawOutputStore(root / "state.sqlite3.raw_outputs", c)
+                )
+                replay(
+                    tx, case, artifacts, request, number, run.startswith("20261222-03"), invocation
+                )

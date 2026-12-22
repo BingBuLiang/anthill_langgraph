@@ -43,7 +43,7 @@ def test_capacity_compares_excess_against_last_accepted_request():
 
 
 class Offline:
-    def __init__(self, path, texts, *, reads=(), quotas=None, switch=None):
+    def __init__(self, path, texts, *, reads=(), quotas=None, switch=None, read_outcome="REJECTED"):
         self.path = path
         self.store = SQLiteDomainStore(path)
         self.record, self.call, _, self.actor, _ = archive_case(self.store, quotas=quotas)
@@ -62,6 +62,7 @@ class Offline:
         self.inputs = DecisionInputs(keys, keys, (), dict.fromkeys(keys, "revision"))
         self.proofs = []
         with self.store.transaction() as tx:
+            execution = self.load(tx)["projection"]["source_revision"]["execution"]
             if switch is not None:
                 self.actor = create_agent(
                     tx, CASE, self.roles.get("diagnosis.verifier"), task_id="T0", hypothesis_id="H1"
@@ -82,7 +83,8 @@ class Offline:
                 tx.claim_turn(CASE, self.actor, key)
                 presentation = {"resident": [], "ws_protected_before": []}
                 tx.record(CASE, kind="invoked", turn=key, actor=self.actor, selected=[], visible=[],
-                          bindings=bindings, basis={"presentation": presentation, "execution": "e"})
+                          bindings=bindings,
+                          basis={"presentation": presentation, "execution": execution})
                 attempt = dict(actor=self.actor, turn=key, attempt=1, wire_sha256="fixture" + key)
                 tx.record(CASE, kind="provider_request",
                           payload=dict(attempt, presentation=presentation))
@@ -97,9 +99,10 @@ class Offline:
                 record_reply(tx, CASE, self.actor, key,
                              {"role": "assistant", "content": text, "tool_calls": calls})
                 if calls:
+                    reason = "REPEAT" if read_outcome == "REJECTED" else "READ_FAILED"
                     seq = tx.record(CASE, kind="action", actor=self.actor, turn=key, ordinal=0,
-                                    name="read_observation", outcome="REJECTED",
-                                    reason_code="REPEAT")
+                                    name="read_observation", outcome=read_outcome,
+                                    reason_code=reason)
                     receipt = Receipt(0, "id-" + key, seq)
                     self.proofs.append(Delivery((CASE, self.actor), key, "proof-" + key,
                                                 (receipt,), text, "unchanged"))
