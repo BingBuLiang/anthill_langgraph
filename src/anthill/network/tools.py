@@ -116,7 +116,9 @@ _CLI_OUTPUT = (
 )
 
 STATIC_CLI_DESCRIPTION = (
-    "Execute an exact command in the authorized static replay catalog. "
+    "Retrieve the specified device's previously captured output for an exact command "
+    "in the authorized static replay catalog. Only device state captured for this experiment "
+    "is available. "
     "Repeating a command on that device returns the same captured state even if purpose changes. "
     f"{_CLI_OUTPUT} Use record_evidence to save relevant lines by observation ID."
 )

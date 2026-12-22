@@ -75,11 +75,12 @@ Line = Annotated[int, Field(strict=True, ge=1)]
 
 
 class ReadObservation(StrictModel):
-    """Read archived observation output. Without a range, return the first window.
+    """Read a range of an existing Observation. Each Observation captures device output
+    at a specific point in time. Rereading the same range returns the same original
+    content even if the device state changes. Without a range, return the first window.
     Use lines or byte_range to read a specific range. Each window is limited to 32768 bytes.
     Follow continuation, when provided, to read additional requested content.
-    Repeated reads return the requested content. next_byte indicates a window boundary
-    in the archive, not unread or currently invisible content.
+    next_byte indicates a window boundary in the archive, not unread or currently invisible content.
     Cite via record_evidence using global lines."""
 
     model_config = {
