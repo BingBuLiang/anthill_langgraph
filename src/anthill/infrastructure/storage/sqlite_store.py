@@ -610,6 +610,22 @@ class DomainTransaction:
         self._db.execute("INSERT INTO open_requests(case_id, request_id, caller, callee) VALUES (?,?,?,?)",
                          (case_id, request_id, caller, callee))
 
+    def reassign_request(self, case_id, request_id, expected_callee, new_callee):
+        result = self._db.execute(
+            "UPDATE open_requests SET callee=? WHERE case_id=? AND request_id=? AND callee=?",
+            (new_callee, case_id, request_id, expected_callee),
+        )
+        _check_cas(result.rowcount, "OPEN_REQUEST", request_id)
+
+    def request_transitions(self, case_id, request_id):
+        rows = self._db.execute(
+            """SELECT sequence, payload FROM diagnosis_events WHERE case_id=?
+               AND json_extract(payload,'$.request_id')=?
+               AND json_extract(payload,'$.kind') IN ('request_reassigned','closed')
+               ORDER BY sequence""", (case_id, request_id),
+        )
+        return [(r["sequence"], loads(r["payload"])) for r in rows]
+
     def close_request(self, case_id: str, request_id: str, callee: str) -> None:
         result = self._db.execute(
             "DELETE FROM open_requests WHERE case_id=? AND request_id=? AND callee=?",

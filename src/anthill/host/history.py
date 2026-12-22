@@ -3,6 +3,7 @@
 import logging
 from hashlib import sha256
 from json import loads
+from typing import NamedTuple
 
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.anchors import window_ref
@@ -371,6 +372,54 @@ def formal_request(tx, case_id, inbound):
     return hypothesis
 
 
+class RequestExecution(NamedTuple):
+    chain: tuple[tuple[int, str], ...]
+    recovered_from: str | None
+
+    def executor(self, at=None):
+        return next(key for seq, key in reversed(self.chain) if at is None or seq <= at)
+
+
+def request_execution(tx, case_id, request_id):
+    """Validate every transfer, retaining the executor at each historical boundary."""
+    request = tx.message(case_id, request_id)
+    executor = request["receiver"]
+    recovered_from = None
+    chain = [(0, executor)]
+    closed = False
+    rows = tx.instances(case_id)
+    for seq, event in tx.request_transitions(case_id, request_id):
+        if event["kind"] == "closed":
+            closed = True
+            continue
+        successor = rows.get(event["actor"])
+        if (closed or event["actor"] in {key for _, key in chain}
+                or type(event["active_recovery"]) is not bool
+                or event["previous_actor"] != executor or event["message_id"] != request_id
+                or rows[executor]["status"] != "DONE" or not successor
+                or successor["capability"] != VERIFIER or successor["task_id"] != rows[executor]["task_id"]
+                or successor["hypothesis_id"] != request["hypothesis"].rpartition("@")[0]
+                or event["reason_code"] != "EXECUTION_LOOP_STALLED"
+                or recovered_from is not None):
+            raise ContractViolation("INVALID_REQUEST_REASSIGNMENT")
+        if event["active_recovery"]:
+            recovered_from = executor
+        executor = event["actor"]
+        chain.append((seq, executor))
+    return RequestExecution(tuple(chain), recovered_from)
+
+
+def recipient_message(tx, case_id, mid, *, at=None):
+    """Preserve the original envelope in storage. Project the authorized recipient."""
+    message = tx.message(case_id, mid)
+    if message["primitive"] == "REQUEST" and message.get("hypothesis"):
+        executor = request_execution(tx, case_id, mid).executor(at)
+        if at is None and tx.relations(case_id).get(mid) != (message["sender"], executor):
+            raise ContractViolation("INVALID_REQUEST_ASSIGNEE")
+        message["receiver"] = executor
+    return message
+
+
 def assigned_hypotheses(tx, case_id, actor):
     """Only confirmed open assignments authorize verifier read associations."""
     if tx.instances(case_id)[actor]["capability"] != VERIFIER:
@@ -406,7 +455,7 @@ def formal_reports(tx, case_id, *, receiver=None):
             continue
         request = tx.message(case_id, rid)
         if (msg["primitive"] == "REPORT" and msg["request_id"] == rid
-                and msg["sender"] == sender == request["receiver"]
+                and msg["sender"] == sender == request_execution(tx, case_id, rid).executor()
                 and msg["receiver"] == request["sender"] != sender
                 and msg["hypothesis"] == context):
             yield msg

@@ -39,7 +39,7 @@ from anthill.host.budget import BudgetLedger, BudgetResource
 from anthill.host.cognition_refs import bind_refs
 from anthill.host.coverage import complete_coverage, outstanding_work
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
-from anthill.host.history import COGNITION_WRITE_TOOLS, GENERAL, SCOPING, VERIFIER
+from anthill.host.history import COGNITION_WRITE_TOOLS, GENERAL, SCOPING, VERIFIER, formal_request, request_execution
 from anthill.host.instances import ROOT_TASK, create_agent
 from anthill.host.policy import authorized_stdout
 from anthill.host.tools import ACTIONS, enabled_actions, tool_arguments, validate_action
@@ -88,7 +88,40 @@ def start(tx, case_id, root, roles, authorize, limits, quotas, *, budget=None):
     return actor
 
 
-def terminate(tx, case_id, actor, reason):
+def _replace_stalled_verifier(tx, case_id, actor, row, roles, authorize, active):
+    owner, limits = tx.execution(case_id)
+    _, budget = tx.budget(case_id)
+    if (time() >= limits["deadline"] or tx.get(case_id).status != CaseStatus.RUNNING
+            or budget.available(BudgetResource.LLM_CALL) < 1
+            or budget.available(BudgetResource.LLM_TOKEN) < limits["token_bound"]
+            or (BudgetResource.LLM_REGULAR_CALL in budget.limits
+                and budget.available(BudgetResource.LLM_REGULAR_CALL) < 1)
+            or not authorize(tx, case_id, actor, "invoke", VERIFIER)):
+        return
+
+    successor = None
+    for rid, (caller, callee) in tx.relations(case_id).items():
+        if callee != actor or caller != owner or not formal_request(tx, case_id, rid):
+            continue
+        execution = request_execution(tx, case_id, rid)
+        if execution.executor() != actor:
+            raise ContractViolation("INVALID_REQUEST_ASSIGNEE")
+        if execution.recovered_from is not None:
+            continue
+        if successor is None:
+            successor = create_agent(
+                tx, case_id, roles.get(VERIFIER), task_id=row["task_id"], hypothesis_id=row["hypothesis_id"],
+            ).agent_id
+        tx.reassign_request(case_id, rid, actor, successor)
+        seq = tx.record(
+            case_id, kind="request_reassigned", request_id=rid, message_id=rid,
+            actor=successor, previous_actor=actor, active_recovery=rid == active,
+            reason_code="EXECUTION_LOOP_STALLED",
+        )
+        tx.enqueue(case_id, successor, seq)
+
+
+def terminate(tx, case_id, actor, reason, *, roles=None, authorize=None, active=None):
     """A failed execution has a system outcome, never an Agent report."""
     row = tx.instances(case_id)[actor]
     if row["status"] == "DONE":
@@ -103,6 +136,9 @@ def terminate(tx, case_id, actor, reason):
         return
     # One failed role can own zero, one or many requests. Its failure is not a REPORT.
     tx.record(case_id, kind="agent_failed", actor=actor, reason_code=reason)
+    if reason == "EXECUTION_LOOP_STALLED" and row["capability"] == VERIFIER:
+        _replace_stalled_verifier(tx, case_id, actor, row, roles, authorize, active)
+    # Only assignments that could not move still belong to the failed instance.
     for ref, (caller, callee) in tx.relations(case_id).items():
         if callee == actor:
             close_request(tx, case_id, actor, ref, caller, outcome="FAILED", reason_code=reason)

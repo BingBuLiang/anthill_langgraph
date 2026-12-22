@@ -18,7 +18,7 @@ from anthill.evidence.observations import (
     RawOutputRef,
 )
 from anthill.evidence.raw_outputs import RawOutputError, check_archive_identity
-from anthill.host.history import GENERAL, SCOPING, material_delivered, source_revision
+from anthill.host.history import GENERAL, SCOPING, material_delivered, recipient_message, source_revision
 from anthill.host.instances import ROOT_TASK
 from anthill.network.cli_policy import configuration_scope
 from anthill.network.errors import UnsupportedRead
@@ -272,7 +272,7 @@ def resolve(tx, case_id, actor, ref, *, snapshot, material, handoff=False):
         for _, event in tx.pending(case_id, actor):
             if "message_id" not in event:
                 continue
-            message = tx.message(case_id, event["message_id"])
+            message = recipient_message(tx, case_id, event["message_id"])
             if message["receiver"] != actor or target not in (
                 *message.get("references", ()), message.get("hypothesis"),
             ):
@@ -296,7 +296,7 @@ def resolve(tx, case_id, actor, ref, *, snapshot, material, handoff=False):
         return pin
     for _, event in tx.pending(case_id, actor):
         if "message_id" in event:
-            message = tx.message(case_id, event["message_id"])
+            message = recipient_message(tx, case_id, event["message_id"])
             if message["receiver"] == actor and pin in (
                 *message.get("references", ()), *message.get("targets", ()),
             ):

@@ -15,6 +15,7 @@ from anthill.host.history import (
     delivered_messages,
     formal_reports,
     formal_request,
+    request_execution,
     material_delivered,
 )
 from anthill.host.policy import message_pins, require_current_basis
@@ -92,7 +93,7 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
     if (
         not role or role["capability"] != VERIFIER or role["status"] != "RUNNING"
         or tx.relations(case_id).get(request_id) != (original["sender"], actor)
-        or original["receiver"] != actor
+        or request_execution(tx, case_id, request_id).executor() != actor
         or tx.active_request(case_id, actor) != request_id
         or tx.instances(case_id)[original["sender"]]["task_id"] != role["task_id"]
         or tx.get(case_id).status != CaseStatus.RUNNING

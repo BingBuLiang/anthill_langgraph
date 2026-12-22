@@ -1263,7 +1263,8 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
                     tx.change_status(case_id, actor, "RUNNING", "SUSPENDED")
                 else:
                     tx.end_turn(case_id, turn)
-                    terminate(tx, case_id, actor, "EXECUTION_LOOP_STALLED")
+                    terminate(tx, case_id, actor, "EXECUTION_LOOP_STALLED", roles=roles,
+                              authorize=authorize, active=invocation.get("bindings", {}).get("report"))
                     return
         tx.end_turn(case_id, turn)
 

@@ -182,18 +182,20 @@ async def test_wait_and_report_correction(tmp_path, monkeypatch, correct):
                 return [request("H1", "Verify"), WAIT]
             return [WAIT]
         turns.append(1)
-        assert sum(turns) <= 7
+        assert sum(turns) <= (7 if correct else 14)
         if correct and sum(turns) == 7:
             return [inconclusive("Q1", "No capture"), WAIT]
         return [MISS, ("report", {"request_id": "Q1"}), WAIT]
 
     await run_captures(store, monkeypatch, respond, CAPTURE)
-    assert sum(turns) == 7
+    assert sum(turns) == (7 if correct else 14)
     closed = [e for e in events(store) if e["kind"] == "closed"]
     assert [e["outcome"] for e in closed] == ["REPORTED" if correct else "FAILED"]
     if not correct:
-        assert any(e["kind"] == "agent_failed" and e["reason_code"] == "EXECUTION_LOOP_STALLED"
-                   for e in events(store))
+        [move] = [e for e in events(store) if e["kind"] == "request_reassigned"]
+        assert move["active_recovery"] and move["request_id"] == "Q1"
+        assert [e["actor"] for e in events(store) if e["kind"] == "agent_failed"
+                and e["reason_code"] == "EXECUTION_LOOP_STALLED"] == [move["previous_actor"], move["actor"]]
 
 
 async def test_finish_can_recover_after_saving_result(tmp_path, monkeypatch):

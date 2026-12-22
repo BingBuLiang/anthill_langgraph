@@ -26,6 +26,7 @@ from anthill.host.history import (
     VERIFIER,
     delivery_receipt,
     material_delivered,
+    recipient_message,
     source_only_refs,
 )
 from anthill.host.policy import authorized_stdout, cli_allowed
@@ -1208,7 +1209,7 @@ def read(tx, case_id, actor, *, kinds=None):
                 if notice is None:
                     continue
                 if "message_id" in notice:
-                    msg = tx.message(case_id, notice["message_id"])
+                    msg = recipient_message(tx, case_id, notice["message_id"], at=seq)
                     if msg["receiver"] != actor:
                         continue
                     pins = event["references"].get(str(seq), ())

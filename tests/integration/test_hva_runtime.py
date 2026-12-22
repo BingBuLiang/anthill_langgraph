@@ -345,3 +345,43 @@ async def test_first_assignment_rolls_back_and_recovers(tmp_path, monkeypatch):
     with store.transaction(write=False) as tx:
         assert len(tx.instances(CASE)) == 2 and not tx.relations(CASE)
         assert len(list(formal_reports(tx, CASE))) == 1
+
+
+async def test_queued_verification_survives_multiple_reassignments(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "moved.db")
+    notices = []
+    first = {}
+
+    def respond(ctx):
+        if ctx["capability"] == GDA:
+            if not ctx["projection"]["feedback"] and not notices:
+                return [hypotheses(1)]
+            if ctx["projection"]["feedback"][0]["name"] == "record_hypotheses":
+                return [request("H1", part) for part in ("First", "Second", "Third")] + [WAIT]
+            if len(notices) == 3:
+                return [WAIT]
+            notices.extend(e["message"]["request_id"] for e in ctx["events"])
+            return [WAIT]
+        [rid] = ctx["inbound"]
+        actor = ctx["instance_handle"]
+        if ctx["events"]:
+            [event] = ctx["events"]
+            assert event["message"]["receiver"] == actor
+            assert event["message"]["message_id"] == rid
+        if first.setdefault(rid, actor) == actor:
+            return [("read_observation", {"purpose": "Check missing output.", "observation": "O99"})]
+        return [inconclusive(rid, "No capture."), WAIT]
+
+    await diagnose(store, monkeypatch, respond)
+    assert notices == ["Q1", "Q2", "Q3"]
+    with store.transaction(write=False) as tx:
+        moves = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "request_reassigned"]
+        assert [(e["request_id"], e["active_recovery"]) for e in moves] == [
+            ("Q1", True), ("Q2", False), ("Q3", False),
+            ("Q2", True), ("Q3", False), ("Q3", True),
+        ]
+        assert not tx.relations(CASE)
+        assert {tx.message(CASE, rid)["receiver"] for rid in notices} == {"A2"}
+        assert [(m["request_id"], m["sender"]) for m in formal_reports(tx, CASE)] == [
+            ("Q1", "A3"), ("Q2", "A4"), ("Q3", "A5"),
+        ]

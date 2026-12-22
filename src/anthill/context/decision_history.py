@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from functools import cache
 from typing import Literal
 
-from anthill.host.history import VERIFIER, formal_request
+from anthill.host.history import VERIFIER, formal_request, recipient_message, request_execution
 from anthill.host.tools import native_actions
 
 type Scope = tuple[str, str]  # Case, instance
@@ -98,16 +98,21 @@ def reconstruct(tx, case, actor, *, deliveries=(), boundaries=()):
         raise UnprovenHistory(f"Inconsistent instance binding: {scope}")
 
     @cache
-    def binding(request):
+    def assignment(request):
         if not stable:
-            return Task(scope, row["task_id"])
+            return Task(scope, row["task_id"]), None
         if not request:
             raise UnprovenHistory(f"Missing active assignment: {scope}")
         pin = formal_request(tx, case, request)
-        if (not pin or tx.message(case, request)["receiver"] != actor
-                or pin.rpartition("@")[0] != stable or not pin.rpartition("@")[2]):
+        if not pin or pin.rpartition("@")[0] != stable or not pin.rpartition("@")[2]:
             raise UnprovenHistory(f"Invalid assignment: {request}")
-        return Task(scope, row["task_id"], stable, request, pin)
+        return Task(scope, row["task_id"], stable, request, pin), request_execution(tx, case, request)
+
+    def binding(request, at=None):
+        task, execution = assignment(request)
+        if execution and execution.executor(at) != actor:
+            raise UnprovenHistory(f"Invalid assignment: {request}")
+        return task
 
     active = tx.active_request(case, actor) if stable else None
     current = binding(active) if active or not stable else Task(scope, row["task_id"], stable)
@@ -126,7 +131,7 @@ def reconstruct(tx, case, actor, *, deliveries=(), boundaries=()):
         if kind == "invoked":
             if key in invoked:
                 raise UnprovenHistory(f"Duplicate invocation: {key}")
-            invoked[key] = event
+            invoked[key] = event, seq
         elif kind == "delivery":
             if key not in invoked or key in decisions:
                 raise UnprovenHistory(f"Unlocated delivery: {key}")
@@ -135,7 +140,7 @@ def reconstruct(tx, case, actor, *, deliveries=(), boundaries=()):
                     raise UnprovenHistory(f"Missing confirmed notice: {number}")
                 mid = inbox[number].get("message_id")
                 if mid and number not in seen:
-                    if tx.message(case, mid)["receiver"] != actor:
+                    if recipient_message(tx, case, mid, at=number)["receiver"] != actor:
                         raise UnprovenHistory(f"Wrong message recipient: {mid}")
                     seen.add(number)
                     pending_boundary = True
@@ -146,8 +151,8 @@ def reconstruct(tx, case, actor, *, deliveries=(), boundaries=()):
             if owner != actor or not message:
                 raise UnprovenHistory(f"Invalid original response: {key}")
             calls = native_actions(message, "tool_calls" if message.get("tool_calls") else "stop")
-            invocation = invoked[key]
-            task = binding(invocation.get("bindings", {}).get("report"))
+            invocation, started = invoked[key]
+            task = binding(invocation.get("bindings", {}).get("report"), started)
             execution = (invocation.get("basis") or {}).get("execution")
             decisions[key] = Turn(task, key, seq, message, (), finished, execution,
                                   pending_boundary or key in boundaries, ())

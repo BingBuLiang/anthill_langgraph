@@ -58,6 +58,7 @@ from anthill.host.history import (
     replyable_requests,
     formal_request,
     material_delivered,
+    recipient_message,
     source_only_refs,
     source_revision,
 )
@@ -195,7 +196,7 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
     batch = pending[:limits.get("inbox_capacity")]
     for sequence, event in batch:
         if "message_id" in event:
-            message = tx.message(case_id, event["message_id"])
+            message = recipient_message(tx, case_id, event["message_id"])
             if not authorize(tx, case_id, actor, "receive", message["sender"]):
                 raise ContractViolation("POLICY_DENIED")
             message = project_message(
@@ -740,7 +741,7 @@ def validate_projection(
             if item.get("system") != stored_event:
                 raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
         if message := item.get("message"):
-            stored = tx.message(case_id, pending[item["sequence"]]["message_id"])
+            stored = recipient_message(tx, case_id, pending[item["sequence"]]["message_id"])
             expected = project_message(
                 tx, case_id, stored, lambda ref: resolve(tx, case_id, actor, ref), resolve,
             )
