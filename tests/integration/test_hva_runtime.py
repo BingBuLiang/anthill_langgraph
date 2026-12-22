@@ -385,3 +385,83 @@ async def test_queued_verification_survives_multiple_reassignments(tmp_path, mon
         assert [(m["request_id"], m["sender"]) for m in formal_reports(tx, CASE)] == [
             ("Q1", "A3"), ("Q2", "A4"), ("Q3", "A5"),
         ]
+
+
+async def test_stalled_verifier_reuses_investigation_and_finishes(tmp_path, monkeypatch):
+    from anthill.host.budget import BudgetResource
+    from anthill.host.grounding import received_content
+
+    store = SQLiteDomainStore(tmp_path / "takeover.db")
+    turns = Counter()
+    report = ("report", {"request_id": "Q1", "coverage": "FULL_MECHANISM", "verdict": "SUPPORTED",
+                         "references": ["C1"], "reason": "Closure blocks the path."})
+
+    def content(ctx, payload):
+        if ctx["instance_handle"] == "A3":
+            payload["choices"][0]["message"]["content"] = (
+                "<assessment>The state was closed.</assessment><gap>Check impact.</gap>"
+                "<plan>Repeat the original read forever.</plan>"
+            )
+
+    def respond(ctx):
+        actor = ctx["instance_handle"]
+        turns[actor] += 1
+        n = turns[actor]
+        view = ctx["projection"]
+        if actor == "A1":
+            return [("handoff", {"receiver": GDA, "references": []})]
+        if actor == "A2":
+            if n == 1:
+                append_observation(store)
+                return [hypotheses(1), RECORD_SAMPLE]
+            if n == 2:
+                return [request("H1@1", "Verify closure."), WAIT]
+            if n == 3:
+                [event] = ctx["events"]
+                msg = event["message"]
+                assert (msg["sender"], msg["request_id"], msg["hypothesis"]) == ("A4", "Q1", "H1@1")
+                return [proposal("H1@1", [msg["message_id"]])]
+            assert n == 4 and view["feedback"][0]["result"] == "R1", view["feedback"]
+            return [("finish_diagnosis", {"results": ["R1"]})]
+        assert ctx["inbound"] == ["Q1"]
+        if actor == "A3":
+            if n == 1:
+                return [RECORD_SAMPLE]
+            if n == 2:
+                return [("record_claims", {"claims": [{"statement": "State closed.", "sources": ["E1"]}]})]
+            return [("read_observation", {"purpose": "Verify closure.", "observation": "O1"})]
+        assert actor == "A4"
+        if n == 1:
+            assert ctx["events"][0]["message"]["instruction"] == "Verify closure."
+            assert not view["native_history"] and "stall_feedback" not in ctx
+            assert "Repeat the original" not in str(ctx)
+            assert view["prior_investigation"] == [
+                {"request_id": "Q1", "hypothesis": "H1@1", "assessment": "The state was closed.",
+                 "gap": "Check impact."}
+            ]
+            assert [row["observation_id"] for row in view["observation_summary"]] == ["O1"]
+            assert "C1@1" in view["material_refs"]
+            assert view["evidence_index"][0]["consumption"] == "INDEX_ONLY"
+            return [report]
+        if n == 2:
+            assert view["feedback"][0]["reason_code"] == "REPORT_INDEPENDENT_EVIDENCE_REQUIRED", view["feedback"]
+            return [("inspect_evidence", {"ref": "E1"})]
+        assert n == 3
+        return [report, WAIT]
+
+    result, wires = await diagnose(store, monkeypatch, respond, root=SCOPING, wire_reply=content)
+    assert result.status == "COMPLETED"
+    with store.transaction(write=False) as tx:
+        assert tx.message(CASE, "Q1")["receiver"] == "A3"
+        assert tx.instances(CASE)["A3"]["status"] == "DONE"
+        [review] = formal_reports(tx, CASE)
+        assert review["sender"] == "A4" and review["request_id"] == "Q1"
+        [saved] = result.diagnosis_result.results
+        assert result.diagnostic_decision == "complete"
+        assert saved.reports == {review["hypothesis"]: (review["message_id"],)}
+        assert result.diagnosis_result.evidence_ids == ("E1",)
+        assert received_content(tx, CASE, "A4")("E1")
+        assert not tx.relations(CASE)
+        assert tx.budget(CASE)[1].used[BudgetResource.LLM_CALL] == len(wires)
+        [closed] = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "closed"]
+        assert closed["outcome"] == "REPORTED" and closed["message_id"] == review["message_id"]

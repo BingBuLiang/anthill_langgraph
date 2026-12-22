@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from anthill.context.decision_history import Delivery, History, Turn, UnprovenHistory, reconstruct
 from anthill.context.decision_selection import Selection, classify, select
 from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.history import delivered_messages, request_execution
 
 _HISTORY = (
     "以下是当时的判断和未知条件，可能已被修订或解决。旧判断不是当前事实或证据，"
@@ -129,6 +130,45 @@ def _source(task, ref):
     if task.request:
         row.update(request_id=task.request, hypothesis=task.version)
     return row
+
+
+def reassigned_investigation(tx, case, actor, rid, pin, execution):
+    """Only the failed executor's work for this exact assignment, never its receipts."""
+    binding = request_execution(tx, case, rid)
+    previous = binding.recovered_from
+    observations, evidence, hints = set(), set(), {}
+    if (not previous or binding.executor() != actor
+            or pin not in dict(delivered_messages(tx, case, previous)).get(rid, ())):
+        return observations, evidence, hints
+    try:
+        history = reconstruct(tx, case, previous)
+    except UnprovenHistory:
+        return observations, evidence, hints
+    for turn in history.turns:
+        if (not turn.finished or turn.task.request != rid or turn.task.version != pin
+                or turn.execution != execution):
+            continue
+        for action in turn.actions:
+            result = action.get("result")
+            if action["outcome"] != "EXECUTED" or not isinstance(result, dict):
+                continue
+            if oid := result.get("observation_id"):
+                observations.add(oid)
+            evidence.update(result.get("evidence_refs", ()))
+            if ref := result.get("evidence_id"):
+                evidence.add(ref)
+            if action["name"] == "search_evidence":
+                evidence.update(item["ref"] for item in result.get("matches", ()))
+        # Keep just the latest unambiguous pair. Local turn aliases and plans stay private.
+        body = classify(turn.message.get("content"))
+        if body and (body.assessment or body.gap):
+            note = {"request_id": rid, "hypothesis": pin}
+            if body.assessment:
+                note["assessment"] = body.assessment
+            if body.gap:
+                note["gap"] = body.gap
+            hints = {"prior_investigation": [note], "investigation_guidance": _HISTORY}
+    return observations, evidence, hints
 
 
 def investigation_sources(history):

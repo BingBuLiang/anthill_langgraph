@@ -16,6 +16,7 @@ from anthill.context.decision_projection import (
     freeze_decisions,
     investigation,
     prepare,
+    reassigned_investigation,
 )
 from anthill.context.feedback import (
     diagnostic_read_feedback,
@@ -33,7 +34,9 @@ from anthill.context.history import (
 )
 from anthill.context.ledger import compact_ledger, investigation_view
 from anthill.context.material_ranges import Source
-from anthill.context.observation import evidence_metadata, observation_index, visible_observations
+from anthill.context.observation import (
+    evidence_metadata, observation_index, recoverable_observations, visible_observations,
+)
 from anthill.context.topology import focused_devices
 from anthill.context.working_set_projection import (
     RequestRevision, checked_omissions, evidence_locator, fragments, freeze, remaining, validate_candidate,
@@ -554,7 +557,6 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         return presentation()
 
     verification = role == VERIFIER
-    output["observation_summary"] = observation_index(observations, actor=actor, verification=verification)
     state = load_task_graph(tx, case_id, actor)
     targets = assigned_hypotheses(tx, case_id, actor) if verification else set()
     requests = tx.relations(case_id)
@@ -582,6 +584,22 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             focus.update(message.get("references", ()))
     handoff = any(msg["primitive"] == "HANDOFF" for msg in messages)
     assigned = {pin: row for pin in targets if (row := state.pinned_hypothesis(pin))}
+    inherited = ()
+    if (verification and assigned and "read_observation" in roles.get(role).tool_tags
+            and authorize(tx, case_id, actor, "menu", "read_observation")):
+        rid = tx.active_request(case_id, actor)
+        pin = tx.message(case_id, rid)["hypothesis"]
+        candidates, pins, hints = reassigned_investigation(
+            tx, case_id, actor, rid, pin, revision["execution"],
+        )
+        inherited = recoverable_observations(case, epochs, observations, candidates)
+        locators.update(pins)
+        if (hints and candidates == inherited and all(material(tx, case_id, ref) == ref for ref in pins)
+                and any(msg["message_id"] == rid and not msg.get("body_withheld") for msg in messages)):
+            output.update(hints)
+    output["observation_summary"] = observation_index(
+        observations, actor=actor, verification=verification, inherited=inherited,
+    )
     if verification:
         targets.update(p for p in focus if p.startswith(("hyp:", "claim:")))
     topology_pins = {f"{key}@{topology_version(row)}": row for key, row in structure.items()}

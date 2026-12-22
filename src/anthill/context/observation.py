@@ -1,9 +1,12 @@
 """Authorized observation and span locators. Metadata is not a delivery receipt."""
 
 
+from datetime import UTC, datetime
+
 from anthill.case.records import current_epochs
 from anthill.context.feedback import STALL_ROUNDS
 from anthill.evidence.coverage import range_gaps
+from anthill.evidence.read_reuse import observation_fresh
 from anthill.evidence.sources import verified_restore
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, ObservationRecord
 from anthill.evidence.pool import EvidenceSpan
@@ -34,7 +37,16 @@ def evidence_metadata(case_id: str, pin: str, source: Source) -> dict | None:
     }
 
 
-def observation_index(observations, *, actor: str, verification: bool) -> list[dict]:
+def recoverable_observations(case, epochs, observations, candidates):
+    if not candidates:
+        return set()
+    now = datetime.now(UTC)
+    return {row.observation_id for row in observations
+            if row.observation_id in candidates and authorized_stdout(case, row)
+            and row.matches_epochs(epochs) and observation_fresh(row, now)}
+
+
+def observation_index(observations, *, actor: str, verification: bool, inherited=()) -> list[dict]:
     """Temporary discovery list. Verification defaults to the actor's own observations."""
     return [
         {
@@ -46,7 +58,7 @@ def observation_index(observations, *, actor: str, verification: bool) -> list[d
             "truncated": row.truncated,
             **({"cli_status": row.payload["cli_status"]} if row.payload.get("cli_status") else {}),
         }
-        for row in observations if not verification or row.initiator == actor
+        for row in observations if not verification or row.initiator == actor or row.observation_id in inherited
     ]
 
 
