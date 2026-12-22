@@ -187,7 +187,8 @@ def _check_report_refutations(target, field, current, delivered):
         {"verdict": "REFUTED", "target": target, **(
             {"report": mid} if target in delivered.get(mid, ()) else {"withheld": True}
         )}
-        for (mid, pin), item in current.items() if pin == target and item["verdict"] == "REFUTED"
+        for (mid, pin), item in current.items()
+        if pin == target and item["coverage"] == "FULL_MECHANISM" and item["verdict"] == "REFUTED"
     ]
     if conflicts:
         raise ReferenceIssue(

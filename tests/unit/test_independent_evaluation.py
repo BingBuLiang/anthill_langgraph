@@ -401,15 +401,44 @@ def test_inapplicable_evidence_cannot_be_bypassed_by_delivery(authority, invalid
             })
 
 
-@pytest.mark.parametrize("coverage", ["FULL_MECHANISM", "PARTIAL"])
-def test_lawful_refutation_blocks_support_even_when_refutation_not_delivered(authority, coverage):
+@pytest.mark.parametrize("confirm", [False, True])
+def test_full_refutation_blocks_support_even_before_delivery(authority, confirm):
     store, evidence = authority
     with store.transaction() as tx:
         ref = assess(tx, evidence)
         second = open_parallel_request(tx, target=TARGET, delivered=True)
-        assess(tx, evidence, verdict="REFUTED", coverage=coverage, request=second, confirm=False)
+        assess(tx, evidence, verdict="REFUTED", request=second, confirm=confirm)
         with pytest.raises(ContractViolation, match="RCA_CONTESTED_MECHANISM"):
             finish(tx, [ref])
+
+
+def test_partial_refutation_does_not_override_full_support_or_explicit_objections(authority):
+    store, evidence = authority
+    with store.transaction() as tx:
+        support = assess(tx, evidence)
+        saved = propose_result(tx, CASE, ROOT, single_proposal(TARGET, [support]))
+        second = open_parallel_request(tx, target=TARGET, delivered=True)
+        report = assess(tx, evidence, verdict="REFUTED", coverage="PARTIAL", request=second)
+        assert admit_finish(tx, CASE, ROOT, [saved]).diagnostic_decision == "complete"
+        assert finish(tx, [support]).diagnostic_decision == "complete"
+        with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_REPORT_REQUIRED"):
+            finish(tx, [report])
+
+        producer = Producer(role="diagnosis.verifier", instance_handle=HVA)
+        objection = Relation(
+            source=BoundRef(ref="claim:sourceE1", version=1),
+            target=BoundRef(ref="hyp:one", version=1),
+            relation="REFUTES", reason="A necessary condition fails.", producer=producer,
+        )
+        commit = CognitionCommit(
+            case_id=CASE, producer=producer, invocation="hva-parallel", tool_call_id="object",
+            request_digest="object", relations=(objection,),
+        )
+        tx.record(CASE, kind="cognition_committed", task_id="T0",
+                  payload=commit.model_dump(mode="json"))
+        with pytest.raises(ContractViolation, match="RCA_CONTESTED_MECHANISM") as rejected:
+            admit_finish(tx, CASE, ROOT, [saved])
+        assert rejected.value.details["conflicts"][0]["relation"] == "REFUTES"
 
 
 def test_failed_admission_keeps_other_open_requests_and_owner(authority):

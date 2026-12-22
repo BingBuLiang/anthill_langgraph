@@ -279,9 +279,10 @@ def test_schema_and_ownership_rejection_is_atomic(s):
 
 
 @pytest.mark.parametrize("scenario, expected", [
-    ("withdraw-before", 1), ("withdraw-after", 0), ("reversed", 0),
+    ("withdraw-before", 0), ("withdraw-after", 0), ("reversed", 0),
     ("append", 0), ("repeat", 0), ("same-leaf", 0), ("independent", 1),
-    ("withdraw-objection", 0), ("empty", 1), ("direct", 0),
+    ("withdraw-objection", 0), ("empty", 0), ("direct", 0),
+    ("late-grounding", 0), ("claim-target", 0), ("live-direct", 1),
 ])
 def test_refutation_original_paths(s, scenario, expected):
     from anthill.reasoning.provenance import active_refutations
@@ -308,8 +309,15 @@ def test_refutation_original_paths(s, scenario, expected):
     if scenario == "direct":
         add(edge("E1", h, "REFUTES", "direct"))
         del live["E1"]
-    elif scenario == "empty":
+    elif scenario == "live-direct":
+        add(edge("E1", h, "REFUTES", "direct"))
+    elif scenario == "claim-target":
+        add(grounding, edge(c, d, "REFUTES", "local objection"), edge(d, h))
+    elif scenario in {"empty", "late-grounding"}:
         add(objection)
+        if scenario == "late-grounding":
+            add(grounding)
+        assert any(r.relation == "REFUTES" for r in s.active_relations)
     elif scenario == "reversed":
         add(objection, grounding)
         del live["E1"]

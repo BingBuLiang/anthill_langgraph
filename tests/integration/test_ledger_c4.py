@@ -300,6 +300,40 @@ async def test_overlap_at_finish(tmp_path, monkeypatch, mode):
     assert received == (["INFORM"] if mode == "cancelled" else ["INFORM", "REPORT"])
 
 
+async def test_mixed_finish_waits_for_partial_refutation_of_selected_fault(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "partial-refutation.db")
+    partial = ("save_diagnosis", dict(kind="PARTIAL", summary="B is down.", sources=["E1"],
+                                      unresolved=["Return path unknown."]))
+
+    def attempt(n, ctx):
+        if n == 0:
+            return [partial, request("H1", "E1"), WAIT]
+        [message] = [e["message"] for e in ctx["events"] if "message" in e]
+        if n == 1:
+            assert message["primitive"] == "INFORM"
+        else:
+            assert n == 2
+            assert ctx["projection"]["feedback"][0]["reason_code"] == "INVESTIGATION_PENDING"
+            assert (message["coverage"], message["verdict"]) == ("PARTIAL", "REFUTED")
+            assert message["reason"] == "Only the backup path was excluded."
+        return [close("R1", "R2")]
+
+    respond = workflow(attempt, initial=[update(checked())])
+
+    def review(ctx):
+        if ctx["capability"] == HVA and "Q2" in ctx["inbound"]:
+            return [("inform", dict(receiver=GDA, note="Backup path checked.")),
+                    ("report", dict(request_id="Q2", coverage="PARTIAL", verdict="REFUTED",
+                                    references=["C1"], reason="Only the backup path was excluded.")),
+                    WAIT]
+        return respond(ctx)
+
+    result, _, _ = await scenario(store, monkeypatch, review, inbox_capacity=1)
+    assert result.diagnostic_decision == "partial"
+    assert [row.result_id for row in result.diagnosis_result.results] == ["R1", "R2"]
+    assert [e["outcome"] for e in actions(store, "finish_diagnosis")] == ["REJECTED", "ACCEPTED"]
+
+
 async def test_new_feature_confirmation_and_lost_row(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "feature.db")
     config = "display current-configuration"

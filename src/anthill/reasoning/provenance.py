@@ -103,7 +103,7 @@ def _relation_order(state, events):
 
 
 def active_refutations(state, target, material, events):
-    """An originally grounded objection needs a surviving path from its first batch."""
+    """A Claim objection needs a surviving evidence path from its first batch."""
     order = None
     current = set()
     for edge in state.active_relations:
@@ -122,7 +122,7 @@ def active_refutations(state, target, material, events):
                         if added[r.ref] <= cutoff < withdrawn.get(r.ref, len(events)))
             basis = _walk(edge.source, original, state.claims)
             surviving = (r for r in basis.relations if r.ref in current)
-            if basis.evidence and not _walk(edge.source, surviving, state.claims).evidence:
+            if not _walk(edge.source, surviving, state.claims).evidence:
                 continue
         yield edge
 

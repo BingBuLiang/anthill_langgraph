@@ -237,6 +237,19 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
         if rows is None:
             return {"outcome": "REJECTED", "reason_code": "INVESTIGATION_PENDING",
                     "guidance": gap}
+    elif result.diagnostic_decision == "partial":
+        # Mixed selections skip outstanding_work, but GDA must see objections to confirmed faults.
+        confirmed = {
+            pin for row in result.results if row.decision == "CONCLUDE" for pin in row.mechanisms
+        }
+        for _, event in tx.pending(case_id, actor):
+            if event["kind"] != "closed" or event.get("outcome") != "REPORTED":
+                continue
+            report = tx.message(case_id, event["message_id"])
+            if (report.get("hypothesis") in confirmed and report.get("coverage") == "PARTIAL"
+                    and report.get("verdict") == "REFUTED"):
+                return {"outcome": "REJECTED", "reason_code": "INVESTIGATION_PENDING",
+                        "guidance": "Review the incoming partial refutation before finishing."}
     if review := _coverage_review(tx, case_id, actor, journal, rows):
         return review
     if gap:
