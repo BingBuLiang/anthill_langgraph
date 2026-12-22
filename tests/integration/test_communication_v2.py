@@ -598,3 +598,40 @@ async def test_short_versions_on_wire_and_exact_pins_in_storage(tmp_path, monkey
         assert graph.claims[ids["C1"]].statement == "H1@1"
         assert report["references"] == [ids["C1"] + "@2"]
         assert report["hypothesis"] == ids["H1"] + "@1"
+
+
+async def test_request_without_references_survives_retracted_grounding(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "retracted.db")
+    turns = Counter()
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        view = ctx["projection"]
+        if role == HVA:
+            [message] = [event["message"] for event in ctx["events"]]
+            assert message["hypothesis"] == "H1@1"
+            assert not message.get("references")
+            assert "E1" in view["material_refs"]
+            assert not view["cognition"]["relations"]
+            return [inconclusive(message["message_id"], "No active grounding."), WAIT]
+        if turns[role] == 1:
+            append_observation(store)
+            return [RECORD_SAMPLE]
+        if turns[role] == 2:
+            return [("record_hypotheses", {"hypotheses": [
+                {"mechanism": "Path is blocked.", "sources": ["E1"]},
+            ]})]
+        if turns[role] == 3:
+            [edge] = view["cognition"]["relations"]
+            return [
+                ("request", {"receiver": HVA, "hypothesis": "H1"}),
+                ("retract_relation", {"relation_ref": edge["ref"], "reason": "Wrong basis."}),
+                WAIT,
+            ]
+        return [WAIT]
+
+    await diagnose(store, monkeypatch, respond)
+    with store.transaction(write=False) as tx:
+        [report] = formal_reports(tx, CASE)
+        assert report["hypothesis"] == tx.message(CASE, "Q1")["hypothesis"]

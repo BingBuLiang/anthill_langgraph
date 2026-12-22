@@ -177,6 +177,7 @@ class Event:
     load: Ranges = Ranges()
     old: Ranges = Ranges()
     gap: bool = False
+    assignment_pins: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -388,8 +389,8 @@ def communication_roots(tx, case, actor, admitted, resolved, attempts):
     _check_attempts((case, actor), attempts)
     request = tx.active_request(case, actor)
     if request in admitted and (target := formal_request(tx, case, request)):
-        pins = direct_evidence(target, at_message(request, "sent"))
-        pins.update(tx.message(case, request).get("references", ()))
+        grounding = direct_evidence(target, at_message(request, "sent"))
+        pins = grounding.union(tx.message(case, request).get("references", ()))
         ranges, gap = _basis(pins, lookup)
         pending = ranges
         sequences = {f"event:{seq}" for seq, row in tx.confirmed(case, actor)
@@ -399,7 +400,8 @@ def communication_roots(tx, case, actor, admitted, resolved, attempts):
             delivered |= bool(sequences & attempt.included)
             if delivered and attempt.completed:
                 pending -= attempt.actual
-        yield Event((case, actor), request, "assignment", ranges, pending, gap=gap)
+        yield Event((case, actor), request, "assignment", ranges, pending, gap=gap,
+                    assignment_pins=frozenset(grounding))
     for report in formal_reports(tx, case, receiver=actor):
         if report["message_id"] in admitted:
             relations = at_message(report["message_id"], "closed")
@@ -507,6 +509,9 @@ def request_facts(tx, case, actor, events, *, require_protection=False):
             continue
         mid = message["message_id"]
         admitted.add(mid)
+        # INFORM exposes citations without scheduling their bodies for delivery.
+        if message["primitive"] == "INFORM":
+            continue
         pins = {p for p in message.get("references", ()) if p.startswith("E")}
         if message.get("verdict"):
             basis = tx.message(case, mid, include_basis=True)["claim_basis"]

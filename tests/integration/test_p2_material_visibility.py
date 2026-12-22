@@ -388,3 +388,38 @@ async def test_shared_basis_remains_valid_after_first_personal_inspection(tmp_pa
     )
     assert result.status == CaseStatus.COMPLETED and replay.reads == 1
     assert result.diagnosis_result.diagnostic_decision == "partial"
+
+
+async def test_verifier_inform_wakes_waiting_owner_without_delivering_body(tmp_path, monkeypatch):
+    from test_runtime_evaluation import CANDIDATE, FACT, GDA, HVA, RECORD_SAMPLE, append_observation
+
+    store = SQLiteDomainStore(tmp_path / "inform.db")
+    turns = Counter()
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        if role == HVA:
+            if n == 1:
+                append_observation(store)
+                return [RECORD_SAMPLE]
+            if n == 2:
+                return [("inform", {"receiver": GDA, "references": [FACT]})]
+            return [WAIT]
+        assert role == GDA
+        if n == 1:
+            return [CANDIDATE]
+        if n == 2:
+            return [("request", {"receiver": HVA, "hypothesis": "H1"}), WAIT]
+        if n == 3:
+            [event] = ctx["events"]
+            assert event["message"]["primitive"] == "INFORM"
+            assert event["source_only_refs"] == [FACT]
+            assert FACT not in ctx["projection"]["material_refs"]
+            return [("inspect_evidence", {"ref": FACT})]
+        assert FACT in ctx["projection"]["material_refs"]
+        return [WAIT]
+
+    await diagnose(store, monkeypatch, respond)
+    assert turns[GDA] >= 4

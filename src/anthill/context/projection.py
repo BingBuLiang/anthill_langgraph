@@ -658,7 +658,14 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     incoming = incoming_relations(state) if role != SCOPING else {}
     dependencies = set()
     for event in events:
-        pins = _message_evidence(event.get("message", {}), state, available, incoming)
+        message = event.get("message", {})
+        pins = _message_evidence(message, state, available, incoming)
+        # The assignment can outlive a grounding edge. Keep its evidence separate
+        # from the current graph and recheck access before projecting it.
+        if message.get("primitive") == "REQUEST" and message.get("hypothesis") in available:
+            for root in request.facts.active:
+                if root.kind == "assignment" and root.identity == message["message_id"]:
+                    pins.update(pin for pin in root.assignment_pins - pins if can_view(pin))
         if pins:
             by_message[event["sequence"]].update(pins)
             dependencies.update(pins)
