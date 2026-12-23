@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from test_p30_nested_resource_budget import READ, SCOPE, ReadEnvironment
+from test_ca_a_structural_discovery import ADDRESS, read, run_captures
 from test_runtime_evaluation import (
     CASE,
     GDA,
@@ -124,3 +125,127 @@ async def test_truncated_handoff_has_two_bounded_corrections(tmp_path, monkeypat
         assert tx.handoff_count(CASE) == 1 and len(wires) == 6
         assert sum(e["kind"] == "model_failure" for e in tx.diagnosis_events(CASE)) == 2
         assert tx.budget(CASE)[1].used[Budget.LLM_REGULAR_CALL] == 3
+
+
+@pytest.mark.parametrize("empty_turns", [1, 2])
+async def test_no_action_recovery_keeps_scoping_menu(tmp_path, monkeypatch, empty_turns):
+    store = SQLiteDomainStore(tmp_path / "no-action.db")
+    menus, turns = [], []
+
+    def respond(ctx):
+        if ctx["capability"] == GDA:
+            if not any(t["capability"] == GDA for t in turns):
+                assert ctx["events"][0]["message"]["references"] == ["EXAMPLE"]
+            turns.append(ctx)
+            return [WAIT]
+        turns.append(ctx)
+        n = len(turns)
+        assert "handoff" not in ctx
+        assert {"read_cli", "record_evidence", "record_topology"} <= menus[-1]
+        if n <= empty_turns:
+            return []
+        if n == empty_turns + 1:
+            assert ctx["stall_feedback"]["reason_code"] == "NO_ACTION"
+            assert ctx["stall_feedback"]["remaining_corrections"] == 3 - empty_turns
+            return [read("ip addr")]
+        if n == empty_turns + 2:
+            assert ctx.get("stall_feedback", {}).get("reason_code") != "NO_ACTION"
+            return [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})]
+        if n == empty_turns + 3:
+            return [("record_topology", {"sources": ["E1"], "basis": "observed",
+                                         "nodes": [{"id": "EXAMPLE", "type": "device"}]})]
+        if n == empty_turns + 4:
+            assert ctx["projection"]["topology"]["nodes"]
+            return []
+        assert n == empty_turns + 5
+        assert ctx["projection"]["topology"]["nodes"]
+        assert ctx["stall_feedback"]["remaining_corrections"] == 2
+        return [("handoff", {"receiver": GDA, "references": ["EXAMPLE"]})]
+
+    def prose(ctx, payload):
+        choice = payload["choices"][0]
+        if not choice["message"]["tool_calls"]:
+            choice["finish_reason"] = "stop"
+            choice["message"] = {"role": "assistant", "content": "<plan>Continue exploration.</plan>"}
+
+    _, _, reads = await run_captures(store, monkeypatch, respond, {"EXAMPLE": {"ip addr": ADDRESS}},
+                                     root=SCOPE, menus=menus, wire_reply=prose)
+    assert reads == [("EXAMPLE", "ip addr")]
+    with store.transaction(write=False) as tx:
+        assert tx.handoff_count(CASE) == 1
+        assert len(tx.observations(CASE)) == 1
+        assert sum(e.get("outcome") == "NO_ACTION" for e in tx.diagnosis_events(CASE)) == empty_turns + 1
+
+
+async def test_three_no_actions_offer_existing_bounded_handoff(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "no-action-exhausted.db")
+    menus, scoping = [], []
+
+    def respond(ctx):
+        if ctx["capability"] == GDA:
+            return [WAIT]
+        scoping.append(ctx)
+        if len(scoping) <= 3:
+            assert "handoff" not in ctx
+            assert "read_cli" in menus[-1]
+            return []
+        assert len(scoping) == 4
+        assert menus[-1] == {"handoff"}
+        assert ctx["handoff"]["reason_code"] == "NO_ACTION"
+        assert ctx["handoff"]["attempt"] == 1
+        return [PARTIAL]
+
+    def prose(ctx, payload):
+        choice = payload["choices"][0]
+        if not choice["message"]["tool_calls"]:
+            choice["finish_reason"] = "stop"
+            choice["message"] = {"role": "assistant", "content": "<plan>Continue exploration.</plan>"}
+
+    await diagnose(store, monkeypatch, respond, root=SCOPE, environment=ReadEnvironment(),
+                   menus=menus, wire_reply=prose)
+    with store.transaction(write=False) as tx:
+        assert tx.handoff_count(CASE) == 1
+        assert not tx.observations(CASE)
+        assert sum(e.get("outcome") == "NO_ACTION" for e in tx.diagnosis_events(CASE)) == 3
+
+
+def test_no_action_corrections_are_derived_from_committed_journal():
+    actor = "scoping"
+    empty = {"kind": "response", "actor": actor, "outcome": "NO_ACTION"}
+    action = {"kind": "response", "actor": actor, "outcome": "ACTIONS"}
+    journal = [empty, {**empty, "actor": "other"}, empty]
+    for expected, prefix in [(2, journal[:1]), (1, journal), (2, [*journal, action, empty])]:
+        notice = {}
+        assert scoping_handoff(prefix, actor=actor, notice=notice) is None
+        assert notice["remaining_corrections"] == expected
+    assert scoping_handoff([*journal, empty], actor=actor) == ("NO_ACTION", 1)
+    notice = {}
+    assert scoping_handoff([action] * 13 + [empty], actor=actor, notice=notice) is None
+    assert notice["remaining_corrections"] == 1
+    assert scoping_handoff([action] * 14 + [empty], actor=actor) == ("SCOPING_STALLED", 1)
+
+
+async def test_no_action_recovery_does_not_extend_regular_budget(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "no-action-budget.db")
+    menus = []
+
+    def respond(ctx):
+        if ctx["capability"] == GDA:
+            return [WAIT]
+        if len(menus) == 1:
+            return []
+        assert menus[-1] == {"handoff"}
+        assert ctx["handoff"]["reason_code"] == "REGULAR_CALLS_EXHAUSTED"
+        return [PARTIAL]
+
+    def prose(ctx, payload):
+        choice = payload["choices"][0]
+        if not choice["message"]["tool_calls"]:
+            choice["finish_reason"] = "stop"
+            choice["message"] = {"role": "assistant", "content": "<plan>Explore.</plan>"}
+
+    await diagnose(store, monkeypatch, respond, root=SCOPE, menus=menus, wire_reply=prose,
+                   quotas={Budget.LLM_REGULAR_CALL: 1})
+    with store.transaction(write=False) as tx:
+        assert tx.handoff_count(CASE) == 1
+        assert sum(e.get("outcome") == "NO_ACTION" for e in tx.diagnosis_events(CASE)) == 1

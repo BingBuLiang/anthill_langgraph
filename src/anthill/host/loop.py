@@ -76,6 +76,7 @@ from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
 
 PROVIDER_BACKOFF = (1, 2)
 HANDOFF_ATTEMPTS = 3
+SCOPING_NO_ACTION_LIMIT = 3
 SCOPING_CORRECTIONS = 12
 READ_BLOCK_ROUNDS = 5
 READ_RECOVERY_ROUNDS = 10
@@ -89,6 +90,7 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None):
     archive_intervals = {}
     pending = None
     idle = 0
+    no_actions = 0
     for event in journal:
         if event.get("actor") != actor:
             continue
@@ -98,7 +100,8 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None):
             pending = offer["reason_code"], offer["attempt"] + 1
         elif kind == "response":
             idle += 1
-            if event["outcome"] == "NO_ACTION" and not pending:
+            no_actions = no_actions + 1 if event["outcome"] == "NO_ACTION" else 0
+            if no_actions >= SCOPING_NO_ACTION_LIMIT and not pending:
                 pending = "NO_ACTION", 1
         elif kind == "action":
             name = event["name"]
@@ -158,7 +161,17 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None):
         return pending
     if idle >= STALL_ROUNDS + SCOPING_CORRECTIONS:
         return "SCOPING_STALLED", 1
-    if idle >= STALL_ROUNDS and notice is not None:
+    if no_actions and notice is not None:
+        notice.update(
+            reason_code="NO_ACTION",
+            remaining_corrections=min(SCOPING_NO_ACTION_LIMIT - no_actions,
+                                      STALL_ROUNDS + SCOPING_CORRECTIONS - idle),
+            guidance="Your previous response contained no native tool calls. No tool was executed. "
+                     "Use the available native tools to continue authorized physical topology exploration, "
+                     "record supported structure, or hand off with relevant topology references. "
+                     "Do not invent links.",
+        )
+    elif idle >= STALL_ROUNDS and notice is not None:
         notice.update(
             reason_code="SCOPING_STALLED", idle_rounds=idle,
             remaining_corrections=STALL_ROUNDS + SCOPING_CORRECTIONS - idle,
@@ -1245,7 +1258,14 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
                 wait = False
         if wait and not finish_rejected and not tx.pending(case_id, actor):
             owner, _ = tx.execution(case_id)
-            if actor != owner or not _handoff_offer(tx, case_id, owner):
+            notice = {}
+            offer = _handoff_offer(tx, case_id, owner, notice=notice) if actor == owner else None
+            # Only initial Scoping may retry a prose-only turn without a wakeup.
+            correction = (
+                actor == owner and row["capability"] == SCOPING and not invocation.get("handoff")
+                and not message["tool_calls"] and notice.get("reason_code") == "NO_ACTION"
+            )
+            if not offer and not correction:
                 tx.change_status(case_id, actor, "RUNNING", "SUSPENDED")
         # FINISH and REPORT corrections may have cancelled the requested wait.
         exhausted_read = (guarded and not progressed
