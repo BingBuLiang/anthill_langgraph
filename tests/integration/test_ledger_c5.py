@@ -15,6 +15,7 @@ from test_diagnostic_ledger import (
     CAPTURES,
     COMMAND,
     actions,
+    device_progress,
     handoff,
     item,
     rows,
@@ -65,10 +66,10 @@ async def test_enroll_after_shared_discovery_then_reopen_one_task(tmp_path):
         pending = [item("CE", refs=[], note=""), item("CE", "OSPF", refs=[], note="")]
         for task in actors:
             register(task, item("CE"))
-            assert tx.ledger_entries(CASE, task) == pending
+            assert device_progress(tx.ledger_entries(CASE, task)) == pending
         register("T1", item("CE", "OSPF", "IRRELEVANT", note="Task only covers VLAN tagging."))
         assert tx.ledger_entries(CASE, "T1")[1]["status"] == "IRRELEVANT"
-        assert tx.ledger_entries(CASE, "T2") == pending
+        assert device_progress(tx.ledger_entries(CASE, "T2")) == pending
         register("T1", item("CE", "OSPF", "INVESTIGATING", note="Check new scope."))
     assert rows(store, "T1")[1]["status"] == "INVESTIGATING"
     assert rows(store, "T2") == pending and not rows(store)
@@ -89,9 +90,9 @@ async def test_inform_before_handoff_then_explicit_fourth_device(tmp_path, monke
             assert not rows(store)
             return [update(item("D")), WAIT]
         if len(actions(store)) == 1:
-            assert set(ctx["projection"]["diagnostic_ledger"]) == set("ABC")
+            assert set(ctx["projection"]["diagnostic_ledger"]["DEVICE"]) == set("ABC")
             return [update(item("D"))]
-        assert set(ctx["projection"]["diagnostic_ledger"]) == set("ABCD")
+        assert set(ctx["projection"]["diagnostic_ledger"]["DEVICE"]) == set("ABCD")
         return [WAIT]
 
     await scenario(store, monkeypatch, respond, menus=menus, readable=set("ABCD"))
@@ -109,7 +110,7 @@ async def test_compact_review_then_locate_each_gap_after_restart(tmp_path, monke
         # As in W3, simulate provider pressure without changing the capacity limit.
         ctx = json.loads(messages[-1]["content"])
         if ctx.get("capability") == GDA:
-            device = ctx["projection"]["diagnostic_ledger"]["B"]
+            device = ctx["projection"]["diagnostic_ledger"]["DEVICE"]["B"]
             if device.get("refs") or any(
                 f["status"] == "INVESTIGATED" for f in device.get("features", ())
             ):
@@ -134,15 +135,16 @@ async def test_compact_review_then_locate_each_gap_after_restart(tmp_path, monke
 
     def attempt(n, ctx):
         view = ctx["projection"]
-        device = view["diagnostic_ledger"]["B"]
+        device = view["diagnostic_ledger"]["DEVICE"]["B"]
         assert "refs" not in device
         pending = names if n <= 2 else names[1:] if n <= 4 else []
         assert device.get("features", []) == [
-            {"feature": name, "status": "PENDING"} for name in pending
+            {"item_id": f"I{names.index(name)+2}", "feature": name, "status": "PENDING"}
+            for name in pending
         ]
         if n == 1:
             review = ctx["events"][0]["system"]
-            assert review["open_items"] == [item(feature=name) for name in names]
+            assert device_progress(review["open_items"]) == [item(feature=name) for name in names]
         if n in (2, 4):
             [error] = view["feedback"]
             assert error["reason_code"] == "COVERAGE_INCOMPLETE"
@@ -165,7 +167,9 @@ async def test_compact_review_then_locate_each_gap_after_restart(tmp_path, monke
     ]
     audit = snapshot(store)
     assert audit and audit["results"] == ["R1"]
-    assert audit["tasks"]["T0"] == [checked(), *(checked(feature=name) for name in names)]
+    assert device_progress(audit["tasks"]["T0"]) == [
+        checked(), *(checked(feature=name) for name in names),
+    ]
 
 
 async def test_read_config_and_finish_then_review_detected_features(tmp_path, monkeypatch):
@@ -196,7 +200,8 @@ async def test_read_config_and_finish_then_review_detected_features(tmp_path, mo
             assert ctx["events"][0]["system"]["added_features"] == names
             return [FINISH]
         if n == 3:
-            assert ctx["events"][0]["system"]["open_items"] == [item(feature=f) for f in names]
+            review = ctx["events"][0]["system"]
+            assert device_progress(review["open_items"]) == [item(feature=f) for f in names]
             return [update(*reviewed)]
         assert n == 4
         return [FINISH]
@@ -263,7 +268,7 @@ async def test_last_call_cannot_force_complete(tmp_path, monkeypatch):
     audit = snapshot(store)
     assert audit and audit["reason"] == "BUDGET_EXHAUSTED"
     assert not audit["results"] and result.diagnosis_result is None
-    assert audit["tasks"]["T0"] == [item(note="", refs=[])]
+    assert device_progress(audit["tasks"]["T0"]) == [item(note="", refs=[])]
     assert len(wires) == 12
     assert [a["reason_code"] for a in actions(store, "finish_diagnosis")] == [
         "COVERAGE_REVIEW", "COVERAGE_INCOMPLETE",
@@ -326,7 +331,7 @@ async def test_q37_original_actions_cannot_close_detected_features(tmp_path, mon
             assert {(r["device"], r["feature"], r["status"]) for r in rows(store)} == {
                 (d, f, "PENDING") for d, f in expected
             }
-            visible = ctx["projection"]["diagnostic_ledger"]
+            visible = ctx["projection"]["diagnostic_ledger"]["DEVICE"]
             assert set(visible) == devices
             assert all(r["status"] == "PENDING" for r in visible.values())
             assert {(d, f["feature"], f["status"]) for d, r in visible.items()
@@ -351,7 +356,7 @@ async def test_q37_original_actions_cannot_close_detected_features(tmp_path, mon
         if not turns[actor]:
             if len(actions(store, "finish_diagnosis")) == 1:
                 assert ctx["projection"]["feedback"][0]["reason_code"] == "COVERAGE_REVIEW"
-                review = ctx["events"][0]["system"]["open_items"]
+                review = device_progress(ctx["events"][0]["system"]["open_items"])
                 assert {(r["device"], r["feature"]) for r in review} == detected
                 return [FINISH]
             return [WAIT]

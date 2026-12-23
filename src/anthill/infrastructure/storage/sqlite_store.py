@@ -203,6 +203,7 @@ class DomainTransaction:
     ) -> None:
         self._db = db
         self._raw_for = raw_for
+        self._checked_ledgers = set()
 
     def raw_outputs(self, case_id: str) -> RawOutputStore:
         if self._raw_for is None:
@@ -513,6 +514,7 @@ class DomainTransaction:
             yield
         except BaseException:
             self._db.execute("ROLLBACK TO action")
+            self._checked_ledgers.clear()
             raise
         finally:
             self._db.execute("RELEASE action")
@@ -546,35 +548,105 @@ class DomainTransaction:
             "SELECT task_id, scope FROM diagnostic_tasks WHERE case_id=?", (case_id,),
         )}
 
-    def ensure_ledger_devices(self, case_id, task_id, devices):
-        self._db.executemany(
-            """INSERT INTO diagnostic_ledger(case_id, task_id, device, status)
-               VALUES (?, ?, ?, 'PENDING') ON CONFLICT DO NOTHING""",
-            ((case_id, task_id, device) for device in devices),
+    def check_ledger(self, case_id, task_id):
+        key = case_id, task_id
+        if key in self._checked_ledgers:
+            return
+        high, count, last = self._one(
+            """SELECT ledger_high_water, COUNT(seq), COALESCE(MAX(seq),0)
+               FROM diagnostic_tasks LEFT JOIN diagnostic_ledger_identity USING(case_id,task_id)
+               WHERE case_id=? AND task_id=? GROUP BY ledger_high_water""", *key,
         )
+        if high != count or high != last or self._db.execute(
+            """SELECT 1 FROM diagnostic_ledger LEFT JOIN diagnostic_ledger_identity
+               USING(case_id,task_id,seq) WHERE case_id=? AND task_id=? AND scope IS NULL""", key,
+        ).fetchone():
+            raise ContractViolation("LEDGER_IDENTITY_INCONSISTENT")
+        self._checked_ledgers.add(key)
+
+    def _ledger_seq(self, case_id, task_id, scope, device, feature):
+        key = case_id, task_id
+        query = "SELECT seq FROM diagnostic_ledger_identity WHERE case_id=? AND task_id=? AND "
+        if scope == "TASK":
+            row = self._db.execute(query + "scope='TASK' AND feature=?", (*key, feature)).fetchone()
+        elif feature is None:
+            row = self._db.execute(query + "scope='DEVICE' AND device=? AND feature IS NULL",
+                                   (*key, device)).fetchone()
+        else:
+            row = self._db.execute(query + "scope='DEVICE' AND device=? AND feature=?",
+                                   (*key, device, feature)).fetchone()
+        if row:
+            return row["seq"]
+        self.check_ledger(*key)
+        seq = self._one(
+            """UPDATE diagnostic_tasks SET ledger_high_water=ledger_high_water+1
+               WHERE case_id=? AND task_id=? RETURNING ledger_high_water""", *key,
+        )[0]
+        self._db.execute(
+            "INSERT INTO diagnostic_ledger_identity VALUES (?,?,?,?,?,?)",
+            (*key, seq, scope, device, feature),
+        )
+        return seq
+
+    def ensure_ledger_devices(self, case_id, task_id, devices):
+        return self._ensure_ledger(case_id, task_id, ((d, None) for d in sorted(devices)))
 
     def ensure_ledger_features(self, case_id, task_id, features):
-        self._db.executemany(
-            """INSERT INTO diagnostic_ledger(case_id, task_id, device, feature, status)
-               VALUES (?, ?, ?, ?, 'PENDING') ON CONFLICT DO NOTHING""",
-            ((case_id, task_id, device, feature) for device, feature in features),
-        )
+        return self._ensure_ledger(case_id, task_id, features)
+
+    def _ensure_ledger(self, case_id, task_id, features):
+        return self._db.executemany(
+            """INSERT INTO diagnostic_ledger(case_id,task_id,seq,status)
+               VALUES (?,?,?,'PENDING') ON CONFLICT(case_id,task_id,seq) DO NOTHING""",
+            ((case_id, task_id, self._ledger_seq(case_id, task_id, "DEVICE", device, feature))
+             for device, feature in features),
+        ).rowcount
 
     def upsert_ledger(self, case_id, task_id, items):
-        self._db.executemany(
-            """INSERT INTO diagnostic_ledger(case_id, task_id, device, feature, status, refs, note)
-               VALUES (?1, ?2, ?3, ?4, ?5, coalesce(?6, '[]'), coalesce(?7, ''))
-               ON CONFLICT DO UPDATE SET
-                   status=excluded.status, refs=coalesce(?6, refs), note=coalesce(?7, note)
-               WHERE status<>excluded.status OR refs<>?6 OR note<>?7""",
-            ((case_id, task_id, item.device, item.feature, item.status,
-              dumps(item.refs) if "refs" in item.model_fields_set else None,
-              item.note if "note" in item.model_fields_set else None) for item in items),
-        )
+        ids = []
+        changed = 0
+        for item in items:
+            seq = self._ledger_seq(case_id, task_id, item.scope, item.device, item.feature)
+            changed += self._db.execute(
+                """INSERT INTO diagnostic_ledger(case_id,task_id,seq,status,refs,note)
+                   VALUES (?,?,?,?,?,?) ON CONFLICT(case_id,task_id,seq) DO UPDATE SET
+                   status=excluded.status, refs=excluded.refs, note=excluded.note
+                   WHERE status<>excluded.status OR refs<>excluded.refs OR note<>excluded.note""",
+                (case_id, task_id, seq, item.status, dumps(item.refs), item.note),
+            ).rowcount
+            ids.append(f"I{seq}")
+        return changed, ids
+
+    def restore_ledger_progress(self, case_id, task_id):
+        return self._db.execute(
+            """INSERT INTO diagnostic_ledger(case_id,task_id,seq,status)
+               SELECT case_id,task_id,seq,'PENDING' FROM diagnostic_ledger_identity
+               WHERE case_id=? AND task_id=? ON CONFLICT(case_id,task_id,seq) DO NOTHING""",
+            (case_id, task_id),
+        ).rowcount
+
+    def ledger_identities(self, case_id, task_id):
+        return [dict(row) for row in self._db.execute(
+            """SELECT 'I'||seq AS item_id, scope, device, feature, status IS NULL AS missing
+               FROM diagnostic_ledger_identity LEFT JOIN diagnostic_ledger
+               USING(case_id,task_id,seq)
+               WHERE case_id=? AND task_id=? ORDER BY seq""", (case_id, task_id),
+        )]
+
+    def ledger_item(self, case_id, task_id, seq):
+        row = self._db.execute(
+            """SELECT 'I'||seq AS item_id, scope, device, feature, status, refs, note
+               FROM diagnostic_ledger_identity LEFT JOIN diagnostic_ledger
+               USING(case_id,task_id,seq)
+               WHERE case_id=? AND task_id=? AND seq=?""", (case_id, task_id, seq),
+        ).fetchone()
+        if row is not None:
+            return dict(row) | {"refs": loads(row["refs"]) if row["refs"] else []}
 
     def ledger_entries(self, case_id, task_id):
         return [dict(row) | {"refs": loads(row["refs"])} for row in self._db.execute(
-            """SELECT device, feature, status, refs, note FROM diagnostic_ledger
+            """SELECT 'I'||seq AS item_id, scope, device, feature, status, refs, note
+               FROM diagnostic_ledger_identity JOIN diagnostic_ledger USING(case_id,task_id,seq)
                WHERE case_id=? AND task_id=? ORDER BY device, feature""", (case_id, task_id),
         )]
 

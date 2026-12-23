@@ -754,7 +754,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             # A concurrent property update can invalidate a HANDOFF pin before first input.
             # Show only current authorized hints, without granting the replacement pin.
             shown = {r["id"] for r in output["topology"]["nodes"]}
-            devices = {entry["device"] for entry in entries}
+            devices = {e["device"] for e in entries if e["scope"] == "DEVICE"}
             missing = {
                 key: [v.value for v in node.properties["observed_features"]]
                 for key, node in selection.nodes.items()

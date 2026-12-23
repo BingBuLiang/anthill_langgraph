@@ -150,7 +150,8 @@ def test_new_schema_only_creates_current_tables(store):
         "cases", "observations",
         "topology_nodes", "topology_edges",
         "budget_ledgers", "case_inventories", "diagnosis_events", "evidence_spans",
-        "diagnostic_tasks", "diagnostic_ledger", "messages", "instances", "inbox", "model_turns", "open_requests",
+        "diagnostic_tasks", "diagnostic_ledger_identity", "diagnostic_ledger",
+        "messages", "instances", "inbox", "model_turns", "open_requests",
     }
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         assert tx.get(CASE_ID).status is CaseStatus.CREATED
@@ -297,3 +298,65 @@ def test_short_ids_persist_through_revisions_and_retirement(store):
         graph = tx.topology(CASE_ID)
         assert graph.nodes["a"].properties["n"][0].value is True
         assert graph.edges["e2"].reason == "retired"
+
+
+def test_ledger_allocation(store):
+    key = CASE_ID, "T0"
+    with store.transaction() as tx:
+        tx.add_task(*key, ())
+        trace = []
+        tx._db.set_trace_callback(trace.append)
+        devices = [f"D{i}" for i in range(50)]
+        features = [(d, f"Port {i}") for d in devices for i in range(10)]
+        for scale in (1, 0):
+            assert tx.ensure_ledger_devices(*key, devices) == 50 * scale
+            assert tx.ensure_ledger_features(*key, features) == 500 * scale
+        assert sum("MAX(seq)" in s for s in trace) == 1
+        assert {r["item_id"] for r in tx.ledger_entries(*key)} == {f"I{i+1}" for i in range(550)}
+        with pytest.raises(RuntimeError), tx.savepoint():
+            tx.ensure_ledger_devices(*key, ["temporary"])
+            raise RuntimeError
+        tx.ensure_ledger_devices(*key, ["real"])
+    with store.transaction(write=False) as tx:
+        assert tx.ledger_entries(*key)[-1]["item_id"] == "I551"
+        assert tx.ledger_entries(*key)[-1]["device"] == "real"
+
+
+def test_concurrent_ledger_keys(store):
+    from types import SimpleNamespace
+
+    key = CASE_ID, "T0"
+    with store.transaction() as tx:
+        tx.add_task(*key, ())
+        tx.add_task(CASE_ID, "T1", ())
+    start = Barrier(2)
+
+    def register(port):
+        start.wait()
+        with store.transaction() as tx:
+            items = [SimpleNamespace(scope=scope, device=device, feature=name,
+                                     status="PENDING", refs=[], note="")
+                     for scope, device, name in [
+                         ("TASK", None, "Path"), ("DEVICE", "CE", None),
+                         ("DEVICE", "CE", port), ("DEVICE", "CE", "Path"),
+                         ("DEVICE", "PE", "Path")]]
+            return tx.upsert_ledger(*key, items)
+
+    with ThreadPoolExecutor(2) as pool:
+        a, b = pool.map(register, ("port1", "port2"))
+    assert sorted([a[0], b[0]]) == [1, 5]
+    assert a[1][:2] == b[1][:2] == ["I1", "I2"]
+    assert a[1][3:] == b[1][3:] == ["I4", "I5"]
+    assert {a[1][2], b[1][2]} == {"I3", "I6"}
+    with store.transaction() as tx:
+        assert len(tx.ledger_entries(*key)) == len(tx.ledger_identities(*key)) == 6
+        for scope, device, feature in [("TASK", None, None), ("DEVICE", None, "a"),
+                                       ("TASK", "CE", "a"), ("TASK", None, "Path"),
+                                       ("DEVICE", "CE", None), ("DEVICE", "CE", "Path"),
+                                       ("DEVICE", " ", None), ("TASK", None, "\t")]:
+            with pytest.raises(sqlite3.IntegrityError):
+                tx._db.execute("INSERT INTO diagnostic_ledger_identity VALUES (?,?,?,?,?,?)",
+                               (*key, 7, scope, device, feature))
+        with pytest.raises(sqlite3.IntegrityError):
+            tx._db.execute("INSERT INTO diagnostic_ledger(case_id,task_id,seq,status) "
+                           "VALUES (?,'T1',1,'PENDING')", (CASE_ID,))

@@ -28,7 +28,18 @@ def update(*items):
     return "update_ledger", {"items": list(items)}
 
 
+def device_progress(entries):
+    """Check the new identity fields and compare the original DEVICE payload exactly."""
+    assert len({r["item_id"] for r in entries}) == len(entries)
+    assert all(r["scope"] == "DEVICE" and r["item_id"].startswith("I") for r in entries)
+    return [{k: v for k, v in r.items() if k not in {"scope", "item_id"}} for r in entries]
+
+
 def rows(store, task="T0"):
+    return device_progress(ledger_rows(store, task))
+
+
+def ledger_rows(store, task="T0"):
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         return tx.ledger_entries(CASE, task)
 
@@ -100,13 +111,17 @@ async def test_handoff_batch_and_replay(tmp_path, monkeypatch, refs):
     with sqlite3.connect(store.path) as db:
         for feature in (None, "NAT"):
             with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
-                db.execute("INSERT INTO diagnostic_ledger SELECT * FROM diagnostic_ledger "
+                db.execute("INSERT INTO diagnostic_ledger_identity "
+                           "SELECT case_id,task_id,999,scope,device,feature "
+                           "FROM diagnostic_ledger_identity "
                            "WHERE device='B' AND feature IS ?", (feature,))
     schema = next(t["function"] for t in bodies[-1]["tools"]
                   if t["function"]["name"] == "update_ledger")["parameters"]
-    entry = schema["$defs"]["LedgerEntry"]
-    assert set(entry["properties"]) == {"device", "feature", "status", "refs", "note"}
-    assert entry["required"] == ["device", "feature", "status"]
+    entry = schema["$defs"]["LedgerWrite"]
+    assert set(entry["properties"]) == {
+        "scope", "item_id", "device", "feature", "status", "refs", "note",
+    }
+    assert entry["required"] == ["status"]
     assert schema["properties"]["items"]["minItems"] == 1
 
 
@@ -223,8 +238,8 @@ async def test_wire_authority_and_knowledge(tmp_path, monkeypatch):
         if n == 7:
             assert rows(store) == [item(refs=[stored_pin(store, pins["h"])], note="revised")]
             assert feedback[1]["result"]["current"].endswith("@2")
-            assert ctx["projection"]["diagnostic_ledger"]["B"] == {
-                "status": "PENDING",
+            assert ctx["projection"]["diagnostic_ledger"]["DEVICE"]["B"] == {
+                "item_id": "I1", "status": "PENDING",
                 "note": "revised",
                 "unavailable_refs": [pins["h"]],
             }
@@ -282,8 +297,8 @@ async def test_transaction_fault_and_committed_prefix(tmp_path, monkeypatch):
         if n == 1:
             return [update(item(status="UNRESOLVED", note="open")),
                     update(item(status="INVESTIGATING"), item("D", "NAT"))]
-        assert ctx["projection"]["diagnostic_ledger"] == {
-            "B": {"status": "UNRESOLVED", "note": "open"},
+        assert ctx["projection"]["diagnostic_ledger"]["DEVICE"] == {
+            "B": {"item_id": "I1", "status": "UNRESOLVED", "note": "open"},
         }
         return [WAIT]
 
@@ -291,17 +306,21 @@ async def test_transaction_fault_and_committed_prefix(tmp_path, monkeypatch):
     assert [e["outcome"] for e in actions(store)] == ["EXECUTED", "FAILED"]
     with store.transaction(write=False) as tx:
         audit = terminal_ledger(tx, CASE)
-        assert audit and audit["tasks"]["T0"] == [item(status="UNRESOLVED", refs=[], note="open")]
+        assert audit and device_progress(audit["tasks"]["T0"]) == [
+            item(status="UNRESOLVED", refs=[], note="open"),
+        ]
     assert rows(store) == [item(status="UNRESOLVED", refs=[], note="open")]
 
 
-def test_schema_33_not_migrated(tmp_path):
+@pytest.mark.parametrize("version", [33, 36])
+def test_schema_not_migrated(tmp_path, version):
     path = tmp_path / "old.db"
     with sqlite3.connect(path) as db:
-        db.execute("PRAGMA user_version=33")
+        db.execute("CREATE TABLE old AS SELECT 1")
+        db.execute(f"PRAGMA user_version={version}")
     original = path.read_bytes()
     for read_only in (False, True):
-        with pytest.raises(ContractViolation, match="unsupported SQLite schema version 33"):
+        with pytest.raises(ContractViolation, match=f"unsupported SQLite schema version {version}"):
             SQLiteDomainStore(path, read_only=read_only)
     assert path.read_bytes() == original
 
@@ -340,7 +359,7 @@ async def test_forced_empty_transfer(tmp_path, monkeypatch):
     def respond(ctx):
         if ctx["capability"] == SCOPING:
             return [handoff()]
-        assert ctx["projection"]["diagnostic_ledger"] == {}
+        assert ctx["projection"]["diagnostic_ledger"]["DEVICE"] == {}
         return [WAIT]
 
     await scenario(store, monkeypatch, respond)
@@ -377,7 +396,7 @@ async def test_task_isolation_and_nonowner(tmp_path, monkeypatch):
                 return [update(item("B", "NAT")), WAIT]
             note = "primary" if actor == actors["root"] else "other"
             return [update(item("B", "NAT", note=note))]
-        [feature] = ctx["projection"]["diagnostic_ledger"]["B"]["features"]
+        [feature] = ctx["projection"]["diagnostic_ledger"]["DEVICE"]["B"]["features"]
         assert feature["note"] == ("primary" if actor == actors["root"] else "other")
         return [WAIT]
 
@@ -434,7 +453,7 @@ async def test_handoff_enqueue_failure_rolls_back_task_and_ledger(tmp_path, monk
 
     def interrupt(tx, case, *args):
         original(tx, case, *args)
-        assert tx.ledger_entries(case, "T0") == expected
+        assert device_progress(tx.ledger_entries(case, "T0")) == expected
         raise RuntimeError("interrupt transfer")
 
     async def restart(store, case, **kwargs):

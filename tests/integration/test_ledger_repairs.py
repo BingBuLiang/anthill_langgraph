@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 from test_ca_a_structural_discovery import read, run_captures
-from test_diagnostic_ledger import CAPTURES, COMMAND, actions, item, rows, update
+from test_diagnostic_ledger import CAPTURES, COMMAND, actions, device_progress, item, rows, update
 from test_feature_recovery import create, deliver, fail
 from test_ledger_c4 import FINISH, checked, workflow
 from test_ledger_w2 import request
@@ -59,7 +59,8 @@ async def test_finish_between_read_and_input(tmp_path, monkeypatch, worker, para
             return [FINISH]
         if n == 3:
             assert feedback["reason_code"] == "COVERAGE_REVIEW"
-            assert ctx["events"][0]["system"]["open_items"] == [item(feature="OSPF")]
+            review = ctx["events"][0]["system"]
+            assert device_progress(review["open_items"]) == [item(feature="OSPF")]
             return [update(item("B", "OSPF", "UNRESOLVED", note="Return route unknown."))]
         if parallel == 2 and n == 4:
             assert rows(store)[1]["status"] == "UNRESOLVED"
@@ -415,11 +416,13 @@ async def test_orphan_before_projecting_ledger(tmp_path, monkeypatch, mode):
 
     def remove_parent():
         with sqlite3.connect(store.path) as db:
-            db.execute("DELETE FROM diagnostic_ledger WHERE device='B' AND feature IS NULL")
+            db.execute("DELETE FROM diagnostic_ledger WHERE seq IN ("
+                       "SELECT seq FROM diagnostic_ledger_identity "
+                       "WHERE device='B' AND feature IS NULL)")
             if mode == "scope":
                 db.execute("UPDATE diagnostic_tasks SET scope='[]'")
             if mode == "unknown":
-                db.execute("UPDATE diagnostic_ledger SET device='D'")
+                db.execute("UPDATE diagnostic_ledger_identity SET device='D'")
 
     async def resume(db, case, **kwargs):
         if mode == "done":
@@ -468,7 +471,7 @@ async def test_orphan_before_projecting_ledger(tmp_path, monkeypatch, mode):
             missing = True
             return [read(COMMAND, "D")]
         assert mode in {"normal", "restart"}
-        assert ctx["projection"]["diagnostic_ledger"]["B"]["status"] == "PENDING"
+        assert ctx["projection"]["diagnostic_ledger"]["DEVICE"]["B"]["status"] == "PENDING"
         assert rows(store) == [item(note="", refs=[]), *children]
         if n == 1:
             return [FINISH]
@@ -497,7 +500,7 @@ async def test_folded_review_then_expired_basis(tmp_path, monkeypatch):
     def count(messages, tools):
         ctx = json.loads(messages[-1]["content"])
         if ctx.get("capability") == GDA:
-            device = ctx["projection"]["diagnostic_ledger"]["B"]
+            device = ctx["projection"]["diagnostic_ledger"]["DEVICE"]["B"]
             if device.get("refs") or any(
                 f["status"] == "INVESTIGATED" for f in device.get("features", ())
             ):
@@ -505,7 +508,7 @@ async def test_folded_review_then_expired_basis(tmp_path, monkeypatch):
         return 100
 
     def attempt(n, ctx):
-        device = ctx["projection"]["diagnostic_ledger"]["B"]
+        device = ctx["projection"]["diagnostic_ledger"]["DEVICE"]["B"]
         assert "refs" not in device
         assert all(f["status"] != "INVESTIGATED" for f in device.get("features", ()))
         if n == 0:
@@ -516,8 +519,8 @@ async def test_folded_review_then_expired_basis(tmp_path, monkeypatch):
             return [update(item(feature="NAT"), dict(checked(feature="Peer"), refs=["E2"]))]
         if n == 4:
             review = ctx["events"][0]["system"]
-            assert review["open_items"] == [item(feature="NAT")]
-            assert device["features"] == [{"feature": "NAT", "status": "PENDING"}]
+            assert device_progress(review["open_items"]) == [item(feature="NAT")]
+            assert device["features"] == [{"item_id": "I2", "feature": "NAT", "status": "PENDING"}]
             return [update(checked(feature="NAT"))]
         if n == 5:
             assert all(row["status"] == "INVESTIGATED" for row in rows(store))
@@ -566,7 +569,9 @@ async def test_last_peer_input_before_budget_exhaustion(tmp_path, monkeypatch):
     [denial] = actions(store, "finish_diagnosis")
     assert denial["reason_code"] == "INVESTIGATION_PENDING"
     assert snapshot(store)["reason"] == "BUDGET_EXHAUSTED"
-    assert snapshot(store)["tasks"]["T0"] == [checked(), item(feature="OSPF", refs=[], note="")]
+    assert device_progress(snapshot(store)["tasks"]["T0"]) == [
+        checked(), item(feature="OSPF", refs=[], note=""),
+    ]
     with store.transaction(write=False) as tx:
         assert tx.saved_result(CASE, "R1")
 
@@ -691,7 +696,7 @@ async def test_pending_origins_survive_publication_faults(tmp_path, which):
             assert "observed_features" not in tx.topology(CASE).nodes["CE"].properties
             assert tx.pending_features(CASE, "CE") == {"OSPF": ["O1", "T1"]}
             assert tx.pending_feature_snapshot(CASE, "CE")[1] == {"OSPF": expected}
-            assert tx.ledger_entries(CASE, "T0")[1:] == initial
+            assert device_progress(tx.ledger_entries(CASE, "T0"))[1:] == initial
             assert len(tx.ledger_entries(CASE, "T1")) == 1
             assert not tx.pending(CASE, peer) and not tx.pending(CASE, root)
     with SQLiteDomainStore(store.path).transaction() as tx:
@@ -704,8 +709,8 @@ async def test_pending_origins_survive_publication_faults(tmp_path, which):
         [fact] = tx.topology(CASE).nodes["CE"].properties["observed_features"]
         assert fact.value == "OSPF" and fact.sources == ["O1"]
         pending = [item("CE", "OSPF", note="", refs=[])]
-        assert tx.ledger_entries(CASE, "T0")[1:] == (initial or pending)
-        assert tx.ledger_entries(CASE, "T1")[1:] == pending
+        assert device_progress(tx.ledger_entries(CASE, "T0"))[1:] == (initial or pending)
+        assert device_progress(tx.ledger_entries(CASE, "T1"))[1:] == pending
         assert tx.budget(CASE)[1].used == budget
         assert deliveries == [
             e for e in tx.diagnosis_events(CASE) if e["kind"] == "material_delivered"

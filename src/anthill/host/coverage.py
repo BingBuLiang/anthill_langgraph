@@ -6,7 +6,8 @@ from anthill.case.ledger import (
     LedgerEntry,
     UpdateLedger,
     handoff_devices,
-    ledger_issue,
+    ledger_issues,
+    ledger_key,
     visible_features,
 )
 from anthill.case.records import current_epochs
@@ -95,6 +96,60 @@ def _pending_config(tx, case, actor, instances, journal, devices):
             return f"Await delivery of configuration feedback on {source.device}."
 
 
+def _registered_devices(tx, case_id, task, journal):
+    """Check committed receipts against immutable identities without replaying judgments."""
+    tx.check_ledger(case_id, task)
+    identities = {r["item_id"]: ledger_key(r) for r in tx.ledger_identities(case_id, task)}
+    instances = tx.instances(case_id)
+    devices = set()
+    replies = {}
+    ordinals = {}
+    for event in journal:
+        if event["kind"] != "action":
+            continue
+        turn = event.get("turn")
+        expected = ordinals.get(turn, 0)
+        ordinals[turn] = expected + 1
+        if event["name"] != "update_ledger" or event["outcome"] != "EXECUTED":
+            continue
+        ordinal = event.get("ordinal")
+        try:
+            actor = event["actor"]
+            instance = instances[actor]
+            if instance["task_id"] != task:
+                continue
+            if turn not in replies:
+                owner, reply, _ = tx.turn(case_id, turn)
+                if owner != actor or reply is None or instance["hypothesis_id"] is not None:
+                    raise ValueError
+                if task == ROOT_TASK and tx.execution(case_id)[0] != actor:
+                    raise ValueError
+                replies[turn] = owner, reply["tool_calls"]
+            owner, calls = replies[turn]
+            if owner != actor or type(ordinal) is not int or ordinal != expected:
+                raise ValueError
+            _, args = tool_arguments(calls[ordinal], {"update_ledger"})
+            batch = UpdateLedger.model_validate(args)
+            ids = event["result"]["item_ids"]
+            if not isinstance(ids, list) or len(set(ids)) != len(ids):
+                raise ValueError
+            for i, (item, item_id) in enumerate(zip(batch.items, ids, strict=True)):
+                key = identities[item_id]
+                if item.locator(i) != (item_id if item.item_id else key):
+                    raise ValueError
+                if key[0] == "DEVICE":
+                    devices.add(key[1])
+        except (KeyError, IndexError, TypeError, ValueError, ContractViolation) as exc:
+            raise ContractViolation(f"LEDGER_RECEIPT_INCONSISTENT: {turn}/{ordinal}") from exc
+    return devices
+
+
+def verify_ledger_recovery(tx, case_id):
+    journal = tx.diagnosis_events(case_id)
+    for task in tx.tasks(case_id):
+        _registered_devices(tx, case_id, task, journal)
+
+
 def _scope(tx, case_id, actor, journal, graph, readable, *, before_input=False):
     pins = tx.tasks(case_id)[ROOT_TASK]
     if not any(e["kind"] == "started" and e["actor"] == actor for e in journal):
@@ -113,22 +168,7 @@ def _scope(tx, case_id, actor, journal, graph, readable, *, before_input=False):
     archive = {pin: row for e in journal if e["kind"] == "topology_archived"
                for pin, row in e["entities"].items() if pin in accepted}
     devices = handoff_devices(graph, pins, readable, archived=archive)
-    # Only committed owner updates count. The original arguments survive ledger loss.
-    replies = {}
-    for event in journal:
-        if (event["kind"] != "action" or event["actor"] != actor
-                or event["name"] != "update_ledger" or event["outcome"] != "EXECUTED"):
-            continue
-        turn = event["turn"]
-        if turn not in replies:
-            owner, reply, _ = tx.turn(case_id, turn)
-            if owner != actor or reply is None:
-                raise ValueError("UNVERIFIED_UPDATE")
-            replies[turn] = reply["tool_calls"]
-        call = replies[turn][event["ordinal"]]
-        _, args = tool_arguments(call, {"update_ledger"})
-        batch = UpdateLedger.model_validate(args)
-        devices.update(item.device.strip().upper() for item in batch.items)
+    devices.update(_registered_devices(tx, case_id, ROOT_TASK, journal))
     if not devices <= readable:
         raise ValueError("UNVERIFIED_DEVICE")
     return devices
@@ -138,7 +178,9 @@ def orphan_devices(tx, case_id, task):
     if task is None:
         return set()
     rows = tx.ledger_entries(case_id, task)
-    return {r["device"] for r in rows} - {r["device"] for r in rows if r["feature"] is None}
+    return {r["device"] for r in rows if r["scope"] == "DEVICE"} - {
+        r["device"] for r in rows if r["feature"] is None
+    }
 
 
 def restore_ledger_devices(tx, case_id, task):
@@ -152,7 +194,7 @@ def restore_ledger_devices(tx, case_id, task):
             devices = _scope(tx, case_id, owner, tx.diagnosis_events(case_id),
                              tx.topology(case_id), tx.get(case_id).task.readable_devices,
                              before_input=True)
-        except (KeyError, IndexError, ValueError) as exc:
+        except (KeyError, IndexError, ValueError, ContractViolation) as exc:
             raise ContractViolation("LEDGER_SCOPE_UNVERIFIED") from exc
         if missing <= devices:
             tx.ensure_ledger_devices(case_id, task, missing)
@@ -206,10 +248,14 @@ def complete_coverage(tx, case_id, actor, instances, journal, allow_text):
         _, select = source_lookup(tx, case, epochs, allow_text)
         visible = select(graph)
         rows = tx.ledger_entries(case_id, ROOT_TASK)
-        actual = {(row["device"], row["feature"]) for row in rows}
+        actual = {(row["device"], row["feature"]) for row in rows if row["scope"] == "DEVICE"}
         expected = set(visible_features(devices, visible))
         gap = _sync_gap(tx, case, instances, devices, graph,
                         visible if allow_text else None, expected & actual)
+    except ContractViolation as exc:
+        if not str(exc).startswith("LEDGER_"):
+            raise
+        return [], "Ledger consistency check failed. Verify the stored scope and receipts."
     except (KeyError, IndexError, ValueError):
         return [], "The investigation scope or a pending configuration window cannot be verified."
 
@@ -217,25 +263,68 @@ def complete_coverage(tx, case_id, actor, instances, journal, allow_text):
         return rows, "An orphaned ledger entry is outside the verified investigation scope."
     missing_devices = {d for d in devices if (d, None) not in actual}
     missing_features = expected - actual
-    if missing_devices or missing_features:
-        tx.ensure_ledger_devices(case_id, ROOT_TASK, missing_devices)
-        tx.ensure_ledger_features(case_id, ROOT_TASK, missing_features)
-        rows = tx.ledger_entries(case_id, ROOT_TASK)
-        if missing_devices:
-            gap = f"Review restored PENDING device {min(missing_devices)}."
-        else:
-            device, feature = min(missing_features)
-            gap = f"Review restored PENDING feature {device} / {feature}."
+    identities = tx.ledger_identities(case_id, ROOT_TASK)
+    missing = [r for r in identities if r["missing"]]
+    if missing_devices or missing_features or missing:
+        try:
+            with tx.savepoint():
+                tx.ensure_ledger_devices(case_id, ROOT_TASK, missing_devices)
+                tx.ensure_ledger_features(case_id, ROOT_TASK, sorted(missing_features))
+                tx.restore_ledger_progress(case_id, ROOT_TASK)
+                rows = tx.ledger_entries(case_id, ROOT_TASK)
+                restored_keys = {ledger_key(row) for row in rows}
+                required = {ledger_key(r) for r in identities}
+                required.update(("DEVICE", d, None) for d in devices)
+                required.update(("DEVICE", d, f) for d, f in expected)
+                if not required <= restored_keys:
+                    raise ContractViolation("LEDGER_RESTORE_INCOMPLETE")
+        except ContractViolation:
+            if missing_devices:
+                name = min(missing_devices)
+            elif missing_features:
+                name = " / ".join(min(missing_features))
+            else:
+                name = missing[0]["item_id"]
+            return [], f"Ledger consistency error. Could not restore {name}. Check scope and retry."
     if gap:
         return rows, gap
-    for row in rows:
-        if row["status"] not in {"INVESTIGATED", "IRRELEVANT"}:
-            name = row["device"] + (f" / {row['feature']}" if row["feature"] else "")
-            return rows, f"{name} is {row['status']}. Investigate or justify exclusion."
+    restored = {r["item_id"] for r in rows if r["scope"] == "DEVICE"
+                and (r["device"], r["feature"]) not in actual}
+    restored.update(r["item_id"] for r in missing)
+    gap = _coverage_gap(tx, case_id, actor, rows, visible, epochs, allow_text)
+    if restored:
+        ids = ", ".join([row["item_id"] for row in rows if row["item_id"] in restored][:5])
+        if len(restored) > 5:
+            ids += f", {len(restored) - 5} more"
+        gap = f"Restored as PENDING ({ids}). Recheck by ID. {gap}"
+    return rows, gap
+
+
+def _coverage_gap(tx, case_id, actor, rows, visible, epochs, allow_text):
     resolve = partial(material, epochs=epochs, allow_model_raw_output=allow_text)
-    entries = (LedgerEntry.model_validate(row) for row in rows)
-    if issue := ledger_issue(tx, case_id, actor, entries, visible, resolve):
-        item, error = issue
-        name = item.device + (f" / {item.feature}" if item.feature else "")
-        return rows, " ".join(filter(None, (name, error.ref, error.guidance)))
-    return rows, None
+    entries = [LedgerEntry.model_validate(row) for row in rows]
+    problems = {}
+    for item in entries:
+        if item.status not in {"INVESTIGATED", "IRRELEVANT"}:
+            problems[item.item_id] = "Continue investigation or justify exclusion."
+    for item, error in ledger_issues(tx, case_id, actor, entries, visible, resolve):
+        code = error.details.get("code", error.code)
+        if code in {"REFERENCE_NOT_DELIVERED", "EVIDENCE_NOT_DELIVERED"}:
+            problems[item.item_id] = f"{code}. Replace with delivered refs or clear refs to reopen."
+        else:
+            problems[item.item_id] = " ".join(filter(None, (error.ref, code, error.guidance)))
+    if not problems:
+        return None
+    messages = []
+    for item in entries:
+        if item.item_id not in problems:
+            continue
+        name = " / ".join(filter(None, (item.device, item.feature)))
+        label = f"{item.item_id} {item.scope} {name} is {item.status}."
+        messages.append(f"{label} {problems[item.item_id]}")
+        if len(messages) == 5:
+            break
+    if len(problems) > len(messages):
+        count = len(problems) - len(messages)
+        messages.append(f"{count} more blocking items omitted. Recheck after updates.")
+    return " ".join(messages)

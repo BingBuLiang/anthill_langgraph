@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 from test_device_features import CASE, GDA, create
-from test_diagnostic_ledger import item
+from test_diagnostic_ledger import device_progress, item
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.ledger import LedgerEntry
@@ -165,7 +165,9 @@ async def test_ledger_fault_rolls_back_only_enrichment(tmp_path, node_first):
             if not node_first:
                 assert create(tx, actor)["status"] == "UPDATED"
         assert not tx.topology(CASE).nodes["CE"].properties
-        assert tx.ledger_entries(CASE, "T0") == [item("CE", refs=[], note=""), closed]
+        assert device_progress(tx.ledger_entries(CASE, "T0")) == [
+            item("CE", refs=[], note=""), closed,
+        ]
         assert not tx.pending(CASE, actor)
         assert tx.feature_backlog(CASE) == ({}, {"CE"})
         assert set(tx.pending_features(CASE, "CE")) == {"BGP", "OSPF"}
@@ -179,7 +181,7 @@ async def test_ledger_fault_rolls_back_only_enrichment(tmp_path, node_first):
         assert tx.budget(CASE)[1].used == used
         assert len(list(tx.actor_events(CASE, actor, kinds=("material_delivered",)))) == 1
         assert [e["added_features"] for _, e in tx.pending(CASE, actor)] == [["BGP", "OSPF"]]
-        assert tx.ledger_entries(CASE, "T0") == [
+        assert device_progress(tx.ledger_entries(CASE, "T0")) == [
             item("CE", refs=[], note=""), closed, item("CE", "OSPF", refs=[], note=""),
         ]
 
@@ -222,8 +224,11 @@ async def test_staged_duplicate_is_scoped_independently_of_node_creator(tmp_path
         assert len(tx.topology(CASE).nodes["CE"].properties["observed_features"]) == 1
         device = item("CE", refs=[], note="")
         for task in ("T1", "T2"):
-            assert tx.ledger_entries(CASE, task) == [device, item("CE", "OSPF", refs=[], note="")]
-        assert tx.ledger_entries(CASE, "T3") == [device] and not tx.pending(CASE, actors["T3"])
+            assert device_progress(tx.ledger_entries(CASE, task)) == [
+                device, item("CE", "OSPF", refs=[], note=""),
+            ]
+        assert device_progress(tx.ledger_entries(CASE, "T3")) == [device]
+        assert not tx.pending(CASE, actors["T3"])
         assert [e["added_features"] for _, e in tx.pending(CASE, actors["T1"])] == [["OSPF"]]
         assert not tx.pending(CASE, actors["T2"])
 

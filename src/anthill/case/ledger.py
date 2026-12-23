@@ -1,6 +1,7 @@
 """Host seeds coverage. GDA judges relevance, supplements scope and revises progress."""
 
 from functools import cache
+from re import fullmatch
 from typing import Literal
 
 from pydantic import Field
@@ -22,37 +23,67 @@ _JUDGMENTS = {"INVESTIGATED", "IRRELEVANT", "UNRESOLVED"}
 
 
 class LedgerEntry(StrictModel):
-    device: str = Field(description="Authorized topology device ID.")
-    feature: str | None = Field(
-        description="Null for device progress. Reuse the exact feature name or add a distinct "
-        "expected function or investigation object.",
-    )
-    status: LedgerStatus = Field(
-        description="Only INVESTIGATED and IRRELEVANT close a row. UNRESOLVED means a gap "
-        "may change the diagnosis.",
-    )
+    scope: Literal["DEVICE", "TASK"] = "DEVICE"
+    item_id: str | None = None
+    device: str | None
+    feature: str | None
+    status: LedgerStatus
     refs: list[str] = Field(
-        default_factory=list,
-        description="Delivered Evidence IDs or exact current Claim/Hypothesis version_refs. "
-        "Omit to retain. Replace stale refs or clear with [] to reopen.",
+        default_factory=list, description="Delivered E or current C/H versions. Replace all or "
+        "clear with []. H alone cannot close.",
     )
     note: str = Field(
-        "", description="On entering INVESTIGATED, IRRELEVANT or UNRESOLVED, give findings "
-        "and scope, exclusion grounds or the gap and impact. Omit to retain. Clear with '' "
-        "only in PENDING or INVESTIGATING.",
+        "", description="Explain findings, exclusion, unknown impact or reopening. Clear with ''.",
     )
+
+
+class LedgerWrite(LedgerEntry):
+    item_id: str = Field(default=None, pattern=r"^I[1-9][0-9]*$")
+    device: str = Field(default=None, description="Authorized DEVICE ID.")
+    feature: str | None = Field(default=None, description="TASK goal or DEVICE function/instance. "
+                                "Explicit null for whole device.")
+
+    def locator(self, index):
+        fields = self.model_fields_set
+
+        def reject(field, reason, message):
+            raise ReferenceIssue("LEDGER", reason, f"items[{index}].{field}", "", guidance=message)
+
+        if self.item_id:
+            for field in ("scope", "device", "feature"):
+                if field in fields:
+                    reject(field, "MIXED_LOCATOR", "With item_id omit scope, device and feature.")
+            return self.item_id
+        if self.scope == "TASK" and "device" in fields:
+            reject("device", "MIXED_LOCATOR", "Omit device for a TASK goal.")
+        if self.scope == "DEVICE" and not self.device:
+            reject("device", "DEVICE_REQUIRED", "Supply a device ID or use scope TASK.")
+        if "feature" not in fields or (self.scope == "TASK" and self.feature is None):
+            reject("feature", "NAME_REQUIRED", "Supply a name or explicit null for a whole device.")
+        feature = self.feature.strip() if self.feature is not None else None
+        if feature == "":
+            reject("feature", "EMPTY", "Supply a nonblank name.")
+        return self.scope, self.device.strip().upper() if self.device else None, feature
+
+
+class LedgerSnapshot(StrictModel):
+    item_id: str
+    scope: Literal["TASK", "DEVICE"]
+    device: str | None
+    item: str | None
+    status: LedgerStatus
+    note: str
+    refs: tuple[str, ...]
 
 
 class UpdateLedger(StrictModel):
-    """Host adds PENDING rows for registered devices and their detected features.
-    INVESTIGATED and factual exclusions need Evidence or a grounded Claim. Hypotheses
-    only link investigations. Only explicit task scope permits IRRELEVANT without refs.
-    Cite available evidence for UNRESOLVED.
+    """Atomic, once per target. Prefer item_id alone. Else device + feature or TASK + feature.
+    Named PENDING reopens, never queries. Omitted note/refs persist. Investigate goals and ports
+    separately. Closing needs note and E/grounded C unless excluded by explicit scope, not TASK
+    alone. Returns item_ids in order.
     """
 
-    items: list[LedgerEntry] = Field(
-        min_length=1, description="Atomic batch. Include each device and feature pair only once.",
-    )
+    items: list[LedgerWrite] = Field(min_length=1)
 
 
 def _device(node, readable):
@@ -114,7 +145,7 @@ def initialize_ledger(tx, case_id, task_id, pins, *, allow_text=False):
 def visible_features(devices, pool):
     """Pair formal devices only with features from the authorized projection."""
     return (
-        (node.id.upper(), record.value)
+        (node.id.upper(), record.value.strip())
         for node in pool.nodes.values()
         if node.id.upper() in devices and node.type.lower() != "interface"
         for record in node.properties.get("observed_features", ())
@@ -124,7 +155,7 @@ def visible_features(devices, pool):
 
 def ensure_visible_features(tx, case_id, task_id, devices, pool):
     """Insert defaults only after task scope and topology visibility are established."""
-    tx.ensure_ledger_features(case_id, task_id, visible_features(devices, pool))
+    return tx.ensure_ledger_features(case_id, task_id, visible_features(devices, pool))
 
 
 def _reference_checker(tx, case_id, actor, pool, material):
@@ -173,12 +204,14 @@ def _reference_checker(tx, case_id, actor, pool, material):
 
 
 def ledger_issue(tx, case_id, actor, entries, pool, material):
-    return next(_ledger_issues(tx, case_id, actor, entries, pool, material), None)
+    return next(ledger_issues(tx, case_id, actor, entries, pool, material), None)
 
 
-def _ledger_issues(tx, case_id, actor, entries, pool, material):
+def ledger_issues(tx, case_id, actor, entries, pool, material):
     check = None
     for i, item in enumerate(entries):
+        if item is None:
+            continue
         if item.status in _JUDGMENTS and not item.note.strip():
             yield item, ReferenceIssue(
                 "LEDGER", "NOTE_REQUIRED", f"items[{i}].note", "",
@@ -215,57 +248,95 @@ class LedgerRejected(ContractViolation):
         self.code = issues[0][1].code
         self.detail = [{
             "stage": "REFERENCE_VALIDATION", "field_path": error.field,
-            "device": item.device, "feature": item.feature, "reference": error.ref,
+            **({"item_id": item.item_id} if item.item_id else {}),
+            **({"device": item.device} if item.device else {}),
+            **({} if item.item_id and isinstance(item, LedgerWrite) else
+               {"scope": item.scope, "feature": item.feature}),
+            "reference": error.ref,
             "code": error.details.get("code", error.code), "message": error.guidance,
         } for item, error in issues]
         super().__init__(self.code)
 
 
-def update_ledger(tx, case_id, actor, request, *, snapshot, material):
+def _owned_task(tx, case_id, actor):
     if not owns_diagnostic_task(tx, case_id, actor):
         raise PermissionDenied("POLICY_DENIED")
-    task_id = tx.instances(case_id)[actor]["task_id"]
+    return tx.instances(case_id)[actor]["task_id"]
+
+
+def resolve_ledger_item(tx, case_id, actor, item_id):
+    task = _owned_task(tx, case_id, actor)
+    if not isinstance(item_id, str) or not fullmatch(r"I[1-9][0-9]{0,18}", item_id):
+        raise ContractViolation("LEDGER_ITEM_UNAVAILABLE")
+    row = tx.ledger_item(case_id, task, item_id[1:])
+    if row is None or row["item_id"] != item_id:
+        raise ContractViolation("LEDGER_ITEM_UNAVAILABLE")
+    if row["status"] is None:
+        raise ContractViolation("LEDGER_PROGRESS_MISSING")
+    return LedgerSnapshot(item=row.pop("feature"), **row)
+
+
+def ledger_key(row):
+    return row["scope"], row["device"], row["feature"]
+
+
+def update_ledger(tx, case_id, actor, request, *, snapshot, material):
+    task_id = _owned_task(tx, case_id, actor)
+    tx.check_ledger(case_id, task_id)
     case, pool, _ = snapshot(tx, case_id)
-    allowed = {_device(node, case.task.readable_devices) for node in pool.nodes.values()}
-    previous = {(row["device"], row["feature"]): row for row in tx.ledger_entries(case_id, task_id)}
-    entries = []
+    allowed = {_device(node, case.task.readable_devices) for node in pool.nodes.values()} - {None}
+    previous = {ledger_key(row): row for row in tx.ledger_entries(case_id, task_id)}
+    identities = {r["item_id"]: ledger_key(r) for r in tx.ledger_identities(case_id, task_id)}
+    missing = set(identities.values()) - previous.keys()
+    entries, issues = [], []
     seen = set()
-    issues = []
     for i, item in enumerate(request.items):
-        device = item.device.strip().upper()
-        feature = item.feature.strip() if item.feature is not None else None
-        key = device, feature
-        old = previous.get(key, {}) if device in allowed else {}
-        inherited = {k: old[k] for k in ("note", "refs")
-                     if k in old and k not in item.model_fields_set}
-        if item.status in _JUDGMENTS and item.status != old.get("status"):
-            inherited.pop("note", None)
-        item = item.model_copy(update={"device": device, "feature": feature, **inherited})
-        entries.append(item)
-        if device not in allowed:
+        try:
+            locator = item.locator(i)
+        except ReferenceIssue as error:
+            issues.append((item, error))
+            entries.append(None)
+            continue
+        key = identities.get(locator) if item.item_id else locator
+        if key is None or key in missing:
+            field = "item_id" if item.item_id else "feature"
+            issues.append((item, ReferenceIssue(
+                "LEDGER", "UNAVAILABLE" if key is None else "PROGRESS_MISSING",
+                f"items[{i}].{field}", item.item_id or "",
+                guidance=("Use an existing item_id from this ledger or register a goal by name."
+                          if key is None else "Progress missing. Recheck after scope restoration."),
+            )))
+            entries.append(None)
+            continue
+        scope, device, feature = key
+        if scope == "DEVICE" and device not in allowed:
             issues.append((item, ReferenceIssue(
                 "DEVICE", "OUTSIDE_SCOPE", f"items[{i}].device", device,
                 guidance="Choose a readable device ID in the current topology.",
             )))
-        if feature == "":
-            issues.append((item, ReferenceIssue(
-                "FEATURE", "EMPTY", f"items[{i}].feature", "",
-                guidance="Use a nonblank name or null for device progress.",
-            )))
+            entries.append(None)
+            continue
+        old = previous.get(key, {})
+        judgment = {k: old[k] if k in old and k not in item.model_fields_set else getattr(item, k)
+                    for k in ("note", "refs")}
+        entry = LedgerEntry(scope=scope, device=device, feature=feature, item_id=old.get("item_id"),
+                            status=item.status, **judgment)
+        entries.append(entry)
         if key in seen:
-            issues.append((item, ReferenceIssue(
-                "LEDGER", "DUPLICATE", f"items[{i}].feature", "",
-                guidance="Submit each device and feature pair only once.",
+            field = "item_id" if item.item_id else "feature"
+            issues.append((entry, ReferenceIssue(
+                "LEDGER", "DUPLICATE", f"items[{i}].{field}", "",
+                guidance="Submit each investigation target only once.",
             )))
         seen.add(key)
 
-    issues.extend(_ledger_issues(tx, case_id, actor, entries, pool, material))
+    issues.extend(ledger_issues(tx, case_id, actor, entries, pool, material))
     if issues:
         raise LedgerRejected(issues)
-    before = tx.changes
-    missing = {device for device, _ in seen if (device, None) not in seen}
-    tx.ensure_ledger_devices(case_id, task_id, missing)
-    tx.upsert_ledger(case_id, task_id, entries)
-    ensure_visible_features(tx, case_id, task_id, {device for device, _ in seen}, pool)
-    changed = tx.changes - before
-    return {"status": "UPDATED" if changed else "UNCHANGED", "entries_changed": changed}
+    devices = {d for scope, d, _ in seen if scope == "DEVICE"}
+    parents = {d for d in devices if ("DEVICE", d, None) not in seen}
+    changed = tx.ensure_ledger_devices(case_id, task_id, parents)
+    explicit, ids = tx.upsert_ledger(case_id, task_id, entries)
+    changed += explicit + ensure_visible_features(tx, case_id, task_id, devices, pool)
+    return {"status": "UPDATED" if changed else "UNCHANGED", "entries_changed": changed,
+            "item_ids": ids}

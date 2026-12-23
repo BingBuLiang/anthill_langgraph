@@ -26,7 +26,7 @@ def check_rejected(event, path):
 
 
 @pytest.mark.parametrize("status", ["INVESTIGATED", "IRRELEVANT", "UNRESOLVED"])
-async def test_fresh_note_on_insert_and_transition(tmp_path, monkeypatch, status):
+async def test_required_note_on_insert_and_inheritance_on_transition(tmp_path, monkeypatch, status):
     store = SQLiteDomainStore(tmp_path / "notes.db")
     previous = item("B", "Path", "INVESTIGATING", note="Check peer.", refs=["E1"])
     target = item("B", "Path", status)
@@ -40,10 +40,11 @@ async def test_fresh_note_on_insert_and_transition(tmp_path, monkeypatch, status
     assert reads == [("D", COMMAND)]
     insert, start, omitted, blank, valid, same, clear = actions(store)
     check_rejected(insert, "items[1].note")
-    for event in (omitted, blank, clear):
+    assert omitted["result"] == {"status": "UPDATED", "entries_changed": 1, "item_ids": ["I2"]}
+    for event in (blank, clear):
         check_rejected(event, "items[0].note")
     assert start["result"]["status"] == valid["result"]["status"] == "UPDATED"
-    assert same["result"] == {"status": "UNCHANGED", "entries_changed": 0}
+    assert same["result"] == {"status": "UNCHANGED", "entries_changed": 0, "item_ids": ["I2"]}
     assert rows(store) == [item(note="", refs=[]), dict(target, note="Peer down.", refs=["E1"])]
 
 
@@ -68,7 +69,9 @@ async def test_close_both_ways_and_reuse_one_observation(tmp_path, monkeypatch):
     assert len(events) == 10
     for i in (0, 8):
         check_rejected(events[i], "items[0].refs")
-    for i in (2, 3, 5, 6):
+    for i in (2, 5):
+        assert events[i]["result"]["entries_changed"] == 1
+    for i in (3, 6):
         check_rejected(events[i], "items[0].note")
     assert [events[i]["result"]["entries_changed"] for i in (1, 4, 7, 9)] == [3, 1, 1, 1]
     assert rows(store) == [

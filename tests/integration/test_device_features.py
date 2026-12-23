@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 from test_ca_a_structural_discovery import query, read, run_captures
-from test_diagnostic_ledger import actions, handoff, item, rows, update
+from test_diagnostic_ledger import actions, device_progress, handoff, item, rows, update
 from test_q1_context_retention import bodies
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, inconclusive
 from test_structural_assertions_k4 import SCOPING, record_nodes
@@ -88,11 +88,12 @@ async def test_feature_handoff_and_verification(tmp_path, monkeypatch):
                     item(d, f, refs=[], note="") for d, f in
                     [("B", None), ("B", "ACL"), ("B", "OSPF"), ("C", None)]
                 ]
-                assert view["diagnostic_ledger"] == {
-                    "B": {"status": "PENDING", "features": [
-                        {"feature": f, "status": "PENDING"} for f in ("ACL", "OSPF")
+                assert view["diagnostic_ledger"]["DEVICE"] == {
+                    "B": {"item_id": "I1", "status": "PENDING", "features": [
+                        {"item_id": f"I{i}", "feature": f, "status": "PENDING"}
+                        for i, f in enumerate(("ACL", "OSPF"), 3)
                     ]},
-                    "C": {"status": "PENDING"},
+                    "C": {"item_id": "I2", "status": "PENDING"},
                 }
                 return [update(item(feature="OSPF"), item(feature="ACL"),
                                item(feature="NAT", note="Check if translation is required.")),
@@ -377,7 +378,7 @@ async def test_feature_seed_preserves_progress_and_visibility(tmp_path, monkeypa
         pins = tx.tasks(CASE)["T0"]
         tx.add_task(CASE, "T1", pins)
         initialize_ledger(tx, CASE, "T1", pins, allow_text=False)
-        assert tx.ledger_entries(CASE, "T1") == initial[:1]
+        assert device_progress(tx.ledger_entries(CASE, "T1")) == initial[:1]
         closed = item("B", "OSPF", "INVESTIGATED", refs=["E1"], note="Route verified.")
         tx.upsert_ledger(CASE, "T0", [LedgerEntry(**closed)])
         initialize_ledger(tx, CASE, "T0", pins, allow_text=True)
@@ -583,7 +584,7 @@ async def test_cli_delta_and_repeat_during_diagnosis(tmp_path, monkeypatch, read
     with store.transaction(write=False) as tx:
         props = tx.topology(CASE).nodes["B"].properties
         assert [r.value for r in props["observed_features"]] == ["OSPF", "NAT"]
-        assert tx.ledger_entries(CASE, "T0") == [
+        assert device_progress(tx.ledger_entries(CASE, "T0")) == [
             item("B", f, refs=[], note="") for f in (None, "NAT", "OSPF")
         ]
 

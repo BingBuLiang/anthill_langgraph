@@ -450,7 +450,8 @@ async def test_wire_ledger_race_is_bounded_per_turn(store, monkeypatch, role, ch
         if current == SCOPING:
             return {1: [topology()], 2: [("query_topology", {"purpose": "Check links."})], 3: [handoff("B")]}[calls[current]]
         if current == role:
-            assert ctx["projection"]["diagnostic_ledger"]["B"]["status"] == "INVESTIGATING"
+            ledger = ctx["projection"]["diagnostic_ledger"]
+            assert (ledger["DEVICE"] if role == GDA else ledger)["B"]["status"] == "INVESTIGATING"
             if role == GDA:
                 return [WAIT]
             assert ctx["inbound"] == ["Q1"]

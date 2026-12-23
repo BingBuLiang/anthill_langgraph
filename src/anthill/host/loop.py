@@ -35,7 +35,7 @@ from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES
 from anthill.host.budget import BudgetResource, reserve, settle
-from anthill.host.coverage import restore_ledger_devices
+from anthill.host.coverage import restore_ledger_devices, verify_ledger_recovery
 from anthill.host.dispatch import (
     REPEATED_READ,
     complete_external,
@@ -1373,6 +1373,7 @@ def _recover(tx, case_id, roles, recover_context):
             if row["status"] == "DONE":
                 continue
             Agent.load(case_id, row, roles)
+        verify_ledger_recovery(tx, case_id)
         if recover_context is not None:
             recover_context(tx, case_id)
     # Resolve owner interruption first, even if a worker precedes it in ready order.
@@ -1501,6 +1502,8 @@ async def run_case(
                 _recover(tx, case_id, roles, recover_context)
                 retry_features(tx, case_id, authorize)
             else:
+                if tx.execution(case_id)[0]:
+                    verify_ledger_recovery(tx, case_id)
                 start(tx, case_id, root, roles, authorize, limits, quotas, budget=budget)
                 if any(row["turn"] for row in tx.instances(case_id).values()):
                     raise ContractViolation("RECOVERY_REQUIRED")

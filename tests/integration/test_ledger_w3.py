@@ -16,7 +16,7 @@ from anthill.host.history import delivery_receipt, material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
-@pytest.mark.parametrize("budget", [70_000, 41_000, 38_000, 36_280, 31_000])
+@pytest.mark.parametrize("budget", [70_000, 42_000, 41_000, 38_000, 36_280, 31_000])
 async def test_long_ledger_wire_budget(tmp_path, monkeypatch, budget):
     store = SQLiteDomainStore(tmp_path / "long.db")
     limit = budget + len(AgentRoleRegistry.from_package().get(GDA).instructions.encode())
@@ -37,7 +37,7 @@ async def test_long_ledger_wire_budget(tmp_path, monkeypatch, budget):
         if ctx["capability"] == SCOPING:
             turns[SCOPING] += 1
             return {1: [topology()], 2: [query()], 3: [handoff("B", "C")]}[turns[SCOPING]]
-        views.append(ctx["projection"]["diagnostic_ledger"])
+        views.append(ctx["projection"]["diagnostic_ledger"]["DEVICE"])
         if len(views) == 1:
             return [
                 update(
@@ -60,7 +60,7 @@ async def test_long_ledger_wire_budget(tmp_path, monkeypatch, budget):
         size = blocked[0]["request_bytes"]
         assert isinstance(size, int) and size > limit
         return
-    assert views[1]["C"] == {"status": "PENDING"}
+    assert views[1]["C"] == {"item_id": "I2", "status": "PENDING"}
     device = views[1]["B"]
     assert device["status"] == "IRRELEVANT"
     assert not blocked
@@ -70,12 +70,15 @@ async def test_long_ledger_wire_budget(tmp_path, monkeypatch, budget):
     ]
     if budget == 70_000:
         assert len(device["features"]) == 43 and device["features"][3]["note"] == "detail " * 8
-    elif budget == 41_000:
+    elif budget == 42_000:
         assert device["features"][3:] == [
-            {"feature": r["feature"], "status": r["status"]} for r in closed
+            {"item_id": f"I{i}", "feature": r["feature"], "status": r["status"]}
+            for i, r in enumerate(closed, 3)
         ]
         assert device["omitted_details"] == {"notes": 42}
     else:
+        assert len(device["features"]) == 3
+        assert [r["item_id"] for r in device["features"]] == ["I43", "I44", "I45"]
         assert device["omitted_features"] == {"IRRELEVANT": 40}
         assert device["omitted_details"] == {"notes": 42}
 
@@ -102,7 +105,7 @@ async def test_indirect_claim_index_then_inspect_and_supplement(tmp_path, monkey
                 return [hypothesis("Alternative path.", pins["derived"])]
             if n == 4:
                 return [request("H2"), WAIT]
-            assert set(view["diagnostic_ledger"]) == {"B"}
+            assert set(view["diagnostic_ledger"]["DEVICE"]) == {"B"}
             return [WAIT]
         assert role == HVA
         [rid] = ctx["inbound"]
@@ -176,12 +179,12 @@ async def test_ledger_does_not_renew_expired_evidence(tmp_path, monkeypatch):
         if n == 3:
             return [update(item(refs=["E1"]))]
         view = ctx["projection"]
-        device = view["diagnostic_ledger"]["B"]
+        device = view["diagnostic_ledger"]["DEVICE"]["B"]
         if n == 4:
             assert device["refs"] == ["E1"]
             monkeypatch.setattr(anchors, "observation_fresh", lambda *args: False)
             return [query()]
-        assert device == {"status": "PENDING", "unavailable_refs": ["E1"]}
+        assert device == {"item_id": "I1", "status": "PENDING", "unavailable_refs": ["E1"]}
         assert "E1" not in view["material_refs"]
         if n == 5:
             return [update(item(refs=["E1"], status="INVESTIGATED", note="Route checked"))]
@@ -214,11 +217,11 @@ async def test_folded_ledger_update_does_not_recreate_closed_state(tmp_path, mon
         if n == 1:
             return [update(item("B", "NAT", "IRRELEVANT", note="previous")), query()]
         view = ctx["projection"]
-        [feature] = view["diagnostic_ledger"]["B"]["features"]
+        [feature] = view["diagnostic_ledger"]["DEVICE"]["B"]["features"]
         if n == 2:
             assert feature["note"] == "previous"
             return [update(item("B", "NAT", note="", refs=[]))]
-        assert feature == {"feature": "NAT", "status": "PENDING"}
+        assert feature == {"item_id": "I2", "feature": "NAT", "status": "PENDING"}
         assert view["history_index"][0]["actions"][0]["name"] == "update_ledger"
         return [WAIT]
 

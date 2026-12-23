@@ -11,6 +11,7 @@ from test_diagnostic_ledger import (
     CAPTURES,
     COMMAND,
     actions,
+    device_progress,
     handoff,
     item,
     rows,
@@ -113,7 +114,7 @@ async def test_whole_turn_checked_in_both_orders(tmp_path, monkeypatch):
         return {
             0: [FINISH, update(item(status="INVESTIGATING"))],
             1: [update(checked()), FINISH],
-            2: [update(item(status="UNRESOLVED")), FINISH],
+            2: [update(item(status="UNRESOLVED", note="")), FINISH],
             3: [read(COMMAND, "D"), FINISH],
             4: [FINISH],
         }[n]
@@ -159,15 +160,20 @@ async def test_restore_missing_scope_and_ignore_failed_updates(tmp_path, monkeyp
             with sqlite3.connect(store.path) as db:
                 db.execute("UPDATE topology_nodes SET payload=json_set(payload, "
                            "'$.properties.device[0].value', 'E') WHERE node_id='port'")
-                db.execute("DELETE FROM diagnostic_ledger WHERE device <> 'B'")
+                db.execute("DELETE FROM diagnostic_ledger WHERE seq IN ("
+                           "SELECT seq FROM diagnostic_ledger_identity "
+                           "WHERE device <> 'B')")
             return [FINISH]
         if n == 1:
             assert rows(store) == [
                 item("A", note="", refs=[]), checked(),
                 item("C", note="", refs=[]), item("D", note="", refs=[]),
+                item("D", "Route", note="", refs=[]),
             ]
-            assert ctx["events"][0]["system"]["open_items"] == [item(d) for d in "ACD"]
-            return [update(*(checked(d) for d in "ACD"))]
+            assert device_progress(ctx["events"][0]["system"]["open_items"]) == [
+                *(item(d) for d in "ACD"), item("D", "Route"),
+            ]
+            return [update(*(checked(d) for d in "ACD"), checked("D", "Route"))]
         assert n == 2
         return [FINISH]
 
@@ -188,12 +194,16 @@ async def test_saved_result_does_not_authorize_bad_ledger(tmp_path, monkeypatch,
                 if damage == "scope":
                     db.execute("UPDATE diagnostic_tasks SET scope='[]'")
                 elif damage == "note":
-                    db.execute("UPDATE diagnostic_ledger SET note=' ' WHERE feature='Peer'")
+                    db.execute("UPDATE diagnostic_ledger SET note=' ' WHERE seq IN ("
+                               "SELECT seq FROM diagnostic_ledger_identity "
+                               "WHERE feature='Peer')")
                 else:
                     pin = actions(store, "record_hypotheses")[0]["result"]["hypotheses"][0]
                     refs = {"refs": "[]", "hypothesis": f'["{pin}"]',
                             "mixed": '["E1","E999"]'}[damage]
-                    db.execute("UPDATE diagnostic_ledger SET refs=? WHERE feature='Peer'", (refs,))
+                    db.execute("UPDATE diagnostic_ledger SET refs=? WHERE seq IN ("
+                               "SELECT seq FROM diagnostic_ledger_identity "
+                               "WHERE feature='Peer')", (refs,))
             return [FINISH]
         if n == 1:
             [denial] = ctx["projection"]["feedback"]
@@ -349,7 +359,9 @@ async def test_new_feature_confirmation_and_lost_row(tmp_path, monkeypatch):
             assert ctx["events"][0]["system"]["added_features"] == ["OSPF"]
             assert rows(store) == [checked(), checked(feature="OSPF")]
             with sqlite3.connect(store.path) as db:
-                db.execute("DELETE FROM diagnostic_ledger WHERE feature='OSPF'")
+                db.execute("DELETE FROM diagnostic_ledger WHERE seq IN ("
+                           "SELECT seq FROM diagnostic_ledger_identity "
+                           "WHERE feature='OSPF')")
             return [FINISH]
         if n == 3:
             assert rows(store) == [checked(), item("B", "OSPF", note="", refs=[])]

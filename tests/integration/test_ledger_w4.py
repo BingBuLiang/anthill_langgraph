@@ -7,7 +7,17 @@ import httpx
 import pytest
 from test_ca_a_structural_discovery import query
 from test_diagnosis_closure import close
-from test_diagnostic_ledger import actions, handoff, item, rows, scenario, topology, update
+from test_diagnostic_ledger import (
+    actions,
+    device_progress,
+    handoff,
+    item,
+    ledger_rows,
+    rows,
+    scenario,
+    topology,
+    update,
+)
 from test_runtime_evaluation import CASE, GDA, WAIT
 from test_runtime_p2a import ABSTAIN
 from test_structural_assertions_k4 import SCOPING
@@ -93,7 +103,7 @@ async def test_restart_review(tmp_path, monkeypatch, stage):
         None,
     ]
     [review] = [e["system"] for c in wires for e in c["events"] if "system" in e]
-    assert review["open_items"] == [item("B", "NAT")]
+    assert device_progress(review["open_items"]) == [item("B", "NAT")]
     assert reviews(store) == [[], [review]]
     audit = snapshot(store)
     assert audit == {
@@ -101,7 +111,7 @@ async def test_restart_review(tmp_path, monkeypatch, stage):
         "status": "ABSTAINED",
         "reason": "ABSTAINED",
         "results": ["R2"],
-        "tasks": {"T0": rows(store)},
+        "tasks": {"T0": ledger_rows(store)},
     }
     assert rows(store)[1] == item("B", "NAT", refs=[], note="reopened")
     loop.recover_terminal(SQLiteDomainStore(store.path), CASE)
@@ -133,7 +143,7 @@ async def test_undelivered_terminal(tmp_path, monkeypatch, failure):
     assert list(map(len, reviews(store))) == [1, 0]
     audit = snapshot(store)
     assert audit and audit["status"] == "STOPPED" and audit["results"] == []
-    assert audit["tasks"] == {"T0": [item(refs=[], note="")]}
+    assert audit["tasks"] == {"T0": [item(refs=[], note="", scope="DEVICE", item_id="I1")]}
     assert (
         audit["reason"]
         == {"budget": "BUDGET_EXHAUSTED", "provider": "PROVIDER_ERROR", "cancel": "CANCELLED"}[
@@ -163,15 +173,23 @@ async def test_review_capacity(tmp_path, monkeypatch, budget):
         store, monkeypatch, respond, provider_options={"max_input_bytes": limit}
     )
     audit = snapshot(store)
-    assert max(sizes) <= limit and audit and audit["tasks"]["T0"] == rows(store)
-    if budget < 70_000:
+    assert max(sizes) <= limit and audit and audit["tasks"]["T0"] == ledger_rows(store)
+    if budget == 40_000:
         assert audit["reason"] == "CONTEXT_BLOCKED" and list(map(len, reviews(store))) == [1, 0]
         return
     [review] = [e["system"] for e in wires[-1]["events"]]
     assert audit["results"] == ["R1"]
-    assert review["open_items"] == features
-    assert wires[-1]["projection"]["diagnostic_ledger"]["B"]["features"] == [
-        {"feature": r["feature"], "status": r["status"]} for r in features
+    assert device_progress(review["open_items"]) == features
+    ledger = wires[-1]["projection"]["diagnostic_ledger"]
+    device = ledger["DEVICE"]["B"]
+    if budget < 70_000:
+        assert ledger["open_count"] == 60
+        assert device["omitted_features"] == {"PENDING": 37}
+        assert list(map(len, reviews(store))) == [0, 1]
+        features = features[:23]
+    assert device["features"] == [
+        {"item_id": f"I{i}", "feature": r["feature"], "status": r["status"]}
+        for i, r in enumerate(features, 2)
     ]
 
 

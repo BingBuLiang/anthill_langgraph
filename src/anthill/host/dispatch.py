@@ -187,7 +187,7 @@ def drain_cleanup(tx, case_id):
                   outcome="CANCELLED", reason_code="CASE_TERMINAL")
 
 
-def _coverage_review(tx, case_id, actor, journal, rows=None):
+def _coverage_review(tx, case_id, actor, journal, rows=None, gap=None):
     # Only the root task can issue this event. A committed action is not an inbox receipt.
     if tx.instances(case_id)[actor]["task_id"] != ROOT_TASK:
         return None
@@ -198,9 +198,11 @@ def _coverage_review(tx, case_id, actor, journal, rows=None):
                 "guidance": "Not finished. Review the pending coverage reminder before retrying."}
 
     items = [
-        {key: row[key] for key in ("device", "feature", "status")}
+        {key: row[key] for key in ("item_id", "scope", "device", "feature", "status")
+         if key != "device" or row["scope"] == "DEVICE"}
         for row in (rows if rows is not None else tx.ledger_entries(case_id, ROOT_TASK))
         if row["status"] in {"PENDING", "INVESTIGATING"}
+        and (rows is not None or row["scope"] == "DEVICE")
     ]
     if not items:
         return None
@@ -211,7 +213,11 @@ def _coverage_review(tx, case_id, actor, journal, rows=None):
         "Not finished. Resolve open items before complete, or retain gaps for partial "
         "diagnosis or abstention. Saved results remain unchanged."
     )
-    sequence = tx.record(case_id, kind="coverage_review", guidance=guidance, open_items=items)
+    if gap:
+        guidance += f" {gap}"
+    if len(items) > 64:
+        guidance += f" {len(items) - 64} more open items omitted. Review the ledger by ID."
+    sequence = tx.record(case_id, kind="coverage_review", guidance=guidance, open_items=items[:64])
     tx.enqueue(case_id, actor, sequence)
     return {"outcome": "REJECTED", "reason_code": "COVERAGE_REVIEW", "guidance": guidance}
 
@@ -268,7 +274,7 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
                     and report.get("verdict") == "REFUTED"):
                 return {"outcome": "REJECTED", "reason_code": "INVESTIGATION_PENDING",
                         "guidance": "Review the incoming partial refutation before finishing."}
-    if review := _coverage_review(tx, case_id, actor, journal, rows):
+    if review := _coverage_review(tx, case_id, actor, journal, rows, gap):
         return review
     if gap:
         return {"outcome": "REJECTED", "reason_code": "COVERAGE_INCOMPLETE",

@@ -4,7 +4,17 @@ from collections import Counter
 
 import pytest
 from test_ca_a_structural_discovery import query, read, run_captures
-from test_diagnostic_ledger import COMMAND, actions, handoff, item, rows, topology, update
+from test_diagnostic_ledger import (
+    COMMAND,
+    actions,
+    device_progress,
+    handoff,
+    item,
+    ledger_rows,
+    rows,
+    topology,
+    update,
+)
 from test_runtime_evaluation import (
     CASE, GDA, HVA, RECORD_SAMPLE, WAIT, inconclusive, proposal, stored_pin,
 )
@@ -244,9 +254,12 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
             "finish_diagnosis",
             "request",
         } <= menu.keys()
+        ledger = ledger["DEVICE"]
         assert set(ledger) == {"B", "C", "D"}
         if n == 1:
-            assert ledger == {d: {"status": "PENDING"} for d in "BCD"}
+            assert ledger == {
+                d: {"item_id": f"I{i}", "status": "PENDING"} for i, d in enumerate("BCD", 1)
+            }
             assert rows(store) == [item(d, refs=[], note="") for d in "BCD"]
             return [update(*(item("B", f) for f in features)), read(COMMAND, "B")]
         progress = {f["feature"]: f for f in ledger["B"]["features"]}
@@ -343,13 +356,13 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                 assert feedback[0]["result"] == "R2", feedback
             else:
                 assert feedback[0]["reason_code"] == "COVERAGE_REVIEW"
-                assert item("B", "NAT") in ctx["events"][0]["system"]["open_items"]
+                assert item("B", "NAT") in device_progress(ctx["events"][0]["system"]["open_items"])
                 return [resolve_coverage()]
             return [("finish_diagnosis", {"results": ["R1", "R2"]})]
         if n == 9:
             before_close.extend(rows(store))
             assert progress["Security Policy"] == {
-                "feature": "Security Policy",
+                "item_id": "I4", "feature": "Security Policy",
                 "status": "PENDING",
             }
             close = ("finish_diagnosis", {"results": ["R1"]})
@@ -363,8 +376,8 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
         if n == 11 and invalidate != "claim":
             review = next(e["system"] for e in ctx["events"] if "system" in e)
             assert review["kind"] == "coverage_review"
-            assert item("B", "PBR", "INVESTIGATING") in review["open_items"]
-            assert item("B", "NAT") in review["open_items"]
+            assert item("B", "PBR", "INVESTIGATING") in device_progress(review["open_items"])
+            assert item("B", "NAT") in device_progress(review["open_items"])
             assert progress["Routing"]["status"] == "PENDING"
             assert feedback[0]["reason_code"] == "COVERAGE_REVIEW"
             if invalidate == "hypothesis":
@@ -406,7 +419,8 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
         with store.transaction(write=False) as tx:
             audit = terminal_ledger(tx, CASE)
             assert (
-                audit and audit["results"] == ["R1", "R2"] and audit["tasks"]["T0"] == rows(store)
+                audit and audit["results"] == ["R1", "R2"]
+                and audit["tasks"]["T0"] == ledger_rows(store)
             )
             first, second, followup, third = list(formal_reports(tx, CASE))
             assert len({r["sender"] for r in (first, second, third)}) == 3
@@ -442,7 +456,8 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
         assert owner is not None
         if not invalidate:
             audit = terminal_ledger(tx, CASE)
-            assert audit and audit["results"] == ["R1"] and audit["tasks"]["T0"] == rows(store)
+            assert audit and audit["results"] == ["R1"]
+            assert audit["tasks"]["T0"] == ledger_rows(store)
         graph = load_task_graph(tx, CASE, owner)
         assert graph and len(graph.claims) == (3 if invalidate == "claim" else 4)
         first, second, followup = list(formal_reports(tx, CASE))
@@ -646,9 +661,9 @@ async def test_scoping_expansion_requires_explicit_ledger_update(tmp_path, monke
         if n == 2:
             assert ctx["events"][0]["message"]["primitive"] == "REPORT"
             assert rows(store) == [item(refs=[], note="")]
-            assert "F" not in ctx["projection"]["diagnostic_ledger"]
+            assert "F" not in ctx["projection"]["diagnostic_ledger"]["DEVICE"]
             return [update(item("F", "Routing"))]
-        assert ctx["projection"]["diagnostic_ledger"]["F"]["status"] == "PENDING"
+        assert ctx["projection"]["diagnostic_ledger"]["DEVICE"]["F"]["status"] == "PENDING"
         return [WAIT]
 
     await run_captures(

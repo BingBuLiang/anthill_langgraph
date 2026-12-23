@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 36
+SCHEMA_VERSION = 37
 """Pre-cutover stores require their original Anthill version."""
 
 SCHEMA = """
@@ -16,23 +16,40 @@ SCHEMA = """
         case_id TEXT NOT NULL REFERENCES cases(case_id),
         task_id TEXT NOT NULL CHECK(length(trim(task_id))>0),
         scope TEXT NOT NULL,
+        ledger_high_water INTEGER NOT NULL DEFAULT 0 CHECK(ledger_high_water >= 0),
         PRIMARY KEY(case_id, task_id)
     );
+    CREATE TABLE diagnostic_ledger_identity (
+        case_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        seq INTEGER NOT NULL CHECK(typeof(seq)='integer' AND seq>0),
+        scope TEXT NOT NULL,
+        device TEXT CHECK(device IS NULL OR length(trim(device, ' '||char(9,10,11,12,13)))>0),
+        feature TEXT CHECK(feature IS NULL OR length(trim(feature, ' '||char(9,10,11,12,13)))>0),
+        CHECK((scope='TASK' AND device IS NULL AND feature IS NOT NULL)
+           OR (scope='DEVICE' AND device IS NOT NULL)),
+        PRIMARY KEY(case_id, task_id, seq),
+        FOREIGN KEY(case_id, task_id) REFERENCES diagnostic_tasks(case_id, task_id)
+    );
+    CREATE UNIQUE INDEX ledger_task ON diagnostic_ledger_identity(case_id, task_id, feature)
+        WHERE scope='TASK';
+    CREATE UNIQUE INDEX ledger_device ON diagnostic_ledger_identity(case_id, task_id, device)
+        WHERE scope='DEVICE' AND feature IS NULL;
+    CREATE UNIQUE INDEX ledger_feature ON diagnostic_ledger_identity
+        (case_id, task_id, device, feature)
+        WHERE scope='DEVICE' AND feature IS NOT NULL;
     CREATE TABLE diagnostic_ledger (
         case_id TEXT NOT NULL,
         task_id TEXT NOT NULL,
-        device TEXT NOT NULL,
-        feature TEXT CHECK(feature IS NULL OR length(trim(feature)) > 0),
+        seq INTEGER NOT NULL,
         status TEXT NOT NULL CHECK(status IN
             ('PENDING','INVESTIGATING','INVESTIGATED','UNRESOLVED','IRRELEVANT')),
         refs TEXT NOT NULL DEFAULT '[]',
         note TEXT NOT NULL DEFAULT '',
-        FOREIGN KEY(case_id, task_id) REFERENCES diagnostic_tasks(case_id, task_id)
+        PRIMARY KEY(case_id, task_id, seq),
+        FOREIGN KEY(case_id, task_id, seq)
+            REFERENCES diagnostic_ledger_identity(case_id, task_id, seq)
     );
-    CREATE UNIQUE INDEX ledger_device ON diagnostic_ledger(case_id, task_id, device)
-        WHERE feature IS NULL;
-    CREATE UNIQUE INDEX ledger_feature ON diagnostic_ledger(case_id, task_id, device, feature)
-        WHERE feature IS NOT NULL;
     CREATE TABLE instances (
         case_id TEXT NOT NULL REFERENCES cases(case_id),
         agent_id TEXT NOT NULL,
