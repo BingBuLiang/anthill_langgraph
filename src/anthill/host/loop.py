@@ -90,6 +90,7 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None):
     archive_intervals = {}
     pending = None
     idle = 0
+    topology_idle = None  # Starts after new Evidence, independently of read progress.
     no_actions = 0
     for event in journal:
         if event.get("actor") != actor:
@@ -100,6 +101,8 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None):
             pending = offer["reason_code"], offer["attempt"] + 1
         elif kind == "response":
             idle += 1
+            if topology_idle is not None:
+                topology_idle += 1
             no_actions = no_actions + 1 if event["outcome"] == "NO_ACTION" else 0
             if no_actions >= SCOPING_NO_ACTION_LIMIT and not pending:
                 pending = "NO_ACTION", 1
@@ -141,10 +144,13 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None):
                     seen.add(ref)
             elif name in TOPOLOGY_WRITE_EVENTS and structure_changed(result):
                 idle = 0
+                topology_idle = None
             elif name == "record_evidence":
                 if set(result["evidence_refs"]) - seen:
                     idle = 0
                     seen.update(result["evidence_refs"])
+                    if topology_idle is None and result.get("status") == "RECORDED":
+                        topology_idle = 0
             elif name in OBSERVATION_READ_ACTIONS | {"inspect_evidence", "load_skill"}:
                 # Repeated skill loads retain the identity digest without another body.
                 ref = result.get("content_digest" if name == "load_skill" else "material_ref")
@@ -179,6 +185,15 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None):
                      "Continue authorized exploration, record supported structure, "
                      "or hand off with relevant topology references. Do not invent links. "
                      "An empty list is allowed only during a required handoff.",
+        )
+    elif (notice is not None and topology_idle and topology_idle >= STALL_ROUNDS
+            and topology_idle % STALL_ROUNDS == 0):
+        notice.update(
+            reason_code="SCOPING_TOPOLOGY_STALLED", topology_idle_rounds=topology_idle,
+            guidance="Evidence has been recorded but the physical topology has not changed. "
+                     "Review existing Evidence and incrementally record supported devices, interfaces "
+                     "and links. If evidence is insufficient, explore the specific missing physical "
+                     "connection. Do not invent links or investigate fault causes before handoff.",
         )
     return None
 

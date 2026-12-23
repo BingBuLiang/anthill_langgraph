@@ -267,3 +267,104 @@ async def test_no_action_recovery_does_not_extend_regular_budget(tmp_path, monke
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 1
         assert sum(e.get("outcome") == "NO_ACTION" for e in tx.diagnosis_events(CASE)) == 1
+
+
+def test_topology_stall_tracks_completed_rounds_after_evidence():
+    actor = "scoping"
+    response = {"kind": "response", "actor": actor, "outcome": "ACTIONS"}
+
+    def action(name, result, *, owner=actor, outcome="EXECUTED"):
+        return {"kind": "action", "actor": owner, "name": name,
+                "outcome": outcome, "result": result}
+
+    def read_result(n):
+        return action("read_cli", {"observation_id": f"O{n}", "status": "SUCCEEDED",
+                                   "physical_reads": 1})
+
+    def evidence(n):
+        return action("record_evidence", {"status": "RECORDED", "evidence_refs": [f"E{n}"]})
+
+    journal = []
+    for n in range(1, 5):
+        journal.extend([response, read_result(n)])
+    notice = {}
+    assert scoping_handoff(journal, actor=actor, notice=notice) is None and not notice
+    journal.extend([response, evidence(1)])
+    for n in range(5, 11):
+        journal.extend([response, read_result(n), evidence(n)])
+        if n == 6:
+            journal.append(action("record_topology", {"operations": [{"ok": True, "changed": False}]}))
+        if n == 7:
+            journal.append(action("record_topology", {"operations": [{"ok": False, "changed": True}]}))
+        if n == 8:
+            journal.extend([{**response, "actor": "other"}, action(
+                "record_topology", {"operations": [{"ok": True, "changed": True}]}, owner="other")])
+        notice = {}
+        assert scoping_handoff(journal, actor=actor, notice=notice) is None
+        if n in (7, 10):
+            assert notice["reason_code"] == "SCOPING_TOPOLOGY_STALLED"
+            assert notice["topology_idle_rounds"] == n - 4
+        else:
+            assert not notice
+    journal.append(action("correct_topology", {"operations": [{"ok": True, "changed": True}]}))
+    for n in range(11, 15):
+        journal.extend([response, read_result(n)])
+        notice = {}
+        assert scoping_handoff(journal, actor=actor, notice=notice) is None and not notice
+    journal.extend([response, evidence(20)])
+    for n in range(15, 18):
+        journal.extend([response, read_result(n)])
+    notice = {}
+    assert scoping_handoff(journal, actor=actor, notice=notice) is None
+    assert notice["reason_code"] == "SCOPING_TOPOLOGY_STALLED"
+    assert notice["topology_idle_rounds"] == 3
+    empty = {**response, "outcome": "NO_ACTION"}
+    notice = {}
+    assert scoping_handoff([*journal, empty], actor=actor, notice=notice) is None
+    assert notice["reason_code"] == "NO_ACTION"
+    assert scoping_handoff([*journal, empty, empty, empty], actor=actor) == ("NO_ACTION", 1)
+
+
+async def test_topology_stall_feedback_keeps_scoping_menu(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "topology-stall.db")
+    menus, turns = [], []
+
+    def respond(ctx):
+        if ctx["capability"] == GDA:
+            if not any(t["capability"] == GDA for t in turns):
+                assert ctx["events"][0]["message"]["references"] == ["EXAMPLE"]
+            turns.append(ctx)
+            return [WAIT]
+        turns.append(ctx)
+        n = len(turns)
+        assert "handoff" not in ctx
+        assert {"read_cli", "record_evidence", "record_topology"} <= menus[-1]
+        notice = ctx.get("stall_feedback", {})
+        if n <= 5:
+            assert notice.get("reason_code") != "SCOPING_TOPOLOGY_STALLED"
+        if n == 1:
+            return [read("ip addr")]
+        if n == 2:
+            return [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})]
+        if n == 3:
+            return [read("ip route")]
+        if n == 4:
+            return [read("ip addr", device="SECOND")]
+        if n == 5:
+            return [read("ip route", device="SECOND")]
+        if n == 6:
+            assert notice["reason_code"] == "SCOPING_TOPOLOGY_STALLED"
+            assert notice["topology_idle_rounds"] == 3
+            assert not ctx["projection"]["topology"]["nodes"]
+            return [("record_topology", {"sources": ["E1"], "basis": "observed",
+                                         "nodes": [{"id": "EXAMPLE", "type": "device"}]})]
+        assert n == 7 and notice.get("reason_code") != "SCOPING_TOPOLOGY_STALLED"
+        assert ctx["projection"]["topology"]["nodes"]
+        return [("handoff", {"receiver": GDA, "references": ["EXAMPLE"]})]
+
+    captures = {"EXAMPLE": {"ip addr": ADDRESS, "ip route": "default via 192.0.2.1 dev eth0"},
+                "SECOND": {"ip addr": ADDRESS, "ip route": "default via 192.0.2.2 dev eth0"}}
+    _, _, reads = await run_captures(store, monkeypatch, respond, captures, root=SCOPE, menus=menus)
+    assert len(reads) == 4
+    with store.transaction(write=False) as tx:
+        assert tx.handoff_count(CASE) == 1
