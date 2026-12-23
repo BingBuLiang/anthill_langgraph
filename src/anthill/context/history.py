@@ -32,6 +32,8 @@ from anthill.host.history import (
 )
 from anthill.host.policy import authorized_stdout, cli_allowed
 from anthill.knowledge.tools import SkillLoadProposal, skill_identity
+from anthill.topology.pool import Edge, Node, TopologyPool, content as topology_content
+from anthill.topology.query import source_lookup
 from anthill.topology.versions import topology_id, topology_rows, topology_version
 
 _RAW_ACTIONS = OBSERVATION_READ_ACTIONS | {"read_cli", "inspect_evidence"}
@@ -314,6 +316,28 @@ def trial_history(tx, case, actor, history, native, choice):
     return entries, batches + history[-1:]
 
 
+def _historical_topology(case_id, result):
+    """Reconstruct only complete public query rows, without consulting today's graph."""
+    if (set(result) != {"nodes", "edges", "truncated", "_selection_version"}
+            or type(result["truncated"]) is not bool
+            or not isinstance(result["nodes"], list) or not isinstance(result["edges"], list)):
+        return None
+    try:
+        nodes = [Node.model_validate(row, strict=True) for row in result["nodes"]]
+        edges = [Edge.model_validate(row, strict=True) for row in result["edges"]]
+        graph = TopologyPool(
+            case_id=case_id, nodes={n.id: n for n in nodes}, edges={e.id: e for e in edges},
+        )
+    except ValidationError:
+        # TODO(query_topology): preserve support for extra ID/type endpoints at
+        # query generation. History cannot infer it from the current graph.
+        return None
+    if (len(graph.nodes) != len(nodes) or len(graph.edges) != len(edges)
+            or any(row.retracted for row in (*nodes, *edges))):
+        return None
+    return graph
+
+
 def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision_source=None):
     """Bind message recall and history rendering to the same disclosure rules."""
     def cli_denial(event):
@@ -359,8 +383,9 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 return target["ref"]
         return None
 
-    def can_replay(tx, case_id, actor, event, structure, lookup=material):
-        safe = _feedback_current(event, lookup, tx, case_id, structure, actor, allow_text)
+    def can_replay(tx, case_id, actor, event, structure, lookup=material, *, stale_query=None):
+        safe = _feedback_current(event, lookup, tx, case_id, structure, actor, allow_text,
+                                 stale_query=stale_query)
         if event["name"] == "list_commands" and "result" in event:
             row = event["result"]
             try:
@@ -537,6 +562,35 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
         # Reserve only authorized bytes for the newest explicit read. Calls in
         # one turn still share the same input and deduplicate in receipt order.
         native = state.get("_native_turns")
+        visible_history = None
+
+        def historical_visible(event):
+            nonlocal visible_history
+            if event["outcome"] != "EXECUTED":
+                return False
+            decisions = state["_decisions"]
+            turn = event["turn"]
+            if turn not in decisions.authorized or not any(
+                t.turn == turn and t.ready for t in decisions.history.turns
+            ):
+                return False
+            result = event["result"]
+            graph = _historical_topology(case_id, result)
+            if graph is None:
+                return False
+            if visible_history is None:
+                _, visible_history = source_lookup(
+                    tx, tx.get(case_id), current_epochs(tx, case_id), allow_text,
+                )
+            visible = visible_history(graph)
+            # Compare every public field against the original, including nested sources
+            # and detector hints. Never grant a pin or replace the historical payload.
+            return topology_version({
+                "nodes": [topology_content(n) for n in visible.nodes.values()],
+                "edges": [topology_content(e) for e in visible.edges.values()],
+                "truncated": result["truncated"],
+            }) == topology_version({k: v for k, v in result.items() if k != "_selection_version"})
+
         available_by_turn = {}
         unclaimed = allowed
         for _, batch in reversed(history):
@@ -721,7 +775,10 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                         bounded[key] = event
                     has_body = raw and isinstance(result, dict) and "text" in result and "material_ref" in result
                     limited = raw and event is not actions[key]
-                    safe = limited or can_replay(tx, case_id, actor, event, structure, lookup)
+                    safe = limited or can_replay(
+                        tx, case_id, actor, event, structure, lookup,
+                        stale_query=historical_visible if native is not None else None,
+                    )
                     value = _project_feedback(event) if safe else {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
                     if (safe and event["name"] == "search_observations"
                             and isinstance(result, dict) and result.get("_search_windows")):
@@ -893,10 +950,10 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
     return project_history, recalled_message, interaction
 
 
-def _feedback_current(event, material, tx, case_id, structure, actor, allow_text):
+def _feedback_current(event, material, tx, case_id, structure, actor, allow_text, *, stale_query=None):
     result = event.get("result")
     if not isinstance(result, dict):
-        return True
+        return not (event["name"] == "query_topology" and event.get("outcome") == "EXECUTED")
     if event["name"] == "search_evidence":
         return allow_text and all(material(tx, case_id, m["ref"]) == m["ref"]
                                   for m in result["matches"])
@@ -921,7 +978,14 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
             return True
         return allow_text and verified_restore(tx, case_id, result, material) is not None
     if event["name"] == "query_topology" or "_selection_version" in result:
-        return result.get("_selection_version") == topology_version(structure)
+        version = result.get("_selection_version")
+        if version == topology_version(structure):
+            return True
+        # Only native replay supplies this exception. Latest feedback and recall
+        # always require the current version, even for a previously delivered query.
+        return (stale_query is not None and event["name"] == "query_topology"
+                and isinstance(version, str) and fullmatch(r"[0-9a-f]{64}", version) is not None
+                and stale_query(event))
     if "operations" in result and any("old" in op for op in result["operations"]):
         # Legacy mutation payloads have no currently verifiable public view.
         return False
