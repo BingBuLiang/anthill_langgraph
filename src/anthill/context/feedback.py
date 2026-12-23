@@ -14,7 +14,7 @@ from anthill.evidence.tools import (
     RecordEvidence,
     SearchObservations,
 )
-from anthill.host.history import COGNITION_WRITE_EVENTS
+from anthill.host.history import COGNITION_WRITE_EVENTS, GENERAL
 from anthill.host.tools import ACTIONS
 from anthill.network.tools import new_observation
 from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
@@ -83,6 +83,60 @@ def diagnostic_read_guidance(visible):
             "若已有可检验的因果解释，可先登记假设。若仍有缺口，可针对影响判断的条件继续调查。")
 
 
+def _recent_read_facts(view):
+    """Describe indexed receipts in the last authorized native batch only."""
+    history = view.get("native_history", ())
+    # A provider can reuse call IDs across assistant turns.
+    start = next((i for i in reversed(range(len(history)))
+                  if history[i]["role"] == "assistant"), None)
+    if start is None:
+        return []
+    calls = history[start].get("tool_calls", ())
+    tools = {m["tool_call_id"]: m for m in history[start + 1:] if m["role"] == "tool"}
+    facts = []
+    for row in view.get("feedback", ()):
+        if row["name"] != "read_observation":
+            continue
+        slot = row.get("ordinal")
+        key = row.get("native_tool_call_id")
+        if type(slot) is not int or not 0 <= slot < len(calls) or key not in tools:
+            continue
+        call = calls[slot]
+        if call["id"] != key or call["function"]["name"] != row["name"]:
+            continue
+        try:
+            request = ReadObservation.model_validate(strict_json(call["function"]["arguments"]))
+            receipt = strict_json(tools[key]["content"])
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if not isinstance(receipt, dict) or receipt.get("name") != row["name"]:
+            continue
+        result = receipt.get("result")
+        if (receipt.get("outcome") == "REJECTED"
+                and receipt.get("reason_code") == "REPEATED_READ_NO_NEW_MATERIAL"):
+            state = "重复读取被拒，未返回新材料"
+        elif (receipt.get("outcome") == "EXECUTED" and isinstance(result, dict)
+              and result.get("observation_id") == request.observation
+              and result.get("status") == "OK" and result.get("text")
+              and result.get("reused") is True and not result.get("window_truncated")
+              and (not request.lines or list(request.lines) == result.get("lines_read"))
+              and (not request.byte_range or list(request.byte_range) == result.get("byte_range"))):
+            # A cache hit alone does not establish prior delivery to this actor.
+            state = "已返回缓存原文"
+        else:
+            continue
+        if request.lines:
+            span = f"第{request.lines[0]}～{request.lines[1]}行"
+        elif request.byte_range:
+            span = f"字节[{request.byte_range[0]}, {request.byte_range[1]})"
+        else:
+            span = "首个窗口"
+        facts.append(f"{request.observation} {span}（{state}）")
+        if len(facts) == 3:
+            break
+    return facts
+
+
 def recovery_guidance(visible, menu):
     """Suggest only available actions, using the same receipts the model can see."""
     notice = visible.get("stall_feedback") or {}
@@ -108,10 +162,16 @@ def recovery_guidance(visible, menu):
         if row["name"] == "save_diagnosis" and row.get("status") == "UNCHANGED" and result:
             saved.append(result)
     lines = [notice["guidance"]]
+    reads = []
+    if (visible.get("capability") == GENERAL and visible.get("owner")
+            and visible["owner"] == visible.get("instance_handle") and "read_observation" in names):
+        reads = _recent_read_facts(view)
+        if reads:
+            lines.append("上轮读取请求：" + "、".join(reads) + "。")
     if notice["reason_code"] == "REPEATED_NO_PROGRESS":
         if "query_topology" in names:
             lines.append("相同的拓扑查询未提供新信息。")
-        if names & {"read_cli", "read_observation"}:
+        if not reads and names & {"read_cli", "read_observation"}:
             lines.append("重复读取未提供新材料，请核对已有内容或调查未覆盖的范围。")
     if evidence:
         lines.append(f"证据 {'、'.join(dict.fromkeys(evidence))} 已存在，请直接复用。")
