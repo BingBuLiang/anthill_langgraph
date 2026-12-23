@@ -64,6 +64,8 @@ class Coverage:
 
 def _assistant(turn: Turn, keep_plan: bool, allow_absent: bool):
     message = deepcopy(turn.message)
+    if not message.get("tool_calls") and message.get("content") is None:
+        return {**message, "content": ""}
     if keep_plan or not turn.ready or not turn.jointly_delivered:
         return message
     body = classify(message["content"])

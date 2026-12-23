@@ -128,9 +128,17 @@ async def test_truncated_handoff_has_two_bounded_corrections(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("empty_turns", [1, 2])
-async def test_no_action_recovery_keeps_scoping_menu(tmp_path, monkeypatch, empty_turns):
+@pytest.mark.parametrize("provider_message", [
+    {"content": "<plan>Continue exploration.</plan>"},
+    {"content": ""},
+    {"content": None},
+    {},
+], ids=["prose", "empty", "null", "absent"])
+async def test_no_action_recovery_keeps_scoping_menu(
+    tmp_path, monkeypatch, empty_turns, provider_message,
+):
     store = SQLiteDomainStore(tmp_path / "no-action.db")
-    menus, turns = [], []
+    menus, turns, submitted = [], [], []
 
     def respond(ctx):
         if ctx["capability"] == GDA:
@@ -162,19 +170,29 @@ async def test_no_action_recovery_keeps_scoping_menu(tmp_path, monkeypatch, empt
         assert ctx["stall_feedback"]["remaining_corrections"] == 2
         return [("handoff", {"receiver": GDA, "references": ["EXAMPLE"]})]
 
-    def prose(ctx, payload):
+    def no_action(ctx, payload):
         choice = payload["choices"][0]
         if not choice["message"]["tool_calls"]:
             choice["finish_reason"] = "stop"
-            choice["message"] = {"role": "assistant", "content": "<plan>Continue exploration.</plan>"}
+            choice["message"] = {"role": "assistant", **provider_message}
 
     _, _, reads = await run_captures(store, monkeypatch, respond, {"EXAMPLE": {"ip addr": ADDRESS}},
-                                     root=SCOPE, menus=menus, wire_reply=prose)
+                                     root=SCOPE, menus=menus, wire_reply=no_action, submitted=submitted)
     assert reads == [("EXAMPLE", "ip addr")]
+    expected = provider_message.get("content") or ""
+    assert any(m == {"role": "assistant", "content": expected}
+               for m in submitted[1]["messages"])
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 1
         assert len(tx.observations(CASE)) == 1
-        assert sum(e.get("outcome") == "NO_ACTION" for e in tx.diagnosis_events(CASE)) == empty_turns + 1
+        no_actions = [e for e in tx.diagnosis_events(CASE) if e.get("outcome") == "NO_ACTION"]
+        assert len(no_actions) == empty_turns + 1
+        for event in no_actions:
+            _, reply, finished = tx.turn(CASE, event["turn"])
+            assert finished
+            assert not reply.get("tool_calls")
+            assert ("content" in reply) == (provider_message.get("content") is not None)
+            assert reply.get("content") == provider_message.get("content")
 
 
 async def test_three_no_actions_offer_existing_bounded_handoff(tmp_path, monkeypatch):

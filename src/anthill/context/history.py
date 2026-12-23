@@ -694,7 +694,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
             if not calls and not reply.get("content"):
                 if native is None:
                     continue
-                if not isinstance(reply.get("content"), str):
+                if reply.get("content") is not None and not isinstance(reply["content"], str):
                     raise ContractViolation("DECISION_INCOMPLETE_TURN")
             first = len(messages)
             messages.append(reply)
