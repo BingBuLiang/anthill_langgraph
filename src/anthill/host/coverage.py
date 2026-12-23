@@ -7,6 +7,7 @@ from anthill.case.ledger import (
     UpdateLedger,
     handoff_devices,
     ledger_issue,
+    staged_features,
     visible_features,
 )
 from anthill.case.records import current_epochs
@@ -16,7 +17,6 @@ from anthill.evidence.capture import is_configuration_source
 from anthill.evidence.sources import material, verified_restore
 from anthill.host.history import SCOPING
 from anthill.host.instances import ROOT_TASK
-from anthill.host.policy import authorized_stdout
 from anthill.host.tools import tool_arguments
 from anthill.topology.query import source_lookup
 
@@ -160,7 +160,7 @@ def restore_ledger_devices(tx, case_id, task):
     raise ContractViolation("LEDGER_SCOPE_UNVERIFIED")
 
 
-def _sync_gap(tx, case, instances, devices, graph, visible, synchronized):
+def _sync_gap(tx, case, instances, devices, graph, visible, expected, actual):
     case_id = case.case_id
     windows, staged = tx.feature_backlog(case_id)
     for reader, origins in windows.items():
@@ -180,17 +180,19 @@ def _sync_gap(tx, case, instances, devices, graph, visible, synchronized):
         if node and node.id not in visible.nodes:
             continue
         pending, sources = tx.pending_feature_snapshot(case_id, device)
-        for name, (oid, task) in pending.items():
-            source = tx.observation(case_id, oid)
-            if (not authorized_stdout(case, source) or not is_configuration_source(source)
-                    or source.device.upper() != device):
-                continue
+        features = staged_features(tx, case, device, pending)
+        if node is None:
+            # Only the topology merge is outstanding. Restore missing ledger rows below.
+            expected.update(features)
+            continue
+        for _, name in features:
+            _, task = pending[name]
             # Discovery and enrollment are independent. An existing fact already
             # synchronized here can still be awaiting another task's supplement.
             own = task in (None, ROOT_TASK) or any(
                 hit["task_id"] in (None, ROOT_TASK) for hit in sources.get(name, ())
             )
-            if own or (device, name) not in synchronized:
+            if own or (device, name) not in expected or (device, name) not in actual:
                 return f"Detected features on {device} have not been synchronized."
 
 
@@ -209,7 +211,7 @@ def complete_coverage(tx, case_id, actor, instances, journal, allow_text):
         actual = {(row["device"], row["feature"]) for row in rows}
         expected = set(visible_features(devices, visible))
         gap = _sync_gap(tx, case, instances, devices, graph,
-                        visible if allow_text else None, expected & actual)
+                        visible if allow_text else None, expected, actual)
     except (KeyError, IndexError, ValueError):
         return [], "The investigation scope or a pending configuration window cannot be verified."
 

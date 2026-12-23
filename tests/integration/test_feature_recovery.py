@@ -253,3 +253,53 @@ async def test_explicit_batch_rolls_back_if_supplement_fails(tmp_path):
         assert result and result["outcome"] == "FAILED"
     with store.transaction(write=False) as tx:
         assert not tx.ledger_entries(CASE, "T0")
+
+
+async def test_restart_synchronizes_without_node_then_merges_once(tmp_path):
+    store = SQLiteDomainStore(tmp_path / "staged.db")
+    actor, authorize, actions = await fixture(store, node=False)
+    closed = item("CE", "OSPF", "INVESTIGATED", note="Existing finding", refs=["E1"])
+    with store.transaction() as tx:
+        tx.ensure_ledger_devices(CASE, "T0", ["CE"])
+        tx.upsert_ledger(CASE, "T0", [LedgerEntry.model_validate(closed)])
+        with patch.object(DomainTransaction, "ensure_ledger_features", side_effect=fail):
+            deliver(tx, actor, actions)
+        assert tx.feature_backlog(CASE) == ({}, {"CE"})
+        assert tx.ledger_entries(CASE, "T0")[1:] == [closed]
+        budget = tx.budget(CASE)[1].used
+
+    with SQLiteDomainStore(store.path).transaction() as tx:
+        retry_features(tx, CASE, lambda *args: False)
+        assert tx.ledger_entries(CASE, "T0")[1:] == [closed]
+        with patch.object(feature_enrichment, "detect_features") as scan:
+            retry_features(tx, CASE, authorize)
+            retry_features(tx, CASE, authorize)
+            scan.assert_not_called()
+        expected = [item("CE", "BGP", note="", refs=[]), closed]
+        assert tx.ledger_entries(CASE, "T0")[1:] == expected
+        assert not tx.topology(CASE).nodes
+        assert set(tx.pending_features(CASE, "CE")) == {"OSPF", "BGP"}
+        assert create(tx, actor)["status"] == "UPDATED"
+        assert not tx.pending_features(CASE, "CE")
+        assert tx.ledger_entries(CASE, "T0")[1:] == expected
+        assert len(list(tx.actor_events(CASE, actor, kinds=("material_delivered",)))) == 1
+        assert tx.budget(CASE)[1].used == budget
+
+
+async def test_staged_features_recheck_source_authority(tmp_path):
+    store = SQLiteDomainStore(tmp_path / "authority.db")
+    actor, authorize, actions = await fixture(store, node=False)
+    with store.transaction() as tx:
+        deliver(tx, actor, actions)
+        assert not tx.ledger_entries(CASE, "T0")
+        tx.ensure_ledger_devices(CASE, "T0", ["CE"])
+        case = tx.get(CASE)
+        revoked = case.model_copy(update={
+            "task": case.task.model_copy(update={"readable_devices": frozenset()}),
+        })
+        with patch.object(DomainTransaction, "get", return_value=revoked):
+            retry_features(tx, CASE, authorize)
+        assert tx.ledger_entries(CASE, "T0") == [item("CE", refs=[], note="")]
+        assert set(tx.pending_features(CASE, "CE")) == {"OSPF", "BGP"}
+        retry_features(tx, CASE, authorize)
+        assert {r["feature"] for r in tx.ledger_entries(CASE, "T0")} == {None, "BGP", "OSPF"}

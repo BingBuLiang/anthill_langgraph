@@ -611,7 +611,8 @@ async def test_same_role_and_foreign_graph(tmp_path, monkeypatch):
         assert not tx.relations(CASE)
 
 
-async def test_scoping_expansion_requires_explicit_ledger_update(tmp_path, monkeypatch):
+@pytest.mark.parametrize("add_early", [False, True])
+async def test_scoping_expansion_requires_explicit_ledger_update(tmp_path, monkeypatch, add_early):
     from test_structural_assertions_k4 import record_nodes
 
     store = SQLiteDomainStore(tmp_path / "expansion.db")
@@ -639,14 +640,15 @@ async def test_scoping_expansion_requires_explicit_ledger_update(tmp_path, monke
             return [("report", dict(request_id="Q1", references=["F"])), WAIT]
         if n == 1:
             return [
-                update(item("F")),
+                *([update(item("F"))] if add_early else []),
                 ("request", dict(receiver=SCOPING, instruction="Locate endpoint F.")),
                 WAIT,
             ]
         if n == 2:
             assert ctx["events"][0]["message"]["primitive"] == "REPORT"
-            assert rows(store) == [item(refs=[], note="")]
-            assert "F" not in ctx["projection"]["diagnostic_ledger"]
+            expected = "BF" if add_early else "B"
+            assert rows(store) == [item(d, refs=[], note="") for d in expected]
+            assert set(ctx["projection"]["diagnostic_ledger"]) == set(expected)
             return [update(item("F", "Routing"))]
         assert ctx["projection"]["diagnostic_ledger"]["F"]["status"] == "PENDING"
         return [WAIT]
@@ -659,7 +661,7 @@ async def test_scoping_expansion_requires_explicit_ledger_update(tmp_path, monke
         root=SCOPING,
         question="B cannot reach F.",
     )
-    assert [e["outcome"] for e in actions(store)] == ["REJECTED", "EXECUTED"]
+    assert [e["outcome"] for e in actions(store)] == ["EXECUTED"] * (2 if add_early else 1)
     assert rows(store)[1:] == [item("F", refs=[], note=""), item("F", "Routing", refs=[], note="")]
 
 

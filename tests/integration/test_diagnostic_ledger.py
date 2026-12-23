@@ -110,6 +110,38 @@ async def test_handoff_batch_and_replay(tmp_path, monkeypatch, refs):
     assert schema["properties"]["items"]["minItems"] == 1
 
 
+async def test_readable_device_missing_from_topology(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "incomplete.db")
+    turns = Counter()
+    firewall = item("FW_01", "OSPF", "INVESTIGATING")
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        if role == SCOPING:
+            return {1: [topology()], 2: [query()], 3: [handoff("B")]}[n]
+        if n == 1:
+            return [update(firewall, item("X"))]
+        if n == 2:
+            assert rows(store) == [item(refs=[], note="")]
+            return [update(firewall)]
+        ledger = ctx["projection"]["diagnostic_ledger"]
+        assert ledger["FW_01"]["status"] == "PENDING"
+        assert ledger["FW_01"]["features"][0]["status"] == "INVESTIGATING"
+        return [WAIT]
+
+    await run_captures(store, monkeypatch, respond, {**CAPTURES, "FW_01": CAPTURES["A"]},
+                       root=SCOPING, question="A cannot reach B via C.")
+    assert turns[GDA] >= 3
+    rejected, accepted = actions(store)
+    assert [issue["code"] for issue in rejected["detail"]] == ["DEVICE_OUTSIDE_SCOPE"]
+    assert rejected["detail"][0]["device"] == "X"
+    assert accepted["result"]["status"] == "UPDATED"
+    with store.transaction(write=False) as tx:
+        assert "FW_01" not in tx.topology(CASE).nodes
+
+
 async def test_atomic_rejections_and_reopening(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "edits.db")
     turns = Counter()

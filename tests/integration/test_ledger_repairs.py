@@ -667,6 +667,7 @@ async def test_pending_origins_survive_publication_faults(tmp_path, which):
     line = 2 if which == "miss" else 1
     second = await call(observation="O2" if which == "different" else "O1", lines=[line, line])
     closed = item("CE", "OSPF", "IRRELEVANT", refs=[], note="Only VLAN tagging in scope.")
+    pending = [item("CE", "OSPF", note="", refs=[])]
     initial = [] if which == "both_missing" else [closed]
     with store.transaction() as tx:
         peer = other_task(tx, "CE")
@@ -676,6 +677,9 @@ async def test_pending_origins_survive_publication_faults(tmp_path, which):
         one = peer_delivery(tx, peer, first)
         two, = deliver(tx, root, [second])
         deliver(tx, root, [second], "duplicate")
+        # Both enrolled ledgers receive the authorized name before topology publication.
+        assert tx.ledger_entries(CASE, "T0")[1:] == (initial or pending)
+        assert tx.ledger_entries(CASE, "T1")[1:] == pending
         with patch.object(features, "publish_features", fail):
             assert create(tx, root)["status"] == "UPDATED"
         budget = tx.budget(CASE)[1].used
@@ -691,8 +695,8 @@ async def test_pending_origins_survive_publication_faults(tmp_path, which):
             assert "observed_features" not in tx.topology(CASE).nodes["CE"].properties
             assert tx.pending_features(CASE, "CE") == {"OSPF": ["O1", "T1"]}
             assert tx.pending_feature_snapshot(CASE, "CE")[1] == {"OSPF": expected}
-            assert tx.ledger_entries(CASE, "T0")[1:] == initial
-            assert len(tx.ledger_entries(CASE, "T1")) == 1
+            assert tx.ledger_entries(CASE, "T0")[1:] == (initial or pending)
+            assert tx.ledger_entries(CASE, "T1")[1:] == pending
             assert not tx.pending(CASE, peer) and not tx.pending(CASE, root)
     with SQLiteDomainStore(store.path).transaction() as tx:
         with patch.object(feature_enrichment, "detect_features", side_effect=fail) as scan:
@@ -703,7 +707,6 @@ async def test_pending_origins_survive_publication_faults(tmp_path, which):
         assert tx.pending_feature_snapshot(CASE, "CE") == ({}, {})
         [fact] = tx.topology(CASE).nodes["CE"].properties["observed_features"]
         assert fact.value == "OSPF" and fact.sources == ["O1"]
-        pending = [item("CE", "OSPF", note="", refs=[])]
         assert tx.ledger_entries(CASE, "T0")[1:] == (initial or pending)
         assert tx.ledger_entries(CASE, "T1")[1:] == pending
         assert tx.budget(CASE)[1].used == budget

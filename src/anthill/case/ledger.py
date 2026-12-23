@@ -14,7 +14,7 @@ from anthill.host.history import material_delivered
 from anthill.host.policy import owns_diagnostic_task
 from anthill.reasoning.graph import load_task_graph
 from anthill.topology.pool import Edge, Node, content
-from anthill.topology.query import source_lookup
+from anthill.topology.query import authorized_feature_source, source_lookup
 from anthill.topology.versions import topology_id, topology_version
 
 LedgerStatus = Literal["PENDING", "INVESTIGATING", "INVESTIGATED", "UNRESOLVED", "IRRELEVANT"]
@@ -22,7 +22,7 @@ _JUDGMENTS = {"INVESTIGATED", "IRRELEVANT", "UNRESOLVED"}
 
 
 class LedgerEntry(StrictModel):
-    device: str = Field(description="Authorized topology device ID.")
+    device: str = Field(description="Device ID from readable_devices, including devices absent from topology.")
     feature: str | None = Field(
         description="Null for device progress. Reuse the exact feature name or add a distinct "
         "expected function or investigation object.",
@@ -127,6 +127,17 @@ def ensure_visible_features(tx, case_id, task_id, devices, pool):
     tx.ensure_ledger_features(case_id, task_id, visible_features(devices, pool))
 
 
+def staged_features(tx, case, device, pending):
+    """Only feature names are shared across tasks, never the source observation IDs."""
+    allowed = {}
+    for name, (oid, _) in pending.items():
+        if oid not in allowed:
+            source = tx.observation(case.case_id, oid)
+            allowed[oid] = authorized_feature_source(case, source, device)
+        if allowed[oid]:
+            yield device, name
+
+
 def _reference_checker(tx, case_id, actor, pool, material):
     """Share delivery, graph and source verification within this transaction only."""
     delivered = material_delivered(tx, case_id, actor)
@@ -221,12 +232,12 @@ class LedgerRejected(ContractViolation):
         super().__init__(self.code)
 
 
-def update_ledger(tx, case_id, actor, request, *, snapshot, material):
+def update_ledger(tx, case_id, actor, request, *, snapshot, material, allow_text=False):
     if not owns_diagnostic_task(tx, case_id, actor):
         raise PermissionDenied("POLICY_DENIED")
     task_id = tx.instances(case_id)[actor]["task_id"]
     case, pool, _ = snapshot(tx, case_id)
-    allowed = {_device(node, case.task.readable_devices) for node in pool.nodes.values()}
+    allowed = case.task.readable_devices
     previous = {(row["device"], row["feature"]): row for row in tx.ledger_entries(case_id, task_id)}
     entries = []
     seen = set()
@@ -245,7 +256,7 @@ def update_ledger(tx, case_id, actor, request, *, snapshot, material):
         if device not in allowed:
             issues.append((item, ReferenceIssue(
                 "DEVICE", "OUTSIDE_SCOPE", f"items[{i}].device", device,
-                guidance="Choose a readable device ID in the current topology.",
+                guidance="Choose a device ID from readable_devices.",
             )))
         if feature == "":
             issues.append((item, ReferenceIssue(
@@ -266,6 +277,17 @@ def update_ledger(tx, case_id, actor, request, *, snapshot, material):
     missing = {device for device, _ in seen if (device, None) not in seen}
     tx.ensure_ledger_devices(case_id, task_id, missing)
     tx.upsert_ledger(case_id, task_id, entries)
-    ensure_visible_features(tx, case_id, task_id, {device for device, _ in seen}, pool)
+    devices = {device for device, _ in seen}
+    ensure_visible_features(tx, case_id, task_id, devices, pool)
+    if allow_text:
+        _, staged = tx.feature_backlog(case_id)
+        if waiting := devices & staged:
+            # A failed publication on an existing node still needs its normal retry.
+            registered = {n.id.upper() for n in tx.topology(case_id).nodes.values()
+                          if not n.retracted and n.type.lower() != "interface"}
+            for device in waiting - registered:
+                pending = tx.pending_features(case_id, device)
+                features = staged_features(tx, case, device, pending)
+                tx.ensure_ledger_features(case_id, task_id, features)
     changed = tx.changes - before
     return {"status": "UPDATED" if changed else "UNCHANGED", "entries_changed": changed}

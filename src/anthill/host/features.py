@@ -3,13 +3,27 @@
 import logging
 from time import time
 
-from anthill.case.ledger import ensure_visible_features, visible_features
+from anthill.case.ledger import ensure_visible_features, staged_features, visible_features
 from anthill.case.records import current_epochs
 from anthill.host import history
 from anthill.host.instances import ROOT_TASK
 from anthill.host.policy import owns_diagnostic_task
 from anthill.topology.feature_enrichment import merge_features
 from anthill.topology.query import source_lookup
+
+
+def sync_staged_features(tx, case_id, device, pending):
+    """A missing topology node delays publication, not investigation of an enrolled device."""
+    features = list(staged_features(tx, tx.get(case_id), device, pending))
+    if not features:
+        return
+    for actor, row in tx.instances(case_id).items():
+        if row["capability"] != history.GENERAL or not owns_diagnostic_task(tx, case_id, actor):
+            continue
+        task = row["task_id"]
+        if any(r["device"] == device and r["feature"] is None
+               for r in tx.ledger_entries(case_id, task)):
+            tx.ensure_ledger_features(case_id, task, features)
 
 
 def publish_features(tx, graph, device, added):

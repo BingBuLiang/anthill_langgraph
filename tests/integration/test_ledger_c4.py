@@ -480,3 +480,51 @@ async def test_empty_handoff_and_unrelated_turn(tmp_path, monkeypatch):
     result, _, _ = await scenario(store, monkeypatch, workflow(attempt, scope=()))
     assert result.diagnostic_decision == "complete"
     assert not rows(store) and rows(store, "T1") == [item(note="", refs=[])]
+
+
+@pytest.mark.parametrize("order", ["read_first", "enroll_first", "restore"])
+async def test_finish_with_config_before_topology(tmp_path, monkeypatch, order):
+    store = SQLiteDomainStore(tmp_path / "no_node.db")
+    command = "display current-configuration"
+    captures = {**CAPTURES, "FW_01": {command: "ospf 1\nhrp enable\n"}}
+    enroll = update(checked("FW_01"), checked("FW_01", "OSPF"))
+    steps = [read(command, "FW_01"), enroll]
+    if order == "enroll_first":
+        steps.reverse()
+
+    def attempt(n, ctx):
+        if n < 2:
+            if n == 1 and order == "read_first":
+                assert "FW_01" not in ctx["projection"]["diagnostic_ledger"]
+            return [steps[n]]
+        if n == 2:
+            if order == "restore":
+                with sqlite3.connect(store.path) as db:
+                    deleted = db.execute("DELETE FROM diagnostic_ledger WHERE device='FW_01' "
+                                         "AND feature='HRP'")
+                    assert deleted.rowcount == 1
+            return [FINISH]
+        if n == 3:
+            [review] = ctx["projection"]["feedback"]
+            assert review["reason_code"] == "COVERAGE_REVIEW"
+            return [FINISH]
+        if n == 4:
+            [error] = ctx["projection"]["feedback"]
+            assert error["reason_code"] == "COVERAGE_INCOMPLETE"
+            assert "FW_01 / HRP" in error["result"]["errors"][0]["guidance"]
+            assert [r for r in rows(store) if r["device"] == "FW_01"] == [
+                checked("FW_01"), item("FW_01", "HRP", note="", refs=[]), checked("FW_01", "OSPF"),
+            ]
+            return [update(checked("FW_01", "HRP"))]
+        assert n == 5
+        return [FINISH]
+
+    result, _, reads = await run_captures(
+        store, monkeypatch, workflow(attempt, initial=[update(checked())]), captures,
+        root=SCOPING, question="A cannot reach B via C.",
+    )
+    assert result.diagnostic_decision == "complete"
+    assert reads.count(("FW_01", command)) == 1
+    with store.transaction(write=False) as tx:
+        assert "FW_01" not in tx.topology(CASE).nodes
+        assert set(tx.pending_features(CASE, "FW_01")) == {"OSPF", "HRP"}

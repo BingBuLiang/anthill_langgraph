@@ -10,7 +10,7 @@ from anthill.topology.versions import topology_version
 
 def merge_features(tx, graph, device, detected=None, *, task_id=None, sources=None):
     """Keep the previous pending snapshot until both storage and notification succeed."""
-    from anthill.host.features import publish_features
+    from anthill.host.features import publish_features, sync_staged_features
 
     case_id = graph.case_id
     pending, hits = tx.pending_feature_snapshot(case_id, device)
@@ -59,6 +59,13 @@ def merge_features(tx, graph, device, detected=None, *, task_id=None, sources=No
     if changed:
         tx.record(case_id, kind="pending_features", device=device, features=candidates,
                   **({"sources": hits} if hits else {}))
+    if not node and candidates:
+        try:
+            with tx.savepoint():
+                sync_staged_features(tx, case_id, device, candidates)
+        except Exception:
+            # Keep the committed discovery for restart, even if ledger writes failed.
+            logging.exception("Could not synchronize staged features for %s", device)
     return graph
 
 

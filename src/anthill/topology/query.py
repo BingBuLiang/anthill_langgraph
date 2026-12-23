@@ -87,6 +87,11 @@ def recalled_structure(graph, ref):
     return {"edges": [content(edge)], "nodes": [content(graph.nodes[n]) for n in sorted({edge.source, edge.target})]}
 
 
+def authorized_feature_source(case, source, device):
+    return (authorized_stdout(case, source) and is_configuration_source(source)
+            and source.device.upper() == device.upper())
+
+
 def source_lookup(tx, case, epochs, allow_text, reserve=None):
     lookup = bounded_lookup(tx, case, epochs, allow_text, reserve)
 
@@ -103,8 +108,7 @@ def source_lookup(tx, case, epochs, allow_text, reserve=None):
                     if len(value.sources) != 1 or not value.sources[0].startswith("O"):
                         continue
                     source = tx.observation(case.case_id, value.sources[0])
-                    if (authorized_stdout(case, source) and is_configuration_source(source)
-                            and source.device.upper() == key.upper()):
+                    if authorized_feature_source(case, source, key):
                         node.properties.setdefault("observed_features", []).append(value)
         return selection
 

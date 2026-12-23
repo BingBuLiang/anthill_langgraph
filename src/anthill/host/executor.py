@@ -149,7 +149,7 @@ def runtime_hooks(
         _tool("list_commands", ListCommands, partial(commands, catalog=catalog)),
         _tool("query_topology", Query, partial(query_structure, snapshot=snapshot)),
         _tool("update_ledger", UpdateLedger, partial(
-            update_ledger, snapshot=snapshot, material=material,
+            update_ledger, snapshot=snapshot, material=material, allow_text=allow_model_raw_output,
         )),
         _tool("record_hypotheses", RecordHypotheses, cognition),
         _tool("revise_hypothesis", ReviseHypothesis, cognition),
