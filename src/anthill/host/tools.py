@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from hashlib import sha256
 from json import JSONDecodeError
+from re import compile as pattern
 from re import fullmatch
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -170,6 +171,61 @@ def native_actions(message: dict, finish_reason: str) -> list[dict]:
     if finish_reason != "tool_calls":
         raise tool_failure("INCOMPLETE_RESPONSE", "finish_reason", "No complete action batch.")
     return tool_calls(message)
+
+
+TOOL_CALL_IN_CONTENT = "TOOL_CALL_IN_CONTENT"
+_CALL = pattern(r'(?:^|\n)[ \t]*<([a-zA-Z_][\w.-]*)"?>\s*(?=<parameter name=")')
+_PARAMETER = pattern(r'<parameter name="([^"]+)">')
+_END_PARAMETER = pattern(r'</(｜｜DSML｜｜ )?parameter>\s*')
+
+
+def detect_tool_call_in_content(message, finish_reason, *, menu) -> str | None:
+    """Return only the offered name. Never reconstruct arguments from assistant text."""
+    if finish_reason != "stop" or message.get("tool_calls"):
+        return None
+    content = message.get("content")
+    if not isinstance(content, str):
+        return None
+    text = content.strip()
+    block = _CALL.search(text)
+    if not block:
+        return None
+    prefix = text[:block.start()].strip()
+    if prefix:
+        # Decision history itself imports native_actions during initialization.
+        from anthill.context.decision_selection import classify
+
+        if not prefix.startswith(("<assessment>", "<gap>", "<plan>")) or not classify(prefix):
+            return None
+    name = block[1]
+    fields = next((tool["function"]["parameters"].get("properties", {}) for tool in menu
+                   if tool["function"]["name"] == name), {})
+    seen = set()
+    pos = block.end()
+    while opening := _PARAMETER.match(text, pos):
+        if opening[1] not in fields or opening[1] in seen:
+            return None
+        seen.add(opening[1])
+        end = _END_PARAMETER.search(text, opening.end())
+        if not end or "<" in text[opening.end():end.start()]:
+            return None
+        pos = end.end()
+        if pos + len(name) + 3 == len(text) and text.endswith(f"</{name}>"):
+            return name
+        if end[1] and pos == len(text):  # Provider left a DSML terminator without the outer close.
+            return name
+    return None
+
+
+def protocol_feedback(name):
+    return {
+        "cause_code": TOOL_CALL_IN_CONTENT, "tool_name": name,
+        "guidance": f"Your previous response placed a call to '{name}' in assistant text. "
+                    "No native tool call was received. The tool was not executed. "
+                    "Use the native tool-calling interface in the current request and supply "
+                    "arguments through its defined parameters. Do not write tool calls or "
+                    "parameter markup in assistant text.",
+    }
 
 
 class Wait(StrictModel):

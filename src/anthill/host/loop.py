@@ -11,6 +11,7 @@ from time import time
 from uuid import uuid4
 
 from anthill.agents.models import AgentBlueprint
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.communication.tools import close_request, correctable_report
 from anthill.context.checkpoint import prepare
 from anthill.context.feedback import (
@@ -61,9 +62,12 @@ from anthill.host.inference import Attempt
 from anthill.host.instances import Agent
 from anthill.host.tools import (
     ACTIONS,
+    TOOL_CALL_IN_CONTENT,
     action_tools,
+    detect_tool_call_in_content,
     enabled_actions,
     native_actions,
+    protocol_feedback,
     tool_arguments,
 )
 from anthill.infrastructure.diagnosis_trace import trace_event
@@ -92,6 +96,10 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None):
         if kind == "invoked" and (offer := event.get("handoff")):
             # The caller has checked the owner. Only unsuccessful attempts can still be active.
             pending = offer["reason_code"], offer["attempt"] + 1
+        elif kind == "model_failure" and event.get("cause_code") == TOOL_CALL_IN_CONTENT:
+            idle += 1
+            if event["tool_name"] == "handoff" and not pending:
+                pending = TOOL_CALL_IN_CONTENT, 1
         elif kind == "response":
             idle += 1
             if event["outcome"] == "NO_ACTION" and not pending:
@@ -254,13 +262,13 @@ class _ReadBasis:
     supplement: bool
 
 
-def _read_inputs(tx, case_id, actor, history):
+def _read_inputs(tx, case_id, actor, history, *, failed_turn=None):
     """Freeze each action's own input prefix, including the successful retry only."""
     actions = {batch[0]["turn"]: batch for _, batch in history if batch}
     inputs = {}
     seen = pending = requested = Ranges()
     for attempt in read_attempts(tx, case_id, actor):
-        if not attempt.completed:
+        if not attempt.completed and attempt.turn != failed_turn:
             continue
         # The previous action already got credit for its new ranges. Credit
         # delayed first delivery only once, never a return of historical bytes.
@@ -338,10 +346,23 @@ def _read_guard(tx, case_id, actor, task_id, basis, *, history=None, inputs=None
     journal = tx.diagnosis_events(case_id)
     if inputs is None:
         inputs = _read_inputs(tx, case_id, actor, history)
-    invocations = {e["turn"]: e for e in journal
-                   if e["kind"] == "invoked" and e.get("actor") == actor}
+    invocations = {}
     interval = []
     blocked = 0
+    # Charge failed corrections in their original interval, without adding read receipts.
+    failed_after = {}
+    last = None
+    for event in journal:
+        if event.get("actor") != actor:
+            continue
+        if event["kind"] == "invoked":
+            invocations[event["turn"]] = event
+        elif event["kind"] == "response":
+            last = event["turn"]
+        elif (last and event["kind"] == "model_failure"
+              and event.get("cause_code") == TOOL_CALL_IN_CONTENT
+              and invocations[event["turn"]].get("read_guard")):
+            failed_after[last] = failed_after.get(last, 0) + 1
     for reply, actions in reversed(history):
         calls = reply.get("tool_calls", ())
         if not actions or len(calls) != len(actions):
@@ -362,6 +383,7 @@ def _read_guard(tx, case_id, actor, task_id, basis, *, history=None, inputs=None
             interval.append(({"tool_calls": [c for c, _ in pairs]}, [a for _, a in pairs]))
         # Charge one unsuccessful correction per guarded turn, even when it
         # switched selectors or tools. Only the action receipts count denials.
+        blocked += failed_after.get(invocation["turn"], 0)
         if invocation.get("read_guard"):
             blocked += 1
         if invocation.get("selected"):
@@ -458,7 +480,9 @@ def _handoff_offer(tx, case_id, owner, *, notice=None):
             # With only a hard Case cap, fund the first ordinary turn before setting
             # aside up to three remaining calls. Never raise the actual ceiling.
             if (ledger.available(BudgetResource.LLM_CALL) > HANDOFF_ATTEMPTS
-                    or not any(e["kind"] == "response" and e["actor"] == owner for e in journal)):
+                    or not any(e.get("actor") == owner and (
+                        e["kind"] == "response" or e.get("cause_code") == TOOL_CALL_IN_CONTENT
+                    ) for e in journal)):
                 return None
             reason, attempt = "CASE_CALL_RESERVE", 1
     return {"reason_code": reason, "attempt": attempt}
@@ -519,6 +543,7 @@ class PreparedTurn:
     cost: Callable
     authorize: Callable
     resolve: Callable
+    roles: AgentRoleRegistry
     rebuilt: bool = False
 
 
@@ -643,15 +668,30 @@ def _prepare_turn(
             menu = [item for item in menu if item["function"]["name"] not in hidden]
             menu.extend(t[0] for name, t in tools.items() if name not in hidden)
         names = [item["function"]["name"] for item in menu]
-        rounds = _no_progress_rounds(
-            tx, case_id, actor, row.get("task_id"), history, basis, names, inputs,
-        )
+        # A correction is part of the next natural input, never a wakeup or a decision.
+        latest = None
+        for _, event in tx.actor_events(case_id, actor, kinds=("response", "model_failure")):
+            latest = event
+        if latest and latest.get("cause_code") == TOOL_CALL_IN_CONTENT:
+            prior = tx.invocation(case_id, latest["turn"])
+            previous = prior.get("basis") or {}
+            rounds = 0
+            if prior.get("bindings", {}) == bindings:
+                context["protocol_feedback"] = protocol_feedback(latest["tool_name"])
+                if (not selected and not handoff and set(prior["menu"]) == set(names)
+                        and all(previous.get(k) == basis.get(k)
+                                for k in ("case", "execution", "dependencies", "topology"))):
+                    rounds = min(NO_PROGRESS_LIMIT, prior.get("no_progress_rounds", 0) + 1)
+        else:
+            rounds = _no_progress_rounds(
+                tx, case_id, actor, row.get("task_id"), history, basis, names, inputs,
+            )
         if rounds >= STALL_ROUNDS and (not notice or notice["reason_code"] == "REPEATED_READ"):
             remaining = NO_PROGRESS_LIMIT - rounds
             if guarded:
                 remaining = min(remaining, READ_RECOVERY_ROUNDS - blocked)
             # A denial and a successful sibling can belong to the same turn.
-            denied = any(a.get("reason_code") == REPEATED_READ for a in history[-1][1])
+            denied = history and any(a.get("reason_code") == REPEATED_READ for a in history[-1][1])
             if not notice or (not denied and rounds > notice["repeated_rounds"]):
                 notice = dict(reason_code="REPEATED_NO_PROGRESS", repeated_rounds=rounds,
                               guidance="重复操作未产生新结果，请改用能推进调查的行动。")
@@ -694,7 +734,7 @@ def _prepare_turn(
         )
 
     return PreparedTurn(actor, turn, definition, context, menu, limits, initial, handoff,
-                        cost, authorize, resolve)
+                        cost, authorize, resolve, roles)
 
 
 async def _infer(prepared, attempt, invoke):
@@ -834,11 +874,50 @@ def _fail_verification(tx, case_id, actor, context, reason="PROVIDER_ERROR"):
         tx.change_status(case_id, actor, "RUNNING", "SUSPENDED")
 
 
+def _protocol_control(tx, case_id, prepared):
+    """Charge an unsuccessful turn without manufacturing a reply, action or wakeup."""
+    actor, turn = prepared.actor, prepared.turn
+    if prepared.handoff:
+        if prepared.handoff["attempt"] >= HANDOFF_ATTEMPTS:
+            terminate(tx, case_id, actor, "HANDOFF_ATTEMPTS_EXHAUSTED")
+        return
+    if tx.pending(case_id, actor):
+        return
+    invocation = tx.invocation(case_id, turn)
+    exhausted_read = (invocation.get("read_guard")
+                      and invocation["blocked_rounds"] + 1 >= READ_RECOVERY_ROUNDS)
+    exhausted = invocation.get("no_progress_rounds", 0) + 1 >= NO_PROGRESS_LIMIT or exhausted_read
+    if exhausted:
+        # Scoping's idle limit offers handoff. An exhausted read guard still stops the loop.
+        if prepared.initial and not exhausted_read and _handoff_offer(tx, case_id, actor):
+            return
+        inputs = _read_inputs(tx, case_id, actor, tx.history(case_id, actor), failed_turn=turn)
+        prior = inputs.get(turn)
+        if prior and (prior.supplement or _recoverable_read(
+                tx, case_id, actor, prior, prepared.roles, prepared.authorize)):
+            return
+        if not any(caller == actor for caller, _ in tx.relations(case_id).values()):
+            terminate(tx, case_id, actor, "EXECUTION_LOOP_STALLED", roles=prepared.roles,
+                      authorize=prepared.authorize,
+                      active=invocation.get("bindings", {}).get("report"))
+            return
+    if exhausted or not prepared.initial:
+        tx.change_status(case_id, actor, "RUNNING", "SUSPENDED")
+
+
+def _recoverable_read(tx, case_id, actor, prior, roles, authorize):
+    if not prior.pending:
+        return False
+    facts = request_facts(tx, case_id, actor, ())
+    access = request_access(tx, facts, roles, authorize)
+    return any(remaining & prior.pending & access.recoverable for _, remaining in facts.pending)
+
+
 def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
     actor, turn, limits = prepared.actor, prepared.turn, prepared.limits
     context, handoff = prepared.context, prepared.handoff
     tokens = outcome.tokens
-    message = finish = error = None
+    message = finish = error = leaked = None
     confirmed = materials = ()
     dispatched = outcome.authorized is not False
     try:
@@ -846,6 +925,9 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
             raise outcome.error
         message, finish, confirmed, materials = outcome.reply
         calls = native_actions(message, finish)
+        leaked = detect_tool_call_in_content(message, finish, menu=prepared.menu)
+        if leaked:
+            error = "INVALID_MODEL_OUTPUT"
         message = {**message, "tool_calls": calls}
     except asyncio.CancelledError:
         error = "CANCELLED"
@@ -897,14 +979,21 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
             tx, case_id, actor, turn, context, confirmed if confirmed is not None else (), materials,
         ):
             error = "INVALID_INPUT_CONFIRMATION"
+            leaked = None
         if error:
+            detail = {"finish_reason": "length"} if truncated else {}
+            if leaked:
+                detail.update(cause_code=TOOL_CALL_IN_CONTENT, tool_name=leaked,
+                              finish_reason=finish)
             tx.record(case_id, kind="model_failure", actor=actor, turn=turn, reason_code=error,
-                      **({"finish_reason": "length"} if truncated else {}))
+                      **detail)
             tx.end_turn(case_id, turn)
             if error in {"CANCELLED", "STORAGE_ERROR", "BUDGET_EXHAUSTED"}:
                 terminate(tx, case_id, owner, error)
             elif error == "LLM_CASE_DEADLINE" or time() >= limits["deadline"]:
                 terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
+            elif leaked:
+                _protocol_control(tx, case_id, prepared)
             elif handoff and error == "INVALID_MODEL_OUTPUT" and tokens is not None:
                 if handoff["attempt"] >= HANDOFF_ATTEMPTS:
                     terminate(tx, case_id, actor, "HANDOFF_ATTEMPTS_EXHAUSTED")
@@ -941,7 +1030,7 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
         else:
             record_reply(tx, case_id, actor, turn, message)
 
-    if retry_truncated:
+    if retry_truncated or leaked:
         # As on the action path, commit delivery and its backlog before recovery.
         with store.transaction() as tx:
             retry_features(tx, case_id, prepared.authorize, turn=turn)
@@ -1058,6 +1147,17 @@ async def _turn(
 
 def _denial_guard(history, journal, actor, task_id, execution):
     """Only stable, observed rejections qualify for finite recovery."""
+    # A failed attempt breaks consecutive denials even though it has no history row.
+    # The current response is journaled but its turn is still unfinished.
+    count = -1
+    for row in reversed(journal):
+        if row.get("actor") != actor:
+            continue
+        if row["kind"] == "model_failure" and row.get("cause_code") == TOOL_CALL_IN_CONTENT:
+            history = history[len(history) - count:]
+            break
+        if row["kind"] == "response":
+            count += 1
     denials = {}
     for key, _, event, count in repeated_actions(
         history, journal=journal, actor=actor, task_id=task_id,
@@ -1250,14 +1350,8 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
                 ) >= NO_PROGRESS_LIMIT
             if final and complete:
                 stalled = not progressed
-            if stalled and not available_delta and prior and prior.pending:
-                # Only an outstanding, still deliverable read can prolong consumption.
-                facts = request_facts(tx, case_id, actor, ())
-                access = request_access(tx, facts, roles, authorize)
-                stalled = not any(
-                    remaining & prior.pending & access.recoverable
-                    for _, remaining in facts.pending
-                )
+            if stalled and not available_delta and prior:
+                stalled = not _recoverable_read(tx, case_id, actor, prior, roles, authorize)
             if stalled and not available_delta:
                 if any(caller == actor for caller, _ in tx.relations(case_id).values()):
                     tx.change_status(case_id, actor, "RUNNING", "SUSPENDED")
