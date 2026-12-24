@@ -13,6 +13,7 @@ from test_runtime_evaluation import (
 
 from anthill.case.records import CaseStatus
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.tools.feedback import action_feedback
 
 SCOPING = "diagnosis.scoping"
 SKILL = "diagnostic.l3_reachability"
@@ -75,7 +76,8 @@ async def test_scoping_skill_information_is_available_without_forcing_an_action(
         loaded = [
             event
             for event in tx.diagnosis_events(CASE)
-            if event.get("name") == "load_skill" and event["result"]["status"] == "LOADED"
+            if event.get("name") == "load_skill"
+            and (action_feedback(event) or {}).get("status") == "LOADED"
         ]
         assert len(loaded) == (1 if kind == "load" else 2)
 

@@ -8,6 +8,7 @@ from test_context_second_pass import fit, results
 from anthill.context.checkpoint import _FOLDABLE, checkpoint, present
 from anthill.host.exceptions import ModelCallFailed
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.tools.feedback import action_feedback
 from tests.archive_fixture import archive_case, capacity_candidate
 
 
@@ -302,7 +303,7 @@ async def test_rejected_action_round_trip_for_every_foldable_tool(tmp_path, name
         args["purpose"] = "Check the missing route."
     failed = await call(name, **args)
     if name == "load_skill":
-        assert failed["result"]["status"] == "FAILED"
+        assert action_feedback(failed)["status"] == "FAILED"
     else:
         assert failed["outcome"] == "REJECTED"
     original = {k: v for k, v in results(context())[0].items() if k != "name"}
