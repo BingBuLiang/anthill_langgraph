@@ -260,8 +260,8 @@ async def test_overlap_at_finish(tmp_path, monkeypatch, mode):
 
     finishing, reported = asyncio.Event(), asyncio.Event()
 
-    async def after(*args):
-        await commit(*args)
+    async def after(*args, **kwargs):
+        await commit(*args, **kwargs)
         if args[3]["capability"] == HVA and returned.is_set():
             reported.set()
         if actions(store, "finish_diagnosis"):

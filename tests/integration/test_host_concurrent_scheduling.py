@@ -90,11 +90,11 @@ async def test_actual_overlap_and_refill(store, monkeypatch, transport, limit):
     commit = loop._commit_actions
     batches = []
 
-    async def serial(*args):
+    async def serial(*args, **kwargs):
         actor = args[2]
         assert not batches or batches[-1][0] == "end"
         batches.append(("start", actor))
-        await commit(*args)
+        await commit(*args, **kwargs)
         batches.append(("end", actor))
         if actor == "A3" and counts[actor] == 2:
             progressed.set()
@@ -162,8 +162,8 @@ async def test_overlapping_delegation(store, monkeypatch, transport, mode):
     original = loop._commit_actions
     owner_views = []
 
-    async def after(*args):
-        await original(*args)
+    async def after(*args, **kwargs):
+        await original(*args, **kwargs)
         if (mode == "report" and args[2] == "A2") or len(owner_views) == 3:
             committed.set()
 
@@ -289,8 +289,8 @@ async def test_exit_with_live_slots(store, monkeypatch, transport, mode):
 
     monkeypatch.setattr(loop, "_infer", observe)
 
-    async def provision(*args):
-        await commit(*args)
+    async def provision(*args, **kwargs):
+        await commit(*args, **kwargs)
         if args[2] == "A1" and len(attempts) == 1:
             with store.transaction() as tx:
                 create_agent(tx, CASE, args[5].get(SCOPING))
@@ -663,8 +663,8 @@ async def test_contended_capacity_retry(store, monkeypatch, transport, limit, si
     commit = loop._commit_actions
     owner_calls = 0
 
-    async def provision(*args):
-        await commit(*args)
+    async def provision(*args, **kwargs):
+        await commit(*args, **kwargs)
         if args[2] == "A1" and owner_calls == 2:
             with store.transaction() as tx:
                 create_agent(tx, CASE, args[5].get(SCOPING))
