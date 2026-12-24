@@ -5,7 +5,7 @@ import json
 import pytest
 from test_context_second_pass import fit, results
 
-from anthill.context.checkpoint import _FOLDABLE, checkpoint, present
+from anthill.context.checkpoint import checkpoint, present
 from anthill.host.exceptions import ModelCallFailed
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.tools.feedback import action_feedback
@@ -289,7 +289,20 @@ def test_local_counter_applies_chat_and_tools_without_network(monkeypatch, tmp_p
         _local_counter(tmp_path / "absent", thinking=False)
 
 
-@pytest.mark.parametrize("name", sorted(_FOLDABLE))
+def _foldable_registration():
+    from anthill.agents.registry import AgentRoleRegistry
+    from anthill.evidence.observations import ContextEpochs
+    from anthill.host.executor import runtime_hooks
+    from anthill.tools.registry import registered_foldable
+
+    runtime_hooks(
+        roles=AgentRoleRegistry.from_package(), read_gateway=None, store=None,
+        epochs=ContextEpochs(config_epoch="cfg", state_epoch="state"),
+    )
+    return sorted(registered_foldable())
+
+
+@pytest.mark.parametrize("name", _foldable_registration())
 async def test_rejected_action_round_trip_for_every_foldable_tool(tmp_path, name):
     store = SQLiteDomainStore(tmp_path / "negative.db")
     _, call, context, actor, hooks = archive_case(store)

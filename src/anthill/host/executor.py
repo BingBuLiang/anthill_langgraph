@@ -83,13 +83,13 @@ def runtime_hooks(
         if "record_evidence" not in available:
             available = available.copy()
             for name in {"record_topology", "correct_topology"} & available.keys():
-                wire, bind = available[name]
+                wire, bind, *rest = available[name]
                 wire = deepcopy(wire)
                 prefix = "Required for replacements. " if name == "correct_topology" else ""
                 wire["function"]["parameters"]["properties"]["sources"]["description"] = (
                     prefix + LIMITED_SOURCES
                 )
-                available[name] = (wire, partial(limited_topology, bind))
+                available[name] = (wire, partial(limited_topology, bind), *rest)
         if "read_cli" not in available:
             return available
         _, refresh = read_access(tx, case_id, actor)
@@ -158,33 +158,34 @@ def runtime_hooks(
         )
 
     tools = ToolRegistry([
-        _tool("search_evidence", SearchEvidence, partial(search_evidence, material=material)),
-        _tool("record_evidence", RecordEvidence, evidence),
-        _tool("inspect_evidence", InspectEvidenceAction, evidence),
-        _tool("list_commands", ListCommands, partial(commands, catalog=catalog)),
-        _tool("query_topology", Query, partial(query_structure, snapshot=snapshot)),
+        _tool("search_evidence", SearchEvidence, partial(search_evidence, material=material),
+              foldable=True),
+        _tool("record_evidence", RecordEvidence, evidence, foldable=True),
+        _tool("inspect_evidence", InspectEvidenceAction, evidence, foldable=True),
+        _tool("list_commands", ListCommands, partial(commands, catalog=catalog), foldable=True),
+        _tool("query_topology", Query, partial(query_structure, snapshot=snapshot), foldable=True),
         _tool("update_ledger", UpdateLedger, partial(
             update_ledger, snapshot=snapshot, material=material, allow_text=allow_model_raw_output,
-        )),
-        _tool("record_hypotheses", RecordHypotheses, cognition),
-        _tool("revise_hypothesis", ReviseHypothesis, cognition),
+        ), foldable=True),
+        _tool("record_hypotheses", RecordHypotheses, cognition, foldable=True),
+        _tool("revise_hypothesis", ReviseHypothesis, cognition, foldable=True),
         _tool("retract_relation", RetractRelation, retract_relation),
-        _tool("record_claims", RecordClaims, cognition),
-        _tool("save_diagnosis", SaveDiagnosis, save),
-        _tool("record_topology", RecordTopology, topology),
-        _tool("correct_topology", CorrectTopology, topology),
+        _tool("record_claims", RecordClaims, cognition, foldable=True),
+        _tool("save_diagnosis", SaveDiagnosis, save, foldable=True),
+        _tool("record_topology", RecordTopology, topology, foldable=True),
+        _tool("correct_topology", CorrectTopology, topology, foldable=True),
         register_feedback_tool(LoadSkillTool(), skill_context),
         _tool("recall_context", RecallContext, partial(
             recall, snapshot=snapshot, recalled_message=recalled_message,
             interaction=interaction,
-        )),
+        ), foldable=True),
         _tool("search_observations", SearchObservations, partial(
             prepare_archive_search, store=store, allow_text=allow_model_raw_output, epochs=epochs,
-        ), external=True),
+        ), external=True, foldable=True),
         _tool("read_observation", ReadObservation, partial(
             read_observation, **archive,
-        ), external=True),
-        _tool("read_cli", AttributedRead, network_read, external=True),
+        ), external=True, foldable=True),
+        _tool("read_cli", AttributedRead, network_read, external=True, foldable=True),
     ])
     return {
         "validate_report": partial(admit_report, snapshot=snapshot),

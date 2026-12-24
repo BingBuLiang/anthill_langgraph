@@ -20,5 +20,6 @@ class Tool(Protocol):
     description: str
     input_model: type[BaseModel]
     resident_fields: tuple[str, ...]
+    foldable: bool
 
     def execute(self, arguments: dict, context: ToolContext) -> ToolFeedback: ...

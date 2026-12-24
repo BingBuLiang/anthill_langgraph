@@ -10,6 +10,20 @@ from anthill.host.validation import compact_schema
 FEEDBACK_CONTRACT = "feedback"
 EXTERNAL_CONTRACT = "external"
 
+# Static capability declarations captured from tool registrations. The
+# authoritative declaration stays with each tool; this index only answers
+# "is this registered tool allowed to be folded" for Context Management.
+_DECLARED_FOLDABLE: set[str] = set()
+
+
+def declare_metadata(name: str, metadata: Mapping[str, Any]) -> None:
+    if metadata.get("foldable"):
+        _DECLARED_FOLDABLE.add(name)
+
+
+def registered_foldable() -> frozenset[str]:
+    return frozenset(_DECLARED_FOLDABLE)
+
 
 class ToolRegistry(dict):
     """One name-to-registration table shared by menu discovery and execution."""
@@ -43,6 +57,7 @@ def tool_wire(name: str, model: type[BaseModel], description: str | None = None)
 
 def register_tool(
     name: str, model: type[BaseModel], callback: Callable, *, external: bool = False,
+    foldable: bool = False,
 ) -> tuple:
     """Build one registration from the same model used to parse calls."""
     parser = TypeAdapter(model)
@@ -53,6 +68,10 @@ def register_tool(
     entry = (tool_wire(name, model), bind)
     if external:
         entry += (EXTERNAL_CONTRACT,)
+    if foldable:
+        metadata = {"foldable": True}
+        entry += (metadata,)
+        declare_metadata(name, metadata)
     return name, entry
 
 
@@ -64,19 +83,36 @@ def register_feedback_tool(tool, context_factory: Callable) -> tuple:
         feedback = tool.execute(arguments, context_factory(tx, case_id, actor))
         return feedback.wire() if hasattr(feedback, "wire") else feedback
 
-    return tool.name, (schema, bind, FEEDBACK_CONTRACT, _feedback_metadata(tool))
+    metadata = _feedback_metadata(tool)
+    declare_metadata(tool.name, metadata)
+    return tool.name, (schema, bind, FEEDBACK_CONTRACT, metadata)
 
 
 def _feedback_metadata(tool) -> dict[str, Any]:
+    metadata: dict[str, Any] = {}
     fields = tuple(getattr(tool, "resident_fields", ()))
-    return {"resident_fields": fields} if fields else {}
+    if fields:
+        metadata["resident_fields"] = fields
+    if getattr(tool, "foldable", False):
+        metadata["foldable"] = True
+    return metadata
 
 
 def is_feedback_entry(entry) -> bool:
     return len(entry) > 2 and entry[2] == FEEDBACK_CONTRACT
 
 
+def is_external_entry(entry) -> bool:
+    return len(entry) > 2 and entry[2] == EXTERNAL_CONTRACT
+
+
+def tool_metadata(entry) -> dict[str, Any]:
+    if len(entry) > 2 and isinstance(entry[-1], dict):
+        return entry[-1]
+    return {}
+
+
 def feedback_metadata(entry) -> dict[str, Any]:
-    if not is_feedback_entry(entry) or len(entry) < 4 or not isinstance(entry[3], dict):
+    if not is_feedback_entry(entry):
         return {}
-    return entry[3]
+    return tool_metadata(entry)

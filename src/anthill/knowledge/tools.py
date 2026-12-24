@@ -64,6 +64,7 @@ class LoadSkillTool:
     )
     input_model = LoadSkillInput
     resident_fields = ("content",)
+    foldable = True
 
     def execute(self, arguments: dict, context: ToolContext) -> LoadSkillFeedback:
         try:

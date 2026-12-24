@@ -21,35 +21,12 @@ from anthill.host.history import (
     source_only_refs,
 )
 from anthill.topology.versions import topology_version
+from anthill.tools.registry import registered_foldable
 
-# Externalize only known, paired results. A new tool stays native until its
-# recovery and required fields have been reviewed.
-_FOLDABLE = {
-    "read_cli",
-    "read_observation",
-    "search_observations",
-    "search_evidence",
-    "inspect_evidence",
-    "record_evidence",
-    "query_topology",
-    "record_topology",
-    "correct_topology",
-    "record_hypotheses",
-    "revise_hypothesis",
-    "record_claims",
-    "update_ledger",
-    "list_commands",
-    "request",
-    "cancel_request",
-    "report",
-    "handoff",
-    "inform",
-    "wait",
-    "save_diagnosis",
-    "finish_diagnosis",
-    "load_skill",
-    "recall_context",
-}
+
+def _foldable(foldable=None):
+    """Resolve folding eligibility from tool registration metadata."""
+    return registered_foldable() if foldable is None else frozenset(foldable)
 
 
 def _digest(case_id, actor, state):
@@ -78,7 +55,8 @@ def _read_identity(reply, actions):
     return reply.get("content"), dumps(identity, sort_keys=True)
 
 
-def _valid_boundary(tx, case_id, actor, events, state, units):
+def _valid_boundary(tx, case_id, actor, events, state, units, *, foldable=None):
+    foldable = _foldable(foldable)
     boundary = state.get("boundary")
     if type(boundary) is not int or boundary < 0:
         return False
@@ -150,7 +128,7 @@ def _valid_boundary(tx, case_id, actor, events, state, units):
                 or any(
                     a["ordinal"] != i
                     or a["name"] != calls[i]["function"]["name"]
-                    or a["name"] not in _FOLDABLE
+                    or a["name"] not in foldable
                     for i, a in enumerate(actions)
                 )
             ):
@@ -169,8 +147,9 @@ def _valid_boundary(tx, case_id, actor, events, state, units):
     return type(state.get("light")) is bool
 
 
-def checkpoint(tx, case_id, actor, *, decision_mode=False):
+def checkpoint(tx, case_id, actor, *, decision_mode=False, foldable=None):
     """Restore presentation compression and outstanding delivery locators only."""
+    foldable = _foldable(foldable)
     state = {
         "version": 2,
         "folded": [],
@@ -224,7 +203,7 @@ def checkpoint(tx, case_id, actor, *, decision_mode=False):
             if saved["checkpoint_ref"] != _digest(case_id, actor, boundary_state)[:24]:
                 continue
         saved = {"compact": [], "pending": {}, **saved}
-        if _valid_boundary(tx, case_id, actor, events[:index], saved, units):
+        if _valid_boundary(tx, case_id, actor, events[:index], saved, units, foldable=foldable):
             state, cursor = saved, index + 1
             break
     else:
@@ -339,8 +318,9 @@ def _turn_resident_fields(resident_fields, turn):
     }
 
 
-def _record(turn, sequence, batch, *, source=None, resident_fields=None):
+def _record(turn, sequence, batch, *, source=None, resident_fields=None, foldable=None):
     """Return an indivisible public action record and independently resident bodies."""
+    foldable = _foldable(foldable)
     reply, *results = batch
     calls = reply.get("tool_calls", ())
     if reply.get("content") and (not source or source[0].get("content") != reply["content"]):
@@ -350,7 +330,7 @@ def _record(turn, sequence, batch, *, source=None, resident_fields=None):
     actions, bodies = [], []
     for ordinal, (call, result) in enumerate(zip(calls, results, strict=True)):
         name = call["function"]["name"]
-        if name not in _FOLDABLE or result.get("tool_call_id") != call["id"]:
+        if name not in foldable or result.get("tool_call_id") != call["id"]:
             return None
         event = loads(result["content"])
         if isinstance(event, dict) and event.get("name") == name and event.get("outcome"):
@@ -462,8 +442,9 @@ def _finish_segments(output, coverage):
     return outstanding
 
 
-def present(output, units, state):
+def present(output, units, state, *, foldable=None):
     """Apply one deterministic view to both preparation and SDK revalidation."""
+    foldable = _foldable(foldable)
     coverage = output.pop("_coverage")
     resident_fields = output.pop("_resident_fields", {})
     outstanding = _finish_segments(output, coverage)
@@ -487,6 +468,7 @@ def present(output, units, state):
                 turn, sequence, batch,
                 source=originals.get(sources.get(turn)),
                 resident_fields=_turn_resident_fields(resident_fields, turn),
+                foldable=foldable,
             )
         if record and turn not in pending:
             item, resident = record
@@ -829,8 +811,9 @@ def fit_selected(choice, access, render, measure, *, provider_limit=False, cuts=
     return view, cuts, cost
 
 
-def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
+def prepare(tx, case_id, actor, context, project, measure, *, rejected=False, foldable=None):
     """Run in the existing exclusive Case transaction. Never confirm deliveries here."""
+    foldable = _foldable(foldable)
     original_view = context["projection"]
     initial = cost = measure(context)
     if not rejected and not cost.blocked and not cost.reached(70):
@@ -840,7 +823,9 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
     if not isinstance(source, RequestRevision):
         raise ContractViolation("WORKING_SET_REQUIRED")
     decisions = source.decisions
-    original = state = checkpoint(tx, case_id, actor, decision_mode=decisions is not None)
+    original = state = checkpoint(
+        tx, case_id, actor, decision_mode=decisions is not None, foldable=foldable,
+    )
     journal = list(tx.actor_events(case_id, actor, kinds=("response", "action", "delivery")))
     boundary = journal[-1][0] if journal else 0
     responses = [r["turn"] for _, r in journal if r["kind"] == "response"]
@@ -1007,7 +992,7 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             if unclassified != hard_only:
                 continue
             if (not decisions.inputs or key not in decisions.inputs.recoverable
-                    or any(not a or a["name"] not in _FOLDABLE for a in turns[key].actions)):
+                    or any(not a or a["name"] not in foldable for a in turns[key].actions)):
                 continue
             trial(folded=[*state["folded"], key])
 
@@ -1128,7 +1113,7 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False):
             units = [[t.turn, t.sequence] for t in decisions.history.turns
                      if t.finished and (t.message.get("content") or t.actions)]
         if journal_now != journal or not _valid_boundary(
-            tx, case_id, actor, journal_now, state, units
+            tx, case_id, actor, journal_now, state, units, foldable=foldable
         ):
             raise ContractViolation("CONTEXT_CHECKPOINT_INVALID")
         snapshot = {k: source[k] for k in ("case", "topology", "execution", "units")}

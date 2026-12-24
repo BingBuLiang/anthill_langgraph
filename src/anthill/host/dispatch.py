@@ -46,7 +46,7 @@ from anthill.host.instances import ROOT_TASK, create_agent
 from anthill.host.policy import authorized_stdout
 from anthill.host.tools import ACTIONS, enabled_actions, tool_arguments, validate_action
 from anthill.tools import FeedbackError, ToolFeedback
-from anthill.tools.registry import feedback_metadata, is_feedback_entry
+from anthill.tools.registry import feedback_metadata, is_external_entry, is_feedback_entry
 from anthill.host.validation import protocol_issue, rejection_result, validation_detail
 from anthill.network.errors import CliCommandDenied
 from anthill.network.tools import PERMISSION_GUIDANCE as NETWORK_GUIDANCE
@@ -487,7 +487,7 @@ def dispatch(
             else:
                 tool = tools[name]
                 value = tool[1](tx, case_id, actor, args)
-                if tool[2:] == ("external",):
+                if is_external_entry(tool):
                     tx.record(case_id, kind="external_started", actor=actor, turn=turn,
                               ordinal=ordinal, name=name)
                     return value

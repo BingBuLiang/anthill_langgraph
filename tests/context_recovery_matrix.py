@@ -14,15 +14,28 @@ from json import loads
 
 import pytest
 
-from anthill.context.checkpoint import _FOLDABLE, _compact, _record, checkpoint
+from anthill.context.checkpoint import _compact, _record, checkpoint
 from anthill.context.recall import _interaction_rows, _page_key, interaction_page, turn_refs
 from anthill.host import executor
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
+from anthill.tools.registry import registered_foldable
+
+
+def _foldable_registration():
+    from anthill.agents.registry import AgentRoleRegistry
+    from anthill.evidence.observations import ContextEpochs
+    from anthill.host.executor import runtime_hooks
+
+    runtime_hooks(
+        roles=AgentRoleRegistry.from_package(), read_gateway=None, store=None,
+        epochs=ContextEpochs(config_epoch="cfg", state_epoch="state"),
+    )
+    return set(registered_foldable())
 
 
 @pytest.fixture(scope="session", autouse=True)
 def verify_recovery():
-    missing = set(_FOLDABLE)
+    missing = _foldable_registration()
     hooks = executor.history_hooks
     end_turn = DomainTransaction.end_turn
     last = {}
