@@ -41,7 +41,10 @@ def decision_manifest(revision, context, tools):
             call_id = turn.message["tool_calls"][i]["id"]
             tool = history[pos + i + 1]
             value = loads(tool["content"])
-            if (
+            if action.get("_feedback"):
+                if tool.get("tool_call_id") != call_id or value != action.get("result"):
+                    raise ContractViolation("DECISION_RECEIPT_MISMATCH")
+            elif (
                 tool.get("tool_call_id") != call_id
                 or value.get("name") != action["name"]
                 or value.get("outcome") != action["outcome"]
