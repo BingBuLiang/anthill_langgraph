@@ -33,10 +33,11 @@ def test_foldable_is_registration_metadata_not_checkpoint_whitelist():
     assert "retract_relation" not in declared
 
 
-async def test_m1c_renamed_feedback_field_folds_and_restores(tmp_path, monkeypatch):
-    class RenamedFeedback(skill_tools.LoadSkillFeedback):
-        body_text: str | None = None
+class RenamedFeedback(skill_tools.LoadSkillFeedback):
+    body_text: str | None = None
 
+
+async def test_m1c_renamed_feedback_field_folds_and_restores(tmp_path, monkeypatch):
     class RenamedTool(skill_tools.LoadSkillTool):
         resident_fields = ("body_text",)
         foldable = True
@@ -123,3 +124,97 @@ def test_repetition_feedback_already_visible_reason_uses_delivery_fact():
     ])
     assert same["status"] == "ALREADY_VISIBLE"
     assert "same material" in same["reason"]
+
+
+def test_identical_feedback_with_different_execution_effect_changes_control():
+    import json as _json
+    from anthill.context.feedback import repetition_feedback
+
+    actor = "diagnosis.general"
+    feedback = {"status": "SAVED", "result_ref": "R1"}
+
+    def exchange(turn):
+        return (
+            {"tool_calls": [{"id": turn, "function": {
+                "name": "custom_write", "arguments": _json.dumps({"ref": "R1"})}}]},
+            [{"turn": turn, "ordinal": 0, "name": "custom_write",
+              "outcome": "EXECUTED", "feedback": feedback}],
+        )
+
+    history = [exchange(turn) for turn in "abc"]
+    actions = [dict(row, kind="action", actor=actor) for _, [row] in history]
+    saved = dict(kind="result_proposed", actor=actor, ref="R1",
+                 proposal={"basis": ["E1"], "hypothesis": "hyp:a@1"})
+    delivery = dict(kind="material_delivered", actor=actor, refs=["E1"])
+
+    def detect(*changes):
+        log = [saved, actions[0], actions[1], *changes, actions[2]]
+        return repetition_feedback(history, journal=log, actor=actor)
+
+    # Same public feedback: without a new execution fact the calls are a repeated series.
+    assert detect()["count"] == 3
+    # The same feedback after an actual new delivery is no longer a repeated no-op series.
+    assert detect(delivery) is None
+
+
+async def test_m1c_renamed_feedback_keeps_runtime_control_and_persistence(tmp_path, monkeypatch):
+    import json as _json
+    from test_ca_a_skill_delivery_progress import AdvisoryEnvironment
+    from test_runtime_evaluation import CASE, WAIT, diagnose
+
+    class RenamedTool(skill_tools.LoadSkillTool):
+        resident_fields = ("body_text",)
+        foldable = True
+
+        def execute(self, arguments, context):
+            feedback = super().execute(arguments, context)
+            return RenamedFeedback(
+                status=feedback.status, message=feedback.message, errors=feedback.errors,
+                skill_id=feedback.skill_id, body_text=feedback.content,
+            )
+
+    async def run_snapshot(renamed, label):
+        store = SQLiteDomainStore(tmp_path / f"{label}.db")
+        submitted = []
+        load = ("load_skill", {"skill_id": SKILL})
+
+        def respond(ctx):
+            return [load] if len(submitted) <= 3 else [WAIT]
+
+        with monkeypatch.context() as m:
+            if renamed:
+                m.setattr(executor, "LoadSkillTool", lambda: RenamedTool())
+            result, wires = await diagnose(
+                store, m, respond, environment=AdvisoryEnvironment(),
+                root="diagnosis.scoping", submitted=submitted,
+            )
+        controls = [
+            {key: ctx.get(key) for key in (
+                "stall_feedback", "remaining_budget", "handoff", "report_opportunity", "backlog",
+            )}
+            for ctx in wires
+        ]
+        with store.transaction(write=False) as tx:
+            invoked = [
+                {key: event.get(key) for key in (
+                    "no_progress_rounds", "blocked_rounds", "read_guard", "selected",
+                )}
+                for event in tx.diagnosis_events(CASE) if event.get("kind") == "invoked"
+            ]
+            actions = [
+                (event["name"], event["outcome"], event.get("reason_code"))
+                for event in tx.diagnosis_events(CASE) if event.get("kind") == "action"
+            ]
+            observations = len(tx.observations(CASE))
+            spans = len(tx.spans(CASE, limit=-1))
+        return result.status, controls, invoked, actions, observations, spans
+
+    canonical = await run_snapshot(False, "canonical")
+    renamed = await run_snapshot(True, "renamed")
+    assert canonical == renamed
+    assert [action[:2] for action in renamed[3][:4]] == [
+        ("load_skill", "EXECUTED"), ("load_skill", "EXECUTED"),
+        ("load_skill", "EXECUTED"), ("wait", "ACCEPTED"),
+    ]
+    assert renamed[1][3]["stall_feedback"]["reason_code"] == "SCOPING_STALLED"
+    assert renamed[4] == 0 and renamed[5] == 0
