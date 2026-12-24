@@ -31,11 +31,14 @@ from anthill.host.coverage import orphan_devices
 from anthill.host.inference import current_attempt
 from anthill.host.report_authority import admit_report
 from anthill.host.results import propose_result
-from anthill.host.tools import register_tool as _tool
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillService
 from anthill.knowledge.tools import LoadSkillTool
 from anthill.tools import ToolContext
-from anthill.tools.registry import register_feedback_tool
+from anthill.tools.registry import (
+    ToolRegistry,
+    register_feedback_tool,
+    register_tool as _tool,
+)
 from anthill.network.tools import (
     STATIC_CLI_DESCRIPTION,
     AttributedRead,
@@ -154,7 +157,7 @@ def runtime_hooks(
             ),
         )
 
-    tools = dict([
+    tools = ToolRegistry([
         _tool("search_evidence", SearchEvidence, partial(search_evidence, material=material)),
         _tool("record_evidence", RecordEvidence, evidence),
         _tool("inspect_evidence", InspectEvidenceAction, evidence),

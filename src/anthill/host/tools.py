@@ -6,7 +6,7 @@ from json import JSONDecodeError
 from re import compile as pattern
 from re import fullmatch
 
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import ValidationError
 from pydantic_core import to_json
 
 from anthill.communication.tools import MESSAGE_TOOLS
@@ -277,18 +277,3 @@ def validate_action(name, arguments):
             detail=validation_detail(error, model.model_json_schema(), redact_unknown=True),
         ) from None
     return parsed.internal() if isinstance(parsed, Finish) else parsed.model_dump(exclude_none=True)
-
-
-def register_tool(name: str, model: type[BaseModel], callback: Callable, *, external: bool = False) -> tuple:
-    """Build one explicit registration from the same model used to parse calls."""
-    parser = TypeAdapter(model)
-
-    def bind(tx, case_id, actor, args):
-        return callback(tx, case_id, actor, parser.validate_python(args))
-
-    schema = parser.json_schema()
-    wire = {"type": "function", "function": {
-        "name": name, "description": schema.pop("description"), "parameters": compact_schema(schema),
-    }}
-    entry = (wire, bind, "external") if external else (wire, bind)
-    return name, entry
