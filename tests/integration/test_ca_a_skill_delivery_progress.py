@@ -392,3 +392,129 @@ async def test_m1b_load_skill_role_denial_returns_public_feedback(tmp_path, monk
     feedback = action_feedback(event)
     assert feedback["status"] == "FAILED" and feedback["message"]
     assert "result" not in event and "_feedback" not in event
+
+
+def test_m1b_tool_registry_duplicate_registration_fails_deterministically():
+    from anthill.tools.registry import ToolRegistry, register_feedback_tool
+
+    entry = register_feedback_tool(LoadSkillTool(), lambda *_: None)
+    registry = ToolRegistry([entry])
+    with pytest.raises(ValueError, match="DUPLICATE_TOOL_REGISTRATION: load_skill"):
+        registry.register(*entry)
+    assert registry["load_skill"] is entry[1]
+    with pytest.raises(ValueError, match="DUPLICATE_TOOL_REGISTRATION: load_skill"):
+        ToolRegistry([entry, entry])
+
+
+async def test_m1b_load_skill_malformed_call_uses_public_admission_feedback(
+    tmp_path, monkeypatch
+):
+    store = SQLiteDomainStore(tmp_path / "admission.db")
+    submitted = []
+
+    def respond(ctx):
+        if len(submitted) == 1:
+            return [("load_skill", {"skill_id": SKILL})]
+        if len(submitted) == 2:
+            [row] = feedback_from_wire(ctx, submitted[-1])
+            assert row["status"] == "FAILED"
+            assert row["message"]
+            assert row["errors"][0]["path"] == "$"
+            assert not {"result", "outcome", "reason_code", "detail"} & row.keys()
+        return [WAIT]
+
+    def corrupt(ctx, payload):
+        if len(submitted) == 1:
+            payload["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = (
+                '{"skill_id":'
+            )
+
+    await diagnose(
+        store,
+        monkeypatch,
+        respond,
+        submitted=submitted,
+        wire_reply=corrupt,
+        environment=AdvisoryEnvironment(),
+        root=SCOPING,
+    )
+    with store.transaction(write=False) as tx:
+        [event] = [
+            item for item in tx.diagnosis_events(CASE) if item.get("name") == "load_skill"
+        ]
+    assert event["outcome"] == "REJECTED" and event["reason_code"] == "json_invalid"
+    assert event["feedback"]["status"] == "FAILED"
+    assert event["feedback"]["errors"][0]["path"] == "$"
+    assert "result" not in event and "_feedback" not in event
+
+
+async def test_m1b_load_skill_resumes_existing_run_with_unchanged_feedback(
+    tmp_path, monkeypatch
+):
+    from anthill.entrypoints.application import VerificationCaseApplication
+    from anthill.host import loop
+
+    store = SQLiteDomainStore(tmp_path / "resume.db")
+    submitted = []
+    resumed = []
+
+    def first(ctx):
+        if len(submitted) == 1:
+            return [("load_skill", {"skill_id": SKILL})]
+        return [WAIT]
+
+    turn = loop._turn
+    stopped = False
+
+    async def stop_after_commit(*args, **kwargs):
+        nonlocal stopped
+        await turn(*args, **kwargs)
+        if not stopped:
+            stopped = True
+            raise RuntimeError("interrupted after load_skill commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, "_turn", stop_after_commit)
+        with pytest.raises(RuntimeError, match="interrupted after load_skill commit"):
+            await diagnose(
+                store, patch, first, submitted=submitted,
+                environment=AdvisoryEnvironment(), root=SCOPING,
+            )
+
+    recovered = []
+
+    def second(ctx):
+        if recovered:
+            return [WAIT]
+        [row] = ctx["projection"]["feedback"]
+        assert row["name"] == "load_skill"
+        assert row["status"] == "LOADED" and row["content"]
+        recovered.append(row)
+        return [WAIT]
+
+    async def recover(app, command):
+        return await app.recover_diagnosis(command.case_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(VerificationCaseApplication, "start", recover)
+        await diagnose(
+            store, patch, second, submitted=resumed,
+            environment=AdvisoryEnvironment(), root=SCOPING,
+        )
+
+    assert len(recovered) == 1 and resumed
+    delivered = [
+        json.loads(message["content"])
+        for message in resumed[0]["messages"] if message["role"] == "tool"
+    ]
+    assert {
+        "status": "LOADED", "skill_id": SKILL, "content": recovered[0]["content"],
+    } in delivered
+    with store.transaction(write=False) as tx:
+        events = [
+            item for item in tx.diagnosis_events(CASE) if item.get("name") == "load_skill"
+        ]
+    assert len(events) == 1
+    assert action_feedback(events[0]) == {
+        "status": "LOADED", "skill_id": SKILL, "content": recovered[0]["content"],
+    }
