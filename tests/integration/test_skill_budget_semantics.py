@@ -6,6 +6,7 @@ from test_runtime_evaluation import CASE, WAIT, diagnose, feedback_from_wire
 
 from anthill.host.budget import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.tools.feedback import action_feedback
 
 
 SKILL = ("load_skill", {"skill_id": "diagnostic.ospf"})
@@ -56,6 +57,7 @@ async def test_optional_skill_and_physical_reads_have_separate_budget(tmp_path, 
     with store.transaction(write=False) as tx:
         timeline = tx.diagnosis_events(CASE)
         assert sum(
-            e.get("name") == "load_skill" and e.get("result", {}).get("status") == "LOADED"
+            e.get("name") == "load_skill"
+            and (action_feedback(e) or {}).get("status") == "LOADED"
             for e in timeline
         ) == int(stage != "never")

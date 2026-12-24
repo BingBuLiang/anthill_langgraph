@@ -17,6 +17,7 @@ from anthill.network.cli_policy import FRR_READ_POLICY
 from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from datetime import UTC, datetime
 from anthill.network.reads import READ_CLI
+from anthill.tools.feedback import action_feedback
 
 OSPF_EXSTART_OUTPUT = json.dumps(
     {"neighbors": {"10.0.0.2": [{"nbrState": "ExStart/-", "ifaceName": "eth0"}]}}
@@ -122,9 +123,10 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
         loads = [
             e
             for e in logs
-            if e.get("name") == "load_skill" and e.get("result", {}).get("status") == "LOADED"
+            if e.get("name") == "load_skill"
+            and (action_feedback(e) or {}).get("status") == "LOADED"
         ]
-        assert [e["result"]["skill_id"] for e in loads] == ["diagnostic.ospf"]
+        assert [action_feedback(e)["skill_id"] for e in loads] == ["diagnostic.ospf"]
         [observation] = tx.observations(CASE)
         assert observation.operation == READ_CLI
         assert not tx.spans(CASE)
