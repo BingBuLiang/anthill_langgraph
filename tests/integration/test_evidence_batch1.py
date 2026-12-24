@@ -44,7 +44,10 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
             if n == 1:
                 return [read(command, "A"), ("load_skill", {"skill_id": "diagnostic.l3_reachability"})]
             if n == 2:
-                assert view["loaded_skills"][0]["skill_id"] == "diagnostic.l3_reachability"
+                loaded_skill = next(row for row in feedback if row["name"] == "load_skill")
+                assert loaded_skill["status"] == "LOADED"
+                assert loaded_skill["skill_id"] == "diagnostic.l3_reachability"
+                assert "loaded_skills" not in view
                 assert not view["evidence_index"]
                 assert feedback[0]["result"]["lines_read"] == [1, 4]
                 assert "line_hints" not in feedback[0]["result"]
@@ -63,7 +66,7 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
             assert n == 6, feedback
             return [("handoff", {"receiver": "GDA", "references": ["A", "E1"]})]
         if n == 1:
-            assert not view.get("loaded_skills")
+            assert not any(row.get("name") == "load_skill" for row in feedback)
             expected = {"E1", "E3"} if actor == GDA else {"E1", "E3", "E4"}
             assert expected <= {row["version_ref"] for row in view["evidence_index"]}, view
             for item in view["evidence_index"]:
