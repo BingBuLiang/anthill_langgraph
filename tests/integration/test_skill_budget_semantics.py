@@ -31,8 +31,9 @@ async def test_optional_skill_and_physical_reads_have_separate_budget(tmp_path, 
         index = len(budgets) - 1
         if index and index <= len(tasks) and tasks[index - 1] is SKILL:
             [loaded] = feedback_from_wire(ctx, submitted[-1])
-            assert loaded["result"]["status"] == "LOADED"
-            assert loaded["result"]["skill_id"] == "diagnostic.ospf"
+            assert loaded["status"] == "LOADED"
+            assert loaded["skill_id"] == "diagnostic.ospf"
+            assert loaded["content"]
         return [tasks[index]] if index < len(tasks) else [WAIT]
 
     await diagnose(
