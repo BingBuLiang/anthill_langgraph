@@ -394,7 +394,7 @@ def _visible_repeat(tx, case_id, actor, invocation, args):
 
 
 def dispatch(
-    tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=None,
+    tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=None, registry=None,
     validate_report=None, admit_finish=None, progressed=False, previous_denial=None,
     admit_read=None,
 ):
@@ -419,9 +419,10 @@ def dispatch(
     call = reply["tool_calls"][ordinal]
     name = call["function"]["name"]
     tools = tools or {}
-    is_feedback = name in tools and is_feedback_entry(tools[name])
+    registered = tools if registry is None else registry
+    is_feedback = name in registered and is_feedback_entry(registered[name])
     resident_fields = (
-        tuple(feedback_metadata(tools[name]).get("resident_fields", ()))
+        tuple(feedback_metadata(registered[name]).get("resident_fields", ()))
         if is_feedback else ()
     )
     feedback: dict[str, object]
@@ -502,7 +503,7 @@ def dispatch(
         return None
     except ValidationError as error:
         if is_feedback:
-            schema = tools[name][0]["function"]["parameters"] if name in tools else None
+            schema = registered[name][0]["function"]["parameters"]
             outcome, reason_code, tool_feedback = _feedback_rejection(
                 error, name, args, schema,
             )
@@ -524,7 +525,7 @@ def dispatch(
     except ModelCallFailed as error:
         if is_feedback:
             outcome, reason_code, tool_feedback = _feedback_rejection(
-                error, name, args, tools[name][0]["function"]["parameters"] if name in tools else None,
+                error, name, args, registered[name][0]["function"]["parameters"],
             )
         else:
             feedback = {"outcome": "REJECTED", "reason_code": "INVALID_ACTION"}

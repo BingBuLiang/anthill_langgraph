@@ -1142,7 +1142,7 @@ async def _turn(
     if not turn:
         return
     await _commit_actions(store, case_id, actor, row, turn, roles, authorize, resolve, available,
-                          validate_report, admit_finish)
+                          validate_report, admit_finish, registry=tools)
 
 
 def _denial_guard(history, journal, actor, task_id, execution):
@@ -1200,7 +1200,7 @@ def _new_batch_result(history, journal, actor, task_id, execution, *, include_re
 
 
 async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, resolve, available,
-                          validate_report, admit_finish):
+                          validate_report, admit_finish, *, registry=None):
     with store.transaction(write=False) as tx:
         _, message, _ = tx.turn(case_id, turn)
         _, limits = tx.execution(case_id)
@@ -1253,7 +1253,8 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
                 break
             event = dispatch(
                 tx, case_id, turn, ordinal, roles=roles, authorize=authorize, resolve=resolve,
-                tools=available, validate_report=validate_report, admit_finish=admit_finish,
+                tools=available, registry=registry,
+                validate_report=validate_report, admit_finish=admit_finish,
                 progressed=progressed or bool(available_delta), previous_denial=previous,
                 admit_read=admit_read if final and not progressed else None,
             )
@@ -1558,7 +1559,7 @@ async def run_case(
                         elif result:
                             await _commit_actions(
                                 store, case_id, actor, rows[actor], result, roles, authorize, resolve,
-                                completed.tools, validate_report, admit_finish,
+                                completed.tools, validate_report, admit_finish, registry=tools or {},
                             )
                     finally:
                         # The model is accounted for. A storage failure must leave the prefix live.
