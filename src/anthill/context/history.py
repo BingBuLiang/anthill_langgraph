@@ -31,7 +31,6 @@ from anthill.host.history import (
     source_only_refs,
 )
 from anthill.host.policy import authorized_stdout, cli_allowed
-from anthill.knowledge.tools import SkillLoadProposal, skill_identity
 from anthill.topology.pool import Edge, Node, TopologyPool, content as topology_content
 from anthill.topology.query import source_lookup
 from anthill.topology.versions import topology_id, topology_rows, topology_version
@@ -499,6 +498,16 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 if event["name"] == "recall_context" and isinstance(args, dict):
                     if isinstance(args.get("ref"), str) and args["ref"] in refs:
                         args["ref"] = refs[args["ref"]]
+                if event.get("_feedback"):
+                    if not can_replay(tx, case_id, actor, event, structure, lookup):
+                        row = {"name": event["name"], "arguments": args,
+                               "status": "HISTORICAL_SOURCE_UNAVAILABLE"}
+                    else:
+                        result = _public_action(event).get("result")
+                        row = {"name": event["name"], "arguments": args,
+                               **(result if isinstance(result, dict) else {})}
+                    rows.append(row)
+                    continue
                 row = {"name": event["name"], "arguments": args, "outcome": event["outcome"]}
                 if not can_replay(tx, case_id, actor, event, structure, lookup):
                     row["status"] = "HISTORICAL_SOURCE_UNAVAILABLE"
@@ -515,10 +524,6 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                                 result = {**result, "messages": [message_view(msg)]} if msg else None
                             if result is None:
                                 result = {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
-                        if event["name"] == "load_skill":
-                            result = _project_skill_result(
-                                result, event["call"], {}, turn, event["ordinal"],
-                            )
                         if event["name"] == "read_cli" and event["outcome"] == "EXECUTED":
                             result = _recall_cli(tx, case_id, actor, event, result)
                         elif event["name"] == "search_observations" and "match_locations" in result:
@@ -546,7 +551,6 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
         messages, replayed, refs = [], {}, set()
         latest = {(event["turn"], event["ordinal"]) for _, batch in history[-1:] for event in batch}
         # Only complete bodies emitted into this very request justify a shorter result.
-        visible_bodies = {}
         visible_reports = {}
         actions = {(e["turn"], e["ordinal"]): e for _, batch in history for e in batch}
         selected, units = set(), []
@@ -789,10 +793,6 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                             refs.add(window["material_ref"])
                             origins.append([event["turn"], ordinal, window["material_ref"]])
                             record_coverage(window, coverage)
-                    if safe and event["name"] == "load_skill" and "result" in value:
-                        value = {**value, "result": _project_skill_result(
-                            value["result"], call, visible_bodies, event["turn"], ordinal,
-                        )}
                     if safe and event["name"] == "recall_context" and isinstance(result, dict):
                         page = state.get("_pages", {}).get(key)
                         if page is None:
@@ -855,10 +855,14 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                     if value.get("status") == "HISTORICAL_SOURCE_UNAVAILABLE" and entry["turn"] in state["folded"]:
                         # Preserve the committed envelope without restoring an unauthorized payload.
                         value.update(name=event["name"], outcome=event["outcome"])
-                messages.append((call["id"], {
-                    k: val for k, val in value.items()
-                    if k not in {"actor", "kind", "ordinal", "turn"}
-                }))
+                if event.get("_feedback"):
+                    payload = value.get("result")
+                    messages.append((call["id"], dict(payload) if isinstance(payload, dict) else {}))
+                else:
+                    messages.append((call["id"], {
+                        k: val for k, val in value.items()
+                        if k not in {"actor", "kind", "ordinal", "turn"}
+                    }))
             units.append((entry["turn"], entry["sequence"], first, len(messages)))
         if expected is not None and next(expected, None) is not None:
             raise PermissionDenied("DECISION_HISTORY_CHANGED")
@@ -896,6 +900,18 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
         index = []
         for event in feedback:
             call_id = replayed.get((event["turn"], event["ordinal"]))
+            if event.get("_feedback"):
+                row = {
+                    "turn": event["turn"], "ordinal": event["ordinal"],
+                    "name": event["name"],
+                }
+                if call_id is None:
+                    result = event.get("result")
+                    row.update(result if isinstance(result, dict) else {})
+                else:
+                    row["native_tool_call_id"] = call_id
+                index.append(row)
+                continue
             if call_id is None:
                 index.append(event)
                 continue
@@ -929,13 +945,6 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
         output = {"native_history": messages, "feedback": index}
         if detached:
             output["evidence_bodies"] = detached
-        if visible_bodies:
-            output["_visible_skills"] = [list(key) for key in visible_bodies]
-            output["loaded_skills"] = [
-                {"skill_id": skill, "section_id": section, "skill_version": version,
-                 **({"reference_version": ref} if ref else {})}
-                for skill, section, version, ref, _ in visible_bodies
-            ]
         output["_history_status"] = {k:v for k,v in (
             ("closed", closed), ("unavailable", unavailable), ("argument_omissions", omissions)
         ) if v}
@@ -1001,43 +1010,6 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
         # Text with no substantive durable source cannot be republished after a later turn.
         return False
     return True
-
-
-def _project_skill_result(result, call, visible, turn, ordinal):
-    """Project the recorded action only. Never substitute a newer library resource."""
-    if not isinstance(result, dict):
-        return result
-    if result.get("status") not in {"LOADED", "REUSED"}:
-        return {k: v for k, v in result.items() if k != "content_digest"}
-    unavailable = {
-        "status": "HISTORICAL_SOURCE_UNAVAILABLE",
-        "skill_id": result.get("skill_id"), "section_id": result.get("section_id"),
-        "message": "Original skill text is incomplete or unverifiable. A new load reads the current version.",
-    }
-    try:
-        request = SkillLoadProposal.model_validate_json(call["function"]["arguments"])
-    except ValidationError:
-        return unavailable
-    if (request.skill_id != result.get("skill_id")
-            or (request.section or "SKILL") != result.get("section_id")):
-        return unavailable
-    body = result.get("content")
-    digest = result.get("content_digest")
-    if (result.get("truncated") or not isinstance(body, str) or not body
-            or sha256(body.encode()).hexdigest() != digest
-            or not result.get("skill_version") or not result.get("source_ref")):
-        return unavailable
-    projected = {key: result[key] for key in (
-        "status", "skill_id", "skill_version", "section_id", "reference_version", "references",
-        "applicability_status", "version_verified", "source_ref",
-    ) if key in result}
-    identity = skill_identity(result)
-    if identity in visible:
-        return {"status": "ALREADY_VISIBLE", "skill_id": request.skill_id,
-                "section_id": result["section_id"], "skill_version": result["skill_version"],
-                "content_in": visible[identity], "guidance": "Already loaded. Use the visible skill."}
-    visible[identity] = {"turn": turn, "ordinal": ordinal}
-    return {**projected, "content": body}
 
 
 def _public_action(event):
