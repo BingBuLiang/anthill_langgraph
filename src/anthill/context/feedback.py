@@ -6,6 +6,7 @@ from re import fullmatch
 from pydantic import ValidationError
 
 from anthill.contracts.base import strict_json
+from anthill.tools.feedback import action_result
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.tools import (
@@ -369,7 +370,7 @@ def action_identity(call):
 
 def rejection_signature(event):
     # SQLite restores JSON arrays as lists, including validation tuples.
-    payload = dumps((event.get("detail"), event.get("result")), sort_keys=True)
+    payload = dumps((event.get("detail"), action_result(event)), sort_keys=True)
     return event["outcome"], event.get("reason_code"), event.get("guidance"), payload
 
 
@@ -460,7 +461,7 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
     def outcome(event):
         if event["outcome"] == "REJECTED":
             return rejection_signature(event), False
-        name, result = event["name"], event.get("result")
+        name, result = event["name"], action_result(event)
         fresh = False
         if isinstance(result, dict):
             if name in OBSERVATION_READ_ACTIONS | {"read_cli"}:
@@ -598,7 +599,7 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
         cognition_ids=cognition_ids, occurrences=occurrences,
     ):
         name, status = key[0], event["outcome"]
-        result = event.get("result")
+        result = action_result(event)
         result = result if isinstance(result, dict) else {}
         detail = next(iter(event.get("detail") or ()), {})
         if name == "read_observation" and result.get("errors"):
