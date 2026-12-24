@@ -23,6 +23,20 @@ from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
 STALL_ROUNDS = 3
 REPEATED_DENIAL = "REPEATED_ACTION_DENIED"
 
+# Legacy tool names still interpreted in this module. Each group is removed as
+# the named tools migrate; the read group depends on read result semantics
+# (material delivery, exact ranges, restore and citation eligibility) and moves
+# together with the read tools in M6.
+LEGACY_DEPENDENCIES = {
+    "material_read_facts": (
+        "M6: read_observation, read_cli, search_observations, recall_context, "
+        "inspect_evidence"
+    ),
+    "evidence_and_diagnosis_writes": "M2/M5: record_evidence, save_diagnosis",
+    "cognition_and_topology_effects": "M3/M4: cognition writes, topology writes",
+    "protocol_action_recovery": "M5: request, finish_diagnosis",
+}
+
 
 def protocol_rejection(event):
     if event.get("outcome") == "REJECTED":
@@ -611,9 +625,10 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
         code = event.get("reason_code") or detail.get("code") or result.get("error_code")
         notice = {"tool": name, "last_tool_call_id": call["id"], "count": count, "count_unit": "calls",
                   "outcome": status, "status": result.get("status", status)}
-        if name == "save_diagnosis" and status == "EXECUTED":
-            # The result is a Result ID. The save status lives on the receipt itself.
-            notice["status"] = event.get("status", notice["status"])
+        if (status == "EXECUTED" and "status" in event
+                and not isinstance(event.get("result"), dict)):
+            # Some legacy receipts carry the operation status on the event itself.
+            notice["status"] = event["status"]
         if result.get("status") == "ALL_OBSERVATION_TEXT_DELIVERED":
             notice.update(new_material=False, reason="No unseen capture text remains.",
                           guidance="Use the delivered text or specify a range to restore it.")
@@ -622,10 +637,11 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
             if result.get("window_truncated") and result.get("continuation"):
                 notice["guidance"] = "Use continuation for the rest of the requested range."
         elif "ALREADY_VISIBLE" in (result.get("raw_delivery"), result.get("status")):
+            first_window = result.get("raw_delivery") == "ALREADY_VISIBLE"
             notice.update(
                 status="ALREADY_VISIBLE", new_material=False,
                 reason=("The first window was already visible when requested. No new text or observation."
-                        if name == "read_cli" else
+                        if first_window else
                         "The same material is already visible. No new text or observation."),
             )
         elif name == "request" and status == "ACCEPTED":

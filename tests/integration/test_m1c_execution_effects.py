@@ -67,3 +67,59 @@ async def test_m1c_renamed_feedback_field_folds_and_restores(tmp_path, monkeypat
     await call("recall_context", ref=first["turn"])
     recalled = results(context())[-1]["result"]["actions"][-1]
     assert recalled["body_text"] == original
+
+
+def test_history_projection_reads_result_facts_not_tool_names():
+    from anthill.context.history import _project_feedback, _public_action
+
+    event = {
+        "kind": "action", "actor": "A", "name": "custom_write", "outcome": "EXECUTED",
+        "result": {
+            "status": "PARTIAL",
+            "request": {"internal": True},
+            "_operations": [
+                {"path": "nodes[0]", "ok": True, "changed": True, "private": 1},
+                {"path": "edges[1]", "ok": False, "code": "DUPLICATE_EDGE", "private": 2},
+            ],
+        },
+    }
+    public = _public_action(event)["result"]
+    assert "request" not in public and "_operations" not in public
+    assert public["changes"] == [
+        {"path": "nodes[0]", "ok": True, "changed": True},
+        {"path": "edges[1]", "ok": False, "code": "DUPLICATE_EDGE"},
+    ]
+    assert public["guidance"].startswith("Kept successful changes.")
+
+    empty = {"kind": "action", "actor": "A", "name": "custom_write",
+             "outcome": "EXECUTED", "result": {"evidence_refs": []}}
+    assert _project_feedback(empty)["result"]["message"] == "No new evidence was created."
+
+    reused = {"kind": "action", "actor": "A", "name": "custom_request",
+              "outcome": "ACCEPTED", "reused": True}
+    assert _project_feedback(reused)["status"] == "UNCHANGED"
+
+
+def test_repetition_feedback_already_visible_reason_uses_delivery_fact():
+    import json as _json
+    from anthill.context.feedback import repetition_feedback
+
+    def exchange(turn, name, arguments, result):
+        return (
+            {"tool_calls": [{"id": turn, "function": {"name": name,
+                                                      "arguments": _json.dumps(arguments)}}]},
+            [{"turn": turn, "name": name, "outcome": "EXECUTED", "result": result}],
+        )
+
+    first = repetition_feedback([
+        exchange("a", "custom_read", {"selector": "x"}, {"raw_delivery": "ALREADY_VISIBLE"}),
+        exchange("b", "custom_read", {"selector": "x"}, {"raw_delivery": "ALREADY_VISIBLE"}),
+    ])
+    assert first["status"] == "ALREADY_VISIBLE"
+    assert "first window" in first["reason"]
+    same = repetition_feedback([
+        exchange("a", "custom_read", {"selector": "y"}, {"status": "ALREADY_VISIBLE"}),
+        exchange("b", "custom_read", {"selector": "y"}, {"status": "ALREADY_VISIBLE"}),
+    ])
+    assert same["status"] == "ALREADY_VISIBLE"
+    assert "same material" in same["reason"]
