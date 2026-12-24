@@ -146,9 +146,8 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None):
                 if set(result["evidence_refs"]) - seen:
                     idle = 0
                     seen.update(result["evidence_refs"])
-            elif name in OBSERVATION_READ_ACTIONS | {"inspect_evidence", "load_skill"}:
-                # Repeated skill loads retain the identity digest without another body.
-                ref = result.get("content_digest" if name == "load_skill" else "material_ref")
+            elif name in OBSERVATION_READ_ACTIONS | {"inspect_evidence"}:
+                ref = result.get("material_ref")
                 observation = by_id.get(result.get("observation_id"))
                 if observation and observation.payload.get("cli_status") not in {None, "OUTPUT_PRESENT"}:
                     continue
