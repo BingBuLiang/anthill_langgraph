@@ -10,6 +10,7 @@ from anthill.evidence.anchors import window_ref
 from anthill.evidence.capture import is_configuration_source
 from anthill.topology.feature_enrichment import confirmed_features
 from anthill.topology.versions import entity_ref, topology_version
+from anthill.tools.feedback import action_result
 
 GENERAL = "diagnosis.general"
 VERIFIER = "diagnosis.verifier"
@@ -76,7 +77,7 @@ def search_index(actions):
 
 def projected_results(projection, searches):
     hits = []
-    candidates = [event.get("result") for event in projection.get("feedback", ())]
+    candidates = [action_result(event) for event in projection.get("feedback", ())]
     for item in projection.get("native_history", ()):
         if item["role"] == "tool":
             action = loads(item["content"])
