@@ -13,7 +13,8 @@ EXTERNAL_CONTRACT = "external"
 def tool_wire(name: str, model: type[BaseModel], description: str | None = None) -> dict:
     parser = TypeAdapter(model)
     schema = parser.json_schema()
-    wire_description = description or schema.pop("description", "")
+    schema_description = schema.pop("description", "")
+    wire_description = description or schema_description
     return {"type": "function", "function": {
         "name": name,
         "description": wire_description,
