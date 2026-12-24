@@ -38,6 +38,21 @@ from anthill.tools.feedback import action_feedback, action_result
 
 _RAW_ACTIONS = OBSERVATION_READ_ACTIONS | {"read_cli", "inspect_evidence"}
 
+# Legacy tool names still interpreted in this module. Each group is removed as
+# the named tools migrate to ToolFeedback or registration metadata; the read
+# group carries material delivery, exact ranges, body restore and citation
+# eligibility, so it moves together with the read tools in M6.
+LEGACY_DEPENDENCIES = {
+    "material_read_and_restore": (
+        "M6: read_cli, read_observation, search_observations, recall_context, "
+        "inspect_evidence, list_commands"
+    ),
+    "evidence_result_fields": "M2: record_evidence, search_evidence, inspect_evidence",
+    "cognition_result_fields": "M3: record_hypotheses, revise_hypothesis, record_claims",
+    "topology_result_fields": "M4: query_topology, record_topology, correct_topology",
+    "communication_result_fields": "M5: request, save_diagnosis",
+}
+
 
 def segment(result, limit, sources=None):
     if limit is None:
@@ -924,8 +939,9 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 "native_tool_call_id": call_id,
             }
             result = event.get("result")
-            if event["name"] == "save_diagnosis" and event.get("status") in {"SAVED", "UNCHANGED"}:
-                receipt["status"] = event["status"]
+            status = event.get("status")
+            if status in {"SAVED", "UNCHANGED"}:
+                receipt["status"] = status
             elif isinstance(result, dict):
                 status = result.get("status")
                 if result.get("raw_delivery") == "ALREADY_VISIBLE":
@@ -1038,14 +1054,13 @@ def _public_action(event):
     result = event.get("result")
     if not isinstance(result, dict):
         return event
-    hidden = {"blob_digest", "archive_revision", "adapter_calls", "usage_uncertain"}
-    if event["name"] in {"read_cli"}:
-        hidden.add("request")
+    # Internal acquisition envelopes never appear in public history.
+    hidden = {"blob_digest", "archive_revision", "adapter_calls", "usage_uncertain", "request"}
     value = {
         key: item for key, item in result.items()
         if not key.startswith("_") and key not in hidden and item is not None
     }
-    if event["name"] in {"record_topology", "correct_topology"} and "_operations" in result:
+    if "_operations" in result:
         value["changes"] = [{k: v for k, v in op.items()
                              if k in {"path", "id", "ok", "changed", "code", "missing"}}
                             for op in result["_operations"]]
@@ -1107,7 +1122,7 @@ def _cli_output(value, source):
 def _project_feedback(event):
     if action_feedback(event) is not None:
         return dict(event)
-    if event.get("reused") and event["name"] == "request":
+    if event.get("reused") and event.get("outcome") == "ACCEPTED":
         return {**event, "status": "UNCHANGED"}
     public = _public_action(event)
     result = event.get("result")
@@ -1117,7 +1132,7 @@ def _project_feedback(event):
     for key in ("hypotheses", "claims"):
         if value.get(key) == []:
             del value[key]
-    if event["name"] == "record_evidence" and value.get("evidence_refs") == []:
+    if "evidence_refs" in value and value["evidence_refs"] == []:
         value["message"] = "No new evidence was created."
     if event["name"] == "read_cli" and (
         result.get("status") in {"FAILED", "TIMED_OUT", "PERMISSION_DENIED", "UNSUPPORTED"}
