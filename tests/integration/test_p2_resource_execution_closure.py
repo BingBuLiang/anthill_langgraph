@@ -45,7 +45,7 @@ async def test_learn_and_two_independent_observes_in_one_batch(tmp_path, monkeyp
             return [("load_skill", {"skill_id": "diagnostic.ospf"}), READ, second]
         if calls == 2:
             assert [row["ordinal"] for row in items] == [0, 1, 2]
-            assert items[0]["result"]["status"] == "LOADED"
+            assert items[0]["status"] == "LOADED"
             assert items[2]["outcome"] == ("REJECTED" if illegal else "EXECUTED")
             assert items[1]["outcome"] == "EXECUTED"
             return [ABSTAIN]
