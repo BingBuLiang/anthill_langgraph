@@ -617,7 +617,10 @@ def _historical_rows(view):
         tuple(row["action"]): row for row in view.get("resident_material", ()) if "action" in row
     }
     for turn, ordinal, action in _actions(view):
-        item = historical_item(action.get("result"))
+        result = action.get("result")
+        if result is None and "outcome" not in action:
+            result = action
+        item = historical_item(result)
         if item is None:
             continue
         row = item.copy()
