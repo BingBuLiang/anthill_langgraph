@@ -139,13 +139,16 @@ def _visible_tool_message(message):
 
 def _visible_history_action(action):
     """Expose a feedback-contract tool's public ToolFeedback without host wrappers."""
-    if not action.get("_feedback"):
+    if action.get("_feedback"):
+        result = action.get("result")
+        value = {
+            "name": action["name"], "arguments": action.get("arguments"),
+            **(result if isinstance(result, dict) else {}),
+        }
+    elif "outcome" not in action and "status" in action:
+        value = dict(action)
+    else:
         return action
-    result = action.get("result")
-    value = {
-        "name": action["name"], "arguments": action.get("arguments"),
-        **(result if isinstance(result, dict) else {}),
-    }
     value.pop("resident_body", None)
     return value
 
