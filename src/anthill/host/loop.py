@@ -60,6 +60,7 @@ from anthill.host.history import (
 )
 from anthill.host.inference import Attempt
 from anthill.host.instances import Agent
+from anthill.tools.feedback import action_result
 from anthill.host.tools import (
     ACTIONS,
     TOOL_CALL_IN_CONTENT,
@@ -230,7 +231,7 @@ def _recovery_progress(event):
         }
     if event["outcome"] != "EXECUTED" or event.get("status") == "UNCHANGED":
         return False
-    result = event.get("result")
+    result = action_result(event)
     if event["name"] in TOPOLOGY_WRITE_EVENTS:
         return isinstance(result, dict) and structure_changed(result)
     if event["name"] in OBSERVATION_SEARCH_ACTIONS:
