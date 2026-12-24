@@ -1,5 +1,6 @@
 """Legitimate Skill loads and malformed actions on actual native Runtime wires."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,9 @@ from test_runtime_evaluation import (
 
 from anthill.case.records import CaseStatus
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, LoadedSkill
+from anthill.knowledge.tools import LoadSkillTool
+from anthill.tools import ToolContext
 from anthill.tools.feedback import action_feedback
 
 SCOPING = "diagnosis.scoping"
@@ -255,3 +259,76 @@ async def test_repeated_skill_load_returns_complete_content_again(tmp_path, monk
     await diagnose(store, monkeypatch, respond, submitted=submitted,
                    environment=AdvisoryEnvironment())
     assert len(submitted) >= 3
+
+
+async def test_m1b_load_skill_contract_across_provider_wire_event_and_next_input(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "contract.db")
+    submitted = []
+
+    def respond(ctx):
+        if len(submitted) == 1:
+            return [("load_skill", {"skill_id": SKILL})]
+        if len(submitted) == 2:
+            [row] = feedback_from_wire(ctx, submitted[-1])
+            assert row["status"] == "LOADED" and row["content"]
+        return [WAIT]
+
+    await diagnose(
+        store,
+        monkeypatch,
+        respond,
+        submitted=submitted,
+        environment=AdvisoryEnvironment(),
+        root=SCOPING,
+    )
+    assert len(submitted) >= 2
+
+    # 1. Actual Provider tool schema exposes only the authoritative input model field.
+    tools = {item["function"]["name"]: item["function"] for item in submitted[0]["tools"]}
+    schema = tools["load_skill"]
+    assert schema["description"] == LoadSkillTool.description
+    parameters = schema["parameters"]
+    assert set(parameters["properties"]) == {"skill_id"}
+    assert parameters["required"] == ["skill_id"]
+    assert parameters["additionalProperties"] is False
+    assert not {"query", "section"} & set(parameters["properties"])
+
+    def tool_results(body):
+        return [
+            json.loads(message["content"])
+            for message in body["messages"] if message["role"] == "tool"
+        ]
+
+    # 2. The tool's raw ToolFeedback is the only business payload on the wire.
+    [wire_result] = tool_results(submitted[1])
+    assert set(wire_result) == {"status", "skill_id", "content"}
+    assert wire_result["status"] == "LOADED" and wire_result["skill_id"] == SKILL
+    assert wire_result["content"]
+
+    document = DEFAULT_SKILL_REGISTRY.get(SKILL)
+    assert document is not None
+
+    class Provider:
+        def get(self, skill_id):
+            item = DEFAULT_SKILL_REGISTRY.get(skill_id)
+            return None if item is None else LoadedSkill(item.metadata.skill_id, item.body)
+
+    raw = LoadSkillTool().execute(
+        {"skill_id": SKILL},
+        ToolContext(case_id=CASE, agent_id="A1", role=SCOPING, skills=Provider()),
+    )
+    assert raw.wire() == wire_result
+
+    # 3. Host persistence keeps internal execution fields separate from raw feedback.
+    with store.transaction(write=False) as tx:
+        [event] = [
+            item for item in tx.diagnosis_events(CASE) if item.get("name") == "load_skill"
+        ]
+    assert event["outcome"] == "EXECUTED"
+    assert event["feedback"] == wire_result
+    assert event["resident_fields"] == ["content"]
+    assert "result" not in event and "_feedback" not in event
+
+    # 4. The next Provider input carries the unchanged ToolFeedback as the tool result.
+    assert tool_results(submitted[1])[-1] == raw.wire()
+    assert "result" not in wire_result and "outcome" not in wire_result
