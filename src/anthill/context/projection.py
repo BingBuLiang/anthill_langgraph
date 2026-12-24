@@ -186,7 +186,7 @@ def _model_projection(original, capability):
                         body = bodies[i].copy()
                         del body["material_ref"]
                         bodies[i] = {**body, "action": [record["sequence"], ordinal]}
-                actions.append(_visible_cli(action))
+                actions.append(_visible_cli(_visible_history_action(action)))
             projection["history_index"].append({**record, "actions": actions})
         if bodies:
             projection["resident_material"] = bodies
