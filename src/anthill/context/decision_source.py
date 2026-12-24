@@ -11,6 +11,7 @@ from anthill.context.working_set_facts import Indeterminate, read_attempts, read
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
 from anthill.host.budget import BudgetResource
+from anthill.tools.feedback import action_feedback
 
 
 def decision_manifest(revision, context, tools):
@@ -41,8 +42,8 @@ def decision_manifest(revision, context, tools):
             call_id = turn.message["tool_calls"][i]["id"]
             tool = history[pos + i + 1]
             value = loads(tool["content"])
-            if action.get("_feedback"):
-                if tool.get("tool_call_id") != call_id or value != action.get("result"):
+            if (feedback := action_feedback(action)) is not None:
+                if tool.get("tool_call_id") != call_id or value != feedback:
                     raise ContractViolation("DECISION_RECEIPT_MISMATCH")
             elif (
                 tool.get("tool_call_id") != call_id
