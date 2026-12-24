@@ -244,6 +244,9 @@ def _compact(record, index=()):
     """Only externalize fields with an exact replay path. Keep all failed proposals."""
     actions = []
     for action in record["actions"]:
+        if "outcome" not in action:
+            actions.append(action)
+            continue
         value = action.get("result")
         name = action["name"]
         if action["outcome"] == "EXECUTED" and isinstance(value, dict):
