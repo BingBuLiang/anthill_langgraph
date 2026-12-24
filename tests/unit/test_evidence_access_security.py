@@ -125,7 +125,7 @@ async def test_wire_rechecks_revoked_observation_authority(tmp_path, name):
 def test_evidence_action_schema_has_no_agent_authority_fields(field, model):
     request = {"observation": "O1", "purpose": "Verify output.", "byte_range": [0, 1]}
     if model is SearchObservations:
-        request = {"observations": ["O1"], "query": "hit"}
+        request = {"observations": ["O1"], "query": "hit", "purpose": "Verify output."}
     model.model_validate(request)
     with pytest.raises(ValidationError, match="extra_forbidden"):
         model.model_validate({**request, field: "fake"})
