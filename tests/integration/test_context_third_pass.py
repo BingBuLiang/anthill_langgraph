@@ -216,16 +216,18 @@ async def test_skill_fold_keeps_body_and_recovers_exact_text(tmp_path):
     store = SQLiteDomainStore(tmp_path / "skill.db")
     _, call, context, actor, hooks = archive_case(store)
     first = await call("load_skill", skill_id="diagnostic.l3_reachability")
-    original = results(context())[0]["result"]["content"]
+    original = results(context())[0]["content"]
     await call("query_topology")
     initial = context()
     reduced = fit(store, actor, initial, hooks["project"], 100000, rejected=True)
     view = reduced["projection"]
     assert view["resident_material"][0]["content"] == original
-    assert "content" not in view["history_index"][0]["actions"][0]["result"]
+    action = view["history_index"][0]["actions"][0]
+    assert action["status"] == "LOADED" and "content" not in action
     assert "content_digest" not in str(view)
     await call("recall_context", ref=first["turn"])
-    assert results(context())[-1]["result"]["actions"][-1]["result"]["content"] == original
+    recalled = results(context())[-1]["result"]["actions"][-1]
+    assert recalled["content"] == original
 
 
 async def test_empty_selection_preserves_partial_window_and_unseen_range(tmp_path):
@@ -293,20 +295,25 @@ async def test_rejected_action_round_trip_for_every_foldable_tool(tmp_path, name
     args = {"invalid_argument": "unique rejected proposal"}
     if name == "read_observation":
         args["observation"] = "O1"
+        args["purpose"] = "Verify captured output."
     if name == "search_observations":
         args["observations"] = ["O1"]
     if name in {"query_topology", "search_observations", "search_evidence", "recall_context"}:
         args["purpose"] = "Check the missing route."
     failed = await call(name, **args)
-    assert failed["outcome"] == "REJECTED"
-    original = results(context())[0]
+    if name == "load_skill":
+        assert failed["result"]["status"] == "FAILED"
+    else:
+        assert failed["outcome"] == "REJECTED"
+    original = {k: v for k, v in results(context())[0].items() if k != "name"}
     await call("query_topology")
     folded = fit(store, actor, context(), hooks["project"], 100000, rejected=True)
     row = folded["projection"]["history_index"][0]
     assert row["turn"] == failed["turn"]
     action = row["actions"][0]
     assert json.loads(action["arguments"]) == args
-    assert {k: v for k, v in action.items() if k != "arguments"} == original
+    body_action = {k: v for k, v in action.items() if k not in {"name", "arguments"}}
+    assert body_action == original
     await call("recall_context", ref=failed["turn"])
     [outcome] = results(context())[-1]["result"]["actions"]
     assert outcome["arguments"] == args
