@@ -39,8 +39,7 @@ LSA type, area type, filtering, and administrative distance.
 
 Raw observations support candidate interpretations. Without a matching
 registered analysis tool, retain uncertainty rather than treating modeled OSPF
-behavior as proven operation. Load section `adjacency` for neighbor-state
-meanings. Load `diagnostic.observation_planes` when adjacency and route
+behavior as proven operation. Neighbor-state meanings are included below. Load `diagnostic.observation_planes` when adjacency and route
 installation are conflated, `diagnostic.interface_address` for mask and
 connected-prefix effects, and `diagnostic.l2_adjacency` when Hello delivery
 depends on VLAN or link state.

@@ -14,4 +14,4 @@ references:
 
 # BGP Route Observations
 
-VPNv4 and EVPN views show routes in specific address families. Interpret route type, next hop, route distinguisher and route targets in scope where the output provides them. Presence in one BGP table does not establish import into the intended VRF, selection in the local RIB, installation in the FIB or actual traffic delivery. The `bgp-cli` section gives address-family command examples.
+VPNv4 and EVPN views show routes in specific address families. Interpret route type, next hop, route distinguisher and route targets in scope where the output provides them. Presence in one BGP table does not establish import into the intended VRF, selection in the local RIB, installation in the FIB or actual traffic delivery. Address-family command examples are included below.

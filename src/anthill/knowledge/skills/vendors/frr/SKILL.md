@@ -33,7 +33,7 @@ they appear in actual output.
 Daemon configuration slices (`show running-config ospfd`, `bgpd`, `zebra`) are
 narrower than a full running-config.
 
-Load the `ospf` reference for FRR OSPF command and field meanings. Skill text
+FRR OSPF command and field meanings are included below. Skill text
 never grants extra CLI permission.
 
 Check the requested VRF and address family in the raw output. FRR 8.4's bounded prefix query can also collect more-specific

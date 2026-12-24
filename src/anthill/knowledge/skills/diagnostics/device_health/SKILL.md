@@ -15,4 +15,4 @@ references:
 
 # Device Health Observations
 
-Logs describe recorded events within a retention and timestamp scope. Distinguish a current alarm from a historical event. Empty output may reflect filtering, rollover, unavailable instrumentation or the wrong observation point. A memory sample describes usage at collection time, not resource exhaustion across an incident. Correlate device identity, time, affected object and an actual impact before attributing a flow failure. The `health-cli` section gives cross-vendor examples.
+Logs describe recorded events within a retention and timestamp scope. Distinguish a current alarm from a historical event. Empty output may reflect filtering, rollover, unavailable instrumentation or the wrong observation point. A memory sample describes usage at collection time, not resource exhaustion across an incident. Correlate device identity, time, affected object and an actual impact before attributing a flow failure. Cross-vendor examples are included below.

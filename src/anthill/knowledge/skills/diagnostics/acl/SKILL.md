@@ -60,7 +60,7 @@ cannot independently establish delivery.
 
 [RFC 8519 §§1, 3, 4.1](https://www.rfc-editor.org/rfc/rfc8519.html)
 defines the ACL data model and optional counter scopes. Huawei AR examples
-are in `vendor.huawei` section `ar-acl`. In the [USG6600 V100R001C30SPC300
+are included in the `vendor.huawei` guidance. In the [USG6600 V100R001C30SPC300
 VPN guide, steps 3, 7 and 8](https://support.huaweicloud.com/admin-vpn/vpn_admin_0015.html)
 a VPN-instance ACL selects traffic for an IPsec policy on a subinterface.
 Its permit does not prove tunnel establishment.
