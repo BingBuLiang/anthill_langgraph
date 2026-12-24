@@ -4,8 +4,6 @@ import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from hashlib import sha256
-from json import dumps
 from sqlite3 import DatabaseError
 from time import time
 from uuid import uuid4
@@ -14,6 +12,17 @@ from anthill.agents.models import AgentBlueprint
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.communication.tools import close_request, correctable_report
 from anthill.context.checkpoint import prepare
+from anthill.host.legacy_contract import (
+    has_guarded_read,
+    material_action,
+    material_progress,
+    paged_material,
+    read_guard_item,
+    recovery_progress,
+    scoping_progress,
+    uses_paged_material,
+    verifier_action_fact,
+)
 from anthill.context.feedback import (
     REPEATED_DENIAL,
     STALL_ROUNDS,
@@ -21,8 +30,7 @@ from anthill.context.feedback import (
     rejection_signature,
     repeated_actions,
 )
-from anthill.context.history import historical_sources
-from anthill.context.material_ranges import Ranges, Source, Span
+from anthill.context.material_ranges import Ranges
 from anthill.context.projection import load_context, model_input, validate_projection
 from anthill.context.working_set_facts import (
     read_attempts,
@@ -31,9 +39,6 @@ from anthill.context.working_set_facts import (
     request_facts,
 )
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.evidence.coverage import range_gaps
-from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
-from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES
 from anthill.host.budget import BudgetResource, reserve, settle
 from anthill.host.coverage import restore_ledger_devices
 from anthill.host.dispatch import (
@@ -47,7 +52,6 @@ from anthill.host.dispatch import (
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed, ProviderError
 from anthill.host.features import retry_features
 from anthill.host.history import (
-    CANCEL_EVENTS,
     GENERAL,
     SCOPING,
     VERIFIER,
@@ -60,7 +64,6 @@ from anthill.host.history import (
 )
 from anthill.host.inference import Attempt
 from anthill.host.instances import Agent
-from anthill.tools.feedback import action_result
 from anthill.host.tools import (
     ACTIONS,
     TOOL_CALL_IN_CONTENT,
@@ -72,8 +75,6 @@ from anthill.host.tools import (
     tool_arguments,
 )
 from anthill.infrastructure.diagnosis_trace import trace_event
-from anthill.network.tools import denied_cli_key, new_observation
-from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
 
 PROVIDER_BACKOFF = (1, 2)
 HANDOFF_ATTEMPTS = 3
@@ -112,52 +113,9 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None):
                 pending = "HANDOFF_REJECTED", 2
             if name == "wait" and event["outcome"] == "ACCEPTED" and not pending:
                 pending = "WAIT", 1
-            result = event.get("result")
-            if event["outcome"] != "EXECUTED" or not isinstance(result, dict):
-                continue
-            new_region = None
-            if name in OBSERVATION_READ_ACTIONS | {"read_cli"} and "text" in result:
-                observation = by_id.get(result.get("observation_id"))
-                digest = result.get("_archive_digest")
-                start, end = result.get("start_byte"), result.get("end_byte")
-                if (digest and result.get("observation_id") and type(start) is int and type(end) is int
-                        and 0 <= start < end
-                        and (not observation or observation.payload.get("cli_status") in {None, "OUTPUT_PRESENT"})):
-                    key = (result["observation_id"], result.get("stream"), digest)
-                    ranges = archive_intervals.setdefault(key, [])
-                    new_region = bool(range_gaps((start, end), ranges))
-                    ranges.append((start, end, ""))
-            if name in {"read_cli"}:
-                if new_observation(result):
-                    # A refreshed request can produce the same capture under a new observation ID.
-                    request = result.get("request", {})
-                    observation = by_id.get(result["observation_id"])
-                    digest = result.get("_archive_digest")
-                    if not digest and observation:
-                        digest = sha256(dumps(observation.payload, sort_keys=True).encode()).hexdigest()
-                    key = (name, request.get("device"), request.get("command"), digest or result["observation_id"])
-                    if key not in seen:
-                        idle = 0
-                        seen.add(key)
-                if ref := result.get("material_ref"):
-                    seen.add(ref)
-            elif name in TOPOLOGY_WRITE_EVENTS and structure_changed(result):
+            if scoping_progress(event, by_id=by_id, seen=seen,
+                                 archive_intervals=archive_intervals):
                 idle = 0
-            elif name == "record_evidence":
-                if set(result["evidence_refs"]) - seen:
-                    idle = 0
-                    seen.update(result["evidence_refs"])
-            elif name in OBSERVATION_READ_ACTIONS | {"inspect_evidence"}:
-                ref = result.get("material_ref")
-                observation = by_id.get(result.get("observation_id"))
-                if observation and observation.payload.get("cli_status") not in {None, "OUTPUT_PRESENT"}:
-                    continue
-                if (ref and ref not in seen and new_region is not False and not result.get("reused_result")
-                        and not result.get("_redelivered", result.get("reused"))
-                        and result.get("raw_delivery") != "ALREADY_VISIBLE"
-                        and result.get("status") not in {"ALREADY_VISIBLE", "REUSED", "FAILED"}):
-                    idle = 0
-                    seen.add(ref)
     if pending:
         return pending
     if idle >= STALL_ROUNDS + SCOPING_CORRECTIONS:
@@ -182,23 +140,20 @@ def repeated_verifier_stall(journal, actor, request_id, history, *, execution):
         if event.get("actor") != actor:
             continue
         if event["kind"] == "action":
-            result = event.get("result")
-            if (event["name"] in OBSERVATION_SEARCH_ACTIONS and event["outcome"] == "EXECUTED"
-                    and isinstance(result, dict) and result.get("status") == "REUSED_QUERY"):
-                actions.add(("REPEATED_SEARCH", result["observation_id"], result["archive_revision"],
-                             tuple(result["scanned_range"]), result.get("next_cursor")))
-            elif event.get("reason_code") == "COMMAND_FAMILY_DENIED":
+            def all_calls():
+                nonlocal calls
                 if calls is None:
                     calls = {
                         (action["turn"], action["ordinal"]): call
                         for reply, events in history()
                         for call, action in zip(reply.get("tool_calls", ()), events)
                     }
-                if not (key := denied_cli_key(event, calls)):
-                    return None
-                actions.add(("REPEATED_COMMAND_DENIAL", *key))
-            else:
+                return calls
+
+            accepted, key = verifier_action_fact(event, all_calls)
+            if not accepted:
                 return None
+            actions.add(key)
         elif event["kind"] == "invoked":
             basis = (event.get("basis") or {}).get("execution")
             if (not actions or event.get("selected") or event.get("report_opportunity")
@@ -222,36 +177,6 @@ def repeated_verifier_stall(journal, actor, request_id, history, *, execution):
                 ) else "REPEATED_SEARCH")
             previous, actions = (actions, basis), set()
     return None
-
-
-def _recovery_progress(event):
-    if event["outcome"] == "ACCEPTED":
-        return not event.get("reused") and event["name"] in CANCEL_EVENTS | {
-            "request", "report", "inform", "handoff",
-        }
-    if event["outcome"] != "EXECUTED" or event.get("status") == "UNCHANGED":
-        return False
-    result = action_result(event)
-    if event["name"] in TOPOLOGY_WRITE_EVENTS:
-        return isinstance(result, dict) and structure_changed(result)
-    if event["name"] in OBSERVATION_SEARCH_ACTIONS:
-        return False  # A locator is not newly delivered raw material.
-    if not isinstance(result, dict):
-        return True
-    legacy_reuse = event["name"] in OBSERVATION_READ_ACTIONS and result.get("reused")
-    if result.get("_redelivered", legacy_reuse):
-        return False
-    if event["name"] in {"read_cli"} and (
-        result.get("error_code") or result.get("cli_status") not in {None, "OUTPUT_PRESENT"}
-    ):
-        return False
-    return not (
-        result.get("status") in {"REJECTED", "FAILED", "READ_FAILED", "UNCHANGED",
-                                 "ALREADY_VISIBLE", "REUSED_QUERY", "ALL_OBSERVATION_TEXT_DELIVERED"}
-        or str(result.get("status", "")).startswith(("ARCHIVE_", "TOOL_ERROR"))
-        or result.get("raw_delivery") == "ALREADY_VISIBLE"
-        or result.get("reused_result")
-    )
 
 
 @dataclass(frozen=True)
@@ -284,56 +209,21 @@ def _read_inputs(tx, case_id, actor, history, *, failed_turn=None):
     return inputs
 
 
-def _material_action(action):
-    result = action.get("result")
-    if action["outcome"] != "EXECUTED" or not isinstance(result, dict):
-        return False
-    name = action["name"]
-    return (
-        name in OBSERVATION_SEARCH_ACTIONS
-        or name in OBSERVATION_READ_ACTIONS and result.get("status") == "OK"
-        or (name == "read_cli" and result.get("status") == "SUCCEEDED"
-            and not result.get("error_code"))
-        or name == "inspect_evidence" and result.get("text") is not None
-        or (name == "recall_context" and "_interaction_page" in result
-            and result["target"]["ref"].startswith("historical:"))
-    )
-
-
 def _available(tx, case_id, action, prior):
     """Only bytes absent from this input can create a new consumption obligation."""
-    if not _material_action(action):
+    if not material_action(action):
         return Ranges()
     result = action["result"]
-    if result.get("status") == "HISTORICAL_ONLY" or action["name"] == "recall_context":
-        page = result
-        if action["name"] == "recall_context":
-            events = tx.actor_events(case_id, action["actor"], kinds=("action",))
-            pages = historical_sources([*events, (None, action)])
-            page = pages.get((action["turn"], action["ordinal"]))
-            if not page:
-                return Ranges()
-        span = tx.span(case_id, page["evidence_id"])
-        source = Source(case_id, span.observation_id, span.blob_digest, span.stream)
-        return Ranges([Span(source, *page["byte_range"])]) - prior.visible
+    if uses_paged_material(action):
+        return paged_material(tx, case_id, action, prior)
     event = read_event(case_id, action, prior.visible,
                        meaningful=result.get("raw_delivery") != "ALREADY_VISIBLE")
     return event.load if event else Ranges()
 
 
-def _read_progress(action, prior, delta):
-    if action["name"] == "query_topology":
-        return False
-    if _material_action(action):
-        if action["name"] == "read_cli" and new_observation(action["result"]):
-            return True
-        return bool(delta - prior.seen)
-    return _recovery_progress(action)
-
-
 def _batch_progress(tx, case_id, actions, prior):
     return prior.supplement or any(
-        _read_progress(a, prior, _available(tx, case_id, a, prior)) for a in actions
+        material_progress(a, prior, _available(tx, case_id, a, prior)) for a in actions
     )
 
 
@@ -394,24 +284,8 @@ def _read_guard(tx, case_id, actor, task_id, basis, *, history=None, inputs=None
         interval[::-1], journal=journal, actor=actor, task_id=task_id,
         execution=basis["execution"], read_rounds=True,
     ):
-        result = event.get("result") or {}
-        if (count < STALL_ROUNDS or event["outcome"] != "EXECUTED" or result.get("status") != "OK"
-                or not result.get("_redelivered") or result.get("window_truncated")
-                or not result.get("_archive_digest")):
-            continue
-        _, args = tool_arguments(call, {"read_observation"})
-        # A following archive page does not make an exact byte request incomplete.
-        if args.get("byte_range"):
-            complete = args["byte_range"] == result.get("byte_range")
-        elif result.get("continuation"):
-            continue
-        elif args.get("lines"):
-            complete = args["lines"] == result.get("lines_read")
-        else:
-            size = result["captured_bytes"]
-            complete = size <= OBSERVATION_WINDOW_BYTES and result.get("byte_range") == [0, size]
-        if complete:
-            guards.append({"turn": event["turn"], "ordinal": event["ordinal"], "rounds": count})
+        if item := read_guard_item(call, event, count):
+            guards.append(item)
     return guards, min(blocked, READ_RECOVERY_ROUNDS)
 
 
@@ -515,14 +389,14 @@ def _quiescence(tx, case_id, owner, limits):
             return
         if event["kind"] != "action":
             continue
-        if _material_action(event):
+        if material_action(event):
             actor = event["actor"]
             if actor not in inputs:
                 inputs[actor] = _read_inputs(tx, case_id, actor, tx.history(case_id, actor))
             prior = inputs[actor].get(event["turn"])
             if prior and _batch_progress(tx, case_id, [event], prior):
                 break
-        elif _recovery_progress(event):
+        elif recovery_progress(event):
             break
     sequence = tx.record(
         case_id, kind="quiescence", outcome="BLOCKED", reason_code="GLOBAL_QUIESCENCE",
@@ -639,7 +513,7 @@ def _prepare_turn(
         inputs = {}
         if len(history) >= 2 and basis.get("execution"):
             inputs = _read_inputs(tx, case_id, actor, history)
-        if history and "read_observation" in tools:
+        if history and has_guarded_read(tools):
             repeated, blocked = _read_guard(
                 tx, case_id, actor, row.get("task_id"), basis, inputs=inputs, history=history,
             )
@@ -1185,7 +1059,7 @@ def _new_batch_result(history, journal, actor, task_id, execution, *, include_re
     # First receipts still get the existing denial repair opportunity. A new
     # selector, search term or Evidence alias cannot renew the generic interval.
     if include_rejections:
-        unseen.difference_update(e["ordinal"] for e in actions if _material_action(e))
+        unseen.difference_update(e["ordinal"] for e in actions if material_action(e))
     if not unseen:
         return False
     occurrences = {}
@@ -1241,7 +1115,7 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
             delta = _available(tx, case_id, event, prior)
             available_delta |= delta
             if guarded or final:
-                progressed |= _read_progress(event, prior, delta)
+                progressed |= material_progress(event, prior, delta)
 
     exhausted_denial = False
     for ordinal, call in enumerate(message["tool_calls"]):

@@ -2,75 +2,44 @@
 
 import logging
 from contextlib import nullcontext
-from datetime import UTC, datetime
 from re import fullmatch
 from sqlite3 import DatabaseError
 from time import time
 
 from pydantic import ValidationError
 
-from anthill.case.ledger import LedgerRejected
-from anthill.case.records import CaseStatus, current_epochs
-from anthill.case.tools import (
-    RESULT_WRITE_EVENTS,
-    diagnosis_validation,
-    finish_validation,
-    result_feedback,
-    result_reference,
-    result_rejection,
-)
-from anthill.communication.tools import (
-    MESSAGE_TOOLS,
-    HandoffReferencesDenied,
-    close_request,
-    communication_rejection,
-    send,
-)
-from anthill.context.feedback import REPEATED_DENIAL, rejection_signature
-from anthill.context.tools import PERMISSION_GUIDANCE as CONTEXT_GUIDANCE
+from anthill.case.records import CaseStatus
+from anthill.case.tools import RESULT_WRITE_EVENTS, result_feedback
+from anthill.communication.tools import close_request, send
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue
-from anthill.evidence.coverage import range_gaps
-from anthill.evidence.read_reuse import observation_fresh
-from anthill.evidence.search import SearchSourcesDenied
-from anthill.evidence.sources import delivered_archive_ranges
-from anthill.evidence.tools import PERMISSION_GUIDANCE as EVIDENCE_GUIDANCE
-from anthill.evidence.tools import EvidenceRangeError, ReadObservation, explain_empty_range
-from anthill.evidence.windows import cached_window
+from anthill.evidence.tools import ReadObservation
 from anthill.host.budget import BudgetLedger, BudgetResource
 from anthill.host.cognition_refs import bind_refs
 from anthill.host.coverage import complete_coverage, outstanding_work
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
-from anthill.host.history import COGNITION_WRITE_TOOLS, GENERAL, SCOPING, VERIFIER, formal_request, request_execution
+from anthill.host.history import GENERAL, SCOPING, VERIFIER, formal_request, request_execution
 from anthill.host.instances import ROOT_TASK, create_agent
+from anthill.host.legacy_contract import (
+    PUBLIC_PERMISSION_GUIDANCE as _PUBLIC_PERMISSION_GUIDANCE,
+    REJECTION_GUIDANCE as _REJECTION_GUIDANCE,
+    apply_legacy_feedback,
+    contract_rejection,
+    legacy_executed_feedback,
+    malformed_rejection,
+    permission_rejection,
+    savepointless_action,
+    validation_rejection,
+    visible_repeat,
+)
 from anthill.host.policy import authorized_stdout
 from anthill.host.tools import ACTIONS, enabled_actions, tool_arguments, validate_action
 from anthill.tools import FeedbackError, ToolFeedback
 from anthill.tools.registry import feedback_metadata, is_external_entry, is_feedback_entry
-from anthill.host.validation import protocol_issue, rejection_result, validation_detail
 from anthill.network.errors import CliCommandDenied
-from anthill.network.tools import PERMISSION_GUIDANCE as NETWORK_GUIDANCE
 from anthill.network.tools import cli_rejection
-from anthill.reasoning.tools import cognition_reference, cognition_rejection
 
 REPEATED_READ = "REPEATED_READ_NO_NEW_MATERIAL"
-_PUBLIC_PERMISSION_GUIDANCE = EVIDENCE_GUIDANCE | NETWORK_GUIDANCE | CONTEXT_GUIDANCE
-_REJECTION_GUIDANCE = {
-    "HANDOFF_REQUIRED": "Only handoff is available this turn. Call handoff with receiver GDA "
-                        "and physical topology references. Use references: [] if none.",
-    "STATIC_REPLAY_CATALOG_UNAVAILABLE": "No command catalog is available for this device. "
-                                         "Use existing observations or another readable device.",
-    "MODEL_CASE_CONTEXT_CHANGED": "The case changed after this turn began. Review the latest "
-                                  "case context before submitting an updated action.",
-    "TOPOLOGY_CONTEXT_CHANGED": "The topology changed after this turn began. Refresh the "
-                                "affected nodes and edges with query_topology before retrying.",
-    "ARCHIVE_INVALID_UTF8_RANGE": "The range splits a UTF-8 character. Use complete lines.",
-    "ARCHIVE_SOURCE_CHANGED": "The captured output changed. Obtain a current observation.",
-    "FINISH_ROOT_REQUIRED": "Only the main investigation can finish. Report your findings "
-                            "to the requesting agent.",
-    "POLICY_DENIED": "This action is unavailable in your current scope. Choose a tool from "
-                     "the current menu and use only authorized inputs.",
-}
 _TOOL_FAILURE = {
     "outcome": "FAILED", "reason_code": "TOOL_ERROR",
     "guidance": "The tool failed internally. No input correction is known. Check existing results "
@@ -356,43 +325,6 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
     return {}
 
 
-def _visible_repeat(tx, case_id, actor, invocation, args):
-    """Only throttle an exact, still valid cache hit covered by this turn's raw receipts."""
-    proposal = ReadObservation.model_validate(args)
-    if tx.pending(case_id, actor):
-        return False
-    for item in invocation["read_guard"]:
-        owner, reply, finished = tx.turn(case_id, item["turn"])
-        if owner != actor or not finished:
-            continue
-        call = reply["tool_calls"][item["ordinal"]]
-        _, previous = tool_arguments(call, {"read_observation"})
-        prior = ReadObservation.model_validate(previous)
-        if proposal.model_dump(exclude={"purpose"}) != prior.model_dump(exclude={"purpose"}):
-            continue
-        result = tx.actions(case_id, item["turn"])[item["ordinal"]]["result"]
-        oid = proposal.observation
-        source = tx.observation(case_id, oid)
-        if (not authorized_stdout(tx.get(case_id), source)
-                or not source.matches_epochs(current_epochs(tx, case_id))
-                or not observation_fresh(source, datetime.now(UTC))):
-            return False
-        ref = next(r for r in source.raw_output_refs if r.stream == "stdout")
-        stamp = tx.raw_outputs(case_id).archive_stamp(ref.digest, ref.captured_bytes)
-        if ref.digest != result["_archive_digest"] or list(stamp) != result.get("_archive_stamp"):
-            return False
-        bounds = (result["start_byte"], result["end_byte"])
-        selectors = proposal.line_selector() if proposal.lines else {"byte_range": bounds}
-        hit = cached_window(tx, case_id, actor, oid, ref, bounds, selectors, stamp)
-        if not hit or hit["material_ref"] != result["material_ref"]:
-            return False
-        visible = delivered_archive_ranges(
-            tx, case_id, actor, oid, "stdout", ref.digest, visible_only=True,
-        )
-        return not range_gaps(bounds, visible)
-    return False
-
-
 def dispatch(
     tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=None, registry=None,
     validate_report=None, admit_finish=None, progressed=False, previous_denial=None,
@@ -461,10 +393,9 @@ def dispatch(
             if not authorized_stdout(tx.get(case_id), tx.observation(case_id, oid)):
                 raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
         # Topology scans charge the Case before the graph delta's own savepoint.
-        topology_write = name in {"record_topology", "correct_topology"}
-        with nullcontext() if topology_write else tx.savepoint():
+        with nullcontext() if savepointless_action(name) else tx.savepoint():
             if (name == "read_observation" and invocation.get("read_guard")
-                    and not progressed and _visible_repeat(tx, case_id, actor, invocation, args)):
+                    and not progressed and visible_repeat(tx, case_id, actor, invocation, args)):
                 feedback = {
                     "outcome": "REJECTED", "reason_code": REPEATED_READ,
                     "guidance": "This range is already visible. Use the existing text or inspect "
@@ -494,9 +425,7 @@ def dispatch(
                 if is_feedback:
                     outcome, tool_feedback = "EXECUTED", value
                 else:
-                    feedback = {"outcome": "EXECUTED", **(
-                        value if name == "save_diagnosis" else {"result": value}
-                    )}
+                    feedback = {"outcome": "EXECUTED", **legacy_executed_feedback(name, value)}
     except DatabaseError:
         logging.exception("Storage failure executing %s in turn %s", name, turn)
         terminate(tx, case_id, owner, "STORAGE_ERROR")
@@ -509,35 +438,18 @@ def dispatch(
             )
         else:
             schema = tools[name][0]["function"]["parameters"] if name in tools else None
-            argument_issue = protocol_issue(args, schema)
-            feedback = {
-                "outcome": "REJECTED", "reason_code": "INVALID_ACTION",
-                "detail": validation_detail(
-                    error, schema, redact_unknown=True,
-                    report_targets=args["reports"] if name == "save_diagnosis"
-                    and args.get("kind") == "PARTIAL" and isinstance(args.get("reports"), dict) else (),
-                ),
-            }
-            if name == "save_diagnosis":
-                diagnosis_validation(args, feedback)
-            elif name == "read_observation":
-                explain_empty_range(tx, case_id, args, feedback["detail"])
+            feedback, argument_issue = validation_rejection(
+                tx, case_id, name, args, error, schema,
+            )
     except ModelCallFailed as error:
         if is_feedback:
             outcome, reason_code, tool_feedback = _feedback_rejection(
                 error, name, args, registered[name][0]["function"]["parameters"],
             )
         else:
-            feedback = {"outcome": "REJECTED", "reason_code": "INVALID_ACTION"}
-            if error.code in {"json_invalid", "duplicate_json_key"}:
-                feedback.update(reason_code=error.code, detail=error.detail)
-            elif error.detail:
-                feedback["detail"] = error.detail
-                if name in ACTIONS and error.code == "INVALID_ACTION":
-                    argument_issue = protocol_issue(args, ACTIONS[name].model_json_schema())
-                # Keep existing repair guidance when a malformed pin fails before domain admission.
-                if name == "finish_diagnosis":
-                    finish_validation(feedback, error)
+            feedback, issue = malformed_rejection(name, args, error)
+            if issue is not None:
+                argument_issue = issue
     except CliCommandDenied as error:
         if is_feedback:
             outcome, reason_code, tool_feedback = _feedback_rejection(
@@ -551,31 +463,7 @@ def dispatch(
                 error, name, args, None,
             )
         else:
-            code = str(error)
-            guidance = _PUBLIC_PERMISSION_GUIDANCE.get(code)
-            feedback = {"outcome": "REJECTED", "reason_code": code if guidance else "POLICY_DENIED"}
-            if isinstance(error, SearchSourcesDenied):
-                feedback.update(detail=error.detail, guidance=error.guidance)
-            elif name == "read_cli" and code.startswith((
-                "device read denied:", "device not readable:",
-            )):
-                feedback["detail"] = [{
-                    "field_path": "device", "device": args["device"],
-                    "message": "This device is outside the task's read scope. Use readable_devices.",
-                }]
-            elif name == "read_cli" and code.startswith(("configuration ", "config section ")):
-                feedback["detail"] = [{
-                    "field_path": "command", "device": args["device"],
-                    "message": "The requested configuration includes restricted sections. "
-                               "Choose an authorized narrower command for this device.",
-                }]
-            elif guidance:
-                feedback["guidance"] = guidance
-                field = {"inspect_evidence": "ref", "record_evidence": "observation_id",
-                         "read_observation": "observation", "list_commands": "device"}.get(name)
-                if field and field in args:
-                    feedback["detail"] = [{"field_path": field, "reference": args[field],
-                                           "message": guidance}]
+            feedback = permission_rejection(name, args, error)
     except BudgetExceeded as error:
         if is_feedback:
             outcome, reason_code, tool_feedback = _feedback_rejection(
@@ -592,27 +480,7 @@ def dispatch(
                 error, name, args, None,
             )
         else:
-            code = getattr(error, "code", str(error).partition(":")[0])
-            feedback = {"outcome": "REJECTED", "reason_code": (
-                code if isinstance(code, str) and fullmatch("[A-Z][A-Z0-9_]{1,95}", code)
-                else "CONTRACT_DENIED"
-            )}
-            if isinstance(error, EvidenceRangeError):
-                feedback["detail"] = [error.detail]
-            elif isinstance(error, (HandoffReferencesDenied, LedgerRejected)):
-                feedback["detail"] = error.detail
-            elif isinstance(error, ReferenceIssue):
-                detail = {"stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
-                          "message": error.guidance[:480] or "Select an authorized, delivered reference."}
-                if name in {"request", "inform", "handoff", "report", "read_cli"} and error.ref:
-                    detail["reference"] = error.ref[:160]
-                if name == "read_cli" and "current_ref" in error.details:
-                    detail["current_ref"] = error.details["current_ref"]
-                if name in COGNITION_WRITE_TOOLS:
-                    detail = cognition_reference(error)
-                elif name in {"save_diagnosis", "finish_diagnosis"}:
-                    detail = result_reference(tx, case_id, actor, name, args, error)
-                feedback["detail"] = [detail]
+            feedback = contract_rejection(tx, case_id, actor, name, args, error)
     except (DomainError, RuntimeError, TimeoutError) as error:
         if name in ACTIONS:
             raise
@@ -648,36 +516,12 @@ def dispatch(
         if resident_fields:
             event["resident_fields"] = list(resident_fields)
         return _record_action(tx, case_id, event, admit_read)
-    if name in MESSAGE_TOOLS and feedback["outcome"] == "REJECTED":
-        communication_rejection(feedback, actor, tx, case_id, name, args)
-    if (feedback["outcome"] == "REJECTED" and not feedback.get("detail")
-            and not feedback.get("guidance")):
-        code = feedback["reason_code"]
-        if code == "POLICY_DENIED" and "menu" in invocation and name not in invocation["menu"]:
-            feedback["guidance"] = f"{name} is not available this turn. Choose a listed tool."
-        elif code == "POLICY_DENIED" and name == "update_ledger":
-            feedback["guidance"] = "Only the owner of this diagnostic task can update its ledger."
-        elif code in _REJECTION_GUIDANCE:
-            feedback["guidance"] = _REJECTION_GUIDANCE[code]
-    if name in {"save_diagnosis", "finish_diagnosis"} and feedback["outcome"] == "REJECTED":
-        result_rejection(feedback)
-    if name in {"read_cli", "cancel_request"} and feedback["outcome"] == "REJECTED":
-        if "result" not in feedback:
-            feedback["result"] = rejection_result(feedback)
-    if name in COGNITION_WRITE_TOOLS and feedback["outcome"] == "REJECTED":
-        cognition_rejection(feedback)
-    # Domain guidance may replace details. Preserve it and the structural error together.
-    if argument_issue:
-        feedback["detail"] = [*feedback.get("detail", ()), argument_issue]
+    menu_blocked = "menu" in invocation and name not in invocation["menu"]
+    feedback = apply_legacy_feedback(
+        tx, case_id, actor, name, args, feedback, previous_denial,
+        menu_blocked=menu_blocked, argument_issue=argument_issue,
+    )
     event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal, name=name, **feedback)
-    # Keep the existing protective receipt only after the current admission failed.
-    if (previous_denial and event.get("reason_code") in {
-        "ARCHIVE_SOURCE_UNAVAILABLE", "EVIDENCE_UNAVAILABLE", "COMMAND_FAMILY_DENIED",
-    } and rejection_signature(previous_denial) == rejection_signature(event)):
-        event.update(reason_code=REPEATED_DENIAL, guidance=(
-            f"Repeated rejection ({event['reason_code']}). Stop repeating this request. "
-            "Choose a different valid action now."
-        ))
     return _record_action(tx, case_id, event, admit_read)
 
 
