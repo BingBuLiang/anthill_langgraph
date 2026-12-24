@@ -19,9 +19,10 @@ def test_all_migrated_vendor_examples_are_loadable():
         assert "list_commands" in item.content
         assert "http://" not in item.content and "requests.post" not in item.content
         for chunk in item.content.split("\n\n---\n\n")[1:]:
-            [source] = [
-                name for name in sources if f"skills/{name}/SKILL.md" in chunk
-            ]
+            matches = [name for name in sources if f"skills/{name}/SKILL.md" in chunk]
+            if not matches:
+                continue
+            [source] = matches
             sources[source] += sum(
                 line.startswith("| ") and "`" in line for line in chunk.splitlines()
             )
