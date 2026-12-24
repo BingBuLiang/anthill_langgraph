@@ -108,12 +108,6 @@ def material_meaningful(action):
     return not isinstance(result, dict) or result.get("raw_delivery") != "ALREADY_VISIBLE"
 
 
-def material_meaningful(action):
-    """Whether a legacy read result represents newly delivered bytes, not a cache echo."""
-    result = action.get("result")
-    return not isinstance(result, dict) or result.get("raw_delivery") != "ALREADY_VISIBLE"
-
-
 def uses_paged_material(action):
     """Historical page addressing is decided inside the legacy result payload."""
     result = action.get("result") or {}
