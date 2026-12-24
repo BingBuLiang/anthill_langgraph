@@ -1,0 +1,215 @@
+"""Independent PoS scoring and Wink receipt rules for read-only diagnosis.
+
+No datastore, provider, role authority, or presentation state is owned here.
+"""
+
+from dataclasses import dataclass
+from hashlib import sha256
+from json import dumps
+
+WINDOW = 8
+MAX_LAG = 4
+DISTANCE = 0.15
+HEALTH = 0.25
+RECURRENCE = 0.75
+
+READ_ONLY = frozenset({
+    "read_cli", "read_observation", "search_observations", "inspect_evidence", "search_evidence",
+    "query_topology", "recall_context",
+})
+_DENIALS = frozenset({
+    "COMMAND_FAMILY_DENIED", "COMMAND_NOT_SUPPORTED", "READ_POLICY_DENIED",
+    "DEVICE_NOT_AUTHORIZED", "OUTSIDE_READ_SCOPE", "CAPABILITY_DENIED",
+})
+
+
+@dataclass(frozen=True)
+class World:
+    entities: frozenset[str]
+    states: frozenset[str]
+    relations: frozenset[str]
+
+    @property
+    def known(self):
+        return bool(self.entities or self.states or self.relations)
+
+    def distance(self, other):
+        def jaccard(left, right):
+            union = left | right
+            return 1 - len(left & right) / len(union) if union else 0
+
+        return (jaccard(self.entities, other.entities) + jaccard(self.states, other.states)
+                + jaccard(self.relations, other.relations)) / 3
+
+
+@dataclass(frozen=True)
+class Sample:
+    full: World
+    focus: World | None
+    epistemic: frozenset[str]
+    action: frozenset[str]
+    progress: int | None
+
+
+@dataclass(frozen=True)
+class Score:
+    valid: int
+    p_e: float | None = None
+    p_a: float | None = None
+    s: float | None = None
+    r: float | None = None
+    lag: int | None = None
+    h: float | None = None
+    pattern: str | None = None
+    gap: str | None = None
+
+
+def score(samples) -> Score:
+    """Use the last K scoreable post-turn snapshots with the same current focus."""
+    window = [row for row in samples if row.progress is not None
+              and row.focus is not None and row.focus.known][-WINDOW:]
+    if len(window) < WINDOW:
+        return Score(len(window))
+
+    def persistence(attribute):
+        sets = [getattr(row, attribute) for row in window]
+        start = sets[0]
+        return len(start.intersection(*sets[1:])) / len(start) if start else 0
+
+    p_e, p_a = persistence("epistemic"), persistence("action")
+    stagnation = 1 - sum(row.progress for row in window) / WINDOW
+    focused = [row.focus for row in window]
+    lags = [
+        sum(a.distance(b) <= DISTANCE for a, b in zip(focused, focused[lag:], strict=False))
+        / (WINDOW - lag)
+        for lag in range(1, MAX_LAG + 1)
+    ]
+    recurrence = max(lags)
+    lag = lags.index(recurrence) + 1
+    health = 1 - max(p_e, p_a) * max(stagnation, recurrence)
+    last = window[-1]
+    gap = ("epistemic" if last.epistemic and (p_e >= p_a or not last.action)
+           else "action" if last.action else None)
+    pattern = None
+    if health <= HEALTH and gap:
+        if last.full.distance(window[-2].full) <= DISTANCE:
+            pattern = "Static"
+        elif recurrence >= RECURRENCE and lag > 1:
+            pattern = "Cycle"
+        elif focused[-1].distance(focused[-2]) <= DISTANCE:
+            pattern = "Drift"
+        else:
+            pattern = "Unclassified"
+    return Score(WINDOW, p_e, p_a, stagnation, recurrence, lag, health, pattern, gap)
+
+
+@dataclass(frozen=True)
+class Receipt:
+    identity: str | tuple
+    result: tuple
+    repeat: bool = False
+    denied: bool = False
+    blocked: bool = False
+
+
+def _digest(value):
+    return sha256(dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def receipt(action, identity=None) -> Receipt | None:
+    """Use stable archive/result fields, never delivery status or free-form error text."""
+    name = action.get("name")
+    if name not in READ_ONLY:
+        return None
+    r = action.get("result")
+    r = r if isinstance(r, dict) else {}
+    identity = identity if identity is not None else name
+    code = action.get("reason_code")
+    if action.get("outcome") == "REJECTED" and code in _DENIALS:
+        return Receipt(identity, ("denied", code, r.get("code")), denied=True)
+    if action.get("outcome") != "EXECUTED" or r.get("error_code"):
+        return None
+    if r.get("status") in {"FAILED", "READ_FAILED", "HISTORICAL_ONLY", "REJECTED"}:
+        return None
+    if name in {"read_observation", "read_cli", "inspect_evidence"}:
+        obs, stream = r.get("observation_id"), r.get("stream")
+        lo, hi = r.get("start_byte"), r.get("end_byte")
+        version = r.get("_archive_digest") or r.get("_source_digest") or r.get("archive_revision")
+        checksum = r.get("_slice_digest")
+        if checksum is None and version is None and isinstance(r.get("text"), str):
+            checksum = _digest(r["text"])
+        if (not obs or not stream or type(lo) is not int or type(hi) is not int
+                or not 0 <= lo < hi or not (version or checksum)):
+            return None
+        q = r.get("request")
+        refresh = isinstance(q, dict) and bool(q.get("refresh") or q.get("refresh_reason"))
+        return Receipt(identity, ("span", obs, stream, lo, hi, version, checksum), blocked=refresh)
+    if name == "search_observations":
+        scanned = r.get("scanned_range")
+        if (not r.get("observation_id") or not r.get("archive_revision")
+                or not isinstance(scanned, (tuple, list)) or len(scanned) != 2):
+            return None
+        return Receipt(identity, (
+            "search", r["observation_id"], r.get("stream"), r["archive_revision"], tuple(scanned),
+            r.get("next_cursor"), _digest(r.get("matches", ())),
+        ), repeat=r.get("status") == "REUSED_QUERY")
+    if name == "query_topology" and "nodes" in r and "edges" in r and not r.get("truncated"):
+        return Receipt(identity, ("topology", _digest((r["nodes"], r["edges"]))))
+    return None
+
+
+def short_repeat(previous, current) -> bool:
+    return bool(previous and len(previous) == len(current) and all(
+        a is not None and b is not None and not b.blocked
+        and a.identity == b.identity and a.result == b.result and (b.repeat or b.denied)
+        for a, b in zip(previous, current, strict=True)
+    ))
+
+
+def suppression(previous: tuple[int, ...], current: int) -> str | None:
+    if len(previous) >= 2:
+        return "REMINDER_LIMIT"
+    if previous and current - previous[-1] < 2:
+        return "COOLDOWN"
+    return None
+
+
+def guidance(pattern, receipts, *, report: bool, chinese: bool) -> str:
+    denied = any(row is not None and row.denied for row in receipts)
+    repeated = any(row is not None and row.repeat and not row.denied for row in receipts)
+    if chinese:
+        lead = {
+            "Static": "当前检查未改变关键判断。",
+            "Cycle": "一组检查反复回到相同状态。",
+            "Drift": "调查内容有变化，但受托假设的关键条件仍未澄清。",
+            "Unclassified": "受托假设仍有关键条件未澄清。",
+        }.get(pattern, "")
+        if pattern == "short_repeat":
+            if repeated:
+                lead += "刚才的检查没有提供新材料。"
+            if denied:
+                lead += "相同命令再次被拒；这不是设备证据。"
+        result = lead + "请指出尚缺的必要条件，换一个能区分候选解释的检查，或复用已有依据。"
+        return result + ("若无法补查，请按实际覆盖范围报告反证或未决条件，不要强行支持。"
+                         if report else "")
+    lead = {
+        "Static": "Recent checks did not change the key finding. ",
+        "Cycle": "A group of checks keeps returning to the same state. ",
+        "Drift": "The investigation changed, but not the necessary condition for this hypothesis. ",
+        "Unclassified": "A necessary condition for this hypothesis remains unresolved. ",
+    }.get(pattern, "")
+    if pattern == "short_repeat":
+        if repeated:
+            lead += "The repeated check added no material. "
+        if denied:
+            lead += "The repeated command denial is not device evidence. "
+    result = lead + (
+        "Name the necessary condition still missing and choose a different check that can "
+        "distinguish the explanations, or reuse what you already know."
+    )
+    if report:
+        result += (
+            " If further checks are not possible, report counterevidence or the open gap "
+            "at its actual coverage; do not assume support."
+        )
+    return result

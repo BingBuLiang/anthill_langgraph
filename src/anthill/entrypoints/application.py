@@ -43,6 +43,7 @@ class VerificationCaseApplication:
         wall_time_seconds=600, case_timeout_seconds=None, domain_store=None,
         allow_model_raw_output=False, model_factory=None, roles=None,
         root="diagnosis.scoping", inbox_capacity=None, max_concurrent_model_calls: int = 1,
+        pos_wink: str = "off",
     ):
         self._environment = environment
         self._host_policy = host_policy
@@ -61,6 +62,9 @@ class VerificationCaseApplication:
         if type(max_concurrent_model_calls) is not int or max_concurrent_model_calls < 1:
             raise ContractViolation("max_concurrent_model_calls must be a positive integer")
         self._max_concurrent_model_calls = max_concurrent_model_calls
+        if not isinstance(pos_wink, str) or pos_wink not in {"off", "shadow", "assist"}:
+            raise ContractViolation("ANTHILL_POS_WINK must be off, shadow, or assist")
+        self._pos_wink = pos_wink
         if type(wall_time_seconds) is not int or wall_time_seconds <= 0:
             raise ContractViolation("wall_time_seconds must be a positive integer")
         self._case_seconds = (
@@ -84,6 +88,9 @@ class VerificationCaseApplication:
             raise ContractViolation("ACTIVE_DIAGNOSIS_REQUIRES_PROVIDER")
         model = self._model_factory(trace, self._roles)
         limits, budget = execution_limits(model, self._case_seconds, self._inbox_capacity, self._quotas)
+        if self._pos_wink != "off":
+            # The case retains its original mode on recovery.
+            limits["pos_wink"] = self._pos_wink
         deadline = limits["deadline"]
         async with timeout(max(0, deadline - time())):
             network = (await self._environment.connect()).with_raw_outputs(raw_outputs)

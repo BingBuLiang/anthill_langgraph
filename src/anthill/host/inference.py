@@ -21,6 +21,8 @@ class Attempt:
     launched: Future | None = None
     backoff: float = 0
     paper_validate: object | None = None
+    pos_wink_shown: bool = False
+    pos_wink_suppression: str | None = None
 
     @contextmanager
     def activate(self):

@@ -306,11 +306,14 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
     return True
 
 
-def record_reply(tx, case_id, actor, turn, message):
+def record_reply(tx, case_id, actor, turn, message, *,
+                 pos_wink_delivered=False, pos_wink_suppression=None):
     """The reply lives only in model_turns; this marker fixes its position in the journal."""
     tx.save_reply(case_id, turn, message)
     tx.record(case_id, kind="response", actor=actor, turn=turn,
-              outcome="ACTIONS" if message.get("tool_calls") else "NO_ACTION")
+              outcome="ACTIONS" if message.get("tool_calls") else "NO_ACTION",
+              **({"pos_wink_delivered": True} if pos_wink_delivered else {}),
+              **({"pos_wink_suppression": pos_wink_suppression} if pos_wink_suppression else {}))
 
 
 def source_revision(tx, case_id):

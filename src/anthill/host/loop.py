@@ -59,6 +59,7 @@ from anthill.host.history import (
 )
 from anthill.host.inference import Attempt
 from anthill.host.instances import Agent
+from anthill.host.pos_wink import evaluate as evaluate_pos_wink
 from anthill.host.tools import (
     ACTIONS,
     action_tools,
@@ -553,6 +554,7 @@ class PreparedTurn:
     resolve: Callable
     rebuilt: bool = False
     paper_delivery: object | None = None
+    wink_current: Callable | None = None
 
 
 def _prepare_turn(
@@ -693,6 +695,20 @@ def _prepare_turn(
         if notice and not handoff:
             context["stall_feedback"] = notice
 
+        advisory = metadata = wink_current = None
+        wink_mode = limits.get("pos_wink", "off")
+        if wink_mode != "off" and row["capability"] == VERIFIER:
+            try:
+                metadata, advisory = evaluate_pos_wink(
+                    tx, case_id, actor, row["task_id"], context, names, history, inputs, resolve,
+                    available=_available, progress=_batch_progress, hard_guard=bool(guarded),
+                )
+            except (ContractViolation, PermissionDenied):
+                metadata = {"suppressed": "UNVERIFIED_REQUEST_VERSION"}
+            metadata["mode"] = wink_mode
+            if advisory is not None and wink_mode == "shadow":
+                metadata["suppressed"] = "SHADOW_ONLY"
+
         def cost(candidate):
             return measure(definition, model_input(candidate, menu), menu, limits["token_bound"])
 
@@ -715,6 +731,34 @@ def _prepare_turn(
                     tx.record(case_id, kind="context_blocked", actor=actor, reason_code=str(error))
                 terminate(tx, case_id, actor, reason)
                 return
+        if advisory is not None and wink_mode == "assist":
+            # Preserve the baseline checkpoint and all of its required evidence. If the extra
+            # paragraph cannot fit the unchanged input, discard only the paragraph.
+            candidate = {**context, "pos_wink": advisory}
+            try:
+                fits = bool(measure) and not cost(candidate).blocked
+            except (BudgetExceeded, ModelCallFailed, ContractViolation, PermissionDenied):
+                fits = False
+            if fits:
+                context = candidate
+                metadata["attempted"] = True
+                [request_id] = context["inbound"]
+                pin = tx.message(case_id, request_id)["hypothesis"]
+
+                def wink_current():
+                    try:
+                        with store.transaction(write=False) as latest:
+                            return (
+                                not latest.pending(case_id, actor)
+                                and latest.active_request(case_id, actor) == request_id
+                                and resolve(latest, case_id, actor, pin) == pin
+                                and not any(caller == actor
+                                            for caller, _ in latest.relations(case_id).values())
+                            )
+                    except (ContractViolation, PermissionDenied, KeyError):
+                        return False
+            else:
+                metadata["suppressed"] = "INPUT_CAPACITY"
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
             menu=names,
@@ -722,13 +766,20 @@ def _prepare_turn(
             **({"read_guard": guarded, "blocked_rounds": blocked} if guarded else {}),
             **({"handoff": handoff} if handoff else {}),
             **({"report_opportunity": "advisory"} if "report_opportunity" in context else {}),
+            **({"pos_wink": metadata} if metadata is not None else {}),
             basis=context.get("projection", {}).get("source_revision"),
             **({"bindings": bindings} if bindings else {}),
         )
 
+    # Reserve priority for the existing paper guidance before considering Wink.
+    wink_pending = context.pop("pos_wink", None)
     prepared = PreparedTurn(actor, turn, definition, context, menu, limits, initial, handoff,
-                            cost, authorize, resolve)
+                            cost, authorize, resolve, wink_current=wink_current)
     attach_paper_advice(store, case_id, prepared, knowledge, measure)
+    if wink_pending is not None:
+        prepared.context["pos_wink"] = wink_pending
+        if prepared.paper_delivery is not None:
+            prepared.wink_current = lambda: False
     return prepared
 
 
@@ -739,7 +790,14 @@ async def _infer(prepared, attempt, invoke):
             attempt.paper_validate = prepared.paper_delivery.validate
         with attempt.activate():
             async with asyncio.timeout(prepared.limits["deadline"] - time()):
+                if ("pos_wink" in prepared.context and prepared.wink_current is not None
+                        and not prepared.wink_current()):
+                    prepared.context = {
+                        k: v for k, v in prepared.context.items() if k != "pos_wink"
+                    }
+                    attempt.pos_wink_suppression = "PRIORITY_OR_AUTHORITY_CHANGED"
                 visible = model_input(prepared.context, prepared.menu)
+                attempt.pos_wink_shown = "pos_wink" in prepared.context
                 reply = await invoke(prepared.definition, visible, prepared.menu,
                                      prepared.limits["token_bound"])
                 message, finish, attempt.tokens, confirmed, materials = reply
@@ -781,7 +839,7 @@ def _prepare_retry(store, case_id, prepared, first, project):
     rejected = first.error.stage == "PROVIDER_REJECTED"
     key = f"{turn}:capacity" if rejected else first.reservation
     second = Attempt(turn, first.number + 1, key)
-    context = prepared.context
+    context = {k: v for k, v in prepared.context.items() if k != "pos_wink"}
     with store.transaction() as tx, second.activate():
         restore_ledger_devices(tx, case_id, tx.instances(case_id)[actor]["task_id"])
         if rejected:
@@ -836,7 +894,8 @@ def _provider_retry(store, case_id, prepared, failed):
 def _refresh_input(store, case_id, prepared, attempt, project):
     """Revalidate the original batch and selection under the existing reservation."""
     strip_paper_advice(prepared)
-    context, actor = prepared.context, prepared.actor
+    context = {k: v for k, v in prepared.context.items() if k != "pos_wink"}
+    actor = prepared.actor
     attempt.backoff = 0
     try:
         with store.transaction() as tx, attempt.activate():
@@ -981,7 +1040,11 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
             else:
                 terminate(tx, case_id, actor, error)
         else:
-            record_reply(tx, case_id, actor, turn, message)
+            record_reply(
+                tx, case_id, actor, turn, message,
+                pos_wink_delivered=outcome.pos_wink_shown and outcome.authorized is not False,
+                pos_wink_suppression=outcome.pos_wink_suppression,
+            )
 
     if retry_truncated:
         # As on the action path, commit delivery and its backlog before recovery.
