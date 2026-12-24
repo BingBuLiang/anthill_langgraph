@@ -137,12 +137,30 @@ def _visible_tool_message(message):
     return {**message, "content": to_json(visible).decode()}
 
 
+def _visible_history_action(action):
+    """Expose a feedback-contract tool's public ToolFeedback without host wrappers."""
+    if not action.get("_feedback"):
+        return action
+    result = action.get("result")
+    value = {
+        "name": action["name"], "arguments": action.get("arguments"),
+        **(result if isinstance(result, dict) else {}),
+    }
+    value.pop("resident_body", None)
+    return value
+
+
 def _model_projection(original, capability):
     projection = original.copy()
     projection.pop("_cognition_ids", None)
     if original.get("native_history"):
         projection["native_history"] = [
             _visible_tool_message(message) for message in original["native_history"]
+        ]
+    if original.get("history_index"):
+        projection["history_index"] = [
+            {**record, "actions": [_visible_history_action(a) for a in record["actions"]]}
+            for record in original["history_index"]
         ]
     if any(
         action["name"] == "read_cli"
@@ -465,8 +483,6 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     revision = RequestRevision(source_revision(tx, case_id), request, reductions)
     revision.decisions = decisions
     revision["origins"] = output.pop("_origins")
-    if "_visible_skills" in output:
-        revision["visible_skills"] = output.pop("_visible_skills")
     execution = (tx.execution(case_id)[0], case.task.revision, current_epochs(tx, case_id).model_dump())
     revision["execution"] = sha256(dumps(execution).encode()).hexdigest()
     output["source_revision"] = revision

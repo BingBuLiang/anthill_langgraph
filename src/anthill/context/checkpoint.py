@@ -342,9 +342,17 @@ def _record(turn, sequence, batch, *, source=None):
         if name not in _FOLDABLE or result.get("tool_call_id") != call["id"]:
             return None
         event = loads(result["content"])
-        if event.get("name") != name or not event.get("outcome"):
+        if isinstance(event, dict) and event.get("name") == name and event.get("outcome"):
+            value = event.get("result")
+        elif isinstance(event, dict) and "status" in event:
+            # Feedback-contract tools deliver ToolFeedback directly on the wire.
+            value = event
+            event = {
+                "name": name, "outcome": "FAILED" if value.get("status") == "FAILED"
+                else "EXECUTED", "result": value, "_feedback": True,
+            }
+        else:
             return None
-        value = event.get("result")
         if isinstance(value, dict):
             if name == "load_skill" and "content" in value:
                 bodies.append({"action": [sequence, len(actions)], "content": value.pop("content")})
