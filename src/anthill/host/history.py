@@ -89,6 +89,8 @@ def projected_results(projection, searches):
         for action in record["actions"]:
             hits.extend(search_hits(action))
             value = action.get("result")
+            if value is None and "outcome" not in action:
+                value = action
             if not isinstance(value, dict):
                 continue
             if value.get("text_in_observation"):
