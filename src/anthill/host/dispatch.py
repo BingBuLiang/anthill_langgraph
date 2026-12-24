@@ -45,6 +45,7 @@ from anthill.host.history import COGNITION_WRITE_TOOLS, GENERAL, SCOPING, VERIFI
 from anthill.host.instances import ROOT_TASK, create_agent
 from anthill.host.policy import authorized_stdout
 from anthill.host.tools import ACTIONS, enabled_actions, tool_arguments, validate_action
+from anthill.tools.registry import is_feedback_entry
 from anthill.host.validation import protocol_issue, rejection_result, validation_detail
 from anthill.network.errors import CliCommandDenied
 from anthill.network.tools import PERMISSION_GUIDANCE as NETWORK_GUIDANCE
@@ -74,6 +75,21 @@ _TOOL_FAILURE = {
     "guidance": "The tool failed internally. No input correction is known. Check existing results "
                 "or try another source. This failure provides no evidence about network state.",
 }
+
+
+def _feedback_failure(feedback):
+    """Express a Host rejection through the public ToolFeedback structure."""
+    message = feedback.get("message") or feedback.get("guidance") or (
+        "本次调用未执行。请根据当前上下文选择可用工具并修正输入。"
+    )
+    errors = []
+    for item in feedback.get("detail", ()) or ():
+        if isinstance(item, dict):
+            entry = {"message": item.get("message") or message}
+            if path := (item.get("field_path") or item.get("path")):
+                entry["path"] = str(path)
+            errors.append(entry)
+    return {"status": "FAILED", "message": message, **({"errors": errors} if errors else {})}
 
 
 def start(tx, case_id, root, roles, authorize, limits, quotas, *, budget=None):
@@ -344,6 +360,7 @@ def dispatch(
     call = reply["tool_calls"][ordinal]
     name = call["function"]["name"]
     tools = tools or {}
+    is_feedback = name in tools and is_feedback_entry(tools[name])
     feedback: dict[str, object]
     args = {}
     argument_issue = None
@@ -408,9 +425,12 @@ def dispatch(
                     tx.record(case_id, kind="external_started", actor=actor, turn=turn,
                               ordinal=ordinal, name=name)
                     return value
-                feedback = {"outcome": "EXECUTED", **(
-                    value if name == "save_diagnosis" else {"result": value}
-                )}
+                if is_feedback:
+                    feedback = {"outcome": "EXECUTED", "result": value}
+                else:
+                    feedback = {"outcome": "EXECUTED", **(
+                        value if name == "save_diagnosis" else {"result": value}
+                    )}
     except DatabaseError:
         logging.exception("Storage failure executing %s in turn %s", name, turn)
         terminate(tx, case_id, owner, "STORAGE_ERROR")
@@ -532,6 +552,12 @@ def dispatch(
     # Domain guidance may replace details. Preserve it and the structural error together.
     if argument_issue:
         feedback["detail"] = [*feedback.get("detail", ()), argument_issue]
+    if is_feedback:
+        if feedback.get("outcome") == "EXECUTED":
+            feedback = {"outcome": "EXECUTED", "result": feedback["result"]}
+        else:
+            feedback = {"outcome": "REJECTED", "result": _feedback_failure(feedback)}
+        feedback["_feedback"] = True
     event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal, name=name, **feedback)
     # Keep the existing protective receipt only after the current admission failed.
     if (previous_denial and event.get("reason_code") in {
