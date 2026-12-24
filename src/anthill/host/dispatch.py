@@ -45,7 +45,8 @@ from anthill.host.history import COGNITION_WRITE_TOOLS, GENERAL, SCOPING, VERIFI
 from anthill.host.instances import ROOT_TASK, create_agent
 from anthill.host.policy import authorized_stdout
 from anthill.host.tools import ACTIONS, enabled_actions, tool_arguments, validate_action
-from anthill.tools.registry import is_feedback_entry
+from anthill.tools import FeedbackError, ToolFeedback
+from anthill.tools.registry import feedback_metadata, is_feedback_entry
 from anthill.host.validation import protocol_issue, rejection_result, validation_detail
 from anthill.network.errors import CliCommandDenied
 from anthill.network.tools import PERMISSION_GUIDANCE as NETWORK_GUIDANCE
@@ -77,19 +78,77 @@ _TOOL_FAILURE = {
 }
 
 
-def _feedback_failure(feedback):
-    """Express a Host rejection through the public ToolFeedback structure."""
-    message = feedback.get("message") or feedback.get("guidance") or (
-        "本次调用未执行。请根据当前上下文选择可用工具并修正输入。"
-    )
-    errors = []
-    for item in feedback.get("detail", ()) or ():
-        if isinstance(item, dict):
-            entry = {"message": item.get("message") or message}
-            if path := (item.get("field_path") or item.get("path")):
-                entry["path"] = str(path)
-            errors.append(entry)
-    return {"status": "FAILED", "message": message, **({"errors": errors} if errors else {})}
+def _public_failure(message, *, path=None, errors=None):
+    if errors is None and path is not None:
+        errors = [FeedbackError(path=path, message=message)]
+    return ToolFeedback(status="FAILED", message=message, errors=errors).wire()
+
+
+def _feedback_rejection(error, name, args, schema=None):
+    """Build Host admission feedback for a feedback-contract tool from the error fact."""
+    if isinstance(error, ModelCallFailed):
+        details = [item for item in error.detail if isinstance(item, dict)]
+        errors = [
+            FeedbackError(
+                path=str(item["field_path"]) if item.get("field_path") else None,
+                message=str(item.get("message") or "Correct this tool input before retrying."),
+            )
+            for item in details
+        ]
+        message = (
+            errors[0].message if len(errors) == 1
+            else "The tool call arguments were rejected. Correct each item in errors."
+        )
+        reason = error.code or "INVALID_ACTION"
+        return "REJECTED", reason, ToolFeedback(
+            status="FAILED", message=message, errors=errors or None,
+        ).wire()
+    if isinstance(error, ValidationError):
+        errors = []
+        for issue in error.errors(include_url=False):
+            path = ".".join(str(part) for part in issue["loc"]) or "$"
+            errors.append(FeedbackError(
+                path=path,
+                message=f"Invalid value for '{path}'. Use the type and constraints declared by the tool schema.",
+            ))
+        message = "The tool call arguments do not match the tool schema. Correct the fields listed in errors."
+        return "REJECTED", "INVALID_ACTION", ToolFeedback(
+            status="FAILED", message=message, errors=errors,
+        ).wire()
+    if isinstance(error, PermissionDenied):
+        code = str(error)
+        message = (
+            _PUBLIC_PERMISSION_GUIDANCE.get(code)
+            or _REJECTION_GUIDANCE.get(code)
+            or "This action is unavailable in the current scope. Choose an available tool and authorized inputs."
+        )
+        return "REJECTED", code, _public_failure(message)
+    if isinstance(error, BudgetExceeded):
+        return "REJECTED", "BUDGET_EXHAUSTED", _public_failure(
+            "Insufficient budget. Do not repeat this operation or re-record evidence."
+        )
+    if isinstance(error, CliCommandDenied):
+        return "REJECTED", "COMMAND_DENIED", _public_failure(
+            "The requested command is denied by the current read policy. Choose an authorized command for this device."
+        )
+    if isinstance(error, ContractViolation):
+        code = getattr(error, "code", str(error).partition(":")[0])
+        message = (
+            _REJECTION_GUIDANCE.get(code)
+            or "Host admission rejected this action. Check the current case state, available tools, and input references before retrying."
+        )
+        return "REJECTED", code if fullmatch("[A-Z][A-Z0-9_]{1,95}", code or "") else "CONTRACT_DENIED", _public_failure(message)
+    if isinstance(error, ValueError):
+        code = str(error)
+        message = _REJECTION_GUIDANCE.get(code)
+        if code == "POLICY_DENIED":
+            message = message or _REJECTION_GUIDANCE["POLICY_DENIED"]
+        if message is None:
+            message = "The tool call was rejected. Review required fields and the available tools before retrying."
+        reason = code if fullmatch("[A-Z][A-Z0-9_]{1,95}", code) else "INVALID_ACTION"
+        return "REJECTED", reason, _public_failure(message)
+    message = _TOOL_FAILURE["guidance"]
+    return "FAILED", "TOOL_ERROR", _public_failure(message)
 
 
 def start(tx, case_id, root, roles, authorize, limits, quotas, *, budget=None):
@@ -361,7 +420,13 @@ def dispatch(
     name = call["function"]["name"]
     tools = tools or {}
     is_feedback = name in tools and is_feedback_entry(tools[name])
+    resident_fields = (
+        tuple(feedback_metadata(tools[name]).get("resident_fields", ()))
+        if is_feedback else ()
+    )
     feedback: dict[str, object]
+    outcome = reason_code = None
+    tool_feedback = None
     args = {}
     argument_issue = None
     try:
@@ -426,7 +491,7 @@ def dispatch(
                               ordinal=ordinal, name=name)
                     return value
                 if is_feedback:
-                    feedback = {"outcome": "EXECUTED", "result": value}
+                    outcome, tool_feedback = "EXECUTED", value
                 else:
                     feedback = {"outcome": "EXECUTED", **(
                         value if name == "save_diagnosis" else {"result": value}
@@ -436,101 +501,152 @@ def dispatch(
         terminate(tx, case_id, owner, "STORAGE_ERROR")
         return None
     except ValidationError as error:
-        schema = tools[name][0]["function"]["parameters"] if name in tools else None
-        argument_issue = protocol_issue(args, schema)
-        feedback = {
-            "outcome": "REJECTED", "reason_code": "INVALID_ACTION",
-            "detail": validation_detail(
-                error, schema, redact_unknown=True,
-                report_targets=args["reports"] if name == "save_diagnosis"
-                and args.get("kind") == "PARTIAL" and isinstance(args.get("reports"), dict) else (),
-            ),
-        }
-        if name == "save_diagnosis":
-            diagnosis_validation(args, feedback)
-        elif name == "read_observation":
-            explain_empty_range(tx, case_id, args, feedback["detail"])
+        if is_feedback:
+            schema = tools[name][0]["function"]["parameters"] if name in tools else None
+            outcome, reason_code, tool_feedback = _feedback_rejection(
+                error, name, args, schema,
+            )
+        else:
+            schema = tools[name][0]["function"]["parameters"] if name in tools else None
+            argument_issue = protocol_issue(args, schema)
+            feedback = {
+                "outcome": "REJECTED", "reason_code": "INVALID_ACTION",
+                "detail": validation_detail(
+                    error, schema, redact_unknown=True,
+                    report_targets=args["reports"] if name == "save_diagnosis"
+                    and args.get("kind") == "PARTIAL" and isinstance(args.get("reports"), dict) else (),
+                ),
+            }
+            if name == "save_diagnosis":
+                diagnosis_validation(args, feedback)
+            elif name == "read_observation":
+                explain_empty_range(tx, case_id, args, feedback["detail"])
     except ModelCallFailed as error:
-        feedback = {"outcome": "REJECTED", "reason_code": "INVALID_ACTION"}
-        if error.code in {"json_invalid", "duplicate_json_key"}:
-            feedback.update(reason_code=error.code, detail=error.detail)
-        elif error.detail:
-            feedback["detail"] = error.detail
-            if name in ACTIONS and error.code == "INVALID_ACTION":
-                argument_issue = protocol_issue(args, ACTIONS[name].model_json_schema())
-            # Keep existing repair guidance when a malformed pin fails before domain admission.
-            if name == "finish_diagnosis":
-                finish_validation(feedback, error)
+        if is_feedback:
+            outcome, reason_code, tool_feedback = _feedback_rejection(
+                error, name, args, tools[name][0]["function"]["parameters"] if name in tools else None,
+            )
+        else:
+            feedback = {"outcome": "REJECTED", "reason_code": "INVALID_ACTION"}
+            if error.code in {"json_invalid", "duplicate_json_key"}:
+                feedback.update(reason_code=error.code, detail=error.detail)
+            elif error.detail:
+                feedback["detail"] = error.detail
+                if name in ACTIONS and error.code == "INVALID_ACTION":
+                    argument_issue = protocol_issue(args, ACTIONS[name].model_json_schema())
+                # Keep existing repair guidance when a malformed pin fails before domain admission.
+                if name == "finish_diagnosis":
+                    finish_validation(feedback, error)
     except CliCommandDenied as error:
-        feedback = cli_rejection(error, args)
+        if is_feedback:
+            outcome, reason_code, tool_feedback = _feedback_rejection(
+                error, name, args, None,
+            )
+        else:
+            feedback = cli_rejection(error, args)
     except PermissionDenied as error:
-        code = str(error)
-        guidance = _PUBLIC_PERMISSION_GUIDANCE.get(code)
-        feedback = {"outcome": "REJECTED", "reason_code": code if guidance else "POLICY_DENIED"}
-        if isinstance(error, SearchSourcesDenied):
-            feedback.update(detail=error.detail, guidance=error.guidance)
-        elif name == "read_cli" and code.startswith((
-            "device read denied:", "device not readable:",
-        )):
-            feedback["detail"] = [{
-                "field_path": "device", "device": args["device"],
-                "message": "This device is outside the task's read scope. Use readable_devices.",
-            }]
-        elif name == "read_cli" and code.startswith(("configuration ", "config section ")):
-            feedback["detail"] = [{
-                "field_path": "command", "device": args["device"],
-                "message": "The requested configuration includes restricted sections. "
-                           "Choose an authorized narrower command for this device.",
-            }]
-        elif guidance:
-            feedback["guidance"] = guidance
-            field = {"inspect_evidence": "ref", "record_evidence": "observation_id",
-                     "read_observation": "observation", "list_commands": "device"}.get(name)
-            if field and field in args:
-                feedback["detail"] = [{"field_path": field, "reference": args[field],
-                                       "message": guidance}]
-    except BudgetExceeded:
-        feedback = {
-            "outcome": "REJECTED", "reason_code": "BUDGET_EXHAUSTED",
-            "guidance": "Insufficient budget. Do not repeat this operation or re-record evidence.",
-        }
+        if is_feedback:
+            outcome, reason_code, tool_feedback = _feedback_rejection(
+                error, name, args, None,
+            )
+        else:
+            code = str(error)
+            guidance = _PUBLIC_PERMISSION_GUIDANCE.get(code)
+            feedback = {"outcome": "REJECTED", "reason_code": code if guidance else "POLICY_DENIED"}
+            if isinstance(error, SearchSourcesDenied):
+                feedback.update(detail=error.detail, guidance=error.guidance)
+            elif name == "read_cli" and code.startswith((
+                "device read denied:", "device not readable:",
+            )):
+                feedback["detail"] = [{
+                    "field_path": "device", "device": args["device"],
+                    "message": "This device is outside the task's read scope. Use readable_devices.",
+                }]
+            elif name == "read_cli" and code.startswith(("configuration ", "config section ")):
+                feedback["detail"] = [{
+                    "field_path": "command", "device": args["device"],
+                    "message": "The requested configuration includes restricted sections. "
+                               "Choose an authorized narrower command for this device.",
+                }]
+            elif guidance:
+                feedback["guidance"] = guidance
+                field = {"inspect_evidence": "ref", "record_evidence": "observation_id",
+                         "read_observation": "observation", "list_commands": "device"}.get(name)
+                if field and field in args:
+                    feedback["detail"] = [{"field_path": field, "reference": args[field],
+                                           "message": guidance}]
+    except BudgetExceeded as error:
+        if is_feedback:
+            outcome, reason_code, tool_feedback = _feedback_rejection(
+                error, name, args, None,
+            )
+        else:
+            feedback = {
+                "outcome": "REJECTED", "reason_code": "BUDGET_EXHAUSTED",
+                "guidance": "Insufficient budget. Do not repeat this operation or re-record evidence.",
+            }
     except ContractViolation as error:
-        code = getattr(error, "code", str(error).partition(":")[0])
-        feedback = {"outcome": "REJECTED", "reason_code": (
-            code if isinstance(code, str) and fullmatch("[A-Z][A-Z0-9_]{1,95}", code)
-            else "CONTRACT_DENIED"
-        )}
-        if isinstance(error, EvidenceRangeError):
-            feedback["detail"] = [error.detail]
-        elif isinstance(error, (HandoffReferencesDenied, LedgerRejected)):
-            feedback["detail"] = error.detail
-        elif isinstance(error, ReferenceIssue):
-            detail = {"stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
-                      "message": error.guidance[:480] or "Select an authorized, delivered reference."}
-            if name in {"request", "inform", "handoff", "report", "read_cli"} and error.ref:
-                detail["reference"] = error.ref[:160]
-            if name == "read_cli" and "current_ref" in error.details:
-                detail["current_ref"] = error.details["current_ref"]
-            if name in COGNITION_WRITE_TOOLS:
-                detail = cognition_reference(error)
-            elif name in {"save_diagnosis", "finish_diagnosis"}:
-                detail = result_reference(tx, case_id, actor, name, args, error)
-            feedback["detail"] = [detail]
-    except (DomainError, RuntimeError, TimeoutError):
+        if is_feedback:
+            outcome, reason_code, tool_feedback = _feedback_rejection(
+                error, name, args, None,
+            )
+        else:
+            code = getattr(error, "code", str(error).partition(":")[0])
+            feedback = {"outcome": "REJECTED", "reason_code": (
+                code if isinstance(code, str) and fullmatch("[A-Z][A-Z0-9_]{1,95}", code)
+                else "CONTRACT_DENIED"
+            )}
+            if isinstance(error, EvidenceRangeError):
+                feedback["detail"] = [error.detail]
+            elif isinstance(error, (HandoffReferencesDenied, LedgerRejected)):
+                feedback["detail"] = error.detail
+            elif isinstance(error, ReferenceIssue):
+                detail = {"stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
+                          "message": error.guidance[:480] or "Select an authorized, delivered reference."}
+                if name in {"request", "inform", "handoff", "report", "read_cli"} and error.ref:
+                    detail["reference"] = error.ref[:160]
+                if name == "read_cli" and "current_ref" in error.details:
+                    detail["current_ref"] = error.details["current_ref"]
+                if name in COGNITION_WRITE_TOOLS:
+                    detail = cognition_reference(error)
+                elif name in {"save_diagnosis", "finish_diagnosis"}:
+                    detail = result_reference(tx, case_id, actor, name, args, error)
+                feedback["detail"] = [detail]
+    except (DomainError, RuntimeError, TimeoutError) as error:
         if name in ACTIONS:
             raise
         logging.exception("Tool %s failed in turn %s", name, turn)
-        feedback = _TOOL_FAILURE
-    except ValueError as error:
-        code = str(error)
-        if code not in {
-            "INVALID_ACTION", "INVALID_TARGET", "REQUEST_CLOSED", "POLICY_DENIED",
-            "REFERENCE_DENIED", "REQUEST_NOT_DELIVERED", "SELF_TARGET", "TARGET_UNAVAILABLE",
-        }:
-            logging.exception("Unexpected failure in %s, turn %s", name, turn)
-            feedback = _TOOL_FAILURE
+        if is_feedback:
+            outcome, reason_code, tool_feedback = _feedback_rejection(
+                error, name, args, None,
+            )
         else:
-            feedback = {"outcome": "REJECTED", "reason_code": code}
+            feedback = _TOOL_FAILURE
+    except ValueError as error:
+        if is_feedback:
+            outcome, reason_code, tool_feedback = _feedback_rejection(
+                error, name, args, None,
+            )
+        else:
+            code = str(error)
+            if code not in {
+                "INVALID_ACTION", "INVALID_TARGET", "REQUEST_CLOSED", "POLICY_DENIED",
+                "REFERENCE_DENIED", "REQUEST_NOT_DELIVERED", "SELF_TARGET", "TARGET_UNAVAILABLE",
+            }:
+                logging.exception("Unexpected failure in %s, turn %s", name, turn)
+                feedback = _TOOL_FAILURE
+            else:
+                feedback = {"outcome": "REJECTED", "reason_code": code}
+    if is_feedback:
+        event = {
+            "kind": "action", "actor": actor, "turn": turn, "ordinal": ordinal,
+            "name": name, "outcome": outcome, "feedback": tool_feedback,
+        }
+        if reason_code:
+            event["reason_code"] = reason_code
+        if resident_fields:
+            event["resident_fields"] = list(resident_fields)
+        return _record_action(tx, case_id, event, admit_read)
     if name in MESSAGE_TOOLS and feedback["outcome"] == "REJECTED":
         communication_rejection(feedback, actor, tx, case_id, name, args)
     if (feedback["outcome"] == "REJECTED" and not feedback.get("detail")
@@ -552,12 +668,6 @@ def dispatch(
     # Domain guidance may replace details. Preserve it and the structural error together.
     if argument_issue:
         feedback["detail"] = [*feedback.get("detail", ()), argument_issue]
-    if is_feedback:
-        if feedback.get("outcome") == "EXECUTED":
-            feedback = {"outcome": "EXECUTED", "result": feedback["result"]}
-        else:
-            feedback = {"outcome": "REJECTED", "result": _feedback_failure(feedback)}
-        feedback["_feedback"] = True
     event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal, name=name, **feedback)
     # Keep the existing protective receipt only after the current admission failed.
     if (previous_denial and event.get("reason_code") in {
@@ -620,9 +730,15 @@ def complete_external(tx, case_id, turn, ordinal, commit, value, error, *, admit
 def _record_action(tx, case_id, event, admit_read):
     """Commit a local failure and its system receipts with the failed action."""
     if admit_read and not admit_read(tx, event):
+        feedback_contract = "feedback" in event
         event = {k: event[k] for k in ("kind", "actor", "turn", "ordinal", "name")}
-        event.update(outcome="REJECTED", reason_code=REPEATED_READ,
-                     guidance="No further corrections remain for restoring prior material.")
+        event.update(outcome="REJECTED", reason_code=REPEATED_READ)
+        if feedback_contract:
+            event["feedback"] = _public_failure(
+                "No further corrections remain for restoring prior material."
+            )
+        else:
+            event["guidance"] = "No further corrections remain for restoring prior material."
     tx.record(case_id, **event)
     actor = event["actor"]
     if (event["outcome"] == "FAILED" and event.get("reason_code") in {"TOOL_ERROR", "TIMEOUT"}

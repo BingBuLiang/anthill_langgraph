@@ -63,6 +63,7 @@ class LoadSkillTool:
         "不产生 Observation 或 Evidence，不占用网络读取与证据访问预算。"
     )
     input_model = LoadSkillInput
+    resident_fields = ("content",)
 
     def execute(self, arguments: dict, context: ToolContext) -> LoadSkillFeedback:
         try:

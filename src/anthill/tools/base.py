@@ -19,5 +19,6 @@ class Tool(Protocol):
     name: str
     description: str
     input_model: type[BaseModel]
+    resident_fields: tuple[str, ...]
 
     def execute(self, arguments: dict, context: ToolContext) -> ToolFeedback: ...
