@@ -15,6 +15,7 @@ from anthill.context.checkpoint import prepare
 from anthill.host.legacy_contract import (
     has_guarded_read,
     material_action,
+    material_meaningful,
     material_progress,
     paged_material,
     read_guard_item,
@@ -213,11 +214,10 @@ def _available(tx, case_id, action, prior):
     """Only bytes absent from this input can create a new consumption obligation."""
     if not material_action(action):
         return Ranges()
-    result = action["result"]
     if uses_paged_material(action):
         return paged_material(tx, case_id, action, prior)
     event = read_event(case_id, action, prior.visible,
-                       meaningful=result.get("raw_delivery") != "ALREADY_VISIBLE")
+                       meaningful=material_meaningful(action))
     return event.load if event else Ranges()
 
 
