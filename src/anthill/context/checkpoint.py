@@ -643,6 +643,8 @@ def _valid_bodies(after):
     for item in after.get("history_index", ()):
         for ordinal, action in enumerate(item["actions"]):
             result = action.get("result")
+            if result is None and "outcome" not in action:
+                result = action
             row = historical_item(result) or result
             if not isinstance(row, dict) or not row.get("resident_body"):
                 continue
