@@ -139,13 +139,7 @@ def _visible_tool_message(message):
 
 def _visible_history_action(action):
     """Expose a feedback-contract tool's public ToolFeedback without host wrappers."""
-    if action.get("_feedback"):
-        result = action.get("result")
-        value = {
-            "name": action["name"], "arguments": action.get("arguments"),
-            **(result if isinstance(result, dict) else {}),
-        }
-    elif "outcome" not in action and "status" in action:
+    if "outcome" not in action and "status" in action:
         value = dict(action)
     else:
         return action
@@ -489,8 +483,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     execution = (tx.execution(case_id)[0], case.task.revision, current_epochs(tx, case_id).model_dump())
     revision["execution"] = sha256(dumps(execution).encode()).hexdigest()
     output["source_revision"] = revision
-    if "load_skill" in roles.get(role).tool_tags:
-        output["skill_catalog"] = skills.catalog()
+    output["skill_catalog"] = skills.catalog()
     chosen = output.pop("_selected")
     boundary = state
     units = output.pop("_units")
