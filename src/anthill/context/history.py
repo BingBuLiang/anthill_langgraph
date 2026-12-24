@@ -34,6 +34,7 @@ from anthill.host.policy import authorized_stdout, cli_allowed
 from anthill.topology.pool import Edge, Node, TopologyPool, content as topology_content
 from anthill.topology.query import source_lookup
 from anthill.topology.versions import topology_id, topology_rows, topology_version
+from anthill.tools.feedback import action_feedback, action_result
 
 _RAW_ACTIONS = OBSERVATION_READ_ACTIONS | {"read_cli", "inspect_evidence"}
 
@@ -498,14 +499,12 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 if event["name"] == "recall_context" and isinstance(args, dict):
                     if isinstance(args.get("ref"), str) and args["ref"] in refs:
                         args["ref"] = refs[args["ref"]]
-                if event.get("_feedback"):
+                if (feedback := action_feedback(event)) is not None:
                     if not can_replay(tx, case_id, actor, event, structure, lookup):
                         row = {"name": event["name"], "arguments": args,
                                "status": "HISTORICAL_SOURCE_UNAVAILABLE"}
                     else:
-                        result = _public_action(event).get("result")
-                        row = {"name": event["name"], "arguments": args,
-                               **(result if isinstance(result, dict) else {})}
+                        row = {"name": event["name"], "arguments": args, **feedback}
                     rows.append(row)
                     continue
                 row = {"name": event["name"], "arguments": args, "outcome": event["outcome"]}
@@ -553,6 +552,10 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
         # Only complete bodies emitted into this very request justify a shorter result.
         visible_reports = {}
         actions = {(e["turn"], e["ordinal"]): e for _, batch in history for e in batch}
+        resident_fields = {
+            (e["turn"], e["ordinal"]): tuple(e["resident_fields"])
+            for e in actions.values() if e.get("resident_fields")
+        }
         selected, units = set(), []
         closed, unavailable, omissions = [], [], []
         for _, batch in history:
@@ -768,6 +771,11 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                     value = {"status": "HISTORICAL_OUTCOME_UNAVAILABLE"}
                 else:
                     key = entry["turn"], ordinal
+                    if (feedback := action_feedback(event)) is not None:
+                        messages.append((call["id"], dict(feedback)))
+                        if key in latest:
+                            replayed[key] = call["id"]
+                        continue
                     if issue := protocol_rejection(event):
                         omissions.append({"turn": entry["turn"], "ordinal": ordinal,
                                           "reason": issue["error_type"]})
@@ -855,14 +863,10 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                     if value.get("status") == "HISTORICAL_SOURCE_UNAVAILABLE" and entry["turn"] in state["folded"]:
                         # Preserve the committed envelope without restoring an unauthorized payload.
                         value.update(name=event["name"], outcome=event["outcome"])
-                if event.get("_feedback"):
-                    payload = value.get("result")
-                    messages.append((call["id"], dict(payload) if isinstance(payload, dict) else {}))
-                else:
-                    messages.append((call["id"], {
-                        k: val for k, val in value.items()
-                        if k not in {"actor", "kind", "ordinal", "turn"}
-                    }))
+                messages.append((call["id"], {
+                    k: val for k, val in value.items()
+                    if k not in {"actor", "kind", "ordinal", "turn"}
+                }))
             units.append((entry["turn"], entry["sequence"], first, len(messages)))
         if expected is not None and next(expected, None) is not None:
             raise PermissionDenied("DECISION_HISTORY_CHANGED")
@@ -900,14 +904,13 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
         index = []
         for event in feedback:
             call_id = replayed.get((event["turn"], event["ordinal"]))
-            if event.get("_feedback"):
+            if (payload := action_feedback(event)) is not None:
                 row = {
                     "turn": event["turn"], "ordinal": event["ordinal"],
                     "name": event["name"],
                 }
                 if call_id is None:
-                    result = event.get("result")
-                    row.update(result if isinstance(result, dict) else {})
+                    row.update(payload)
                 else:
                     row["native_tool_call_id"] = call_id
                 index.append(row)
@@ -934,7 +937,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 receipt["reason_code"] = event.get("reason_code", "REJECTED")
             index.append(receipt)
         for event in feedback:
-            result = event.get("result")
+            result = action_result(event)
             if isinstance(result, dict) and "material_ref" in result:
                 if not result["material_ref"].startswith(("window:", "E")):
                     refs.add(result["material_ref"])
@@ -954,12 +957,16 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
         output["_units"] = units
         output["_coverage"] = coverage
         output["_locators"] = locators
+        if resident_fields:
+            output["_resident_fields"] = resident_fields
         return output, refs, received_messages
 
     return project_history, recalled_message, interaction
 
 
 def _feedback_current(event, material, tx, case_id, structure, actor, allow_text, *, stale_query=None):
+    if action_feedback(event) is not None:
+        return True
     result = event.get("result")
     if not isinstance(result, dict):
         return not (event["name"] == "query_topology" and event.get("outcome") == "EXECUTED")
@@ -1014,6 +1021,8 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
 
 def _public_action(event):
     """Reconstruct authorized public facts without current display hints."""
+    if action_feedback(event) is not None:
+        return dict(event)
     if event.get("reason_code") == "RCA_CONTESTED_MECHANISM":
         # Native tool history and recall can include both copies of the conflict.
         actor = event["actor"]
@@ -1096,6 +1105,8 @@ def _cli_output(value, source):
 
 
 def _project_feedback(event):
+    if action_feedback(event) is not None:
+        return dict(event)
     if event.get("reused") and event["name"] == "request":
         return {**event, "status": "UNCHANGED"}
     public = _public_action(event)
