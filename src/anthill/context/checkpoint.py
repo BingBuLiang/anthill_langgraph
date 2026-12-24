@@ -331,7 +331,15 @@ def _compact(record, index=()):
     return {**record, "actions": actions}
 
 
-def _record(turn, sequence, batch, *, source=None):
+def _turn_resident_fields(resident_fields, turn):
+    return {
+        ordinal: tuple(fields)
+        for (event_turn, ordinal), fields in resident_fields.items()
+        if event_turn == turn
+    }
+
+
+def _record(turn, sequence, batch, *, source=None, resident_fields=None):
     """Return an indivisible public action record and independently resident bodies."""
     reply, *results = batch
     calls = reply.get("tool_calls", ())
@@ -340,7 +348,7 @@ def _record(turn, sequence, batch, *, source=None):
     if not calls or len(calls) != len(results):
         return None
     actions, bodies = [], []
-    for call, result in zip(calls, results, strict=True):
+    for ordinal, (call, result) in enumerate(zip(calls, results, strict=True)):
         name = call["function"]["name"]
         if name not in _FOLDABLE or result.get("tool_call_id") != call["id"]:
             return None
@@ -355,8 +363,13 @@ def _record(turn, sequence, batch, *, source=None):
         else:
             return None
         if isinstance(value, dict):
-            if name == "load_skill" and "content" in value:
-                bodies.append({"action": [sequence, len(actions)], "content": value.pop("content")})
+            detached = {}
+            if resident_fields:
+                for field in resident_fields.get(ordinal, ()):
+                    if field in value:
+                        detached[field] = value.pop(field)
+            if detached:
+                bodies.append({"action": [sequence, len(actions)], **detached})
                 value["resident_body"] = True
             elif (item := historical_item(value)) is not None:
                 body = {k: item.pop(k) for k in ("text", "text_segments") if k in item}
@@ -452,6 +465,7 @@ def _finish_segments(output, coverage):
 def present(output, units, state):
     """Apply one deterministic view to both preparation and SDK revalidation."""
     coverage = output.pop("_coverage")
+    resident_fields = output.pop("_resident_fields", {})
     outstanding = _finish_segments(output, coverage)
     output["source_revision"]["units"] = [[t, seq] for t, seq, _, _ in units]
     messages = output["native_history"]
@@ -469,7 +483,11 @@ def present(output, units, state):
             originals[turn] = batch
         record = None
         if turn in folded and turn not in protected:
-            record = _record(turn, sequence, batch, source=originals.get(sources.get(turn)))
+            record = _record(
+                turn, sequence, batch,
+                source=originals.get(sources.get(turn)),
+                resident_fields=_turn_resident_fields(resident_fields, turn),
+            )
         if record and turn not in pending:
             item, resident = record
             index.append(_compact(item, index) if turn in state["compact"] else item)
@@ -486,6 +504,8 @@ def present(output, units, state):
         output["native_positions"] = positions
         output["native_history"] = kept + messages[start:]
     revision = output["source_revision"]
+    if isinstance(revision, RequestRevision):
+        revision.resident_fields = resident_fields
     revision["presentation"] = {
         **output.pop("_history_status", {}),
         "checkpoint_ref": state.get("checkpoint_ref"),
@@ -686,6 +706,10 @@ def _preserves(before, after, change, candidate):
     originals = {}
     protected = set(sources.values())
     resident = list(before.get("resident_material", ()))
+    resident_fields = (
+        getattr(after.get("source_revision"), "resident_fields", None)
+        or getattr(before.get("source_revision"), "resident_fields", {})
+    )
     for (turn, sequence, old), (_, _, new) in zip(_units(before), _units(after), strict=True):
         if turn in protected:
             if not isinstance(new, list) or old[0] != new[0]:
@@ -694,7 +718,11 @@ def _preserves(before, after, change, candidate):
         if old == new:
             continue
         if isinstance(new, dict) and isinstance(old, list):
-            record = _record(turn, sequence, old, source=originals.get(sources.get(turn)))
+            record = _record(
+                turn, sequence, old,
+                source=originals.get(sources.get(turn)),
+                resident_fields=_turn_resident_fields(resident_fields, turn),
+            )
             if turn not in change.get("folded", ()) or not record or new != record[0]:
                 return False
             resident.extend(record[1])
