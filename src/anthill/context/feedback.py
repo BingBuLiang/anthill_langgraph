@@ -227,7 +227,7 @@ def recovery_guidance(visible, menu):
 
 
 def _visible_read(action, resident, confirmed):
-    result = action.get("result") or {}
+    result = action_result(action) or {}
     if (action["outcome"] != "EXECUTED" or not isinstance(result, dict)
             or not result.get("text") or not result.get("_archive_digest")
             or not result.get("observation_id") or not result.get("stream")
@@ -327,7 +327,7 @@ def topology_discovery_feedback(journal, actor):
             at_last_invocation = observed
         if kind != "action" or event["outcome"] != "EXECUTED":
             continue
-        result = event.get("result")
+        result = action_result(event)
         if not isinstance(result, dict):
             continue
         if event["name"] in TOPOLOGY_WRITE_EVENTS:
@@ -413,7 +413,7 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
             if not same_execution:
                 boundary = pos + 1
             positions[row["turn"], row["ordinal"]] = pos
-            result = row.get("result")
+            result = action_result(row)
             if (isinstance(result, dict) and "text" in result and result.get("material_ref")
                     and not result.get("_redelivered")):
                 attachments[result["material_ref"]] = pos
@@ -561,7 +561,7 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                 last_round[key] = offset
                 continue
             if read_rounds:
-                result = event.get("result") or {}
+                result = action_result(event) or {}
                 signature = (signature, result.get("status"), result.get("_archive_digest"),
                              result.get("_source_digest"), result.get("_archive_stamp"),
                              result.get("_redelivered"), result.get("window_truncated"),
@@ -574,7 +574,9 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                     continue
                 if key in latest:
                     call = latest[key][0]
-                latest[key] = call, event, signature, since(key[0], args, event.get("result"))
+                latest[key] = call, event, signature, since(
+                    key[0], args, action_result(event),
+                )
                 counts[key] = 0
             _, _, expected, start = latest[key]
             pos = positions.get((event["turn"], event.get("ordinal", i)), 0)
