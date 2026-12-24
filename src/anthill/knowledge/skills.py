@@ -10,10 +10,7 @@ from pathlib import Path
 from typing import Literal
 
 from anthill.contracts.base import StrictModel
-from anthill.knowledge.skill_material import (
-    SkillCatalogEntry,
-    SkillLoadFeedback,
-)
+from anthill.evidence.observations import InMemoryObservationStore
 
 MAX_SKILL_FILE_BYTES = 64_000
 _SAFE_SKILL_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -52,19 +49,9 @@ class SkillMetadata(StrictModel):
 
 
 @dataclass(frozen=True, slots=True)
-class Reference:
-    source_ref: str
-    version: str | None
-    content_digest: str
-    body: str
-    applicability: SkillApplicability
-
-
-@dataclass(frozen=True, slots=True)
 class LoadedSkillDocument:
     metadata: SkillMetadata
     body: str
-    reference_bodies: Mapping[str, Reference]
 
 
 def _sha256_hex(text: str) -> str:
@@ -262,7 +249,7 @@ class SkillRegistry:
             if len(set(refs)) != len(refs):
                 raise SkillLoadError("SKILL_DUPLICATE_REFERENCE", rel_ref)
 
-            ref_bodies: dict[str, Reference] = {}
+            sections: list[str] = [body]
             skill_dir = resolved_skill.parent
             for ref in refs:
                 if not _SAFE_SECTION_ID.fullmatch(ref):
@@ -273,13 +260,9 @@ class SkillRegistry:
                 ref_raw = _read_confined_markdown(ref_path, resolved_root)
                 ref_rel = ref_path.resolve().relative_to(resolved_root).as_posix()
                 header, ref_body = _parse_frontmatter(ref_raw, ref_rel)
-                ref_bodies[ref] = Reference(
-                    ref_rel,
-                    _version(header, ref_rel),
-                    _sha256_hex(ref_body),
-                    ref_body,
-                    _applicability(header),
-                )
+                _version(header, ref_rel)
+                _applicability(header)
+                sections.append(ref_body)
 
             meta = SkillMetadata(
                 skill_id=skill_id,
@@ -297,8 +280,7 @@ class SkillRegistry:
             )
             documents[skill_id] = LoadedSkillDocument(
                 metadata=meta,
-                body=body,
-                reference_bodies=ref_bodies,
+                body="\n\n---\n\n".join(sections),
             )
         return cls(documents)
 
@@ -311,130 +293,92 @@ class SkillRegistry:
     def catalog(self) -> list[dict]:
         """Only static discovery metadata. No task or gateway is needed."""
         return [
-            {
-                "skill_id": meta.skill_id,
-                "summary": meta.summary,
-                **(
-                    {
-                        "platform": meta.applicability.os_family,
-                        "versions": list(meta.applicability.os_versions),
-                    }
-                    if meta.kind == "vendor"
-                    else {}
-                ),
-            }
+            {"skill_id": meta.skill_id, "summary": meta.summary}
             for meta in self.all_metadata()
         ]
 
-    def search(
-        self,
-        query: str,
-        *,
-        platforms: Collection[str] = (),
-        platform_versions: Mapping[str, str | None] | None = None,
-    ) -> SkillLoadFeedback:
-        normalized = " ".join(query.casefold().split())
-        terms = set(re.findall(r"[^\W_]+", normalized))
-        scored = []
-        for meta in self.all_metadata():
-            names = " ".join((meta.skill_id, meta.title, *meta.aliases)).casefold()
-            text = " ".join(
-                (
-                    names,
-                    meta.summary,
-                    *meta.topics,
-                    *meta.keywords,
-                    *meta.references,
-                    *meta.applicability.protocols,
-                )
-            ).casefold()
-            name_hits = len(terms.intersection(re.findall(r"[^\W_]+", names)))
-            hits = len(terms.intersection(re.findall(r"[^\W_]+", text)))
-            phrase = bool(normalized and normalized in text)
-            if hits or phrase:
-                matched = phrase or hits >= min(2, len(terms))
-                score = (-int(normalized == meta.skill_id), -int(phrase), -name_hits, -hits)
-                scored.append((score, meta.skill_id, matched, meta))
-        ranked = sorted(scored, key=lambda row: row[:2])
-        matches = tuple(row[3] for row in ranked if row[2])
-        suggestions = tuple(row[3] for row in ranked if not row[2])[:3] if not matches else ()
 
-        def entry(meta):
-            status, _ = evaluate_applicability(
-                meta, platforms=platforms, platform_versions=platform_versions
-            )
-            return SkillCatalogEntry(
-                skill_id=meta.skill_id,
-                version=meta.version,
-                kind=meta.kind,
-                summary=meta.summary,
-                topics=meta.topics,
-                references=meta.references,
-                applicability_status=status,
-            )
+@dataclass(frozen=True, slots=True)
+class LoadedSkill:
+    """Complete guidance text for one skill."""
 
-        return SkillLoadFeedback(
-            status="CATALOG_SEARCHED",
-            message=f"Found {len(matches)} matches. Load by skill_id."
-            if matches or suggestions
-            else "No matching skills.",
-            matching_skills=tuple(map(entry, matches)),
-            suggested_skills=tuple(map(entry, suggestions)),
-        )
+    skill_id: str
+    content: str
 
-    def load(
+
+class SkillNotApplicable(Exception):
+    """The skill exists but requires another platform or version."""
+
+    def __init__(
         self,
         skill_id: str,
-        section: str | None = None,
+        *,
+        platform: str | None,
+        versions: tuple[str, ...] = (),
+        actual_platforms: tuple[str, ...] = (),
+        actual_version: str | None = None,
+        version_mismatch: bool = False,
+    ) -> None:
+        self.skill_id = skill_id
+        self.platform = platform
+        self.versions = versions
+        self.actual_platforms = actual_platforms
+        self.actual_version = actual_version
+        self.version_mismatch = version_mismatch
+        super().__init__(f"skill {skill_id} is not applicable")
+
+
+class SkillService:
+    """Evaluate a skill against the authorized devices of one Case."""
+
+    def __init__(
+        self,
+        registry: SkillRegistry,
         *,
         platforms: Collection[str] = (),
         platform_versions: Mapping[str, str | None] | None = None,
-    ) -> SkillLoadFeedback:
-        doc = self.get(skill_id)
-        section = "SKILL" if section is None else section
-        if doc is None:
-            return SkillLoadFeedback(
-                status="NOT_FOUND",
-                skill_id=skill_id,
-                message="Unknown skill_id. Search the catalog.",
-            )
-        meta = doc.metadata
-        ref = doc.reference_bodies.get(section)
-        identity = dict(
-            skill_id=skill_id,
-            skill_version=meta.version,
-            section_id=section,
-            references=meta.references,
+    ) -> None:
+        self._registry = registry
+        self._platforms = tuple(platform for platform in platforms if platform)
+        self._versions = {
+            str(key).casefold(): value for key, value in (platform_versions or {}).items()
+        }
+
+    @classmethod
+    def for_case(cls, tx, case_id: str, actor: str, *, registry: SkillRegistry,
+                  read_gateway) -> SkillService:
+        case = tx.get(case_id)
+        gateway = read_gateway(case, InMemoryObservationStore(), actor) if read_gateway else None
+        platforms = tuple(
+            platform for device, platform in getattr(gateway, "device_platforms", {}).items()
+            if (device in case.task.readable_devices) and platform
         )
-        if section != "SKILL" and ref is None:
-            return SkillLoadFeedback(
-                status="SECTION_NOT_FOUND",
-                **identity,
-                message="Use a declared reference or omit section for the main text.",
-            )
-        status, verified = evaluate_applicability(
-            meta,
+        return cls(
+            registry,
             platforms=platforms,
-            platform_versions=platform_versions,
-            reference=ref,
+            platform_versions=getattr(gateway, "platform_versions", None),
+        )
+
+    def get(self, skill_id: str) -> LoadedSkill | None:
+        document = self._registry.get(skill_id)
+        if document is None:
+            return None
+        meta = document.metadata
+        status, _ = evaluate_applicability(
+            meta, platforms=self._platforms, platform_versions=self._versions,
         )
         if status in {"PLATFORM_MISMATCH", "PLATFORM_MATCH_VERSION_MISMATCH"}:
-            return SkillLoadFeedback(
-                status="PLATFORM_INAPPLICABLE",
-                **identity,
-                applicability_status=status,
-                message=status,
+            family = meta.applicability.os_family
+            actual = self._versions.get((family or "").casefold())
+            raise SkillNotApplicable(
+                skill_id,
+                platform=family,
+                versions=meta.applicability.os_versions,
+                actual_platforms=self._platforms,
+                actual_version=actual,
+                version_mismatch=status == "PLATFORM_MATCH_VERSION_MISMATCH",
             )
-        return SkillLoadFeedback(
-            status="LOADED",
-            **identity,
-            applicability_status=status,
-            version_verified=verified,
-            reference_version=ref.version if ref else None,
-            source_ref=ref.source_ref if ref else meta.source_ref,
-            content_digest=ref.content_digest if ref else meta.content_digest,
-            content=ref.body if ref else doc.body,
-        )
+        return LoadedSkill(document.metadata.skill_id, document.body)
 
 
 def evaluate_applicability(
@@ -442,30 +386,25 @@ def evaluate_applicability(
     *,
     platforms: Collection[str],
     platform_versions: Mapping[str, str | None] | None = None,
-    reference: Reference | None = None,
 ) -> tuple[str, bool]:
-    """A platform-specific reference must satisfy both sets of constraints."""
-    requirements = [meta.applicability]
-    if reference:
-        requirements.append(reference.applicability)
-    families = {a.os_family.casefold() for a in requirements if a.os_family}
-    if not families:
+    """Check whether the documented platform and version constraints match."""
+    requirement = meta.applicability
+    family = (requirement.os_family or "").casefold()
+    if not family:
         return ("PLATFORM_AGNOSTIC" if meta.kind == "diagnostic" else "PLATFORM_UNBOUND", False)
-    if len(families) != 1:
-        return "PLATFORM_MISMATCH", False
-    family = next(iter(families))
     known = {p.casefold() for p in platforms if p}
     if not known:
         return "PLATFORM_UNKNOWN", False
     if family not in known:
         return "PLATFORM_MISMATCH", False
-    version = {k.casefold(): v for k, v in (platform_versions or {}).items()}.get(family)
+    version = {
+        str(k).casefold(): v for k, v in (platform_versions or {}).items()
+    }.get(family)
     if not version:
         return "PLATFORM_MATCH_VERSION_UNKNOWN", False
-    constraints = [a.os_versions for a in requirements if a.os_versions]
-    if not constraints:
+    if not requirement.os_versions:
         return "PLATFORM_MATCH_VERSION_UNBOUND", False
-    if any(version not in versions for versions in constraints):
+    if version not in requirement.os_versions:
         return "PLATFORM_MATCH_VERSION_MISMATCH", False
     return "PLATFORM_MATCH_VERSION_MATCH", True
 

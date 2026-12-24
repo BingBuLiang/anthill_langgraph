@@ -32,8 +32,10 @@ from anthill.host.inference import current_attempt
 from anthill.host.report_authority import admit_report
 from anthill.host.results import propose_result
 from anthill.host.tools import register_tool as _tool
-from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
-from anthill.knowledge.tools import SkillLoadProposal, load_skill
+from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillService
+from anthill.knowledge.tools import LoadSkillTool
+from anthill.tools import ToolContext
+from anthill.tools.registry import register_feedback_tool
 from anthill.network.tools import (
     STATIC_CLI_DESCRIPTION,
     AttributedRead,
@@ -142,6 +144,16 @@ def runtime_hooks(
             tx, case_id, actor, ref, snapshot, check_output,
         )}
 
+    def skill_context(tx, case_id, actor):
+        return ToolContext(
+            case_id=case_id,
+            agent_id=actor,
+            role=tx.instances(case_id)[actor]["capability"],
+            skills=SkillService.for_case(
+                tx, case_id, actor, registry=skills, read_gateway=read_gateway,
+            ),
+        )
+
     tools = dict([
         _tool("search_evidence", SearchEvidence, partial(search_evidence, material=material)),
         _tool("record_evidence", RecordEvidence, evidence),
@@ -158,9 +170,7 @@ def runtime_hooks(
         _tool("save_diagnosis", SaveDiagnosis, save),
         _tool("record_topology", RecordTopology, topology),
         _tool("correct_topology", CorrectTopology, topology),
-        _tool("load_skill", SkillLoadProposal, partial(
-            load_skill, skills=skills, read_gateway=read_gateway,
-        )),
+        register_feedback_tool(LoadSkillTool(), skill_context),
         _tool("recall_context", RecallContext, partial(
             recall, snapshot=snapshot, recalled_message=recalled_message,
             interaction=interaction,

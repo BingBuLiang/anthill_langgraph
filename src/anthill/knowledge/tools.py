@@ -1,88 +1,104 @@
-"""Discover and load applicable guidance for authorized devices."""
+"""Load complete guidance for a skill selected from the visible catalog."""
 
-from hashlib import sha256
-from json import dumps
+from typing import Annotated
 
-from pydantic import Field, model_validator
-from pydantic_core import PydanticCustomError
+from pydantic import Field, StringConstraints, ValidationError
 
-from anthill.contracts.base import StrictModel
-from anthill.evidence.observations import InMemoryObservationStore
-from anthill.reasoning.records import Text
+from anthill.tools import FeedbackError, ToolContext, ToolFeedback, ToolInput
+from anthill.knowledge.skills import SkillNotApplicable
 
 
-class SkillLoadProposal(StrictModel):
-    """Search for guidance with query alone or load text by skill_id and optional section.
-    Check applicability and truncation. Guidance is not network evidence."""
+class LoadSkillInput(ToolInput):
+    """Choose one skill from the current context's skill_catalog."""
 
-    skill_id: Text | None = Field(None, description="Exact skill ID from the catalog or search results.")
-    section: Text | None = Field(None, description="Optional section of the specified skill.")
-    query: Text | None = Field(
-        None, description="Discovery text. Supply alone without skill_id or section.",
+    skill_id: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1, max_length=1600),
+    ] = Field(
+        description=(
+            "技能唯一标识，从上下文 skill_catalog 中选择；"
+            "1~1600 字符，去空白后不能为空。"
+        )
     )
 
-    @model_validator(mode="after")
-    def _require_target(self) -> "SkillLoadProposal":
-        if (self.skill_id is None) == (self.query is None) or (self.query and self.section):
-            raise PydanticCustomError(
-                "diagnosis_skill_target_required", "Use query alone for discovery, or skill_id with an optional section",
+
+class LoadSkillFeedback(ToolFeedback):
+    """Complete skill guidance or an actionable loading failure."""
+
+    skill_id: str | None = None
+    content: str | None = None
+
+
+def _input_errors(error: ValidationError) -> list[FeedbackError]:
+    issues = []
+    for issue in error.errors(include_url=False):
+        loc = issue["loc"]
+        path = ".".join(str(part) for part in loc) or "skill_id"
+        kind = issue["type"]
+        if path == "skill_id" and kind in {"missing", "string_too_short"}:
+            message = "skill_id 不能为空，请从 skill_catalog 中选择有效的技能标识。"
+        elif path == "skill_id" and kind == "string_too_long":
+            message = "skill_id 不能超过 1600 字符，请从 skill_catalog 中选择有效的技能标识。"
+        elif path == "skill_id" and kind == "string_type":
+            message = "skill_id 必须是字符串，请从 skill_catalog 中选择有效的技能标识。"
+        elif kind == "extra_forbidden":
+            message = (
+                f"不支持字段 {path}，请仅提供 skill_id 并从 skill_catalog 中选择有效的技能标识。"
             )
-        return self
+        else:
+            message = "skill_id 无效，请从 skill_catalog 中选择有效的技能标识。"
+        issues.append(FeedbackError(path=path, message=message))
+    return issues or [
+        FeedbackError(path="skill_id", message="请从 skill_catalog 中选择有效的技能标识。")
+    ]
 
 
-def skill_identity(result):
-    return (result["skill_id"], result["section_id"], result["skill_version"],
-            result.get("reference_version"), result["content_digest"])
+class LoadSkillTool:
+    """A tool that owns its input model, execution, and agent-facing feedback."""
 
+    name = "load_skill"
+    description = (
+        "加载指定技能的完整指导文本，帮助理解网络功能、配置语义、诊断方法与验证方法。"
+        "仅支持通过 skill_id 加载完整正文。技能文本属于通用指导，不构成当前网络的事实依据，"
+        "不产生 Observation 或 Evidence，不占用网络读取与证据访问预算。"
+    )
+    input_model = LoadSkillInput
 
-def load_skill(tx, case_id, actor, request: SkillLoadProposal, *, skills, read_gateway) -> dict:
-    def feedback(resource):
-        result = resource.model_dump(mode="json", exclude_unset=True)
-        if result.get("status") == "LOADED" and not result.get("truncated"):
-            turn = tx.instances(case_id)[actor]["turn"]
-            basis = tx.turn_basis(case_id, turn) if turn else None
-            if list(skill_identity(result)) in (basis or {}).get("visible_skills", ()):
-                return {
-                    "status": "ALREADY_VISIBLE", "guidance": "Already loaded. Use the visible skill.",
-                    **{k: result[k] for k in (
-                        "skill_id", "section_id", "skill_version", "reference_version",
-                        "content_digest", "applicability_status", "version_verified",
-                    ) if k in result},
-                }
-        return result
-
-    if request.skill_id is not None:
-        result = skills.load(request.skill_id, request.section)
-        if result.applicability_status != "PLATFORM_UNKNOWN" or read_gateway is None:
-            return feedback(result)
-
-    # Only platform-specific text and discovery need deployment metadata.
-    case = tx.get(case_id)
-    gateway = read_gateway(case, InMemoryObservationStore(), actor) if read_gateway else None
-    platforms = [platform for device, platform in getattr(gateway, "device_platforms", {}).items()
-                 if (device in case.task.readable_devices) and platform]
-    versions = getattr(gateway, "platform_versions", None)
-    if request.skill_id is not None:
-        return feedback(skills.load(
-            request.skill_id, request.section, platforms=platforms, platform_versions=versions,
-        ))
-
-    query = " ".join(request.query.casefold().split())
-    key = sha256(dumps([
-        query, [m.model_dump(mode="json") for m in skills.all_metadata()],
-        sorted(platforms), versions,
-    ], sort_keys=True).encode()).hexdigest()
-    turn = tx.instances(case_id)[actor]["turn"]
-    batches = [actions for _, actions in tx.history(case_id, actor)]
-    batches.append(tx.actions(case_id, turn))
-    prior = next((
-        row["result"] for actions in reversed(batches) for row in reversed(actions)
-        if row["name"] == "load_skill" and row["outcome"] == "EXECUTED"
-        and "_skill_search" in row["result"]
-    ), None)
-    if prior is not None and prior["_skill_search"] == key:
-        return {**prior, "reused_result": True}
-    result = skills.search(
-        query, platforms=platforms, platform_versions=versions,
-    ).model_dump(mode="json", exclude_unset=True)
-    return {**result, "reused_result": False, "_skill_search": key}
+    def execute(self, arguments: dict, context: ToolContext) -> LoadSkillFeedback:
+        try:
+            request = LoadSkillInput.model_validate(arguments)
+        except ValidationError as error:
+            return LoadSkillFeedback(status="FAILED", errors=_input_errors(error))
+        try:
+            skill = context.skills.get(request.skill_id)
+        except SkillNotApplicable as error:
+            if error.version_mismatch:
+                required = "、".join(error.versions) or "未限定"
+                actual = error.actual_version or "未知"
+                message = (
+                    f"技能 {request.skill_id} 仅适用于平台 {error.platform or '指定'} "
+                    f"版本 {required}；当前授权设备版本为 {actual}。"
+                    "请改用适用的技能，或继续不使用该指导。"
+                )
+            else:
+                shown = "、".join(error.actual_platforms) or "未知"
+                requirement = error.platform or "指定平台"
+                if error.versions:
+                    requirement += f"（版本 {'、'.join(error.versions)}）"
+                message = (
+                    f"技能 {request.skill_id} 仅适用于平台 {requirement}；"
+                    f"当前授权设备平台为 {shown}。"
+                    "请改用适用的技能，或继续不使用该指导。"
+                )
+            return LoadSkillFeedback(
+                status="FAILED", skill_id=request.skill_id, message=message,
+            )
+        if skill is None:
+            return LoadSkillFeedback(
+                status="FAILED",
+                skill_id=request.skill_id,
+                message=f"技能 {request.skill_id} 不存在，请从 skill_catalog 中选择有效的 skill_id。",
+            )
+        return LoadSkillFeedback(
+            status="LOADED", skill_id=skill.skill_id, content=skill.content,
+        )
