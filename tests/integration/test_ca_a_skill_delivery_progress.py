@@ -1,6 +1,7 @@
 """Legitimate Skill loads and malformed actions on actual native Runtime wires."""
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -12,9 +13,10 @@ from test_runtime_evaluation import (
     feedback_from_wire,
 )
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.records import CaseStatus
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, LoadedSkill
+from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, LoadedSkill, SkillService
 from anthill.knowledge.tools import LoadSkillTool
 from anthill.tools import ToolContext
 from anthill.tools.feedback import action_feedback
@@ -332,3 +334,61 @@ async def test_m1b_load_skill_contract_across_provider_wire_event_and_next_input
     # 4. The next Provider input carries the unchanged ToolFeedback as the tool result.
     assert tool_results(submitted[1])[-1] == raw.wire()
     assert "result" not in wire_result and "outcome" not in wire_result
+
+
+def test_m1b_load_skill_input_errors_use_public_feedback():
+    context = ToolContext(
+        case_id=CASE, agent_id="A1", role=SCOPING,
+        skills=SkillService(DEFAULT_SKILL_REGISTRY),
+    )
+    tool = LoadSkillTool()
+    cases = [
+        ({}, "skill_id"),
+        ({"skill_id": "   "}, "skill_id"),
+        ({"skill_id": SKILL, "query": "neighbor"}, "query"),
+        ({"skill_id": SKILL, "section": "../ospf"}, "section"),
+    ]
+    for arguments, path in cases:
+        feedback = tool.execute(arguments, context).wire()
+        assert feedback["status"] == "FAILED"
+        assert feedback["errors"][0]["path"] == path
+        assert feedback["errors"][0]["message"]
+        assert not {"result", "outcome", "reason_code", "detail"} & feedback.keys()
+
+
+async def test_m1b_load_skill_role_denial_returns_public_feedback(tmp_path, monkeypatch):
+    base = AgentRoleRegistry.from_package()
+    roles = AgentRoleRegistry([
+        replace(role, tool_tags=tuple(tag for tag in role.tool_tags if tag != "load_skill"))
+        for role in (base.get(role_id) for role_id in base.ids())
+    ])
+    store = SQLiteDomainStore(tmp_path / "denied.db")
+    submitted = []
+
+    def respond(ctx):
+        if len(submitted) == 1:
+            return [("load_skill", {"skill_id": SKILL})]
+        if len(submitted) == 2:
+            [row] = feedback_from_wire(ctx, submitted[-1])
+            assert row["status"] == "FAILED" and row["message"]
+            assert not {"result", "outcome"} & row.keys()
+        return [WAIT]
+
+    await diagnose(
+        store,
+        monkeypatch,
+        respond,
+        submitted=submitted,
+        environment=AdvisoryEnvironment(),
+        roles=roles,
+        root=SCOPING,
+    )
+    with store.transaction(write=False) as tx:
+        [event] = [
+            item for item in tx.diagnosis_events(CASE) if item.get("name") == "load_skill"
+        ]
+    assert event["outcome"] == "REJECTED"
+    assert event["reason_code"] in {"POLICY_DENIED", "TOOL_NOT_EXPOSED"}
+    feedback = action_feedback(event)
+    assert feedback["status"] == "FAILED" and feedback["message"]
+    assert "result" not in event and "_feedback" not in event
