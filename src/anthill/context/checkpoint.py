@@ -343,14 +343,12 @@ def _record(turn, sequence, batch, *, source=None):
             return None
         event = loads(result["content"])
         if isinstance(event, dict) and event.get("name") == name and event.get("outcome"):
-            value = event.get("result")
+            action = dict(event)
+            value = action.get("result")
         elif isinstance(event, dict) and "status" in event:
             # Feedback-contract tools deliver ToolFeedback directly on the wire.
-            value = event
-            event = {
-                "name": name, "outcome": "FAILED" if value.get("status") == "FAILED"
-                else "EXECUTED", "result": value, "_feedback": True,
-            }
+            action = {"name": name, **event}
+            value = action
         else:
             return None
         if isinstance(value, dict):
@@ -379,7 +377,8 @@ def _record(turn, sequence, batch, *, source=None):
                         value[key] = [
                             {"id": r["id"], "version": topology_version(r)} for r in value[key]
                         ]
-        actions.append({**event, "arguments": call["function"]["arguments"]})
+        action["arguments"] = call["function"]["arguments"]
+        actions.append(action)
     return {"turn": turn, "sequence": sequence, "actions": actions}, bodies
 
 
