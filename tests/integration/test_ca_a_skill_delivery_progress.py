@@ -26,43 +26,39 @@ class AdvisoryEnvironment(OfflineEnvironment):
         )
 
 
-@pytest.mark.parametrize("kind", ["catalog", "load", "repeated"])
+@pytest.mark.parametrize("kind", ["load", "repeated"])
 async def test_scoping_skill_information_is_available_without_forcing_an_action(
     kind, tmp_path, monkeypatch
 ):
     store = SQLiteDomainStore(tmp_path / "skills.db")
     submitted = []
     turns = 0
-    query = ("load_skill", {"query": "reachability"})
+    content = None
     load = ("load_skill", {"skill_id": SKILL})
 
     def respond(context):
-        nonlocal turns
+        nonlocal turns, content
         turns += 1
         assert context["capability"] == SCOPING
         if turns == 1:
-            return [query] if kind == "catalog" else [load]
+            return [load]
         if turns == 2:
             [first] = feedback_from_wire(context, submitted[-1])
-            result = first["result"]
-            assert first["outcome"] == "EXECUTED"
-            if kind == "catalog":
-                assert result["status"] == "CATALOG_SEARCHED"
-                assert any(item["skill_id"] == SKILL for item in result["matching_skills"])
-            else:
-                assert result["status"] == "LOADED"
-                assert result["skill_id"] == SKILL and result["content"]
+            assert first["name"] == "load_skill"
+            assert first["status"] == "LOADED"
+            assert first["skill_id"] == SKILL and first["content"]
+            assert "result" not in first and "outcome" not in first
+            content = first["content"]
             if kind == "repeated":
                 return [load]
         if kind == "repeated" and turns == 3:
             [second] = feedback_from_wire(context, submitted[-1])
-            assert second["result"]["status"] == "ALREADY_VISIBLE"
-            assert "content" not in second["result"]
-            [visible] = context["projection"]["loaded_skills"]
-            assert visible["skill_id"] == SKILL
+            assert second["status"] == "LOADED"
+            assert second["content"] == content
+            assert not context["projection"].get("loaded_skills")
             assert "content_digest" not in str(submitted[-1]["messages"])
             assert sum('"skill_id"' in m["content"] and '"content":' in m["content"]
-                       for m in submitted[-1]["messages"] if m["role"] == "tool") == 1
+                       for m in submitted[-1]["messages"] if m["role"] == "tool") == 2
         return [WAIT]
 
     result, _ = await diagnose(
@@ -81,7 +77,7 @@ async def test_scoping_skill_information_is_available_without_forcing_an_action(
             for event in tx.diagnosis_events(CASE)
             if event.get("name") == "load_skill" and event["result"]["status"] == "LOADED"
         ]
-        assert len(loaded) == {"catalog": 0, "load": 1, "repeated": 1}[kind]
+        assert len(loaded) == (1 if kind == "load" else 2)
 
 
 async def test_thirteen_resources_and_large_section_on_wire(tmp_path, monkeypatch):
@@ -103,7 +99,7 @@ async def test_thirteen_resources_and_large_section_on_wire(tmp_path, monkeypatc
     store = SQLiteDomainStore(tmp_path / "many.db")
     submitted = []
     calls = [("load_skill", {"skill_id": f"test.{i}"}) for i in range(13)]
-    calls.append(("load_skill", {"skill_id": "test.0", "section": "details"}))
+    calls.append(("load_skill", {"skill_id": "test.0"}))
 
     def respond(ctx):
         if len(submitted) == 1:
@@ -113,14 +109,15 @@ async def test_thirteen_resources_and_large_section_on_wire(tmp_path, monkeypatc
     _, contexts = await diagnose(
         store, monkeypatch, respond, submitted=submitted, environment=AdvisoryEnvironment()
     )
-    results = [row["result"] for row in feedback_from_wire(contexts[1], submitted[1])]
-    assert len(results) == 14
-    for i, result in enumerate(results[:-1]):
-        assert result["content"] == str(i) + "A" * 6300
-        assert result["status"] == "LOADED"
-    assert results[-1]["skill_version"] == "1"
-    assert results[-1]["reference_version"] == "7"
-    assert results[-1]["content"] == "B" * 4600
+    rows = feedback_from_wire(contexts[1], submitted[1])
+    assert len(rows) == 14
+    for i, row in enumerate(rows):
+        assert row["status"] == "LOADED"
+        assert row["skill_id"] == f"test.{i % 13}"
+        assert row["content"] == (
+            str(i % 13) + "A" * 6300 + "\n\n---\n\n" + "B" * 4600
+        )
+        assert "skill_version" not in row and "reference_version" not in row
 
 
 @pytest.mark.parametrize("fault", ["capacity", "provider", "truncated_call"])
@@ -202,62 +199,57 @@ async def test_vendor_match_uses_authorized_metadata_and_checks_version(
     def respond(ctx):
         if len(submitted) == 1:
             return [
-                ("load_skill", {"skill_id": "vendor.frr", "section": "ospf"}),
-                ("load_skill", {"query": "ospf", "section": "adjacency"}),
+                ("load_skill", {"skill_id": "vendor.frr"}),
                 ("load_skill", {"skill_id": SKILL, "query": "test"}),
                 ("load_skill", {"skill_id": SKILL, "section": "../ospf"}),
                 ("load_skill", {"skill_id": "unknown"}),
+                ("load_skill", {"skill_id": SKILL}),
             ]
         return [WAIT]
 
     _, contexts = await diagnose(
         store, monkeypatch, respond, submitted=submitted, environment=Mixed()
     )
-    loaded, bad_section, ambiguous, missing, unknown = feedback_from_wire(contexts[1], submitted[1])
-    assert bad_section["outcome"] == ambiguous["outcome"] == "REJECTED"
-    assert missing["result"]["status"] == "SECTION_NOT_FOUND"
-    assert unknown["result"]["status"] == "NOT_FOUND"
-    value = loaded["result"]
+    loaded, bad_query, bad_section, unknown, repeat = feedback_from_wire(
+        contexts[1], submitted[1]
+    )
     if version == "9.0":
-        assert value["status"] == "PLATFORM_INAPPLICABLE" and "content" not in value
-        assert value["applicability_status"] == "PLATFORM_MATCH_VERSION_MISMATCH"
+        assert loaded["status"] == "FAILED" and "content" not in loaded
+        assert "8.4" in loaded["message"] and "9.0" in loaded["message"]
     else:
-        assert value["status"] == "LOADED" and value["content"]
-        assert value["version_verified"] == (version == "8.4")
-        assert value["skill_version"] == "1.2.0" and value["reference_version"] == "1.1.0"
+        assert loaded["status"] == "LOADED" and loaded["content"]
+        assert "skill_version" not in loaded and "reference_version" not in loaded
+    assert bad_query["status"] == "FAILED"
+    assert bad_query["errors"][0]["path"] == "query"
+    assert bad_section["status"] == "FAILED"
+    assert bad_section["errors"][0]["path"] == "section"
+    assert unknown["status"] == "FAILED" and "skill_catalog" in unknown["message"]
+    assert repeat["status"] == "LOADED" and repeat["content"]
 
 
-async def test_skill_load_recovers_when_original_body_cannot_be_projected(tmp_path, monkeypatch):
-    from anthill.context import history
-
-    original = history._project_skill_result
-    hidden = set()
-
-    def withhold_first(result, call, visible, turn, ordinal):
-        if not hidden:
-            hidden.add(turn)
-        if turn in hidden:
-            return {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
-        return original(result, call, visible, turn, ordinal)
-
-    monkeypatch.setattr(history, "_project_skill_result", withhold_first)
-    submitted = []
+async def test_repeated_skill_load_returns_complete_content_again(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "restore.db")
+    submitted = []
     load = ("load_skill", {"skill_id": SKILL})
+    contents = []
 
     def respond(ctx):
         view = ctx["projection"]
         if len(submitted) == 1:
             return [load]
         if len(submitted) == 2:
+            [first] = feedback_from_wire(ctx, submitted[-1])
+            assert first["status"] == "LOADED" and first["content"]
+            contents.append(first["content"])
             assert not view.get("loaded_skills")
-            assert view["feedback"][0]["result"]["status"] == "HISTORICAL_SOURCE_UNAVAILABLE"
             return [load]
         if len(submitted) == 3:
-            result = view["feedback"][0]["result"]
-            assert result["status"] == "LOADED" and result["content"]
-            assert view["loaded_skills"][0]["skill_id"] == SKILL
+            [second] = feedback_from_wire(ctx, submitted[-1])
+            assert second["status"] == "LOADED"
+            assert second["content"] == contents[0]
+            assert not view.get("loaded_skills")
         return [WAIT]
 
-    await diagnose(store, monkeypatch, respond, submitted=submitted, environment=AdvisoryEnvironment())
+    await diagnose(store, monkeypatch, respond, submitted=submitted,
+                   environment=AdvisoryEnvironment())
     assert len(submitted) >= 3
