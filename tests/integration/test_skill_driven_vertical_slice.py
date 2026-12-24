@@ -54,27 +54,13 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
         turn += 1
         feedback = feedback_from_wire(ctx, submitted[-1])
         if turn == 1:
-            return [("load_skill", {"query": "OSPF"})]
-        if turn == 2:
-            [search] = feedback
-            assert search["result"]["status"] == "CATALOG_SEARCHED"
             return [("load_skill", {"skill_id": "diagnostic.ospf"})]
-        if turn == 3:
+        if turn == 2:
             [load] = feedback
-            assert load["result"]["status"] == "LOADED"
-            loaded = load["result"]
-            saved["skill"] = loaded["source_ref"]
-            return [
-                (
-                    "load_skill",
-                    {
-                        "skill_id": loaded["skill_id"],
-                        "section": loaded["section_id"],
-                    },
-                )
-            ]
-        if turn == 4:
-            assert feedback[0]["result"]["status"] == "ALREADY_VISIBLE"
+            assert load["status"] == "LOADED" and load["content"]
+            assert load["skill_id"] == "diagnostic.ospf"
+            assert "result" not in load and "outcome" not in load
+            saved["skill"] = load["skill_id"]
             return [
                 (
                     "read_cli",
@@ -85,7 +71,7 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
                     },
                 )
             ]
-        if turn == 5:
+        if turn == 3:
             assert not {"physical_reads", "reused"} & feedback[0]["result"].keys()
             assert saved["skill"] not in ctx["projection"]["material_refs"]
             return [
@@ -103,7 +89,7 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
                     },
                 )
             ]
-        if turn == 6:
+        if turn == 4:
             assert feedback[0]["outcome"] == "REJECTED"
             return [
                 (
@@ -167,9 +153,19 @@ def test_declarative_skill_extension_cost_without_core_code_changes(tmp_path: Pa
         "Try `show isis neighbor`.\n",
         encoding="utf-8",
     )
+    from anthill.knowledge.skills import SkillService
+    from anthill.knowledge.tools import LoadSkillTool
+    from anthill.tools import ToolContext
+
     reg = SkillRegistry.from_directory(tmp_path)
-    fb = reg.load("vendor.frr.isis_preview", platforms={"frr"})
-    assert fb.status == "LOADED"
+    service = SkillService(reg, platforms={"frr"})
+    loaded = service.get("vendor.frr.isis_preview")
+    assert loaded is not None and loaded.skill_id == "vendor.frr.isis_preview"
+    feedback = LoadSkillTool().execute(
+        {"skill_id": "vendor.frr.isis_preview"},
+        ToolContext(case_id="case", agent_id="agent", role="diagnosis.general", skills=service),
+    ).wire()
+    assert feedback["status"] == "LOADED"
     # Even though the new Skill mentions `show isis neighbor`, CommandSafetyPolicy still denies it
     from anthill.network.cli_policy import FRR_READ_POLICY
 

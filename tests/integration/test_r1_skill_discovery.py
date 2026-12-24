@@ -1,26 +1,32 @@
-"""Skill discovery, applicability and recipient isolation on the production SDK wire."""
+"""Skill catalog discovery and loading on the unified tool contract."""
+
+from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillService
+from anthill.knowledge.tools import LoadSkillTool
+from anthill.tools import ToolContext
 
 
-from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
-
-
-def test_q37_catalog_search_ranks_relevant_skill_and_has_stable_zero_match():
-    state = DEFAULT_SKILL_REGISTRY
+def test_catalog_exposes_skill_id_and_summary_and_tool_loads_complete_body():
+    catalog = DEFAULT_SKILL_REGISTRY.catalog()
+    assert catalog
+    assert all(set(row) == {"skill_id", "summary"} for row in catalog)
+    entries = {row["skill_id"]: row for row in catalog}
     skill_id = "diagnostic.l3_reachability"
-    for query in (
-        "l3 reachability route lookup path coverage",
-        "L3 reachability covering route hop lookup path coverage",
-    ):
-        feedback = state.search(query)
-        assert feedback.matching_skills[0].skill_id == skill_id
-        assert state.search("  " + query.upper() + "  ") == feedback
-    assert state.load(skill_id).status == "LOADED"
-    assert state.load(skill_id).content
-    missing = state.search("purple jaguar cello")
-    assert missing.status == "CATALOG_SEARCHED"
-    assert not missing.matching_skills and not missing.suggested_skills
-    assert state.search("PURPLE JAGUAR CELLO") == missing
-    near = state.search("reachability cello jaguar")
-    assert not near.matching_skills
-    assert near.suggested_skills[0].skill_id == skill_id
-    assert "skill_id" in near.message
+    assert skill_id in entries and entries[skill_id]["summary"]
+    assert all("version" not in row and "references" not in row for row in catalog)
+
+    tool = LoadSkillTool()
+    context = ToolContext(
+        case_id="case", agent_id="agent", role="diagnosis.general",
+        skills=SkillService(DEFAULT_SKILL_REGISTRY),
+    )
+    loaded = tool.execute({"skill_id": skill_id}, context).wire()
+    assert loaded["status"] == "LOADED" and loaded["skill_id"] == skill_id
+    assert loaded["content"] and "content_digest" not in loaded
+
+    missing = tool.execute({"skill_id": "unknown.skill"}, context).wire()
+    assert missing["status"] == "FAILED"
+    assert missing["skill_id"] == "unknown.skill"
+    assert "skill_catalog" in missing["message"]
+    search = tool.execute({"skill_id": skill_id, "query": "reachability"}, context).wire()
+    assert search["status"] == "FAILED"
+    assert search["errors"][0]["path"] == "query"
