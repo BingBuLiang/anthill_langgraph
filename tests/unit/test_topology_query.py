@@ -39,7 +39,8 @@ def test_parallel_edges_canonical_json_and_source_groups(graph):
     assert not edge(graph, data=[1.0, {"b": False, "a": None}], vrf="blue", prefix="default")["changed"]
     for basis, note in [("observed", ""), ("inferred", None), ("observed", "alternate")]:
         result = write(graph, "add_edge", source="x", relation="new protocol", target="y",
-                       properties=graph.edges["e1"].properties, sources=["span:b", "span:b"], basis=basis, note=note)
+                       properties={k: v.value for k, v in graph.edges["e1"].properties.items()},
+                       sources=["span:b", "span:b"], basis=basis, note=note)
         assert result["id"] == "e1"
     groups = graph.edges["e1"].supports
     assert len(groups) == 3 and groups[0].sources == ["span:a", "span:b"]
@@ -47,12 +48,13 @@ def test_parallel_edges_canonical_json_and_source_groups(graph):
                                {"prefix": "p", "vrf": "red"}, {"prefix": "p", "vrf": "red", "tag": None}], 2):
         assert edge(graph, **props)["id"] == f"e{i}"
     assert edge(graph, "y", "x")["id"] == "e8"
-    assert write(graph, "revise", edge_id="e1", properties={})["existing_id"] == "e2"
+    assert write(graph, "revise", edge_id="e4", property="prefix", value="p")["existing_id"] == "e3"
     assert graph.edges["e1"].supports == groups
-    revised = write(graph, "revise", edge_id="e1", properties={"changed": 1})
+    revised = write(graph, "revise", edge_id="e1", property="prefix", value="changed")
     assert revised["id"] == "e1" and len(revised["old"]["supports"]) == 3
-    assert graph.edges["e1"].properties == {"changed": 1} and len(graph.edges["e1"].supports) == 1
-    assert edge(graph, changed=1)["id"] == "e1"
+    assert graph.edges["e1"].properties["prefix"].value == "changed"
+    assert graph.edges["e1"].supports == groups
+    assert edge(graph, prefix="changed", vrf="blue", data=[1, {"a": None, "b": False}])["id"] == "e1"
 
 
 @pytest.mark.parametrize("bad", [float("inf"), float("nan"), {1: 2}, (1,), {1}, object()])

@@ -63,18 +63,30 @@ class Node(StrictModel):
     reason: Text | None = None
 
 
+class Property(StrictModel):
+    value: Any
+    supports: list[Support] = Field(min_length=1)
+
+    @field_validator("value")
+    @classmethod
+    def json_value(cls, value):
+        canonical(value)
+        return value
+
+
 class Edge(StrictModel):
     id: str = Field(pattern=r"^e[1-9][0-9]*$")
     source: Text
     relation: Text
     target: Text
-    properties: dict[str, Any] = Field(default_factory=dict)
+    properties: dict[str, Property] = Field(default_factory=dict)
     supports: list[Support] = Field(min_length=1)
     retracted: bool = False
     reason: Text | None = None
 
     def key(self):
-        return self.source, self.relation, self.target, canonical(self.properties)
+        values = {key: prop.value for key, prop in self.properties.items()}
+        return self.source, self.relation, self.target, canonical(values)
 
 
 class UpsertNode(Support):
@@ -97,7 +109,14 @@ class ReviseProperty(ValueRecord):
 
 class ReviseEdge(Support):
     edge_id: Text
-    properties: dict[str, Any]
+    property: str
+    value: Any
+
+    @field_validator("value")
+    @classmethod
+    def json_value(cls, value):
+        canonical(value)
+        return value
 
 
 class RetractNode(StrictModel):
@@ -115,7 +134,15 @@ class RetractNode(StrictModel):
 
 class RetractEdge(StrictModel):
     edge_id: Text = Field(alias="retract_edge")
+    property: str | SkipJsonSchema[None] = None
     reason: Text
+
+    @field_validator("property")
+    @classmethod
+    def explicit_key(cls, key):
+        if key is None:
+            raise ValueError("Specify a property name or omit property to retract the edge")
+        return key
 
 
 type Operation = UpsertNode | AddEdge | ReviseProperty | ReviseEdge | RetractNode | RetractEdge
@@ -229,11 +256,16 @@ class TopologyPool(StrictModel):
                 edge = self.edges[ref]
                 if visible and ref not in visible.edges:
                     raise TargetUnavailable("Edge unavailable")
-                entity = edge.model_copy(update={"supports": merge(edge.supports, support)})
+                properties = {k: prop.model_copy(update={"supports": merge(prop.supports, support)})
+                              for k, prop in edge.properties.items()}
+                entity = edge.model_copy(update={"supports": merge(edge.supports, support),
+                                                 "properties": properties})
             else:
                 number = max((int(k[1:]) for k in self.edges), default=0) + 1
+                properties = {k: Property(value=value, supports=[support])
+                              for k, value in item.properties.items()}
                 entity = Edge(id=f"e{number}", source=item.source, relation=item.relation,
-                              target=item.target, properties=item.properties, supports=[support])
+                              target=item.target, properties=properties, supports=[support])
         else:
             is_edge = isinstance(item, (ReviseEdge, RetractEdge))
             retract = isinstance(item, (RetractNode, RetractEdge))
@@ -242,13 +274,27 @@ class TopologyPool(StrictModel):
             if not current:
                 raise TargetUnavailable(f"Unknown target: {key}")
             if current.retracted:
-                if retract and (is_edge or item.property is None):
+                if retract and item.property is None:
                     return {"ok": True, "id": key, "changed": False}
                 raise TargetUnavailable(f"Retracted target: {key}")
             shown = (visible.edges if is_edge else visible.nodes).get(key) if visible else current
             if not shown:
                 raise TargetUnavailable("Target unavailable")
-            if not is_edge and item.property is not None:
+            if is_edge and item.property is not None:
+                prop = item.property
+                if (prop not in current.properties or prop not in shown.properties
+                        or current.properties[prop] != shown.properties[prop]):
+                    raise TargetUnavailable(f"Unknown or unavailable property: {prop}")
+                props = current.properties.copy()
+                old = props.pop(prop).model_dump(exclude_none=False)
+                if not retract:
+                    props[prop] = Property(value=item.value, supports=[support])
+                entity = current.model_copy(update={"properties": props})
+                if (other := active.get(entity.key())) and other != key:
+                    if visible and other not in visible.edges:
+                        raise TargetUnavailable("Edge unavailable")
+                    return {"ok": False, "code": "DUPLICATE_EDGE", "existing_id": other}
+            elif not is_edge and item.property is not None:
                 prop = item.property
                 if prop not in current.properties or current.properties[prop] != shown.properties.get(prop):
                     raise TargetUnavailable(f"Unknown or unavailable property: {prop}")
@@ -270,11 +316,7 @@ class TopologyPool(StrictModel):
                                     "edges": [i for i in links if not visible or i in visible.edges]}
                     entity = current.model_copy(update={"retracted": True, "reason": item.reason})
                 else:
-                    entity = current.model_copy(update={"properties": item.properties, "supports": [support]})
-                    if (other := active.get(entity.key())) and other != key:
-                        if visible and other not in visible.edges:
-                            raise TargetUnavailable("Edge unavailable")
-                        return {"ok": False, "code": "DUPLICATE_EDGE", "existing_id": other}
+                    raise ValueError("Unsupported topology operation")
         table = self.edges if isinstance(entity, Edge) else self.nodes
         changed = canonical(content(entity)) != canonical(content(table[entity.id])) if entity.id in table else True
         if changed:

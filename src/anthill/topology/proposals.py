@@ -62,9 +62,13 @@ class PropertyReplacement(PropertyTarget):
     value: Annotated[Any, AfterValidator(_json)] = Field(description="New JSON value.")
 
 
-class RelationReplacement(StrictModel):
+class RelationPropertyTarget(StrictModel):
     relation_id: Text = Field(description="Existing edge ID.")
-    properties: Properties = Field(description="Complete replacement map.")
+    property: str = Field(description="Exact property key.")
+
+
+class RelationReplacement(RelationPropertyTarget):
+    value: Annotated[Any, AfterValidator(_json)] = Field(description="New JSON value.")
 
 
 _SOURCES = (
@@ -113,7 +117,7 @@ class RecordTopology(StrictModel):
 
 class CorrectTopology(StrictModel):
     """Correct existing topology instead of merging discoveries. Replace named node
-    properties or the full edge property map, or retract items. Check changes by path.
+    properties or named edge properties, or retract items. Check changes by path.
     PARTIAL keeps valid edits. Retry only failed items. FAILED accepts none."""
 
     sources: list[Text] = Field(
@@ -126,7 +130,10 @@ class CorrectTopology(StrictModel):
         default_factory=list, description="Replace all existing values of each named property."
     )
     replace_relation_properties: list[SkipValidation[RelationReplacement]] = Field(
-        default_factory=list, description="Replace the entire property map, not a patch."
+        default_factory=list, description="Replace each named relation property."
+    )
+    retract_relation_properties: list[SkipValidation[RelationPropertyTarget]] = Field(
+        default_factory=list, description="Relation properties to remove."
     )
     retract_relations: list[SkipValidation[Text]] = Field(
         default_factory=list, description="Edge IDs to retract.",
@@ -141,7 +148,8 @@ class CorrectTopology(StrictModel):
     @model_validator(mode="after")
     def check_batch(self) -> Self:
         replace = self.replace_properties or self.replace_relation_properties
-        retract = self.retract_relations or self.retract_properties or self.retract_nodes
+        retract = (self.retract_relations or self.retract_properties or self.retract_nodes
+                   or self.retract_relation_properties)
         if not replace and not retract:
             raise PydanticCustomError("topology_empty_correction", "Supply an edit or retraction.")
         if replace and not self.sources:
@@ -198,8 +206,10 @@ def _targets(op):
             value = canonical(op.value) if isinstance(op, ReviseProperty) else None
             yield ("property", op.node_id, op.property), value
     elif isinstance(op, (ReviseEdge, RetractEdge)):
-        value = canonical(op.properties) if isinstance(op, ReviseEdge) else None
-        yield ("relation", op.edge_id), value
+        yield ("relation", op.edge_id), op.property is None
+        if op.property is not None:
+            value = canonical(op.value) if isinstance(op, ReviseEdge) else None
+            yield ("relation_property", op.edge_id, op.property), value
 
 
 def _check_conflicts(items: list[CompiledItem]) -> list[CompiledItem]:
@@ -248,12 +258,15 @@ def compile_correct_topology(
                   lambda row: ReviseProperty(**row.model_dump(), **support)),
         *_compile("replace_relation_properties", proposal.replace_relation_properties,
                   RelationReplacement, lambda row: ReviseEdge(
-                      edge_id=row.relation_id, properties=row.properties, **support)),
+                      edge_id=row.relation_id, property=row.property, value=row.value, **support)),
     ]
     if (reason := proposal.reason) is None:
         return _check_conflicts(items)
     return _check_conflicts([
         *items,
+        *_compile("retract_relation_properties", proposal.retract_relation_properties,
+                  RelationPropertyTarget, lambda row: RetractEdge(
+                      retract_edge=row.relation_id, property=row.property, reason=reason)),
         *_compile("retract_relations", proposal.retract_relations, None,
                   lambda ref: RetractEdge(retract_edge=ref, reason=reason)),
         *_compile("retract_properties", proposal.retract_properties, PropertyTarget,

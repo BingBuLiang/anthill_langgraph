@@ -10,7 +10,7 @@ from anthill.infrastructure.agent_trajectory import export_agent_trajectory
 from anthill.infrastructure.diagnosis_graph_export import export_graphs
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.infrastructure.topology_export import export_topology
-from anthill.topology.pool import AddEdge, UpsertNode
+from anthill.topology.pool import AddEdge, RetractEdge, ReviseEdge, UpsertNode
 
 CASE = "case:topology"
 
@@ -40,6 +40,35 @@ def test_preserves_full_pool_and_isolated_objects(store, tmp_path):
     with store.transaction(write=False) as tx:
         assert tx.topology(CASE) == pool
     assert not list(tmp_path.glob("*.svg"))
+
+
+def test_edge_property_persistence_and_transaction_rollback(store):
+    first = {"sources": ["E1"], "basis": "observed"}
+    second = {"sources": ["E2"], "basis": "inferred"}
+    with store.transaction() as tx:
+        before = tx.topology(CASE)
+        pool = before.model_copy(deep=True)
+        for key in ("A", "B"):
+            pool.apply(UpsertNode(id=key, type="device", **first))
+        pool.apply(AddEdge(source="A", relation="links", target="B",
+                           properties={"ip": "192.0.2.1", "state": "up"}, **first))
+        pool.apply(ReviseEdge(edge_id="e1", property="ip", value="192.0.2.2", **second))
+        tx.replace_topology(before, pool)
+    with store.transaction(write=False) as tx:
+        restored = tx.topology(CASE)
+        assert restored == pool
+        assert restored.edges["e1"].supports[0].sources == ["E1"]
+        assert restored.edges["e1"].properties["ip"].supports[0].sources == ["E2"]
+        assert restored.edges["e1"].properties["state"].supports[0].sources == ["E1"]
+    with pytest.raises(RuntimeError, match="rollback"):
+        with store.transaction() as tx:
+            before = tx.topology(CASE)
+            updated = before.model_copy(deep=True)
+            updated.apply(RetractEdge(retract_edge="e1", property="ip", reason="incorrect"))
+            tx.replace_topology(before, updated)
+            raise RuntimeError("rollback")
+    with store.transaction(write=False) as tx:
+        assert tx.topology(CASE) == pool
 
 
 def test_empty_pool_and_missing_terminal(store, tmp_path):

@@ -29,8 +29,12 @@ def select_topology(topology, allowed):
         if edge.retracted or edge.source not in nodes or edge.target not in nodes:
             continue
         if supports := list(filter(visible, edge.supports)):
-            edges[key] = edge.model_copy(update={"supports": supports})
-    return TopologyPool(case_id=topology.case_id, nodes=nodes, edges=edges)
+            properties = {k: prop.model_copy(update={"supports": rows})
+                          for k, prop in edge.properties.items()
+                          if (rows := list(filter(visible, prop.supports)))}
+            edges[key] = edge.model_copy(update={"supports": supports, "properties": properties})
+    # Distinct edges can look identical after unauthorized properties are hidden.
+    return TopologyPool.model_construct(case_id=topology.case_id, nodes=nodes, edges=edges)
 
 
 def matches(value, address):
@@ -57,7 +61,7 @@ def inspect_topology(graph, query: Query):
             continue
         if query.node and query.node not in (edge.source, edge.target):
             continue
-        if address and not matches(edge.properties, address):
+        if address and not any(matches(prop.value, address) for prop in edge.properties.values()):
             continue
         edges.append(edge)
         selected.update((edge.source, edge.target))

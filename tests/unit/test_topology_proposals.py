@@ -72,14 +72,14 @@ def test_compiled_operations_match_graph_and_audit_history_step_by_step():
     props = {"state": "down"}
     proposal = CorrectTopology.model_validate({
         **support, "sources": ["obs:c"], "replace_properties": [{**IP, "value": None}],
-        "replace_relation_properties": [{"relation_id": "e1", "properties": props}],
+        "replace_relation_properties": [{"relation_id": "e1", "property": "state", "value": "down"}],
     })
     results = compare(compile_correct_topology(proposal, sources=["span:c"]),
                       ReviseProperty(**IP, value=None, **support),
-                      ReviseEdge(edge_id="e1", properties=props, **support))
+                      ReviseEdge(edge_id="e1", property="state", value="down", **support))
     assert results[0]["old"] == [row.model_dump() for row in values]
     assert [v.value for v in pool.nodes["p"].properties["ip"]] == [None]
-    assert pool.edges["e1"].properties == props
+    assert {k: v.value for k, v in pool.edges["e1"].properties.items()} == {"color": "blue", **props}
 
     why = "misidentified"
     withdraw = RetractNode(retract_node="p", reason=why)
@@ -156,14 +156,14 @@ def test_all_conflicting_edits_are_rejected_without_selecting_a_winner():
     edits = correct(
         **SOURCE, reason="bad", retract_nodes=["d"], retract_properties=[IP],
         replace_properties=[{**IP, "value": 0}, {"node_id": "d", "property": "x", "value": 1}],
-        replace_relation_properties=[{"relation_id": "e1", "properties": {}}],
+        replace_relation_properties=[{"relation_id": "e1", "property": "x", "value": 1}],
         retract_relations=["e1", "e2"],
     )
     assert [item.path for item in edits if item.operation] == ["retract_relations[1]"]
     assert all(item.error and item.error["code"] == "CONFLICTING_CORRECTIONS"
                for item in edits if not item.operation)
     relations = correct(**SOURCE, replace_relation_properties=[
-        {"relation_id": "e1", "properties": {"x": value}} for value in (1, 2, 1)
+        {"relation_id": "e1", "property": "x", "value": value} for value in (1, 2, 1)
     ])
     assert all(row.error and not row.operation for row in relations)
     for value, conflict in [(1.0, False), (True, True), (None, True)]:
