@@ -1,5 +1,6 @@
 """Host seeds coverage. GDA judges relevance, supplements scope and revises progress."""
 
+from dataclasses import dataclass
 from functools import cache
 from typing import Literal
 
@@ -24,8 +25,8 @@ _JUDGMENTS = {"INVESTIGATED", "IRRELEVANT", "UNRESOLVED"}
 class LedgerEntry(StrictModel):
     device: str = Field(description="Device ID from readable_devices, including devices absent from topology.")
     feature: str | None = Field(
-        description="Null for device progress. Reuse the exact feature name or add a distinct "
-        "expected function or investigation object.",
+        default=None,
+        description="Feature name. Omit for device progress; never send null for device progress.",
     )
     status: LedgerStatus = Field(
         description="Only INVESTIGATED and IRRELEVANT close a row. UNRESOLVED means a gap "
@@ -36,23 +37,87 @@ class LedgerEntry(StrictModel):
         description="Delivered Evidence IDs or exact current Claim/Hypothesis version_refs. "
         "Omit to retain. Replace stale refs or clear with [] to reopen.",
     )
-    note: str = Field(
-        "", description="On entering INVESTIGATED, IRRELEVANT or UNRESOLVED, give findings "
-        "and scope, exclusion grounds or the gap and impact. Omit to retain. Clear with '' "
-        "only in PENDING or INVESTIGATING.",
+    note: str | None = Field(
+        default=None,
+        description="Optional progress note; required for terminal judgments. Omit to retain.",
     )
 
 
 class UpdateLedger(StrictModel):
-    """Host adds PENDING rows for registered devices and their detected features.
-    INVESTIGATED and factual exclusions need Evidence or a grounded Claim. Hypotheses
-    only link investigations. Only explicit task scope permits IRRELEVANT without refs.
-    Cite available evidence for UNRESOLVED.
+    """Update current device- and feature-level investigation responsibility atomically.
+
+    ``device`` and ``feature`` identify the business object; the database primary key
+    remains an internal storage concern and is never part of this contract.
     """
 
-    items: list[LedgerEntry] = Field(
+    updates: list[LedgerEntry] = Field(
         min_length=1, description="Atomic batch. Include each device and feature pair only once.",
     )
+
+
+class LedgerFeedback(StrictModel):
+    """The compact public result of one atomic ledger transaction."""
+
+    status: Literal["UPDATED", "UNCHANGED", "FAILED"]
+    message: str | None = None
+    errors: list[dict] | None = None
+
+    def wire(self):
+        return self.model_dump(mode="json", exclude_none=True)
+
+
+class LedgerTool:
+    """Feedback-contract adapter; business validation remains in this module."""
+
+    name = "update_ledger"
+    input_model = UpdateLedger
+    description = (
+        "维护当前诊断任务的设备级和功能级调查状态。仅 GDA 可调用；"
+        "使用 device/feature 定位对象，不使用 item_id、question 或 TASK 条目。"
+    )
+    foldable = True
+    resident_fields = ()
+
+    def execute(self, arguments, context):
+        for index, update in enumerate(arguments.get("updates", ())):
+            if "feature" in update and update["feature"] is None:
+                raise ValueError(f"updates[{index}].feature must be omitted for device progress")
+            if "note" in update and update["note"] is None:
+                raise ValueError(f"updates[{index}].note must be omitted when retaining the note")
+        request = self.input_model.model_validate(arguments)
+        result = context.ledger.update(request)
+        return LedgerFeedback(**result)
+
+@dataclass(frozen=True)
+class LedgerCapability:
+    """Restricted business capability injected into the feedback tool."""
+
+    tx: object
+    case_id: str
+    actor: str
+    snapshot: object
+    material: object
+    allow_text: bool = False
+
+    def update(self, request: UpdateLedger):
+        try:
+            return update_ledger(
+                self.tx, self.case_id, self.actor, request,
+                snapshot=self.snapshot, material=self.material, allow_text=self.allow_text,
+            )
+        except LedgerRejected as error:
+            return {
+                "status": "FAILED",
+                "message": "本批次未写入，请修正以下问题后重新提交全部更新。",
+                "errors": [
+                    {
+                        "path": row["field_path"],
+                        "message": row["message"],
+                        **({"current_ref": row["current_ref"]} if "current_ref" in row else {}),
+                    }
+                    for row in error.detail
+                ],
+            }
 
 
 def _device(node, readable):
@@ -183,6 +248,18 @@ def _reference_checker(tx, case_id, actor, pool, material):
     return check
 
 
+def coverage_pending(entries):
+    """Return only investigation responsibilities that are not yet reviewed.
+
+    ``UNRESOLVED`` is a completed responsibility with retained uncertainty; it is
+    intentionally excluded from the admission gap.
+    """
+    return [
+        {key: row[key] for key in ("device", "feature", "status")}
+        for row in entries
+        if row["status"] in {"PENDING", "INVESTIGATING"}
+    ]
+
 def ledger_issue(tx, case_id, actor, entries, pool, material):
     return next(_ledger_issues(tx, case_id, actor, entries, pool, material), None)
 
@@ -190,9 +267,9 @@ def ledger_issue(tx, case_id, actor, entries, pool, material):
 def _ledger_issues(tx, case_id, actor, entries, pool, material):
     check = None
     for i, item in enumerate(entries):
-        if item.status in _JUDGMENTS and not item.note.strip():
+        if item.status in _JUDGMENTS and not (item.note or "").strip():
             yield item, ReferenceIssue(
-                "LEDGER", "NOTE_REQUIRED", f"items[{i}].note", "",
+                "LEDGER", "NOTE_REQUIRED", f"updates[{i}].note", "",
                 guidance=f"Provide a nonblank note explaining the {item.status} judgment.",
             )
         factual = invalid = False
@@ -203,7 +280,7 @@ def _ledger_issues(tx, case_id, actor, entries, pool, material):
             if guidance:
                 invalid = True
                 yield item, ReferenceIssue(
-                    "REFERENCE", "NOT_CURRENT_OR_DELIVERED", f"items[{i}].refs[{j}]", ref,
+                    "REFERENCE", "NOT_CURRENT_OR_DELIVERED", f"updates[{i}].refs[{j}]", ref,
                     guidance=guidance + " To reopen, send refs: [].", details={"code": kind},
                 )
             if kind in {"evidence", "claim"}:
@@ -212,7 +289,7 @@ def _ledger_issues(tx, case_id, actor, entries, pool, material):
             item.status == "INVESTIGATED" or (item.status == "IRRELEVANT" and item.refs)
         ):
             yield item, ReferenceIssue(
-                "LEDGER", "BASIS_REQUIRED", f"items[{i}].refs", "",
+                "LEDGER", "BASIS_REQUIRED", f"updates[{i}].refs", "",
                 guidance="Cite current Evidence or a grounded Claim. A Hypothesis alone cannot "
                 "close an investigation." + (
                     " For exclusion solely by task scope, explain and use refs: []."
@@ -242,7 +319,7 @@ def update_ledger(tx, case_id, actor, request, *, snapshot, material, allow_text
     entries = []
     seen = set()
     issues = []
-    for i, item in enumerate(request.items):
+    for i, item in enumerate(request.updates):
         device = item.device.strip().upper()
         feature = item.feature.strip() if item.feature is not None else None
         key = device, feature
@@ -255,17 +332,17 @@ def update_ledger(tx, case_id, actor, request, *, snapshot, material, allow_text
         entries.append(item)
         if device not in allowed:
             issues.append((item, ReferenceIssue(
-                "DEVICE", "OUTSIDE_SCOPE", f"items[{i}].device", device,
+                "DEVICE", "OUTSIDE_SCOPE", f"updates[{i}].device", device,
                 guidance="Choose a device ID from readable_devices.",
             )))
         if feature == "":
             issues.append((item, ReferenceIssue(
-                "FEATURE", "EMPTY", f"items[{i}].feature", "",
+                "FEATURE", "EMPTY", f"updates[{i}].feature", "",
                 guidance="Use a nonblank name or null for device progress.",
             )))
         if key in seen:
             issues.append((item, ReferenceIssue(
-                "LEDGER", "DUPLICATE", f"items[{i}].feature", "",
+                "LEDGER", "DUPLICATE", f"updates[{i}].feature", "",
                 guidance="Submit each device and feature pair only once.",
             )))
         seen.add(key)
@@ -290,4 +367,4 @@ def update_ledger(tx, case_id, actor, request, *, snapshot, material, allow_text
                 features = staged_features(tx, case, device, pending)
                 tx.ensure_ledger_features(case_id, task_id, features)
     changed = tx.changes - before
-    return {"status": "UPDATED" if changed else "UNCHANGED", "entries_changed": changed}
+    return {"status": "UPDATED" if changed else "UNCHANGED"}

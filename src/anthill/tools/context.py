@@ -24,6 +24,12 @@ class TopologyQueryProvider(Protocol):
     def update(self, action, feedback_factory) -> tuple[dict, dict]: ...
 
 
+class LedgerProvider(Protocol):
+    """Restricted diagnostic-ledger capability exposed to its business tool."""
+
+    def update(self, request) -> dict: ...
+
+
 @dataclass(frozen=True)
 class ToolContext:
     case_id: str
@@ -31,3 +37,4 @@ class ToolContext:
     role: str
     skills: SkillProvider | None = None
     topology: TopologyQueryProvider | None = None
+    ledger: LedgerProvider | None = None

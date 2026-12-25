@@ -5,6 +5,7 @@ from functools import partial
 from anthill.case.ledger import (
     LedgerEntry,
     UpdateLedger,
+    coverage_pending,
     handoff_devices,
     ledger_issue,
     staged_features,
@@ -128,7 +129,7 @@ def _scope(tx, case_id, actor, journal, graph, readable, *, before_input=False):
         call = replies[turn][event["ordinal"]]
         _, args = tool_arguments(call, {"update_ledger"})
         batch = UpdateLedger.model_validate(args)
-        devices.update(item.device.strip().upper() for item in batch.items)
+        devices.update(item.device.strip().upper() for item in batch.updates)
     if not devices <= readable:
         raise ValueError("UNVERIFIED_DEVICE")
     return devices
@@ -230,10 +231,10 @@ def complete_coverage(tx, case_id, actor, instances, journal, allow_text):
             gap = f"Review restored PENDING feature {device} / {feature}."
     if gap:
         return rows, gap
-    for row in rows:
-        if row["status"] not in {"INVESTIGATED", "IRRELEVANT"}:
-            name = row["device"] + (f" / {row['feature']}" if row["feature"] else "")
-            return rows, f"{name} is {row['status']}. Investigate or justify exclusion."
+    pending = coverage_pending(rows)
+    if pending:
+        name = pending[0]["device"] + (f" / {pending[0]['feature']}" if pending[0]["feature"] else "")
+        return rows, f"{name} is {pending[0]['status']}. Investigate or justify exclusion."
     resolve = partial(material, epochs=epochs, allow_model_raw_output=allow_text)
     entries = (LedgerEntry.model_validate(row) for row in rows)
     if issue := ledger_issue(tx, case_id, actor, entries, visible, resolve):

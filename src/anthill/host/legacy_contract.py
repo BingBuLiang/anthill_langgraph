@@ -400,7 +400,7 @@ def contract_rejection(tx, case_id, actor, name, args, error):
     )}
     if isinstance(error, EvidenceRangeError):
         feedback["detail"] = [error.detail]
-    elif isinstance(error, (HandoffReferencesDenied, LedgerRejected)):
+    elif isinstance(error, HandoffReferencesDenied):
         feedback["detail"] = error.detail
     elif isinstance(error, ReferenceIssue):
         detail = {"stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],

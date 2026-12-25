@@ -4,7 +4,7 @@ from copy import deepcopy
 from functools import partial
 from time import time
 
-from anthill.case.ledger import UpdateLedger, update_ledger
+from anthill.case.ledger import LedgerCapability, LedgerTool, UpdateLedger
 from anthill.case.tools import submit_result
 from anthill.context.cognition import diagnosis_feedback
 from anthill.context.history import history_hooks
@@ -135,6 +135,17 @@ def runtime_hooks(
             tx, case_id, actor, ref, snapshot, check_output,
         )}
 
+    def ledger_context(tx, case_id, actor):
+        return ToolContext(
+            case_id=case_id,
+            agent_id=actor,
+            role=tx.instances(case_id)[actor]["capability"],
+            ledger=LedgerCapability(
+                tx, case_id, actor, snapshot=snapshot, material=material,
+                allow_text=allow_model_raw_output,
+            ),
+        )
+
     def skill_context(tx, case_id, actor):
         return ToolContext(
             case_id=case_id,
@@ -168,9 +179,7 @@ def runtime_hooks(
         _tool("inspect_evidence", InspectEvidenceAction, evidence, foldable=True),
         _tool("list_commands", ListCommands, partial(commands, catalog=catalog), foldable=True),
         register_feedback_tool(QueryTopologyTool(), query_context),
-        _tool("update_ledger", UpdateLedger, partial(
-            update_ledger, snapshot=snapshot, material=material, allow_text=allow_model_raw_output,
-        ), foldable=True),
+        register_feedback_tool(LedgerTool(), ledger_context),
         _tool("record_hypotheses", RecordHypotheses, cognition, foldable=True),
         _tool("revise_hypothesis", ReviseHypothesis, cognition, foldable=True),
         _tool("retract_relation", RetractRelation, retract_relation),
