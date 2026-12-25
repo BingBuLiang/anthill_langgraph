@@ -50,7 +50,7 @@ LEGACY_DEPENDENCIES = {
     ),
     "evidence_result_fields": "M6: record_evidence, search_evidence, inspect_evidence",
     "cognition_result_fields": "M4: update_hypothesis, update_claim, retract_relation",
-    "communication_result_fields": "M7: request; M5: save_diagnosis",
+    "communication_result_fields": "M7: request",
 }
 
 

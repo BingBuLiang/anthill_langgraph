@@ -237,19 +237,33 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
             return False
         # A notice or ID alone cannot acknowledge a save. Match the latest tool payload
         # even when the same ID was returned again by an idempotent submission.
-        def saves(items):
-            return {item["result"]: item for item in items
-                    if item.get("name") == "save_diagnosis" and item.get("outcome") == "EXECUTED"}
+        from anthill.case.tools import saved_action_ref
 
-        visible = saves(loads(msg["content"]) for msg in projection.get("native_history", ())
-                        if msg["role"] == "tool")
+        def saves(items):
+            return {ref: item for item in items if (ref := saved_action_ref(item))}
+
+        native = projection.get("native_history", ())
+        calls = {call["id"]: call["function"]["name"] for msg in native
+                 if msg.get("role") == "assistant" for call in msg.get("tool_calls", ())}
+        visible = {}
+        for msg in native:
+            if msg.get("role") != "tool":
+                continue
+            item = loads(msg["content"])
+            if calls.get(msg.get("tool_call_id")) == "save_diagnosis" and item.get("status") in {"SAVED", "UNCHANGED"}:
+                visible[item.get("result_ref")] = item
+            else:
+                visible.update(saves((item,)))
         visible.update(saves(projection.get("feedback", ())))
         saved = saves(row for _, row in tx.actor_events(case_id, actor, kinds=("action",)))
         for ref in results:
-            if ref not in saved or ref not in visible or any(
-                visible[ref].get(key) != value for key, value in saved[ref].items()
-                if key not in {"actor", "kind", "ordinal", "turn"}
-            ):
+            if ref not in saved or ref not in visible:
+                return False
+            if "feedback" in saved[ref]:
+                if any(visible[ref].get(key) != value for key, value in saved[ref]["feedback"].items()):
+                    return False
+            elif any(visible[ref].get(key) != value for key, value in saved[ref].items()
+                     if key not in {"actor", "kind", "ordinal", "turn"}):
                 return False
     receipts = [e["sequence"] for e in context["events"] if e["sequence"] in confirmed]
     tx.confirm(case_id, actor, turn, receipts)

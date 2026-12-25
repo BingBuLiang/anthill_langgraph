@@ -3,7 +3,7 @@
 from hashlib import sha256
 from json import dumps, loads
 
-from anthill.case.tools import result_feedback
+from anthill.case.tools import result_feedback, saved_action_ref
 from anthill.context.decision_history import Delivery, Receipt
 from anthill.context.decision_projection import DecisionInputs
 from anthill.context.recall import turn_refs
@@ -124,8 +124,8 @@ def decision_inputs(tx, case, actor, *, allow_absent_content=False):
     saves, actions, revised = {}, {}, set()
     for seq, action in tx.actor_events(case, actor, kinds=("action",)):
         actions[action["turn"], action["ordinal"]] = seq, action
-        if action["name"] == "save_diagnosis" and action["outcome"] == "EXECUTED":
-            saves[action["result"]] = action["turn"]
+        if (ref := saved_action_ref(action)):
+            saves[ref] = action["turn"]
         if action["name"] == "update_hypothesis" and action["outcome"] == "EXECUTED":
             result = action_feedback(action) or {}
             if any(row.get("outcome") == "REVISED" for row in result.get("hypotheses", ())):

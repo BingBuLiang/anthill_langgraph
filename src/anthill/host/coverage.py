@@ -22,33 +22,6 @@ from anthill.host.tools import tool_arguments
 from anthill.topology.query import source_lookup
 
 
-def outstanding_work(tx, case_id, actor, instances):
-    """A claimed turn spans inference, external reads and the uncommitted action suffix."""
-    related = {key for key, row in instances.items() if row["task_id"] == ROOT_TASK}
-    for rid, (caller, callee) in tx.relations(case_id).items():
-        if caller in related or callee in related:
-            return f"Request {rid} is still open. Await its report or cancel it if obsolete."
-    for _, event in tx.pending(case_id, actor):
-        if event["kind"] == "feature_discovered":
-            return f"Review the new features on {event['device']} before finishing."
-        if event["kind"] == "closed":
-            return f"Review the outcome of {event['request_id']} before finishing."
-        if event.get("message_id"):
-            message = tx.message(case_id, event["message_id"])
-            if message["primitive"] in {"INFORM", "REPORT", "HANDOFF"}:
-                return f"Review the incoming {message['primitive']} before finishing."
-    for key, row in instances.items():
-        turn = row["turn"]
-        if key == actor or not turn or row["status"] == "DONE":
-            continue
-        # Scoping works on behalf of the root without its own diagnostic task.
-        if key not in related and not (row["task_id"] is None and row["capability"] == SCOPING):
-            continue
-        _, reply, _ = tx.turn(case_id, turn)
-        if reply is None or len(tx.actions(case_id, turn)) < len(reply["tool_calls"]):
-            return "Investigation is still in progress. Await and review its findings."
-
-
 def _pending_config(tx, case, actor, instances, journal, devices):
     """WAIT and REPORT can suspend a reader before its next tool feedback."""
     readers = {

@@ -201,7 +201,8 @@ def _check_report_refutations(target, field, current, delivered):
             {"report": mid} if target in delivered.get(mid, ()) else {"withheld": True}
         )}
         for (mid, pin), item in current.items()
-        if pin == target and item["coverage"] == "FULL_MECHANISM" and item["verdict"] == "REFUTED"
+        if pin == target and item["coverage"] == "FULL_MECHANISM"
+        and item["verdict"] == "REFUTED" and item["source_pins"]
     ]
     if conflicts:
         raise ReferenceIssue(
@@ -247,9 +248,15 @@ def select_support(action, current, delivered, result_ref):
             if target == action.hypothesis and target in delivered.get(mid, ())
             and full_support(review)
         ]
-        if result_ref is not None or len(matches) != 1:
-            _check_report_refutations(action.hypothesis, "reports", current, delivered)
+        _check_report_refutations(action.hypothesis, "reports", current, delivered)
+        if result_ref is not None or not matches:
             raise ContractViolation("RCA_INDEPENDENT_HVA_REPORT_REQUIRED")
+        if len(matches) > 1:
+            raise ReferenceIssue(
+                "RCA", "AMBIGUOUS_REPORT_SELECTION", "reports", "",
+                guidance="Multiple delivered reports support this mechanism. Select the reports to use.",
+                details={"target": action.hypothesis, "reports": matches},
+            )
         action = action.model_copy(update={"reports": tuple(matches)})
     return action
 

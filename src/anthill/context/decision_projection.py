@@ -3,6 +3,7 @@
 from copy import deepcopy
 from dataclasses import dataclass
 
+from anthill.case.tools import saved_action_ref
 from anthill.context.decision_history import Delivery, History, Turn, UnprovenHistory, reconstruct
 from anthill.context.decision_selection import Selection, classify, select
 from anthill.contracts.errors import ContractViolation, PermissionDenied
@@ -251,10 +252,9 @@ def check_pending_saves(decisions: Decisions, native, notices):
         if not pending:
             return
         for action in turn.actions:
-            if (action and action["name"] == "save_diagnosis" and action["outcome"] == "EXECUTED"
-                    and action["result"] in pending):
+            if action and (ref := saved_action_ref(action)) in pending:
                 if turn.turn not in native:
                     raise ContractViolation("DECISION_PENDING_SAVE")
-                pending.remove(action["result"])
+                pending.remove(ref)
     if pending:
         raise ContractViolation("DECISION_PENDING_SAVE")

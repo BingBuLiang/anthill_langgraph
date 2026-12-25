@@ -32,9 +32,9 @@ LEGACY_DEPENDENCIES = {
         "M6: read_observation, read_cli, search_observations, recall_context, "
         "inspect_evidence"
     ),
-    "evidence_and_diagnosis_writes": "M6: record_evidence; M5: save_diagnosis",
+    "evidence_writes": "M6: record_evidence",
     "cognition_effects": "M4: cognition writes",
-    "protocol_action_recovery": "M7: request; M5: finish_diagnosis",
+    "protocol_action_recovery": "M7: request",
 }
 
 
@@ -163,20 +163,17 @@ def recovery_guidance(visible, menu):
     receipts = view.get("feedback", ())
     names = {r["name"] for r in receipts}
     ids = {r["native_tool_call_id"] for r in receipts
-           if r["name"] in {"record_evidence", "save_diagnosis"} and "native_tool_call_id" in r}
+           if r["name"] == "record_evidence" and "native_tool_call_id" in r}
     writes = [strict_json(m["content"]) for m in view.get("native_history", ())
               if m.get("tool_call_id") in ids]
-    writes.extend(r for r in receipts if r["name"] in {"record_evidence", "save_diagnosis"}
-                  and "result" in r)
-    evidence, saved = [], []
+    writes.extend(r for r in receipts if r["name"] == "record_evidence" and "result" in r)
+    evidence = []
     for row in writes:
         result = row.get("result")
         name = row.get("name")
         if (name == "record_evidence" and isinstance(result, dict)
                 and result.get("status") == "UNCHANGED"):
             evidence.extend(result.get("evidence_refs", ()))
-        if name == "save_diagnosis" and row.get("status") == "UNCHANGED" and result:
-            saved.append(result)
     lines = [notice["guidance"]]
     reads = []
     if (visible.get("capability") == GENERAL and visible.get("owner")
@@ -191,8 +188,6 @@ def recovery_guidance(visible, menu):
             lines.append("重复读取未提供新材料，请核对已有内容或调查未覆盖的范围。")
     if evidence:
         lines.append(f"证据 {'、'.join(dict.fromkeys(evidence))} 已存在，请直接复用。")
-    if saved:
-        lines.append(f"结果 {'、'.join(dict.fromkeys(saved))} 已保存，请核对覆盖情况。")
     if notice.get("remaining_corrections") == 1 and notice["reason_code"] == "REPEATED_NO_PROGRESS":
         lines.append("仅剩一次纠正机会。继续重复可能进入等待或因停滞而终止。")
 
@@ -205,8 +200,6 @@ def recovery_guidance(visible, menu):
 
     if visible.get("outbound"):
         suggest("wait", "仅在只能靠在途回复推进时等待。")
-    elif saved:
-        suggest("finish_diagnosis", "若满足结案条件，单独一轮提交仍有效的结果。")
     if visible.get("inbound"):
         suggest("report", "若已能评估委托问题，报告证据、反证与未决条件。")
     candidates = view.get("diagnostic_hypotheses", ())
@@ -216,7 +209,7 @@ def recovery_guidance(visible, menu):
         ):
             suggest("request", "若已有版本仍待独立验证且尚未委托，发起验证。")
         suggest("update_hypothesis", "若现有假设的机制、对象或依据有变化，修订该假设。")
-    elif not saved:
+    else:
         suggest("update_hypothesis", "若已有可检验的因果解释，登记假设。")
     if "query_topology" in names:
         suggest("read_cli", "若仍缺设备事实，选择能区分候选解释的新命令。")
@@ -688,25 +681,10 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
                 )
             advice = (detail.get("guidance") or detail.get("next_step") or detail.get("detail")
                       or event.get("guidance") or detail.get("message"))
-            if name == "finish_diagnosis" and (detail.get("repair") in {"Result", "reasoning"} or code in {
-                "DIAGNOSIS_BASIS_NOT_DELIVERED", "CTBENCH_ANSWER_FIELDS",
-            }):
-                notice.update(
-                    repair=detail.get("repair", "Result"),
-                    reason="The Result is unchanged. Repeating finish_diagnosis cannot repair this error.",
-                )
-                if not detail.get("repair"):
-                    advice = "Correct the field with save_diagnosis and select the new Result."
             if advice:
                 notice["guidance"] = advice
             elif detail.get("reason"):
                 notice["guidance"] = "See the admission reason and commands in the tool response."
-        elif name == "save_diagnosis" and notice["status"] == "UNCHANGED":
-            notice.update(
-                reason="This diagnosis result is already saved.",
-                guidance="Reuse the saved Result ID. If the diagnosis is ready to close, "
-                         "use finish_diagnosis in a separate turn.",
-            )
         else:
             notice.update(reason="Same execution result. No distinct result recorded.")
         if result.get("cli_status"):

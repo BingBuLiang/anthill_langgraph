@@ -180,12 +180,3 @@ def check_selection(results, task):
     duplicates = [", ".join(group) for group in chosen.values() if len(group) > 1]
     if duplicates:
         conflict("Select only one Result per RCA. Overlapping Results: " + " / ".join(duplicates))
-    if all(row.decision == DiagnosisDecision.CONCLUDE for row in results):
-        covered = {item.symptom for row in results for item in row.contributions}
-        missing = {s.symptom_id for s in task.goal.symptoms} - covered
-        if missing:
-            raise ReferenceIssue(
-                "RCA", "UNEXPLAINED_SYMPTOMS", "references", "",
-                guidance="Investigate remaining symptoms, select another Result or save an explicit partial diagnosis.",
-                details={"unexplained_symptoms": sorted(missing)},
-            )

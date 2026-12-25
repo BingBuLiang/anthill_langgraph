@@ -12,7 +12,7 @@ from anthill.host.dispatch import start
 from anthill.host.executor import runtime_hooks, validate_runtime_input
 from anthill.host.loop import recover_terminal, run_case
 from anthill.host.policy import ReadPermissionPolicy, default_read_policy, resolve_policy
-from anthill.host.results import admit_finish
+from anthill.case.results import admit_finish
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.inventory import AttestedInventory
 from anthill.reasoning.tools import recover_cognition

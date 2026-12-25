@@ -14,7 +14,6 @@ from anthill.contracts.base import DuplicateJSONKey, StrictModel, strict_json
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.history import VERIFIER
 from anthill.host.validation import compact_schema, schema_issue, validation_detail
-from anthill.reasoning.result_proposals import Finish
 
 
 def tool_failure(
@@ -233,7 +232,7 @@ class Wait(StrictModel):
     active. Pending input or a correctable report rejection can keep you runnable."""
 
 
-ACTIONS = {**MESSAGE_TOOLS, "wait": Wait, "finish_diagnosis": Finish}
+ACTIONS = {**MESSAGE_TOOLS, "wait": Wait}
 
 
 def _declare_action_metadata():
@@ -286,4 +285,4 @@ def validate_action(name, arguments):
             "INVALID_ACTION", code="INVALID_ACTION", stage="TOOL_ARGUMENT_VALIDATION",
             detail=validation_detail(error, model.model_json_schema(), redact_unknown=True),
         ) from None
-    return parsed.internal() if isinstance(parsed, Finish) else parsed.model_dump(exclude_none=True)
+    return parsed.model_dump(exclude_none=True)

@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 from hashlib import sha256
 from json import dumps, loads
 
+from anthill.case.tools import saved_action_ref
 from anthill.context.decision_projection import investigation_sources
 from anthill.context.decision_projection import prepare as native_messages
 from anthill.context.decision_selection import classify
@@ -373,14 +374,16 @@ def _pending_saves(messages, units, notices):
     for turn, _, first, last in reversed(units):
         if not pending:
             break
+        calls = {call["id"]: call["function"]["name"]
+                 for call in messages[first].get("tool_calls", ())}
         for msg in reversed(messages[first + 1 : last]):
             action = loads(msg["content"])
-            if (
-                action.get("name") == "save_diagnosis"
-                and action.get("outcome") == "EXECUTED"
-                and action["result"] in pending
-            ):
-                pending.remove(action["result"])
+            if calls.get(msg.get("tool_call_id")) == "save_diagnosis" and action.get("status") in {"SAVED", "UNCHANGED"}:
+                ref = action.get("result_ref")
+            else:
+                ref = saved_action_ref(action)
+            if ref in pending:
+                pending.remove(ref)
                 protected.add(turn)
     return protected
 

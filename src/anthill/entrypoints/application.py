@@ -18,7 +18,7 @@ from anthill.entrypoints.presentation import (
 from anthill.evidence.observations import ContextEpochs
 from anthill.host import budget as resources
 from anthill.host.budget import CASE_MODEL_SECONDS
-from anthill.host.results import valid_saved_results
+from anthill.case.results import valid_saved_results
 from anthill.host.runtime import check_recovery, execution_limits, recovery_state, run_diagnosis
 from anthill.infrastructure.diagnosis_trace import (
     DiagnosisTrace,

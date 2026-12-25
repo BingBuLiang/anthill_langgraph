@@ -15,12 +15,6 @@ from hashlib import sha256
 from json import dumps
 from re import fullmatch
 
-from anthill.case.tools import (
-    diagnosis_validation,
-    finish_validation,
-    result_reference,
-    result_rejection,
-)
 from anthill.communication.tools import (
     MESSAGE_TOOLS,
     HandoffReferencesDenied,
@@ -61,8 +55,7 @@ def topology_changed(event):
 REMOVAL_CONDITIONS = {
     "material_read_facts": "M6 (read_observation/read_cli/search_observations/recall_context)",
     "evidence_result_fields": "M6 (record_evidence/inspect_evidence/search_evidence)",
-    "communication_result_fields": "M7 (request/report/handoff/inform/cancel_request/wait); "
-                                   "M5 (save_diagnosis/finish_diagnosis)",
+    "communication_result_fields": "M7 (request/report/handoff/inform/cancel_request/wait)",
     "feedback_error_enrichment": "M2-M7 per migrated tool; delete with the last old tool",
 }
 
@@ -278,8 +271,8 @@ def savepointless_action(name):
 
 
 def legacy_executed_feedback(name, value):
-    """Old-contract tools wrap their wire result, except save_diagnosis."""
-    return value if name == "save_diagnosis" else {"result": value}
+    """Wrap an old-contract tool's wire result."""
+    return {"result": value}
 
 
 def has_guarded_read(tools):
@@ -335,15 +328,9 @@ def validation_rejection(tx, case_id, name, args, error, schema):
     argument_issue = protocol_issue(args, schema)
     feedback = {
         "outcome": "REJECTED", "reason_code": "INVALID_ACTION",
-        "detail": validation_detail(
-            error, schema, redact_unknown=True,
-            report_targets=args["reports"] if name == "save_diagnosis"
-            and args.get("kind") == "PARTIAL" and isinstance(args.get("reports"), dict) else (),
-        ),
+        "detail": validation_detail(error, schema, redact_unknown=True),
     }
-    if name == "save_diagnosis":
-        diagnosis_validation(args, feedback)
-    elif name == "read_observation":
+    if name == "read_observation":
         explain_empty_range(tx, case_id, args, feedback["detail"])
     return feedback, argument_issue
 
@@ -358,9 +345,6 @@ def malformed_rejection(name, args, error):
         feedback["detail"] = error.detail
         if name in ACTIONS and error.code == "INVALID_ACTION":
             argument_issue = protocol_issue(args, ACTIONS[name].model_json_schema())
-        # Keep existing repair guidance when a malformed pin fails before domain admission.
-        if name == "finish_diagnosis":
-            finish_validation(feedback, error)
     return feedback, argument_issue
 
 
@@ -412,8 +396,6 @@ def contract_rejection(tx, case_id, actor, name, args, error):
             detail["reference"] = error.ref[:160]
         if name == "read_cli" and "current_ref" in error.details:
             detail["current_ref"] = error.details["current_ref"]
-        if name in {"save_diagnosis", "finish_diagnosis"}:
-            detail = result_reference(tx, case_id, actor, name, args, error)
         feedback["detail"] = [detail]
     return feedback
 
@@ -430,8 +412,6 @@ def apply_legacy_feedback(tx, case_id, actor, name, args, feedback, previous_den
             feedback["guidance"] = f"{name} is not available this turn. Choose a listed tool."
         elif code in REJECTION_GUIDANCE:
             feedback["guidance"] = REJECTION_GUIDANCE[code]
-    if name in {"save_diagnosis", "finish_diagnosis"} and feedback["outcome"] == "REJECTED":
-        result_rejection(feedback)
     if name in {"read_cli", "cancel_request"} and feedback["outcome"] == "REJECTED":
         if "result" not in feedback:
             feedback["result"] = rejection_result(feedback)

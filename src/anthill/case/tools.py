@@ -1,11 +1,87 @@
 """Derive GDA coverage feedback from submitted Results and current Case records."""
 
+from dataclasses import dataclass
 from re import fullmatch
 
+from pydantic import ValidationError
+
+from anthill.contracts.errors import DomainError
 from anthill.contracts.references import ReferenceIssue
+from anthill.evidence.raw_outputs import RawOutputError
 from anthill.reasoning.result_proposals import SaveDiagnosis, result_field
 
 RESULT_WRITE_EVENTS = frozenset({"propose_result", "save_diagnosis"})
+
+
+@dataclass(frozen=True)
+class DiagnosisCapability:
+    tx: object
+    case_id: str
+    actor: str
+    snapshot: object
+    check_output: object
+    propose_result: object
+
+    def save(self, action):
+        existing = {event["ref"] for event in self.tx.diagnosis_events(self.case_id)
+                    if event["kind"] == "result_proposed"}
+        with self.tx.savepoint():
+            ref = submit_result(
+                self.tx, self.case_id, self.actor, action, snapshot=self.snapshot,
+                check_output=self.check_output, propose_result=self.propose_result,
+            )
+        return {"status": "UNCHANGED" if ref in existing else "SAVED", "result_ref": ref}
+
+
+class SaveDiagnosisTool:
+    name = "save_diagnosis"
+    input_model = SaveDiagnosis
+    description = "Save one diagnosis without ending the investigation."
+    foldable = True
+    resident_fields = ()
+
+    def execute(self, arguments, context):
+        try:
+            action = self.input_model.model_validate(arguments)
+            return context.save(action)
+        except ValidationError as error:
+            def path(loc):
+                result = ""
+                for item in loc:
+                    result += f"[{item}]" if isinstance(item, int) else ("." if result else "") + item
+                return result or "$"
+            return {"status": "FAILED", "errors": [
+                {"path": path(issue["loc"]) if issue["loc"] else issue.get("ctx", {}).get("field", "$"),
+                 "message": issue["msg"]}
+                for issue in error.errors()
+            ]}
+        except ReferenceIssue as error:
+            return {"status": "FAILED", "errors": [{"path": error.field, "message": error.guidance,
+                     **({"current_ref": error.details["current_ref"]} if "current_ref" in error.details else {}),
+                     **({"refs": [row["source"] for row in error.details.get("conflicts", ()) if row.get("source")]}
+                        if any(row.get("source") for row in error.details.get("conflicts", ())) else {})}]}
+        except RawOutputError:
+            raise
+        except DomainError as error:
+            if str(error).startswith("EVIDENCE_ARCHIVE_INTEGRITY"):
+                raise
+            return {"status": "FAILED", "errors": [{"path": "$", "message": str(error)}]}
+
+
+def saved_action_ref(row):
+    """Read a successful save from either feedback or historical action records."""
+    if row.get("name") not in RESULT_WRITE_EVENTS:
+        return None
+    feedback = row.get("feedback")
+    if isinstance(feedback, dict):
+        if row.get("outcome") == "EXECUTED" and feedback.get("status") in {"SAVED", "UNCHANGED"}:
+            return feedback.get("result_ref")
+        return None
+    if row.get("status") in {"SAVED", "UNCHANGED"}:
+        return row.get("result_ref") or row.get("result")
+    if row.get("outcome") == "EXECUTED":
+        return row.get("result")
+    return None
 
 
 def result_feedback(log, actor):
@@ -16,8 +92,7 @@ def result_feedback(log, actor):
             continue
         if row["kind"] == "result_proposed":
             saved[row["ref"]] = pending[row["ref"]] = row
-        elif row["kind"] == "action" and row["name"] in RESULT_WRITE_EVENTS and row["outcome"] == "EXECUTED":
-            ref = row["result"]
+        elif row["kind"] == "action" and (ref := saved_action_ref(row)) in saved:
             # Reusing an identical submission also makes it the latest one.
             saved[ref] = saved.pop(ref)
             pending[ref] = saved[ref]
@@ -25,50 +100,6 @@ def result_feedback(log, actor):
             for ref in row["refs"]:
                 pending.pop(ref, None)
     return saved, list(pending.values())
-
-
-def saved_result_coverage(case, reference, rows, valid, candidates, requests, devices, reads):
-    """Describe the save-time snapshot. Reading a device makes no causal assertion."""
-    saved, selected, covered = [], set(), set()
-    for ref, row in rows.items():
-        action = row["proposal"]
-        pin = action.get("hypothesis")
-        saved.append({
-            "result_ref": ref, "kind": action["kind"], "valid": ref in valid,
-            "summary": (action.get("summary") or action.get("reason") or "")[:240],
-            **({"hypothesis": pin, "reports": action["reports"]} if pin else {}),
-        })
-        if ref in valid and pin:
-            selected.add(pin)
-            covered.update(item["symptom"] for item in action["explained_symptoms"])
-    action = rows[reference]["proposal"]
-    symptoms = {item.symptom_id for item in case.task.goal.symptoms}
-    return {
-        "result": reference, "saved_results": saved,
-        "explained_symptoms": sorted(item["symptom"] for item in action.get("explained_symptoms", ())),
-        "unexplained_symptoms": sorted(symptoms - covered),
-        "diagnostic_progress": {
-            "known_devices": sorted(devices), "read_devices": sorted(reads),
-            "unread_devices": sorted(devices - reads.keys()),
-            "commands": {device: sorted(commands) for device, commands in reads.items()},
-            "open_hypotheses": sorted(candidates.keys() - selected),
-            "reviews": {pin: item["reports"] for pin, item in candidates.items() if item["reports"]},
-            "pending_requests": requests,
-        },
-        "checks": {
-            "result_admitted": True,
-            "task_output_valid": True if action["kind"] == "CONCLUDE" and case.task.output_spec
-            and case.task.output_spec.adapter_options else None,
-        },
-        "guidance": "Explained symptoms may have additional independent causes. Device reads show "
-                    "observation availability. Assess each relevant device's causal role separately. "
-                    "Hypotheses and reviews cover only identified mechanisms. Empty lists do not "
-                    "establish that all causes have been found. Before finishing, review unexplained "
-                    "anomalies and consider whether service would recover if all confirmed faults "
-                    "were absent. Investigate gaps that could change the diagnosis or preserve material "
-                    "uncertainty in a partial result. Use finish_diagnosis in a later turn when "
-                    "justified. Selected Results and sources will be revalidated.",
-    }
 
 
 def submit_result(tx, case_id, actor, action: SaveDiagnosis, *, snapshot, check_output, propose_result):
@@ -82,67 +113,10 @@ def submit_result(tx, case_id, actor, action: SaveDiagnosis, *, snapshot, check_
         raise
 
 
-def finish_result_field(tx, case_id, actor, args, error):
-    refs = args.get("references", ())
-    ref = error.details.get("result_ref") or (refs[0] if len(refs) == 1 else None)
-    saved = tx.saved_result(case_id, ref) if ref else None
-    proposal = saved["proposal"] if saved and saved["actor"] == actor else None
-    return result_field(error.field, proposal)
-
-
 _PARTIAL_BASIS = (
     "In sources, cite Evidence excerpts you have read or exact delivered grounded Claim versions. "
-    "In reports, you may map exact current hypothesis versions to delivered reports with "
-    "substantive evidence. No Result was saved."
+    "In reports, cite delivered reports with substantive evidence. No Result was saved."
 )
-
-
-def diagnosis_validation(args, feedback):
-    kind = args.get("kind", "CONCLUDE")
-    detail = list(feedback["detail"])
-    for key in SaveDiagnosis.required_fields(kind):
-        if not args.get(key) and not any(row["field_path"] == key for row in detail):
-            detail.append({
-                "field_path": key, "error_type": "missing",
-                "message": f"Supply {key} for {kind}. No Result was saved.",
-            })
-    if kind == "PARTIAL" and not args.get("sources") and not args.get("reports"):
-        detail.append({
-            "field_path": "sources", "error_type": "missing_basis",
-            "message": _PARTIAL_BASIS,
-        })
-    feedback["detail"] = detail
-
-
-def finish_validation(feedback, error):
-    first = error.detail[0]
-    if all(
-        str(item["field_path"]).split("[")[0] == "results"
-        and item["error_type"] in {"missing", "too_short", "string_pattern_mismatch"}
-        for item in error.detail
-    ):
-        feedback["reason_code"] = "FINISH_PROPOSAL_REQUIRED"
-        guidance = "Select at least one Result saved by save_diagnosis in finish_diagnosis.results."
-        feedback["detail"] = [{
-            "code": feedback["reason_code"], "field_path": first["field_path"],
-            "message": guidance, "next_step": guidance, "repair": "FINISH",
-        }]
-
-
-_RESULT_DETAILS = ("target", "conflicts", "report_targets", "reference", "current_ref", "required", "referenceable")
-
-
-def result_reference(tx, case_id, actor, name, args, error):
-    field = finish_result_field(tx, case_id, actor, args, error) if name == "finish_diagnosis" else error.field
-    return {
-        **({"reference": error.ref} if error.ref else {}),
-        "stage": "REFERENCE_VALIDATION", "code": error.code, "field_path": field[:160],
-        "message": str(error.details.get("message", error.guidance))[:1200],
-        "next_step": error.guidance[:1200],
-        "repair": error.details.get("repair", "FINISH" if name == "finish_diagnosis" else "Result"),
-        **{key: error.details[key] for key in ("result_ref", "unexplained_symptoms", *_RESULT_DETAILS)
-           if key in error.details},
-    }
 
 
 def public_result_issue(issue, actor):
@@ -156,24 +130,6 @@ def public_result_issue(issue, actor):
             row["owned_by_you"] = row.pop("owner") == actor
         rows.append(row)
     return {**issue, "conflicts": rows}
-
-
-def result_rejection(feedback):
-    errors = []
-    for issue in feedback.get("detail") or ({"field_path": "$"},):
-        item = {
-            "field": issue["field_path"], "code": issue.get("code") or feedback["reason_code"],
-            "guidance": (issue.get("message") if feedback["reason_code"] == "CTBENCH_ANSWER_FIELDS" else None)
-            or issue.get("next_step") or issue.get("message") or feedback.get("guidance")
-            or "Review the available Results and correct the input before retrying.",
-        }
-        if issue.get("result_ref"):
-            item["result"] = issue["result_ref"]
-        if issue.get("unexplained_symptoms"):
-            item["unexplained_symptoms"] = issue["unexplained_symptoms"]
-        item.update({k: issue[k] for k in _RESULT_DETAILS if k in issue})
-        errors.append(item)
-    feedback["result"] = {"status": "REJECTED", "errors": errors}
 
 
 def reject_result(error, field, result_ref, action, current, delivered, report_guidance):

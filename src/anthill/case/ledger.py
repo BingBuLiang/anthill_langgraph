@@ -29,8 +29,8 @@ class LedgerEntry(StrictModel):
         description="Feature name. Omit for device progress; never send null for device progress.",
     )
     status: LedgerStatus = Field(
-        description="Only INVESTIGATED and IRRELEVANT close a row. UNRESOLVED means a gap "
-        "may change the diagnosis.",
+        description="INVESTIGATED, IRRELEVANT and UNRESOLVED record a reviewed responsibility. "
+        "UNRESOLVED retains a gap that may change the diagnosis.",
     )
     refs: list[str] = Field(
         default_factory=list,

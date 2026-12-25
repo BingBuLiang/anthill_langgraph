@@ -38,7 +38,7 @@ class ConcludeAction(StrictModel):
         default=(), max_length=32, description="Additional causal grounds.",
     )
     explained_symptoms: tuple[SymptomContribution, ...] = Field(
-        min_length=1,
+        default=(),
         max_length=32,
         description="Explain this mechanism’s contribution to each covered symptom.",
     )

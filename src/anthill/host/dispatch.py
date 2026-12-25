@@ -8,15 +8,15 @@ from time import time
 
 from pydantic import ValidationError
 
+from anthill.case.finish import finish_references, outstanding_work, readiness, reference_feedback
 from anthill.case.records import CaseStatus
-from anthill.case.tools import RESULT_WRITE_EVENTS, result_feedback
 from anthill.communication.tools import close_request, send
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue
 from anthill.evidence.tools import ReadObservation
 from anthill.host.budget import BudgetLedger, BudgetResource
 from anthill.host.cognition_refs import bind_refs
-from anthill.host.coverage import complete_coverage, outstanding_work
+from anthill.host.coverage import complete_coverage
 from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
 from anthill.host.history import GENERAL, SCOPING, VERIFIER, formal_request, request_execution
 from anthill.host.instances import ROOT_TASK, create_agent
@@ -100,6 +100,9 @@ def _feedback_rejection(error, name, args, schema=None):
         return "REJECTED", "COMMAND_DENIED", _public_failure(
             "The requested command is denied by the current read policy. Choose an authorized command for this device."
         )
+    if name == "finish_diagnosis" and isinstance(error, ReferenceIssue):
+        path, message = reference_feedback(error)
+        return "REJECTED", error.code, _public_failure(message, path=path)
     if isinstance(error, ContractViolation):
         code = getattr(error, "code", str(error).partition(":")[0])
         message = (
@@ -231,92 +234,33 @@ def drain_cleanup(tx, case_id):
                   outcome="CANCELLED", reason_code="CASE_TERMINAL")
 
 
-def _coverage_review(tx, case_id, actor, journal, rows=None):
-    # Only the root task can issue this event. A committed action is not an inbox receipt.
-    if tx.instances(case_id)[actor]["task_id"] != ROOT_TASK:
-        return None
-    if any(event["kind"] == "coverage_review" for event in journal):
-        if any(event["kind"] == "coverage_review" for _, event in tx.confirmed(case_id, actor)):
-            return None
-        return {"outcome": "REJECTED", "reason_code": "REVIEW_PENDING",
-                "guidance": "Not finished. Review the pending coverage reminder before retrying."}
-
-    items = [
-        {key: row[key] for key in ("device", "feature", "status")}
-        for row in (rows if rows is not None else tx.ledger_entries(case_id, ROOT_TASK))
-        if row["status"] in {"PENDING", "INVESTIGATING"}
-    ]
-    if not items:
-        return None
-    guidance = (
-        "Not finished. Review the open items at the first finish attempt. Continue investigation "
-        "if relevant or call finish_diagnosis again. Saved results remain unchanged."
-        if rows is None else
-        "Not finished. Resolve open items before complete, or retain gaps for partial "
-        "diagnosis or abstention. Saved results remain unchanged."
-    )
-    sequence = tx.record(case_id, kind="coverage_review", guidance=guidance, open_items=items)
-    tx.enqueue(case_id, actor, sequence)
-    return {"outcome": "REJECTED", "reason_code": "COVERAGE_REVIEW", "guidance": guidance}
-
-
 def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
     """A single BEGIN IMMEDIATE snapshot covers admission and finalization."""
     owner, limits = tx.execution(case_id)
     if owner != actor or admit_finish is None or not authorize(tx, case_id, actor, "finish", actor):
         raise ValueError("POLICY_DENIED")
     journal = tx.diagnosis_events(case_id)
-    _, pending = result_feedback(journal, actor)
     _, reply, _ = tx.turn(case_id, identity[0])
-    if pending or any(call["function"]["name"] in RESULT_WRITE_EVENTS for call in reply["tool_calls"]):
-        raise ReferenceIssue(
-            "RESULT", "FEEDBACK_PENDING", "references", "",
-            guidance="Call finish_diagnosis in a separate model turn after receiving coverage feedback for saved Results.",
-        )
+    if len(reply["tool_calls"]) != 1:
+        return {"outcome": "REJECTED", "reason_code": "FINISH_SEPARATE_TURN_REQUIRED",
+                "guidance": "Review feedback, then call finish_diagnosis alone in a new turn."}
     basis = tx.changes
-    result = admit_finish(tx, case_id, actor, args["references"])
+    result = admit_finish(tx, case_id, actor, args)
     if tx.changes != basis or tx.execution(case_id)[0] != actor:
         raise ContractViolation("ADMISSION_CHANGED")
     if result is None:
         raise ContractViolation("ADMISSION_REJECTED")
     if time() >= limits["deadline"]:
         raise ContractViolation("DEADLINE_REACHED")
-    rows, gap = None, None
-    if result.diagnostic_decision == "complete":
-        if len(reply["tool_calls"]) != 1:
-            return {"outcome": "REJECTED", "reason_code": "FINISH_SEPARATE_TURN_REQUIRED",
-                    "guidance": "Review feedback, then call finish_diagnosis alone in a new turn."}
-        instances = tx.instances(case_id)
-        if instances[actor]["task_id"] != ROOT_TASK:
-            raise ContractViolation("FINISH_ROOT_REQUIRED")
-        if work := outstanding_work(tx, case_id, actor, instances):
-            return {"outcome": "REJECTED", "reason_code": "INVESTIGATION_PENDING",
-                    "guidance": work}
-        rows, gap = complete_coverage(
-            tx, case_id, actor, instances, journal,
-            authorize(tx, case_id, actor, "menu", "read_observation"),
-        )
-        if rows is None:
-            return {"outcome": "REJECTED", "reason_code": "INVESTIGATION_PENDING",
-                    "guidance": gap}
-    elif result.diagnostic_decision == "partial":
-        # Mixed selections skip outstanding_work, but GDA must see objections to confirmed faults.
-        confirmed = {
-            pin for row in result.results if row.decision == "CONCLUDE" for pin in row.mechanisms
-        }
-        for _, event in tx.pending(case_id, actor):
-            if event["kind"] != "closed" or event.get("outcome") != "REPORTED":
-                continue
-            report = tx.message(case_id, event["message_id"])
-            if (report.get("hypothesis") in confirmed and report.get("coverage") == "PARTIAL"
-                    and report.get("verdict") == "REFUTED"):
-                return {"outcome": "REJECTED", "reason_code": "INVESTIGATION_PENDING",
-                        "guidance": "Review the incoming partial refutation before finishing."}
-    if review := _coverage_review(tx, case_id, actor, journal, rows):
-        return review
-    if gap:
-        return {"outcome": "REJECTED", "reason_code": "COVERAGE_INCOMPLETE",
-                "guidance": gap + " Keep unresolved gaps for partial diagnosis or abstention."}
+    instances = tx.instances(case_id)
+    if instances[actor]["task_id"] != ROOT_TASK:
+        raise ContractViolation("FINISH_ROOT_REQUIRED")
+    if rejection := readiness(
+        tx, case_id, actor, instances, journal,
+        authorize(tx, case_id, actor, "menu", "read_observation"),
+        complete_coverage=complete_coverage,
+    ):
+        return rejection
     if time() >= limits["deadline"]:
         raise ContractViolation("DEADLINE_REACHED")
     tx.complete(case_id, actor, result, identity)
@@ -402,14 +346,21 @@ def dispatch(
                     "guidance": "This range is already visible. Use the existing text or inspect "
                                 "a different relevant range to obtain new information.",
                 }
+            elif name == "finish_diagnosis" and is_feedback:
+                result = _finish(
+                    tx, case_id, actor, finish_references(args), (turn, call["id"]),
+                    admit_finish, authorize,
+                )
+                if result.get("outcome") == "REJECTED":
+                    outcome, reason_code = "REJECTED", result["reason_code"]
+                    tool_feedback = _public_failure(result["guidance"])
+                    if "pending" in result:
+                        tool_feedback["pending"] = result["pending"]
+                else:
+                    outcome, tool_feedback = "EXECUTED", {"status": "ACCEPTED"}
             elif name in ACTIONS:
                 if name == "wait":
                     result = {}
-                elif name == "finish_diagnosis":
-                    result = _finish(
-                        tx, case_id, actor, args, (turn, call["id"]),
-                        admit_finish, authorize,
-                    )
                 else:
                     result = send(
                         tx, case_id, actor, name, args, roles, authorize, resolve,

@@ -269,7 +269,7 @@ class DomainTransaction:
         ).fetchone()
         return loads(row["payload"]) if row else None
 
-    def save_result(self, case_id, actor, proposal, fingerprint):
+    def save_result(self, case_id, actor, proposal, fingerprint, snapshot=None):
         # BEGIN IMMEDIATE serializes allocation. Result events are append-only.
         task_id = self.instances(case_id)[actor]["task_id"]
         row = self._db.execute(
@@ -286,7 +286,7 @@ class DomainTransaction:
         )["n"]
         ref = f"R{number}"
         self.record(case_id, kind="result_proposed", ref=ref, actor=actor, task_id=task_id,
-                    proposal=proposal, fingerprint=fingerprint)
+                    proposal=proposal, fingerprint=fingerprint, snapshot=snapshot)
         return ref
 
     def finish_digest(self, result, identity):

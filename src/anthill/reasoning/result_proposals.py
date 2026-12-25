@@ -34,7 +34,7 @@ class Output(StrictModel):
 
 
 class Location(StrictModel):
-    device: _OptionalText = Field(None, description="Omit only if sources identify one device.")
+    device: Text = Field(description="Device containing this fault.")
     object: Text = Field(description="Affected configuration property, object or operational state.")
     fault_kind: FaultKind = Field(description="Type of fault at this location.")
     sources: tuple[DiagnosisRef, ...] = Field(
@@ -47,32 +47,25 @@ class Location(StrictModel):
     )
 
 
-class Explanation(StrictModel):
-    symptom: Text = Field(description="Task symptom ID.")
-    reason: Text = Field(
-        serialization_alias="explanation",
-        description="Explain how the mechanism contributes to this symptom.",
-    )
+class PendingPartial(PartialAction):
+    """Public report IDs awaiting binding to their delivered targets."""
+
+    reports: tuple[ReportRef, ...] = ()
 
 
 _ACTIONS = {"CONCLUDE": ConcludeAction, "PARTIAL": PartialAction, "ABSTAIN": AbstainAction}
-_ReportList = Annotated[tuple[ReportRef, ...], Field(min_length=1, max_length=16)]
-_ReportMap = dict[str, tuple[ReportRef, ...]]
-_REPORT_LIST = TypeAdapter(_ReportList)
-_REPORT_MAP = TypeAdapter(_ReportMap)
 
 
 class SaveDiagnosis(StrictModel):
     """Save a Result without ending investigation of other possible faults.
-    CONCLUDE requires hypothesis, summary, locations, explains and independent full
-    support. PARTIAL requires summary, unresolved and substantive sources or reports.
-    ABSTAIN requires reason. Success returns a Result ID and progress. Rejection saves
-    nothing. Use finish_diagnosis in a later turn."""
+    CONCLUDE requires hypothesis, summary, locations and independent full support.
+    PARTIAL requires summary, unresolved and substantive sources or reports.
+    ABSTAIN requires reason. Success returns a Result ID. Rejection saves nothing."""
 
     model_config = {
         "json_schema_extra": {
             "if": {"properties": {"kind": {"const": "CONCLUDE"}}},
-            "then": {"required": ["hypothesis", "summary", "locations", "explains"]},
+            "then": {"required": ["hypothesis", "summary", "locations"]},
             "else": {
                 "if": {"properties": {"kind": {"const": "PARTIAL"}}},
                 "then": {"required": ["summary", "unresolved"]},
@@ -81,9 +74,7 @@ class SaveDiagnosis(StrictModel):
         }
     }
 
-    kind: Literal["CONCLUDE", "PARTIAL", "ABSTAIN"] = Field(
-        "CONCLUDE", description="Defaults to CONCLUDE."
-    )
+    kind: Literal["CONCLUDE", "PARTIAL", "ABSTAIN"]
     hypothesis: _OptionalHypothesis = Field(
         None, description="For CONCLUDE, copy the exact current delivered ref (H1@1) "
         "returned by update_hypothesis. Do not construct it from prose.",
@@ -95,53 +86,19 @@ class SaveDiagnosis(StrictModel):
         default=(), min_length=1, max_length=32,
         description="Grounded fault locations for CONCLUDE.",
     )
-    explains: tuple[Explanation, ...] = Field(
-        default=(), min_length=1, max_length=32, serialization_alias="explained_symptoms",
-        description="Symptom contributions for CONCLUDE.",
-    )
-    reports: _ReportList | _ReportMap = Field(
-        default=(),
-        description="Report IDs; omit if unique. PARTIAL: map exact target versions to IDs.",
+    reports: tuple[ReportRef, ...] = Field(
+        default=(), max_length=16,
+        description="Delivered report IDs; CONCLUDE may omit when support is unique.",
     )
     sources: tuple[DirectBasisRef, ...] = Field(
         default=(), max_length=32, serialization_alias="basis",
         description="Evidence IDs for excerpts you have read or exact delivered grounded "
-        "Claim versions for CONCLUDE or PARTIAL.",
-    )
-    relation_refs: tuple[Text, ...] = Field(
-        (), description="Delivered rel: IDs discussed in the conclusion.",
-    )
-    decisive_counterevidence: bool = Field(
-        False, description="True when unresolved contradictions prevent a complete conclusion.",
-    )
-    limitations: tuple[Text, ...] = Field(
-        default=(), max_length=16, description="Limits on the findings or investigation.",
+        "Claim versions for PARTIAL.",
     )
     unresolved: tuple[Text, ...] = Field(
-        default=(), max_length=16,
-        description="Remaining gaps. Required for PARTIAL. At most eight for ABSTAIN.",
+        default=(), max_length=16, description="Remaining gaps for PARTIAL or ABSTAIN."
     )
-    hypotheses: tuple[HypothesisRef, ...] = Field(
-        default=(), max_length=16, description="Current delivered hypothesis references for PARTIAL."
-    )
-    follow_up: _OptionalText = Field(None, description="PARTIAL or ABSTAIN only.")
     reason: _OptionalText = Field(None, description="ABSTAIN only.")
-
-    @field_validator("reports", mode="plain", json_schema_input_type=_ReportList | _ReportMap)
-    @classmethod
-    def _reports(cls, value, info: ValidationInfo):
-        # Validate only the selected shape, not both sides of a union.
-        if info.data.get("kind") == "PARTIAL":
-            if not isinstance(value, dict):
-                raise PydanticCustomError(
-                    "diagnosis_reports", "Map each exact target version to report IDs."
-                )
-            return _REPORT_MAP.validate_python(value)
-        if isinstance(value, dict):
-            raise PydanticCustomError(
-                "diagnosis_reports", "List report IDs, or omit reports if unique."
-            )
-        return _REPORT_LIST.validate_python(value)
 
     @field_validator("*", mode="before")
     @classmethod
@@ -150,8 +107,11 @@ class SaveDiagnosis(StrictModel):
         if (
             key
             and kind
-            and (cls.model_fields[key].serialization_alias or key)
-            not in _ACTIONS[kind].model_fields
+            and key not in {
+                "CONCLUDE": {"kind", "hypothesis", "summary", "locations", "reports"},
+                "PARTIAL": {"kind", "summary", "sources", "reports", "unresolved"},
+                "ABSTAIN": {"kind", "reason", "unresolved"},
+            }[kind]
         ):
             raise PydanticCustomError(
                 "diagnosis_inapplicable_field",
@@ -162,13 +122,11 @@ class SaveDiagnosis(StrictModel):
 
     @classmethod
     def required_fields(cls, kind):
-        if not isinstance(kind, str) or kind not in _ACTIONS:
-            return ()
-        fields = _ACTIONS[kind].model_fields
-        return tuple(
-            key for key, field in cls.model_fields.items()
-            if (internal := fields.get(field.serialization_alias or key)) and internal.is_required()
-        )
+        return {
+            "CONCLUDE": ("hypothesis", "summary", "locations"),
+            "PARTIAL": ("summary", "unresolved"),
+            "ABSTAIN": ("reason",),
+        }.get(kind, ())
 
     @model_validator(mode="after")
     def _check_kind(self) -> Self:
@@ -179,6 +137,10 @@ class SaveDiagnosis(StrictModel):
                     "Supply {field} for {kind}.",
                     {"field": key, "kind": self.kind},
                 )
+        if self.kind == "PARTIAL" and not self.sources and not self.reports:
+            raise PydanticCustomError(
+                "diagnosis_basis_required", "Supply sources or reports for PARTIAL.", {"field": "sources"}
+            )
         if self.kind == "ABSTAIN" and len(self.unresolved) > 8:
             raise PydanticCustomError(
                 "diagnosis_unresolved_limit",
@@ -201,6 +163,8 @@ class SaveDiagnosis(StrictModel):
                 for index, location in enumerate(data["locations"])
                 for row in location.pop("outputs", ())
             ]
+        if self.kind == "PARTIAL":
+            return PendingPartial.model_validate(data)
         return _ACTIONS[self.kind].model_validate(data)
 
 
@@ -208,22 +172,18 @@ class Finish(StrictModel):
     model_config = {
         "json_schema_extra": {
             "description": (
-                "End the Case by selecting still-valid saved Results. Select CONCLUDE IDs for confirmed faults, "
+                "End the Case by selecting saved Results. Select CONCLUDE IDs for confirmed faults, "
                 "include PARTIAL for unresolved findings, or select ABSTAIN alone. "
-                "Call in a later turn after receiving coverage feedback. Review unresolved conditions first."
+                "Call alone in a later turn; review all investigation responsibilities first."
             )
         }
     }
 
     results: list[ResultID] = Field(
-        min_length=1, description="Your saved Result IDs, e.g. R1. Each is revalidated."
+        min_length=1, description="Your saved Result IDs, e.g. R1. Repeated IDs are deduplicated."
     )
-    note: ProposalText = Field(
-        "Finish with the selected Results.", description="Optional call note. Does not change the selected Results."
-    )
-
     def internal(self) -> dict:
-        return {"references": self.results, "content": self.note}
+        return {"references": self.results}
 
 
 def result_field(field: str, proposal: SaveDiagnosis | TerminalAction | dict | None = None) -> str:

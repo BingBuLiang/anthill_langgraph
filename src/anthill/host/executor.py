@@ -5,8 +5,7 @@ from functools import partial
 from time import time
 
 from anthill.case.ledger import LedgerCapability, LedgerTool, UpdateLedger
-from anthill.case.tools import submit_result
-from anthill.context.cognition import diagnosis_feedback
+from anthill.case.tools import DiagnosisCapability, SaveDiagnosisTool
 from anthill.context.history import history_hooks
 from anthill.context.observation import deliver_stdout
 from anthill.context.projection import project_context, validate_projection
@@ -28,9 +27,10 @@ from anthill.evidence.tools import (
 )
 from anthill.host import policy
 from anthill.host.coverage import orphan_devices
+from anthill.host.finish import FinishDiagnosisTool
 from anthill.host.inference import current_attempt
 from anthill.host.report_authority import admit_report
-from anthill.host.results import propose_result
+from anthill.case.results import propose_result
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillService
 from anthill.knowledge.tools import LoadSkillTool
 from anthill.tools import ToolContext
@@ -48,7 +48,6 @@ from anthill.network.tools import (
 )
 from anthill.network.tools import catalog as command_catalog_for
 from anthill.reasoning.investigation import associate_read
-from anthill.reasoning.result_proposals import SaveDiagnosis
 from anthill.reasoning.tools import HypothesisCapability, RetractRelationTool, UpdateClaimTool, UpdateHypothesisTool
 from anthill.topology.query import QueryTopologyTool
 from anthill.topology.tools import (
@@ -123,14 +122,8 @@ def runtime_hooks(
     topology = partial(update_topology, epochs=epochs, allow_model_raw_output=allow_model_raw_output)
     evidence = partial(inspect, material=material, allow_text=allow_model_raw_output, epochs=epochs)
 
-    def save(tx, case_id, actor, action):
-        before = tx.changes
-        ref = submit_result(tx, case_id, actor, action, snapshot=snapshot,
-                            check_output=check_output, propose_result=propose_result)
-        status = "SAVED" if tx.changes != before else "UNCHANGED"
-        return {"status": status, **diagnosis_feedback(
-            tx, case_id, actor, ref, snapshot, check_output,
-        )}
+    def diagnosis_context(tx, case_id, actor):
+        return DiagnosisCapability(tx, case_id, actor, snapshot, check_output, propose_result)
 
     def ledger_context(tx, case_id, actor):
         return ToolContext(
@@ -177,10 +170,11 @@ def runtime_hooks(
         _tool("list_commands", ListCommands, partial(commands, catalog=catalog), foldable=True),
         register_feedback_tool(QueryTopologyTool(), query_context),
         register_feedback_tool(LedgerTool(), ledger_context),
+        register_feedback_tool(FinishDiagnosisTool(), lambda tx, case_id, actor: None),
         register_feedback_tool(UpdateHypothesisTool(), hypothesis_context),
         register_feedback_tool(UpdateClaimTool(), hypothesis_context),
         register_feedback_tool(RetractRelationTool(), hypothesis_context),
-        _tool("save_diagnosis", SaveDiagnosis, save, foldable=True),
+        register_feedback_tool(SaveDiagnosisTool(), diagnosis_context),
         register_feedback_tool(RecordTopologyTool(), query_context),
         register_feedback_tool(CorrectTopologyTool(), query_context),
         register_feedback_tool(LoadSkillTool(), skill_context),
