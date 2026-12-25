@@ -9,6 +9,7 @@ from test_ledger_w2 import claim, hypothesis, record, request
 from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT, inconclusive, stored_pin
 from test_structural_assertions_k4 import SCOPING
 
+from anthill.case.ledger import LedgerTool
 from anthill.evidence import anchors
 from anthill.host.history import delivery_receipt, material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -21,8 +22,10 @@ def script(*steps):
 
 
 def check_rejected(event, path):
-    assert event["outcome"] == "REJECTED"
-    assert event["detail"][0]["field_path"] == path
+    assert event["outcome"] == "EXECUTED"
+    feedback = event["feedback"]
+    assert feedback["status"] == "FAILED"
+    assert path in [error["path"] for error in feedback["errors"]]
 
 
 @pytest.mark.parametrize("status", ["INVESTIGATED", "IRRELEVANT", "UNRESOLVED"])
@@ -39,11 +42,11 @@ async def test_fresh_note_on_insert_and_transition(tmp_path, monkeypatch, status
     _, _, reads = await scenario(store, monkeypatch, respond)
     assert reads == [("D", COMMAND)]
     insert, start, omitted, blank, valid, same, clear = actions(store)
-    check_rejected(insert, "items[1].note")
+    check_rejected(insert, "updates[1].note")
     for event in (omitted, blank, clear):
-        check_rejected(event, "items[0].note")
-    assert start["result"]["status"] == valid["result"]["status"] == "UPDATED"
-    assert same["result"] == {"status": "UNCHANGED", "entries_changed": 0}
+        check_rejected(event, "updates[0].note")
+    assert start["feedback"]["status"] == valid["feedback"]["status"] == "UPDATED"
+    assert same["feedback"]["status"] == "UNCHANGED"
     assert rows(store) == [item(note="", refs=[]), dict(target, note="Peer down.", refs=["E1"])]
 
 
@@ -62,15 +65,35 @@ async def test_close_both_ways_and_reuse_one_observation(tmp_path, monkeypatch):
         [update(dict(done, refs=[])),
          update(item("A", status="IRRELEVANT", note="Excluded by task.", refs=[]))],
     )
+    snapshots = []
+    execute = LedgerTool.execute
+
+    def capture(tool, arguments, context):
+        before = context.ledger.tx.ledger_entries(CASE, "T0")
+        result = execute(tool, arguments, context)
+        snapshots.append((before, context.ledger.tx.ledger_entries(CASE, "T0")))
+        return result
+
+    monkeypatch.setattr(LedgerTool, "execute", capture)
+
     _, _, reads = await scenario(store, monkeypatch, respond)
     assert reads == [("B", COMMAND)] and len(actions(store, "record_evidence")) == 1
     events = actions(store)
     assert len(events) == 10
     for i in (0, 8):
-        check_rejected(events[i], "items[0].refs")
+        check_rejected(events[i], "updates[0].refs")
     for i in (2, 3, 5, 6):
-        check_rejected(events[i], "items[0].note")
-    assert [events[i]["result"]["entries_changed"] for i in (1, 4, 7, 9)] == [3, 1, 1, 1]
+        check_rejected(events[i], "updates[0].note")
+    assert [events[i]["feedback"]["status"] for i in (1, 4, 7, 9)] == ["UPDATED"] * 4
+    initial = [item(note="", refs=[])]
+    closed = [finding, dict(finding, feature="INTERFACE"), dict(finding, feature="Link")]
+    irrelevant = [dict(excluded, note="Affected flow bypasses this interface.", refs=["E1"]),
+                  *closed[1:]]
+    revised = [dict(finding, note="B is down."), *closed[1:]]
+    final = [item("A", status="IRRELEVANT", note="Excluded by task.", refs=[]), *revised]
+    assert [snapshots[i] for i in (1, 4, 7, 9)] == [
+        (initial, closed), (closed, irrelevant), (irrelevant, revised), (revised, final),
+    ]
     assert rows(store) == [
         item("A", status="IRRELEVANT", note="Excluded by task.", refs=[]),
         dict(finding, note="B is down."), dict(finding, feature="INTERFACE"),
@@ -102,10 +125,11 @@ async def test_hypothesis_only_and_non_evidence_rejected(tmp_path, monkeypatch):
     await scenario(store, monkeypatch, respond)
     done, irrelevant, link, *invalid = actions(store)
     for event in (done, irrelevant):
-        check_rejected(event, "items[0].refs")
-    assert link["outcome"] == "EXECUTED" and len(invalid) == 3
+        check_rejected(event, "updates[0].refs")
+    assert link["outcome"] == "EXECUTED" and link["feedback"]["status"] == "UPDATED"
+    assert len(invalid) == 3
     for event in invalid:
-        check_rejected(event, "items[0].refs[0]")
+        check_rejected(event, "updates[0].refs[0]")
     assert rows(store)[0]["status"] == "INVESTIGATING"
 
 
@@ -171,9 +195,10 @@ async def test_claim_original_receipt_expiry_and_reopening(tmp_path, monkeypatch
     initial, mixed, stale, inherited, explicit, reopen, replace = actions(store)
     for event in (initial, mixed, reopen, replace):
         assert event["outcome"] == "EXECUTED"
+        assert event["feedback"]["status"] == "UPDATED"
     for event in (stale, inherited):
-        check_rejected(event, "items[0].refs[1]")
-    check_rejected(explicit, "items[0].refs[0]")
+        check_rejected(event, "updates[0].refs[1]")
+    check_rejected(explicit, "updates[0].refs[0]")
     with store.transaction(write=False) as tx:
         owner = tx.execution(CASE)[0]
         assert owner and stored_pin(store, pins["claim"]) in material_delivered(tx, CASE, owner)

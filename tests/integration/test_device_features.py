@@ -88,12 +88,12 @@ async def test_feature_handoff_and_verification(tmp_path, monkeypatch):
                     item(d, f, refs=[], note="") for d, f in
                     [("B", None), ("B", "ACL"), ("B", "OSPF"), ("C", None)]
                 ]
-                assert view["diagnostic_ledger"] == {
-                    "B": {"status": "PENDING", "features": [
+                assert view["diagnostic_ledger"] == [
+                    {"device": "B", "status": "PENDING", "features": [
                         {"feature": f, "status": "PENDING"} for f in ("ACL", "OSPF")
                     ]},
-                    "C": {"status": "PENDING"},
-                }
+                    {"device": "C", "status": "PENDING"},
+                ]
                 return [update(item(feature="OSPF"), item(feature="ACL"),
                                item(feature="NAT", note="Check if translation is required.")),
                         ("record_hypotheses", {"hypotheses": [
@@ -520,7 +520,7 @@ async def test_cli_then_explicit_next_window(tmp_path, monkeypatch):
         if ctx["capability"] == SCOPING:
             for entry in ctx["projection"]["feedback"]:
                 if entry["name"] == "query_topology":
-                    props = entry["result"]["nodes"][0]["properties"]
+                    props = entry["nodes"][0]["properties"]
                     snapshots.append([r["value"] for r in props["observed_features"]])
             return [steps.pop(0)]
         return [WAIT]
@@ -674,10 +674,10 @@ async def test_explicit_enrollment_fills_known_features(tmp_path, monkeypatch, f
     await run_captures(store, monkeypatch, respond, captures,
                        root=SCOPING, question="B cannot reach C.")
     rejected, first, repeated = actions(store)
-    assert rejected["outcome"] == "REJECTED"
+    assert rejected["feedback"]["status"] == "FAILED"
     keys = [None, "ACL", "OSPF"] + (["Routing"] if feature == "Routing" else [])
-    assert first["result"]["entries_changed"] == len(keys)
-    assert repeated["result"]["status"] == "UNCHANGED"
+    assert first["feedback"]["status"] == "UPDATED"
+    assert repeated["feedback"]["status"] == "UNCHANGED"
     assert rows(store) == [
         dict(chosen, refs=[]) if f == feature else item("B", f, refs=[], note="") for f in keys
     ] + [item("C", refs=[], note="")]

@@ -25,12 +25,21 @@ def item(device="B", feature=None, status="PENDING", **edits):
 
 
 def update(*items):
-    return "update_ledger", {"items": list(items)}
+    entries = [dict(item) for item in items]
+    for entry in entries:
+        if entry.get("feature") is None:
+            entry.pop("feature", None)
+    return "update_ledger", {"updates": entries}
 
 
 def rows(store, task="T0"):
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         return tx.ledger_entries(CASE, task)
+
+
+def device_view(ctx, device):
+    return next(row for row in ctx["projection"]["diagnostic_ledger"]
+                if row["device"] == device)
 
 
 def actions(store, name="update_ledger") -> list[dict]:
@@ -85,7 +94,9 @@ async def test_handoff_batch_and_replay(tmp_path, monkeypatch, refs):
 
     await scenario(store, monkeypatch, respond, submitted=bodies)
     assert turns[GDA] >= 3
-    assert [e["result"]["status"] for e in actions(store)] == ["UPDATED", "UNCHANGED", "UPDATED"]
+    assert [e["feedback"]["status"] for e in actions(store)] == [
+        "UPDATED", "UNCHANGED", "UPDATED",
+    ]
     with store.transaction() as tx:
         pins = tx.tasks(CASE)["T0"]
         assert all("unknown" not in pin for pin in pins)
@@ -96,7 +107,7 @@ async def test_handoff_batch_and_replay(tmp_path, monkeypatch, refs):
     assert rows(store) == [
         initial[0], item(status="INVESTIGATED", note="B interface down", refs=["E1"]),
         *(item("B", f, refs=[], note="") for f in ("NAT", "PBR", "Routing")), initial[2],
-    ]
+    ], actions(store)
     with sqlite3.connect(store.path) as db:
         for feature in (None, "NAT"):
             with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
@@ -106,8 +117,8 @@ async def test_handoff_batch_and_replay(tmp_path, monkeypatch, refs):
                   if t["function"]["name"] == "update_ledger")["parameters"]
     entry = schema["$defs"]["LedgerEntry"]
     assert set(entry["properties"]) == {"device", "feature", "status", "refs", "note"}
-    assert entry["required"] == ["device", "feature", "status"]
-    assert schema["properties"]["items"]["minItems"] == 1
+    assert entry["required"] == ["device", "status"]
+    assert schema["properties"]["updates"]["minItems"] == 1
 
 
 async def test_readable_device_missing_from_topology(tmp_path, monkeypatch):
@@ -127,17 +138,18 @@ async def test_readable_device_missing_from_topology(tmp_path, monkeypatch):
             assert rows(store) == [item(refs=[], note="")]
             return [update(firewall)]
         ledger = ctx["projection"]["diagnostic_ledger"]
-        assert ledger["FW_01"]["status"] == "PENDING"
-        assert ledger["FW_01"]["features"][0]["status"] == "INVESTIGATING"
+        fw = next(row for row in ledger if row["device"] == "FW_01")
+        assert fw["status"] == "PENDING"
+        assert fw["features"][0]["status"] == "INVESTIGATING"
         return [WAIT]
 
     await run_captures(store, monkeypatch, respond, {**CAPTURES, "FW_01": CAPTURES["A"]},
                        root=SCOPING, question="A cannot reach B via C.")
     assert turns[GDA] >= 3
     rejected, accepted = actions(store)
-    assert [issue["code"] for issue in rejected["detail"]] == ["DEVICE_OUTSIDE_SCOPE"]
-    assert rejected["detail"][0]["device"] == "X"
-    assert accepted["result"]["status"] == "UPDATED"
+    assert [issue["path"] for issue in rejected["feedback"]["errors"]] == ["updates[1].device"]
+    assert "readable_devices" in rejected["feedback"]["errors"][0]["message"]
+    assert accepted["feedback"]["status"] == "UPDATED"
     with store.transaction(write=False) as tx:
         assert "FW_01" not in tx.topology(CASE).nodes
 
@@ -147,16 +159,14 @@ async def test_atomic_rejections_and_reopening(tmp_path, monkeypatch):
     turns = Counter()
     first = item("D", "NAT", "IRRELEVANT", note="Outside task scope")
     invalid = [
-        (update(first, item("d", " NAT ")), "items[1].feature"),
-        (update(first, item("X")), "items[1].device"),
-        (update(first, item("A", "  ")), "items[1].feature"),
-        (update(first, item("A", refs=["E1"])), "items[1].refs[0]"),
-        (update(first, item("A", status="NORMAL")), "items[1].status"),
-        (update(first, item("A", refs=None)), "items[1].refs"),
-        (update(first, item("A", note=3)), "items[1].note"),
-        (update(first, {"device": "B", "status": "PENDING"}), "items[1].feature"),
-        (update(item(), item()), "items[1].feature"),
-        (update(), "items"),
+        (update(first, item("d", " NAT ")), "updates[1].feature"),
+        (update(first, item("X")), "updates[1].device"),
+        (update(first, item("A", "  ")), "updates[1].feature"),
+        (update(first, item("A", refs=["E1"])), "updates[1].refs[0]"),
+        (update(first, item("A", status="NORMAL")), "updates[1].status"),
+        (update(first, item("A", refs=None)), "updates[1].refs"),
+        (update(first, item("A", note=3)), "updates[1].note"),
+        (update(), "updates"),
     ]
 
     def respond(ctx):
@@ -166,7 +176,7 @@ async def test_atomic_rejections_and_reopening(tmp_path, monkeypatch):
         if role == SCOPING:
             return {1: [topology()], 2: [query()], 3: [handoff("B")]}[n]
         if n <= 2:
-            return [call for call, _ in invalid[(n-1)*5:n*5]]
+            return [call for call, _ in invalid[(n-1)*4:n*4]]
         if n == 3:
             assert rows(store) == [item(refs=[], note="")]
             return [update(first, item("D", status="IRRELEVANT", note="Outside task scope")),
@@ -183,11 +193,44 @@ async def test_atomic_rejections_and_reopening(tmp_path, monkeypatch):
 
     await scenario(store, monkeypatch, respond)
     rejected = actions(store)[:len(invalid)]
-    assert all(e["outcome"] == "REJECTED" for e in rejected)
-    assert [e["detail"][0]["field_path"] for e in rejected] == [p for _, p in invalid]
+    assert all(e["feedback"]["status"] == "FAILED" for e in rejected)
+    assert [e["feedback"]["errors"][0]["path"].replace(".1.", "[1].")
+            for e in rejected] == [path for _, path in invalid]
     assert [(r["feature"], r["status"]) for r in rows(store) if r["device"] == "D"] == [
         (None, "IRRELEVANT"), ("NAT", "PENDING"), ("nat", "PENDING"), ("地址转换", "PENDING"),
     ]
+
+
+async def test_duplicate_device_updates_rejected_atomically(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "duplicate-device.db")
+    turns = Counter()
+    initial = [item(refs=[], note="")]
+    batch = update(item("D", "NAT", "INVESTIGATING"),
+                   item("B", status="INVESTIGATING"),
+                   item(" b ", status="UNRESOLVED", note="Duplicate"))
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        if role == SCOPING:
+            return {1: [topology()], 2: [query()], 3: [handoff("B")]}[n]
+        if n == 1:
+            assert rows(store) == initial
+            return [batch]
+        [event] = actions(store)
+        feedback = event["feedback"]
+        assert feedback["status"] == "FAILED", event
+        assert [error["path"] for error in feedback["errors"]] == ["updates[2].feature"]
+        assert "once" in feedback["errors"][0]["message"]
+        assert rows(store) == initial
+        return [WAIT]
+
+    await scenario(store, monkeypatch, respond)
+    assert turns[GDA] >= 2
+    [event] = actions(store)
+    assert event["feedback"]["status"] == "FAILED"
+    assert rows(store) == initial
 
 
 async def test_wire_authority_and_knowledge(tmp_path, monkeypatch):
@@ -255,15 +298,18 @@ async def test_wire_authority_and_knowledge(tmp_path, monkeypatch):
         if n == 7:
             assert rows(store) == [item(refs=[stored_pin(store, pins["h"])], note="revised")]
             assert feedback[1]["result"]["current"].endswith("@2")
-            assert ctx["projection"]["diagnostic_ledger"]["B"] == {
+            device = next(row for row in ctx["projection"]["diagnostic_ledger"]
+                          if row["device"] == "B")
+            assert device == {
+                "device": "B",
                 "status": "PENDING",
                 "note": "revised",
                 "unavailable_refs": [pins["h"]],
             }
             return [update(item(refs=[pins["h"]])), update(item(note=""))]
         if n == 8:
-            assert [event["outcome"] for event in feedback] == ["REJECTED", "REJECTED"]
-            assert "refs: []" in feedback[1]["detail"][0]["message"]
+            assert [event["status"] for event in feedback] == ["FAILED", "FAILED"]
+            assert "refs: []" in feedback[1]["errors"][0]["message"]
             assert rows(store) == [item(refs=[stored_pin(store, pins["h"])], note="revised")]
             return [update(item(refs=[], note="kept")), update(item(refs=[]))]
         return [WAIT]
@@ -273,10 +319,11 @@ async def test_wire_authority_and_knowledge(tmp_path, monkeypatch):
     assert rows(store) == [item(refs=[], note="kept")]
     assert not rows(store, "T1")
     foreign = [e for e in actions(store) if e["actor"] == pins["foreign"]]
-    assert foreign[0]["reason_code"] == "REFERENCE_NOT_CURRENT_OR_DELIVERED"
-    assert [e.get("reason_code") for e in actions(store)[:3]] == [
-        "POLICY_DENIED", "POLICY_DENIED", "REFERENCE_NOT_CURRENT_OR_DELIVERED",
-    ]
+    assert foreign[0]["feedback"]["status"] == "FAILED"
+    [foreign_error] = foreign[0]["feedback"]["errors"]
+    assert foreign_error["path"] == "updates[1].refs[0]"
+    assert "Use a delivered Claim or Hypothesis version_ref." in foreign_error["message"]
+    assert [e.get("reason_code") for e in actions(store)[:2]] == ["POLICY_DENIED", "POLICY_DENIED"]
 
 
 async def test_transaction_fault_and_committed_prefix(tmp_path, monkeypatch):
@@ -314,9 +361,8 @@ async def test_transaction_fault_and_committed_prefix(tmp_path, monkeypatch):
         if n == 1:
             return [update(item(status="UNRESOLVED", note="open")),
                     update(item(status="INVESTIGATING"), item("D", "NAT"))]
-        assert ctx["projection"]["diagnostic_ledger"] == {
-            "B": {"status": "UNRESOLVED", "note": "open"},
-        }
+        ledger = ctx["projection"]["diagnostic_ledger"]
+        assert ledger == [{"device": "B", "status": "UNRESOLVED", "note": "open"}]
         return [WAIT]
 
     await scenario(store, monkeypatch, respond)
@@ -372,7 +418,7 @@ async def test_forced_empty_transfer(tmp_path, monkeypatch):
     def respond(ctx):
         if ctx["capability"] == SCOPING:
             return [handoff()]
-        assert ctx["projection"]["diagnostic_ledger"] == {}
+        assert ctx["projection"]["diagnostic_ledger"] == []
         return [WAIT]
 
     await scenario(store, monkeypatch, respond)
@@ -409,7 +455,7 @@ async def test_task_isolation_and_nonowner(tmp_path, monkeypatch):
                 return [update(item("B", "NAT")), WAIT]
             note = "primary" if actor == actors["root"] else "other"
             return [update(item("B", "NAT", note=note))]
-        [feature] = ctx["projection"]["diagnostic_ledger"]["B"]["features"]
+        [feature] = device_view(ctx, "B")["features"]
         assert feature["note"] == ("primary" if actor == actors["root"] else "other")
         return [WAIT]
 
@@ -433,7 +479,7 @@ async def test_scope_recoverable_without_ledger(tmp_path, monkeypatch):
         return batch if not ctx["projection"]["feedback"] else [WAIT]
 
     await scenario(store, monkeypatch, respond)
-    assert [e["outcome"] for e in actions(store)] == ["REJECTED", "EXECUTED"]
+    assert [e["outcome"] for e in actions(store)] == ["EXECUTED", "EXECUTED"]
     assert {row["device"] for row in rows(store)} == set("ABCD")
     with sqlite3.connect(store.path) as db:
         db.execute("DELETE FROM diagnostic_ledger")
@@ -449,7 +495,8 @@ async def test_scope_recoverable_without_ledger(tmp_path, monkeypatch):
             assert actor == event["actor"] and tx.instances(CASE)[actor]["task_id"] == "T0"
             call = reply["tool_calls"][event["ordinal"]]
             _, args = tool_arguments(call, {"update_ledger"})
-            recovered.update(entry["device"].strip().upper() for entry in args["items"])
+            if event.get("feedback", {}).get("status") == "UPDATED":
+                recovered.update(entry["device"].strip().upper() for entry in args["updates"])
         assert recovered == set("ABCD")
 
 
@@ -519,15 +566,12 @@ async def test_ledger_reports_all_undelivered_refs_atomically(tmp_path, monkeypa
             return [batch]
         if n == 2:
             [error] = view["feedback"]
-            assert error["reason_code"] == "REFERENCE_NOT_CURRENT_OR_DELIVERED"
-            assert [(d["field_path"], d["device"], d["feature"], d["reference"])
-                    for d in error["detail"]] == [
-                ("items[1].refs[0]", "A", "VLAN", "E1"),
-                ("items[1].refs[1]", "A", "VLAN", "E2"),
-                ("items[2].refs[0]", "B", None, "E5"),
+            assert error["status"] == "FAILED"
+            assert [entry["path"] for entry in error["errors"]] == [
+                "updates[1].refs[0]", "updates[1].refs[1]", "updates[2].refs[0]",
             ]
-            assert all(d["code"] == "EVIDENCE_NOT_DELIVERED" and "inspect_evidence" in d["message"]
-                       for d in error["detail"])
+            assert all(f"Use inspect_evidence(ref='{ref}') first." in entry["message"]
+                       for entry, ref in zip(error["errors"], refs, strict=True))
             assert rows(store) == [item(d, note="", refs=[]) for d in "ABC"]
             return [("inspect_evidence", {"ref": ref}) for ref in refs]
         if n == 3:
@@ -538,4 +582,4 @@ async def test_ledger_reports_all_undelivered_refs_atomically(tmp_path, monkeypa
     await run_captures(store, monkeypatch, respond, {"A": {COMMAND: "a\nb\nc\nd\ne\n"},
                                                      "B": CAPTURES["B"], "C": CAPTURES["C"]},
                        root=SCOPING, question="A cannot reach B via C.")
-    assert [e["outcome"] for e in actions(store)] == ["REJECTED", "EXECUTED"]
+    assert [e["feedback"]["status"] for e in actions(store)] == ["FAILED", "UPDATED"]

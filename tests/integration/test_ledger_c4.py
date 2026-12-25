@@ -86,18 +86,22 @@ async def test_complete_always_rechecks(tmp_path, monkeypatch, status):
     def attempt(n, ctx):
         if n in (1, 2):
             [denial] = ctx["projection"]["feedback"]
-            first = n == 1 and status != "UNRESOLVED"
-            assert denial["reason_code"] == ("COVERAGE_REVIEW" if first else "COVERAGE_INCOMPLETE")
-            if not first:
+            assert denial["reason_code"] == ("COVERAGE_REVIEW" if n == 1 else "COVERAGE_INCOMPLETE")
+            if n == 2:
                 assert "NAT" in denial["result"]["errors"][0]["guidance"]
         return {0: [FINISH], 1: [FINISH], 2: [update(checked(feature="NAT"))], 3: [FINISH]}[n]
 
     result, _, _ = await scenario(store, monkeypatch, workflow(attempt, initial=initial),
                                   inbox_capacity=1)
     assert result.diagnostic_decision == "complete"
-    assert [e["outcome"] for e in actions(store, "finish_diagnosis")] == [
-        "REJECTED", "REJECTED", "ACCEPTED",
-    ]
+    if status == "UNRESOLVED":
+        assert [e["outcome"] for e in actions(store, "finish_diagnosis")] == ["ACCEPTED"]
+        assert rows(store) == [checked(), item("B", "NAT", status, refs=[],
+                                               note="Return path unknown.")]
+    else:
+        assert [e["outcome"] for e in actions(store, "finish_diagnosis")] == [
+            "REJECTED", "REJECTED", "ACCEPTED",
+        ]
     with store.transaction(write=False) as tx:
         assert sum(e["kind"] == "coverage_review" for e in tx.diagnosis_events(CASE)) == (
             0 if status == "UNRESOLVED" else 1
@@ -126,7 +130,8 @@ async def test_whole_turn_checked_in_both_orders(tmp_path, monkeypatch):
     assert [e.get("reason_code") for e in actions(store, "finish_diagnosis")] == [
         "FINISH_SEPARATE_TURN_REQUIRED",
     ] * 4 + [None]
-    assert [e["outcome"] for e in actions(store)] == ["EXECUTED"] * 3 + ["REJECTED"]
+    assert [e["outcome"] for e in actions(store)] == ["EXECUTED"] * 4
+    assert [e["feedback"]["status"] for e in actions(store)] == ["UPDATED"] * 3 + ["FAILED"]
     assert len(rows(store)) == 1
 
 
@@ -175,7 +180,8 @@ async def test_restore_missing_scope_and_ignore_failed_updates(tmp_path, monkeyp
         store, monkeypatch, workflow(attempt, scope=("e1", "port"), initial=initial),
     )
     assert result.diagnostic_decision == "complete"
-    assert actions(store)[1]["outcome"] == "REJECTED"
+    assert actions(store)[1]["outcome"] == "EXECUTED"
+    assert actions(store)[1]["feedback"]["status"] == "FAILED"
 
 
 @pytest.mark.parametrize("damage", ["note", "refs", "hypothesis", "mixed", "scope"])
@@ -495,7 +501,8 @@ async def test_finish_with_config_before_topology(tmp_path, monkeypatch, order):
     def attempt(n, ctx):
         if n < 2:
             if n == 1 and order == "read_first":
-                assert "FW_01" not in ctx["projection"]["diagnostic_ledger"]
+                assert not any(row["device"] == "FW_01"
+                               for row in ctx["projection"]["diagnostic_ledger"])
             return [steps[n]]
         if n == 2:
             if order == "restore":

@@ -61,16 +61,16 @@ def investigation_view(entries, *, delivered, assigned, request, graph, evidence
     for device_row in groups.values():
         if features := device_row.get("features"):
             features.sort(key=lambda f: f["status"] in _CLOSED)
-    return groups
+    return [{"device": device, **row} for device, row in groups.items()]
 
 
 def compact_ledger(view: dict, level: int) -> dict:
     """Reproduce a single request's measured omissions without changing the checkpoint."""
     if not level:
         return view
-    groups = {}
-    for device, row in view["diagnostic_ledger"].items():
-        group = groups[device] = {"status": row["status"]}
+    groups = []
+    for row in view["diagnostic_ledger"]:
+        group = {"device": row["device"], "status": row["status"]}
         omitted = Counter()
         for feature in row.get("features", ()):
             status = feature["status"]
@@ -91,6 +91,7 @@ def compact_ledger(view: dict, level: int) -> dict:
                 details["refs"] += count + entry.get("withheld_refs", 0)
         if details:
             group["omitted_details"] = dict(details)
+        groups.append(group)
     source = view["source_revision"]
     manifest = dict(source["presentation"], ledger_level=level)
     revision = copy(source)

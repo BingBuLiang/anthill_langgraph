@@ -142,7 +142,7 @@ async def test_undelivered_terminal(tmp_path, monkeypatch, failure):
     )
 
 
-@pytest.mark.parametrize("budget", [70_000, 43_000, 41_000, 40_000])
+@pytest.mark.parametrize("budget", [70_000, 39_000, 38_750, 38_500])
 async def test_review_capacity(tmp_path, monkeypatch, budget):
     store = SQLiteDomainStore(tmp_path / "capacity.db")
     limit = budget + len(AgentRoleRegistry.from_package().get(GDA).instructions.encode())
@@ -156,7 +156,9 @@ async def test_review_capacity(tmp_path, monkeypatch, budget):
     monkeypatch.setattr(httpx.MockTransport, "handle_async_request", capture)
     features = [item("B", f"Candidate {i:03}") for i in range(60)]
     respond = script(
-        [update(item(status="IRRELEVANT", note="Outside scope"), *features), ABSTAIN],
+        [update(item(status="IRRELEVANT", note="Outside scope"), *features[:20])],
+        [update(*features[20:40])],
+        [update(*features[40:]), ABSTAIN],
         [FINISH], [FINISH],
     )
     _, wires, _ = await scenario(
@@ -170,7 +172,9 @@ async def test_review_capacity(tmp_path, monkeypatch, budget):
     [review] = [e["system"] for e in wires[-1]["events"]]
     assert audit["results"] == ["R1"]
     assert review["open_items"] == features
-    assert wires[-1]["projection"]["diagnostic_ledger"]["B"]["features"] == [
+    b_ledger = next(row for row in wires[-1]["projection"]["diagnostic_ledger"]
+                    if row["device"] == "B")
+    assert b_ledger["features"] == [
         {"feature": r["feature"], "status": r["status"]} for r in features
     ]
 

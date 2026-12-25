@@ -15,7 +15,6 @@ from hashlib import sha256
 from json import dumps
 from re import fullmatch
 
-from anthill.case.ledger import LedgerRejected
 from anthill.case.tools import (
     diagnosis_validation,
     finish_validation,
@@ -63,8 +62,7 @@ def topology_changed(event):
 REMOVAL_CONDITIONS = {
     "material_read_facts": "M6 (read_observation/read_cli/search_observations/recall_context)",
     "evidence_result_fields": "M6 (record_evidence/inspect_evidence/search_evidence)",
-    "cognition_and_ledger_result_fields": "M4 (record_hypotheses/revise_hypothesis/"
-                                          "record_claims); M3 (update_ledger)",
+    "cognition_result_fields": "M4 (record_hypotheses/revise_hypothesis/record_claims)",
     "communication_result_fields": "M7 (request/report/handoff/inform/cancel_request/wait); "
                                    "M5 (save_diagnosis/finish_diagnosis)",
     "feedback_error_enrichment": "M2-M7 per migrated tool; delete with the last old tool",
@@ -427,8 +425,6 @@ def apply_legacy_feedback(tx, case_id, actor, name, args, feedback, previous_den
         code = feedback["reason_code"]
         if code == "POLICY_DENIED" and menu_blocked:
             feedback["guidance"] = f"{name} is not available this turn. Choose a listed tool."
-        elif code == "POLICY_DENIED" and name == "update_ledger":
-            feedback["guidance"] = "Only the owner of this diagnostic task can update its ledger."
         elif code in REJECTION_GUIDANCE:
             feedback["guidance"] = REJECTION_GUIDANCE[code]
     if name in {"save_diagnosis", "finish_diagnosis"} and feedback["outcome"] == "REJECTED":

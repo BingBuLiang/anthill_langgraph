@@ -60,8 +60,10 @@ async def test_long_ledger_wire_budget(tmp_path, monkeypatch, budget):
         size = blocked[0]["request_bytes"]
         assert isinstance(size, int) and size > limit
         return
-    assert views[1]["C"] == {"status": "PENDING"}
-    device = views[1]["B"]
+    assert next(row for row in views[1] if row["device"] == "C") == {
+        "device": "C", "status": "PENDING"
+    }
+    device = next(row for row in views[1] if row["device"] == "B")
     assert device["status"] == "IRRELEVANT"
     assert not blocked
     assert [r["feature"] for r in device["features"][:3]] == ["NAT", "Routing", "VPN"]
@@ -102,7 +104,7 @@ async def test_indirect_claim_index_then_inspect_and_supplement(tmp_path, monkey
                 return [hypothesis("Alternative path.", pins["derived"])]
             if n == 4:
                 return [request("H2"), WAIT]
-            assert set(view["diagnostic_ledger"]) == {"B"}
+            assert {r["device"] for r in view["diagnostic_ledger"]} == {"B"}
             return [WAIT]
         assert role == HVA
         [rid] = ctx["inbound"]
@@ -176,12 +178,12 @@ async def test_ledger_does_not_renew_expired_evidence(tmp_path, monkeypatch):
         if n == 3:
             return [update(item(refs=["E1"]))]
         view = ctx["projection"]
-        device = view["diagnostic_ledger"]["B"]
+        device = next(row for row in view["diagnostic_ledger"] if row["device"] == "B")
         if n == 4:
             assert device["refs"] == ["E1"]
             monkeypatch.setattr(anchors, "observation_fresh", lambda *args: False)
             return [query()]
-        assert device == {"status": "PENDING", "unavailable_refs": ["E1"]}
+        assert device == {"device": "B", "status": "PENDING", "unavailable_refs": ["E1"]}
         assert "E1" not in view["material_refs"]
         if n == 5:
             return [update(item(refs=["E1"], status="INVESTIGATED", note="Route checked"))]
@@ -214,7 +216,8 @@ async def test_folded_ledger_update_does_not_recreate_closed_state(tmp_path, mon
         if n == 1:
             return [update(item("B", "NAT", "IRRELEVANT", note="previous")), query()]
         view = ctx["projection"]
-        [feature] = view["diagnostic_ledger"]["B"]["features"]
+        b_ledger = next(row for row in view["diagnostic_ledger"] if row["device"] == "B")
+        [feature] = b_ledger["features"]
         if n == 2:
             assert feature["note"] == "previous"
             return [update(item("B", "NAT", note="", refs=[]))]

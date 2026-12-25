@@ -468,7 +468,9 @@ async def test_orphan_before_projecting_ledger(tmp_path, monkeypatch, mode):
             missing = True
             return [read(COMMAND, "D")]
         assert mode in {"normal", "restart"}
-        assert ctx["projection"]["diagnostic_ledger"]["B"]["status"] == "PENDING"
+        ledger = next(row for row in ctx["projection"]["diagnostic_ledger"]
+                      if row["device"] == "B")
+        assert ledger["status"] == "PENDING"
         assert rows(store) == [item(note="", refs=[]), *children]
         if n == 1:
             return [FINISH]
@@ -497,7 +499,8 @@ async def test_folded_review_then_expired_basis(tmp_path, monkeypatch):
     def count(messages, tools):
         ctx = json.loads(messages[-1]["content"])
         if ctx.get("capability") == GDA:
-            device = ctx["projection"]["diagnostic_ledger"]["B"]
+            device = next(row for row in ctx["projection"]["diagnostic_ledger"]
+                          if row["device"] == "B")
             if device.get("refs") or any(
                 f["status"] == "INVESTIGATED" for f in device.get("features", ())
             ):
@@ -505,7 +508,8 @@ async def test_folded_review_then_expired_basis(tmp_path, monkeypatch):
         return 100
 
     def attempt(n, ctx):
-        device = ctx["projection"]["diagnostic_ledger"]["B"]
+        device = next(row for row in ctx["projection"]["diagnostic_ledger"]
+                      if row["device"] == "B")
         assert "refs" not in device
         assert all(f["status"] != "INVESTIGATED" for f in device.get("features", ()))
         if n == 0:

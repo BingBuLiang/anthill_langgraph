@@ -1,12 +1,14 @@
 """KP-01 through KP-05: the real pool and typed journal, no provider or network."""
 
 import json
+from copy import deepcopy
 from datetime import UTC, datetime
 
 import pytest
 
 from anthill.agents.general_diagnosis.terminal import ConcludeAction
 from anthill.context.cognition import project_knowledge
+from anthill.context.ledger import compact_ledger, investigation_view
 from anthill.context.topology import focused_devices
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.observations import ObservationRecord, ObservationStatus, RawOutputRef
@@ -250,3 +252,54 @@ def test_evidence_revision_cannot_silently_rebind_an_old_edge(snapshot):
     assert "claim:3@1" in view["cognition"]["unavailable_dependencies_of"]
     assert not any(row["version_ref"] == "E1" for row in view["evidence_index"])
     assert not any(r["source"]["ref"] == "E1" for r in view["cognition"]["relations"])
+
+
+@pytest.mark.parametrize("level", [0, 1, 2])
+def test_empty_ledger_array_at_each_compaction_level(level):
+    entries = investigation_view(
+        [], delivered=set(), assigned={}, request=None,
+        graph={"nodes": [], "relations": []}, evidence=[],
+    )
+    view = {"diagnostic_ledger": entries, "source_revision": {"presentation": {}}}
+    original = deepcopy(view)
+    result = compact_ledger(view, level)
+    assert result["diagnostic_ledger"] == []
+    assert result["source_revision"]["presentation"] == (
+        {} if level == 0 else {"ledger_level": level}
+    )
+    assert view == original
+
+
+@pytest.mark.parametrize("level", [0, 1, 2])
+def test_ledger_compaction_preserves_open_items_and_counts_omissions(level):
+    view = {
+        "source_revision": {"presentation": {"existing": 3}, "version": 9},
+        "diagnostic_ledger": [
+            {"device": "A", "status": "INVESTIGATED", "note": "device note",
+             "refs": ["E1"], "features": [
+                 {"feature": "routing", "status": "PENDING", "note": "open note",
+                  "refs": ["E2"], "unavailable_refs": ["E3"], "withheld_refs": 2},
+                 {"feature": "nat", "status": "INVESTIGATED", "note": "done"},
+                 {"feature": "vpn", "status": "IRRELEVANT"},
+             ]},
+            {"device": "B", "status": "PENDING", "features": []},
+        ],
+    }
+    original = deepcopy(view)
+    result = compact_ledger(view, level)
+    assert view == original
+    if level == 0:
+        assert result == original
+        return
+    assert result["source_revision"] == {
+        "version": 9, "presentation": {"existing": 3, "ledger_level": level}
+    }
+    features = [{"feature": "routing", "status": "PENDING"}]
+    if level == 1:
+        features += [{"feature": "nat", "status": "INVESTIGATED"},
+                     {"feature": "vpn", "status": "IRRELEVANT"}]
+    expected = {"device": "A", "status": "INVESTIGATED", "features": features,
+                "omitted_details": {"notes": 3, "refs": 5}}
+    if level == 2:
+        expected["omitted_features"] = {"INVESTIGATED": 1, "IRRELEVANT": 1}
+    assert result["diagnostic_ledger"] == [expected, {"device": "B", "status": "PENDING"}]

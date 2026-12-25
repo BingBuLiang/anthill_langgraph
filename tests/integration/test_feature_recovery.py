@@ -248,9 +248,11 @@ async def test_explicit_batch_rolls_back_if_supplement_fails(tmp_path):
         fail()
 
     proposal = [item("CE", "Routing", "INVESTIGATING", note="Check return path.")]
-    with patch.object(DomainTransaction, "ensure_ledger_features", interrupt):
-        result = await call("update_ledger", items=proposal)
+    with patch.object(DomainTransaction, "ensure_ledger_features", autospec=True,
+                      side_effect=interrupt) as supplement:
+        result = await call("update_ledger", updates=proposal)
         assert result and result["outcome"] == "FAILED"
+        supplement.assert_called_once()
     with store.transaction(write=False) as tx:
         assert not tx.ledger_entries(CASE, "T0")
 

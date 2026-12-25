@@ -105,6 +105,21 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
             item("D", None, "INVESTIGATED", refs=[refs["c2"]], note="D redirects to B."),
         )
 
+    def assert_resolved_coverage():
+        c2 = stored_pin(store, refs["c2"])
+        h2 = stored_pin(store, refs["h2"])
+        assert rows(store) == [
+            item("B", None, "INVESTIGATED", refs=["E1"], note="B next hop down."),
+            item("B", "NAT", "IRRELEVANT", refs=["E1", c2],
+                 note="Return NAT cannot cause the observed outbound next-hop outage."),
+            item("B", "PBR", "INVESTIGATED", refs=[h2, c2], note="D directs traffic to B."),
+            item("B", "Routing", "INVESTIGATED", refs=[c2], note="PBR selects B."),
+            item("B", "Security Policy", "INVESTIGATED", refs=["E1"], note="Flow permitted."),
+            (item("C", None, "INVESTIGATED", refs=["E3"], note="Return port disabled.")
+             if multi else item("C", None, "IRRELEVANT", refs=[], note="Only outbound path requested.")),
+            item("D", None, "INVESTIGATED", refs=[c2], note="D redirects to B."),
+        ]
+
     def respond(ctx):
         role = ctx["capability"]
         actor = ctx["instance_handle"]
@@ -140,7 +155,7 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
             assert "excluded_fault_targets" in ctx
             assert "owner-only" not in str(bodies[-1])
             if rid == "Q1":
-                assert ledger == {"B": {"status": "PENDING"}}
+                assert ledger == [{"device": "B", "status": "PENDING"}]
                 if n == 1:
                     assert "E1" in view["material_refs"]
                     return [read(COMMAND, "D")]
@@ -211,8 +226,9 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                     edge["source"]["ref"] == "E2" and edge["target"]["ref"] + "@1" == refs["c2"]
                     for edge in view["cognition"]["relations"]
                 )
-                assert set(ledger) == {"B", "D"}
-                assert ledger["B"]["features"] == [{"feature": "PBR", "status": "INVESTIGATING"}]
+                assert {row["device"] for row in ledger} == {"B", "D"}
+                b_ledger = next(row for row in ledger if row["device"] == "B")
+                assert b_ledger["features"] == [{"feature": "PBR", "status": "INVESTIGATING"}]
                 assert "E2" in view["material_refs"]
                 span = next(e for e in view["evidence_bodies"] if e["material_ref"] == "E2")
                 assert span["text"] == captures["D"][COMMAND] and span["byte_range"] == [0, 24]
@@ -244,12 +260,13 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
             "finish_diagnosis",
             "request",
         } <= menu.keys()
-        assert set(ledger) == {"B", "C", "D"}
+        assert {row["device"] for row in ledger} == {"B", "C", "D"}
         if n == 1:
-            assert ledger == {d: {"status": "PENDING"} for d in "BCD"}
+            assert ledger == [{"device": d, "status": "PENDING"} for d in "BCD"]
             assert rows(store) == [item(d, refs=[], note="") for d in "BCD"]
             return [update(*(item("B", f) for f in features)), read(COMMAND, "B")]
-        progress = {f["feature"]: f for f in ledger["B"]["features"]}
+        b_ledger = next(row for row in ledger if row["device"] == "B")
+        progress = {f["feature"]: f for f in b_ledger["features"]}
         assert set(progress) == set(features)
         if n == 2:
             assert all(f["status"] == "PENDING" for f in progress.values())
@@ -293,7 +310,7 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                 WAIT,
             ]
         if n == 7:
-            assert feedback[0]["outcome"] == "EXECUTED"
+            assert feedback[0]["status"] == "UPDATED"
             assert feedback[1]["reason_code"] == "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"
             assert feedback[2]["outcome"] == "REJECTED"
             refs["report"] = ctx["events"][0]["message"]["message_id"]
@@ -302,7 +319,7 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
             assert feedback[0]["result"] == "R1", feedback
             assert progress["NAT"]["status"] == progress["Routing"]["status"] == "PENDING"
             assert progress["Security Policy"]["note"] == "owner-only"
-            assert ledger["C"]["status"] == "PENDING"
+            assert next(row for row in ledger if row["device"] == "C")["status"] == "PENDING"
             name, args = request(refs["h2"], "E1")
             return [
                 update(item("B", "Security Policy", "PENDING", refs=[], note="")),
@@ -317,7 +334,8 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                     read(COMMAND, "C"),
                 ]
             if n == 16:
-                assert feedback[0]["result"]["entries_changed"] == 7
+                assert feedback[0]["status"] == "UPDATED"
+                assert_resolved_coverage()
                 return [("finish_diagnosis", {"results": ["R1", "R2"]})]
             assert progress["NAT"]["status"] == "PENDING"
             if n == 10:
@@ -371,7 +389,8 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                 return [("revise_hypothesis", {"ref": refs["h2"], "mechanism": "New route."})]
             return [resolve_coverage()]
         if n == 12 and not invalidate:
-            assert feedback[0]["result"]["entries_changed"] == 7
+            assert feedback[0]["status"] == "UPDATED"
+            assert_resolved_coverage()
             return [("finish_diagnosis", {"results": ["R1"]})]
         if n == 12 and invalidate == "hypothesis":
             new = feedback[0]["result"]["current"]
@@ -648,9 +667,10 @@ async def test_scoping_expansion_requires_explicit_ledger_update(tmp_path, monke
             assert ctx["events"][0]["message"]["primitive"] == "REPORT"
             expected = "BF" if add_early else "B"
             assert rows(store) == [item(d, refs=[], note="") for d in expected]
-            assert set(ctx["projection"]["diagnostic_ledger"]) == set(expected)
+            assert {row["device"] for row in ctx["projection"]["diagnostic_ledger"]} == set(expected)
             return [update(item("F", "Routing"))]
-        assert ctx["projection"]["diagnostic_ledger"]["F"]["status"] == "PENDING"
+        f_ledger = next(row for row in ctx["projection"]["diagnostic_ledger"] if row["device"] == "F")
+        assert f_ledger["status"] == "PENDING"
         return [WAIT]
 
     await run_captures(

@@ -59,7 +59,7 @@ async def test_enroll_after_shared_discovery_then_reopen_one_task(tmp_path):
         def register(task, entry):
             view = partial(topology_snapshot, epochs=current_epochs(tx, CASE),
                            allow_model_raw_output=True)
-            update_ledger(tx, CASE, actors[task], UpdateLedger.model_validate({"items": [entry]}),
+            update_ledger(tx, CASE, actors[task], UpdateLedger.model_validate({"updates": [entry]}),
                           snapshot=view, material=None)
 
         pending = [item("CE", refs=[], note=""), item("CE", "OSPF", refs=[], note="")]
@@ -89,9 +89,9 @@ async def test_inform_before_handoff_then_explicit_fourth_device(tmp_path, monke
             assert not rows(store)
             return [update(item("D")), WAIT]
         if len(actions(store)) == 1:
-            assert set(ctx["projection"]["diagnostic_ledger"]) == set("ABC")
+            assert {row["device"] for row in ctx["projection"]["diagnostic_ledger"]} == set("ABC")
             return [update(item("D"))]
-        assert set(ctx["projection"]["diagnostic_ledger"]) == set("ABCD")
+        assert {row["device"] for row in ctx["projection"]["diagnostic_ledger"]} == set("ABCD")
         return [WAIT]
 
     await scenario(store, monkeypatch, respond, menus=menus, readable=set("ABCD"))
@@ -109,7 +109,8 @@ async def test_compact_review_then_locate_each_gap_after_restart(tmp_path, monke
         # As in W3, simulate provider pressure without changing the capacity limit.
         ctx = json.loads(messages[-1]["content"])
         if ctx.get("capability") == GDA:
-            device = ctx["projection"]["diagnostic_ledger"]["B"]
+            device = next(row for row in ctx["projection"]["diagnostic_ledger"]
+                          if row["device"] == "B")
             if device.get("refs") or any(
                 f["status"] == "INVESTIGATED" for f in device.get("features", ())
             ):
@@ -134,7 +135,7 @@ async def test_compact_review_then_locate_each_gap_after_restart(tmp_path, monke
 
     def attempt(n, ctx):
         view = ctx["projection"]
-        device = view["diagnostic_ledger"]["B"]
+        device = next(row for row in view["diagnostic_ledger"] if row["device"] == "B")
         assert "refs" not in device
         pending = names if n <= 2 else names[1:] if n <= 4 else []
         assert device.get("features", []) == [
@@ -216,24 +217,36 @@ async def test_read_config_and_finish_then_review_detected_features(tmp_path, mo
 async def test_inform_about_another_instance_and_reassess(tmp_path, monkeypatch, relevant):
     store = SQLiteDomainStore(tmp_path / "instance.db")
     first = dict(checked(feature="OSPF"), note="Process 1 uses B's failed interface.")
+    unresolved = item("B", "OSPF", "UNRESOLVED", refs=["E1"],
+                      note="Cannot verify whether process 2 alters the return path.")
+    saved = []
 
     def attempt(n, ctx):
         if n == 0:
+            with store.transaction(write=False) as tx:
+                saved.append(tx.saved_result(CASE, "R1"))
+            assert saved[0]
             return [request("H1", "E1"), WAIT]
         if n == 1:
             inform, report = [e["message"] for e in ctx["events"]]
             assert inform["primitive"] == "INFORM" and report["primitive"] == "REPORT"
             assert rows(store) == [checked(), first]
             if relevant:
-                return [update(item("B", "OSPF", "INVESTIGATING", note=inform["note"]))]
+                return [update(item("B", "OSPF", "INVESTIGATING", refs=["E1"],
+                                    note=inform["note"]))]
             return [update(dict(first, note="Process 2 is isolated from the affected path."))]
         if n == 2 and relevant:
-            assert rows(store)[1]["status"] == "INVESTIGATING"
-            return [update(item("B", "OSPF", "UNRESOLVED",
-                                note="Cannot verify whether process 2 alters the return path."))]
-        if n == 4:
-            assert ctx["projection"]["feedback"][0]["reason_code"] == "COVERAGE_INCOMPLETE"
-            return [WAIT]
+            assert rows(store)[1] == item("B", "OSPF", "INVESTIGATING", refs=["E1"],
+                                          note="Process 2 may affect the return path.")
+            return [update(unresolved)]
+        if n == 3 and relevant:
+            assert rows(store)[1] == unresolved
+            device = next(row for row in ctx["projection"]["diagnostic_ledger"]
+                          if row["device"] == "B")
+            assert device["features"] == [
+                {"feature": "OSPF", "status": "UNRESOLVED",
+                 "note": unresolved["note"], "refs": ["E1"]}
+            ]
         return [FINISH] if n <= 3 else [WAIT]
 
     base = workflow(attempt, initial=[update(checked(), first)])
@@ -247,10 +260,13 @@ async def test_inform_about_another_instance_and_reassess(tmp_path, monkeypatch,
         return base(ctx)
 
     result, _, _ = await scenario(store, monkeypatch, respond)
-    assert (result.diagnostic_decision == "complete") == (not relevant)
+    assert result.diagnostic_decision == "complete"
     assert len(rows(store)) == 2
-    assert rows(store)[1]["status"] == ("UNRESOLVED" if relevant else "INVESTIGATED")
+    assert rows(store)[1] == (unresolved if relevant else
+                              dict(first, note="Process 2 is isolated from the affected path."))
+    assert [e["outcome"] for e in actions(store, "finish_diagnosis")] == ["ACCEPTED"]
     with store.transaction(write=False) as tx:
+        assert tx.saved_result(CASE, "R1") == saved[0]
         assert not any(e["kind"] == "feature_discovered" for e in tx.diagnosis_events(CASE))
 
 
@@ -282,15 +298,15 @@ async def test_q37_original_actions_cannot_close_detected_features(tmp_path, mon
     wire = json.loads((root / "sdk/0034-request.json").read_bytes())["body"]
     original = json.loads(wire["messages"][-1]["content"])
     view = original["projection"]
-    devices = set(view["diagnostic_ledger"])
+    archived_devices = set(view["diagnostic_ledger"])
     detected = {
         (node["id"], feature["value"])
         for node in view["topology"]["nodes"]
         for feature in node.get("properties", {}).get("observed_features", [])
     }
-    assert len(devices) == 9 and len(detected) == 41
+    assert len(archived_devices) == 9 and len(detected) == 41
     assert ("CHINAUNICOM_SW", "STATIC_ROUTE") not in detected
-    expected = {(d, None) for d in devices} | detected
+    expected = {(d, None) for d in archived_devices} | detected
 
     uri = (root / "state.sqlite3").resolve().as_uri() + "?mode=ro&immutable=1"
     turns = defaultdict(deque)
@@ -327,10 +343,12 @@ async def test_q37_original_actions_cannot_close_detected_features(tmp_path, mon
                 (d, f, "PENDING") for d, f in expected
             }
             visible = ctx["projection"]["diagnostic_ledger"]
-            assert set(visible) == devices
-            assert all(r["status"] == "PENDING" for r in visible.values())
-            assert {(d, f["feature"], f["status"]) for d, r in visible.items()
-                    for f in r.get("features", ())} == {(d, f, "PENDING") for d, f in detected}
+            assert {row["device"] for row in visible} == archived_devices
+            assert all(row["status"] == "PENDING" for row in visible)
+            assert {(row["device"], feature["feature"], feature["status"])
+                    for row in visible for feature in row.get("features", ())} == {
+                        (device, feature, "PENDING") for device, feature in detected
+                    }
 
             # Replay the original decisions after acquiring the formerly implicit sources.
             cited = set()

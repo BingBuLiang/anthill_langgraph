@@ -118,7 +118,8 @@ def _scope(tx, case_id, actor, journal, graph, readable, *, before_input=False):
     replies = {}
     for event in journal:
         if (event["kind"] != "action" or event["actor"] != actor
-                or event["name"] != "update_ledger" or event["outcome"] != "EXECUTED"):
+                or event["name"] != "update_ledger" or event["outcome"] != "EXECUTED"
+                or event.get("feedback", {}).get("status") not in ("UPDATED", "UNCHANGED")):
             continue
         turn = event["turn"]
         if turn not in replies:
