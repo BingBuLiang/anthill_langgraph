@@ -31,6 +31,7 @@ from anthill.host.history import (
     source_only_refs,
 )
 from anthill.host.policy import authorized_stdout, cli_allowed
+from anthill.reasoning.graph import load_task_graph
 from anthill.topology.pool import Edge, Node, TopologyPool, content as topology_content
 from anthill.topology.query import source_lookup
 from anthill.topology.versions import topology_id, topology_rows, topology_version
@@ -48,7 +49,7 @@ LEGACY_DEPENDENCIES = {
         "inspect_evidence, list_commands"
     ),
     "evidence_result_fields": "M6: record_evidence, search_evidence, inspect_evidence",
-    "cognition_result_fields": "M4: record_hypotheses, revise_hypothesis, record_claims",
+    "cognition_result_fields": "M4: update_hypothesis, update_claim, retract_relation",
     "communication_result_fields": "M7: request; M5: save_diagnosis",
 }
 
@@ -965,7 +966,19 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
             if event["name"] == "query_topology" and isinstance(result, dict):
                 refs.update(topology_pins[key] for key in topology_rows(result) if key in topology_pins)
             if event["name"] in COGNITION_WRITE_EVENTS and isinstance(result, dict):
-                refs.update(pin for key in ("claims", "hypotheses") for pin in result.get(key, ()))
+                if event["name"] == "update_claim" and result.get("claims"):
+                    ids = load_task_graph(tx, case_id, actor).communication_ids()
+                    for pin in result.get("claims", ()):
+                        alias, sep, version = pin.partition("@")
+                        if alias in ids and sep:
+                            refs.add(f"{ids[alias]}@{version}")
+                elif event["name"] == "update_hypothesis" and result.get("hypotheses"):
+                    ids = load_task_graph(tx, case_id, actor).communication_ids()
+                    refs.update(ids.get(row["ref"].partition("@")[0], row["ref"].partition("@")[0])
+                                + "@" + row["ref"].partition("@")[2]
+                                for row in result.get("hypotheses", ()))
+                else:
+                    refs.update(pin for key in ("claims", "hypotheses") for pin in result.get(key, ()))
         output = {"native_history": messages, "feedback": index}
         if detached:
             output["evidence_bodies"] = detached

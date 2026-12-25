@@ -48,9 +48,8 @@ from anthill.network.tools import (
 )
 from anthill.network.tools import catalog as command_catalog_for
 from anthill.reasoning.investigation import associate_read
-from anthill.reasoning.proposals import RecordClaims, RecordHypotheses, RetractRelation, ReviseHypothesis
 from anthill.reasoning.result_proposals import SaveDiagnosis
-from anthill.reasoning.tools import retract_relation, write_cognition
+from anthill.reasoning.tools import HypothesisCapability, RetractRelationTool, UpdateClaimTool, UpdateHypothesisTool
 from anthill.topology.query import QueryTopologyTool
 from anthill.topology.tools import (
     CorrectTopologyTool, RecordTopologyTool, query_structure, update_topology,
@@ -116,12 +115,10 @@ def runtime_hooks(
         deliver_stdout=partial(deliver_stdout, material=material, **archive),
     )
 
-    def cognition(tx, case_id, actor, proposal):
+    def hypothesis_context(tx, case_id, actor):
         _, read_capture = validation_sources(tx, case_id, epochs)
-        return write_cognition(
-            tx, case_id, actor, proposal, snapshot=snapshot,
-            material=partial(material, read_capture=read_capture),
-        )
+        return HypothesisCapability(tx, case_id, actor, snapshot,
+                                    partial(material, read_capture=read_capture))
 
     topology = partial(update_topology, epochs=epochs, allow_model_raw_output=allow_model_raw_output)
     evidence = partial(inspect, material=material, allow_text=allow_model_raw_output, epochs=epochs)
@@ -180,10 +177,9 @@ def runtime_hooks(
         _tool("list_commands", ListCommands, partial(commands, catalog=catalog), foldable=True),
         register_feedback_tool(QueryTopologyTool(), query_context),
         register_feedback_tool(LedgerTool(), ledger_context),
-        _tool("record_hypotheses", RecordHypotheses, cognition, foldable=True),
-        _tool("revise_hypothesis", ReviseHypothesis, cognition, foldable=True),
-        _tool("retract_relation", RetractRelation, retract_relation),
-        _tool("record_claims", RecordClaims, cognition, foldable=True),
+        register_feedback_tool(UpdateHypothesisTool(), hypothesis_context),
+        register_feedback_tool(UpdateClaimTool(), hypothesis_context),
+        register_feedback_tool(RetractRelationTool(), hypothesis_context),
         _tool("save_diagnosis", SaveDiagnosis, save, foldable=True),
         register_feedback_tool(RecordTopologyTool(), query_context),
         register_feedback_tool(CorrectTopologyTool(), query_context),

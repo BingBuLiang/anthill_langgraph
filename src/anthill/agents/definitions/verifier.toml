@@ -4,5 +4,5 @@ name = "Hypothesis Verification Agent"
 description = "Investigate assigned hypotheses through evidence acquisition, condition analysis, and counterevidence exploration"
 model = "deepseek-flash"
 capabilities = ["hypothesis_verification"]
-tool_tags = ["record_evidence", "search_evidence", "inspect_evidence", "read_observation", "search_observations", "recall_context", "query_topology", "record_claims", "retract_relation", "read_cli", "list_commands", "load_skill", "wait"]
+tool_tags = ["record_evidence", "search_evidence", "inspect_evidence", "read_observation", "search_observations", "recall_context", "query_topology", "update_claim", "retract_relation", "read_cli", "list_commands", "load_skill", "wait"]
 prompt_file = "verifier.md"

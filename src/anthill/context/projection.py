@@ -303,6 +303,12 @@ def load_context(tx, case_id: str, actor: str, roles, authorize, resolve, projec
     return context
 
 
+def _relation_material(ref, *, structure, material, tx, case_id):
+    if ref in structure:
+        return topology_version(structure[ref])
+    return material(tx, case_id, ref)
+
+
 def _message_evidence(msg, state, current, incoming):
     """Resolve the assigned hypothesis and one incoming Claim hop for REQUEST."""
     pins = set()
@@ -693,7 +699,9 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         row = state.hypothesis(key) or state.claims.get(key)
         if row and pin == f"{key}@{row.version}":
             available.add(pin)
-    incoming = incoming_relations(state) if role != SCOPING else {}
+    relation_material = partial(_relation_material, structure=structure, material=material,
+                                tx=tx, case_id=case_id)
+    incoming = incoming_relations(state, relation_material) if role != SCOPING else {}
     dependencies = set()
     for event in events:
         message = event.get("message", {})

@@ -126,9 +126,9 @@ def decision_inputs(tx, case, actor, *, allow_absent_content=False):
         actions[action["turn"], action["ordinal"]] = seq, action
         if action["name"] == "save_diagnosis" and action["outcome"] == "EXECUTED":
             saves[action["result"]] = action["turn"]
-        if action["name"] == "revise_hypothesis" and action["outcome"] == "EXECUTED":
-            result = action["result"]
-            if result["previous"] != result["current"]:
+        if action["name"] == "update_hypothesis" and action["outcome"] == "EXECUTED":
+            result = action_feedback(action) or {}
+            if any(row.get("outcome") == "REVISED" for row in result.get("hypotheses", ())):
                 revised.add(action["turn"])
     forced = frozenset(saves[r["ref"]] for r in pending if r["ref"] in saves)
 

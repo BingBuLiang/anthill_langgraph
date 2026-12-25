@@ -27,9 +27,11 @@ def _pin(binding: BoundRef) -> str:
     return f"{binding.ref}@{binding.version}"
 
 
-def incoming_relations(state):
+def incoming_relations(state, material=None, *, effective=True):
     incoming = defaultdict(list)
-    for edge in state.active_relations:
+    relations = (state.current_relations(material) if effective and material is not None
+                 else state.effective_relations() if effective else state.active_relations)
+    for edge in relations:
         incoming[_pin(edge.target)].append(edge)
     return incoming
 
@@ -80,7 +82,19 @@ def project_knowledge(
 
     evaluations_by_target = defaultdict(list)
     if incoming is None:
-        incoming = incoming_relations(state)
+        basis = topology.citation_basis()
+
+        def material(ref):
+            if ref in basis:
+                return topology_version(basis[ref])
+            if ref.startswith("E") and can_view(ref):
+                source = evidence_index(ref)
+                if source and evidence_metadata(state.case_id, ref, source):
+                    return ref
+            return None
+
+        incoming = incoming_relations(state, material)
+    active_incoming = incoming_relations(state, effective=False)
     for (message, target), review in sorted((evaluations or {}).items()):
         if review["hypothesis"] == target:
             evaluations_by_target[target].append((message, review))
@@ -105,6 +119,10 @@ def project_knowledge(
         if rationale := state.explanation(obj.ref, obj.version):
             node["rationale"] = rationale
         nodes[target] = dict(node, version_ref=target)
+        effective_refs = {edge.ref for edge in incoming[target]}
+        for edge in active_incoming[target]:
+            if edge.ref not in effective_refs:
+                limited.add(target)
         for edge in incoming[target]:
             if not can_view(edge.ref) or not include(_pin(edge.source)):
                 limited.add(target)

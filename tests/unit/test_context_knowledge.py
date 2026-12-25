@@ -154,10 +154,10 @@ def test_gda_no_display_caps_no_loss_of_existing_results(snapshot):
     extra = [Claim(ref=f"claim:x{i}", version=1, statement="A finding.", producer=OWNER)
              for i in range(65)]
     commit(snapshot["state"], "more", claims=extra,
-           relations=[link(c.ref, "hyp:3") for c in extra])
+           relations=[edge for c in extra for edge in (link("E1", c.ref, version="E1"), link(c.ref, "hyp:3"))])
     view = project_knowledge(GDA, **snapshot)
     assert len(view["cognition"]["nodes"]) == 72
-    assert len(view["cognition"]["relations"]) == 74
+    assert len(view["cognition"]["relations"]) == 139
     assert [e["hypothesis"] for e in view["cognition"]["evaluations"]] == ["hyp:1@1", "hyp:2@1"]
     assert [r["result_ref"] for r in view["results"]] == ["R1", "R2"]
     assert [r["summary"] for r in view["results"]] == ["Saved diagnosis 1.", "Saved diagnosis 2."]
@@ -184,15 +184,24 @@ def test_hva_shares_full_graph_regardless_of_assignment(snapshot):
     assert {r["observation_id"] for r in view["evidence_index"]} == {"O1", "O2", "O3"}
 
 
-def test_restricted_basis_no_disclosure_or_claim_of_closure(snapshot):
+@pytest.mark.parametrize("precomputed", [False, True])
+def test_restricted_basis_no_disclosure_or_claim_of_closure(snapshot, precomputed):
+    if precomputed:
+        from anthill.context.cognition import incoming_relations
+        basis = snapshot["topology"].citation_basis()
+        material = lambda ref: topology_version(basis[ref]) if ref in basis else None
+        incoming = {"incoming": incoming_relations(snapshot["state"], material)}
+    else:
+        incoming = {}
     snapshot["can_view"] = lambda pin: not pin.startswith(("E", "claim:3"))
     snapshot["evidence_index"] = lambda _: pytest.fail("No authorized basis left to access")
-    view = project_knowledge(HVA, targets=["hyp:1@1"], **snapshot)
+    view = project_knowledge(HVA, targets=["hyp:1@1"], **snapshot, **incoming)
     graph = view["cognition"]
     assert graph["unavailable_dependencies_of"] == [
         "claim:1@1", "claim:2@1", "claim:4@1", "hyp:1@1", "hyp:2@1",
     ]
     assert graph["evaluations"][0]["body_withheld"]
+    assert any(node["version_ref"] == "hyp:1@1" for node in graph["nodes"])
     assert not view["evidence_index"]
     assert not any(s in json.dumps(view) for s in ("E2", "claim:3", "E1",
                                                   "Agent assessment."))
@@ -252,6 +261,39 @@ def test_evidence_revision_cannot_silently_rebind_an_old_edge(snapshot):
     assert "claim:3@1" in view["cognition"]["unavailable_dependencies_of"]
     assert not any(row["version_ref"] == "E1" for row in view["evidence_index"])
     assert not any(r["source"]["ref"] == "E1" for r in view["cognition"]["relations"])
+
+
+@pytest.mark.parametrize("precomputed", [False, True])
+@pytest.mark.parametrize("stale", [False, True])
+@pytest.mark.parametrize("retracted", [False, True])
+def test_projection_separates_effective_and_active_dependencies(snapshot, precomputed, stale, retracted):
+    from anthill.context.cognition import incoming_relations
+
+    state, topology = snapshot["state"], snapshot["topology"]
+    topo = "topology:edge:e1"
+    version = topology_version(topology.citation_basis()[topo])
+    ground = link(topo, "claim:4", version="obsolete" if stale else version)
+    loop1 = link("claim:cycle1", "claim:cycle2")
+    loop2 = link("claim:cycle2", "claim:cycle1")
+    support = link("claim:cycle1", "hyp:3", "SUPPORTS")
+    commit(state, "projection-cycles", claims=[
+        Claim(ref=ref, version=1, statement="Cycle", producer=OWNER)
+        for ref in ("claim:cycle1", "claim:cycle2")
+    ], relations=[ground, loop1, loop2, support])
+    if retracted:
+        state.retract(loop2.ref, OWNER.instance_handle, "withdrawn")
+    material = lambda ref: (topology_version(topology.citation_basis()[ref])
+                            if ref in topology.citation_basis() else ref if ref.startswith("E") else None)
+    kwargs = {"incoming": incoming_relations(state, material)} if precomputed else {}
+    view = project_knowledge(HVA, **snapshot, **kwargs)
+    rows = {row["ref"] for row in view["cognition"]["relations"]}
+    limited = set(view["cognition"]["unavailable_dependencies_of"])
+    assert (ground.ref in rows) is not stale
+    assert ("claim:4@1" in limited) is stale
+    assert support.ref not in rows and loop1.ref not in rows and loop2.ref not in rows
+    assert "hyp:3@1" in limited and "claim:cycle2@1" in limited
+    assert ("claim:cycle1@1" in limited) is not retracted
+    assert loop1.ref not in json.dumps(view) and loop2.ref not in json.dumps(view)
 
 
 @pytest.mark.parametrize("level", [0, 1, 2])

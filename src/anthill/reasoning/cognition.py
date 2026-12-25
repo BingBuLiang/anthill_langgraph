@@ -33,6 +33,8 @@ def stage_cognition(
     citation_receipts=None,
     inline_claim_sources=None,
     validate_relations=None,
+    strict_hypothesis_batch=False,
+    strict_claim_batch=False,
 ) -> CognitionCommit:
     """Only the final record_cognition publishes the validated batch to this transaction."""
     inline_claim_sources = inline_claim_sources or {}
@@ -48,7 +50,9 @@ def stage_cognition(
         raise ContractViolation("EMPTY_COGNITION")
     aliases, edits, grounds, relations = {}, {}, [], {}
     new_aliases, explanations, proposed_claims = {}, {}, []
+    hypothesis_paths = {}
     current_hypotheses = {ref: state.hypothesis(ref) for ref in state.hypothesis_refs} if data.get("hypotheses") else {}
+    reusable_hypotheses = dict(current_hypotheses)
     for kind, group in (("claim", "claims"), ("hyp", "hypotheses")):
         for i, item in enumerate(data.get(group, ())):
             path = f"{group}[{i}]"
@@ -70,7 +74,7 @@ def stage_cognition(
                     # Only current, same-producer hypotheses can match, using exact structured fields.
                     desired = item.get("mechanism"), tuple(sorted(set(item.get("fault_targets", ()))))
                     matches = [
-                        row for row in current_hypotheses.values()
+                        row for row in (reusable_hypotheses if strict_hypothesis_batch else current_hypotheses).values()
                         if row.producer == producer and (row.mechanism, row.fault_targets) == desired
                     ]
                     if len(matches) > 1:
@@ -102,7 +106,13 @@ def stage_cognition(
                         "COGNITION_EDIT", "FORBIDDEN", path + ".ref", raw,
                         guidance="Revise only a current claim or hypothesis that you produced.",
                     )
-            if ref in edits and not exact_reuse:
+            if strict_hypothesis_batch and kind == "hyp" and exact_reuse:
+                if ref in edits:
+                    raise ReferenceIssue("DUPLICATE", "PROPOSITION", path + ".ref", raw,
+                                         guidance="Conflicting hypotheses in the same batch.")
+                edits[ref] = old
+                continue
+            if ref in edits and (strict_hypothesis_batch or not exact_reuse):
                 raise ReferenceIssue(
                     "DUPLICATE", "PROPOSITION", path + ".ref", raw,
                     guidance="This reference was already edited in this batch. Combine its edits "
@@ -110,9 +120,12 @@ def stage_cognition(
                 )
             if kind == "claim":
                 assert old is None or isinstance(old, Claim)
-                statement = item.get("statement")
+                statement = item.get("statement", old.statement if old else None)
                 if not statement:
                     raise ContractViolation("CLAIM_STATEMENT_REQUIRED")
+                if strict_claim_batch and (not old or old.statement != statement) and not item.get("basis_refs"):
+                    raise ReferenceIssue("CLAIM", "NO_EVIDENCE_BASIS", path + ".sources", raw or "",
+                                         guidance="A new or changed statement requires factual sources.")
                 version = old.version + (old.statement != statement) if old else 1
                 obj = Claim(ref=ref, statement=statement, version=version, producer=producer)
             else:
@@ -141,6 +154,7 @@ def stage_cognition(
                     producer=producer,
                 )
                 current_hypotheses[ref] = obj
+                hypothesis_paths[ref] = (path, raw)
                 if item.get("rationale"):
                     explanations[ref] = item["rationale"]
             edits[ref] = obj
@@ -150,6 +164,15 @@ def stage_cognition(
                 grounds.append(
                     (source, BoundRef(ref=ref, version=obj.version), f"{path}.basis_refs[{j}]")
                 )
+
+    if strict_hypothesis_batch:
+        for ref, (path, raw) in hypothesis_paths.items():
+            row = current_hypotheses[ref]
+            if any(other_ref != ref and (other.mechanism, other.fault_targets) ==
+                   (row.mechanism, row.fault_targets)
+                   for other_ref, other in current_hypotheses.items()):
+                raise ReferenceIssue("DUPLICATE", "PROPOSITION", path, raw,
+                                     guidance="Conflicting hypotheses in the same batch or existing state.")
 
     def pin(raw, field, *, source=False):
         ref = aliases.get(raw, canonical_ref(raw))

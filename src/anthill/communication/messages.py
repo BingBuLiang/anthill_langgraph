@@ -30,7 +30,7 @@ class Request(StrictModel):
         None,
         description=(
             "For HVA, copy one current, delivered, shareable hypothesis version (H1@1) "
-            "from record_hypotheses or revise_hypothesis. Do not construct it from prose. "
+            "from update_hypothesis. Do not construct it from prose. "
             "Omit for Scoping."
         ),
     )

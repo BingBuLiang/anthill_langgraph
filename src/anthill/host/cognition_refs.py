@@ -89,7 +89,7 @@ def disclosed_ids(tx, case_id, actor, events=()):
 def bind_refs(tx, case_id, actor, name, args):
     """Expand only reference fields. Existing domain checks still require exact receipts."""
     if name not in {
-        "record_claims", "record_hypotheses", "revise_hypothesis", "read_cli", "recall_context",
+        "update_claim", "update_hypothesis", "read_cli", "recall_context",
         "request", "inform", "report", "update_ledger", "save_diagnosis",
     }:
         return args

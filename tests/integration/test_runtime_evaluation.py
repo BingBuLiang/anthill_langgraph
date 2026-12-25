@@ -102,15 +102,33 @@ def proposal(target, refs, *, second=None):
 
 
 def feedback_from_wire(context, wire):
-    """Read tool results through their single SDK channel, leaving the wire untouched."""
-    native = {
-        row["tool_call_id"]: json.loads(row["content"])
-        for row in wire["messages"] if row["role"] == "tool"
+    """Join current feedback-index rows to their exact SDK tool-call receipts."""
+    messages = wire["messages"]
+    assistant_index = next(
+        (index for index in range(len(messages) - 1, -1, -1)
+         if messages[index]["role"] == "assistant" and messages[index].get("tool_calls")),
+        None,
+    )
+    if assistant_index is None:
+        return list(context["projection"]["feedback"])
+    calls = messages[assistant_index]["tool_calls"]
+    receipts = {
+        message["tool_call_id"]: json.loads(message["content"])
+        for message in messages[assistant_index + 1:]
+        if message["role"] == "tool"
     }
-    return [
-        {**row, **native[row["native_tool_call_id"]]} if "native_tool_call_id" in row else row
-        for row in context["projection"]["feedback"]
-    ]
+    rows = []
+    for row in context["projection"]["feedback"]:
+        call_id = row.get("native_tool_call_id")
+        if call_id is None and row.get("ordinal", -1) < len(calls):
+            call = calls[row["ordinal"]]
+            if call["function"]["name"] == row["name"]:
+                call_id = call["id"]
+        receipt = receipts.get(call_id)
+        if row.get("native_tool_call_id") is not None:
+            assert receipt is not None, f"Missing tool receipt for {call_id}"
+        rows.append({**row, **receipt} if receipt is not None else row)
+    return rows
 
 
 async def diagnose(
@@ -250,7 +268,7 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
         "stale", "wrong_target", "uncovered_second", "undelivered", "cancelled", "fabricated",
     }
     counts = Counter()
-    targets, refs, submitted = [], [], []
+    targets, refs, submitted, claim_refs = [], [], [], []
     partial = scenario in {"partial", "partial_sum"}
     verdict = (
         scenario.upper() if scenario in {"provisional", "refuted", "undetermined"} else "SUPPORTED"
@@ -260,7 +278,7 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
         return "report", {
             "request_id": request_id,
             "coverage": "PARTIAL" if partial else "FULL_MECHANISM", "verdict": value,
-            "reason": text, "references": [] if value == "UNDETERMINED" else ["C1"],
+            "reason": text, "references": [] if value == "UNDETERMINED" else list(claim_refs),
         }
 
     def respond(ctx):
@@ -289,10 +307,12 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                             "fault_targets": ["EXAMPLE"],
                         }
                     )
-                return [("record_hypotheses", {"hypotheses": hypotheses}), RECORD_SAMPLE]
+                return [("update_hypothesis", {"hypotheses": hypotheses}), RECORD_SAMPLE]
             if n == 2:
-                assert feedback[0]["outcome"] == feedback[1]["outcome"] == "EXECUTED", feedback
-                targets.extend(feedback[0]["result"]["hypotheses"])
+                assert feedback[0]["status"] == "UPDATED", feedback
+                assert feedback[1]["outcome"] == "EXECUTED", feedback
+                assert feedback[1]["result"]["status"] == "RECORDED", feedback
+                targets.extend(row["ref"] for row in feedback[0]["hypotheses"])
                 return [
                     (
                         "request",
@@ -327,11 +347,13 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                 if scenario == "stale":
                     return [
                         (
-                            "revise_hypothesis",
+                            "update_hypothesis",
                             {
-                                "ref": targets[0],
-                                "mechanism": "A lock keeps the service closed even after a restart.",
-                                "rationale": "Revised after receiving the report.",
+                                "hypotheses": [{
+                                    "ref": targets[0],
+                                    "mechanism": "A lock keeps the service closed even after a restart.",
+                                    "rationale": "Revised after receiving the report.",
+                                }],
                             },
                         )
                     ]
@@ -351,12 +373,11 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                     )
                 ]
             if scenario == "stale" and n == 4:
-                assert feedback[0]["outcome"] == "EXECUTED", feedback
-                [new_ref] = feedback[0]["result"]["hypotheses"]
+                assert feedback[0]["status"] == "UPDATED", feedback
+                [updated] = feedback[0]["hypotheses"]
+                new_ref = updated["ref"]
                 assert new_ref != targets[0] and new_ref.endswith("@2")
-                receipt = feedback[0]["result"]
-                assert (receipt["previous"], receipt["current"]) == (targets[0], new_ref)
-                assert receipt["applicable_reports"] == [] and "do not transfer" in receipt["message"]
+                assert updated["outcome"] == "REVISED"
                 reports = [
                     e["message"] for m in submitted[-1]["messages"][1:-1] if m["role"] == "user"
                     for e in json.loads(m["content"])["historical_events"]
@@ -404,6 +425,7 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
                 ]
             if n == 5 and not preflight and scenario not in {"not_independent", "unauthorized"}:
                 assert feedback[0]["outcome"] == "REJECTED", feedback
+                assert feedback[0]["status"] == "FAILED", feedback
             return [WAIT]
 
         if scenario == "cancelled" and n == 4:
@@ -428,8 +450,11 @@ async def test_real_production_review(scenario, tmp_path, monkeypatch):
         if n == 2:
             if scenario == "missing":
                 assert feedback[0]["reason_code"] == "COVERAGE_REQUIRED"
-            return [("record_claims", {"claims": [{"name": "finding", "statement": "The state is closed.", "sources": [FACT]}]})]
+            return [("update_claim", {"claims": [{"statement": "The state is closed.", "sources": [FACT]}]})]
         if n == 3:
+            assert feedback[0]["status"] == "RECORDED", feedback
+            assert len(feedback[0]["claims"]) == 1, feedback
+            claim_refs.append(feedback[0]["claims"][0])
             [request_id] = ctx["inbound"]
             first = evaluate(
                 request_id, verdict, "The state was closed, preventing this operation.",
@@ -512,7 +537,7 @@ async def test_two_claims_bind_one_confirmed_span_after_replay(tmp_path, monkeyp
         if role == GDA:
             if n == 1:
                 append_observation(store)
-                return [RECORD_SAMPLE, CANDIDATE]
+                return [RECORD_SAMPLE, ("update_hypothesis", {"hypotheses": [{"mechanism": "A local condition blocks the operation."}]})]
             if n == 2:
                 request = {"receiver": HVA, "hypothesis": "H1", "references": [FACT]}
                 return [("request", request), WAIT]
@@ -520,9 +545,9 @@ async def test_two_claims_bind_one_confirmed_span_after_replay(tmp_path, monkeyp
         assert role == HVA
         if n == 1:
             assert FACT in ctx["projection"]["material_refs"]
-            return [("record_claims", {"claims": [
-                {"name":"a","statement":"The sample shows closed state.","sources":["E1"]},
-                {"name":"b","statement":"The sample identifies a state field.","sources":["E1"]},
+            return [("update_claim", {"claims": [
+                {"statement":"The sample shows closed state.","sources":["E1"]},
+                {"statement":"The sample identifies a state field.","sources":["E1"]},
             ]})]
         return [WAIT]
 

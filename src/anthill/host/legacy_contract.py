@@ -50,7 +50,6 @@ from anthill.network.tools import (
     denied_cli_key,
     new_observation,
 )
-from anthill.reasoning.tools import cognition_reference, cognition_rejection
 from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS
 from anthill.tools.feedback import action_result
 
@@ -62,7 +61,6 @@ def topology_changed(event):
 REMOVAL_CONDITIONS = {
     "material_read_facts": "M6 (read_observation/read_cli/search_observations/recall_context)",
     "evidence_result_fields": "M6 (record_evidence/inspect_evidence/search_evidence)",
-    "cognition_result_fields": "M4 (record_hypotheses/revise_hypothesis/record_claims)",
     "communication_result_fields": "M7 (request/report/handoff/inform/cancel_request/wait); "
                                    "M5 (save_diagnosis/finish_diagnosis)",
     "feedback_error_enrichment": "M2-M7 per migrated tool; delete with the last old tool",
@@ -137,7 +135,14 @@ def recovery_progress(event):
         return not event.get("reused") and event["name"] in CANCEL_EVENTS | {
             "request", "report", "inform", "handoff",
         }
-    if event["outcome"] != "EXECUTED" or event.get("status") == "UNCHANGED":
+    if event["outcome"] != "EXECUTED":
+        return False
+    facts = event.get("runtime_facts") or {}
+    if event["name"] in COGNITION_WRITE_TOOLS:
+        changed = facts.get("cognition_changed", False)
+        assert type(changed) is bool
+        return changed
+    if event.get("status") == "UNCHANGED":
         return False
     result = action_result(event)
     if event["name"] in TOPOLOGY_WRITE_EVENTS:
@@ -407,9 +412,7 @@ def contract_rejection(tx, case_id, actor, name, args, error):
             detail["reference"] = error.ref[:160]
         if name == "read_cli" and "current_ref" in error.details:
             detail["current_ref"] = error.details["current_ref"]
-        if name in COGNITION_WRITE_TOOLS:
-            detail = cognition_reference(error)
-        elif name in {"save_diagnosis", "finish_diagnosis"}:
+        if name in {"save_diagnosis", "finish_diagnosis"}:
             detail = result_reference(tx, case_id, actor, name, args, error)
         feedback["detail"] = [detail]
     return feedback
@@ -432,8 +435,6 @@ def apply_legacy_feedback(tx, case_id, actor, name, args, feedback, previous_den
     if name in {"read_cli", "cancel_request"} and feedback["outcome"] == "REJECTED":
         if "result" not in feedback:
             feedback["result"] = rejection_result(feedback)
-    if name in COGNITION_WRITE_TOOLS and feedback["outcome"] == "REJECTED":
-        cognition_rejection(feedback)
     # Domain guidance may replace details. Preserve it and the structural error together.
     if argument_issue:
         feedback["detail"] = [*feedback.get("detail", ()), argument_issue]

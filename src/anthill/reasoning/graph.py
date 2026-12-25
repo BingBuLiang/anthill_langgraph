@@ -92,12 +92,38 @@ class EpistemicState:
     def relations(self):
         return tuple(self._edges.values())
 
+    def effective_relations(self, material=None):
+        """Keep Claim-sourced edges only while their source has a live factual path."""
+        relations = self.active_relations
+        grounded = set()
+        changed = True
+        while changed:
+            changed = False
+            for edge in relations:
+                target = self._claims.get(edge.target.ref)
+                if (not target or target.version != edge.target.version
+                        or edge.relation != "GROUNDS" or edge.target in grounded):
+                    continue
+                source = self._claims.get(edge.source.ref)
+                if source:
+                    valid = source.version == edge.source.version and edge.source in grounded
+                else:
+                    valid = (edge.source.ref.startswith("E") or topology_ref(edge.source.ref)) and (
+                        material is None or material(edge.source.ref) == edge.source.version
+                    )
+                if valid:
+                    grounded.add(edge.target)
+                    changed = True
+        return tuple(edge for edge in relations if not (
+            edge.source.ref in self._claims and edge.source not in grounded
+        ))
+
     def current_relations(self, material):
         def current(pin):
             node = self._claims.get(pin.ref) or self.hypothesis(pin.ref)
             return (node.version if node else material(pin.ref)) == pin.version
 
-        return tuple(r for r in self.active_relations if current(r.target) and current(r.source))
+        return tuple(r for r in self.effective_relations(material) if current(r.target) and current(r.source))
 
     def explanation(self, ref, version):
         for commit in reversed(self._calls.values()):

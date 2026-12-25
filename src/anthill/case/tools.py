@@ -209,8 +209,8 @@ def reject_result(error, field, result_ref, action, current, delivered, report_g
                   "HYPOTHESIS_VERSION_NOT_CURRENT_OR_DELIVERED"}:
         repair = "reasoning"
         guidance = (
-            "Use a current delivered hypothesis reference returned by record_hypotheses or "
-            "revise_hypothesis. Do not construct a reference from a mechanism description."
+            "Use a current delivered hypothesis reference returned by update_hypothesis. "
+            "Do not construct a reference from a mechanism description."
         )
     elif code.startswith(("HYPOTHESIS_", "CLAIM_", "RCA_REPORT_", "RCA_INDEPENDENT_",
                           "RCA_STRUCTURE_", "RCA_CONTESTED_", "RCA_DECISIVE_")):

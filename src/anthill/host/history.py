@@ -50,8 +50,8 @@ def delivered_messages(tx, case_id, actor):
 
 # Old journal events remain readable; these sets are never used for tool registration.
 CANCEL_EVENTS = frozenset({"cancel_request", "cancel"})
-COGNITION_WRITE_TOOLS = frozenset({"record_claims", "retract_relation", "record_hypotheses", "revise_hypothesis"})
-COGNITION_WRITE_EVENTS = COGNITION_WRITE_TOOLS | {"submit_claims", "propose_hypotheses"}
+COGNITION_WRITE_TOOLS = frozenset({"update_claim", "retract_relation", "update_hypothesis"})
+COGNITION_WRITE_EVENTS = COGNITION_WRITE_TOOLS | {"record_claims", "submit_claims", "propose_hypotheses"}
 
 
 def search_hits(action):

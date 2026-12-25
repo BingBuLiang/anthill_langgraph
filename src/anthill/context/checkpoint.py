@@ -280,9 +280,9 @@ def _compact(record, index=()):
             and name
             in {
                 "record_claims",
+                "update_claim",
                 "update_ledger",
-                "record_hypotheses",
-                "revise_hypothesis",
+                "update_hypothesis",
                 "request",
                 "report",
                 "handoff",

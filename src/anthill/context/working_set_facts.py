@@ -462,34 +462,43 @@ def action_events(tx, case, actor, attempts):
                     yield Event((case, actor), key, "evidence", spans, spans - seen)
                 elif unseen := spans - seen:
                     yield Event((case, actor), key, "delivery", unseen, unseen)
-        elif name in {"request", "record_hypotheses", "revise_hypothesis"}:
-            if name == "request":
-                if not new_delegation(action):
-                    continue
-                rid = action["request_id"]
-                target = formal_request(tx, case, rid)
-                if not target:
-                    continue
-                pins = set(tx.message(case, rid).get("references", ()))
-                targets = [target]
-            elif action["outcome"] == "EXECUTED" and result.get("status") == "RECORDED":
-                pins = set()
-                targets = result["hypotheses"]
-            else:
+        elif name == "update_hypothesis":
+            result = action.get("feedback") or {}
+            if action["outcome"] != "EXECUTED" or result.get("status") != "UPDATED":
                 continue
             graph = load_task_graph(tx, case, actor, events=journal[:index])
             if graph is None:
                 raise Indeterminate("Missing historical task")
-            for target in targets:
+            ids = graph.communication_ids()
+            pins, old = set(), set()
+            changed = revised = False
+            for row in result.get("hypotheses", ()):
+                if row["outcome"] not in {"CREATED", "REVISED", "UPDATED"}:
+                    continue
+                changed = True
+                alias, _, version = row["ref"].partition("@")
+                target = f"{ids[alias]}@{version}"
                 pins.update(direct_evidence(target, graph.active_relations))
+                if row["outcome"] == "REVISED":
+                    revised = True
+                    old.update(direct_evidence(f"{ids[alias]}@{int(version) - 1}", graph.active_relations))
+            if changed:
+                yield Event((case, actor), key, "revise" if revised else "create",
+                            Ranges(map(lookup, pins)), old=Ranges(map(lookup, old)))
+        elif name == "request":
+            if not new_delegation(action):
+                continue
+            rid = action["request_id"]
+            target = formal_request(tx, case, rid)
+            if not target:
+                continue
+            pins = set(tx.message(case, rid).get("references", ()))
+            graph = load_task_graph(tx, case, actor, events=journal[:index])
+            if graph is None:
+                raise Indeterminate("Missing historical task")
+            pins.update(direct_evidence(target, graph.active_relations))
             ranges = Ranges(map(lookup, pins))
-            if name == "request":
-                yield Event((case, actor), key, "delegate", ranges)
-            elif name == "revise_hypothesis":
-                old = direct_evidence(result["previous"], graph.active_relations)
-                yield Event((case, actor), key, "revise", ranges, old=Ranges(map(lookup, old)))
-            else:
-                yield Event((case, actor), key, "create", ranges)
+            yield Event((case, actor), key, "delegate", ranges)
 
 
 def request_facts(tx, case, actor, events, *, require_protection=False):

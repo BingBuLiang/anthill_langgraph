@@ -2,7 +2,7 @@
 
 from itertools import count
 from re import fullmatch
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import Field, TypeAdapter, field_validator, model_validator
 from pydantic.json_schema import WithJsonSchema
@@ -14,8 +14,8 @@ from anthill.reasoning.records import Ref, RelationKind, Text
 _BASIS = "Valid shared Evidence IDs (E1) or delivered Claim versions (C1@1) or topology IDs."
 _DEVICES = "Allowed fault devices only. Describe interfaces in the mechanism."
 _HYPOTHESIS_REF = (
-    "Copy a current delivered version (H1@1) from record_hypotheses or "
-    "revise_hypothesis. Never derive it from prose."
+    "Copy the exact current delivered ref (H1@1) returned by update_hypothesis. "
+    "Never derive it from prose."
 )
 _TARGET = (
     "Claim, local:name or exact hypothesis version_ref (H1@1) from an open verification request."
@@ -65,6 +65,58 @@ class ClaimProposal(StrictModel):
                 "Use name for a new claim or revise for an existing claim, not both.",
                 {"field": "name"},
             )
+        return self
+
+
+class ClaimRelation(StrictModel):
+    target: Ref = Field(description="Exact delivered Claim or assigned Hypothesis version.")
+    relation: Literal["SUPPORTS", "REFUTES"]
+    reason: Text
+
+
+class ClaimUpdate(StrictModel):
+    ref: Annotated[Ref | None, WithJsonSchema({"type": "string", "pattern": r"^C[1-9][0-9]*@[1-9][0-9]*$"})] = Field(
+        default=None, pattern=r"^claim:[^@]+@[1-9][0-9]*$"
+    )
+    statement: Text | None = None
+    sources: tuple[Ref, ...] = Field(default=(), max_length=12)
+    relations: tuple[ClaimRelation, ...] = Field(default=(), max_length=16)
+
+    @field_validator("ref", "statement", mode="before")
+    @classmethod
+    def reject_null(cls, value):
+        if value is None:
+            raise ValueError("Omit fields instead of supplying null.")
+        return value
+
+    @model_validator(mode="after")
+    def check_create(self) -> Self:
+        if self.ref is None and (self.statement is None or not self.sources):
+            raise ValueError("A new claim requires a statement and factual sources.")
+        if self.ref is not None and not (self.statement or self.sources or self.relations):
+            raise ValueError("Supply a statement, sources or relations.")
+        return self
+
+
+class DirectEvidenceRelation(StrictModel):
+    source: Ref = Field(pattern=r"^E[1-9][0-9]*$", description="Evidence ID with fully delivered text.")
+    target: Ref = Field(description="Exact delivered Claim or assigned Hypothesis version.")
+    relation: Literal["SUPPORTS", "REFUTES"]
+    reason: Text
+
+
+class UpdateClaim(StrictModel):
+    """Record grounded findings or direct Evidence relationships atomically."""
+
+    claims: tuple[ClaimUpdate, ...] = Field(default=(), max_length=8)
+    relations: tuple[DirectEvidenceRelation, ...] = Field(default=(), max_length=16)
+
+    @model_validator(mode="after")
+    def check_batch(self) -> Self:
+        if not self.claims and not self.relations:
+            raise ValueError("Supply at least one claim or direct Evidence relation.")
+        if len(self.relations) + sum(len(row.relations) for row in self.claims) > 16:
+            raise ValueError("Supply at most 16 relations in total.")
         return self
 
 
@@ -133,6 +185,39 @@ class HypothesisProposal(StrictModel):
         default=(), max_length=8,
         description=_BASIS + " Cite authorized sources if available. Omit if none yet.",
     )
+
+
+class HypothesisUpdate(StrictModel):
+    """One new hypothesis or edits to a current hypothesis version."""
+
+    ref: Annotated[Ref | None, WithJsonSchema({"type": "string", "pattern": r"^H[1-9][0-9]*@[1-9][0-9]*$"})] = Field(
+        default=None, pattern=r"^hyp:[^@]+@[1-9][0-9]*$"
+    )
+    mechanism: Text | None = None
+    rationale: Text | None = None
+    fault_targets: FaultTargets | None = None
+    sources: tuple[Ref, ...] = Field(default=(), max_length=8)
+
+    @field_validator("ref", "mechanism", "rationale", "fault_targets", mode="before")
+    @classmethod
+    def reject_null(cls, value):
+        if value is None:
+            raise ValueError("Omit fields instead of supplying null.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_update(self) -> Self:
+        if self.ref is None and self.mechanism is None:
+            raise ValueError("A new hypothesis requires a mechanism.")
+        if self.ref is not None and self.model_fields_set == {"ref"}:
+            raise ValueError("Supply at least one hypothesis edit.")
+        return self
+
+
+class UpdateHypothesis(StrictModel):
+    """Create or revise up to eight hypotheses atomically."""
+
+    hypotheses: tuple[HypothesisUpdate, ...] = Field(min_length=1, max_length=8)
 
 
 class RecordHypotheses(StrictModel):

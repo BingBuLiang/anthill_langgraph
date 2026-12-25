@@ -215,9 +215,9 @@ def recovery_guidance(visible, menu):
             not any(r.get("applicable") for r in item.get("reports", ())) for item in candidates
         ):
             suggest("request", "若已有版本仍待独立验证且尚未委托，发起验证。")
-        suggest("revise_hypothesis", "若现有假设的机制、对象或依据有变化，修订该假设。")
+        suggest("update_hypothesis", "若现有假设的机制、对象或依据有变化，修订该假设。")
     elif not saved:
-        suggest("record_hypotheses", "若已有可检验的因果解释，登记假设。")
+        suggest("update_hypothesis", "若已有可检验的因果解释，登记假设。")
     if "query_topology" in names:
         suggest("read_cli", "若仍缺设备事实，选择能区分候选解释的新命令。")
     if names & {"read_cli", "read_observation"}:
@@ -478,6 +478,11 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
             return rejection_signature(event), False
         name, result = event["name"], action_result(event)
         fresh = False
+        if name in COGNITION_WRITE_EVENTS and (name != "record_claims" or
+                "cognition_changed" in (event.get("runtime_facts") or {})):
+            changed = (event.get("runtime_facts") or {}).get("cognition_changed", False)
+            assert type(changed) is bool
+            return (event["outcome"], changed), changed
         if isinstance(result, dict):
             if name in OBSERVATION_READ_ACTIONS | {"read_cli"}:
                 fresh = ("text" in result or result.get("raw_delivery") == "ATTACHED"
