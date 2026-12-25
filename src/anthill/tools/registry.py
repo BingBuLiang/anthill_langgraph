@@ -81,6 +81,9 @@ def register_feedback_tool(tool, context_factory: Callable) -> tuple:
 
     def bind(tx, case_id, actor, arguments):
         feedback = tool.execute(arguments, context_factory(tx, case_id, actor))
+        if isinstance(feedback, tuple) and len(feedback) == 2:
+            public, facts = feedback
+            return (public.wire() if hasattr(public, "wire") else public), facts
         return feedback.wire() if hasattr(feedback, "wire") else feedback
 
     metadata = _feedback_metadata(tool)

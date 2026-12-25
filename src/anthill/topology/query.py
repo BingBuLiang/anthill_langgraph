@@ -3,11 +3,58 @@
 from ipaddress import ip_address, ip_interface
 from urllib.parse import unquote
 
+from pydantic import ValidationError
+
+from anthill.tools.feedback import FeedbackError, ToolFeedback
+
 from anthill.evidence.capture import is_configuration_source
 from anthill.evidence.sources import bounded_lookup
 from anthill.host.policy import authorized_stdout
 from anthill.topology.pool import Query, TopologyPool, content
 from anthill.topology.versions import entity_ref, topology_version
+
+
+class QueryTopologyInput(Query):
+    """Agent-facing input for an authorized topology query."""
+
+
+class QueryTopologyFeedback(ToolFeedback):
+    nodes: list[dict] | None = None
+    edges: list[dict] | None = None
+    truncated: bool | None = None
+
+
+class QueryTopologyTool:
+    name = "query_topology"
+    description = ("按精确节点 ID、关系名或 IP 属性查询当前可见拓扑。"
+                   "结果可能截断，未命中不代表不存在。")
+    input_model = QueryTopologyInput
+    foldable = True
+    resident_fields = ()
+
+    def execute(self, arguments, context):
+        try:
+            query = self.input_model.model_validate(arguments)
+        except ValidationError as error:
+            issues = []
+            for issue in error.errors(include_url=False):
+                path = ".".join(str(part) for part in issue["loc"])
+                if path == "address":
+                    message = "address 必须是合法 IP 地址，请提交 IPv4 或 IPv6 地址，或省略该字段。"
+                elif path == "purpose":
+                    message = "purpose 必须是 1～1600 字符且不能全为空白，请填写查询目的。"
+                elif path == "limit":
+                    message = "limit 必须是 1～200 的整数，或省略以使用默认值 50。"
+                elif path in {"node", "relation"}:
+                    message = f"{path} 必须是非空字符串，不使用时请省略，不要传 null。"
+                else:
+                    message = f"不支持字段 {path}，请仅提供查询所需字段。"
+                issues.append(FeedbackError(path=path or None, message=message))
+            return QueryTopologyFeedback(status="FAILED", errors=issues)
+        result = context.topology.query(query)
+        return (QueryTopologyFeedback(status="SUCCEEDED", nodes=result["nodes"],
+                                      edges=result["edges"], truncated=result["truncated"]),
+                {"selection_version": result["_selection_version"]})
 
 
 def select_topology(topology, allowed):

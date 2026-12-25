@@ -232,7 +232,7 @@ def _compact(record, index=()):
             if name == "search_observations" and any(search_hits(action)):
                 actions.append(action)
                 continue
-            if name in {"query_topology", "search_observations", "search_evidence"}:
+            if name in {"search_observations", "search_evidence"}:
                 # Only exact, still visible results of the same tool may be shared.
                 origin = next(
                     (
@@ -272,18 +272,6 @@ def _compact(record, index=()):
                         "status",
                         "new_knowledge",
                     }
-                }
-            elif (
-                name in {"record_topology", "correct_topology"} and value.get("status") == "UPDATED"
-            ):
-                args = loads(action["arguments"])
-                action = {
-                    **action,
-                    "arguments": {
-                        k: v
-                        for k, v in args.items()
-                        if k in {"note", "sources", "basis", "purpose", "reason"}
-                    },
                 }
             action = {**action, "result": value}
         if (

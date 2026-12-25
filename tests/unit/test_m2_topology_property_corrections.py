@@ -6,6 +6,8 @@ from anthill.topology.pool import (
 )
 from anthill.topology.proposals import CorrectTopology, compile_correct_topology
 from anthill.topology.query import inspect_topology, select_topology
+from anthill.topology.tools import apply_topology
+from anthill.contracts.errors import DomainError
 
 
 S = {"sources": ["E1"], "basis": "observed"}
@@ -63,17 +65,70 @@ def test_edge_registration_merges_supports_and_queries_only_visible_values():
 
 
 def test_compile_independent_edits_and_conflicts():
-    action = CorrectTopology(sources=["E2"], basis="inferred", reason="incorrect",
-        replace_relation_properties=[{"relation_id": "e1", "property": "x", "value": 9}],
-        retract_relation_properties=[{"relation_id": "e1", "property": "y"}],
-        retract_nodes=["a"])
+    action = CorrectTopology(corrections=[
+        {"action": "replace_property", "relation_id": "e1", "property": "x", "value": 9, **T},
+        {"action": "retract_property", "relation_id": "e1", "property": "y", "reason": "incorrect"},
+        {"action": "retract", "node_id": "a", "reason": "incorrect"},
+    ])
     items = compile_correct_topology(action)
     assert all(item.error is None for item in items)
     pool = graph()
     assert pool.apply(items[0].operation)["ok"]
     assert pool.apply(items[1].operation)["ok"]
     assert pool.apply(items[2].operation)["code"] == "ACTIVE_EDGES"
-    conflicting = CorrectTopology(sources=["E2"], basis="inferred", reason="incorrect",
-        replace_relation_properties=[{"relation_id": "e1", "property": "x", "value": 9}],
-        retract_relation_properties=[{"relation_id": "e1", "property": "x"}])
-    assert all(item.error["code"] == "CONFLICTING_CORRECTIONS" for item in compile_correct_topology(conflicting))
+    successive = CorrectTopology(corrections=[
+        {"action": "replace_property", "relation_id": "e1", "property": "x", "value": 9, **T},
+        {"action": "retract_property", "relation_id": "e1", "property": "x", "reason": "incorrect"},
+    ])
+    assert all(item.error is None for item in compile_correct_topology(successive))
+
+
+def test_apply_corrections_in_order_with_partial_failure():
+    pool = graph()
+    action = CorrectTopology(corrections=[
+        {"action": "retract", "node_id": "a", "reason": "wrong"},
+        {"action": "replace_property", "node_id": "b", "property": "missing", "value": 3,
+         "sources": ["invalid"], "basis": "observed"},
+        {"action": "retract", "relation_id": "e1", "reason": "wrong"},
+        {"action": "retract", "node_id": "a", "reason": "wrong"},
+    ])
+    result, feedback = apply_topology(pool, action, visible_graph=lambda g: g,
+                                      source=lambda ref: None, received=lambda *args: True)
+    assert feedback["status"] == "PARTIAL"
+    assert [(e["path"], e["code"]) for e in feedback["errors"]] == [
+        ("corrections[1].sources[0]", "SOURCE_UNAVAILABLE")]
+    assert result.edges["e1"].retracted and result.nodes["a"].retracted
+    assert not pool.edges["e1"].retracted and not pool.nodes["a"].retracted
+
+
+def test_unread_evidence_rejects_only_its_correction():
+    pool = graph()
+    action = CorrectTopology(corrections=[
+        {"action": "retract", "relation_id": "e1", "reason": "wrong"},
+        {"action": "replace_property", "node_id": "a", "property": "x", "value": 3, **T},
+    ])
+    result, feedback = apply_topology(pool, action, visible_graph=lambda g: g,
+                                      source=lambda ref: ref + "@1", received=lambda *args: False)
+    assert feedback["status"] == "PARTIAL"
+    assert [(e["path"], e["code"]) for e in feedback["errors"]] == [
+        ("corrections[1].sources", "CONTENT_REQUIRED")]
+    assert result.edges["e1"].retracted
+    assert not pool.edges["e1"].retracted
+    assert pool.nodes["a"].properties["x"][0].value == 1
+
+
+def test_per_item_evidence_and_invalid_task_source():
+    action = CorrectTopology(corrections=[
+        {"action": "replace_property", "node_id": "a", "property": "x", "value": 3, **T},
+        {"action": "replace_property", "node_id": "a", "property": "y", "value": 4,
+         "sources": ["task:question"], "basis": "observed"},
+        {"action": "replace_property", "relation_id": "e1", "property": "x", "value": 5,
+         "sources": ["E3"], "basis": "inferred"},
+    ])
+    result, feedback = apply_topology(graph(), action, visible_graph=lambda g: g,
+                                      source=lambda ref: ref + "@1", received=lambda *args: True)
+    assert feedback["status"] == "PARTIAL"
+    assert feedback["errors"][0]["path"] == "corrections[1].sources[0]"
+    assert result.nodes["a"].properties["x"][0].sources == ["E2"]
+    assert result.edges["e1"].properties["x"].supports[0].sources == ["E3"]
+    assert result.nodes["a"].properties["y"][0].value == 2

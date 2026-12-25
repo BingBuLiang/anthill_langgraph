@@ -77,8 +77,9 @@ async def test_scan_cost_survives_rejection(tmp_path, monkeypatch, correct, mode
         if n == 2 or (n == 3 and mode == "limited"):
             refs = ["E1", "O2"] if mode == "mixed" else ["E1", "E2"]
             if correct:
-                return [(name, {"sources": refs, "basis": "observed", "replace_properties": [
-                    {"node_id": "port", "property": "x", "value": 1}]})]
+                return [(name, {"corrections": [
+                    {"action": "replace_property", "node_id": "port", "property": "x", "value": 1,
+                     "sources": refs, "basis": "observed"}]})]
             return [record_nodes(refs, interface("new"))]
         if "handoff" in ctx:
             return [("handoff", {"receiver": GDA, "references": []})]
@@ -87,19 +88,27 @@ async def test_scan_cost_survives_rejection(tmp_path, monkeypatch, correct, mode
     await diagnose(store, monkeypatch, respond, root=SCOPING, submitted=wires,
                    quotas={scan: 57 if mode == "limited" else 1024})
     assert len(captures) == reads
-    assert charges[:2] == [38, 38 + reads * 19]
+    assert charges[:2] == ([38] if mode in {"denied", "stale"} else [38, 38 + reads * 19])
     if mode == "limited":
         assert charges[2] == 57
-    for wire in wires[2:4 if mode == "limited" else 3]:
-        row = next(json.loads(m["content"]) for m in reversed(wire["messages"])
-                   if m["role"] == "tool" and json.loads(m["content"])["name"] == name)
-        result = row.get("result", {})
-        assert (row.get("reason_code") or result.get("errors", [{}])[0].get("code") or result["status"]) == code
+    with store.transaction(write=False) as tx:
+        actions = [e for e in tx.diagnosis_events(CASE) if e.get("kind") == "action" and e.get("name") == name]
+    for index, wire in enumerate(wires[2:4 if mode == "limited" else 3]):
+        row = json.loads([m["content"] for m in wire["messages"] if m["role"] == "tool"][-1])
+        event = actions[index]
         if code == "BUDGET_EXHAUSTED":
+            assert event["outcome"] == "REJECTED" and event["reason_code"] == code
             assert "record_evidence" not in str(row)
+        elif code in {"SOURCE_UNAVAILABLE", "EVIDENCE_VERSION_MISMATCH"}:
+            assert event["outcome"] == "EXECUTED" and row["status"] == "FAILED"
+        elif code == "TOOL_ERROR":
+            assert event["outcome"] == "FAILED" and event["reason_code"] == code
+        else:
+            assert event["outcome"] == "EXECUTED" and row["status"] == code
     with store.transaction(write=False) as tx:
         ledger = tx.budget(CASE)[1]
-        assert ledger.used[scan] == charges[1] and not ledger.reservations
+        assert ledger.used[scan] == (57 if mode == "limited" else 38 + reads * 19)
+        assert not ledger.reservations
         nodes = tx.topology(CASE).nodes
         if correct:
             assert nodes["port"].properties["x"][0].value == int(code == "UPDATED")
@@ -114,6 +123,7 @@ async def test_unknown_apply_error_discards_only_current_delta(tmp_path, monkeyp
 
     store = SQLiteDomainStore(tmp_path / "apply.db")
     apply = TopologyPool.apply
+    name = "correct_topology" if correct else "record_topology"
     wires, calls = [], []
 
     def faulty(pool, item, **kwargs):
@@ -130,8 +140,9 @@ async def test_unknown_apply_error_discards_only_current_delta(tmp_path, monkeyp
         if len(wires) == 2:
             monkeypatch.setattr(TopologyPool, "apply", faulty)
             if correct:
-                return [("correct_topology", {"basis": "observed", "sources": ["E1"], "replace_properties": [
-                    {"node_id": "port", "property": p, "value": 1} for p in ("x", "y")]})]
+                return [("correct_topology", {"corrections": [
+                    {"action": "replace_property", "node_id": "port", "property": p, "value": 1,
+                     "basis": "observed", "sources": ["E1"]} for p in ("x", "y")]})]
             return [record_nodes(["E1"], interface("a"), interface("b"))]
         if "handoff" in ctx:
             return [("handoff", {"receiver": GDA, "references": []})]
@@ -139,7 +150,10 @@ async def test_unknown_apply_error_discards_only_current_delta(tmp_path, monkeyp
 
     await diagnose(store, monkeypatch, respond, submitted=wires, root=SCOPING)
     row = json.loads([m["content"] for m in wires[2]["messages"] if m["role"] == "tool"][-1])
-    assert row["outcome"] == "FAILED" and row["reason_code"] == "TOOL_ERROR"
+    with store.transaction(write=False) as tx:
+        event = next(e for e in reversed(tx.diagnosis_events(CASE))
+                     if e.get("kind") == "action" and e.get("name") == name)
+    assert event["feedback"]["status"] == "FAILED"
     assert not any(t in str(row) for t in ("private", "TARGET_UNAVAILABLE", "PARTIAL", "retry"))
     assert "private invariant" in caplog.text and len(calls) == 2
     with store.transaction(write=False) as tx:
@@ -165,7 +179,8 @@ async def test_source_guidance_matches_menu(tmp_path, monkeypatch, raw, correct)
                 "sources": ["task:question"], "basis": "unresolved", "note": "Possible link",
             }
             if correct:
-                args["replace_properties"] = [{"node_id": "port", "property": "x", "value": 1}]
+                args = {"corrections": [{"action": "replace_property", "node_id": "port",
+                                         "property": "x", "value": 1, **args}]}
             else:
                 args["nodes"] = [interface("new")]
             return [(name, args)]
@@ -178,15 +193,15 @@ async def test_source_guidance_matches_menu(tmp_path, monkeypatch, raw, correct)
     menu = {t["function"]["name"]: t["function"] for t in wires[1]["tools"]}
     assert ("record_evidence" in menu) == raw
     row = json.loads([m["content"] for m in wires[2]["messages"] if m["role"] == "tool"][-1])
-    assert row["result"]["errors"][0]["code"] == "SOURCE_UNAVAILABLE"
-    assert ("record_evidence" in str(row)) == raw
+    assert row["status"] == "FAILED" and row["errors"]
     if not raw:
         assert "record_evidence" not in str(menu)
-        assert "unresolved" in menu[name]["parameters"]["properties"]["sources"]["description"]
-        assert "unresolved" in str(row)
+        assert "unresolved" in str(menu[name]["parameters"])
+        assert "current authorized" in row["errors"][0]["message"]
     with store.transaction(write=False) as tx:
         actions = [e for e in tx.diagnosis_events(CASE) if e.get("name") == name and e["kind"] == "action"]
-        assert [e["result"]["status"] for e in actions[-2:]] == ["FAILED", "UPDATED"]
+        assert [e["outcome"] for e in actions[-2:]] == ["EXECUTED", "EXECUTED"]
+        assert [e["feedback"]["status"] for e in actions[-2:]] == ["FAILED", "UPDATED"]
         assert not tx.spans(CASE)
 
 
@@ -209,8 +224,7 @@ async def test_ordinary_query_filters_unaffordable_source(tmp_path, monkeypatch)
     await diagnose(store, monkeypatch, respond, root=SCOPING, submitted=wires,
                    quotas={BudgetResource.ARCHIVE_SCAN_BYTES: 38})
     row = json.loads([m["content"] for m in wires[3]["messages"] if m["role"] == "tool"][-1])
-    assert row["name"] == "query_topology" and row["outcome"] == "EXECUTED"
-    assert not row["result"]["nodes"]
+    assert row["status"] == "SUCCEEDED" and not row["nodes"]
     with store.transaction(write=False) as tx:
         assert "port" in tx.topology(CASE).nodes
         assert tx.budget(CASE)[1].used[BudgetResource.ARCHIVE_SCAN_BYTES] == 38

@@ -47,10 +47,9 @@ LEGACY_DEPENDENCIES = {
         "M6: read_cli, read_observation, search_observations, recall_context, "
         "inspect_evidence, list_commands"
     ),
-    "evidence_result_fields": "M2: record_evidence, search_evidence, inspect_evidence",
-    "cognition_result_fields": "M3: record_hypotheses, revise_hypothesis, record_claims",
-    "topology_result_fields": "M4: query_topology, record_topology, correct_topology",
-    "communication_result_fields": "M5: request, save_diagnosis",
+    "evidence_result_fields": "M6: record_evidence, search_evidence, inspect_evidence",
+    "cognition_result_fields": "M4: record_hypotheses, revise_hypothesis, record_claims",
+    "communication_result_fields": "M7: request; M5: save_diagnosis",
 }
 
 
@@ -333,7 +332,8 @@ def trial_history(tx, case, actor, history, native, choice):
 
 def _historical_topology(case_id, result):
     """Reconstruct only complete public query rows, without consulting today's graph."""
-    if (set(result) != {"nodes", "edges", "truncated", "_selection_version"}
+    if (not {"nodes", "edges", "truncated"} <= set(result)
+            or set(result) - {"nodes", "edges", "truncated", "status", "message"}
             or type(result["truncated"]) is not bool
             or not isinstance(result["nodes"], list) or not isinstance(result["edges"], list)):
         return None
@@ -596,7 +596,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 t.turn == turn and t.ready for t in decisions.history.turns
             ):
                 return False
-            result = event["result"]
+            result = action_result(event)
             graph = _historical_topology(case_id, result)
             if graph is None:
                 return False
@@ -611,7 +611,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 "nodes": [topology_content(n) for n in visible.nodes.values()],
                 "edges": [topology_content(e) for e in visible.edges.values()],
                 "truncated": result["truncated"],
-            }) == topology_version({k: v for k, v in result.items() if k != "_selection_version"})
+            }) == topology_version({k: result[k] for k in ("nodes", "edges", "truncated")})
 
         available_by_turn = {}
         unclaimed = allowed
@@ -787,8 +787,13 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 else:
                     key = entry["turn"], ordinal
                     if (feedback := action_feedback(event)) is not None:
-                        messages.append((call["id"], dict(feedback)))
-                        if key in latest:
+                        safe = can_replay(
+                            tx, case_id, actor, event, structure, lookup,
+                            stale_query=historical_visible if native is not None else None,
+                        )
+                        messages.append((call["id"], dict(feedback) if safe else
+                                         {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}))
+                        if key in latest and safe:
                             replayed[key] = call["id"]
                         continue
                     if issue := protocol_rejection(event):
@@ -981,9 +986,19 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
 
 
 def _feedback_current(event, material, tx, case_id, structure, actor, allow_text, *, stale_query=None):
-    if action_feedback(event) is not None:
-        return True
-    result = event.get("result")
+    facts = event.get("runtime_facts") or {}
+    if (feedback := action_feedback(event)) is not None:
+        if event.get("outcome") != "EXECUTED":
+            return True
+        # A failed query contains only its failure feedback, not topology data.
+        if (event["name"] == "query_topology" and feedback.get("status") == "FAILED"
+                and set(feedback) <= {"status", "message", "errors"}):
+            return True
+        if event["name"] != "query_topology" and "selection_version" not in facts:
+            return True
+        result = action_result(event)
+    else:
+        result = event.get("result")
     if not isinstance(result, dict):
         return not (event["name"] == "query_topology" and event.get("outcome") == "EXECUTED")
     if event["name"] == "search_evidence":
@@ -1009,8 +1024,8 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
             verify_slice(row, capture_for(row, span), span, result["text"].encode())
             return True
         return allow_text and verified_restore(tx, case_id, result, material) is not None
-    if event["name"] == "query_topology" or "_selection_version" in result:
-        version = result.get("_selection_version")
+    if event["name"] == "query_topology" or "_selection_version" in result or "selection_version" in facts:
+        version = facts.get("selection_version", result.get("_selection_version"))
         if version == topology_version(structure):
             return True
         # Only native replay supplies this exception. Latest feedback and recall
@@ -1018,9 +1033,6 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
         return (stale_query is not None and event["name"] == "query_topology"
                 and isinstance(version, str) and fullmatch(r"[0-9a-f]{64}", version) is not None
                 and stale_query(event))
-    if "operations" in result and any("old" in op for op in result["operations"]):
-        # Legacy mutation payloads have no currently verifiable public view.
-        return False
     if event["name"] in OBSERVATION_SEARCH_ACTIONS:
         return allow_text and search_locator_current(tx, case_id, result)
     if event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"} and "text" in result:
@@ -1060,12 +1072,6 @@ def _public_action(event):
         key: item for key, item in result.items()
         if not key.startswith("_") and key not in hidden and item is not None
     }
-    if "_operations" in result:
-        value["changes"] = [{k: v for k, v in op.items()
-                             if k in {"path", "id", "ok", "changed", "code", "missing"}}
-                            for op in result["_operations"]]
-        if value.get("status") == "PARTIAL":
-            value["guidance"] = "Kept successful changes. Retry only paths listed in errors."
     return {**event, "result": value}
 
 

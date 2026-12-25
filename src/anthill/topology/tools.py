@@ -4,6 +4,10 @@ import logging
 from sqlite3 import DatabaseError
 from uuid import uuid4
 
+from pydantic import ValidationError
+
+from anthill.tools.feedback import FeedbackError, ToolFeedback
+
 from anthill.contracts.errors import DomainError
 from anthill.evidence.anchors import observation_citation
 from anthill.host.budget import BudgetResource, charge, reserve_tool
@@ -53,7 +57,7 @@ def apply_topology(original, action: RecordTopology | CorrectTopology, *, visibl
     compile_proposal = (compile_record_topology if isinstance(action, RecordTopology)
                         else compile_correct_topology)
     refs = []
-    for i, ref in enumerate(action.sources):
+    for i, ref in enumerate(action.sources if isinstance(action, RecordTopology) else ()):
         if ref == "task:question":
             if action.basis != "unresolved" or not (action.note or "").strip():
                 return None, {"status": "FAILED", "errors": [{
@@ -75,16 +79,56 @@ def apply_topology(original, action: RecordTopology | CorrectTopology, *, visibl
             ref = pin.partition("@")[0]
         refs.append(ref)
 
-    publishes = (action.basis != "unresolved" if isinstance(action, RecordTopology)
-                 else bool(action.replace_properties or action.replace_relation_properties))
+    publishes = isinstance(action, RecordTopology) and action.basis != "unresolved"
     if publishes:
         require_content(received, (ref for ref in refs if ref.startswith("E")), "sources")
+
+    items = (compile_proposal(action, sources=list(dict.fromkeys(refs)))
+             if isinstance(action, RecordTopology) else compile_proposal(action))
+    # Content admission is a batch precondition. Resolve item-local sources first,
+    # without applying any changes, so unread evidence cannot publish a partial batch.
+    bound_items = []
+    for item in items:
+        op = item.operation
+        if not isinstance(action, CorrectTopology) or not isinstance(op, (ReviseProperty, ReviseEdge)):
+            bound_items.append(item)
+            continue
+        bound = []
+        source_error = None
+        for i, ref in enumerate(op.sources):
+            if ref == "task:question":
+                if op.basis != "unresolved" or not (op.note or "").strip():
+                    source_error = {"path": f"{item.path}.sources[{i}]", "code": "INVALID_TASK_SOURCE",
+                                    "guidance": "Use unresolved basis and describe the gap in note."}
+                    break
+            else:
+                pin = source(ref)
+                if not pin:
+                    source_error = {"path": f"{item.path}.sources[{i}]", "code": "SOURCE_UNAVAILABLE",
+                                    "guidance": "Use a current authorized and delivered Evidence reference."}
+                    break
+                ref = pin.partition("@")[0]
+            bound.append(ref)
+        if source_error:
+            bound_items.append(item._replace(operation=None, error=source_error))
+            continue
+        if op.basis != "unresolved":
+            try:
+                require_content(received, (ref for ref in bound if ref.startswith("E")),
+                                f"{item.path}.sources")
+            except DomainError as error:
+                bound_items.append(item._replace(operation=None, error={
+                    "path": f"{item.path}.sources", "code": "CONTENT_REQUIRED",
+                    "guidance": "Read the cited Evidence before retrying this correction.",
+                }))
+                continue
+        bound_items.append(item._replace(operation=op.model_copy(update={"sources": list(dict.fromkeys(bound))})))
 
     graph = original.model_copy(update={"nodes": original.nodes.copy(), "edges": original.edges.copy()})
     errors, results = [], []
     changed = {"nodes": set(), "relations": set()}
     disclosed = False
-    for item in compile_proposal(action, sources=list(dict.fromkeys(refs))):
+    for item in bound_items:
         if item.error:
             error = item.error
             errors.append(error)
@@ -166,6 +210,72 @@ def apply_topology(original, action: RecordTopology | CorrectTopology, *, visibl
     return (graph if nodes or relations else None), feedback
 
 
+class TopologyWriteFeedback(ToolFeedback):
+    nodes: list[str] | None = None
+    relations: list[str] | None = None
+
+
+class _TopologyWriteTool:
+    foldable = True
+    resident_fields = ()
+
+    def execute(self, arguments, context):
+        try:
+            action = self.input_model.model_validate(arguments)
+        except ValidationError as exc:
+            errors = []
+            for issue in exc.errors(include_input=False, include_url=False):
+                path = "".join(f"[{part}]" if isinstance(part, int) else
+                               ("." if index else "") + str(part)
+                               for index, part in enumerate(issue["loc"]))
+                if not path and issue["type"] == "topology_empty_record":
+                    path = "nodes"
+                errors.append(FeedbackError(path=path or None, message=issue["msg"]))
+            return TopologyWriteFeedback(status="FAILED", errors=errors), {}
+        return context.topology.update(action, lambda result: self._feedback(action, result))
+
+    def _feedback(self, action, result):
+        status = result["status"]
+        facts = {"topology_changed": structure_changed(result)}
+        for key in ("topology_transition", "selection_version"):
+            if f"_{key}" in result:
+                facts[key] = result[f"_{key}"]
+        fields = {}
+        if status in {"UPDATED", "PARTIAL"}:
+            nodes, relations = [], []
+            for row in result.get("_operations", ()):
+                if not row.get("ok") or not row.get("changed"):
+                    continue
+                group = relations if row["path"].startswith("relations[") else nodes
+                if row["path"].startswith("corrections["):
+                    index = int(row["path"].split("[", 1)[1].split("]", 1)[0])
+                    group = relations if action.corrections[index].get("relation_id") is not None else nodes
+                if row["id"] not in group:
+                    group.append(row["id"])
+            fields.update(nodes=nodes, relations=relations)
+        if status == "UNCHANGED":
+            fields["message"] = "提交的节点和关系均已记录，无新增信息。"
+        if result.get("errors"):
+            fields["errors"] = [FeedbackError(
+                path=error.get("path"),
+                message=" ".join(str(error[k]) for k in ("detail", "guidance") if error.get(k))
+                        or "无法完成此项，请检查提交内容。",
+            ) for error in result["errors"]]
+        return TopologyWriteFeedback(status=status, **fields).wire(), facts
+
+
+class RecordTopologyTool(_TopologyWriteTool):
+    name = "record_topology"
+    input_model = RecordTopology
+    description = "增量登记有依据的网络对象和结构关系；已有信息有误时使用 correct_topology。"
+
+
+class CorrectTopologyTool(_TopologyWriteTool):
+    name = "correct_topology"
+    input_model = CorrectTopology
+    description = "按项纠正或撤回已登记的拓扑信息。"
+
+
 TOPOLOGY_WRITE_EVENTS = frozenset({"record_topology", "correct_topology", "assert_structure"})
 
 
@@ -181,7 +291,8 @@ def query_structure(tx, case_id, actor, query: Query, *, snapshot):
             "_selection_version": topology_version(selection.citation_basis())}
 
 
-def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology, *, epochs, allow_model_raw_output):
+def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology, *, epochs,
+                    allow_model_raw_output, feedback_factory=None):
     require_current_basis(tx, case_id, actor, topology_chain=True)
     case = tx.get(case_id)
     authority = material_delivered(tx, case_id, actor)
@@ -208,28 +319,29 @@ def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology
             original, action, visible_graph=visible_graph, source=source,
             received=received_content(tx, case_id, actor),
         )
-        if graph is not None:
-            # Only publishing the graph copy is reversible, not archive I/O.
-            with tx.savepoint():
+        # Source scans and their charges precede this savepoint; graph publication,
+        # feature side effects and feedback serialization succeed or roll back together.
+        with tx.savepoint():
+            if graph is not None:
                 tx.replace_topology(original, graph)
-            if (allow_model_raw_output and isinstance(action, RecordTopology)
-                    and feedback["nodes_changed"]):
-                published = graph
-                for key, node in graph.nodes.items():
-                    if key in original.nodes and not original.nodes[key].retracted:
-                        continue
-                    if (key.upper() not in case.task.readable_devices
-                            or node.type.lower() == "interface"):
-                        continue
-                    try:
-                        graph = merge_features(tx, graph, key.upper())
-                    except Exception:
-                        logging.exception("Configuration initialization failed for %s", key)
-                if graph is not published:
-                    feedback["_topology_transition"][1] = topology_version(
-                        graph.model_dump(mode="json"),
-                    )
-        return feedback
+                if (allow_model_raw_output and isinstance(action, RecordTopology)
+                        and feedback["nodes_changed"]):
+                    published = graph
+                    for key, node in graph.nodes.items():
+                        if key in original.nodes and not original.nodes[key].retracted:
+                            continue
+                        if (key.upper() not in case.task.readable_devices
+                                or node.type.lower() == "interface"):
+                            continue
+                        try:
+                            graph = merge_features(tx, graph, key.upper())
+                        except Exception:
+                            logging.exception("Configuration initialization failed for %s", key)
+                    if graph is not published:
+                        feedback["_topology_transition"][1] = topology_version(
+                            graph.model_dump(mode="json"),
+                        )
+            return feedback_factory(feedback) if feedback_factory else feedback
     except (DomainError, DatabaseError):
         raise
     except Exception as error:

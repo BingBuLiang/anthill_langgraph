@@ -33,6 +33,14 @@ def graph():
     return g
 
 
+@pytest.mark.parametrize("field", ["node", "address", "relation"])
+def test_query_optional_filters_must_be_omitted_not_null(field):
+    assert field not in Query.model_json_schema()["required"]
+    assert Query.model_validate({"purpose": "check"})
+    with pytest.raises(ValueError):
+        Query.model_validate({"purpose": "check", field: None})
+
+
 def test_parallel_edges_canonical_json_and_source_groups(graph):
     first = edge(graph, prefix="default", vrf="blue", data=[1, {"a": None, "b": False}])
     assert first["id"] == "e1"

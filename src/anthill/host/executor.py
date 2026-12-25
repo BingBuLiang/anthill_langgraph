@@ -51,12 +51,10 @@ from anthill.reasoning.investigation import associate_read
 from anthill.reasoning.proposals import RecordClaims, RecordHypotheses, RetractRelation, ReviseHypothesis
 from anthill.reasoning.result_proposals import SaveDiagnosis
 from anthill.reasoning.tools import retract_relation, write_cognition
-from anthill.topology.pool import Query
-from anthill.topology.proposals import (
-    CorrectTopology,
-    RecordTopology,
+from anthill.topology.query import QueryTopologyTool
+from anthill.topology.tools import (
+    CorrectTopologyTool, RecordTopologyTool, query_structure, update_topology,
 )
-from anthill.topology.tools import LIMITED_SOURCES, limited_topology, query_structure, update_topology
 
 
 def runtime_hooks(
@@ -80,16 +78,6 @@ def runtime_hooks(
     catalog = partial(command_catalog_for, read_gateway=read_gateway)
 
     def select_tools(tx, case_id, actor, available):
-        if "record_evidence" not in available:
-            available = available.copy()
-            for name in {"record_topology", "correct_topology"} & available.keys():
-                wire, bind, *rest = available[name]
-                wire = deepcopy(wire)
-                prefix = "Required for replacements. " if name == "correct_topology" else ""
-                wire["function"]["parameters"]["properties"]["sources"]["description"] = (
-                    prefix + LIMITED_SOURCES
-                )
-                available[name] = (wire, partial(limited_topology, bind), *rest)
         if "read_cli" not in available:
             return available
         _, refresh = read_access(tx, case_id, actor)
@@ -157,13 +145,29 @@ def runtime_hooks(
             ),
         )
 
+    class QueryProvider:
+        def __init__(self, tx, case_id, actor):
+            self.tx, self.case_id, self.actor = tx, case_id, actor
+
+        def query(self, query):
+            return query_structure(self.tx, self.case_id, self.actor, query, snapshot=snapshot)
+
+        def update(self, action, feedback_factory):
+            return topology(self.tx, self.case_id, self.actor, action,
+                            feedback_factory=feedback_factory)
+
+    def query_context(tx, case_id, actor):
+        return ToolContext(case_id=case_id, agent_id=actor,
+                           role=tx.instances(case_id)[actor]["capability"],
+                           topology=QueryProvider(tx, case_id, actor))
+
     tools = ToolRegistry([
         _tool("search_evidence", SearchEvidence, partial(search_evidence, material=material),
               foldable=True),
         _tool("record_evidence", RecordEvidence, evidence, foldable=True),
         _tool("inspect_evidence", InspectEvidenceAction, evidence, foldable=True),
         _tool("list_commands", ListCommands, partial(commands, catalog=catalog), foldable=True),
-        _tool("query_topology", Query, partial(query_structure, snapshot=snapshot), foldable=True),
+        register_feedback_tool(QueryTopologyTool(), query_context),
         _tool("update_ledger", UpdateLedger, partial(
             update_ledger, snapshot=snapshot, material=material, allow_text=allow_model_raw_output,
         ), foldable=True),
@@ -172,8 +176,8 @@ def runtime_hooks(
         _tool("retract_relation", RetractRelation, retract_relation),
         _tool("record_claims", RecordClaims, cognition, foldable=True),
         _tool("save_diagnosis", SaveDiagnosis, save, foldable=True),
-        _tool("record_topology", RecordTopology, topology, foldable=True),
-        _tool("correct_topology", CorrectTopology, topology, foldable=True),
+        register_feedback_tool(RecordTopologyTool(), query_context),
+        register_feedback_tool(CorrectTopologyTool(), query_context),
         register_feedback_tool(LoadSkillTool(), skill_context),
         _tool("recall_context", RecallContext, partial(
             recall, snapshot=snapshot, recalled_message=recalled_message,

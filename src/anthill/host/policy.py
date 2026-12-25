@@ -251,7 +251,9 @@ def require_current_basis(tx, case_id, actor, *, topology=True, topology_chain=F
         for action in tx.actions(case_id, turn):
             if action["name"] not in {"record_topology", "correct_topology"} or action["outcome"] != "EXECUTED":
                 continue
-            transition = action.get("result", {}).get("_topology_transition")
+            transition = (action.get("runtime_facts") or {}).get("topology_transition")
+            if transition is None:
+                transition = action.get("result", {}).get("_topology_transition")
             if transition:
                 before, after = transition
                 if before != expected:

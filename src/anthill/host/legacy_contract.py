@@ -52,18 +52,22 @@ from anthill.network.tools import (
     new_observation,
 )
 from anthill.reasoning.tools import cognition_reference, cognition_rejection
-from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
+from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS
+from anthill.tools.feedback import action_result
+
+
+def topology_changed(event):
+    return (event.get("runtime_facts") or {}).get("topology_changed") is True
 
 # Stage at which each legacy interpretation block is deleted.
 REMOVAL_CONDITIONS = {
     "material_read_facts": "M6 (read_observation/read_cli/search_observations/recall_context)",
-    "evidence_result_fields": "M2 (record_evidence/inspect_evidence/search_evidence)",
-    "cognition_and_ledger_result_fields": "M3 (record_hypotheses/revise_hypothesis/"
-                                          "record_claims/update_ledger)",
-    "topology_result_fields": "M4 (record_topology/correct_topology)",
-    "communication_result_fields": "M5 (request/report/handoff/inform/cancel_request/"
-                                   "save_diagnosis/finish_diagnosis/wait)",
-    "feedback_error_enrichment": "M2-M6 per migrated tool; delete with the last old tool",
+    "evidence_result_fields": "M6 (record_evidence/inspect_evidence/search_evidence)",
+    "cognition_and_ledger_result_fields": "M4 (record_hypotheses/revise_hypothesis/"
+                                          "record_claims); M3 (update_ledger)",
+    "communication_result_fields": "M7 (request/report/handoff/inform/cancel_request/wait); "
+                                   "M5 (save_diagnosis/finish_diagnosis)",
+    "feedback_error_enrichment": "M2-M7 per migrated tool; delete with the last old tool",
 }
 
 REJECTION_GUIDANCE = {
@@ -137,9 +141,9 @@ def recovery_progress(event):
         }
     if event["outcome"] != "EXECUTED" or event.get("status") == "UNCHANGED":
         return False
-    result = event.get("result")
+    result = action_result(event)
     if event["name"] in TOPOLOGY_WRITE_EVENTS:
-        return isinstance(result, dict) and structure_changed(result)
+        return topology_changed(event)
     if event["name"] in OBSERVATION_SEARCH_ACTIONS:
         return False  # A locator is not newly delivered raw material.
     if not isinstance(result, dict):
@@ -175,7 +179,7 @@ def scoping_progress(event, *, by_id, seen, archive_intervals):
     """Whether one committed legacy action provided new material for Scoping idle."""
     if event["outcome"] != "EXECUTED":
         return False
-    result = event.get("result")
+    result = action_result(event)
     if not isinstance(result, dict):
         return False
     name = event["name"]
@@ -208,7 +212,7 @@ def scoping_progress(event, *, by_id, seen, archive_intervals):
                 seen.add(key)
         if ref := result.get("material_ref"):
             seen.add(ref)
-    elif name in TOPOLOGY_WRITE_EVENTS and structure_changed(result):
+    elif name in TOPOLOGY_WRITE_EVENTS and topology_changed(event):
         reset = True
     elif name == "record_evidence":
         if set(result["evidence_refs"]) - seen:

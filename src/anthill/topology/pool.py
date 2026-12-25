@@ -161,12 +161,19 @@ class Query(StrictModel):
     purpose: Text = Field(
         max_length=1600, description="What should these topology relationships clarify and why?",
     )
-    node: Text | None = Field(None, description="Exact node ID or relation endpoint.")
-    address: Text | None = Field(None, description="IP address to match against properties.")
-    relation: Text | None = Field(None, description="Exact relation name.")
+    node: Text | SkipJsonSchema[None] = Field(None, description="Exact node ID or relation endpoint.")
+    address: Text | SkipJsonSchema[None] = Field(None, description="IP address to match against properties.")
+    relation: Text | SkipJsonSchema[None] = Field(None, description="Exact relation name.")
     limit: Annotated[StrictInt, Field(ge=1, le=200)] = Field(
         50, description="Maximum full nodes and edges per group, default 50.",
     )
+
+    @field_validator("node", "address", "relation", mode="before")
+    @classmethod
+    def omit_optional_filter(cls, value):
+        if value is None:
+            raise ValueError("Omit optional filters instead of supplying null.")
+        return value
 
     @field_validator("address")
     @classmethod

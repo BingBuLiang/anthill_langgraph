@@ -18,7 +18,7 @@ from anthill.evidence.tools import (
 from anthill.host.history import COGNITION_WRITE_EVENTS, GENERAL
 from anthill.host.tools import ACTIONS
 from anthill.network.tools import new_observation
-from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS, structure_changed
+from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS
 
 STALL_ROUNDS = 3
 REPEATED_DENIAL = "REPEATED_ACTION_DENIED"
@@ -32,9 +32,9 @@ LEGACY_DEPENDENCIES = {
         "M6: read_observation, read_cli, search_observations, recall_context, "
         "inspect_evidence"
     ),
-    "evidence_and_diagnosis_writes": "M2/M5: record_evidence, save_diagnosis",
-    "cognition_and_topology_effects": "M3/M4: cognition writes, topology writes",
-    "protocol_action_recovery": "M5: request, finish_diagnosis",
+    "evidence_and_diagnosis_writes": "M6: record_evidence; M5: save_diagnosis",
+    "cognition_effects": "M4: cognition writes",
+    "protocol_action_recovery": "M7: request; M5: finish_diagnosis",
 }
 
 
@@ -171,10 +171,11 @@ def recovery_guidance(visible, menu):
     evidence, saved = [], []
     for row in writes:
         result = row.get("result")
-        if (row["name"] == "record_evidence" and isinstance(result, dict)
+        name = row.get("name")
+        if (name == "record_evidence" and isinstance(result, dict)
                 and result.get("status") == "UNCHANGED"):
             evidence.extend(result.get("evidence_refs", ()))
-        if row["name"] == "save_diagnosis" and row.get("status") == "UNCHANGED" and result:
+        if name == "save_diagnosis" and row.get("status") == "UNCHANGED" and result:
             saved.append(result)
     lines = [notice["guidance"]]
     reads = []
@@ -331,7 +332,7 @@ def topology_discovery_feedback(journal, actor):
         if not isinstance(result, dict):
             continue
         if event["name"] in TOPOLOGY_WRITE_EVENTS:
-            if structure_changed(result):
+            if (event.get("runtime_facts") or {}).get("topology_changed") is True:
                 observed = at_last_invocation = 0
         elif (event["actor"] == actor and event["name"] == "read_cli"
               and new_observation(result)):
@@ -495,11 +496,11 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                         "_archive_digest", "_archive_stamp",
                     }}
             elif name in TOPOLOGY_WRITE_EVENTS:
-                fresh = structure_changed(result)
+                fresh = (event.get("runtime_facts") or {}).get("topology_changed") is True
             elif name in COGNITION_WRITE_EVENTS:
                 fresh = result.get("status") not in {"REJECTED", "UNCHANGED", "FAILED"}
             elif name in OBSERVATION_SEARCH_ACTIONS | {"query_topology"}:
-                ignored = {"reused_result", "_selection_version"}
+                ignored = {"reused_result"}
                 result = {k: v for k, v in result.items() if k not in ignored}
                 if result.get("status") == "REUSED_QUERY":
                     result["status"] = "OK"

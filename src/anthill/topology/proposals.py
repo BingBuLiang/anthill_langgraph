@@ -53,24 +53,6 @@ class Relation(StrictModel):
     )
 
 
-class PropertyTarget(StrictModel):
-    node_id: Text = Field(description="Existing node ID.")
-    property: str = Field(description="Exact property key.")
-
-
-class PropertyReplacement(PropertyTarget):
-    value: Annotated[Any, AfterValidator(_json)] = Field(description="New JSON value.")
-
-
-class RelationPropertyTarget(StrictModel):
-    relation_id: Text = Field(description="Existing edge ID.")
-    property: str = Field(description="Exact property key.")
-
-
-class RelationReplacement(RelationPropertyTarget):
-    value: Annotated[Any, AfterValidator(_json)] = Field(description="New JSON value.")
-
-
 _SOURCES = (
     "Cite current authorized Evidence IDs for excerpts you have read. "
     "An observation ID is valid only when it resolves to "
@@ -115,50 +97,49 @@ class RecordTopology(StrictModel):
         return self
 
 
-class CorrectTopology(StrictModel):
-    """Correct existing topology instead of merging discoveries. Replace named node
-    properties or named edge properties, or retract items. Check changes by path.
-    PARTIAL keeps valid edits. Retry only failed items. FAILED accepts none."""
-
-    sources: list[Text] = Field(
-        default_factory=list, description="Required for replacements. " + _SOURCES,
-    )
-    basis: Basis | None = Field(None, description="Required for replacements.")
-    note: str | None = Field(None, description="Explain uncertainty. Required when citing task:question.")
-    reason: Text | None = Field(None, description="Required for retractions.")
-    replace_properties: list[SkipValidation[PropertyReplacement]] = Field(
-        default_factory=list, description="Replace all existing values of each named property."
-    )
-    replace_relation_properties: list[SkipValidation[RelationReplacement]] = Field(
-        default_factory=list, description="Replace each named relation property."
-    )
-    retract_relation_properties: list[SkipValidation[RelationPropertyTarget]] = Field(
-        default_factory=list, description="Relation properties to remove."
-    )
-    retract_relations: list[SkipValidation[Text]] = Field(
-        default_factory=list, description="Edge IDs to retract.",
-    )
-    retract_properties: list[SkipValidation[PropertyTarget]] = Field(
-        default_factory=list, description="Node properties to remove.",
-    )
-    retract_nodes: list[SkipValidation[Text]] = Field(
-        default_factory=list, description="Node IDs to retract after removing active edges.",
-    )
+class CorrectionTarget(StrictModel):
+    node_id: Text | None = Field(None, description="Target node ID; mutually exclusive with relation_id.")
+    relation_id: Text | None = Field(None, description="Target relation ID; mutually exclusive with node_id.")
 
     @model_validator(mode="after")
-    def check_batch(self) -> Self:
-        replace = self.replace_properties or self.replace_relation_properties
-        retract = (self.retract_relations or self.retract_properties or self.retract_nodes
-                   or self.retract_relation_properties)
-        if not replace and not retract:
-            raise PydanticCustomError("topology_empty_correction", "Supply an edit or retraction.")
-        if replace and not self.sources:
-            raise PydanticCustomError("topology_sources_required", "Replacements need sources.")
-        if replace and not self.basis:
-            raise PydanticCustomError("topology_basis_required", "Supply basis for replacements.")
-        if retract and not self.reason:
-            raise PydanticCustomError("topology_reason_required", "Supply reason for retractions.")
+    def check_target(self) -> Self:
+        if (len(self.model_fields_set & {"node_id", "relation_id"}) != 1
+                or (self.node_id is None and self.relation_id is None)):
+            raise PydanticCustomError("correction_target", "Supply exactly one of node_id or relation_id.")
         return self
+
+
+class ReplaceProperty(CorrectionTarget):
+    action: Literal["replace_property"]
+    property: str
+    value: Annotated[Any, AfterValidator(_json)]
+    sources: list[Text] = Field(min_length=1, description=_SOURCES)
+    basis: Basis
+    note: str | None = None
+
+
+class RetractProperty(CorrectionTarget):
+    action: Literal["retract_property"]
+    property: str
+    reason: Text
+
+
+class Retract(CorrectionTarget):
+    action: Literal["retract"]
+    reason: Text
+
+
+Correction = Annotated[ReplaceProperty | RetractProperty | Retract, Field(discriminator="action")]
+_correction = TypeAdapter(Correction)
+
+
+class CorrectTopology(StrictModel):
+    """Correct existing topology in order. Each item has its own evidence or reason.
+    PARTIAL keeps successful edits; retry only failed items."""
+
+    corrections: list[SkipValidation[Correction]] = Field(
+        min_length=1, description="Corrections applied in order, each with its own target and evidence or reason.",
+    )
 
 
 class CompiledItem(NamedTuple):
@@ -246,32 +227,43 @@ def compile_record_topology(
     ])
 
 
-def compile_correct_topology(
-    proposal: CorrectTopology, *, sources: list[str] | None = None,
-) -> list[CompiledItem]:
-    support: dict[str, Any] = {
-        "sources": proposal.sources if sources is None else sources,
-        "basis": proposal.basis, "note": proposal.note,
-    }
-    items = [
-        *_compile("replace_properties", proposal.replace_properties, PropertyReplacement,
-                  lambda row: ReviseProperty(**row.model_dump(), **support)),
-        *_compile("replace_relation_properties", proposal.replace_relation_properties,
-                  RelationReplacement, lambda row: ReviseEdge(
-                      edge_id=row.relation_id, property=row.property, value=row.value, **support)),
-    ]
-    if (reason := proposal.reason) is None:
-        return _check_conflicts(items)
-    return _check_conflicts([
-        *items,
-        *_compile("retract_relation_properties", proposal.retract_relation_properties,
-                  RelationPropertyTarget, lambda row: RetractEdge(
-                      retract_edge=row.relation_id, property=row.property, reason=reason)),
-        *_compile("retract_relations", proposal.retract_relations, None,
-                  lambda ref: RetractEdge(retract_edge=ref, reason=reason)),
-        *_compile("retract_properties", proposal.retract_properties, PropertyTarget,
-                  lambda row: RetractNode(
-                      retract_node=row.node_id, property=row.property, reason=reason)),
-        *_compile("retract_nodes", proposal.retract_nodes, None,
-                  lambda ref: RetractNode(retract_node=ref, reason=reason)),
-    ])
+def compile_correct_topology(proposal: CorrectTopology) -> list[CompiledItem]:
+    """Compile in input order; replacement operations retain their own unbound sources.
+
+    The execution layer must bind each replacement's sources independently before
+    applying it, and report binding errors at the corresponding item path.
+    """
+    items = []
+    for index, raw in enumerate(proposal.corrections):
+        path = f"corrections[{index}]"
+        try:
+            row = _correction.validate_python(raw)
+        except ValidationError as exc:
+            issue = exc.errors(include_input=False, include_url=False)[0]
+            loc = list(issue["loc"])
+            if loc and loc[0] in ("replace_property", "retract_property", "retract"):
+                loc.pop(0)
+            suffix = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in loc)
+            items.append(CompiledItem(path, None, {
+                "path": path + suffix, "code": "INVALID_ITEM",
+                "detail": issue["msg"], "guidance": "Correct this item using the documented fields.",
+            }))
+            continue
+        if isinstance(row, ReplaceProperty):
+            support = {"sources": row.sources, "basis": row.basis, "note": row.note}
+            if row.node_id is not None:
+                op = ReviseProperty(node_id=row.node_id, property=row.property, value=row.value, **support)
+            else:
+                op = ReviseEdge(edge_id=row.relation_id, property=row.property, value=row.value, **support)
+        else:
+            target = {"property": row.property} if isinstance(row, RetractProperty) else {}
+            if row.node_id is not None:
+                op = RetractNode(retract_node=row.node_id, reason=row.reason, **target)
+            else:
+                op = RetractEdge(retract_edge=row.relation_id, reason=row.reason, **target)
+        items.append(CompiledItem(path, op))
+    # A node withdrawal depends on requested relation withdrawals in the batch.
+    # Execution order may differ, but diagnostics retain the Agent's input order.
+    items = sorted(items, key=lambda item: 0 if isinstance(item.operation, RetractEdge)
+                    and item.operation.property is None else 1)
+    return items

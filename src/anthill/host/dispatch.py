@@ -360,6 +360,7 @@ def dispatch(
     feedback: dict[str, object]
     outcome = reason_code = None
     tool_feedback = None
+    runtime_facts = None
     args = {}
     argument_issue = None
     try:
@@ -423,6 +424,15 @@ def dispatch(
                               ordinal=ordinal, name=name)
                     return value
                 if is_feedback:
+                    # A tool may return (public feedback, private runtime facts).
+                    if isinstance(value, tuple) and len(value) == 2:
+                        value, runtime_facts = value
+                        if not isinstance(runtime_facts, dict):
+                            raise ValueError("INVALID_RUNTIME_FACTS")
+                    else:
+                        runtime_facts = None
+                    if hasattr(value, "wire"):
+                        value = value.wire()
                     outcome, tool_feedback = "EXECUTED", value
                 else:
                     feedback = {"outcome": "EXECUTED", **legacy_executed_feedback(name, value)}
@@ -513,6 +523,8 @@ def dispatch(
         }
         if reason_code:
             event["reason_code"] = reason_code
+        if outcome == "EXECUTED" and runtime_facts:
+            event["runtime_facts"] = runtime_facts
         if resident_fields:
             event["resident_fields"] = list(resident_fields)
         return _record_action(tx, case_id, event, admit_read)
