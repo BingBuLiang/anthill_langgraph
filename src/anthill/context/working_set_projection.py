@@ -13,7 +13,8 @@ from anthill.contracts.errors import ContractViolation, DomainError, PermissionD
 from anthill.evidence.anchors import window_ref
 from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES
 from anthill.evidence.sources import evidence_source
-from anthill.host.history import covered_spans, projected_results, raw_spans, search_hits
+from anthill.evidence.sources import evidence_coordinates
+from anthill.host.history import covered_spans, evidence_capture, projected_results, raw_spans, search_hits
 
 if TYPE_CHECKING:
     from anthill.context.decision_projection import Coverage, Decisions
@@ -119,10 +120,10 @@ def checked_omissions(choice, access, reductions):
     return removed
 
 
-def evidence_locator(tx, case, pin, *, epochs=None):
+def evidence_locator(tx, case, pin):
     """For authorized metadata only. Actual text must independently pass archive checks."""
     try:
-        _, span = evidence_source(tx, case, pin, epochs=epochs, verify_archive=False)
+        _, span = evidence_source(tx, case, pin, verify_archive=False)
     except (DomainError, KeyError):
         return None
     return span.span_id
@@ -142,7 +143,7 @@ def fragments(tx, pieces):
         source = piece.source
         oid = source.observation_id
         row = tx.observation(source.case_id, oid)
-        raw = next(r for r in row.raw_output_refs if r.stream == source.stream)
+        raw = next(r for r in row.outputs if r.stream == source.stream)
         if raw.digest != source.blob_digest:
             raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
         archive = tx.raw_outputs(source.case_id)
@@ -201,7 +202,7 @@ def validate_candidate(tx, choice, view, searches, *, access=None, reductions=()
     observed = []
     for (oid, stream), parts in slices[0].items():
         row = tx.observation(case, oid)
-        raw = next(r for r in row.raw_output_refs if r.stream == stream)
+        raw = next(r for r in row.outputs if r.stream == stream)
         source = Source(case, oid, raw.digest, stream)
         for a, b, data in parts:
             span = Span(source, a, b)
@@ -221,14 +222,14 @@ def validate_candidate(tx, choice, view, searches, *, access=None, reductions=()
         pages = []
         for (turn, ordinal), row in _historical_rows(view):
             pin = row["evidence_id"]
-            bound = tx.span(case, pin)
-            if pin in pins or row["current_citation"] is not False or bound is None:
+            if pin in pins or row["current_citation"] is not False or tx.span(case, pin) is None:
                 raise ContractViolation("WORKING_SET_HISTORICAL_RECEIPT")
-            source = Source(case, bound.observation_id, bound.blob_digest, bound.stream)
+            _, bound, raw, left, right, _ = evidence_capture(tx, case, pin)
+            source = Source(case, bound.observation_id, raw.digest, bound.stream)
             for piece in (row,) if "text" in row else row.get("text_segments", ()):
                 a, b = piece["byte_range"]
                 span = Span(source, a, b)
-                if not bound.start_byte <= a < b <= bound.end_byte:
+                if not left <= a < b <= right:
                     raise ContractViolation("WORKING_SET_OUT_OF_BOUNDS")
                 expected = "".join(item["text"] for item in fragments(tx, Ranges([span])))
                 if piece["text"] != expected:
@@ -244,11 +245,13 @@ def validate_candidate(tx, choice, view, searches, *, access=None, reductions=()
     for gap in manifest.get("outstanding", ()):
         if gap.get("reason") != "BUDGET_BLOCKED":
             continue
-        bound = tx.span(case, gap["ref"])
-        a, b = gap["byte_range"]
-        if not bound or not bound.start_byte <= a < b <= bound.end_byte:
+        if not tx.span(case, gap["ref"]):
             raise ContractViolation("WORKING_SET_INVALID_BUDGET_GAP")
-        origin = Source(case, bound.observation_id, bound.blob_digest, bound.stream)
+        _, bound, raw, left, right = evidence_coordinates(tx, case, gap["ref"])
+        a, b = gap["byte_range"]
+        if not left <= a < b <= right:
+            raise ContractViolation("WORKING_SET_INVALID_BUDGET_GAP")
+        origin = Source(case, bound.observation_id, raw.digest, bound.stream)
         missing = Ranges([Span(origin, a, b)]) & choice.pending_delivery
         verified = (budget_gaps or {}).get(gap["ref"], Ranges())
         if not verified.covers(missing - omitted - actual):

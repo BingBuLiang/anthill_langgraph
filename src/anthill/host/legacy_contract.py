@@ -11,8 +11,6 @@ named migration stage moves that tool to ToolFeedback + registration metadata;
 no parallel new/legacy progress framework is introduced.
 """
 
-from hashlib import sha256
-from json import dumps
 from re import fullmatch
 
 from anthill.communication.tools import (
@@ -25,6 +23,7 @@ from anthill.context.history import historical_sources
 from anthill.context.material_ranges import Ranges, Source, Span
 from anthill.context.tools import PERMISSION_GUIDANCE as CONTEXT_GUIDANCE
 from anthill.contracts.references import ReferenceIssue
+from anthill.evidence.anchors import capture_for
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES
@@ -118,7 +117,13 @@ def paged_material(tx, case_id, action, prior):
         if not page:
             return Ranges()
     span = tx.span(case_id, page["evidence_id"])
-    source = Source(case_id, span.observation_id, span.blob_digest, span.stream)
+    if span is None:
+        return Ranges()
+    observation = tx.observation(case_id, span.observation_id)
+    if not authorized_stdout(tx.get(case_id), observation):
+        return Ranges()
+    raw = capture_for(observation, span)
+    source = Source(case_id, span.observation_id, raw.digest, span.stream)
     return Ranges([Span(source, *page["byte_range"])]) - prior.visible
 
 
@@ -187,8 +192,7 @@ def scoping_progress(event, *, by_id, seen, archive_intervals):
         start, end = result.get("start_byte"), result.get("end_byte")
         if (digest and result.get("observation_id") and type(start) is int and type(end) is int
                 and 0 <= start < end
-                and (not observation
-                     or observation.payload.get("cli_status") in {None, "OUTPUT_PRESENT"})):
+                and (not observation or observation.status == "SUCCEEDED")):
             key = (result["observation_id"], result.get("stream"), digest)
             ranges = archive_intervals.setdefault(key, [])
             new_region = bool(range_gaps((start, end), ranges))
@@ -200,7 +204,8 @@ def scoping_progress(event, *, by_id, seen, archive_intervals):
             observation = by_id.get(result["observation_id"])
             digest = result.get("_archive_digest")
             if not digest and observation:
-                digest = sha256(dumps(observation.payload, sort_keys=True).encode()).hexdigest()
+                digest = next((ref.digest for ref in observation.outputs
+                               if ref.stream == "stdout"), None)
             key = (name, request.get("device"), request.get("command"),
                    digest or result["observation_id"])
             if key not in seen:
@@ -217,7 +222,7 @@ def scoping_progress(event, *, by_id, seen, archive_intervals):
     elif name in OBSERVATION_READ_ACTIONS | {"inspect_evidence"}:
         ref = result.get("material_ref")
         observation = by_id.get(result.get("observation_id"))
-        if observation and observation.payload.get("cli_status") not in {None, "OUTPUT_PRESENT"}:
+        if observation and observation.status != "SUCCEEDED":
             return False
         if (ref and ref not in seen and new_region is not False
                 and not result.get("reused_result")
@@ -281,12 +286,11 @@ def has_guarded_read(tools):
 
 
 def visible_repeat(tx, case_id, actor, invocation, args):
-    """Only throttle an exact, still valid cache hit covered by this turn's raw receipts."""
-    from anthill.evidence.read_reuse import observation_fresh
+    """Only throttle an exact cache hit covered by this turn's raw receipts."""
+    from datetime import UTC, datetime, timedelta
+
     from anthill.evidence.sources import delivered_archive_ranges
     from anthill.evidence.windows import cached_window
-    from anthill.case.records import current_epochs
-    from datetime import UTC, datetime
 
     proposal = ReadObservation.model_validate(args)
     if tx.pending(case_id, actor):
@@ -303,11 +307,12 @@ def visible_repeat(tx, case_id, actor, invocation, args):
         result = tx.actions(case_id, item["turn"])[item["ordinal"]]["result"]
         oid = proposal.observation
         source = tx.observation(case_id, oid)
-        if (not authorized_stdout(tx.get(case_id), source)
-                or not source.matches_epochs(current_epochs(tx, case_id))
-                or not observation_fresh(source, datetime.now(UTC))):
+        if not authorized_stdout(tx.get(case_id), source):
             return False
-        ref = next(r for r in source.raw_output_refs if r.stream == "stdout")
+        now = datetime.now(UTC)
+        if not now - timedelta(minutes=10) <= source.collected_at <= now:
+            return False
+        ref = next(r for r in source.outputs if r.stream == "stdout")
         stamp = tx.raw_outputs(case_id).archive_stamp(ref.digest, ref.captured_bytes)
         if ref.digest != result["_archive_digest"] or list(stamp) != result.get("_archive_stamp"):
             return False

@@ -2,8 +2,10 @@
 
 from functools import cache
 
-from anthill.context.material_ranges import Ranges, Source, Span
+from anthill.contracts.errors import DomainError
 from anthill.contracts.references import ReferenceIssue
+from anthill.context.material_ranges import Ranges, Source, Span
+from anthill.evidence.sources import evidence_coordinates
 
 
 def received_content(tx, case_id, actor):
@@ -16,11 +18,10 @@ def received_content(tx, case_id, actor):
 
         try:
             attempts = read_attempts(tx, case_id, actor)
-        except Indeterminate:
+        except (Indeterminate, DomainError, AttributeError, KeyError, ValueError):
             return ()
         return tuple(
-            (a.turn, Ranges(span for pin, span in a.references
-                            if pin.startswith(("E", "window:"))))
+            (a.turn, a.actual)
             for a in attempts if a.completed and a.scope == (case_id, actor)
         )
 
@@ -36,17 +37,20 @@ def received_content(tx, case_id, actor):
 
     @cache
     def received(ref, result_ref=None):
-        evidence = tx.span(case_id, ref)
-        source = Source(case_id, evidence.observation_id, evidence.blob_digest, evidence.stream)
-        required = Ranges([Span(source, evidence.start_byte, evidence.end_byte)])
-        for turn, visible in inputs():
+        try:
+            source, evidence, raw, start, end = evidence_coordinates(tx, case_id, ref)
+            required = Ranges((Span(Source(case_id, source.observation_id, raw.digest,
+                                           evidence.stream), start, end),))
+        except (DomainError, KeyError, ValueError):
+            return False
+        delivered = Ranges()
+        for turn, actual in inputs():
             if result_ref:
                 turns, saves = positions()
-                if turns[turn] >= saves[result_ref]:
-                    break
-            if visible.covers(required):
-                return True
-        return False
+                if turn not in turns or result_ref not in saves or turns[turn] >= saves[result_ref]:
+                    continue
+            delivered = delivered | actual
+        return delivered.covers(required)
 
     return received
 

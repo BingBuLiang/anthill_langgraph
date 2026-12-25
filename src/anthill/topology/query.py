@@ -143,8 +143,8 @@ def authorized_feature_source(case, source, device):
             and source.device.upper() == device.upper())
 
 
-def source_lookup(tx, case, epochs, allow_text, reserve=None):
-    lookup = bounded_lookup(tx, case, epochs, allow_text, reserve)
+def source_lookup(tx, case, allow_text, reserve=None):
+    lookup = bounded_lookup(tx, case, allow_text, reserve)
 
     def allowed(ref, basis):
         return basis == "unresolved" if ref == "task:question" else bool(lookup(ref))

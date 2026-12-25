@@ -1,6 +1,5 @@
-"""Bind search locator pages to current captures and the original actor."""
+"""Bind search locator pages to authorized captures and the original actor."""
 
-from datetime import UTC, datetime
 from hashlib import sha256
 from json import dumps
 from uuid import uuid4
@@ -8,14 +7,11 @@ from uuid import uuid4
 import re2
 from pydantic import ValidationError
 
-from anthill.case.records import current_epochs
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.anchors import window_ref
-from anthill.evidence.capture import capture_matches_request
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.raw_outputs import MAX_CAPTURE_BYTES, RawOutputError
-from anthill.evidence.read_reuse import observation_fresh
 from anthill.evidence.windows import metered_ranges
 from anthill.host.budget import BudgetResource, reserve_tool, settle_tool
 from anthill.host.policy import authorize_observation, authorized_stdout
@@ -30,7 +26,7 @@ class SearchSourcesDenied(PermissionDenied):
         self.detail = detail
         self.guidance = (
             f"Search did not run. Retry the same query with observations {', '.join(usable)}."
-            if usable else "Search did not run. Select a current observation with usable stdout."
+            if usable else "Search did not run. Select an authorized observation with usable stdout."
         )
 
 
@@ -45,12 +41,8 @@ def search_locator_current(tx, case_id, result):
     row = tx.observation(case_id, oid)
     if not authorized_stdout(tx.get(case_id), row):
         return False
-    if not row.matches_epochs(current_epochs(tx, case_id)) or not observation_fresh(
-        row, datetime.now(UTC)
-    ):
-        return False
     try:
-        ref = next((item for item in row.raw_output_refs if item.stream == result["stream"]), None)
+        ref = next((item for item in row.outputs if item.stream == result["stream"]), None)
         if ref is None or ref.digest != result["blob_digest"]:
             return False
         stamp = tx.raw_outputs(case_id).archive_stamp(ref.digest, ref.captured_bytes)
@@ -117,7 +109,6 @@ def prepare_search(
     *,
     store,
     feedback,
-    epochs,
 ):
     """Locate matching lines and prepare authorized text for delivery."""
     def sources_for(current):
@@ -126,24 +117,15 @@ def prepare_search(
         for i, oid in enumerate(proposal.observations):
             row = current.observation(case_id, oid)
             code = "ARCHIVE_SOURCE_UNAVAILABLE"
-            if (row is None or row.case_id != case_id or row.request is None
-                    or not row.matches_request(row.request)):
+            if row is None or row.case_id != case_id:
                 message = "No usable output is available. Remove this observation."
             elif not authorize_observation(case.task, row):
                 code = "POLICY_DENIED"
                 message = "Remove this observation. Its output is outside the current read scope."
-            elif not row.usable_stdout or not capture_matches_request(row):
-                if "COMMAND_ERROR" in (row.error_code, row.payload.get("cli_status")):
-                    message = "The CLI command failed. Remove this observation from the search."
-                else:
-                    message = "No usable stdout was captured. Select a successful observation."
-            elif (not row.matches_epochs(epochs)
-                  or not row.matches_epochs(current_epochs(current, case_id))
-                  or not observation_fresh(row, datetime.now(UTC))):
-                code = "ARCHIVE_SOURCE_STALE"
-                message = "This observation is stale. Replace it with a current read."
+            elif not authorized_stdout(case, row):
+                message = "No usable stdout was captured. Select a successful observation."
             else:
-                ref = next(r for r in row.raw_output_refs if r.stream == "stdout")
+                ref = next(r for r in row.outputs if r.stream == "stdout")
                 if 0 < ref.captured_bytes <= MAX_CAPTURE_BYTES:
                     usable.append(oid)
                     captures.append(ref)

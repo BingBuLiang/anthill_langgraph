@@ -49,12 +49,12 @@ def topology_overview(pool, can_view, verification):
     }, pins
 
 
-def topology_snapshot(tx, case_id, epochs, allow_model_raw_output):
+def topology_snapshot(tx, case_id, allow_model_raw_output):
     case = tx.get(case_id)
     observations = tuple(
         row for row in tx.observations(case_id) if authorize_observation(case.task, row)
     )
     topology = tx.topology(case_id)
-    _, visible_graph = source_lookup(tx, case, epochs, allow_model_raw_output)
+    _, visible_graph = source_lookup(tx, case, allow_model_raw_output)
     selection = visible_graph(topology)
     return case, selection, observations

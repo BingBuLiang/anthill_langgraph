@@ -243,7 +243,7 @@ def _visible_read(action, resident, confirmed):
                 or result.get("raw_delivery") != "ATTACHED"):
             return False
     elif action["name"] == "inspect_evidence":
-        if result.get("status") != "CURRENT" or result.get("byte_range") != [start, end]:
+        if result.get("status") not in {"CURRENT", "OBSERVED"} or result.get("byte_range") != [start, end]:
             return False
     else:
         return False

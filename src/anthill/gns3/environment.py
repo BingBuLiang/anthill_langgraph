@@ -21,21 +21,22 @@ from pydantic import JsonValue
 
 from anthill.contracts.errors import PermissionDenied
 from anthill.evidence.observations import (
-    ArchiveStatus,
     InMemoryObservationStore,
-    ObservationRecord,
+    ObservationOrigin,
     ObservationStatus,
     RawOutputRef,
+    captured_line_count,
 )
 from anthill.evidence.raw_outputs import RawOutputError, RawOutputStore
 from anthill.gns3.client import Gns3Client
 from anthill.gns3.console import Gns3Console
 from anthill.gns3.policy import GNS3_READ_POLICY, Gns3ReadPolicy
+from anthill.network.acquisition import AcquisitionResult, classify_origin, normalize_cli_status
 from anthill.network.cli_policy import CliAdmissionDecision
 from anthill.network.environment import DeviceDirectory, NetworkSnapshot
 from anthill.network.errors import cli_output_status
 from anthill.network.gateway import GatekeepingReadGateway
-from anthill.network.reads import READ_CLI, ReadRequest
+from anthill.network.reads import ReadRequest
 
 GNS3_LIVE_SOURCE = "GNS3_LIVE"
 # GNS3 node_type -> Anthill CLI platform. Only explicitly reviewed mappings are exposed.
@@ -175,7 +176,7 @@ class Gns3Session:
             raw_outputs=self.raw_outputs,
         )
 
-    async def read(self, request: ReadRequest) -> ObservationRecord:
+    async def read(self, request: ReadRequest) -> AcquisitionResult:
         node = self.nodes.get(request.device)
         if node is None:
             raise PermissionDenied("GNS3_DEVICE_NOT_AVAILABLE")
@@ -193,17 +194,11 @@ class Gns3Session:
 
     async def _read_node(
         self, request: ReadRequest, node: Gns3Node, decision: CliAdmissionDecision,
-    ) -> ObservationRecord:
-        payload: dict[str, JsonValue] = {
-            **self.snapshot.stamp(),
-            "source": GNS3_LIVE_SOURCE,
-            "platform": node.platform,
-            "executed_command": request.command,
-            "command_family": decision.command_family,
-        }
+    ) -> AcquisitionResult:
+        metadata: dict[str, JsonValue] = {"command_family": decision.command_family}
         if node.status != "started":
             return self._record(
-                request, payload, ObservationStatus.FAILED, "NODE_NOT_RUNNING",
+                request, metadata, ObservationStatus.FAILED, "NODE_NOT_RUNNING",
             )
         result = await self.console.run(
             node.console_host, node.console_port, node.name, request.command,
@@ -215,7 +210,7 @@ class Gns3Session:
             if current is not None and current != "started":
                 error = "NODE_NOT_RUNNING"
         if error is None:
-            status = ObservationStatus.SUCCEEDED
+            status = ObservationStatus.FAILED if result.truncated else ObservationStatus.SUCCEEDED
             if result.truncated:
                 error = "OUTPUT_TRUNCATED"
         elif error in _TIMEOUT_ERRORS:
@@ -223,7 +218,6 @@ class Gns3Session:
         else:
             status = ObservationStatus.FAILED
 
-        archive_status: ArchiveStatus = "UNAVAILABLE"
         archive_error: str | None = None
         refs: tuple[RawOutputRef, ...] = ()
         if result.output and self.raw_outputs is not None:
@@ -233,20 +227,22 @@ class Gns3Session:
                     RawOutputRef(
                         stream="stdout",
                         digest=self.raw_outputs.put(data),
+                        index_digest=self.raw_outputs.index_digest(data),
                         captured_bytes=len(data),
+                        total_lines=captured_line_count(data),
                         capture_complete=error is None,
                         truncated=result.truncated,
                     ),
                 )
-                archive_status = "AVAILABLE" if self.raw_outputs.persistent else "EPHEMERAL"
             except RawOutputError as exc:
-                archive_status, archive_error = "FAILED", str(exc)
-        if error in (None, "OUTPUT_TRUNCATED"):
-            payload["cli_status"] = cli_output_status(request.command, result.output)
+                archive_error = str(exc)
+        if error in (None, "OUTPUT_TRUNCATED") and result.dispatched:
+            metadata["cli_status"] = cli_output_status(request.command, result.output)
+        status, error = normalize_cli_status(status, metadata.get("cli_status"), error)
         return self._record(
-            request, payload, status, error,
+            request, metadata, status, error,
             truncated=result.truncated, refs=refs,
-            archive_status=archive_status, archive_error=archive_error,
+            archive_error=archive_error,
             query_dispatched=result.dispatched,
         )
 
@@ -273,32 +269,22 @@ class Gns3Session:
     @staticmethod
     def _record(
         request: ReadRequest,
-        payload: dict[str, JsonValue],
+        metadata: dict[str, JsonValue],
         status: ObservationStatus,
         error_code: str | None,
         *,
         truncated: bool = False,
         refs: tuple[RawOutputRef, ...] = (),
-        archive_status: ArchiveStatus = "UNAVAILABLE",
         archive_error: str | None = None,
         query_dispatched: bool = False,
-    ) -> ObservationRecord:
-        return ObservationRecord(
-            observation_id=f"obs:{uuid4()}",
-            request_id=request.request_id,
-            case_id=request.case_id,
-            device=request.device,
-            operation=READ_CLI,
-            status=status,
-            collected_at=datetime.now(UTC),
-            payload=payload,
-            error_code=error_code,
-            request=request.model_copy(deep=True),
-            truncated=truncated,
-            query_dispatched=query_dispatched,
-            raw_output_refs=refs,
-            raw_archive_status=archive_status,
-            raw_archive_error=archive_error,
+    ) -> AcquisitionResult:
+        return AcquisitionResult(
+            acquisition_id=f"acq:{uuid4()}", request_id=request.request_id,
+            status=status, collected_at=datetime.now(UTC),
+            origin=(classify_origin("GNS3_LIVE", request.command, metadata.get("command_family"))
+                    if status is ObservationStatus.SUCCEEDED else ObservationOrigin.UNKNOWN),
+            error=error_code, dispatched=query_dispatched, outputs=refs, truncated=truncated,
+            cli_status=metadata.get("cli_status"), archive_error=archive_error,
         )
 
 

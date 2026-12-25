@@ -499,16 +499,18 @@ def present(output, units, state, *, foldable=None):
     if state["light"]:
         sources = {}
         for row in output.get("observation_summary", ()):
-            key = row["device"], row["operation"], row.get("command")
+            key = row["device"], row.get("command")
             if key in sources:
-                for field in ("device", "operation", "command"):
+                for field in ("device", "command"):
                     row.pop(field, None)
                 row["source_in"] = sources[key]
             else:
                 sources[key] = row["observation_id"]
         versions = {}
         for row in output.get("evidence_index", ()):
-            version = row["version"]
+            version = row.get("version")
+            if version is None:
+                continue
             if row["collected_at"] == version.get("observed_at", "").replace("Z", "+00:00"):
                 row.pop("collected_at")
             key = row["observation_id"], dumps(version, sort_keys=True)

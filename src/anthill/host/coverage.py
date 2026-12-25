@@ -11,7 +11,6 @@ from anthill.case.ledger import (
     staged_features,
     visible_features,
 )
-from anthill.case.records import current_epochs
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.anchors import window_ref
 from anthill.evidence.capture import is_configuration_source
@@ -179,8 +178,7 @@ def complete_coverage(tx, case_id, actor, instances, journal, allow_text):
         devices = _scope(tx, case_id, actor, journal, graph, case.task.readable_devices)
         if allow_text and (work := _pending_config(tx, case, actor, instances, journal, devices)):
             return None, work
-        epochs = current_epochs(tx, case_id)
-        _, select = source_lookup(tx, case, epochs, allow_text)
+        _, select = source_lookup(tx, case, allow_text)
         visible = select(graph)
         rows = tx.ledger_entries(case_id, ROOT_TASK)
         actual = {(row["device"], row["feature"]) for row in rows}
@@ -209,7 +207,7 @@ def complete_coverage(tx, case_id, actor, instances, journal, allow_text):
     if pending:
         name = pending[0]["device"] + (f" / {pending[0]['feature']}" if pending[0]["feature"] else "")
         return rows, f"{name} is {pending[0]['status']}. Investigate or justify exclusion."
-    resolve = partial(material, epochs=epochs, allow_model_raw_output=allow_text)
+    resolve = partial(material, allow_model_raw_output=allow_text)
     entries = (LedgerEntry.model_validate(row) for row in rows)
     if issue := ledger_issue(tx, case_id, actor, entries, visible, resolve):
         item, error = issue

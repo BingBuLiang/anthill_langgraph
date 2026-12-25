@@ -4,11 +4,11 @@
 from typing import get_args
 
 from anthill.case.provenance import response_sources
-from anthill.case.records import CaseStatus, current_epochs
+from anthill.case.records import CaseStatus
 from anthill.communication.messages import VERIFICATION_FIELDS, Coverage, Verdict
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.references import ReferenceIssue, canonical_ref
-from anthill.evidence.sources import source_is_current
+from anthill.evidence.sources import validation_sources
 from anthill.host.grounding import received_content
 from anthill.host.history import (
     VERIFIER,
@@ -51,12 +51,11 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
 
     def freeze_basis(pins):
         closure = {}
-        epochs = current_epochs(tx, case_id)
         if not pins:
             return closure
         basis = topology_basis() if any(e.source.ref.startswith("topology:") for e in state.relations) else {}
         bind, _ = response_sources(
-            tx, case_id, actor, epochs, state, bind_version,
+            tx, case_id, actor, state, bind_version,
             topology_version=lambda ref: topology_version(basis[ref]) if ref in basis else None,
         )
         for i, pin in enumerate(pins):
@@ -135,9 +134,7 @@ def current_reports(
 ):
     """Keep every applicable reply, including counterevidence pending delivery."""
     active = {}
-    if source_current is None:
-        def source_current(pin):
-            return source_is_current(tx, case_id, pin)
+    lookup, _ = validation_sources(tx, case_id)
     if state.case_id != case_id or state.task_id != tx.instances(case_id)[actor]["task_id"]:
         raise ContractViolation("REPORT_TASK_MISMATCH")
     for msg in formal_reports(tx, case_id, receiver=actor):
@@ -161,7 +158,10 @@ def current_reports(
                    for edge in _basis_relations(original, pin)):
                 continue
         sources = tuple(dict.fromkeys(ref for proof in proofs for ref in proof["evidence"]))
-        if any(not source_current(pin) for pin in sources):
+        try:
+            for pin in sources:
+                lookup(pin)
+        except DomainError:
             continue
         active[msg["message_id"], msg["hypothesis"]] = {
             **msg, "source_pins": sources,

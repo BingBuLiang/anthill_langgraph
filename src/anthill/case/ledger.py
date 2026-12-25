@@ -7,7 +7,6 @@ from typing import Literal
 from pydantic import Field
 
 from anthill.case.provenance import response_sources
-from anthill.case.records import current_epochs
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue, canonical_ref
@@ -172,7 +171,7 @@ def initialize_ledger(tx, case_id, task_id, pins, *, allow_text=False):
     if not devices or not allow_text:
         return
     # A pin selects identity, not the set of currently visible observations.
-    _, visible = source_lookup(tx, case, current_epochs(tx, case_id), allow_text)
+    _, visible = source_lookup(tx, case, allow_text)
     ensure_visible_features(tx, case_id, task_id, devices, visible(pool))
 
 
@@ -216,7 +215,7 @@ def _reference_checker(tx, case_id, actor, pool, material):
     basis = pool.citation_basis() if graph.claims else {}
 
     bind, _ = response_sources(
-        tx, case_id, actor, current_epochs(tx, case_id), graph, bind_version,
+        tx, case_id, actor, graph, bind_version,
         topology_version=lambda ref: topology_version(basis[ref]) if ref in basis else None,
     )
 

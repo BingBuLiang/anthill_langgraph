@@ -89,7 +89,6 @@ def _render_saved(proposal, result, output):
     cited = sorted({ref for binding in proposal.basis_bindings for ref in binding.source_refs})
     lines.extend((
         f"Evidence IDs: {', '.join(cited) or '(none)'}",
-        f"Config Epoch: {result.config_epoch or '(none)'}",
     ))
     return "\n".join(lines)
 

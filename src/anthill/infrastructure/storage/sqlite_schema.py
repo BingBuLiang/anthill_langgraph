@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 36
+SCHEMA_VERSION = 38
 """Pre-cutover stores require their original Anthill version."""
 
 SCHEMA = """
@@ -105,10 +105,20 @@ SCHEMA = """
         case_id TEXT NOT NULL REFERENCES cases(case_id),
         observation_id TEXT NOT NULL,
         payload TEXT NOT NULL,
-        PRIMARY KEY (case_id, observation_id)
+        acquisition_id TEXT,
+        PRIMARY KEY (case_id, observation_id),
+        UNIQUE (case_id, acquisition_id)
     );
-    CREATE UNIQUE INDEX observation_source ON observations(
-        case_id, json_extract(payload, '$.acquisition_id')
+    CREATE TABLE acquisitions (
+        case_id TEXT NOT NULL,
+        acquisition_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        observation_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (case_id, acquisition_id),
+        UNIQUE (case_id, request_id),
+        UNIQUE (case_id, observation_id),
+        FOREIGN KEY (case_id, observation_id) REFERENCES observations(case_id, observation_id)
     );
     CREATE TABLE budget_ledgers (
         case_id TEXT PRIMARY KEY NOT NULL REFERENCES cases(case_id),
@@ -154,7 +164,7 @@ SCHEMA = """
     CREATE INDEX evidence_spans_source ON evidence_spans (case_id, observation_id);
     CREATE UNIQUE INDEX span_coordinates ON evidence_spans (
         case_id, observation_id, json_extract(payload, '$.stream'),
-        json_extract(payload, '$.start_byte'), json_extract(payload, '$.end_byte')
+        json_extract(payload, '$.start_line'), json_extract(payload, '$.end_line')
     );
     CREATE TABLE topology_nodes (
         case_id TEXT NOT NULL REFERENCES cases(case_id),

@@ -1,12 +1,12 @@
 """CLI tool parameters, command discovery and execution feedback."""
 
 import logging
-from datetime import UTC, datetime
 from difflib import SequenceMatcher
 from json import loads
 from sqlite3 import DatabaseError
 from time import time
-from typing import Annotated
+from types import SimpleNamespace
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from pydantic import Field, JsonValue
@@ -19,11 +19,11 @@ from anthill.evidence.observations import (
     ObservationStatus,
 )
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
-from anthill.evidence.read_reuse import reusable_observation
 from anthill.host.budget import BudgetResource, charge, reservation_key, reserve_tool, settle_tool
 from anthill.host.history import delivered_requests
-from anthill.host.policy import authorize_observation, require_current_basis
+from anthill.host.policy import require_current_basis
 from anthill.host.tools import tool_failure
+from anthill.network.acquisition import AcquisitionResult
 from anthill.network.errors import CliCommandDenied
 from anthill.network.reads import ReadRequest
 from anthill.reasoning.records import Text as HypothesisRef
@@ -82,22 +82,24 @@ class ReadFeedback(StrictModel):
 
 
 def read_feedback(
-    observation: ObservationRecord, request: ReadRequest, *, reused=False
+    observation: ObservationRecord, request: ReadRequest, *, reused=False,
+    acquisition: AcquisitionResult | None = None,
 ) -> ReadFeedback:
-    payload = observation.payload
-    command = payload.get("cli_status")
-    error = observation.error_code or observation.raw_archive_error or payload.get("query_warning")
+    error = observation.error or (acquisition.archive_error if acquisition else None)
+    command = acquisition.cli_status if acquisition else None
     if not error and command in {"COMMAND_ERROR", "EMPTY_OUTPUT"}:
         error = command
     return ReadFeedback(
         request=request,
         observation_id=observation.observation_id,
         status=observation.status,
-        truncated=observation.truncated,
+        truncated=(acquisition.truncated if acquisition else False)
+                  or any(ref.truncated for ref in observation.outputs),
         error_code=error,
-        adapter_calls=int(not reused and observation.executor is not None),
+        adapter_calls=int(acquisition is not None and acquisition.executor is not None and not reused),
         reused=reused,
-        physical_reads=0 if reused else observation.query_dispatched,
+        physical_reads=(0 if reused else int(acquisition.dispatched)
+                        if acquisition and acquisition.dispatched is not None else None),
     )
 
 
@@ -135,7 +137,7 @@ class AttributedRead(CliReadProposal):
 
 
 def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
-                 read_gateway, read_access, read_seconds, epochs, deliver_stdout, associate):
+                 read_gateway, read_access, read_seconds, deliver_stdout, associate):
     """Return the external operation and its transactional completion callback."""
     require_current_basis(tx, case_id, actor, topology=False)
     case = tx.get(case_id)
@@ -170,9 +172,8 @@ def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
         seconds = min(seconds, read_seconds)
 
     def reusable(current):
-        task = current.get(case_id).task
-        rows = [row for row in current.observations(case_id) if authorize_observation(task, row)]
-        return reusable_observation(request, rows, epochs, datetime.now(UTC))
+        # Observation records do not carry version anchors; never guess freshness.
+        return None
 
     if not proposal.refresh_reason and (previous := reusable(tx)) is not None:
         async def load():
@@ -204,15 +205,10 @@ def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
                 return {"status": error, "usage_uncertain": True}
             count, observation = 0, None
         else:
-            if not value.matches_request(request):
+            if not isinstance(value, AcquisitionResult) or value.request_id != request.request_id:
                 raise ContractViolation("OBSERVATION_REQUEST_MISMATCH")
-            feedback = read_feedback(value, request)
-            count = feedback.physical_reads
-            if count is None:
-                count = feedback.adapter_calls
-            (observation,) = observations.all_for_case(case_id)
-            if observation != value:
-                raise ContractViolation("OBSERVATION_REQUEST_MISMATCH")
+            count = int(value.dispatched) if value.dispatched is not None else int(value.executor is not None)
+            observation = value
         settle_tool(fresh, case_id, reservation, {BudgetResource.NETWORK_READ: count})
         # A valid adapter response fixes usage even if local publication fails.
         try:
@@ -229,15 +225,16 @@ def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
         current_case = fresh.get(case_id)
         if current_case.revision != case.revision or current_case.task != case.task:
             fresh.record(case_id, kind="read_context_changed", actor=actor,
-                         observation_id=observation.observation_id if observation is not None else None,
+                         acquisition_id=observation.acquisition_id if observation is not None else None,
                          reason_code="MODEL_CASE_CONTEXT_CHANGED")
             return {"status": "MODEL_CASE_CONTEXT_CHANGED"}
         if observation is None:
             return {"status": error or "READ_FAILED"}
-        observation = fresh.register_observation(observation)
+        acquisition = observation
+        observation = fresh.register_acquisition(request, acquisition)
         if error:
             return {"status": error}
-        result = read_feedback(observation, request).model_dump(mode="json")
+        result = read_feedback(observation, request, acquisition=acquisition).model_dump(mode="json")
         if not attribute(fresh, observation.observation_id):
             return {"observation_id": result["observation_id"], "status": "READ_CONTEXT_CHANGED"}
         return deliver_stdout(fresh, case_id, actor, observation, result)

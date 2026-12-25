@@ -5,12 +5,10 @@ from functools import cache, partial
 from re import fullmatch
 
 from pydantic import ValidationError
-from hashlib import sha256
-
 from anthill.contracts.base import strict_json
-from anthill.contracts.errors import ContractViolation
+from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.references import ReferenceIssue, bind_delivered_version
-from anthill.evidence.anchors import span_bytes
+from anthill.evidence.sources import evidence_source
 from anthill.host.grounding import received_content, require_content
 from anthill.host.history import (
     assigned_hypotheses,
@@ -588,15 +586,12 @@ def _audit_sources(tx, case_id, state):
             valid = (entity and entity_ref("edge" if isinstance(entity, Edge) else "node", entity.id) == ref
                      and topology_version(content(entity)) == version)
         else:
-            span = tx.span(case_id, ref)
-            row = tx.observation(case_id, span.observation_id) if span else None
-            raw = next((r for r in row.raw_output_refs if r.stream == "stdout"
-                        and r.digest == span.blob_digest), None) if row else None
-            receipts = edge.citation_receipt_ids
-            valid = (raw and ref == span.span_id == version and span.end_byte <= raw.captured_bytes
-                     and (not receipts or receipts == (delivery_receipt(tx, case_id, actor, ref),)))
-            if valid:
-                data = span_bytes(tx.raw_outputs(case_id), raw, span)
-                valid = sha256(data).hexdigest() == span.slice_digest
+            try:
+                _, span = evidence_source(tx, case_id, ref)
+                receipts = edge.citation_receipt_ids
+                valid = (ref == span.span_id == version
+                         and (not receipts or receipts == (delivery_receipt(tx, case_id, actor, ref),)))
+            except (DomainError, KeyError):
+                valid = False
         if not valid:
             raise ContractViolation("COGNITION_SOURCE_CORRUPT")

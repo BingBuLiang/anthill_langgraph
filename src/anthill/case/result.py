@@ -2,11 +2,10 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import AwareDatetime, Field
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.references import ReferenceIssue, canonical_ref
-from anthill.evidence.observations import VersionAnchor
 from anthill.evidence.pool import EvidenceSpan
 from anthill.reasoning.records import BoundRef, Text
 
@@ -55,7 +54,7 @@ class SourceBinding(StrictModel):
     """Authenticated source identity used by the Result's location, basis, or reports."""
 
     operation: str
-    version: VersionAnchor
+    observed_at: AwareDatetime
     span: EvidenceSpan
     citation_receipt_ids: tuple[str, ...] = ()
     citation_actors: tuple[str, ...] = ()
@@ -104,7 +103,6 @@ class DiagnosisResult(StrictModel):
     case_revision: int = Field(ge=1)
     results: tuple[RCAResult, ...] = Field(min_length=1)
     source_bindings: dict[str, SourceBinding] = Field(default_factory=dict)
-    config_epoch: str | None = None
 
     @property
     def evidence_ids(self) -> tuple[str, ...]:

@@ -5,6 +5,7 @@ from functools import partial
 from hashlib import sha256
 from itertools import pairwise
 from json import dumps, loads
+from uuid import uuid4
 
 from pydantic_core import to_json
 
@@ -39,14 +40,15 @@ from anthill.context.observation import (
 )
 from anthill.context.topology import focused_devices
 from anthill.context.working_set_projection import (
-    RequestRevision, checked_omissions, evidence_locator, fragments, freeze, remaining, validate_candidate,
+    RequestRevision, checked_omissions, evidence_locator, freeze, remaining, validate_candidate,
 )
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
-from anthill.evidence.anchors import capture_for, verify_slice
+from anthill.evidence.anchors import capture_for, line_bounds, verify_slice, window_ref
+from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES
 from anthill.evidence.coverage import range_gaps
-from anthill.evidence.sources import evidence_source, outstanding_ranges
+from anthill.evidence.sources import evidence_coordinates, evidence_source, outstanding_ranges
 from anthill.evidence.windows import metered_ranges
-from anthill.host.budget import BudgetResource
+from anthill.host.budget import BudgetResource, reserve_tool
 from anthill.host.cognition_refs import disclosed_ids, public_refs
 from anthill.host.history import (
     GENERAL,
@@ -339,19 +341,34 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid):
         return budget.available(resource) + held.get(resource, 0)
 
     costs = {}
-    admitted = set()
     for entry in output["evidence_index"]:
         pin = entry["version_ref"]
         if pin not in pins:
             continue
-        span = tx.span(case_id, pin)
-        row = tx.observation(case_id, span.observation_id)
+        row, span = evidence_source(tx, case_id, pin, verify_archive=False)
         raw = capture_for(row, span)
         key = span.observation_id, span.stream, raw.digest
+        if key not in captures:
+            # Line coordinates require the authenticated capture. Account for the
+            # actual archive scan now, even if no bytes are eventually delivered.
+            if raw.captured_bytes > budget.available(BudgetResource.ARCHIVE_SCAN_BYTES):
+                if attempt and attempt.number > 1:
+                    raise ContractViolation("WORKING_SET_BUDGET_BLOCKED")
+                output.setdefault("undelivered", []).append({
+                    "ref": pin, "reason": "BUDGET_BLOCKED", "inspect_evidence": {"ref": pin},
+                })
+                continue
+            reserve_tool(tx, case_id, {BudgetResource.ARCHIVE_SCAN_BYTES: raw.captured_bytes},
+                         uuid4().hex, settle=True)
+            captures[key] = tx.raw_outputs(case_id).read_capture(
+                raw.digest, raw.captured_bytes, account=lambda _: None,
+            )
+            budget = tx.budget(case_id)[1]
+        capture = captures[key]
+        interval = line_bounds(raw, capture, span.start_line, span.end_line)
         if key not in ranges:
             ranges[key] = metered_ranges(tx, case_id, actor, span.observation_id, raw)
         prior = ranges[key]
-        interval = (span.start_byte, span.end_byte)
         source = Source(case_id, span.observation_id, raw.digest, span.stream)
         pieces = remaining(output["_allowed_ranges"], output["_coverage"], source, *interval)
         if not pieces:
@@ -360,7 +377,6 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid):
             BudgetResource.MODEL_RAW_BYTES: sum(
                 b - a for s in pieces.spans for a, b in range_gaps((s.start, s.end), prior)
             ),
-            BudgetResource.ARCHIVE_SCAN_BYTES: 0 if key in admitted else raw.captured_bytes,
         }
         if any(costs.get(k, 0) + v > available(k) for k, v in charge.items()):
             if attempt and attempt.number > 1:
@@ -368,30 +384,49 @@ def _share_bodies(tx, case_id, actor, output, pins, refs, prepaid):
             output.setdefault("_budget_gaps", {})[pin] = pieces
             output.setdefault("_pending", {})[pin] = "BUDGET_BLOCKED"
             continue
-        admitted.add(key)
         for k, v in charge.items():
             if v:
                 costs[k] = costs.get(k, 0) + v
-        if sum(s.end - s.start for s in pieces.spans) < span.end_byte - span.start_byte:
-            for body in fragments(tx, pieces):
-                body.update(device=span.device, command=span.command, inspect_evidence={"ref": pin})
-                if body["start_byte"] == span.start_byte:
-                    body["partial_for"] = pin
-                record_coverage(body, output["_coverage"])
-                refs.add(body["material_ref"])
-                bodies.append(body)
-                prior.append((*body["byte_range"], ""))
+        if sum(s.end - s.start for s in pieces.spans) < interval[1] - interval[0]:
+            for piece in pieces.spans:
+                start = piece.start
+                while start < piece.end:
+                    end = min(piece.end, start + OBSERVATION_WINDOW_BYTES)
+                    data = capture[start:end]
+                    try:
+                        text = data.decode("utf-8")
+                    except UnicodeDecodeError as error:
+                        if end == piece.end or error.reason != "unexpected end of data":
+                            raise ContractViolation("ARCHIVE_INVALID_UTF8_RANGE") from error
+                        end = start + error.start
+                        if end == start:
+                            raise ContractViolation("ARCHIVE_INVALID_UTF8_RANGE") from error
+                        text = capture[start:end].decode("utf-8")
+                    body = {
+                        "observation_id": span.observation_id, "stream": span.stream,
+                        "text": text, "start_byte": start, "end_byte": end,
+                        "byte_range": [start, end], "material_ref": window_ref(span.observation_id, start, end),
+                        "device": row.device, "command": row.command,
+                        "collected_at": row.collected_at.isoformat(), "origin": row.origin.value,
+                        "current_citation": False,
+                        "inspect_evidence": {"ref": pin},
+                    }
+                    if start == interval[0]:
+                        body["partial_for"] = pin
+                    record_coverage(body, output["_coverage"])
+                    refs.add(body["material_ref"])
+                    bodies.append(body)
+                    prior.append((start, end, ""))
+                    start = end
             continue
-        if key not in captures:
-            captures[key] = tx.raw_outputs(case_id).read_capture(
-                raw.digest, raw.captured_bytes, account=lambda _: None,
-            )
-        data = captures[key][span.start_byte:span.end_byte]
-        verify_slice(row, raw, span, data)
-        body = {"material_ref": pin, "device": span.device, "command": span.command,
-                "observation_id": span.observation_id, "byte_range": list(interval),
-                "text": data.decode("utf-8")}
-        prior.append((*interval, span.slice_digest))
+        data = capture[interval[0]:interval[1]]
+        verify_slice(row, raw, span, data, capture=capture)
+        body = {"material_ref": pin, "device": row.device, "command": row.command,
+                "observation_id": span.observation_id, "stream": span.stream,
+                "byte_range": list(interval), "text": data.decode("utf-8"),
+                "collected_at": row.collected_at.isoformat(), "origin": row.origin.value,
+                "current_citation": False}
+        prior.append((*interval, sha256(data).hexdigest()))
         record_coverage(body, output["_coverage"])
         bodies.append(body)
         refs.add(body["material_ref"])
@@ -429,7 +464,7 @@ def _project_evidence(tx, case_id, actor, output, refs, material, delivered, sou
 
 
 def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, project_history,
-                    material, skills, roles, epochs, authorize, state=None,
+                    material, skills, roles, authorize, state=None,
                     decision_source=None) -> dict:
     """Read existing stores and return only references eligible for wire confirmation."""
     if state is None:
@@ -481,7 +516,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     )
     output["_allowed_ranges"] = state["_allowed_ranges"]
     if authorize(tx, case_id, actor, "menu", "read_observation"):
-        material = partial(evidence_locator, epochs=epochs)
+        material = evidence_locator
     locators = output.pop("_locators", set())
     revision = RequestRevision(source_revision(tx, case_id), request, reductions)
     revision.decisions = decisions
@@ -546,22 +581,25 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         for cut in reductions:
             for part in cut.removed.spans:
                 oid = part.source.observation_id
-                spans = [(pin, bound) for pin in sorted(shared | chosen | locators)
-                         if (bound := tx.span(case_id, pin)) and bound.observation_id == oid
-                         and bound.blob_digest == part.source.blob_digest
-                         and bound.stream == part.source.stream]
+                spans = []
+                for pin in sorted(shared | chosen | locators):
+                    bound = tx.span(case_id, pin)
+                    if not bound or bound.observation_id != oid or bound.stream != part.source.stream:
+                        continue
+                    _, bound, raw, left, right = evidence_coordinates(tx, case_id, pin)
+                    if raw.digest == part.source.blob_digest:
+                        spans.append((pin, left, right))
                 edges = {part.start, part.end}
-                for _, bound in spans:
-                    edges.update(x for x in (bound.start_byte, bound.end_byte)
-                                 if part.start < x < part.end)
+                for _, left, right in spans:
+                    edges.update(x for x in (left, right) if part.start < x < part.end)
                 for start, end in pairwise(sorted(edges)):
                     bounds = [start, end]
                     if any(row["byte_range"][0] <= start and end <= row["byte_range"][1]
                            and row["ref"].startswith(f"window:{oid}:")
                            for row in manifest["outstanding"]):
                         continue
-                    pin = next((p for p, bound in spans
-                                if bound.start_byte <= start < end <= bound.end_byte), None)
+                    pin = next((p for p, left, right in spans
+                                if left <= start < end <= right), None)
                     gap = {"ref": pin or f"window:{oid}:{start}:{end}",
                            "reason": "CONTEXT_LIMIT", "byte_range": bounds}
                     if pin:
@@ -636,7 +674,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         candidates, pins, hints = reassigned_investigation(
             tx, case_id, actor, rid, pin, revision["execution"],
         )
-        inherited = recoverable_observations(case, epochs, observations, candidates)
+        inherited = recoverable_observations(case, observations, candidates)
         locators.update(pins)
         if (hints and candidates == inherited and all(material(tx, case_id, ref) == ref for ref in pins)
                 and any(msg["message_id"] == rid and not msg.get("body_withheld") for msg in messages)):
@@ -688,7 +726,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
 
     def evidence_index(pin):
         try:
-            return evidence_source(tx, case_id, pin, epochs=epochs, verify_archive=False)
+            return evidence_source(tx, case_id, pin, verify_archive=False)
         except (DomainError, KeyError):
             return None
 

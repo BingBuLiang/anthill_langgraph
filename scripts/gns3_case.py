@@ -414,10 +414,10 @@ def _read_outputs(archive: Any, entries: list[dict[str, Any]]) -> dict[str, str]
         return {}
     outputs: dict[str, str] = {}
     for entry in entries:
-        refs = entry["observation"].get("raw_output_refs") or []
-        if not refs:
+        refs = entry["observation"].get("outputs") or []
+        ref = next((item for item in refs if item.get("stream") == "stdout"), None)
+        if not ref or not ref.get("captured_bytes"):
             continue
-        ref = refs[0]
         try:
             data = archive.read_capture(
                 ref["digest"], ref["captured_bytes"], account=lambda _size: None,

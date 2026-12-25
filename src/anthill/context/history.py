@@ -1,13 +1,11 @@
 """Project existing tool and message history under current delivery permissions."""
 
-from datetime import UTC, datetime
 from hashlib import sha256
 from json import dumps
 from re import fullmatch
 
 from pydantic import ValidationError
 
-from anthill.case.records import current_epochs
 from anthill.case.tools import public_result_issue
 from anthill.context.feedback import protocol_rejection
 from anthill.context.material_ranges import Ranges, Source, Span
@@ -15,13 +13,12 @@ from anthill.context.recall import interaction_page, observation_card, turn_refs
 from anthill.context.working_set_projection import evidence_locator, fragments, remaining
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
-from anthill.evidence.anchors import capture_for, verify_slice, window_ref
+from anthill.evidence.anchors import capture_for, window_ref
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
-from anthill.evidence.read_reuse import observation_fresh
 from anthill.evidence.search import search_locator_current
-from anthill.evidence.sources import evidence_source, inspection_visible, source_is_current, verified_restore
+from anthill.evidence.sources import evidence_source, inspection_visible, verified_restore
 from anthill.host.history import (
     COGNITION_WRITE_EVENTS,
     VERIFIER,
@@ -214,7 +211,9 @@ def historical_views(rows, state, *, tx, case_id):
                 row["recall_context"] = {"ref": f"historical:{source}:{source_ordinal}:{start}"}
             continue
         span = tx.span(case_id, evidence)
-        identity = Source(case_id, span.observation_id, span.blob_digest, span.stream)
+        observation = tx.observation(case_id, span.observation_id)
+        raw = capture_for(observation, span)
+        identity = Source(case_id, span.observation_id, raw.digest, span.stream)
         pieces = remaining(state["_allowed_ranges"], coverage, identity, start, end)
         if sum(p.end - p.start for p in pieces.spans) < end - start:
             row.pop("text")
@@ -430,8 +429,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
             return interaction_page(case_id, actor, ref, rows, result["_interaction_page"],
                                     short_ref=refs.get(ref))
         if "observations" in value:
-            epochs = current_epochs(tx, case_id)
-            value["observations"] = [observation_card(tx.observation(case_id, item["observation_id"]), epochs)
+            value["observations"] = [observation_card(tx.observation(case_id, item["observation_id"]))
                                      for item in value["observations"]]
         return value
 
@@ -603,7 +601,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 return False
             if visible_history is None:
                 _, visible_history = source_lookup(
-                    tx, tx.get(case_id), current_epochs(tx, case_id), allow_text,
+                    tx, tx.get(case_id), allow_text,
                 )
             visible = visible_history(graph)
             # Compare every public field against the original, including nested sources
@@ -679,12 +677,10 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 return event
             oid, digest = result["observation_id"], result["_archive_digest"]
             row = tx.observation(case_id, oid)
-            if (not allow_text or not authorized_stdout(tx.get(case_id), row)
-                    or not row.matches_epochs(current_epochs(tx, case_id))
-                    or not observation_fresh(row, datetime.now(UTC))):
-                return event  # The normal reauthorization path withholds stale results.
+            if not allow_text or not authorized_stdout(tx.get(case_id), row):
+                return event
             if not any(r.stream == result["stream"] and r.digest == digest
-                       for r in row.raw_output_refs):
+                       for r in row.outputs):
                 raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
             source = Source(case_id, oid, digest, result["stream"])
             left, right = result["start_byte"], result["end_byte"]
@@ -723,11 +719,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 for field in ("observation_id", "start_byte", "end_byte", "byte_range"):
                     value.pop(field, None)
             if pin.startswith("E"):
-                _, bound = evidence_source(tx, case_id, pin, verify_archive=False)
-                if (bound.observation_id != oid or bound.stream != source.stream
-                        or bound.blob_digest != digest
-                        or (bound.start_byte, bound.end_byte) != (left, right)
-                        or sha256(result["text"].encode()).hexdigest() != bound.slice_digest):
+                if verified_restore(tx, case_id, result, material) is None:
                     raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
                 locators.add(pin)
                 _delivery_ranges(tx, case_id, actor, event, value)
@@ -866,7 +858,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                             value["result"]["inspect_evidence"] = {"ref": result["material_ref"]}
                         else:
                             row = tx.observation(case_id, result["observation_id"])
-                            value["result"].update(device=row.device, command=row.request.command)
+                            value["result"].update(device=row.device, command=row.command)
                             value["result"]["restore"] = {
                                 "observation": result["observation_id"],
                                 "byte_range": [result["start_byte"], result["end_byte"]],
@@ -1029,13 +1021,7 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
             span = tx.span(case_id, pin)
             if not span or not allow_text or not delivery_receipt(tx, case_id, actor, pin):
                 return False
-            row = tx.observation(case_id, span.observation_id)
-            if (not authorized_stdout(tx.get(case_id), row)
-                    or result["observation_id"] != span.observation_id
-                    or result["byte_range"] != [span.start_byte, span.end_byte]):
-                return False
-            verify_slice(row, capture_for(row, span), span, result["text"].encode())
-            return True
+            return inspection_visible(tx, case_id, actor, result, allow_text)
         return allow_text and verified_restore(tx, case_id, result, material) is not None
     if event["name"] == "query_topology" or "_selection_version" in result or "selection_version" in facts:
         version = facts.get("selection_version", result.get("_selection_version"))
@@ -1273,7 +1259,12 @@ def project_message(tx, case_id, message, pin, resolve):
     def citation(ref):
         if ref.startswith("claim:"):
             proof = basis.get(ref)
-            if not proof or any(not source_is_current(tx, case_id, source) for source in proof["evidence"]):
+            if not proof:
+                return None
+            try:
+                for source in proof["evidence"]:
+                    evidence_source(tx, case_id, source)
+            except DomainError:
                 return None
             if resolve(tx, case_id, message["sender"], ref) != ref:
                 return None

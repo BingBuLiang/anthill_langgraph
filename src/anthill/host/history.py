@@ -134,6 +134,19 @@ def _confirmed_material(tx, case_id, actor, projection, materials):
     return covered_spans(tx, case_id, parts, materials)
 
 
+def evidence_capture(tx, case_id, pin):
+    """Resolve authorized evidence against a budgeted, authenticated capture."""
+    # Local import avoids the sources/host.history dependency cycle.
+    from anthill.evidence.anchors import capture_for, line_bounds
+    from anthill.evidence.sources import _read_capture, evidence_source
+
+    observation, span = evidence_source(tx, case_id, pin)
+    raw = capture_for(observation, span)
+    data = _read_capture(tx, case_id, raw)
+    start, end = line_bounds(raw, data, span.start_line, span.end_line)
+    return observation, span, raw, start, end, data[start:end]
+
+
 def raw_spans(tx, case_id, candidates, materials, *, expected=None):
     # A range may be represented by several non-overlapping, verified wire slices.
     parts, windows = {}, {}
@@ -156,7 +169,11 @@ def raw_spans(tx, case_id, candidates, materials, *, expected=None):
             span = tx.span(case_id, pin)
             if not span or (span.observation_id, span.stream) != key:
                 continue
-            start, end = span.start_byte, span.end_byte
+            # Coordinates alone do not authenticate candidate text; covered_spans
+            # and projection validation still compare it with verified archive bytes.
+            from anthill.evidence.sources import evidence_coordinates
+
+            _, _, _, start, end = evidence_coordinates(tx, case_id, pin)
             if result.get("byte_range") != [start, end]:
                 continue
         if isinstance(result.get("text"), str):
@@ -203,9 +220,9 @@ def covered_spans(tx, case_id, slices, materials):
 
     spans = {pin for pin, args in windows.items() if covered(*args)}
     for pin in materials:
-        if pin.startswith("E") and (span := tx.span(case_id, pin)):
-            if covered((span.observation_id, span.stream), span.start_byte,
-                       span.end_byte, span.slice_digest):
+        if pin.startswith("E") and tx.span(case_id, pin):
+            _, span, _, start, end, data = evidence_capture(tx, case_id, pin)
+            if covered((span.observation_id, span.stream), start, end, sha256(data).hexdigest()):
                 spans.add(pin)
     return sorted(spans)
 

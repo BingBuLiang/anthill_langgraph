@@ -4,7 +4,7 @@ from asyncio import timeout, to_thread
 from time import time
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.records import CaseRecord, current_epochs
+from anthill.case.records import CaseRecord
 from anthill.context.topology import topology_snapshot
 from anthill.contracts.errors import ContractViolation
 from anthill.ctbench.output import validate_outputs
@@ -152,7 +152,7 @@ def _snapshot(tx, case_id, allow_model_raw_output):
         valid = valid_saved_results(
             tx, case, owner, rows, check_output=validate_outputs,
             topology_basis=lambda tx: topology_snapshot(
-                tx, case_id, current_epochs(tx, case_id), allow_model_raw_output,
+                tx, case_id, allow_model_raw_output,
             )[1].citation_basis(),
         )
         investigation["verified_unselected_results"] = [

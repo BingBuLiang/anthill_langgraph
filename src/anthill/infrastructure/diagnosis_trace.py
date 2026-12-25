@@ -125,10 +125,16 @@ def diagnosis_snapshot(tx: DomainTransaction, case_id: str) -> dict:
     evidence = tx.spans(case_id, limit=-1)
     result = case.diagnosis_result
     observations = tx.observations(case_id)
-    versions = {row.observation_id: row.version for row in observations}
-    active = {span.span_id: versions[span.observation_id] for span in evidence}
+    observations_by_id = {row.observation_id: row for row in observations}
+    active = {span.span_id: span for span in evidence}
     invalid = sorted(
-        ref for ref, source in result.source_bindings.items() if active.get(ref) != source.version
+        ref for ref, source in result.source_bindings.items()
+        if (ref not in active or active[ref] != source.span
+            or active[ref].observation_id not in observations_by_id
+            or observations_by_id[active[ref].observation_id].case_id != case_id
+            or observations_by_id[active[ref].observation_id].observation_id != active[ref].observation_id
+            or source.operation != observations_by_id[active[ref].observation_id].command
+            or source.observed_at != observations_by_id[active[ref].observation_id].collected_at)
     ) if result else []
     budgets = {}
     try:

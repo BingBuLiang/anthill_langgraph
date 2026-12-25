@@ -38,7 +38,7 @@ class Direction(StrictModel):
 
 
 class ClaimProposal(StrictModel):
-    statement: Text = Field(description="One finding grounded in cited material.")
+    statement: Text = Field(description="One finding grounded in cited material. For observations with unknown currentness, describe what was observed at collection time; do not assert it remains current.")
     sources: tuple[Ref, ...] = Field(
         default=(), max_length=12,
         description=_BASIS + " Use local:name for claims named in this batch.",

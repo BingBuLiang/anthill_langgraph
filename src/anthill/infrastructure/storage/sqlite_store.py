@@ -23,10 +23,10 @@ from time import monotonic, sleep
 from pydantic import JsonValue, TypeAdapter
 
 from anthill.case.records import CaseRecord, CaseStatus
-from anthill.case.result import DiagnosisDecision, DiagnosisResult, RCAResult
+from anthill.case.result import DiagnosisDecision
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.anchors import RawOutputWindow, capture_for, span_bytes, verify_slice
+from anthill.evidence.anchors import RawOutputWindow, capture_for
 from anthill.evidence.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.evidence.pool import EvidenceSpan
 from anthill.evidence.raw_outputs import (
@@ -37,24 +37,13 @@ from anthill.evidence.raw_outputs import (
 from anthill.host.budget import BudgetLedger
 from anthill.host.policy import authorize_raw_stream
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA, SCHEMA_VERSION
+from anthill.network.acquisition import AcquisitionResult
 from anthill.network.inventory import AttestedInventory
+from anthill.network.reads import ReadRequest
 from anthill.topology.pool import Edge, Node, TopologyPool, canonical
 
 _BUDGET = TypeAdapter(BudgetLedger)
 _BUSY_TIMEOUT_SECONDS = 5
-
-
-# Preserve the original serialized fields when auditing pre-removal FINISH digests.
-class _LegacyRCAResult(RCAResult):
-    alternatives: tuple[str, ...]
-
-
-class _LegacyDiagnosisResult(DiagnosisResult):
-    results: tuple[_LegacyRCAResult, ...]
-
-
-class _LegacyCaseRecord(CaseRecord):
-    diagnosis_result: _LegacyDiagnosisResult
 
 
 class SQLiteDomainStore:
@@ -150,8 +139,14 @@ class SQLiteDomainStore:
         with self.transaction(write=False) as tx:
             tx.get(case_id)
             referenced = {
-                ref.digest for row in tx.observations(case_id) for ref in row.raw_output_refs
+                ref.digest for row in tx.observations(case_id) for ref in row.outputs
             }
+            referenced.update(
+                result.http_body_capture.digest
+                for row in tx.observations(case_id)
+                if (result := tx.acquisition(case_id, row.observation_id)) is not None
+                and result.http_body_capture is not None
+            )
         return candidates - referenced
 
     @contextmanager
@@ -222,10 +217,7 @@ class DomainTransaction:
 
     def get(self, case_id: str) -> CaseRecord:
         row = self._one("SELECT payload FROM cases WHERE case_id = ?", case_id)
-        payload = row["payload"]
-        if '"alternatives":' in payload:
-            return _LegacyCaseRecord.model_validate_json(payload)
-        return CaseRecord.model_validate_json(payload)
+        return CaseRecord.model_validate_json(row["payload"])
 
     def case_ids(self) -> tuple[str, ...]:
         return tuple(row["case_id"] for row in self._db.execute(
@@ -328,7 +320,10 @@ class DomainTransaction:
         for ref, source in result.source_bindings.items():
             observation = self.observation(case_id, source.span.observation_id)
             if (self.span(case_id, ref) != source.span or observation is None
-                    or observation.version != source.version):
+                    or observation.case_id != case_id
+                    or observation.observation_id != source.span.observation_id
+                    or source.operation != observation.command
+                    or source.observed_at != observation.collected_at):
                 raise ContractViolation("DECISION_EVIDENCE_CHANGED")
         digest = self.finish_digest(result, identity)
         completed = current.advance(expected_status, result=result)
@@ -347,27 +342,94 @@ class DomainTransaction:
         )
         _check_cas(result.rowcount, "CASE", case.case_id)
 
-    def register_observation(self, record: ObservationRecord) -> ObservationRecord:
-        """Keep the adapter identity for retry detection. Never recycle case-local IDs."""
+    def register_observation(
+        self, record: ObservationRecord, *, acquisition_id: str,
+    ) -> ObservationRecord:
+        """Bind a stable adapter acquisition identity to one immutable observation."""
+        if not acquisition_id:
+            raise ContractViolation("OBSERVATION_ACQUISITION_ID_REQUIRED")
         case_id = record.case_id
-        acquisition = record.observation_id
         old = self._db.execute(
-            "SELECT payload FROM observations WHERE case_id=? AND json_extract(payload,'$.acquisition_id')=?",
-            (case_id, acquisition),
+            "SELECT payload FROM observations WHERE case_id=? AND acquisition_id=?",
+            (case_id, acquisition_id),
         ).fetchone()
         if old:
             prior = ObservationRecord.model_validate_json(old["payload"])
-            if prior != record.model_copy(update={
-                "acquisition_id": acquisition, "observation_id": prior.observation_id,
-            }):
+            if prior != record.model_copy(update={"observation_id": prior.observation_id}):
                 raise ContractViolation("OBSERVATION_ID_CONFLICT")
             return prior
         number = self._db.execute(
             "SELECT coalesce(max(CAST(substr(observation_id,2) AS INTEGER)),0)+1 FROM observations WHERE case_id=?", (case_id,),
         ).fetchone()[0]
-        stored = record.model_copy(update={"acquisition_id": acquisition, "observation_id": f"O{number}"})
+        stored = record.model_copy(update={"observation_id": f"O{number}"})
         self.append_observation(stored)
+        self._db.execute(
+            "UPDATE observations SET acquisition_id=? WHERE case_id=? AND observation_id=?",
+            (acquisition_id, case_id, stored.observation_id),
+        )
         return stored
+
+    def register_acquisition(self, request: ReadRequest, result: AcquisitionResult) -> ObservationRecord:
+        """Commit an acquisition and its case-local observation in one transaction."""
+        self.get(request.case_id)
+        if result.request_id != request.request_id:
+            raise ContractViolation("ACQUISITION_REQUEST_MISMATCH")
+        if result.http_body_capture is not None and self._raw_for is not None:
+            ref = result.http_body_capture
+            try:
+                self._raw_for(request.case_id).assert_archived(ref.digest, ref.captured_bytes)
+            except RawOutputError as exc:
+                raise ContractViolation("ACQUISITION_ARCHIVE_UNAVAILABLE") from exc
+        row = self._db.execute(
+            "SELECT acquisition_id, observation_id, payload FROM acquisitions "
+            "WHERE case_id=? AND (acquisition_id=? OR request_id=?)",
+            (request.case_id, result.acquisition_id, request.request_id),
+        ).fetchall()
+        if row:
+            payload = loads(row[0]["payload"])
+            if (len(row) != 1 or row[0]["acquisition_id"] != result.acquisition_id
+                    or payload != {"request": request.model_dump(mode="json"),
+                                   "result": result.model_dump(mode="json")}):
+                raise ContractViolation("ACQUISITION_ID_CONFLICT")
+            observation = self.observation(request.case_id, row[0]["observation_id"])
+            if observation is None or observation != self._acquisition_observation(
+                request, result, row[0]["observation_id"]
+            ):
+                raise ContractViolation("ACQUISITION_OBSERVATION_CONFLICT")
+            return observation
+        number = self._db.execute(
+            "SELECT coalesce(max(CAST(substr(observation_id,2) AS INTEGER)),0)+1 "
+            "FROM observations WHERE case_id=?", (request.case_id,),
+        ).fetchone()[0]
+        observation = self._acquisition_observation(request, result, f"O{number}")
+        self.append_observation(observation)
+        self._db.execute(
+            "INSERT INTO acquisitions(case_id, acquisition_id, request_id, observation_id, payload) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (request.case_id, result.acquisition_id, request.request_id,
+             observation.observation_id, dumps({"request": request.model_dump(mode="json"),
+                                                "result": result.model_dump(mode="json")})),
+        )
+        return observation
+
+    @staticmethod
+    def _acquisition_observation(
+        request: ReadRequest, result: AcquisitionResult, observation_id: str,
+    ) -> ObservationRecord:
+        return ObservationRecord(
+            observation_id=observation_id, case_id=request.case_id,
+            device=request.device, command=request.command,
+            origin=result.origin, status=result.status, collected_at=result.collected_at,
+            outputs=result.outputs, error=result.error,
+        )
+
+    def acquisition(self, case_id: str, observation_id: str) -> AcquisitionResult | None:
+        """Recover the immutable acquisition associated with a published observation."""
+        row = self._db.execute(
+            "SELECT payload FROM acquisitions WHERE case_id=? AND observation_id=?",
+            (case_id, observation_id),
+        ).fetchone()
+        return AcquisitionResult.model_validate(loads(row["payload"])["result"]) if row else None
 
     def next_span_id(self, case_id: str) -> str:
         # Rows are append-only and BEGIN IMMEDIATE serializes writers.
@@ -412,9 +474,11 @@ class DomainTransaction:
     ) -> tuple[EvidenceSpan, ...]:
         """Newest first, with exact optional filters. Use limit=-1 for the whole case."""
         rows = self._db.execute(
-            "SELECT payload FROM evidence_spans WHERE case_id = ? "
-            "AND (? IS NULL OR json_extract(payload, '$.device') = ?) "
-            "AND (? IS NULL OR json_extract(payload, '$.command') = ?) ORDER BY rowid DESC LIMIT ?",
+            "SELECT e.payload FROM evidence_spans e JOIN observations o "
+            "ON o.case_id=e.case_id AND o.observation_id=e.observation_id "
+            "WHERE e.case_id = ? "
+            "AND (? IS NULL OR json_extract(o.payload, '$.device') = ?) "
+            "AND (? IS NULL OR json_extract(o.payload, '$.command') = ?) ORDER BY e.rowid DESC LIMIT ?",
             (case_id, device, device, command, command, limit),
         )
         return tuple(EvidenceSpan.model_validate_json(row["payload"]) for row in rows)
@@ -426,11 +490,17 @@ class DomainTransaction:
         source = self.observation(case_id, span.observation_id)
         if source is None or source.case_id != case_id:
             raise ContractViolation("EVIDENCE_SPAN_INVALID")
-        raw = capture_for(source, span)
-        data = span_bytes(self.raw_outputs(case_id), raw, span)
-        verify_slice(source, raw, span, data)
+        capture_for(source, span)
         if existing is not None:
             return existing, False
+        duplicate = self._db.execute(
+            "SELECT payload FROM evidence_spans WHERE case_id=? AND observation_id=? "
+            "AND json_extract(payload, '$.stream')=? "
+            "AND json_extract(payload, '$.start_line')=? AND json_extract(payload, '$.end_line')=?",
+            (case_id, span.observation_id, span.stream, span.start_line, span.end_line),
+        ).fetchone()
+        if duplicate is not None:
+            return EvidenceSpan.model_validate_json(duplicate["payload"]), False
         self._db.execute(
             "INSERT INTO evidence_spans VALUES (?, ?, ?, ?)",
             (case_id, span.span_id, span.observation_id, span.model_dump_json()),
@@ -440,7 +510,7 @@ class DomainTransaction:
     def append_observation(self, record: ObservationRecord) -> None:
         self._require_archive_available(record)
         self._db.execute(
-            "INSERT INTO observations VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+            "INSERT INTO observations(case_id, observation_id, payload) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
             (record.case_id, record.observation_id, record.model_dump_json()),
         )
         row = self._one(
@@ -453,15 +523,13 @@ class DomainTransaction:
             raise ContractViolation(f"conflicting observation ID: {record.observation_id}")
 
     def _require_archive_available(self, record: ObservationRecord) -> None:
-        """Check available blob attributes only when an archive root is bound.
-        Reads verify digests separately. Existence grants no access.
-        """
-        if record.raw_archive_status != "AVAILABLE" or self._raw_for is None:
+        """Verify archive bytes and their canonical index before committing a reference."""
+        if self._raw_for is None:
             return
         archive = self._raw_for(record.case_id)
-        for ref in record.raw_output_refs:
+        for ref in record.outputs:
             try:
-                archive.assert_archived(ref.digest, ref.captured_bytes)
+                archive.verify_index(ref.digest, ref.captured_bytes, ref.total_lines, ref.index_digest)
             except RawOutputError as exc:
                 raise ContractViolation(
                     f"observation {record.observation_id} declares archived stream "

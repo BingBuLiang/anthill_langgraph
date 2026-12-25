@@ -43,7 +43,7 @@ async def run_diagnosis(
         raise ContractViolation("INPUT_COUNT_UNAVAILABLE")
     hooks = runtime_hooks(check_output=check_output,
         command_catalog=getattr(network, "command_catalog", None),
-        store=store, roles=roles, epochs=epochs,
+        store=store, roles=roles,
         read_seconds=read_seconds,
         decision_source=partial(
             decision_inputs, allow_absent_content=getattr(model, "allows_absent_content", False),
@@ -71,7 +71,7 @@ async def run_diagnosis(
         measure=model.measure, limits=limits, quotas=quotas,
         budget=budget, recover=recover, max_concurrent_model_calls=max_concurrent_model_calls,
         admit_finish=partial(admit_finish, check_output=check_output, topology_basis=lambda tx: topology_snapshot(
-            tx, case_id, epochs, allow_model_raw_output,
+            tx, case_id, allow_model_raw_output,
         )[1].citation_basis()),
         recover_context=(
             (lambda tx, case: tx.record(case, kind="runtime_epochs", **epochs.model_dump()))

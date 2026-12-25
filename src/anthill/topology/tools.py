@@ -291,14 +291,14 @@ def query_structure(tx, case_id, actor, query: Query, *, snapshot):
             "_selection_version": topology_version(selection.citation_basis())}
 
 
-def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology, *, epochs,
+def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology, *,
                     allow_model_raw_output, feedback_factory=None):
     require_current_basis(tx, case_id, actor, topology_chain=True)
     case = tx.get(case_id)
     authority = material_delivered(tx, case_id, actor)
     original = tx.topology(case_id)
     lookup, visible_graph = source_lookup(
-        tx, case, epochs, allow_model_raw_output,
+        tx, case, allow_model_raw_output,
         lambda size: reserve_tool(tx, case_id, {BudgetResource.ARCHIVE_SCAN_BYTES: size},
                               f"structural:{uuid4().hex}", settle=True),
     )

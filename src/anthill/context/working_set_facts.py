@@ -3,15 +3,12 @@ from a candidate, or a completed interaction from a provider response alone.
 """
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
 
-from anthill.case.records import current_epochs
 from anthill.context.history import historical_sources
 from anthill.context.material_ranges import Ranges, Source, Span
 from anthill.contracts.errors import DomainError
 from anthill.evidence.raw_outputs import RawOutputError
-from anthill.evidence.read_reuse import observation_fresh
-from anthill.evidence.sources import evidence_source
+from anthill.evidence.sources import evidence_coordinates
 from anthill.host.dispatch import REPEATED_READ
 from anthill.host.history import (
     delivered_messages,
@@ -47,15 +44,16 @@ def _resident(tx, case, presentation):
         raise Indeterminate("Missing live or historical source binding")
     for oid, stream, start, end, pin in presentation["resident"]:
         observation = tx.observation(case, oid)
-        raw = next((r for r in observation.raw_output_refs if r.stream == stream),
+        raw = next((r for r in observation.outputs if r.stream == stream),
                    None) if observation else None
         if raw is None or not 0 <= start < end <= raw.captured_bytes:
             raise Indeterminate("Missing capture or invalid range")
         if pin.startswith("E"):
             evidence = tx.span(case, pin)
-            if not (evidence and evidence.observation_id == oid and evidence.stream == stream
-                    and evidence.blob_digest == raw.digest
-                    and evidence.start_byte <= start < end <= evidence.end_byte):
+            if not evidence or evidence.observation_id != oid or evidence.stream != stream:
+                raise Indeterminate("Evidence binding mismatch")
+            _, _, bound_raw, left, right = evidence_coordinates(tx, case, pin)
+            if bound_raw.digest != raw.digest or not left <= start < end <= right:
                 raise Indeterminate("Evidence binding mismatch")
         elif pin.startswith("window:"):
             _, window_oid, left, right = pin.split(":")
@@ -200,6 +198,7 @@ class Facts:
     events: tuple[Event, ...]
     active: tuple[Event, ...]
     failed: tuple[Attempt, ...]
+    read_events: tuple[Event, ...] = ()
 
 
 def _check_attempts(scope, attempts):
@@ -262,7 +261,8 @@ def reconstruct(scope: Scope, attempts, events=(), active=()):
     focus = tuple((key, starts.get(key, t), e.ranges - e.load)
                   for key, e in events.items() if e.kind == "read")
     return Facts(scope, t, previous, protected, unknown, tuple(grace.items()), focus,
-                 tuple(sorted(pending.items())), fresh, active, tuple(failed))
+                 tuple(sorted(pending.items())), fresh, active, tuple(failed),
+                 tuple(e for e in events.values() if e.kind == "read"))
 
 
 def read_event(case, action, visible, *, requested=None, meaningful):
@@ -370,11 +370,9 @@ def communication_roots(tx, case, actor, admitted, resolved, attempts):
     """
     def lookup(pin):
         try:
-            _, span = evidence_source(tx, case, pin, verify_archive=False)
+            return _evidence_span(tx, case, pin)
         except DomainError:
             return None
-        source = Source(case, span.observation_id, span.blob_digest, span.stream)
-        return Span(source, span.start_byte, span.end_byte)
 
     journal = tx.diagnosis_events(case)
 
@@ -410,11 +408,11 @@ def communication_roots(tx, case, actor, admitted, resolved, attempts):
 
 
 def _evidence_span(tx, case, pin):
-    span = tx.span(case, pin)
-    if not span:
+    if not tx.span(case, pin):
         raise Indeterminate("Missing historical evidence")
-    source = Source(case, span.observation_id, span.blob_digest, span.stream)
-    return Span(source, span.start_byte, span.end_byte)
+    _, span, raw, start, end = evidence_coordinates(tx, case, pin)
+    source = Source(case, span.observation_id, raw.digest, span.stream)
+    return Span(source, start, end)
 
 
 def action_events(tx, case, actor, attempts):
@@ -541,14 +539,52 @@ def request_access(tx, facts: Facts, roles, authorize) -> Access:
     case = tx.get(case_id)
     tags = roles.get(tx.instances(case_id)[actor]["capability"]).tool_tags
     raw_enabled = authorize(tx, case_id, actor, "menu", "read_observation")
-    epochs = current_epochs(tx, case_id)
-    now = datetime.now(UTC)
     authorized, recoverable = [], []
     historical = Ranges()
+    actions = {}
+    for _, action in tx.actor_events(case_id, actor, kinds=("action",)):
+        identity = f"feedback:{action['turn']}:{action['ordinal']}"
+        if identity in actions:
+            raise Indeterminate("Ambiguous read action")
+        actions[identity] = action
     for item in historical_sources(tx.actor_events(case_id, actor, kinds=("action",))).values():
         if delivery_receipt(tx, case_id, actor, item["evidence_id"]):
             span = _evidence_span(tx, case_id, item["evidence_id"])
             historical |= Ranges([Span(span.source, *item["byte_range"])]) & Ranges([span])
+
+    # A pending item alone does not grant access: bind it to the exact result of
+    # a successful local read, including reads whose feedback was consumed while
+    # some bytes remained undelivered. Historical pages use the receipt path above.
+    pending = dict(facts.pending)
+    retry = Ranges(span for attempt in facts.failed for span in attempt.actual.spans)
+    reads = Ranges()
+    for event in facts.read_events:
+        action = actions.get(event.identity)
+        if (event.scope != facts.scope or event.kind != "read" or not action
+                or action.get("actor") != actor or action.get("outcome") != "EXECUTED"
+                or action.get("name") not in {
+                    "read_cli", "read_observation", "inspect_evidence", "search_observations"
+                }
+                or action["name"] not in tags
+                or not authorize(tx, case_id, actor, "menu", action["name"])):
+            continue
+        owner, reply, finished = tx.turn(case_id, action["turn"])
+        ordinal = action["ordinal"]
+        calls = reply.get("tool_calls", ()) if isinstance(reply, dict) else ()
+        if (owner != actor or not finished or type(ordinal) is not int
+                or not 0 <= ordinal < len(calls)
+                or calls[ordinal].get("function", {}).get("name") != action["name"]):
+            continue
+        result = action.get("result") or {}
+        if not isinstance(result, dict):
+            continue
+        verified = read_event(case_id, action, Ranges(),
+                              meaningful=result.get("raw_delivery") != "ALREADY_VISIBLE")
+        if (not verified or verified.scope != facts.scope or verified.identity != event.identity
+                or verified.ranges != event.ranges or not verified.ranges.covers(event.load)):
+            continue
+        wanted = pending.get(event.identity, Ranges()) | facts.previous | retry
+        reads |= event.load & wanted
     candidates = facts.previous | Ranges(
         span for _, pending in facts.pending for span in pending.spans
     ) | Ranges(span for root in facts.active for span in root.load.spans)
@@ -557,17 +593,17 @@ def request_access(tx, facts: Facts, roles, authorize) -> Access:
         row = tx.observation(case_id, key.observation_id)
         if not raw_enabled or key.stream != "stdout" or not authorized_stdout(case, row):
             continue
-        raw = next(r for r in row.raw_output_refs if r.stream == key.stream)
+        raw = next(r for r in row.outputs if r.stream == key.stream)
         if raw.digest != key.blob_digest or span.end > raw.captured_bytes:
             continue
-        current = row.matches_epochs(epochs) and observation_fresh(row, now)
-        permitted = Ranges([span]) if current else Ranges([span]) & historical
+        permitted = Ranges([span]) & (historical | reads)
         authorized.extend(permitted.spans)
-        restore = "read_observation" if current else "inspect_evidence"
-        if permitted and restore in tags and authorize(tx, case_id, actor, "menu", restore):
+        historical_part = permitted & historical
+        restore = "inspect_evidence"
+        if historical_part and restore in tags and authorize(tx, case_id, actor, "menu", restore):
             try:
                 tx.raw_outputs(case_id).assert_archived(raw.digest, raw.captured_bytes)
             except RawOutputError:
                 continue
-            recoverable.extend(permitted.spans)
+            recoverable.extend(historical_part.spans)
     return Access(facts.scope, Ranges(authorized), Ranges(recoverable))

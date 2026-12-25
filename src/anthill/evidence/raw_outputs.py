@@ -6,11 +6,13 @@ import json
 import os
 import re
 import stat
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from threading import RLock
 from uuid import uuid4
 
 from anthill.contracts.errors import ContractViolation
@@ -20,6 +22,9 @@ MAX_CAPTURE_BYTES = 1_048_576
 MAX_WINDOW_BYTES = 8192
 OBSERVATION_WINDOW_BYTES = 32 * 1024
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+# Bounded process-local cache; every hit is tied to an opened, checked index file.
+_INDEX_CACHE: OrderedDict[tuple, tuple[int, ...]] = OrderedDict()
+_INDEX_CACHE_LOCK = RLock()
 
 
 def _window_end(data: bytes, start: int, limit: int, window_bytes: int) -> int:
@@ -102,7 +107,7 @@ class RawOutputStore:
         return data
 
     @staticmethod
-    def _publish(blob_dir: int, digest: str, data: bytes) -> None:
+    def _publish(blob_dir: int, digest: str, data: bytes, *, content_digest: str | None = None) -> None:
         temp = f".{uuid4().hex}.tmp"
         fd = os.open(temp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=blob_dir)
         try:
@@ -111,12 +116,27 @@ class RawOutputStore:
                 stream.flush()
                 stream.seek(0)
                 captured = stream.read(len(data) + 1)
-                if len(captured) != len(data) or sha256(captured).hexdigest() != digest:
+                if len(captured) != len(data) or sha256(captured).hexdigest() != (content_digest or digest):
                     raise RawOutputError("RAW_OUTPUT_STAGING_MISMATCH")
                 os.fsync(stream.fileno())
             os.link(temp, digest, src_dir_fd=blob_dir, dst_dir_fd=blob_dir)
         finally:
             os.unlink(temp, dir_fd=blob_dir)
+
+    @staticmethod
+    def _index(data: bytes) -> bytes:
+        digest = sha256(data).hexdigest()
+        offsets = [0]
+        offsets.extend(i + 1 for i, byte in enumerate(data) if byte == 10 and i + 1 < len(data))
+        if data:
+            offsets.append(len(data))
+        payload = json.dumps([1, digest, len(data), offsets], separators=(",", ":")).encode()
+        return sha256(payload).hexdigest().encode() + b"\n" + payload
+
+    @staticmethod
+    def index_digest(data: bytes) -> str:
+        """Digest of the canonical standalone line index for these exact bytes."""
+        return sha256(RawOutputStore._index(data)).hexdigest()
 
     def put(self, data: bytes) -> str:
         digest = sha256(data).hexdigest()
@@ -133,6 +153,15 @@ class RawOutputStore:
                         # A concurrent publisher won. Verify the bytes through one descriptor.
                         pass
                     self._read(blob_dir, digest, len(data))
+                index = self._index(data)
+                name = digest + ".lines"
+                try:
+                    self._publish(blob_dir, name, index, content_digest=sha256(index).hexdigest())
+                except FileExistsError:
+                    # Existing or concurrently published indexes must match exactly.
+                    pass
+                if self._read_index_file(blob_dir, name) != index:
+                    raise RawOutputError("RAW_OUTPUT_INDEX_INTEGRITY")
                 os.fsync(blob_dir)
         except OSError as exc:
             raise RawOutputError("RAW_OUTPUT_WRITE_FAILED") from exc
@@ -272,6 +301,97 @@ class RawOutputStore:
         return RawOutputWindow(start, data[start:end], size, data.count(b"\n", 0, start) + 1,
                                next_window_end_byte=following)
 
+    @staticmethod
+    def _read_index_file(blob_dir: int, name: str) -> bytes:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=blob_dir)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size > 20_000_000:
+                raise RawOutputError("RAW_OUTPUT_INDEX_INTEGRITY")
+            data = stream.read(info.st_size + 1)
+            if len(data) != info.st_size:
+                raise RawOutputError("RAW_OUTPUT_INDEX_INTEGRITY")
+            return data
+
+    def verify_index(self, digest: str, size: int, total_lines: int, index_digest: str) -> None:
+        """Bind a reference to the canonical index of the verified archive at commit."""
+        data = self._verified(digest, size)
+        index = self._index(data)
+        count = data.count(b"\n") + int(bool(data) and not data.endswith(b"\n"))
+        if (type(total_lines) is not int or total_lines != count
+                or index_digest != sha256(index).hexdigest()):
+            raise RawOutputError("RAW_OUTPUT_INDEX_INTEGRITY")
+        try:
+            with self._base() as base, _directory(digest[:2], parent=base) as blob_dir:
+                if self._read_index_file(blob_dir, digest + ".lines") != index:
+                    raise RawOutputError("RAW_OUTPUT_INDEX_INTEGRITY")
+        except OSError as exc:
+            raise RawOutputError("RAW_OUTPUT_INDEX_INTEGRITY") from exc
+
+    def line_range(
+        self, digest: str, size: int, first_line: int, last_line: int, *,
+        index_digest: str, total_lines: int,
+        account: Callable[[int], None] | None = None,
+    ) -> tuple[int, int]:
+        """Resolve inclusive 1-based LF-delimited lines to a half-open byte range.
+
+        Line terminators, including CRLF, are included in the selected bytes.
+        Like other store reads, callers must first authorize the archive reference.
+        """
+        if (type(first_line) is not int or type(last_line) is not int
+                or first_line < 1 or last_line < first_line):
+            raise RawOutputError("RAW_OUTPUT_INVALID_LINE")
+        if (not isinstance(digest, str) or not _SHA256.fullmatch(digest)
+                or not isinstance(index_digest, str) or not _SHA256.fullmatch(index_digest)
+                or type(size) is not int or size < 0
+                or type(total_lines) is not int or total_lines < 0):
+            raise RawOutputError("RAW_OUTPUT_INVALID_REFERENCE")
+        try:
+            self.archive_stamp(digest, size)
+            with self._base() as base, _directory(digest[:2], parent=base) as blob_dir:
+                fd = os.open(digest + ".lines", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=blob_dir)
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size > 20_000_000:
+                        raise ValueError
+                    stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                    key = (str(self._root), self._case, digest, size, total_lines, index_digest, stamp)
+                    with _INDEX_CACHE_LOCK:
+                        offsets = _INDEX_CACHE.get(key)
+                        if offsets is not None:
+                            _INDEX_CACHE.move_to_end(key)
+                    if offsets is None:
+                        encoded = stream.read(info.st_size + 1)
+                        after = os.fstat(stream.fileno())
+                        if (len(encoded) != info.st_size or
+                                (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != stamp
+                                or sha256(encoded).hexdigest() != index_digest):
+                            raise ValueError
+                        checksum, payload = encoded.split(b"\n", 1)
+                        if checksum != sha256(payload).hexdigest().encode():
+                            raise ValueError
+                        version, bound_digest, bound_size, values = json.loads(payload)
+                        if (type(version) is not int or version != 1 or bound_digest != digest
+                                or type(bound_size) is not int or bound_size != size
+                                or not isinstance(values, list) or len(values) != total_lines + 1
+                                or not values or values[0] != 0
+                                or any(type(n) is not int for n in values)
+                                or any(a >= b for a, b in zip(values, values[1:]))
+                                or values[-1] != size or (size == 0 and values != [0])):
+                            raise ValueError
+                        offsets = tuple(values)
+                        with _INDEX_CACHE_LOCK:
+                            _INDEX_CACHE[key] = offsets
+                            _INDEX_CACHE.move_to_end(key)
+                            while len(_INDEX_CACHE) > 32:
+                                _INDEX_CACHE.popitem(last=False)
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            raise RawOutputError("RAW_OUTPUT_INDEX_INTEGRITY") from exc
+        count = len(offsets) - 1
+        if last_line > count:
+            raise MissingLine(count)
+        return offsets[first_line - 1], offsets[last_line]
+
     def read_lines(
         self, digest: str, size: int, line: int, *, before: int = 0, after: int = 0,
         observation_window: bool = False,
@@ -404,8 +524,7 @@ def search_page(data: bytes, needle: bytes, start: int, end: int) -> RawSearchPa
 def check_archive_identity(case_id, observation):
     if (
         observation.case_id != case_id
-        or observation.raw_archive_status != "AVAILABLE" or observation.request is None
-        or observation.payload.get("executed_command") != observation.request.command
-        or not observation.matches_request(observation.request)
+        or observation.status != "SUCCEEDED"
+        or not observation.outputs
     ):
         raise RawOutputError("RAW_OUTPUT_UNAVAILABLE")

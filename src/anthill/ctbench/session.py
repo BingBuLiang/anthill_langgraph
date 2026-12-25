@@ -7,23 +7,23 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from pydantic import JsonValue
-
 from anthill.contracts.errors import PermissionDenied
 from anthill.ctbench.client import CTBenchClient
 from anthill.evidence.observations import (
-    ArchiveStatus,
+    HttpBodyCapture,
     InMemoryObservationStore,
-    ObservationRecord,
+    ObservationOrigin,
     ObservationStatus,
     RawOutputRef,
+    captured_line_count,
 )
 from anthill.evidence.raw_outputs import RawOutputError, RawOutputStore
+from anthill.network.acquisition import AcquisitionResult, classify_origin, normalize_cli_status
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
 from anthill.network.environment import DeviceDirectory, NetworkSnapshot
 from anthill.network.errors import cli_output_status
 from anthill.network.gateway import GatekeepingReadGateway
-from anthill.network.reads import READ_CLI, STATIC_REPLAY_CONFIGURATION, ReadRequest
+from anthill.network.reads import ReadRequest
 
 PLATFORM = "huawei-vrp-ctbench"
 CONFIG_CAPTURE = "display current-configuration"
@@ -136,7 +136,7 @@ class CTBenchSession:
             raw_outputs=self.raw_outputs,
         )
 
-    async def read(self, request: ReadRequest) -> ObservationRecord:
+    async def read(self, request: ReadRequest) -> AcquisitionResult:
         command = request.command
         if self.raw_outputs is not None and self.raw_outputs.case_id != request.case_id:
             raise PermissionDenied("CTBENCH_REPLAY_NOT_ALLOWED")
@@ -147,11 +147,8 @@ class CTBenchSession:
             "question_number": self.question_number, "device_name": api_device,
             "command": command,
         })
-        payload: dict[str, JsonValue] = {
-            **self.snapshot.stamp(), "source": "CTBENCH_STATIC_REPLAY",
-            "platform": self.device_platforms[request.device], "executed_command": command,
-            "http_status": reply.status,
-        }
+        cli_status = None
+        http_body_capture = None
         error = reply.error or ("OUTPUT_TRUNCATED" if reply.truncated else None)
         text: str | None = None
         if error is None:
@@ -164,67 +161,53 @@ class CTBenchSession:
             ) and isinstance(result := body.get("result"), str):
                 if reply.status == 200 and body.get("status") == "success":
                     text = result
-                    payload["cli_status"] = cli_output_status(command, text)
+                    cli_status = cli_output_status(command, text)
                 elif reply.status == 422:
                     error = (
                         "CTBENCH_CAPTURE_MISSING" if body.get("reason") else "CTBENCH_CLI_ERROR"
                     )
             if text is None and error is None:
-                error = "PERMISSION_DENIED" if reply.status == 403 else "CTBENCH_INVALID_RESPONSE"
+                error = "PERMISSION_DENIED" if reply.status in {401, 403} else "CTBENCH_INVALID_RESPONSE"
 
-        archive_status: ArchiveStatus = "UNAVAILABLE"
         archive_error = None
         refs = ()
-        http_digest = None
         if self.raw_outputs is not None:
             try:
                 if reply.body:
                     http_digest = self.raw_outputs.put(reply.body)
-                    payload["http_body_sha256"] = http_digest
-                    payload["http_body_bytes"] = len(reply.body)
-                    # Keep the transport envelope separate from model-readable CLI output.
-                    payload["http_body_capture"] = {
-                        "digest": http_digest,
-                        "captured_bytes": len(reply.body),
-                        "capture_complete": not reply.truncated and reply.error is None,
-                        "truncated": reply.truncated,
-                        "access": "RESTRICTED_AUDIT",
-                    }
+                    # The transport envelope is restricted audit data, not CLI output.
+                    http_body_capture = HttpBodyCapture(
+                        digest=http_digest,
+                        captured_bytes=len(reply.body),
+                        capture_complete=not reply.truncated and reply.error is None,
+                        truncated=reply.truncated,
+                    )
                 if text is not None:
                     data = text.encode()
                     refs = (RawOutputRef(
                         stream="stdout", digest=self.raw_outputs.put(data),
-                        captured_bytes=len(data), capture_complete=True,
+                        index_digest=self.raw_outputs.index_digest(data),
+                        captured_bytes=len(data), total_lines=captured_line_count(data),
+                        capture_complete=True,
                     ),)
-                    archive_status = "AVAILABLE" if self.raw_outputs.persistent else "EPHEMERAL"
-                elif (
-                    http_digest is not None
-                    and error != "CTBENCH_INVALID_RESPONSE"
-                ):
-                    refs = (RawOutputRef(
-                        stream="stderr", digest=http_digest,
-                        captured_bytes=len(reply.body),
-                        capture_complete=not reply.truncated and reply.error is None,
-                        truncated=reply.truncated,
-                    ),)
-                    archive_status = "AVAILABLE" if self.raw_outputs.persistent else "EPHEMERAL"
             except RawOutputError as exc:
-                archive_status, archive_error = "FAILED", str(exc)
+                archive_error = str(exc)
         status = {
             None: ObservationStatus.SUCCEEDED,
             "TIMEOUT": ObservationStatus.TIMED_OUT,
             "PERMISSION_DENIED": ObservationStatus.PERMISSION_DENIED,
+            "CTBENCH_CAPTURE_MISSING": ObservationStatus.UNSUPPORTED,
         }.get(error, ObservationStatus.FAILED)
-        if payload.get("cli_status") == "OUTPUT_PRESENT" and command in {
-            CONFIG_CAPTURE, "show running-config",
-        }:
-            payload["command_family"] = STATIC_REPLAY_CONFIGURATION
-        return ObservationRecord(
-            observation_id=f"obs:{uuid4()}", request_id=request.request_id, case_id=request.case_id,
-            device=request.device, operation=READ_CLI, status=status, request=request,
-            payload=payload, error_code=error, collected_at=datetime.now(UTC),
-            truncated=reply.truncated, query_dispatched=True, raw_output_refs=refs,
-            raw_archive_status=archive_status, raw_archive_error=archive_error,
+        status, error = normalize_cli_status(status, cli_status, error)
+        origin = (classify_origin("CTBENCH_STATIC_REPLAY", command)
+                  if status is ObservationStatus.SUCCEEDED else ObservationOrigin.UNKNOWN)
+        return AcquisitionResult(
+            acquisition_id=f"acq:{uuid4()}", request_id=request.request_id,
+            status=status, collected_at=datetime.now(UTC),
+            origin=origin,
+            error=error, dispatched=True, outputs=refs, truncated=reply.truncated,
+            cli_status=cli_status, archive_error=archive_error,
+            http_status=reply.status, http_body_capture=http_body_capture,
         )
 
 

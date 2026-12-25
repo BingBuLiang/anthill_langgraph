@@ -69,8 +69,8 @@ async def _probe(
         device=device.upper(), command=command,
     ))
     print(result.model_dump_json(indent=2))
-    if args.search and result.usable_stdout:
-        [ref] = result.raw_output_refs
+    ref = next((item for item in result.outputs if item.stream == "stdout" and item.captured_bytes), None)
+    if args.search and result.status.value == "SUCCEEDED" and ref is not None:
         hits = archive.search(
             ref.digest, ref.captured_bytes, args.search.encode(), 0, ref.captured_bytes,
         )

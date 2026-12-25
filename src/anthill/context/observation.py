@@ -1,12 +1,8 @@
 """Authorized observation and span locators. Metadata is not a delivery receipt."""
 
 
-from datetime import UTC, datetime
-
-from anthill.case.records import current_epochs
 from anthill.context.feedback import STALL_ROUNDS
 from anthill.evidence.coverage import range_gaps
-from anthill.evidence.read_reuse import observation_fresh
 from anthill.evidence.sources import verified_restore
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, ObservationRecord
 from anthill.evidence.pool import EvidenceSpan
@@ -20,30 +16,24 @@ Source = tuple[ObservationRecord, EvidenceSpan]
 
 def evidence_metadata(case_id: str, pin: str, source: Source) -> dict | None:
     observation, span = source
-    if (observation.case_id != case_id or span.span_id != pin
-            or span.observation_id != observation.observation_id):
+    if (observation is None or span is None or observation.case_id != case_id
+            or span.span_id != pin or span.observation_id != observation.observation_id):
         return None
     return {
         "version_ref": pin, "observation_id": span.observation_id,
-        "stream": span.stream, "byte_range": [span.start_byte, span.end_byte],
-        "operation": observation.operation, "device": observation.device,
-        "command": span.command, "origin": span.origin.value,
-        "coverage": span.coverage.completeness.value, "coverage_domain": span.coverage.domain,
-        "negative_proof": span.coverage.negative_proof.value,
-        "capture_complete": span.capture_complete,
-        "truncated": observation.truncated or span.truncated,
+        "stream": span.stream, "line_range": [span.start_line, span.end_line],
+        "device": observation.device, "command": observation.command,
+        "origin": observation.origin.value,
         "collected_at": observation.collected_at.isoformat(),
-        "version": span.version.model_dump(mode="json", exclude_none=True),
+        "current_citation": False,
     }
 
 
-def recoverable_observations(case, epochs, observations, candidates):
-    if not candidates:
-        return set()
-    now = datetime.now(UTC)
+def recoverable_observations(case, observations, candidates):
+    # Candidates already come from the reassigned investigation; authorize each
+    # historical capture without treating its unknown version as current.
     return {row.observation_id for row in observations
-            if row.observation_id in candidates and authorized_stdout(case, row)
-            and row.matches_epochs(epochs) and observation_fresh(row, now)}
+            if row.observation_id in candidates and authorized_stdout(case, row)}
 
 
 def observation_index(observations, *, actor: str, verification: bool, inherited=()) -> list[dict]:
@@ -51,14 +41,11 @@ def observation_index(observations, *, actor: str, verification: bool, inherited
     return [
         {
             "observation_id": row.observation_id, "device": row.device,
-            "operation": row.operation, "status": row.status.value,
-            **({"command": row.request.command} if row.request else {}),
-            "collected_at": row.collected_at.isoformat(),
-            **({"raw_archive_status": row.raw_archive_status} if row.raw_archive_status else {}),
-            "truncated": row.truncated,
-            **({"cli_status": row.payload["cli_status"]} if row.payload.get("cli_status") else {}),
+            "command": row.command, "origin": row.origin.value,
+            "status": row.status.value, "collected_at": row.collected_at.isoformat(),
+            **({"error": row.error} if row.error is not None else {}),
         }
-        for row in observations if not verification or row.initiator == actor or row.observation_id in inherited
+        for row in observations if not verification or row.observation_id in inherited
     ]
 
 
@@ -72,14 +59,10 @@ def visible_observations(summary, resident):
 
     rows = []
     for item in summary:
-        row = {key: item[key] for key in ("observation_id", "device", "command", "source_in")
+        row = {key: item[key] for key in ("observation_id", "device", "command", "origin", "error", "source_in")
                if key in item}
-        # Only a confirmed complete, recoverable CLI result can omit all status fields.
-        if not (item.get("status") == "SUCCEEDED" and item.get("raw_archive_status") == "AVAILABLE"
-                and item.get("truncated") is False and item.get("cli_status") == "OUTPUT_PRESENT"):
-            for key in ("status", "raw_archive_status", "truncated", "cli_status"):
-                if key in item:
-                    row[key] = item[key]
+        if "status" in item:
+            row["status"] = item["status"]
         windows = spans.get(row["observation_id"])
         if not windows:
             rows.append(row)
@@ -104,23 +87,18 @@ def deliver_stdout(
     *,
     allow_model_raw_output,
     store,
-    epochs,
     material,
 ) -> dict:
     """Publish an authorized first stdout window without creating an evidence span."""
-    if cli_status := observation.payload.get("cli_status"):
-        result = {**result, "cli_status": cli_status}
     if not allow_model_raw_output or store is None:
         return result
     result = {key: value for key, value in result.items() if key != "archived_stdout"}
     case = tx.get(case_id)
     oid = observation.observation_id
-    raw = next((item for item in observation.raw_output_refs if item.stream == "stdout"), None)
+    raw = next((item for item in observation.outputs if item.stream == "stdout"), None)
 
     if (
         not authorized_stdout(case, observation)
-        or not observation.matches_epochs(epochs)
-        or not observation.matches_epochs(current_epochs(tx, case_id))
         or raw is None
     ):
         return {**result, "raw_delivery": "ARCHIVE_SOURCE_UNAVAILABLE"}

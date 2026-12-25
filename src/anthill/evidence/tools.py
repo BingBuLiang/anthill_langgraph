@@ -1,20 +1,17 @@
 """Observation tools over authorized, immutable captures."""
 
-from datetime import UTC, datetime
 from typing import Annotated, Self
 from uuid import uuid4
 
 from pydantic import Field, StringConstraints, ValidationError, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
-from anthill.case.records import current_epochs
 from anthill.contracts.base import ProposalText, StrictModel
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.evidence.anchors import capture_for, verify_slice
+from anthill.evidence.anchors import capture_for, line_bounds
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.pool import register_span
 from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES, MissingLine
-from anthill.evidence.read_reuse import observation_fresh
 from anthill.evidence.search import SEARCH_PAGE_SIZE, prepare_search
 from anthill.evidence.windows import (
     cached_window,
@@ -25,7 +22,6 @@ from anthill.evidence.windows import (
     retain_window,
 )
 from anthill.host.budget import BudgetResource, charge, reserve_tool, settle_tool
-from anthill.host.history import delivery_receipt
 from anthill.host.policy import authorized_stdout
 
 ObservationId = Annotated[str, StringConstraints(pattern=r"^O[1-9][0-9]*$")]
@@ -204,11 +200,13 @@ def search_evidence(tx, case_id, actor, args: SearchEvidence, *, material):
             continue
         if len(matches) == 12:
             return {"matches": matches, "next_after": matches[-1]["ref"]}
+        source = tx.observation(case_id, span.observation_id)
+        if source is None or not authorized_stdout(tx.get(case_id), source):
+            continue
         matches.append({
             "ref": span.span_id, "observation_id": span.observation_id,
-            "device": span.device, "command": span.command,
-            "byte_range": [span.start_byte, span.end_byte],
-            "coverage": span.coverage.completeness.value,
+            "device": source.device, "command": source.command,
+            "stream": span.stream, "line_range": [span.start_line, span.end_line],
         })
     return {"matches": matches, "next_after": None}
 
@@ -217,7 +215,8 @@ class InspectEvidenceAction(StrictModel):
     """Restore original text for an authorized Evidence ID even if already referenceable.
     If visible, the result may point to the observation instead. Check citation status.
     INDEX_ONLY IDs can be shared. Inspect them before citing them as evidence.
-    HISTORICAL_ONLY cannot be cited as current."""
+    HISTORICAL_ONLY cannot be cited as current. OBSERVED can support a finding
+    about the collection time, but does not establish the current state."""
 
     ref: Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")] = Field(description="Evidence ID, e.g. E7.")
 
@@ -257,7 +256,7 @@ def _line_bounds(data, selections):
 
 
 def inspect(tx, case_id, actor, args: InspectEvidenceAction | RecordEvidence, *,
-            material, allow_text, epochs=None):
+            material, allow_text):
     """Select or restore exact bytes. Only subsequent wire confirmation grants citation."""
     creating = isinstance(args, RecordEvidence)
     span = None if creating else tx.span(case_id, args.ref)
@@ -267,12 +266,8 @@ def inspect(tx, case_id, actor, args: InspectEvidenceAction | RecordEvidence, *,
     source = tx.observation(case_id, oid)
     if not authorized_stdout(tx.get(case_id), source) or source.observation_id != oid:
         raise PermissionDenied("EVIDENCE_UNAVAILABLE")
-    current = (source.matches_epochs(current_epochs(tx, case_id))
-               and (not epochs or source.matches_epochs(epochs))
-               and observation_fresh(source, datetime.now(UTC)))
-    if not current and (creating or not delivery_receipt(tx, case_id, actor, args.ref)):
-        raise PermissionDenied("EVIDENCE_VERSION_MISMATCH")
-    raw = next(r for r in source.raw_output_refs if r.stream == "stdout")
+
+    raw = next(r for r in source.outputs if r.stream == "stdout")
     if span and capture_for(source, span) != raw:
         raise PermissionDenied("EVIDENCE_UNAVAILABLE")
     if creating and not args.line_ranges:
@@ -281,7 +276,15 @@ def inspect(tx, case_id, actor, args: InspectEvidenceAction | RecordEvidence, *,
     reserve_tool(tx, case_id, {
         BudgetResource.EVIDENCE_ACCESS: 1, BudgetResource.ARCHIVE_SCAN_BYTES: raw.captured_bytes,
     }, uuid4().hex, settle=True)
-    data = tx.raw_outputs(case_id).read_capture(raw.digest, raw.captured_bytes, account=lambda _: None)
+    scanned = 0
+
+    def account(count):
+        nonlocal scanned
+        scanned += count
+        if scanned > raw.captured_bytes:
+            raise PermissionDenied("ARCHIVE_SCAN_BUDGET")
+
+    data = tx.raw_outputs(case_id).read_capture(raw.digest, raw.captured_bytes, account=account)
     if creating:
         bounds = _line_bounds(data, args.line_ranges)
         prior = metered_ranges(tx, case_id, actor, oid, raw)
@@ -293,54 +296,52 @@ def inspect(tx, case_id, actor, args: InspectEvidenceAction | RecordEvidence, *,
             reserve_tool(tx, case_id, {BudgetResource.MODEL_RAW_BYTES: cost}, uuid4().hex, settle=True)
         # Host dispatch wraps the entire action and its resource changes in one savepoint.
         before = tx.changes
-        pins = [register_span(tx, case_id, oid, raw, start, data[start:end]).span_id
+        pins = [register_span(tx, case_id, oid, raw, start, data[start:end], capture=data).span_id
                 for start, end in bounds]
-        receipt = {"status": "RECORDED", "observation_id": oid, "evidence_refs": pins}
+        receipt = {"status": "RECORDED", "observation_id": oid, "evidence_refs": pins,
+                   "_recorded_ranges": [list(bounds) for bounds in bounds],
+                   "_archive_digest": raw.digest}
         if tx.changes == before:
             receipt.update(status="UNCHANGED", message="These spans already exist. No new evidence was created.")
         return receipt
 
-    start, end = span.start_byte, span.end_byte
-    verify_slice(source, raw, span, data[start:end])
+    start, end = line_bounds(raw, data, span.start_line, span.end_line)
     try:
         text = data[start:end].decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ContractViolation("ARCHIVE_INVALID_UTF8_RANGE") from exc
     result = {
-        "evidence_id": span.span_id, "observation_id": oid, "device": span.device,
-        "command": span.command, "stream": span.stream, "byte_range": [start, end],
-        "lines_read": [data.count(b"\n", 0, start) + 1, data.count(b"\n", 0, end - 1) + 1],
-        "coverage": span.coverage.completeness.value, "truncated": source.truncated or span.truncated,
-        "coverage_domain": span.coverage.domain, "negative_proof": span.coverage.negative_proof.value,
-        "version": span.version.model_dump(mode="json", exclude_none=True),
-        "capture_complete": span.capture_complete, "collected_at": source.collected_at.isoformat(),
+        "evidence_id": span.span_id, "observation_id": oid, "device": source.device,
+        "command": source.command, "stream": span.stream, "byte_range": [start, end],
+        "lines_read": [span.start_line, span.end_line],
+        "truncated": raw.truncated, "capture_complete": raw.capture_complete,
+        "collected_at": source.collected_at.isoformat(),
+        "origin": source.origin.value,
         "text": text,
+        "material_ref": span.span_id,
+        "start_byte": start, "end_byte": end,
+        "_archive_digest": raw.digest,
     }
-    if not current:
-        return {**result, "status": "HISTORICAL_ONLY", "current_citation": False}
     if material(tx, case_id, span.span_id) != span.span_id:
         raise PermissionDenied("EVIDENCE_UNAVAILABLE")
     cost = new_bytes(tx, case_id, actor, oid, raw, (start, end))
     if cost:
         reserve_tool(tx, case_id, {BudgetResource.MODEL_RAW_BYTES: cost}, uuid4().hex, settle=True)
-    return {**result, "status": "CURRENT",
-            "material_ref": span.span_id, "start_byte": start, "end_byte": end,
-            "_archive_digest": raw.digest}
+    return {**result, "status": "OBSERVED", "current_citation": False,
+            "message": "Historical observation at collected_at; its current configuration or state is not established."}
 
 
 def explain_empty_range(tx, case_id, args, details):
-    """Enrich a schema rejection only for a current, authorized observation."""
+    """Enrich a schema rejection only for an authorized observation."""
     bounds = args.get("byte_range")
     if (len(details) != 1 or details[0]["error_type"] != "evidence_invalid_byte_range"
             or not isinstance(bounds, list) or len(bounds) != 2
             or not all(type(v) is int for v in bounds) or bounds[0] != bounds[1]):
         return
     row = tx.observation(case_id, args["observation"])
-    if (not authorized_stdout(tx.get(case_id), row)
-            or not row.matches_epochs(current_epochs(tx, case_id))
-            or not observation_fresh(row, datetime.now(UTC))):
+    if not authorized_stdout(tx.get(case_id), row):
         return
-    size = next(r.captured_bytes for r in row.raw_output_refs if r.stream == "stdout")
+    size = next(r.captured_bytes for r in row.outputs if r.stream == "stdout")
     if bounds[0] >= size:
         details[0].update(
             code="END_OF_OBSERVATION", captured_bytes=size,
@@ -357,7 +358,6 @@ def read_observation(
     *,
     allow_model_raw_output,
     store,
-    epochs,
 ):
     """Prepare a verified window or reuse an exact, still-authorized prior read."""
     if not allow_model_raw_output or store is None:
@@ -368,13 +368,7 @@ def read_observation(
     row = tx.observation(case_id, observation_id)
     if not authorized_stdout(case, row):
         raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
-    ref = next(item for item in row.raw_output_refs if item.stream == stream)
-    if (
-        not row.matches_epochs(epochs)
-        or not row.matches_epochs(current_epochs(tx, case_id))
-        or not observation_fresh(row, datetime.now(UTC))
-    ):
-        raise PermissionDenied("ARCHIVE_SOURCE_STALE")
+    ref = next(item for item in row.outputs if item.stream == stream)
     bounds = proposal.byte_range
     if bounds is None:
         bounds = (0, min(ref.captured_bytes, OBSERVATION_WINDOW_BYTES))
@@ -424,8 +418,6 @@ def read_observation(
             source == row
             and fresh.get(case_id).task == case.task
             and authorized_stdout(fresh.get(case_id), row)
-            and row.matches_epochs(current_epochs(fresh, case_id))
-            and observation_fresh(row, datetime.now(UTC))
             and unchanged
         )
 
@@ -543,17 +535,16 @@ def search_feedback(sources, locations, proposal, *, has_more):
     }
 
 
-def prepare_archive_search(tx, case_id, actor, proposal: SearchObservations, *, store, allow_text, epochs):
+def prepare_archive_search(tx, case_id, actor, proposal: SearchObservations, *, store, allow_text):
     if store is None or not allow_text:
         raise PermissionDenied("ARCHIVE_TEXT_DISABLED")
-    return prepare_search(tx, case_id, actor, proposal, store=store, epochs=epochs,
+    return prepare_search(tx, case_id, actor, proposal, store=store,
                           feedback=search_feedback)
 
 
 PERMISSION_GUIDANCE = {
-    "ARCHIVE_SOURCE_STALE": "Obtain current authorized evidence before restoring this text.",
+    "ARCHIVE_SOURCE_STALE": "The archived source changed or is unavailable; retry the read.",
     "ARCHIVE_SOURCE_UNAVAILABLE": "Use another authorized observation or obtain current evidence.",
     "ARCHIVE_TEXT_DISABLED": "Raw archive text is unavailable; use authorized structured evidence.",
-    "EVIDENCE_VERSION_MISMATCH": "Use a current authorized observation.",
     "EVIDENCE_UNAVAILABLE": "Use a current evidence reference available to you.",
 }

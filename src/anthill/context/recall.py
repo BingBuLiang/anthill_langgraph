@@ -6,12 +6,10 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints
 
-from anthill.case.records import current_epochs
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import PermissionDenied
-from anthill.evidence.observations import ContextEpochs, ObservationRecord
+from anthill.evidence.observations import ObservationRecord
 from anthill.host.history import material_delivered
-from anthill.host.policy import ReadPermissionPolicy
 from anthill.reasoning.graph import statement_at
 
 
@@ -73,12 +71,9 @@ def actor_recall(tx, case_id, actor, selection, *, structure=None, message=None,
         rows.append({"section": section, "value": value})
 
     def observation(oid):
-        row = tx.observation(case_id, oid)
-        if row is None or row.request is None or not row.matches_request(row.request):
-            return
-        ReadPermissionPolicy.for_task(case.task).check(case.task, row.request)
-        if oid in observations:
-            put("observations", observation_card(row, current_epochs(tx, case_id)))
+        # The compact observation does not contain the authoritative read request.
+        # Refuse recall until the Host can resolve and authorize that record.
+        return
 
     if target.kind == "interaction":
         rows = interaction(ref)
@@ -153,13 +148,13 @@ def actor_recall(tx, case_id, actor, selection, *, structure=None, message=None,
     return result
 
 
-def observation_card(row: ObservationRecord, epochs: ContextEpochs) -> dict:
+def observation_card(row: ObservationRecord) -> dict:
     return {
         "observation_id": row.observation_id, "device": row.device,
-        "operation": row.operation, "status": row.status.value,
-        **({"cli_status": row.payload["cli_status"]} if "cli_status" in row.payload else {}),
-        "collected_at": row.collected_at.isoformat() if row.collected_at else None,
-        "epoch_match": "CURRENT" if row.matches_epochs(epochs) else "HISTORICAL_OR_UNKNOWN",
+        "command": row.command, "origin": row.origin.value, "status": row.status.value,
+        "collected_at": row.collected_at.isoformat(),
+        **({"error": row.error} if row.error is not None else {}),
+        "epoch_match": "HISTORICAL_OR_UNKNOWN",
     }
 
 

@@ -4,7 +4,6 @@ import logging
 from time import time
 
 from anthill.case.ledger import ensure_visible_features, staged_features, visible_features
-from anthill.case.records import current_epochs
 from anthill.host import history
 from anthill.host.instances import ROOT_TASK
 from anthill.host.policy import owns_diagnostic_task
@@ -40,8 +39,7 @@ def publish_features(tx, graph, device, added):
                    if entry["device"] == device]
         if entries and owns_diagnostic_task(tx, case_id, actor):
             if visible is None:
-                _, select = source_lookup(tx, tx.get(case_id), current_epochs(tx, case_id),
-                                          allow_text=True)
+                _, select = source_lookup(tx, tx.get(case_id), allow_text=True)
                 visible = select(graph)
             ensure_visible_features(tx, case_id, task_id, {device}, visible)
             # A pre-closed expected feature gets no new PENDING row. Notify its

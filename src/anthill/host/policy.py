@@ -10,14 +10,13 @@ from anthill.case.records import CaseRecord, TaskContract, UserTaskConstraints
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue
-from anthill.evidence.capture import capture_matches_request
 from anthill.evidence.observations import (
     InMemoryObservationStore,
     ObservationRecord,
     OutputStream,
     RawOutputRef,
 )
-from anthill.evidence.raw_outputs import RawOutputError, check_archive_identity
+from anthill.evidence.raw_outputs import RawOutputError
 from anthill.host.history import GENERAL, SCOPING, material_delivered, recipient_message, source_revision
 from anthill.host.instances import ROOT_TASK
 from anthill.network.cli_policy import configuration_scope
@@ -203,19 +202,21 @@ def authorize_raw_stream(
         raise RawOutputError("RAW_OUTPUT_CASE_CONTEXT_MISMATCH")
     if observation is None:
         raise RawOutputError("RAW_OUTPUT_OBSERVATION_NOT_COMMITTED")
-    check_archive_identity(current.case_id, observation)
-    ReadPermissionPolicy.for_task(current.task).check(current.task, observation.request)
-    ref = next((item for item in observation.raw_output_refs if item.stream == stream), None)
+    if observation.case_id != current.case_id or not authorize_observation(current.task, observation):
+        raise RawOutputError("RAW_OUTPUT_UNAVAILABLE")
+    ref = next((item for item in observation.outputs if item.stream == stream), None)
     if ref is None:
         raise RawOutputError("RAW_OUTPUT_STREAM_UNAVAILABLE")
     return observation, ref
 
 
 def authorize_observation(task, observation):
-    if observation.request is None or not observation.matches_request(observation.request):
+    if observation is None:
         return False
     try:
-        ReadPermissionPolicy.for_task(task).check(task, observation.request)
+        request = ReadRequest(request_id=observation.observation_id, case_id=observation.case_id,
+                              device=observation.device, command=observation.command)
+        ReadPermissionPolicy.for_task(task).check(task, request)
     except DomainError:
         return False
     return True
@@ -226,9 +227,9 @@ def authorized_stdout(case, observation) -> bool:
     return (
         observation is not None
         and observation.case_id == case.case_id
-        and observation.usable_stdout
+        and observation.status == "SUCCEEDED"
+        and any(ref.stream == "stdout" for ref in observation.outputs)
         and authorize_observation(case.task, observation)
-        and capture_matches_request(observation)
     )
 
 

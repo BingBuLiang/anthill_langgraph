@@ -12,6 +12,7 @@ from anthill.case.result import (
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue
 from anthill.evidence.capture import is_configuration_source
+from anthill.evidence.observations import ObservationOrigin
 from anthill.evidence.sources import bind_source, validation_sources
 from anthill.host.history import delivery_receipt
 from anthill.reasoning.provenance import bind_decision_basis
@@ -21,7 +22,6 @@ def response_sources(
     tx,
     case_id,
     actor,
-    epochs,
     state,
     bind_version,
     *,
@@ -29,7 +29,7 @@ def response_sources(
     validation=None,
 ):
     lookup, _ = (
-        validation if validation is not None else validation_sources(tx, case_id, epochs)
+        validation if validation is not None else validation_sources(tx, case_id)
     )
 
     def bind_reference(reference, version, receipts, field, *, producer=None):
@@ -92,8 +92,8 @@ def response_sources(
         )
         rows = {}
         for leaf in (leaf for binding in bounds for leaf in binding.sources):
-            observation = tx.observation(case_id, leaf.span.observation_id)
-            if observation.payload.get("cli_status") not in {"COMMAND_ERROR", "EMPTY_OUTPUT"}:
+            observation, _ = lookup(leaf.span.span_id)
+            if observation.status == "SUCCEEDED":
                 rows.setdefault(observation.device.casefold(), []).append((observation, leaf))
 
         def issue(code, key, guidance):
@@ -111,19 +111,14 @@ def response_sources(
         material = rows[key]
         config = [(source, leaf) for source, leaf in material if is_configuration_source(source)]
         if location.fault_kind == "OPERATIONAL":
-            eligible = len(config) < len(material)
+            eligible = any(source.origin is ObservationOrigin.OBSERVED_STATE for source, _ in material)
         else:
-            config = [
-                (source, leaf)
-                for source, leaf in config
-                if epochs.config_epoch and leaf.version.config_epoch == epochs.config_epoch
-            ]
             eligible = bool(config)
         if not eligible:
             issue(
                 "WRONG_SOURCE",
                 "references",
-                "Cite current material of the selected fault type on this device.",
+                "Cite material of the selected fault type on this device.",
             )
 
         return location.model_copy(update={"device": material[0][0].device}), bounds
@@ -134,6 +129,10 @@ def response_sources(
 def result_snapshot(case_id, actor, action, locations, mechanisms, reports, structures, citations, current, adopted):
     complete = action.kind == "CONCLUDE"
     sources, index = freeze_result_sources(citations)
+    if sources:
+        limitation = ("Evidence records observations at their collection times; "
+                      "the current configuration and state are not established by these observations.")
+        action = action.model_copy(update={"limitations": tuple(dict.fromkeys((*action.limitations, limitation)))})
     proposal = action.model_dump(mode="json")
     if complete:
         proposal["locations"] = [row.model_dump(mode="json") for row in locations]

@@ -16,9 +16,10 @@ from pydantic import ValidationError
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.observations import (
     InMemoryObservationStore,
-    ObservationRecord,
+    ObservationOrigin,
     ObservationStatus,
 )
+from anthill.network.acquisition import AcquisitionResult
 from anthill.evidence.raw_outputs import RawOutputError, RawOutputStore
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
 from anthill.network.errors import CliCommandDenied, UnsupportedRead
@@ -27,7 +28,7 @@ from anthill.network.reads import READ_CLI, ReadRequest
 
 @runtime_checkable
 class ReadGateway(Protocol):
-    async def read(self, request: ReadRequest) -> ObservationRecord: ...
+    async def read(self, request: ReadRequest) -> AcquisitionResult: ...
 
 
 class GatekeepingReadGateway:
@@ -50,7 +51,7 @@ class GatekeepingReadGateway:
         if raw_outputs is not None and raw_outputs.case_id != case_id:
             raise PermissionDenied("archive belongs to a different case")
         self._output_store = raw_outputs
-        self._requests: dict[str, tuple[ReadRequest, ObservationRecord | None]] = {}
+        self._requests: dict[str, tuple[ReadRequest, AcquisitionResult | None]] = {}
         self._request_lock = asyncio.Lock()
         self._observations = observations
         self._last_adapter_request_id: str | None = None
@@ -152,7 +153,7 @@ class GatekeepingReadGateway:
         request: ReadRequest,
         *,
         timeout_seconds: float | None = None,
-    ) -> ObservationRecord:
+    ) -> AcquisitionResult:
         deadline = None if timeout_seconds is None else monotonic() + timeout_seconds
         async with self._request_lock:
             try:
@@ -196,12 +197,8 @@ class GatekeepingReadGateway:
                     if saved is None:
                         return self._ledger_failure(request, "RECONCILE_REQUIRED")
                     try:
-                        record = ObservationRecord.model_validate_json(saved)
-                        if record.request != request or not record.matches_request(request):
-                            return self._ledger_failure(request, "RECONCILE_REQUIRED")
-                        if record.status == ObservationStatus.SUCCEEDED and (
-                            record.payload.get("executed_command") != request.command
-                        ):
+                        record = AcquisitionResult.model_validate_json(saved)
+                        if record.request_id != request.request_id:
                             return self._ledger_failure(request, "RECONCILE_REQUIRED")
                         if record.initiator != self._initiator or (
                             record.executor is not None and record.executor != self._executor
@@ -211,11 +208,13 @@ class GatekeepingReadGateway:
                                 "REPLAY_AUTHORITY_MISMATCH",
                                 ObservationStatus.PERMISSION_DENIED,
                             )
-                        for ref in record.raw_output_refs:
+                        for ref in record.outputs:
+                            archive.verify(ref.digest, ref.captured_bytes)
+                        if record.http_body_capture is not None:
+                            ref = record.http_body_capture
                             archive.verify(ref.digest, ref.captured_bytes)
                     except (ValidationError, RawOutputError):
                         return self._ledger_failure(request, "RECONCILE_REQUIRED")
-                    self._observations.append_once(record)
                     self._requests[key] = (request, record.model_copy(deep=True))
                     return record
             self._requests[key] = (request, None)
@@ -232,10 +231,9 @@ class GatekeepingReadGateway:
                     record = record.model_copy(
                         update={
                             "status": ObservationStatus.FAILED,
-                            "error_code": "RECONCILE_REQUIRED",
+                            "error": "RECONCILE_REQUIRED",
                         }
                     )
-            self._observations.append_once(record)
             self._requests[key] = (request, record.model_copy(deep=True))
             return record
 
@@ -244,82 +242,67 @@ class GatekeepingReadGateway:
         request: ReadRequest,
         error_code: str,
         status: ObservationStatus = ObservationStatus.FAILED,
-    ) -> ObservationRecord:
-        record = self._failure(request, status, error_code).model_copy(
-            update={"initiator": self._initiator, "task_ref": request.task_ref},
+    ) -> AcquisitionResult:
+        return self._failure(request, status, error_code).model_copy(
+            update={"initiator": self._initiator},
         )
-        self._observations.append_once(record)
-        return record
 
     async def _execute_read(
         self,
         request: ReadRequest,
         *,
         timeout_seconds: float | None,
-    ) -> ObservationRecord:
+    ) -> AcquisitionResult:
         if timeout_seconds is not None and timeout_seconds <= 0:
             return self._failure(request, ObservationStatus.TIMED_OUT, "CASE_DEADLINE").model_copy(
-                update={"initiator": self._initiator, "task_ref": request.task_ref},
+                update={"initiator": self._initiator},
             )
         self._last_adapter_request_id = request.request_id
-        started = datetime.now(UTC)
         try:
             async with timeout(timeout_seconds):
                 record = await self._read_adapter(request)
         except TimeoutError:
             record = self._failure(request, ObservationStatus.TIMED_OUT, "CASE_DEADLINE")
+            record = record.model_copy(update={"dispatched": None})
         return record.model_copy(
             deep=True,
             update={
-                "collection_started_at": started,
-                "collection_ended_at": datetime.now(UTC),
                 "initiator": self._initiator,
                 "executor": self._executor,
-                "task_ref": request.task_ref,
-                "query_dispatched": (
-                    record.query_dispatched
-                    if record.query_dispatched is not None
-                    else self.was_dispatched(request.request_id)
-                ),
             },
         )
 
-    async def _read_adapter(self, request: ReadRequest) -> ObservationRecord:
+    async def _read_adapter(self, request: ReadRequest) -> AcquisitionResult:
         try:
             record = await self._adapter.read(request.model_copy(deep=True))
         except TimeoutError:
-            return self._failure(request, ObservationStatus.TIMED_OUT, "TIMEOUT")
+            return self._failure(request, ObservationStatus.TIMED_OUT, "TIMEOUT").model_copy(
+                update={"dispatched": None},
+            )
         except PermissionDenied:
             return self._failure(request, ObservationStatus.PERMISSION_DENIED, "PERMISSION_DENIED")
         except UnsupportedRead:
             return self._failure(request, ObservationStatus.UNSUPPORTED, "UNSUPPORTED_OPERATION")
         except Exception:
             logging.exception("Adapter failed for read %s", request.request_id)
-            return self._failure(request, ObservationStatus.FAILED, "ADAPTER_ERROR")
+            return self._failure(request, ObservationStatus.FAILED, "ADAPTER_ERROR").model_copy(
+                update={"dispatched": None},
+            )
 
-        if not isinstance(record, ObservationRecord) or not record.matches_request(request):
-            return self._failure(request, ObservationStatus.FAILED, "RESPONSE_REQUEST_MISMATCH")
-        if record.status == ObservationStatus.SUCCEEDED and (
-            record.payload.get("executed_command") != request.command
-        ):
-            return self._failure(request, ObservationStatus.FAILED, "RESPONSE_REQUEST_MISMATCH")
-        return record.model_copy(deep=True, update={"request": request})
+        if not isinstance(record, AcquisitionResult) or record.request_id != request.request_id:
+            return self._failure(request, ObservationStatus.FAILED, "RESPONSE_REQUEST_MISMATCH").model_copy(
+                update={"dispatched": None},
+            )
+        return record.model_copy(deep=True)
 
     @staticmethod
     def _failure(
         request: ReadRequest, status: ObservationStatus, error_code: str
-    ) -> ObservationRecord:
-        return ObservationRecord(
-            observation_id=f"obs:{uuid4()}",
-            request_id=request.request_id,
-            case_id=request.case_id,
-            device=request.device,
-            operation=READ_CLI,
-            status=status,
-            collected_at=datetime.now(UTC),
-            error_code=error_code,
-            raw_archive_status="UNAVAILABLE",
-            request=request,
+    ) -> AcquisitionResult:
+        return AcquisitionResult(
+            acquisition_id=f"acq:{uuid4()}", request_id=request.request_id,
+            status=status, collected_at=datetime.now(UTC),
+            origin=ObservationOrigin.UNKNOWN, error=error_code, dispatched=False,
         )
 
     def _request_db(self) -> sqlite3.Connection:

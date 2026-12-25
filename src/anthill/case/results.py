@@ -9,7 +9,7 @@ from pydantic import TypeAdapter, ValidationError
 from anthill.agents.general_diagnosis.terminal import ConcludeAction, PartialAction, TerminalAction
 from anthill.case.finish import select_results
 from anthill.case.provenance import response_sources, result_snapshot
-from anthill.case.records import CaseStatus, current_epochs
+from anthill.case.records import CaseStatus
 from anthill.case.result import (
     Citation,
     RCAResult,
@@ -19,7 +19,7 @@ from anthill.case.tools import reject_result
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue, canonical_ref
 from anthill.evidence.raw_outputs import RawOutputError
-from anthill.evidence.sources import bind_source, source_is_current, validation_sources
+from anthill.evidence.sources import bind_source, validation_sources
 from anthill.host.grounding import received_content, require_content
 from anthill.host.history import delivered_messages, formal_reports, material_delivered
 from anthill.host.report_authority import (
@@ -95,7 +95,6 @@ def propose_result(tx, case_id, actor, action, *, topology_basis=None, check_out
 def _result_binder(tx, case, actor, topology_basis, check_output):
     """Use one graph, report set and verified byte cache for this transaction."""
     case_id = case.case_id
-    epochs = current_epochs(tx, case_id)
     task_id = tx.instances(case_id)[actor]["task_id"]
     events = tx.cognition_events(case_id, task_id) if task_id is not None else ()
     state = load_task_graph(tx, case_id, actor, events=events)
@@ -104,17 +103,16 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
     received = material_delivered(tx, case_id, actor)
 
     structure_version = _structure_version(tx, state, topology_basis)
-    validation = validation_sources(tx, case_id, epochs)
+    validation = validation_sources(tx, case_id)
     lookup, _ = validation
     current = current_reports(
         tx, case_id, actor, state, topology_version=structure_version,
-        source_current=lambda pin: source_is_current(tx, case_id, pin, lookup=lookup),
     )
     delivered = dict(delivered_messages(tx, case_id, actor))
     visible_hypotheses = {canonical_ref(pin) for pin in received if pin.startswith("hyp:")}
     bind_version = _version_binder(received)
     bind_basis, bind_location = response_sources(
-        tx, case_id, actor, epochs, state, bind_version, topology_version=structure_version,
+        tx, case_id, actor, state, bind_version, topology_version=structure_version,
         validation=validation,
     )
 
@@ -367,12 +365,14 @@ def _snapshot_check(tx, case, actor, candidate, index, topology_basis):
     state = load_task_graph(tx, case_id, actor)
     task_id = tx.instances(case_id)[actor]["task_id"]
     cognition = tx.cognition_events(case_id, task_id)
-    lookup, _ = validation_sources(tx, case_id, current_epochs(tx, case_id))
+    lookup, _ = validation_sources(tx, case_id)
     for key, frozen in bindings.items():
         if key != frozen.span.span_id:
             invalid("SOURCE_IDENTITY_CHANGED")
         source, span = lookup(key)
-        if (source.operation, source.version, span) != (frozen.operation, frozen.version, frozen.span):
+        current = bind_source(source, span)
+        if ((current.operation, current.observed_at, current.span)
+                != (frozen.operation, frozen.observed_at, frozen.span)):
             invalid("SOURCE_IDENTITY_CHANGED")
     if any(key not in bindings for item in result.basis_bindings for key in item.source_refs):
         invalid("SOURCE_IDENTITY_CHANGED")
@@ -381,7 +381,6 @@ def _snapshot_check(tx, case, actor, candidate, index, topology_basis):
         invalid("SOURCE_IDENTITY_CHANGED")
     original_reports = current_reports(
         tx, case_id, actor, original, topology_version=structure_version,
-        source_current=lambda pin: source_is_current(tx, case_id, pin, lookup=lookup),
     )
     adopted = [(report, target) for target, refs in result.reports.items() for report in refs]
     try:
@@ -428,8 +427,7 @@ def _snapshot_check(tx, case, actor, candidate, index, topology_basis):
         except DomainError:
             return None
 
-    current = current_reports(tx, case_id, actor, state, topology_version=structure_version,
-                              source_current=lambda pin: source_is_current(tx, case_id, pin, lookup=lookup))
+    current = current_reports(tx, case_id, actor, state, topology_version=structure_version)
     for target in result.mechanisms if result.decision == "CONCLUDE" else ():
         if any(active_refutations(state, target, material, cognition)):
             invalid("CONTESTED_MECHANISM")

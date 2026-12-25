@@ -3,7 +3,6 @@
 from re import fullmatch
 
 from anthill.case.ledger import coverage_pending
-from anthill.case.records import current_epochs
 from anthill.case.result import DiagnosisResult, check_selection, merge_source
 from anthill.contracts.references import ReferenceIssue
 from anthill.host.history import SCOPING
@@ -68,7 +67,7 @@ def select_results(tx, case, actor, result_ids, *, bind, revalidate, topology_ba
                              guidance="Select at least one Result saved by save_diagnosis.")
     check_selection(results, case.task)
     return DiagnosisResult(case_id=case_id, case_revision=case.revision + 1, results=tuple(results),
-                           source_bindings=sources, config_epoch=current_epochs(tx, case_id).config_epoch)
+                           source_bindings=sources)
 
 
 def readiness(tx, case_id, actor, instances, journal, allow_text, *, complete_coverage):

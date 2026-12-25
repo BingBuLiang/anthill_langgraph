@@ -10,6 +10,7 @@ from anthill.evidence.observations import OBSERVATION_READ_ACTIONS
 from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES
 from anthill.evidence.sources import delivered_archive_ranges
 from anthill.host.budget import BudgetResource
+from anthill.host.policy import authorize_raw_stream
 
 
 def delivered_before(tx, case_id, actor, window):
@@ -247,7 +248,6 @@ def first_window(tx, case_id, actor, oid, raw, end, store, material):
 def metered_ranges(tx, case_id, actor, observation_id, ref):
     """Account for earlier reserved bytes, including this turn. Never grant delivery."""
     prior = delivered_archive_ranges(tx, case_id, actor, observation_id, ref.stream, ref.digest)
-    selected = set()
     for _, event in tx.actor_events(case_id, actor, kinds=("action",)):
         result = event.get("result")
         if event["outcome"] != "EXECUTED" or not isinstance(result, dict):
@@ -259,15 +259,11 @@ def metered_ranges(tx, case_id, actor, observation_id, ref):
         if result.get("observation_id") != observation_id:
             continue
         if event["name"] == "record_evidence":
-            selected.update(result["evidence_refs"])
+            if result.get("_archive_digest") == ref.digest:
+                prior.extend((a, b, "") for a, b in result.get("_recorded_ranges", ()))
         elif (event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli", "inspect_evidence"}
               and result.get("_archive_digest") == ref.digest and result.get("stream") == ref.stream):
             prior.append((result["start_byte"], result["end_byte"], ""))
-    for pin in selected:
-        span = tx.span(case_id, pin)
-        if (span and span.observation_id == observation_id
-                and span.stream == ref.stream and span.blob_digest == ref.digest):
-            prior.append((span.start_byte, span.end_byte, span.slice_digest))
     return prior
 
 

@@ -56,7 +56,7 @@ from anthill.topology.tools import (
 
 
 def runtime_hooks(
-    *, roles, read_gateway, epochs, allow_model_raw_output=False,
+    *, roles, read_gateway, allow_model_raw_output=False,
     skill_registry=None, store=None, read_seconds=None, command_catalog=None, check_output=None,
     decision_source=None,
 ):
@@ -64,8 +64,8 @@ def runtime_hooks(
     registered = frozenset(roles.ids())
     skills = skill_registry or DEFAULT_SKILL_REGISTRY
 
-    snapshot = partial(topology_snapshot, epochs=epochs, allow_model_raw_output=allow_model_raw_output)
-    material = partial(resolve_material, epochs=epochs, allow_model_raw_output=allow_model_raw_output)
+    snapshot = partial(topology_snapshot, allow_model_raw_output=allow_model_raw_output)
+    material = partial(resolve_material, allow_model_raw_output=allow_model_raw_output)
     resolve = partial(policy.resolve, snapshot=snapshot, material=material)
     read_access = partial(policy.read_access, read_gateway=read_gateway, command_catalog=command_catalog)
     authorize = partial(
@@ -101,26 +101,26 @@ def runtime_hooks(
     )
     project = partial(
         project_context, snapshot=snapshot, project_history=project_history, authorize=authorize,
-        material=material, skills=skills, roles=roles, epochs=epochs,
+        material=material, skills=skills, roles=roles,
         decision_source=decision_source,
     )
 
     archive = dict(
-        store=store, epochs=epochs, allow_model_raw_output=allow_model_raw_output,
+        store=store, allow_model_raw_output=allow_model_raw_output,
     )
     network_read = partial(
         prepare_read, associate=associate_read, read_gateway=read_gateway, read_access=read_access,
-        read_seconds=read_seconds, epochs=epochs,
+        read_seconds=read_seconds,
         deliver_stdout=partial(deliver_stdout, material=material, **archive),
     )
 
     def hypothesis_context(tx, case_id, actor):
-        _, read_capture = validation_sources(tx, case_id, epochs)
+        _, read_capture = validation_sources(tx, case_id)
         return HypothesisCapability(tx, case_id, actor, snapshot,
                                     partial(material, read_capture=read_capture))
 
-    topology = partial(update_topology, epochs=epochs, allow_model_raw_output=allow_model_raw_output)
-    evidence = partial(inspect, material=material, allow_text=allow_model_raw_output, epochs=epochs)
+    topology = partial(update_topology, allow_model_raw_output=allow_model_raw_output)
+    evidence = partial(inspect, material=material, allow_text=allow_model_raw_output)
 
     def diagnosis_context(tx, case_id, actor):
         return DiagnosisCapability(tx, case_id, actor, snapshot, check_output, propose_result)
@@ -183,7 +183,7 @@ def runtime_hooks(
             interaction=interaction,
         ), foldable=True),
         _tool("search_observations", SearchObservations, partial(
-            prepare_archive_search, store=store, allow_text=allow_model_raw_output, epochs=epochs,
+            prepare_archive_search, store=store, allow_text=allow_model_raw_output,
         ), external=True, foldable=True),
         _tool("read_observation", ReadObservation, partial(
             read_observation, **archive,
@@ -200,18 +200,26 @@ def runtime_hooks(
 def validate_runtime_input(store, case_id, context, resolve, authorize, *, project=None):
     """Check the exact transport projection again; do not add newly arrived events to it."""
     actor = context["instance_handle"]
-    with store.transaction(write=False) as tx:
-        owner, limits = tx.execution(case_id)
-        rows = tx.instances(case_id)
-        attempt = current_attempt.get()
-        if attempt and (rows.get(actor, {}).get("turn") != attempt.turn
-                        or attempt.reservation not in tx.budget(case_id)[1].reservations):
-            raise PermissionDenied("MODEL_INPUT_INACTIVE")
-        if (actor not in rows or rows[actor]["status"] != "RUNNING" or rows[owner]["status"] == "DONE"
-                or context["capability"] != rows[actor]["capability"]
-                or time() >= limits["deadline"]
-                or not authorize(tx, case_id, actor, "invoke", rows[actor]["capability"])):
-            raise PermissionDenied("MODEL_INPUT_INACTIVE")
-        if project and orphan_devices(tx, case_id, rows[actor]["task_id"]):
-            raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
-        validate_projection(tx, case_id, actor, owner, context, resolve, authorize, project)
+    error = None
+    # Revalidation can verify archive captures, which reserves and charges scan bytes.
+    # Commit those charges even if a later validation check rejects the input.
+    with store.transaction() as tx:
+        try:
+            owner, limits = tx.execution(case_id)
+            rows = tx.instances(case_id)
+            attempt = current_attempt.get()
+            if attempt and (rows.get(actor, {}).get("turn") != attempt.turn
+                            or attempt.reservation not in tx.budget(case_id)[1].reservations):
+                raise PermissionDenied("MODEL_INPUT_INACTIVE")
+            if (actor not in rows or rows[actor]["status"] != "RUNNING" or rows[owner]["status"] == "DONE"
+                    or context["capability"] != rows[actor]["capability"]
+                    or time() >= limits["deadline"]
+                    or not authorize(tx, case_id, actor, "invoke", rows[actor]["capability"])):
+                raise PermissionDenied("MODEL_INPUT_INACTIVE")
+            if project and orphan_devices(tx, case_id, rows[actor]["task_id"]):
+                raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
+            validate_projection(tx, case_id, actor, owner, context, resolve, authorize, project)
+        except Exception as exc:
+            error = exc
+    if error is not None:
+        raise error
