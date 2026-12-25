@@ -1,4 +1,4 @@
-"""Project committed verifier history to the advisory PoS/Wink rules."""
+"""Project committed diagnostic history to the advisory PoS/Wink rules."""
 
 from dataclasses import asdict, replace
 from hashlib import sha256
@@ -8,6 +8,8 @@ from re import search
 from anthill.context.feedback import action_identity, rejection_signature
 from anthill.context.material_ranges import Ranges
 from anthill.context.pos_wink import (
+    EARLY_STAGNATION,
+    MIN_WINDOW,
     WINDOW,
     Sample,
     World,
@@ -16,9 +18,10 @@ from anthill.context.pos_wink import (
     score,
     short_repeat,
     suppression,
+    task_guidance,
 )
 from anthill.context.working_set_facts import read_event
-from anthill.host.history import delivered_messages, formal_request
+from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivered_messages, formal_request
 
 
 def _id(value):
@@ -79,15 +82,12 @@ def _snapshot(context, hypothesis):
     devices = (
         set(target.get("fault_targets", ())) & set(context["readable_devices"]) if target else set()
     )
-    if not devices:
+    if hypothesis and not devices:
         return None
     edges = {_relation(row) for row in cognition.get("relations", ())}
-    focused_edges = {row for row in edges if row[2] == hypothesis}
-    scope_nodes = {hypothesis} | {edge[0] for edge in focused_edges}
     topology = projection.get("topology") or {}
     paths = {(row["source"], row["relation"], row["target"])
              for row in topology.get("edges", ()) if {"source", "relation", "target"} <= row.keys()}
-    focused_paths = {row for row in paths if {row[0], row[2]} & devices}
     full = {
         "entities": sorted(_id(value) for value in devices | {
             row["id"] for row in topology.get("nodes", ()) if "id" in row
@@ -95,6 +95,21 @@ def _snapshot(context, hypothesis):
         "states": sorted(_id(row["version_ref"]) for row in nodes),
         "relations": sorted(_id(row) for row in edges | paths),
     }
+    if not hypothesis:
+        # Scoping has no diagnostic task graph. GDA can have several active hypotheses.
+        # Only use facts from the authorized projection, never notes or raw CLI text.
+        ledger = projection.get("diagnostic_ledger", {})
+        pending = {_id((key, entry.get("feature")))
+                   for key, group in ledger.items()
+                   for entry in (group, *group.get("features", ()))
+                   if entry["status"] == "PENDING"}
+        pending.update(_id(item["version_ref"])
+                       for item in projection.get("diagnostic_hypotheses", ())
+                       if not any(r["applicable"] for r in item.get("reports", ())))
+        return {"full": full, "pending": sorted(pending)}
+    focused_edges = {row for row in edges if row[2] == hypothesis}
+    scope_nodes = {hypothesis} | {edge[0] for edge in focused_edges}
+    focused_paths = {row for row in paths if {row[0], row[2]} & devices}
     focus = {
         "entities": sorted(_id(value) for value in devices),
         "states": sorted(_id(value) for value in scope_nodes),
@@ -105,6 +120,23 @@ def _snapshot(context, hypothesis):
 
 def _world(snapshot):
     return World(*(frozenset(snapshot[key]) for key in ("entities", "states", "relations")))
+
+
+def _task_sample(before, after, receipts, progressed, idle):
+    """Use the next authorized pre-turn view as the previous turn's committed post-state."""
+    if not before or not after:
+        return None
+    changed = before != after
+    full = _world(after["full"])
+    pending = frozenset(after["pending"])
+    # A resident observation can be the only known focus before the first topology write.
+    sources = frozenset(_id(r.result[1]) for r in receipts
+                        if r and r.result[0] in {"span", "search"})
+    actions = sources or frozenset(_id(r.identity) for r in receipts if r)
+    spans = frozenset(_id(r.result) for r in receipts if r and not r.denied)
+    focus = World(sources, pending, spans) if sources or pending else full
+    return Sample(full, focus, pending, actions,
+                  1 if progressed and changed else 0 if idle and not changed else None)
 
 
 def _post_sample(record, events, hypothesis, rid, idle, new_input):
@@ -134,22 +166,36 @@ def _post_sample(record, events, hypothesis, rid, idle, new_input):
 def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, *,
              available, progress, hard_guard=False):
     """Read only committed turns and return one optional, non-authoritative suggestion."""
-    if len(context["inbound"]) != 1:
+    role = context["capability"]
+    verifier = role == VERIFIER
+    if verifier and len(context["inbound"]) != 1:
         return {"suppressed": "NO_SOLE_REQUEST"}, None
-    [rid] = context["inbound"]
     if (context["events"] or context.get("backlog") or context.get("outbound")
-            or tx.active_request(case_id, actor) != rid):
+            or context.get("handoff")):
         return {"suppressed": "PRIORITY_INPUT"}, None
-    hypothesis = formal_request(tx, case_id, rid)
-    if (not hypothesis
-            or hypothesis not in dict(delivered_messages(tx, case_id, actor)).get(rid, ())
-            or resolve(tx, case_id, actor, hypothesis) != hypothesis):
-        return {"suppressed": "UNVERIFIED_REQUEST_VERSION"}, None
-    execution = context["projection"]["source_revision"].get("execution")
+    rid = hypothesis = None
+    if verifier:
+        [rid] = context["inbound"]
+        if tx.active_request(case_id, actor) != rid:
+            return {"suppressed": "PRIORITY_INPUT"}, None
+        hypothesis = formal_request(tx, case_id, rid)
+        if (not hypothesis
+                or hypothesis not in dict(delivered_messages(tx, case_id, actor)).get(rid, ())
+                or resolve(tx, case_id, actor, hypothesis) != hypothesis):
+            return {"suppressed": "UNVERIFIED_REQUEST_VERSION"}, None
+    elif role == SCOPING and context["owner"] != actor:
+        if len(context["inbound"]) != 1:
+            return {"suppressed": "NO_SOLE_REQUEST"}, None
+        [rid] = context["inbound"]
+        if rid not in dict(delivered_messages(tx, case_id, actor)):
+            return {"suppressed": "PRIORITY_INPUT"}, None
+    elif role not in {SCOPING, GENERAL} or context["owner"] != actor or context["inbound"]:
+        return {"suppressed": "PRIORITY_INPUT"}, None
+    execution = context["projection"].get("source_revision", {}).get("execution")
     if not execution:
         return {"suppressed": "UNPROVEN_EXECUTION"}, None
 
-    scope = _scope(case_id, actor, task, rid, hypothesis, execution)
+    scope = _scope(case_id, actor, task, rid or role, hypothesis, execution)
     current_snapshot = _snapshot(context, hypothesis)
     rounds = {}
     responded = set()
@@ -168,19 +214,22 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
     eligible = []
     for turn, invocation in reversed(rounds.items()):
         if (invocation.get("bindings", {}).get("report") != rid
+                or (not verifier and invocation.get("pos_wink", {}).get("scope") != scope)
                 or (invocation.get("basis") or {}).get("execution") != execution):
             break
         eligible.append((turn, invocation))
 
     commits = {}
-    for event in tx.cognition_events(case_id, task):
+    for event in tx.cognition_events(case_id, task) if verifier else ():
         if event["kind"] == "cognition_committed":
             payload = event["payload"]
             commits.setdefault(payload["invocation"], []).append(payload)
 
     samples, recent, nudged = [], [], []
+    targets = []
     step = 0
-    for turn, invocation in reversed(eligible):
+    for index in reversed(range(len(eligible))):
+        turn, invocation = eligible[index]
         calls, actions = batches.get(turn, ((), ()))
         prior = inputs.get(turn)
         counted = turn in delivered and invocation.get("pos_wink", {}).get("scope") == scope
@@ -194,6 +243,7 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
                 # A delivered reminder counts even if the response cannot score.
                 nudged.append(step)
             recent.clear()  # Missing/partial/irrelevant rounds never manufacture adjacency.
+            targets.clear()
             continue
         step += 1
         if counted:
@@ -203,24 +253,42 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
         new_input = bool(invocation.get("selected"))
         progressed = progress(tx, case_id, actions, prior)
         known_idle = (not material and not progressed and bool(old)
-                      and all(row is not None and (row.repeat or row.denied) for row in old))
+                      and all(row is not None and not row.blocked and (row.repeat or row.denied)
+                              for row in old))
         # A newly read byte is not sufficient. Learn changes only from committed, linked facts.
-        sample = _post_sample(invocation.get("pos_wink", {}).get("snapshot"),
-                              commits.get(turn, ()), hypothesis, rid, known_idle, new_input)
+        before = invocation.get("pos_wink", {}).get("snapshot")
+        if verifier:
+            sample = _post_sample(before, commits.get(turn, ()), hypothesis, rid,
+                                  known_idle, new_input)
+        else:
+            after = (eligible[index - 1][1]["pos_wink"].get("snapshot")
+                     if index else current_snapshot)
+            sample = _task_sample(before, after, old, progressed, known_idle and not new_input)
+            if before != after:
+                recent.clear()
+                targets.clear()
+        # A new selector may cover already visible bytes. During early scoring, wait
+        # for a return to a previous target rather than interrupting that first check.
+        targets.append({_id((r.identity, r.result)) for r in old if r and not r.blocked})
         if sample is not None:
             samples.append(sample)
         u = sample.progress if sample is not None else None
         recent = [*recent[-1:], (old, material, u == 1, progressed, new_input, u)]
 
-    result = score(samples)
+    result = score(samples, minimum=MIN_WINDOW)
     metadata = {
-        "scope": scope, "round": step, "precision": "hypothesis_version",
+        "scope": scope, "round": step,
+        "precision": "hypothesis_version" if verifier else (
+            "topology" if role == SCOPING else "diagnostic_task"
+        ),
         **asdict(result), "candidate": False, "attempted": False, "delivered": None,
     }
     if current_snapshot is not None:
         metadata["snapshot"] = current_snapshot
-    if result.valid < WINDOW:
+    if result.valid < MIN_WINDOW:
         metadata["unscoreable"] = "INSUFFICIENT_PROVEN_WORLD"
+    else:
+        metadata["window_kind"] = "full" if result.valid == WINDOW else "early"
     if len(recent) != 2:
         return {**metadata, "suppressed": "INSUFFICIENT_ADJACENT_ROUNDS"}, None
     first, last = recent
@@ -230,6 +298,11 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
     if not any(last[1:5]) and not first[4] and short_repeat(first[0], last[0]):
         pattern = "short_repeat"
     elif result.pattern and all(row[-1] == 0 and not any(row[1:5]) for row in recent):
+        if result.valid < WINDOW:
+            if result.s is None or result.s < EARLY_STAGNATION:
+                return {**metadata, "suppressed": "RECENT_PROGRESS"}, None
+            if not targets[-1].issubset(set().union(*targets[-WINDOW:-1])):
+                return {**metadata, "suppressed": "NEW_READ_TARGET"}, None
         pattern = result.pattern
     if not pattern:
         return {**metadata, "suppressed": "NO_REPEATED_OR_STALLED_BATCH"}, None
@@ -242,10 +315,15 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
         return {**metadata, "suppressed": "UNCONFIRMED_PRIOR_ATTEMPT"}, None
     if prior := suppression(tuple(nudged), step):
         return {**metadata, "suppressed": prior}, None
-    if hard_guard or context.get("report_opportunity") or context.get("stall_feedback"):
+    if (hard_guard or context.get("report_opportunity") or context.get("stall_feedback")
+            or (not verifier and context.get("investigation_feedback"))):
         return {**metadata, "suppressed": "EXISTING_GUIDANCE"}, None
     current = tx.get(case_id)
-    instruction = tx.message(case_id, rid).get("instruction") or ""
+    instruction = tx.message(case_id, rid).get("instruction") if rid else None
     chinese = bool(search(r"[\u3400-\u9fff]", instruction or current.task.question))
-    text = guidance(pattern, last[0], report="report" in menu, chinese=chinese)
+    if verifier:
+        text = guidance(pattern, last[0], report="report" in menu, chinese=chinese)
+    else:
+        text = task_guidance(scoping=role == SCOPING, delegated=bool(rid), chinese=chinese,
+                             denied=any(r and r.denied for r in last[0]))
     return metadata, {"guidance": text}

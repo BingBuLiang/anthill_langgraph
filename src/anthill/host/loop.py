@@ -664,7 +664,7 @@ def _prepare_turn(
 
         advisory = metadata = wink_current = None
         wink_mode = limits.get("pos_wink", "off")
-        if wink_mode != "off" and row["capability"] == VERIFIER:
+        if wink_mode != "off" and row["capability"] in {SCOPING, GENERAL, VERIFIER}:
             try:
                 metadata, advisory = evaluate_pos_wink(
                     tx, case_id, actor, row["task_id"], context, names, history, inputs, resolve,
@@ -709,18 +709,33 @@ def _prepare_turn(
             if fits:
                 context = candidate
                 metadata["attempted"] = True
-                [request_id] = context["inbound"]
-                pin = tx.message(case_id, request_id)["hypothesis"]
+                request_id = context["inbound"][0] if context["inbound"] else None
+                pin = tx.message(case_id, request_id).get("hypothesis") if request_id else None
 
                 def wink_current():
                     try:
                         with store.transaction(write=False) as latest:
+                            if latest.pending(case_id, actor):
+                                return False
+                            links = latest.relations(case_id)
+                            if row["capability"] != VERIFIER:
+                                active = latest.instances(case_id)[actor]
+                                inbound = [rid for rid, (_, target) in links.items()
+                                           if target == actor]
+                                return (
+                                    latest.execution(case_id)[0] == context["owner"]
+                                    and active["turn"] == turn
+                                    and active["task_id"] == row["task_id"]
+                                    and active["capability"] == row["capability"]
+                                    and inbound == context["inbound"]
+                                    and not any(caller == actor for caller, _ in links.values())
+                                    and all(basis.get(k) == v for k, v in
+                                            source_revision(latest, case_id).items())
+                                )
                             return (
-                                not latest.pending(case_id, actor)
-                                and latest.active_request(case_id, actor) == request_id
+                                latest.active_request(case_id, actor) == request_id
                                 and resolve(latest, case_id, actor, pin) == pin
-                                and not any(caller == actor
-                                            for caller, _ in latest.relations(case_id).values())
+                                and not any(caller == actor for caller, _ in links.values())
                             )
                     except (ContractViolation, PermissionDenied, KeyError):
                         return False

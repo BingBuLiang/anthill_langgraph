@@ -1,6 +1,24 @@
-# PoS + Wink：验证者停滞实验（第一阶段）
+# PoS + Wink 防空转实验
 
-本实验面向已有独立验证请求的验证者，不参与故障判定，不新增模型、工具、权限、服务、数据库表或结案逻辑。`off` 是默认值；`shadow` 仅记录候选；`assist` 才可能在已有模型输入中加一段短建议。Magentic-One 未接入。
+第一阶段只覆盖独立验证者。当前版本在同一个 `assist` 开关下覆盖 Scoping、GDA 和 HVA，使用现有模型输入给出建议。默认值仍为 `off`，保留已有 `shadow` 配置的兼容性。检测不参与故障判定，不新增工具、权限、模型调用、数据库表或结案逻辑。
+
+## 当前版本的检测范围
+
+| 角色 | 历史隔离和可见进展 | 可能收到的建议 |
+| --- | --- | --- |
+| Scoping | 启动任务或单个已送达的委托，使用已确认的拓扑和回显 | 换相邻链路核查，记录有据的拓扑。启动时可交接，受托时向委托方报告 |
+| GDA | 当前诊断任务中的假设版本、认知关系、待调查设备和功能 | 复用已有证据，检查替代解释或独立故障 |
+| HVA | 原有单个请求及其绑定的假设版本 | 检查未决条件、反证或按实际覆盖范围报告 |
+
+按 case、实例、任务和执行版本隔离。新消息、待返回的请求、强制交接及原有保护提示优先。未确认送达的提示不计入冷却。所有建议都可以被 Agent 忽略。
+
+### 在线评分
+
+保留相邻两轮相同只读动作和回执的 `short_repeat` 快速检测。另一路 PoS 只统计已确认的进展或停滞，未知样本不计为停滞。新材料、主动刷新及恢复已移出上下文的回显不能作为空转证据。
+
+本地实验采用递增窗口，与八样本参考公式分开验证。少于 3 个有效样本时不计算 H。3–7 个样本按实际样本数计算，最大滞后不超过窗口的一半。提前干预还要求停滞比例至少为 75%，且最后一批检查的动作与回执均在此前 7 个可比较批次内出现过。首次查看同一份回显的其他片段会记录 `NEW_READ_TARGET`，不会单凭短窗口干预。达到 8 个样本后只使用最近 8 个有效样本。两种窗口的 PoS 干预均要求最近两个相邻有效轮次没有进展或新增材料。评分、命中和送达应分开统计。
+
+在主轨迹的 `invoked.pos_wink` 中查看 `precision`、`valid`、`window_kind`（`early` 或 `full`）、`h`、`pattern`、`trigger`、`candidate`、`attempted`、`suppressed`，再按同一个 `turn` 核对 `response.pos_wink_delivered`。不足窗口时查看 `unscoreable`。历史回放脚本仍用于第一阶段的验证者归档，不用于统计当前三角色在线效果。
 
 ## 方法与来源
 
@@ -14,7 +32,8 @@
 ```bash
 OUT=$(mktemp -d /tmp/anthill-pos-wink.XXXXXX)
 python -B scripts/run_r1_guarded_regression.py "$OUT/pytest-audit.json" -q -p no:cacheprovider \
-  tests/unit/test_pos_wink.py tests/unit/test_pos_wink_replay.py tests/integration/test_verifier_pos_wink.py
+  tests/unit/test_pos_wink.py tests/unit/test_pos_wink_replay.py tests/integration/test_verifier_pos_wink.py \
+  tests/integration/test_owner_pos_wink.py -k 'not shadow'
 python -B scripts/run_r1_guarded_regression.py "$OUT/pytest-all-audit.json" -q -p no:cacheprovider
 python -m ruff check src tests
 PYTHONPATH=src:. python -B scripts/replay_pos_wink.py --run-dir "$HOME/anthill-claude-runs/20261224-230044-Q37-deepseek-flash" \
@@ -30,14 +49,12 @@ PYTHONPATH=src:. python -B scripts/replay_pos_wink.py --run-dir "$HOME/anthill-c
 以下命令会调用真实模型，必须由实验负责人批准后运行。本轮没有运行它们。已核对现有脚本使用 WSL 主工作区、8037 回放服务、同一 DeepSeek 模型、关闭 thinking、80 次上限；通过进程环境传入实验开关。
 
 ```bash
-ANTHILL_POS_WINK=shadow bash ~/anthill-test-deepseek.sh 37 deepseek-flash false
-ANTHILL_POS_WINK=off    bash ~/anthill-test-deepseek.sh 37 deepseek-flash false
-ANTHILL_POS_WINK=assist bash ~/anthill-test-deepseek.sh 37 deepseek-flash false
+ANTHILL_POS_WINK=assist bash ~/anthill-test-deepseek.sh 37 deepseek-flash
 ```
 
-先用一次 shadow 核对记录，再按 off/assist 各三次交错配对，只有确定送达才能分析反应。三次配对只能用于判断是否值得扩大实验；不能据此声称统计显著。注意现有脚本固定指向 WSL 主工作区，运行前确认该工作区确有本阶段代码，而不是只检查个人分支的另一工作树。
+本轮直接使用 assist。按角色分别统计有效窗口、实际送达和送达后重复情况，另行统计最终根因命中和结案。角色覆盖和窗口同时变化，历史对比无法分离两项改动各自的贡献。
 
-## 历史回放结果（不是线上干预）
+## 第一阶段历史回放结果
 
 | 归档时间 | 模型调用 / 动作 / 事件 | 验证者模型调用 / 动作 | 短期候选 |
 | --- | --- | --- | --- |
@@ -53,7 +70,7 @@ ANTHILL_POS_WINK=assist bash ~/anthill-test-deepseek.sh 37 deepseek-flash false
 {"actor":"A4","call":71,"valid_window":0,"gap_precision":"coarse","candidate":true,"trigger_reason":"equivalent_read_only_batch","attempted":false,"delivered":false,"eligible_future_call":72,"outcome":"unknown_no_intervention"}
 ```
 
-## 本地验收口径
+## 第一阶段本地验收记录
 
 个人分支的 28 项新增离线用例通过。脚本化 SDK 在 off/shadow 的完整请求体（包括菜单、剩余额度）及用量、决策上等价，只归一化随机引用；assist 实际收到一条提醒。覆盖新材料读取、已驱逐内容恢复、小容量回退、一次供应商容量重试、优先级抑制，以及部分反证通过原报告协议交回与不当支持被拒。网络护栏记录 0 个外部 HTTP 尝试、0 个真实供应商调用。新增文件 Ruff 通过；仓库原有 Ruff 问题未在本任务修复。
 

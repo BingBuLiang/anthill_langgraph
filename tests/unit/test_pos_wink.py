@@ -9,6 +9,8 @@ import pytest
 
 from anthill.context.material_ranges import Ranges, Source, Span
 from anthill.context.pos_wink import (
+    MIN_WINDOW,
+    WINDOW,
     Receipt,
     Sample,
     World,
@@ -50,6 +52,35 @@ def test_unknown_and_empty_focus_cannot_manufacture_recurrence():
     actual = score(samples)
     assert actual.valid == 0 and actual.r is None and actual.pattern is None
     assert score([replace(samples[0], focus=None)] * 8).pattern is None
+
+
+@pytest.mark.parametrize("length", range(1, 10))
+def test_live_score_uses_actual_known_history_and_caps_at_eight(length):
+    w = world(["stable"])
+    idle = Sample(w, w, frozenset({"gap"}), frozenset(), 0)
+    samples = [idle] * length + [replace(idle, progress=None), replace(idle, focus=None)]
+    live = score(samples, minimum=MIN_WINDOW)
+    assert live.valid == min(length, WINDOW)
+    if length < 3:
+        assert live.h is None and live.pattern is None
+    else:
+        assert (live.s, live.r, live.h, live.pattern) == (1, 1, 0, "Static")
+    if length >= WINDOW:
+        assert live == score(samples)
+
+
+def test_early_window_does_not_infer_cycle_from_one_pair_or_bridge_replaced_gap():
+    a, b = world(["a"]), world(["b"])
+    first = Sample(a, a, frozenset({"a"}), frozenset(), 0)
+    second = replace(first, full=b, focus=b)
+    three = score([first, second, first], minimum=MIN_WINDOW)
+    assert three.lag == 1 and three.r == 0 and three.pattern != "Cycle"
+    four = score([first, second, first, second], minimum=MIN_WINDOW)
+    assert four.lag == 2 and four.r == 1 and four.pattern == "Cycle"
+    revised = replace(first, epistemic=frozenset({"other"}), progress=1)
+    change = score([first, first, revised], minimum=MIN_WINDOW)
+    assert change.h == 1 and change.pattern is None
+    assert change.s == pytest.approx(2 / 3)
 
 
 def test_ordered_receipt_equivalence_and_suppression():

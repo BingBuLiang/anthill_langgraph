@@ -8,6 +8,8 @@ from hashlib import sha256
 from json import dumps
 
 WINDOW = 8
+MIN_WINDOW = 3
+EARLY_STAGNATION = 0.75
 MAX_LAG = 4
 DISTANCE = 0.15
 HEALTH = 0.25
@@ -64,12 +66,15 @@ class Score:
     gap: str | None = None
 
 
-def score(samples) -> Score:
-    """Use the last K scoreable post-turn snapshots with the same current focus."""
+def score(samples, *, minimum=WINDOW) -> Score:
+    """Keep the eight-sample reference score. Live callers may opt into a shorter start."""
+    if not MIN_WINDOW <= minimum <= WINDOW:
+        raise ValueError("Invalid PoS window minimum")
     window = [row for row in samples if row.progress is not None
               and row.focus is not None and row.focus.known][-WINDOW:]
-    if len(window) < WINDOW:
-        return Score(len(window))
+    size = len(window)
+    if size < minimum:
+        return Score(size)
 
     def persistence(attribute):
         sets = [getattr(row, attribute) for row in window]
@@ -77,12 +82,13 @@ def score(samples) -> Score:
         return len(start.intersection(*sets[1:])) / len(start) if start else 0
 
     p_e, p_a = persistence("epistemic"), persistence("action")
-    stagnation = 1 - sum(row.progress for row in window) / WINDOW
+    stagnation = 1 - sum(row.progress for row in window) / size
     focused = [row.focus for row in window]
+    # Do not infer a cycle from a single matching pair in a short history.
     lags = [
         sum(a.distance(b) <= DISTANCE for a, b in zip(focused, focused[lag:], strict=False))
-        / (WINDOW - lag)
-        for lag in range(1, MAX_LAG + 1)
+        / (size - lag)
+        for lag in range(1, min(MAX_LAG, size // 2) + 1)
     ]
     recurrence = max(lags)
     lag = lags.index(recurrence) + 1
@@ -100,7 +106,7 @@ def score(samples) -> Score:
             pattern = "Drift"
         else:
             pattern = "Unclassified"
-    return Score(WINDOW, p_e, p_a, stagnation, recurrence, lag, health, pattern, gap)
+    return Score(size, p_e, p_a, stagnation, recurrence, lag, health, pattern, gap)
 
 
 @dataclass(frozen=True)
@@ -172,6 +178,27 @@ def suppression(previous: tuple[int, ...], current: int) -> str | None:
     if previous and current - previous[-1] < 2:
         return "COOLDOWN"
     return None
+
+
+def task_guidance(*, scoping: bool, delegated: bool, denied: bool, chinese: bool) -> str:
+    """Suggest a change of direction without selecting a cause or forcing a handoff."""
+    if chinese:
+        lead = "重复的命令被拒绝，不能作为设备证据。" if denied else "重复检查没有带来新进展。"
+        if scoping:
+            finish = "向委托方报告已知拓扑和未决项。" if delegated else "范围明确后再交接。"
+            return lead + "复用已有回显，核实尚未确认的相邻设备或链路。只记录有据的拓扑。" + finish
+        return lead + ("复用已有证据，指出当前假设尚未解释的现象。"
+                       "换一项能区分其他解释的检查，或验证仍未排除的独立故障。")
+    lead = ("Repeated denials are not device evidence. " if denied
+            else "Repeated checks have not advanced the investigation. ")
+    if scoping:
+        finish = ("Report the supported topology and open gaps to the requester." if delegated
+                  else "Record only supported topology and hand off when the scope is clear.")
+        return lead + "Reuse observations and check an unresolved neighbor or link. " + finish
+    return lead + (
+        "Reuse the evidence and identify what the current hypothesis leaves unexplained. "
+        "Choose a check that distinguishes alternatives or verify another possible fault."
+    )
 
 
 def guidance(pattern, receipts, *, report: bool, chinese: bool) -> str:
