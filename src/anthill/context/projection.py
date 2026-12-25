@@ -108,6 +108,12 @@ def model_input(context, menu=()):
             visible["stall_feedback"] = {**context["stall_feedback"], "guidance": guidance}
     if menu and (guidance := recovery_guidance(visible, menu)):
         visible["stall_feedback"] = {**context["stall_feedback"], "guidance": guidance}
+    if context.get("pos_wink") and context.get("repetition_feedback"):
+        # Show one recommendation beside the existing receipt summary, not two notices.
+        visible["repetition_feedback"] = {
+            **visible["repetition_feedback"],
+            "investigation_guidance": visible.pop("pos_wink")["guidance"],
+        }
     return public_refs(visible, context["projection"].get("_cognition_ids"))
 
 
