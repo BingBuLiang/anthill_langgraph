@@ -37,9 +37,10 @@ input ``node_id`` references in links. Links are created with the explicit
 ``node_id`` + ``adapter_number`` + ``port_number`` endpoints.
 
 This is a write-path provisioning tool, kept separate from the read-only
-``anthill.gns3`` diagnosis adapter. It only creates a brand-new project and
-never touches existing projects. Default mode is a dry run; pass ``--apply``
-to send POST/PUT requests. Nodes stay stopped by design.
+``anthill.gns3`` diagnosis adapter. It only creates a brand-new project (with
+``--delete``, an existing project with the same name is removed first) and
+never touches other projects. Default mode is a dry run; pass ``--apply``
+to send POST/PUT/DELETE requests. Nodes stay stopped by design.
 """
 
 from __future__ import annotations
@@ -142,7 +143,7 @@ class Gns3ProvisionClient:
             raise ValueError(f"GNS3 GET {path} failed: HTTP {status}")
         return payload
 
-    def write(self, method: str, path: str, body: dict) -> Any:
+    def write(self, method: str, path: str, body: dict | None = None) -> Any:
         self.authenticate()
         status, payload = self._request(method, path, body, token=self._token)
         if not 200 <= status < 300:
@@ -279,16 +280,33 @@ def _normalize_links(lab: dict[str, Any], node_ids: set[str]) -> list[dict[str, 
     return links
 
 
-def check_project_name(client: Gns3ProvisionClient, project: str) -> list[str]:
+def list_projects(client: Gns3ProvisionClient) -> dict[str, str]:
     existing = client.get("/v3/projects")
     if not isinstance(existing, list):
         raise ValueError("Invalid GNS3 project listing.")
-    names = [str(item.get("name")) for item in existing if isinstance(item, dict)]
-    if project in names:
+    projects: dict[str, str] = {}
+    for item in existing:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        project_id = item.get("project_id")
+        if isinstance(name, str) and isinstance(project_id, str):
+            projects[name] = project_id
+    return projects
+
+
+def ensure_project_available(
+    client: Gns3ProvisionClient, project: str, *, delete_existing: bool = False,
+) -> None:
+    projects = list_projects(client)
+    if project not in projects:
+        return
+    if not delete_existing:
         raise ValueError(
-            f"GNS3 project {project!r} already exists; choose another --project name."
+            f"GNS3 project {project!r} already exists; choose another --project name "
+            "or pass --delete to remove it first."
         )
-    return names
+    client.write("DELETE", f"/v3/projects/{projects[project]}")
 
 
 def build_plan(lab: dict[str, Any], project: str) -> dict[str, Any]:
@@ -330,9 +348,10 @@ def build_plan(lab: dict[str, Any], project: str) -> dict[str, Any]:
 
 def create_project(
     client: Gns3ProvisionClient, project: str, lab: dict[str, Any],
+    *, delete_existing: bool = False,
 ) -> dict[str, Any]:
     """Create a project with the lab's nodes and links; return the created records."""
-    check_project_name(client, project)
+    ensure_project_available(client, project, delete_existing=delete_existing)
     nodes = _normalize_nodes(lab)
     links = _normalize_links(lab, {node["node_id"] for node in nodes})
     created = client.write("POST", "/v3/projects", {"name": project})
@@ -384,15 +403,22 @@ def apply_lab(args: argparse.Namespace, lab: dict[str, Any]) -> int:
     config = load_dotenv(args.dotenv)
     client = build_provision_client(config)
     plan = build_plan(lab, args.project)
-    existing_names = check_project_name(client, args.project)
     if not args.apply:
+        projects = list_projects(client)
+        if args.project in projects:
+            if not args.delete:
+                raise ValueError(
+                    f"GNS3 project {args.project!r} already exists; choose another "
+                    "--project name or pass --delete to remove it first."
+                )
+            plan["delete_existing"] = True
         plan["mode"] = "dry-run"
-        plan["existing_projects"] = existing_names
+        plan["existing_projects"] = sorted(projects)
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         print("dry-run only; pass --apply to create the project.", file=sys.stderr)
         return 0
 
-    created = create_project(client, args.project, lab)
+    created = create_project(client, args.project, lab, delete_existing=args.delete)
     project_id = created["project_id"]
     print(f"project_id={project_id}", flush=True)
     final_nodes = client.get(f"/v3/projects/{project_id}/nodes")
@@ -422,6 +448,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dotenv", type=Path, default=root / ".env")
     parser.add_argument("--project", default="ctbench-q37-skeleton")
     parser.add_argument("--apply", action="store_true", help="Create the project, nodes and links")
+    parser.add_argument(
+        "--delete", action="store_true",
+        help="Delete an existing project with the same name before creating it",
+    )
     args = parser.parse_args(argv)
     try:
         lab = json.loads(args.lab.read_text(encoding="utf-8-sig"))
