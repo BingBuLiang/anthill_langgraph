@@ -30,7 +30,20 @@ from anthill.topology.versions import entity_ref, topology_ref, topology_version
 class UpdateClaimTool:
     name = "update_claim"
     input_model = UpdateClaim
-    description = "Create or update grounded findings atomically. Check source meaning yourself."
+    description = (
+        "Create or update at most one Claim per call, or link Evidence directly. Check that the sources "
+        "justify the finding. Omit unused fields instead of passing null.\n"
+        "Create: omit ref and provide a non-empty statement and at least one factual source.\n"
+        '{"claims":[{"statement":"The firewall dropped a DNS reply.","sources":["E1"]}]}\n'
+        "Update: copy the exact current Claim ref and provide at least one non-empty field: statement, "
+        "sources or relations. Use claims[0].relations when the Claim supports or refutes a target.\n"
+        '{"claims":[{"ref":"C1@1","relations":[{"target":"H1@1","relation":"SUPPORTS",'
+        '"reason":"The dropped reply explains the DNS timeout."}]}]}\n'
+        "Direct Evidence: use top-level relations when the evidence itself supports or refutes a target. "
+        "You can omit claims in this case.\n"
+        '{"relations":[{"source":"E1","target":"H1@1","relation":"SUPPORTS",'
+        '"reason":"The firewall log shows a denied DNS reply to the affected client."}]}'
+    )
     foldable = True
     resident_fields = ()
 
@@ -61,7 +74,16 @@ class UpdateClaimTool:
 class UpdateHypothesisTool:
     name = "update_hypothesis"
     input_model = UpdateHypothesis
-    description = "Create or revise exactly one fault hypothesis per call. Use separate calls for different hypotheses."
+    description = (
+        "Create or revise exactly one fault hypothesis per call. A hypothesis is a working explanation, "
+        "not a final diagnosis. Omit unused fields; never pass null.\n"
+        "Create: provide a non-empty mechanism and omit ref. All other fields are optional.\n"
+        '{"hypotheses":[{"mechanism":"A firewall rule may block DNS replies, causing lookups to time out."}]}\n'
+        "Update: copy the exact current ref from the tool result and supply at least one edit: "
+        "mechanism, rationale, fault_targets, or sources. A ref alone is not enough. "
+        "If supplied, mechanism and rationale must be non-empty.\n"
+        '{"hypotheses":[{"ref":"H1@1","rationale":"DNS requests reach the server, but replies never reach the client."}]}'
+    )
     foldable = True
     resident_fields = ()
 

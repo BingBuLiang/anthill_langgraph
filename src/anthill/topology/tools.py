@@ -273,7 +273,16 @@ class RecordTopologyTool(_TopologyWriteTool):
 class CorrectTopologyTool(_TopologyWriteTool):
     name = "correct_topology"
     input_model = CorrectTopology
-    description = "按项纠正或撤回已登记的拓扑信息。"
+    description = (
+        "纠正已登记的拓扑信息，不修改设备配置。每项从已有拓扑中复制 node_id 或 relation_id，二选一，省略另一项。\n"
+        "replace_property：有依据确认新值时，替换单个属性，提供 property、value、sources 和 basis。\n"
+        '{"corrections":[{"action":"replace_property","node_id":"N1","property":"mtu","value":1500,"sources":["E1"],"basis":"observed"}]}\n'
+        "retract_property：只撤回不可靠的属性，保留节点或关系。\n"
+        '{"corrections":[{"action":"retract_property","node_id":"N1","property":"mtu","reason":"原记录引用了其他接口的 MTU。"}]}\n'
+        "retract：仅当整个节点或关系有误时撤回。\n"
+        '{"corrections":[{"action":"retract","relation_id":"L1","reason":"邻居信息表明链路对端登记错误。"}]}\n'
+        "返回 PARTIAL 时，成功项已保留，只重试失败项。"
+    )
 
 
 TOPOLOGY_WRITE_EVENTS = frozenset({"record_topology", "correct_topology", "assert_structure"})

@@ -110,23 +110,23 @@ class CorrectionTarget(StrictModel):
 
 
 class ReplaceProperty(CorrectionTarget):
-    action: Literal["replace_property"]
-    property: str
-    value: Annotated[Any, AfterValidator(_json)]
+    action: Literal["replace_property"] = Field(description="Replace one property, keeping the node or relation.")
+    property: str = Field(description="Exact name of the property to correct.")
+    value: Annotated[Any, AfterValidator(_json)] = Field(description="Corrected JSON value for this property only.")
     sources: list[Text] = Field(min_length=1, description=_SOURCES)
-    basis: Basis
-    note: str | None = None
+    basis: Basis = Field(description="Use observed for direct evidence, inferred for a deduction, unresolved for uncertainty.")
+    note: str | None = Field(None, description="Optional explanation of the inference or remaining uncertainty.")
 
 
 class RetractProperty(CorrectionTarget):
-    action: Literal["retract_property"]
-    property: str
-    reason: Text
+    action: Literal["retract_property"] = Field(description="Withdraw one property without withdrawing its node or relation.")
+    property: str = Field(description="Exact name of the property to withdraw.")
+    reason: Text = Field(description="Explain why this property is no longer reliable.")
 
 
 class Retract(CorrectionTarget):
-    action: Literal["retract"]
-    reason: Text
+    action: Literal["retract"] = Field(description="Withdraw the entire node or relation, not just one property.")
+    reason: Text = Field(description="Explain why the whole node or relation is invalid.")
 
 
 Correction = Annotated[ReplaceProperty | RetractProperty | Retract, Field(discriminator="action")]

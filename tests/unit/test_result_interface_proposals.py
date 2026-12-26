@@ -25,6 +25,20 @@ _ABSTAIN = {"kind": "ABSTAIN", "reason": "Not enough evidence."}
 _TERMINAL = TypeAdapter(TerminalAction)
 
 
+def test_save_diagnosis_public_examples():
+    from types import SimpleNamespace
+
+    from anthill.host.executor import runtime_hooks
+
+    hooks = runtime_hooks(roles=SimpleNamespace(ids=lambda: ()), read_gateway=None)
+    tool = hooks["tools"]["save_diagnosis"][0]["function"]
+    examples = [json.loads(line) for line in tool["description"].splitlines() if line.startswith("{")]
+    assert sorted(row["kind"] for row in examples) == ["ABSTAIN", "CONCLUDE", "PARTIAL"]
+    for row in examples:
+        SaveDiagnosis.model_validate(row)
+    assert all(field["description"] for field in tool["parameters"]["properties"].values())
+
+
 def test_wire_uses_one_public_object_and_no_internal_fields():
     schema = compact_schema(SaveDiagnosis.model_json_schema())
     assert schema["type"] == "object" and "anyOf" not in schema and "oneOf" not in schema

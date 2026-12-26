@@ -74,7 +74,9 @@ class SaveDiagnosis(StrictModel):
         }
     }
 
-    kind: Literal["CONCLUDE", "PARTIAL", "ABSTAIN"]
+    kind: Literal["CONCLUDE", "PARTIAL", "ABSTAIN"] = Field(
+        description="CONCLUDE for a verified cause, PARTIAL for supported findings with gaps, ABSTAIN if neither is justified.",
+    )
     hypothesis: _OptionalHypothesis = Field(
         None, description="For CONCLUDE, copy the exact current delivered ref (H1@1) "
         "returned by update_hypothesis. Do not construct it from prose.",
@@ -96,9 +98,10 @@ class SaveDiagnosis(StrictModel):
         "Claim versions for PARTIAL.",
     )
     unresolved: tuple[Text, ...] = Field(
-        default=(), max_length=16, description="Remaining gaps for PARTIAL or ABSTAIN."
+        default=(), max_length=16,
+        description="Open questions: required for PARTIAL (1–16), optional for ABSTAIN (up to 8).",
     )
-    reason: _OptionalText = Field(None, description="ABSTAIN only.")
+    reason: _OptionalText = Field(None, description="Required for ABSTAIN only. Explain why the evidence is insufficient.")
 
     @field_validator("*", mode="before")
     @classmethod

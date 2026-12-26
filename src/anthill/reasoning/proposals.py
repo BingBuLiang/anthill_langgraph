@@ -68,19 +68,30 @@ class ClaimProposal(StrictModel):
         return self
 
 
+_EditText = Annotated[Text | None, WithJsonSchema(TypeAdapter(Text).json_schema())]
+
+
 class ClaimRelation(StrictModel):
     target: Ref = Field(description="Exact delivered Claim or assigned Hypothesis version.")
-    relation: Literal["SUPPORTS", "REFUTES"]
-    reason: Text
+    relation: Literal["SUPPORTS", "REFUTES"] = Field(description="Whether this Claim supports or contradicts the target.")
+    reason: Text = Field(description="Explain how this finding supports or contradicts the target.")
 
 
 class ClaimUpdate(StrictModel):
     ref: Annotated[Ref | None, WithJsonSchema({"type": "string", "pattern": r"^C[1-9][0-9]*@[1-9][0-9]*$"})] = Field(
-        default=None, pattern=r"^claim:[^@]+@[1-9][0-9]*$"
+        default=None, pattern=r"^claim:[^@]+@[1-9][0-9]*$",
+        description="Omit to create. To revise, copy the exact current Claim version returned by update_claim (e.g. C1@1).",
     )
-    statement: Text | None = None
-    sources: tuple[Ref, ...] = Field(default=(), max_length=12)
-    relations: tuple[ClaimRelation, ...] = Field(default=(), max_length=16)
+    statement: _EditText = Field(
+        default=None, description="Required to create. State one finding justified by the sources. Omit if unchanged.",
+    )
+    sources: tuple[Ref, ...] = Field(
+        default=(), max_length=12,
+        description="Cite the factual sources for this finding (e.g. E1). At least one is required to create a Claim.",
+    )
+    relations: tuple[ClaimRelation, ...] = Field(
+        default=(), max_length=16, description="Claims or assigned hypotheses this finding supports or refutes.",
+    )
 
     @field_validator("ref", "statement", mode="before")
     @classmethod
@@ -101,15 +112,19 @@ class ClaimUpdate(StrictModel):
 class DirectEvidenceRelation(StrictModel):
     source: Ref = Field(pattern=r"^E[1-9][0-9]*$", description="Evidence ID with fully delivered text.")
     target: Ref = Field(description="Exact delivered Claim or assigned Hypothesis version.")
-    relation: Literal["SUPPORTS", "REFUTES"]
-    reason: Text
+    relation: Literal["SUPPORTS", "REFUTES"] = Field(description="Whether the Evidence supports or contradicts the target.")
+    reason: Text = Field(description="Explain how the observed facts support or contradict the target.")
 
 
 class UpdateClaim(StrictModel):
     """Record grounded findings or direct Evidence relationships atomically."""
 
-    claims: tuple[ClaimUpdate, ...] = Field(default=(), max_length=8)
-    relations: tuple[DirectEvidenceRelation, ...] = Field(default=(), max_length=16)
+    claims: tuple[ClaimUpdate, ...] = Field(
+        default=(), max_length=1, description="One finding to create or revise. Omit for direct Evidence relations only.",
+    )
+    relations: tuple[DirectEvidenceRelation, ...] = Field(
+        default=(), max_length=16, description="Links from Evidence itself, not from the Claim. Limit: 16 links across both levels.",
+    )
 
     @model_validator(mode="after")
     def check_batch(self) -> Self:
@@ -187,7 +202,6 @@ class HypothesisProposal(StrictModel):
     )
 
 
-_EditText = Annotated[Text | None, WithJsonSchema(TypeAdapter(Text).json_schema())]
 _EditTargets = Annotated[
     FaultTargets | None, WithJsonSchema(TypeAdapter(FaultTargets).json_schema())
 ]

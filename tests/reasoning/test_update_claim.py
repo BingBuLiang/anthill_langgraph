@@ -15,6 +15,36 @@ from anthill.tools.registry import is_feedback_entry, register_feedback_tool
 PRODUCER = Producer(role="diagnosis.verifier", instance_handle="one")
 
 
+def test_single_claim_or_direct_evidence_contract():
+    _, entry = register_feedback_tool(UpdateClaimTool(), Mock())
+    schema = entry[0]["function"]["parameters"]
+    assert schema["properties"]["claims"]["maxItems"] == 1
+    claim = {"statement": "DNS replies are blocked.", "sources": ["E1", "E2"]}
+    UpdateClaim(claims=[claim])
+    with pytest.raises(ValidationError):
+        UpdateClaim(claims=[claim, {"statement": "No route.", "sources": ["E3"]}])
+    with pytest.raises(ValidationError):
+        UpdateClaim()
+    UpdateClaim(relations=[{"source": "E1", "target": "H1@1", "relation": "SUPPORTS",
+                            "reason": "The log shows a denied DNS reply."}])
+
+
+def test_claim_schema_describes_fields_and_omits_nullable_statement():
+    _, entry = register_feedback_tool(UpdateClaimTool(), Mock())
+    schema = entry[0]["function"]["parameters"]
+    claim = schema["$defs"]["ClaimUpdate"]
+    statement = claim["properties"]["statement"]
+    assert "anyOf" not in statement and statement["type"] == "string"
+    assert (statement["minLength"], statement["maxLength"]) == (1, 1600)
+    assert "statement" not in claim.get("required", [])
+    for model in (schema, *schema["$defs"].values()):
+        assert all(field["description"] for field in model["properties"].values())
+    edit = {"ref": "claim:abc@1", "sources": ["E1"]}
+    UpdateClaim(claims=[edit])
+    with pytest.raises(ValidationError):
+        UpdateClaim(claims=[{**edit, "statement": None}])
+
+
 def test_native_registration_and_verifier_only():
     tx = Mock()
     tx.instances.return_value = {"actor": {"turn": "turn"}}

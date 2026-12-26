@@ -28,12 +28,20 @@ ObservationId = Annotated[str, StringConstraints(pattern=r"^O[1-9][0-9]*$")]
 
 
 class SearchObservationsInput(ToolInput):
-    observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=4)
-    query: str = Field(min_length=1, max_length=256)
-    purpose: ProposalText = Field(max_length=1600)
-    regex: bool = Field(default=False, strict=True)
-    ignore_case: bool = Field(default=False, strict=True)
-    page: int = Field(default=1, ge=1, strict=True)
+    observation_ids: tuple[ObservationId, ...] = Field(
+        min_length=1, max_length=4, description="Supply 1–4 distinct authorized observation IDs (e.g. O1), in search order.",
+    )
+    query: str = Field(
+        min_length=1, max_length=256, description="Text to find, or an RE2 pattern if regex is true. Limit: 256 UTF-8 bytes.",
+    )
+    purpose: ProposalText = Field(max_length=1600, description="What diagnostic question should these matches help answer?")
+    regex: bool = Field(default=False, strict=True, description="Set true for RE2 syntax. Default: literal substring search.")
+    ignore_case: bool = Field(default=False, strict=True, description="Set true to ignore case. Default: case-sensitive.")
+    page: int = Field(
+        default=1, ge=1, strict=True,
+        description=f"Start at page 1. Up to {SEARCH_PAGE_SIZE} matching lines per page across all observations. "
+                    "For more, keep the search unchanged and set page to next_page. Stop when next_page is null.",
+    )
 
     @field_validator("observation_ids")
     @classmethod
@@ -269,7 +277,14 @@ def _failure(path, message):
 
 class SearchObservationsTool:
     name = "search_observations"
-    description = "Search authorized observation stdout for matching lines without re-running commands."
+    description = (
+        "Search captured command output (stdout) without rerunning commands. Use actual observation IDs.\n"
+        'Literal example:\n{"observation_ids":["O1"],"query":"192.0.2.0/24","purpose":"Find the client route."}\n'
+        'Regex example:\n{"observation_ids":["O1","O2"],"query":"down|inactive","regex":true,'
+        '"ignore_case":true,"purpose":"Identify inactive interfaces."}\n'
+        "Each match gives a line number and may include text. Use its read parameters with read_observation "
+        "for context. If truncated is true, at least one capture is incomplete. No match does not prove absence."
+    )
     input_model = SearchObservationsInput
     resident_fields = ()
     foldable = False

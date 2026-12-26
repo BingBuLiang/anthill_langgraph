@@ -36,7 +36,20 @@ class DiagnosisCapability:
 class SaveDiagnosisTool:
     name = "save_diagnosis"
     input_model = SaveDiagnosis
-    description = "Save one diagnosis without ending the investigation."
+    description = (
+        "Save one diagnosis without ending the investigation. Use only fields for the chosen kind. "
+        "Replace example IDs with actual references.\n"
+        "CONCLUDE: requires full independent support, hypothesis, summary and at least one location. "
+        "Cite sources inside each location. Omit reports only when support is unique.\n"
+        '{"kind":"CONCLUDE","hypothesis":"H1@1","summary":"A missing return route on R1 prevents DNS replies from reaching the client.",'
+        '"locations":[{"device":"R1","object":"Return route to 192.0.2.0/24","fault_kind":"MISSING","sources":["E1"]}]}\n'
+        "PARTIAL: provide summary, at least one unresolved question and at least one supporting "
+        "reference in top-level sources or reports.\n"
+        '{"kind":"PARTIAL","summary":"DNS queries reach the server.","sources":["E2"],'
+        '"unresolved":["Where are the replies lost?"]}\n'
+        "ABSTAIN: provide reason when no finding can be supported. Optionally list unresolved questions.\n"
+        '{"kind":"ABSTAIN","reason":"No available observation identifies the affected traffic."}'
+    )
     foldable = True
     resident_fields = ()
 
