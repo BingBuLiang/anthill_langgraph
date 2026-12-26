@@ -23,7 +23,9 @@ JSON 结构来源: gns3_tools.generate_topo_data() 导出的
 """
 
 import argparse
+import base64
 import json
+import os
 import sys
 import time
 import uuid
@@ -34,6 +36,8 @@ from collections import Counter
 DEFAULT_HOST = "10.139.194.175"
 DEFAULT_API_PORT = 3080
 DEFAULT_APP_PORT = 8000
+DEFAULT_USERNAME = os.environ.get("GNS3_USERNAME", "admin")
+DEFAULT_PASSWORD = os.environ.get("GNS3_PASSWORD", "admin")
 
 
 class RestoreError(RuntimeError):
@@ -351,17 +355,45 @@ class GNS3Client:
         self.username = username
         self.password = password
         self.token = None
+        self.login_error = ""
+        self.login_rejected = False
         # ProxyHandler({}) 显式禁用所有代理（含环境变量里的 HTTP_PROXY）
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+    # -- 认证辅助 -----------------------------------------------------------
+    def _basic_auth_header(self):
+        if not self.username:
+            return None
+        raw = f"{self.username}:{self.password}".encode("utf-8")
+        return "Basic " + base64.b64encode(raw).decode("ascii")
+
+    def _auth_variants(self):
+        """依次尝试的认证方式：Bearer token → Basic → 匿名。
+
+        部分 GNS3 后端的 /emulation、/application 接口只接受 Basic 认证
+        （用户名/密码），不接受 v3 登录得到的 Bearer token，必须回退尝试。
+        """
+        variants = []
+        if self.token:
+            variants.append(("Bearer", f"Bearer {self.token}"))
+        basic = self._basic_auth_header()
+        if basic:
+            variants.append(("Basic", basic))
+        if not self.login_rejected:
+            variants.append(("匿名", None))
+        return variants
+
     # -- 基础发送 -----------------------------------------------------------
-    def _send(self, method: str, url: str, body=None, token=None, timeout=60) -> Resp:
+    def _send(self, method: str, url: str, body=None, token=None, timeout=60,
+              authorization=None) -> Resp:
         headers = {"accept": "application/json"}
         data = None
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json; charset=utf-8"
-        if token:
+        if authorization:
+            headers["Authorization"] = authorization
+        elif token:
             headers["Authorization"] = f"Bearer {token}"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
@@ -372,60 +404,97 @@ class GNS3Client:
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise TransportError(f"{method} {url} 请求失败: {exc}")
 
-    # -- v3 接口（必须带 Bearer token） -------------------------------------
+    # -- v3 接口（优先 Bearer token，失败回退 Basic） ------------------------
     def login(self) -> bool:
         url = f"{self.api_base}/v3/access/users/authenticate"
+        self.login_error = ""
+        self.login_rejected = False
         try:
             resp = self._send("POST", url, body={
                 "username": self.username,
                 "password": self.password,
             }, timeout=10)
         except TransportError as exc:
-            warn(f"GNS3 登录请求失败: {exc}")
+            self.login_error = f"登录请求失败: {exc}"
+            warn(f"GNS3 {self.login_error}")
             return False
         if 200 <= resp.status < 300:
             data = resp.json_or_empty()
             token = data.get("access_token") if isinstance(data, dict) else None
             if token:
                 self.token = token
+                info(f"GNS3 登录成功: 用户 {self.username}")
                 return True
-        warn(f"GNS3 登录失败: HTTP {resp.status} {resp.text[:200]}")
+            self.login_error = f"登录响应中没有 access_token: {resp.text[:200]}"
+            warn(f"GNS3 登录失败: {self.login_error}")
+            return False
+        if resp.status in (401, 403):
+            self.login_rejected = True
+            self.login_error = f"用户名或密码错误 (HTTP {resp.status})"
+            warn(f"GNS3 登录失败: {self.login_error}")
+            return False
+        self.login_error = f"登录接口不可用 (HTTP {resp.status})"
+        warn(f"GNS3 {self.login_error}，将尝试 Basic 认证: {resp.text[:200]}")
         return False
 
     def request_v3(self, method: str, path: str, body=None, timeout=60) -> Resp:
         url = f"{self.api_base}{path}"
         resp = self._send(method, url, body=body, token=self.token, timeout=timeout)
         if resp.status == 401 and self.username:
-            # token 过期或缺失，尝试重新登录一次
-            if self.login():
+            # token 过期或缺失时重新登录一次；仍失败则回退 Basic 认证
+            if not self.login_rejected and self.login():
                 resp = self._send(method, url, body=body, token=self.token, timeout=timeout)
+            if resp.status == 401:
+                basic = self._basic_auth_header()
+                if basic:
+                    resp = self._send(method, url, body=body, authorization=basic,
+                                      timeout=timeout)
         if resp.status == 401:
-            raise RestoreError(f"v3 接口认证失败(401): {method} {url}，请检查 --username/--password")
+            raise RestoreError(
+                f"v3 接口认证失败(401): {method} {url}。"
+                "请检查 --username/--password（或环境变量 GNS3_USERNAME/GNS3_PASSWORD）是否正确"
+            )
+        if resp.status == 403:
+            raise RestoreError(
+                f"v3 接口无权限(403): {method} {url}（当前用户: {self.username}）"
+            )
         return resp
 
     # -- /emulation、/application 接口（兼容 3080/8000 两种部署） -----------
     def request_auto(self, method: str, path: str, body=None, timeout=60) -> Resp:
+        """按 3080→8000 端口、Bearer→Basic→匿名 依次尝试。"""
         bases = [self.api_base]
         if self.app_base not in bases:
             bases.append(self.app_base)
 
         last_error = ""
+        last_resp = None
         for base_index, base in enumerate(bases):
             url = f"{base}{path}"
-            token_attempts = [self.token, None] if self.token else [None]
-            for token in token_attempts:
+            for auth_label, authorization in self._auth_variants():
                 try:
-                    resp = self._send(method, url, body=body, token=token, timeout=timeout)
+                    resp = self._send(method, url, body=body, authorization=authorization,
+                                      timeout=timeout)
                 except TransportError as exc:
                     last_error = str(exc)
-                    break  # 换下一个 base
-                if resp.status == 401 and token:
-                    continue  # 该接口不认 token，去掉认证头再试
+                    break  # 网络不通，换下一个 base
+                last_resp = resp
+                if resp.status in (401, 403):
+                    last_error = f"{method} {url} 认证失败 HTTP {resp.status}（已尝试 {auth_label}）"
+                    continue  # 换下一种认证方式
                 if resp.status in (404, 405) and base_index < len(bases) - 1:
                     last_error = f"{method} {url} 返回 HTTP {resp.status}"
                     break  # 当前端口无此接口，换下一个 base
                 return resp
-        raise RestoreError(f"无法访问接口 {method} {path}: {last_error or '未知错误'}")
+
+        detail = last_resp.text[:300] if last_resp is not None else ""
+        hint = ""
+        if self.login_rejected:
+            hint = ("；登录用户名或密码被拒绝，请检查 --username/--password"
+                    "（或环境变量 GNS3_USERNAME/GNS3_PASSWORD）")
+        raise RestoreError(
+            f"无法访问接口 {method} {path}: {last_error or '未知错误'} {detail}{hint}".strip()
+        )
 
     # -- 业务封装 -----------------------------------------------------------
     def list_projects(self):
@@ -650,8 +719,10 @@ def main() -> int:
                         help="v3 API 端口（/v3/*）")
     parser.add_argument("--app-port", type=int, default=DEFAULT_APP_PORT,
                         help="备用应用端口（/application/*、/emulation/* 在 api-port 返回 404 时尝试）")
-    parser.add_argument("--username", default="admin", help="GNS3 登录用户名")
-    parser.add_argument("--password", default="admin", help="GNS3 登录密码")
+    parser.add_argument("--username", default=DEFAULT_USERNAME,
+                        help="GNS3 登录用户名（默认取环境变量 GNS3_USERNAME，未设置时为 admin）")
+    parser.add_argument("--password", default=DEFAULT_PASSWORD,
+                        help="GNS3 登录密码（默认取环境变量 GNS3_PASSWORD，未设置时为 admin）")
     parser.add_argument("--project-name", default=None,
                         help="新项目名称，默认 restored_<JSON文件名>")
     parser.add_argument("--reuse-existing", action="store_true",
@@ -708,10 +779,18 @@ def main() -> int:
         return 0
 
     client = GNS3Client(args.host, args.api_port, args.app_port, args.username, args.password)
-    info(f"目标服务器: {client.api_base}（备用 {client.app_base}）")
+    info(f"目标服务器: {client.api_base}（备用 {client.app_base}），用户: {client.username}")
 
     if not client.login():
-        warn("v3 登录失败，将跳过重名检查与部署后校验；若接口无需认证可忽略")
+        if client.login_rejected:
+            err(f"GNS3 登录失败: {client.login_error}。")
+            err("请通过 --username/--password 或环境变量 GNS3_USERNAME/GNS3_PASSWORD 提供正确的账号密码。")
+            return 1
+        if client.login_error.startswith("登录请求失败"):
+            err(f"无法连接 GNS3 服务器: {client.login_error}")
+            err("请检查 --host / --api-port 以及网络连通性。")
+            return 1
+        warn(f"GNS3 登录未成功（{client.login_error}），将使用 Basic 认证或匿名方式继续尝试")
 
     # 1) 项目检查 / 创建
     existing_id = ""

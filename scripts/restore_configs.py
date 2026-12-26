@@ -7,7 +7,9 @@
 零第三方依赖，直接使用标准库 urllib（不读取系统代理）。
 
 工作流程:
-    1. 收集配置（目录、扁平/带子目录的 zip、单个 .cfg），按文件名(去 .cfg)作为设备名
+    1. 收集配置（目录、扁平/带子目录的 zip、单个 .cfg；目录/文件没有 .cfg 时
+       由 echo_to_configs 按回显数据 display current-configuration 解析），
+       按文件名(去 .cfg)或回显设备名作为设备名
     2. 通过 v3 API 获取目标项目的节点列表，与配置按“节点名 == cfg 文件名”匹配
     3. 检查目标节点运行状态；未启动时可加 --start 自动启动并等待全部 started
     4. 把匹配上的配置重新打包成“根目录扁平 ZIP”（去除子目录前缀）
@@ -26,6 +28,9 @@
 
     # 先干跑看看匹配情况（只读，不上传）
     python restore_configs.py --configs net_22nodes/config_files --project-name <名称> --dry-run
+
+    # 直接使用设备回显目录（自动解析为 cfg）
+    python restore_configs.py --configs net_22nodes/replay --project-name <名称> --start
 """
 
 import argparse
@@ -52,7 +57,10 @@ from restore_topology import (
     DEFAULT_HOST,
     DEFAULT_API_PORT,
     DEFAULT_APP_PORT,
+    DEFAULT_USERNAME,
+    DEFAULT_PASSWORD,
 )
+from echo_to_configs import EchoError, collect_echo_configs, format_issue
 
 NO_PROXY = {"http": None, "https": None}
 
@@ -67,8 +75,39 @@ def _add_cfg(entries: dict, stem: str, data: bytes, source: str) -> None:
     entries[stem] = data
 
 
-def collect_configs(config_path: str) -> dict:
-    """返回 {设备名: cfg 原始字节}。支持目录（递归）、zip、单个 cfg 文件。"""
+def _collect_echo_configs(config_path: str, allow_truncated_echo: bool = False) -> dict:
+    """目录/文件中没有 .cfg 时，尝试按回显数据（display current-configuration）解析。"""
+    try:
+        entries, issues = collect_echo_configs(config_path, allow_incomplete=allow_truncated_echo)
+    except EchoError as exc:
+        raise RestoreError(
+            f"未在 {config_path} 中找到任何 .cfg 或可用回显数据: {exc}"
+        )
+    for issue in issues:
+        if issue.get("skipped"):
+            warn("已跳过回显 " + format_issue(issue))
+        else:
+            warn("回显提示 " + format_issue(issue))
+    if not entries:
+        raise RestoreError(
+            f"未在 {config_path} 中找到任何可用的配置（.cfg 或回显数据）；"
+            f"请检查回显内容或设备名是否可识别"
+        )
+    skipped = sum(1 for i in issues if i.get("skipped"))
+    extra = f"，跳过 {skipped} 个" if skipped else ""
+    info(f"已从回显数据解析 {len(entries)} 个设备配置{extra}: {config_path}")
+    return entries
+
+
+def collect_configs(config_path: str, allow_truncated_echo: bool = False) -> dict:
+    """返回 {设备名: cfg 原始字节}。
+
+    支持目录（递归）、zip、单个 cfg 文件，以及回显数据来源：
+      - replay 结构目录（<设备名>/display_current-configuration.txt）
+      - 扁平回显目录（<设备名>.txt）或单个回显文本文件
+      - JSON 回显（device_name + commands["display current-configuration"]）
+    目录/文件中存在 .cfg 时优先使用 .cfg；没有 .cfg 时才解析回显数据。
+    """
     if not os.path.exists(config_path):
         raise RestoreError(f"配置路径不存在: {config_path}")
 
@@ -88,6 +127,8 @@ def collect_configs(config_path: str) -> dict:
                 except OSError as exc:
                     raise RestoreError(f"读取配置失败: {full}: {exc}")
                 _add_cfg(entries, stem, data, full)
+        if not entries:
+            return _collect_echo_configs(config_path, allow_truncated_echo)
         source_desc = f"目录 {config_path}"
     elif config_path.lower().endswith(".zip"):
         try:
@@ -110,14 +151,18 @@ def collect_configs(config_path: str) -> dict:
                     _add_cfg(entries, stem, data, f"{config_path}!{name}")
         except zipfile.BadZipFile as exc:
             raise RestoreError(f"不是合法的 ZIP 文件: {config_path}: {exc}")
+        if not entries:
+            raise RestoreError(f"未在压缩包 {config_path} 中找到任何 .cfg（回显数据请先解压成目录）")
         source_desc = f"压缩包 {config_path}"
     elif config_path.lower().endswith(".cfg") and os.path.isfile(config_path):
         stem = os.path.basename(config_path)[:-4]
         with open(config_path, "rb") as f:
             _add_cfg(entries, stem, f.read(), config_path)
         source_desc = f"单文件 {config_path}"
+    elif os.path.isfile(config_path):
+        return _collect_echo_configs(config_path, allow_truncated_echo)
     else:
-        raise RestoreError(f"不支持的配置路径（需要目录 / zip / .cfg）: {config_path}")
+        raise RestoreError(f"不支持的配置路径（需要目录 / zip / .cfg / 回显文件）: {config_path}")
 
     if not entries:
         raise RestoreError(f"未在 {config_path} 中找到任何 .cfg 配置文件")
@@ -255,7 +300,10 @@ def request_config_api(client: GNS3Client, method: str, path: str,
             return resp
 
     detail = last_resp.text[:300] if last_resp is not None else ""
-    raise RestoreError(f"配置接口请求失败 {method} {path}: {last_error} {detail}".strip())
+    hint = ""
+    if "认证失败" in last_error or "HTTP 401" in last_error or "HTTP 403" in last_error:
+        hint = "；请检查 --username/--password（或环境变量 GNS3_USERNAME/GNS3_PASSWORD）是否正确"
+    raise RestoreError(f"配置接口请求失败 {method} {path}: {last_error} {detail}{hint}".strip())
 
 
 def build_multipart_zip(field_name: str, filename: str, zip_bytes: bytes):
@@ -452,6 +500,54 @@ def ensure_nodes_running(client: GNS3Client, project_id: str, target_nodes: list
         time.sleep(poll_interval)
 
 
+def import_configs(client: GNS3Client, project_id: str, zip_bytes: bytes,
+                   username: str = "", password: str = "",
+                   retries: int = 3, timeout: int = 600, interval: int = 2,
+                   label: str = "配置"):
+    """上传配置 ZIP 并轮询导入进度（含 progress=-1 / 上传失败重试）。
+
+    返回 (imported: bool, data: dict | None)。
+    """
+    attempts = max(1, retries)
+    success_data = None
+    for attempt in range(1, attempts + 1):
+        info(f"上传{label} ZIP（第 {attempt}/{attempts} 次）...")
+        try:
+            uploaded, upload_msg = upload_config_zip(
+                client, project_id, zip_bytes, filename="configs.zip",
+                username=username, password=password,
+            )
+        except RestoreError as exc:
+            warn(f"上传失败: {exc}")
+            uploaded, upload_msg = False, str(exc)
+
+        if not uploaded:
+            warn(f"上传{label} ZIP 失败: {upload_msg}")
+            if attempt < attempts:
+                time.sleep(2)
+                continue
+            break
+
+        info("上传成功，开始轮询导入进度 ...")
+        status, data = wait_import_progress(
+            client, project_id, username=username, password=password,
+            timeout=timeout, interval=interval,
+        )
+        if status == "ok":
+            success_data = data
+            break
+        if status == "retry":
+            warn("本次导入返回失败(progress=-1)")
+            if attempt < attempts:
+                info("2 秒后重试 ...")
+                time.sleep(2)
+                continue
+            break
+        # fail / 超时
+        break
+    return success_data is not None, success_data
+
+
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
@@ -462,7 +558,7 @@ def main() -> int:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--configs", required=True,
-                        help="配置来源：目录（递归找 .cfg）、zip 或单个 .cfg 文件")
+                        help="配置来源：目录（递归找 .cfg，若没有 .cfg 则按回显数据解析）、zip 或单个 .cfg/回显文件")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--project-name", help="目标 GNS3 项目名称")
     group.add_argument("--project-id", help="目标 GNS3 项目 UUID")
@@ -471,8 +567,10 @@ def main() -> int:
                         help="v3 API 端口（/v3/*）")
     parser.add_argument("--app-port", type=int, default=DEFAULT_APP_PORT,
                         help="配置导入接口端口（/application/*）")
-    parser.add_argument("--username", default="admin", help="GNS3 登录/配置接口用户名")
-    parser.add_argument("--password", default="admin", help="GNS3 登录/配置接口密码")
+    parser.add_argument("--username", default=DEFAULT_USERNAME,
+                        help="GNS3 登录/配置接口用户名（默认取环境变量 GNS3_USERNAME，未设置时为 admin）")
+    parser.add_argument("--password", default=DEFAULT_PASSWORD,
+                        help="GNS3 登录/配置接口密码（默认取环境变量 GNS3_PASSWORD，未设置时为 admin）")
     parser.add_argument("--start", action="store_true",
                         help="目标节点未启动时自动启动并等待全部 started")
     parser.add_argument("--start-timeout", type=int, default=600,
@@ -490,21 +588,30 @@ def main() -> int:
                         help="项目中有节点没有对应 cfg 时直接报错（默认告警并继续）")
     parser.add_argument("--save-zip", default=None,
                         help="可选：把最终用于上传的扁平 ZIP 另存到该路径")
+    parser.add_argument("--allow-truncated-echo", action="store_true",
+                        help="回显数据没有 return 结尾（可能被截断）时仍保留（默认跳过）")
     parser.add_argument("--dry-run", action="store_true",
                         help="只读取项目节点并展示匹配结果，不启动节点、不上传配置")
     args = parser.parse_args()
 
     try:
-        configs = collect_configs(args.configs)
+        configs = collect_configs(args.configs, allow_truncated_echo=args.allow_truncated_echo)
     except RestoreError as exc:
         err(str(exc))
         return 1
 
     client = GNS3Client(args.host, args.api_port, args.app_port, args.username, args.password)
-    info(f"目标服务器: {client.api_base}（配置接口优先使用 {client.app_base}）")
+    info(f"目标服务器: {client.api_base}（配置接口优先使用 {client.app_base}），用户: {client.username}")
     if not client.login():
-        err("GNS3 v3 登录失败，无法读取项目与节点信息，请检查 --username/--password 和服务器地址")
-        return 1
+        if client.login_rejected:
+            err(f"GNS3 登录失败: {client.login_error}。")
+            err("请通过 --username/--password 或环境变量 GNS3_USERNAME/GNS3_PASSWORD 提供正确的账号密码。")
+            return 1
+        if client.login_error.startswith("登录请求失败"):
+            err(f"无法连接 GNS3 服务器: {client.login_error}")
+            err("请检查 --host / --api-port 以及网络连通性。")
+            return 1
+        warn(f"GNS3 登录未成功（{client.login_error}），将使用 Basic 认证继续尝试")
 
     try:
         project_id, resolved_name = resolve_project(client, args.project_id, args.project_name)
@@ -574,45 +681,13 @@ def main() -> int:
         info(f"等待 {args.pre_import_wait} 秒让设备服务就绪后再导入配置 ...")
         time.sleep(args.pre_import_wait)
 
-    attempts = max(1, args.retries)
-    success_data = None
-    for attempt in range(1, attempts + 1):
-        info(f"上传配置 ZIP（第 {attempt}/{attempts} 次）...")
-        try:
-            uploaded, upload_msg = upload_config_zip(
-                client, project_id, zip_bytes, filename="configs.zip",
-                username=args.username, password=args.password,
-            )
-        except RestoreError as exc:
-            warn(f"上传失败: {exc}")
-            uploaded, upload_msg = False, str(exc)
-
-        if not uploaded:
-            warn(f"上传配置 ZIP 失败: {upload_msg}")
-            if attempt < attempts:
-                time.sleep(2)
-                continue
-            break
-
-        info("上传成功，开始轮询导入进度 ...")
-        status, data = wait_import_progress(
-            client, project_id, username=args.username, password=args.password,
-            timeout=args.timeout, interval=args.interval,
-        )
-        if status == "ok":
-            success_data = data
-            break
-        if status == "retry":
-            warn("本次导入返回失败(progress=-1)")
-            if attempt < attempts:
-                info("2 秒后重试 ...")
-                time.sleep(2)
-                continue
-            break
-        # fail / 超时
-        break
-
-    if success_data is None:
+    imported, success_data = import_configs(
+        client, project_id, zip_bytes,
+        username=args.username, password=args.password,
+        retries=args.retries, timeout=args.timeout, interval=args.interval,
+        label="配置",
+    )
+    if not imported:
         err("配置还原失败，请根据上方错误信息检查 cfg 内容或设备状态")
         return 2
 

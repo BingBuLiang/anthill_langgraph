@@ -1,10 +1,10 @@
-# GNS3 拓扑与配置还原使用手册
+# GNS3 拓扑、配置与故障场景还原使用手册
 
-本手册说明如何使用 `restore_topology.py` 与 `restore_configs.py`，把导出的 JSON 拓扑和设备配置还原到 GNS3 服务器上。
+本手册说明如何使用 `restore_topology.py`、`restore_configs.py`、`echo_to_configs.py`、`restore_fault_configs.py`，把导出的 JSON 拓扑、设备配置（`.cfg` 或回显数据）以及不同故障场景的配置还原到 GNS3 服务器上。
 
-- 两个脚本只用 Python 标准库（`urllib`、`zipfile` 等），**不需要 `pip install` 任何依赖**。
+- 所有脚本只用 Python 标准库（`urllib`、`zipfile` 等），**不需要 `pip install` 任何依赖**。
 - 脚本不读取系统代理（`HTTP_PROXY` 等），直接连接内网 GNS3。
-- `restore_configs.py` 复用了 `restore_topology.py` 里的客户端代码，**两个文件必须放在同一目录**。
+- `restore_configs.py` 依赖同目录的 `restore_topology.py` 与 `echo_to_configs.py`；`restore_fault_configs.py` 依赖它们三个。**四个 `.py` 文件必须放在同一目录**。
 
 ## 目录
 
@@ -13,26 +13,32 @@
 3. [五分钟上手](#3-五分钟上手)
 4. [脚本一：restore_topology.py 还原拓扑](#4-脚本一restore_topologypy-还原拓扑)
 5. [脚本二：restore_configs.py 还原配置](#5-脚本二restore_configspy-还原配置)
-6. [完整实战示例](#6-完整实战示例)
-7. [常见问题排查](#7-常见问题排查)
-8. [退出码与文件清单](#8-退出码与文件清单)
+6. [不同故障场景配置切换与回显数据](#6-不同故障场景配置切换与回显数据)
+7. [完整实战示例](#7-完整实战示例)
+8. [常见问题排查](#8-常见问题排查)
+9. [退出码与文件清单](#9-退出码与文件清单)
 
 ---
 
 ## 1. 整体流程
 
 ```
-拓扑 JSON ──► restore_topology.py ──► GNS3 项目（节点 + 连线 + 端口名）
+拓扑 JSON ──► restore_topology.py ──► GNS3 项目（节点 + 连线 + 端口名，只还原一次）
                                              │
-设备配置 .cfg ──► restore_configs.py ─────────┘（按 节点名 == cfg 文件名 匹配后导入）
+基础配置 .cfg ──► restore_configs.py ────────┤
+设备回显 .txt ──► echo_to_configs.py ─┐       │
+                                      └─► restore_configs.py ──► 对应节点
+                                             │
+不同故障场景（Q1/Q2/...，cfg/zip/回显）──► restore_fault_configs.py ──► 按场景切换配置
 ```
 
-两步是**独立**的：
+三步是**独立**的：
 
-- 拓扑脚本负责“建项目、画节点、连线、校验、启动节点”。
+- 拓扑脚本负责“建项目、画节点、连线、校验、启动节点”，**只需执行一次**。
 - 配置脚本负责“找到项目、匹配节点、打包成扁平 ZIP、上传导入、轮询进度”。
+- 故障场景脚本负责“在同一个项目里按题切换不同配置”，可选每次切换前用基线配置重置，避免故障配置残留。
 
-配置导入接口不认 JSON 里的 `node_id`，**只认节点 `name`**，因此还原后的节点名必须和 `.cfg` 文件名（去掉 `.cfg`）完全一致（区分大小写）。
+配置导入接口不认 JSON 里的 `node_id`，**只认节点 `name`**，因此还原后的节点名必须和 `.cfg` 文件名（去掉 `.cfg`）完全一致（区分大小写）。不同故障情况只改变设备配置内容，不改变节点名，所以可以在同一个项目上反复切换；回显数据同样按设备名对应到节点。
 
 ---
 
@@ -54,8 +60,35 @@
 | `--host` | `10.139.194.175` | GNS3 服务器地址或域名 |
 | `--api-port` | `3080` | v3 API 端口（`/v3/*`） |
 | `--app-port` | `8000` | 配置/项目应用端口（`/application/*`、`/emulation/*`） |
-| `--username` | `admin` | 登录用户名 |
-| `--password` | `admin` | 登录密码 |
+| `--username` | `admin`（或环境变量 `GNS3_USERNAME`） | 登录用户名 |
+| `--password` | `admin`（或环境变量 `GNS3_PASSWORD`） | 登录密码 |
+
+### 2.2.1 认证方式说明
+
+两个脚本对需要登录的 GNS3 服务器均已完成认证适配：
+
+- **登录**：先调用 `POST /v3/access/users/authenticate` 用用户名/密码换取 Bearer token；如果服务器没有该登录接口或 token 失效，会自动回退使用 `Basic` 认证（用户名:密码）。
+- **拓扑接口**（`/emulation/*` 创建项目、`/application/*` 部署拓扑）：按 `Bearer → Basic → 匿名` 顺序自动尝试；GNS3 服务器开启认证时，只要账号密码正确即可还原拓扑。
+- **配置接口**（`/application/*/config/import` 上传与进度查询）：按 `Basic → Bearer → 匿名` 顺序自动尝试。
+- **登录失败处理**：用户名或密码被服务器拒绝（HTTP 401/403）时脚本会立即停止并给出明确提示，不会继续执行无意义的部署。
+- **密码提供方式**（任选其一）：
+  - 命令行参数：`--username <用户> --password <密码>`；
+  - 环境变量：`GNS3_USERNAME` / `GNS3_PASSWORD`（适合不想把密码写进命令历史）。
+
+```bash
+# 方式一：命令行传入
+python restore_topology.py topo_data_replaced1.json --username myuser --password mypass
+
+# 方式二：环境变量（Git Bash）
+export GNS3_USERNAME=myuser
+export GNS3_PASSWORD=mypass
+python restore_topology.py topo_data_replaced1.json
+
+# 方式二：环境变量（PowerShell）
+$env:GNS3_USERNAME="myuser"
+$env:GNS3_PASSWORD="mypass"
+python restore_topology.py topo_data_replaced1.json
+```
 
 所有命令都可以用 `--help` 查看最新参数：
 
@@ -80,6 +113,19 @@ python restore_configs.py --help
 - 一个目录（递归扫描 `.cfg`）、一个 ZIP（可含 `config_files/` 等子目录，脚本会自动摊平）、或单个 `.cfg` 文件；
 - 文件名即设备名，例如 `Aegis-Prime-01.cfg` 对应节点 `Aegis-Prime-01`。
 
+**回显数据**（没有 `.cfg` 时可由脚本从回显中提取配置）：
+
+- replay 结构：`<回显根目录>/<设备名>/display_current-configuration.txt`（如 `net_22nodes/replay`）；
+- 扁平结构：`<回显根目录>/<设备名>.txt` 或 `<设备名>_display_current-configuration.txt`，或单个回显文本文件；
+- JSON 结构：每个 JSON 含 `device_name` 与 `commands["display current-configuration"]`（兼容 `logs_extractor.py`）；
+- 回显文件中需包含完整配置（以 `return` 结尾）；被截断的回显默认会被跳过。
+
+**不同故障场景的配置**（同一套拓扑对应多套配置）：
+
+- 每个场景可以是 `.cfg` 目录、`.cfg` 扁平 ZIP、回显目录或 JSON 回显目录；
+- 场景内的配置同样是“每台设备一份全量配置”，文件/目录名仍对应 GNS3 节点名；
+- 可用现成的分题目录/压缩包，例如 `fi_output/Q1/`、`done_zipz_new/network_bank22_question_10_full_configuration/`、`done_zipz_new/network_3_question_100_full_config.zip`（注意这些 bank22 / network_3 数据属于各自对应的拓扑项目，设备名与 `net_22nodes` 的 22 节点不同）。
+
 ---
 
 ## 3. 五分钟上手
@@ -103,6 +149,8 @@ python restore_configs.py --configs net_22nodes/config_files \
 ```
 
 看到 `完成。项目: ...` 和 `配置导入完成` 即表示成功。
+
+> 不同故障场景需要在同一项目上切换配置（或从回显数据还原配置）时，继续看 [第 6 节](#6-不同故障场景配置切换与回显数据)。`restore_configs.py --configs <场景目录或zip>` 也可以直接上传某一个故障场景。
 
 ---
 
@@ -155,13 +203,15 @@ python restore_topology.py "CampusNetwork(Hub-spoke)-for-GSMA_topology.json" --s
 
 ### 4.4 参数说明
 
+`--username`、`--password` 可以写进每条命令（下文示例中已包含，若服务器是默认 `admin/admin` 可省略），或用环境变量 `GNS3_USERNAME`、`GNS3_PASSWORD` 统一设置。
+
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `topo_json` | `topo_data_replaced1.json` | 拓扑 JSON 路径（位置参数，可省略） |
 | `--host` | `10.139.194.175` | GNS3 服务器地址 |
 | `--api-port` | `3080` | v3 API 端口 |
 | `--app-port` | `8000` | `/application/*`、`/emulation/*` 在 `--api-port` 返回 404 时尝试的备用端口 |
-| `--username` / `--password` | `admin` / `admin` | 登录凭证 |
+| `--username` / `--password` | `admin` / `admin`（可取自环境变量 `GNS3_USERNAME` / `GNS3_PASSWORD`） | GNS3 登录凭证，拓扑还原与建项目都会携带 |
 | `--project-name` | 见 4.2 | 指定新项目名 |
 | `--reuse-existing` | 关 | 项目已存在时复用；默认报错退出 |
 | `--allow-nonempty` | 关 | 配合 `--reuse-existing`，允许项目已有节点时继续叠加部署（慎用，可能造成重复节点） |
@@ -183,10 +233,10 @@ python restore_topology.py "CampusNetwork(Hub-spoke)-for-GSMA_topology.json" --s
 ### 5.1 它做了什么
 
 1. **收集配置**：
-   - 目录：递归查找 `.cfg`（忽略隐藏目录和 `__MACOSX`）；
-   - ZIP：自动忽略路径前缀，只用文件名匹配；
-   - 单个 `.cfg`。
-   - 同名配置冲突会直接报错，避免不确定用哪份。
+   - 目录：递归查找 `.cfg`（忽略隐藏目录和 `__MACOSX`）；如果目录里没有任何 `.cfg`，自动按回显数据（`display current-configuration`）解析；
+   - ZIP：自动忽略路径前缀，只用文件名匹配（回显数据请先解压为目录）；
+   - 单个 `.cfg`，或单个回显文本 / JSON 回显文件；
+   - 同名配置冲突会直接报错，避免不确定用哪份；截断的回显默认跳过，可用 `--allow-truncated-echo` 保留。
 2. **定位项目**：`--project-name` 或 `--project-id` 二选一；项目不存在会列出附近现有项目名方便排查。
 3. **匹配配置与节点**：节点名与 cfg 文件名（去掉 `.cfg`）**精确匹配，区分大小写**。
    - 配置在项目里找不到同名节点：默认告警并跳过；加 `--strict` 直接报错退出。
@@ -198,7 +248,7 @@ python restore_topology.py "CampusNetwork(Hub-spoke)-for-GSMA_topology.json" --s
    - `GET {app}/application/projects/{project_id}/config/import/progress`，`progress >= 100` 成功，`progress == -1` 失败；
    - 失败会自动重试（`--retries`，默认 3 次），最后打印成功/失败设备明细。
 
-> 配置接口认证会自动尝试 Basic、Bearer、无认证，并同时尝试 `--app-port` 与 `--api-port`，所以端口或鉴权方式有偏差时一般能自动适配。
+> 配置接口按 `Basic → Bearer → 匿名` 自动尝试，并同时尝试 `--app-port` 与 `--api-port`，所以端口或鉴权方式有偏差时一般能自动适配；如果所有认证方式都返回 401/403，会明确提示检查 `--username/--password`。
 
 ### 5.2 常用命令
 
@@ -226,19 +276,27 @@ python restore_configs.py --configs net_22nodes/config_files \
 # 严格模式：多余 cfg 或缺失 cfg 都直接中止
 python restore_configs.py --configs net_22nodes/config_files \
     --project-name restored_topo_data_replaced1 --strict --require-all
+
+# 直接上传某个故障场景（整套 cfg 目录或 zip）
+python restore_configs.py --configs done_zipz_new/network_bank22_question_10_full_configuration \
+    --project-name <对应的bank22项目> --start
+
+# 配置源是回显目录（replay 结构或扁平 <设备>.txt），自动解析为 cfg 后导入
+python restore_configs.py --configs net_22nodes/replay \
+    --project-name restored_topo_data_replaced1 --start
 ```
 
 ### 5.3 参数说明
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `--configs` | 必填 | 配置来源：目录 / ZIP / 单个 `.cfg` |
+| `--configs` | 必填 | 配置来源：目录（递归找 `.cfg`，没有 `.cfg` 时按回显解析）/ ZIP（`.cfg`）/ 单个 `.cfg` 或回显文件 |
 | `--project-name` | — | 目标项目名称（与 `--project-id` 二选一，必填其一） |
 | `--project-id` | — | 目标项目 UUID |
 | `--host` | `10.139.194.175` | GNS3 服务器地址 |
 | `--api-port` | `3080` | v3 API 端口 |
 | `--app-port` | `8000` | 配置导入接口优先使用该端口 |
-| `--username` / `--password` | `admin` / `admin` | v3 登录与配置接口认证凭证 |
+| `--username` / `--password` | `admin` / `admin`（可取自环境变量 `GNS3_USERNAME` / `GNS3_PASSWORD`） | v3 登录与配置接口认证凭证，上传配置与查询进度都会携带 |
 | `--start` | 关 | 目标节点未启动时自动启动并等待 `started` |
 | `--start-timeout` | `600` | 等待节点启动的超时秒数 |
 | `--pre-import-wait` | `10` | 节点全部 `started` 后、开始导入前额外等待的秒数（让设备控制台/服务就绪） |
@@ -248,6 +306,7 @@ python restore_configs.py --configs net_22nodes/config_files \
 | `--strict` | 关 | 存在项目中没有对应节点的多余 cfg 时报错退出 |
 | `--require-all` | 关 | 存在没有对应 cfg 的项目节点时报错退出 |
 | `--save-zip` | 无 | 把最终上传的扁平 ZIP 另存到指定路径 |
+| `--allow-truncated-echo` | 关 | 回显数据没有 `return` 结尾（可能被截断）时仍保留；默认跳过并告警 |
 | `--dry-run` | 关 | 读取项目节点并展示匹配/状态，不启动、不上传 |
 
 ### 5.4 配置还原的注意事项
@@ -255,11 +314,142 @@ python restore_configs.py --configs net_22nodes/config_files \
 - **节点必须先处于 `started`**：`--dry-run` 只报告状态；正式运行不带 `--start` 且节点未启动时会以退出码 3 结束。
 - **设备刚启动时可能还没准备好**：防火墙/路由器类设备启动后 CLI 需要时间，若导入偶发失败，可增大 `--pre-import-wait`（例如 20~30 秒）或 `--retries`。
 - **cfg 文件名必须与节点名一致**：`PE2.cfg` 只能匹配节点 `PE2`；带空格、大小写不同都不行。
+- **回显数据优先用 `.cfg`**：同一目录里只要存在 `.cfg`，脚本就会忽略回显文件；回显中缺少 `return` 结尾会被判定为截断并跳过（例如工作区 `net_22nodes/replay` 中 `Aegis-Node-01`、`Aegis-Prime-01`、`Aegis-Prime-02` 三份回显约 163/4512/4530 行且无 `return`，默认只得到 19 个有效配置），不建议用 `--allow-truncated-echo` 强行上传不完整配置。
 - **导入后的设备配置以 GNS3 导入接口行为为准**：脚本只负责上传并等待进度；失败设备会打印 `error_msg`，可结合 GNS3 界面确认。
 
 ---
 
-## 6. 完整实战示例
+## 6. 不同故障场景配置切换与回显数据
+
+### 6.1 核心思路
+
+拓扑只还原一次，故障切换只换配置：
+
+1. `restore_topology.py` 建好项目并启动节点（节点名固定，如 `PE2`、`Hermes-Prime-01`）；
+2. 对每个故障场景（题号 Q1、Q2……），准备“每台设备一份完整配置”的 `.cfg` 集合或回显数据；
+3. 通过配置导入接口把该场景的配置打包上传；导入接口按文件名匹配节点，配置内容就是该故障情况下的完整运行配置；
+4. 切换下一题时，如果担心故障配置互相残留，可先用**基线配置**重置，再导入下一题配置。
+
+> 配置内容不同不影响节点名匹配；不同场景必须使用同一套拓扑的同一批设备名。比如 `done_zipz_new/network_bank22_question_*` 里的设备名是 `BoardLeaf1/FW1/...`，不能直接用于 `topo_data_replaced1.json` 还原出的 `Aegis-*/Hermes-*` 项目。
+
+### 6.2 回显数据 → cfg：`echo_to_configs.py`
+
+当手里只有设备回显（`display current-configuration` 的输出）时，先用它转成标准 `.cfg`，便于检查、留档和复用：
+
+```bash
+# replay 结构目录：net_22nodes/replay/<设备>/display_current-configuration.txt
+python echo_to_configs.py net_22nodes/replay --output converted_cfgs --zip converted_cfgs.zip
+
+# 扁平目录：converted_cfgs 下每个 <设备名>.cfg 即对应节点
+# 再用原有脚本导入
+python restore_configs.py --configs converted_cfgs \
+    --project-name restored_topo_data_replaced1 --start
+```
+
+也可以跳过转换，直接把回显目录交给 `restore_configs.py` 或 `restore_fault_configs.py`，内部会调用同一套解析逻辑：
+
+```bash
+python restore_configs.py --configs net_22nodes/replay \
+    --project-name restored_topo_data_replaced1 --start
+```
+
+支持的回显布局：
+
+| 布局 | 示例 | 设备名来源 |
+|---|---|---|
+| replay 结构目录 | `replay/Aegis-Prime-01/display_current-configuration.txt` | 子目录名 |
+| 扁平回显目录 | `echoes/Aegis-Prime-01.txt`、`echoes/Aegis-Prime-01_display_current-configuration.txt` | 文件名前缀 |
+| 单个回显文件 | `echoes/Aegis-Prime-01.txt` 或 `.../Aegis-Prime-01/display_current-configuration.txt` | 文件名 / 父目录 / 配置里的 `sysname` |
+| JSON 回显目录/文件 | 每个 JSON：`{"device_name": "Aegis-Prime-01", "commands": {"display current-configuration": "..."}}` | `device_name`（缺省用文件名） |
+
+清理规则：去掉 `display current-configuration` 命令回显、`<设备>`/`[设备]` 提示符、时间戳、`---- More ----` 分页残留、ANSI/退格控制字符和空行；从最后一个 `return` 截断并校验完整性；`sysname`/`hostname` 与设备名不一致时告警。
+
+- 没有 `return` 结尾 → 认为回显被截断：`echo_to_configs.py` 默认跳过并退出码 2；`restore_configs.py` 默认跳过并告警，可加 `--allow-truncated-echo` 强制保留。
+- 转换只做文本清洗，不会补全缺失配置；回显本身就是全量配置时才能完整还原。
+
+### 6.3 单个故障场景上传
+
+`restore_configs.py` 本身就能上传任意一套场景配置，适用于手动逐题验证：
+
+```bash
+# 先预检某题的匹配情况（只读）
+python restore_configs.py \
+    --configs done_zipz_new/network_bank22_question_10_full_configuration \
+    --project-name <对应的bank22项目> --dry-run
+
+# 正式上传该题配置
+python restore_configs.py \
+    --configs done_zipz_new/network_bank22_question_10_full_configuration \
+    --project-name <对应的bank22项目> --start
+
+# 场景是 zip 也可以（设备名仍须与项目节点一致）
+python restore_configs.py \
+    --configs done_zipz_new/network_3_question_100_full_config.zip \
+    --project-name <对应的network_3项目> --start
+```
+
+### 6.4 批量切换：`restore_fault_configs.py`
+
+适用于多题（多个故障场景）连续应用到同一个项目：
+
+```bash
+# 1) 预检：发现场景并检查每个场景的节点匹配，不启动/不上传
+python restore_fault_configs.py --project-name restored_bank22 \
+    --scenarios-dir fi_output --dry-run
+
+# 2) 逐题应用：每题前先导入基线配置重置，每题导入后等待 60 秒收敛
+python restore_fault_configs.py --project-name restored_bank22 \
+    --scenarios-dir fi_output \
+    --baseline net_22nodes/config_files --start --settle-wait 60
+
+# 3) 自动发现 done_zipz_new 时，目录里同时有 bank22 与 network_3 两套题，
+#    用 --only 精确过滤（精确匹配优先，其次子串）：只处理 bank22
+python restore_fault_configs.py --project-name <bank22项目> \
+    --scenarios-dir done_zipz_new --only bank22 \
+    --baseline <bank22基准cfg> --start --settle-wait 60
+
+# 4) 显式指定场景与顺序（NAME=PATH，可重复；PATH 可为目录/zip/回显目录）
+python restore_fault_configs.py --project-name restored_bank22 \
+    --scenario Q1=fi_output/Q1 --scenario Q2=fi_output/Q2 \
+    --baseline net_22nodes/config_files --start
+
+# 5) 场景本身就是回显目录（先自动解析为 cfg 再导入）
+python restore_fault_configs.py --project-name restored_bank22 \
+    --scenarios-dir echoes_by_question --start
+```
+
+执行流程（每个场景）：
+
+1. 收集该场景配置（`.cfg` 目录 / zip / 回显目录）并按节点名匹配；
+2. 未启动节点处理：不加 `--start` 且节点未启动则报错退出（退出码 3）；加 `--start` 自动启动并等待 `started`；
+3. 若指定 `--baseline`：先导入基线配置并轮询到 `progress=100`；
+4. 导入该场景配置并轮询进度/重试，打印导入明细；
+5. 若 `--settle-wait > 0`：等待指定秒数让协议/业务收敛，再进入下一场景；
+6. 默认某个场景失败会立即停止，`--keep-going` 则继续处理后续场景并汇总失败。
+
+参数说明：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--scenario NAME=PATH` | 可重复 | 显式指定场景，顺序即处理顺序；PATH 支持目录 / `.cfg` zip / 回显目录 |
+| `--scenarios-dir DIR` | — | 自动发现 DIR 下每个子目录/zip 作为场景（自然排序：Q1、Q2、Q3…Q10）；目录本身就是单个场景也可以 |
+| `--only a,b` | 全部 | 只处理名称匹配的场景；精确匹配优先，无同名时按子串匹配（如 `bank22`） |
+| `--project-name` / `--project-id` | 必填其一 | 目标 GNS3 项目 |
+| `--baseline PATH` | 无 | 基线配置来源；每个场景导入前先导入它重置设备，避免故障配置残留 |
+| `--start` | 关 | 节点未启动时自动启动并等待 `started` |
+| `--pre-import-wait` | `10` | 首次启动节点后、开始导入前等待的秒数 |
+| `--settle-wait` | `0` | 每次场景配置导入完成后的额外等待秒数（协议/业务收敛；可按题目规模设 30~120） |
+| `--start-timeout` / `--timeout` / `--interval` / `--retries` | `600` / `600` / `2` / `3` | 启动超时；单次导入轮询超时；轮询间隔；导入失败重试次数 |
+| `--allow-truncated-echo` | 关 | 回显被截断时仍保留（默认跳过） |
+| `--dry-run` | 关 | 只检查场景发现与节点匹配，不启动、不上传 |
+| `--keep-going` | 关 | 单个场景失败后继续处理后续场景 |
+| `--host` / `--api-port` / `--app-port` / `--username` / `--password` | 同其他脚本 | 服务器地址、端口与认证凭证（密码可来自 `GNS3_USERNAME` / `GNS3_PASSWORD`） |
+
+> 建议的故障切换顺序：`restore_topology.py` 还原并启动 → 导入基线配置作为初始状态 → 需要切到某题时导入该题配置 → 等待协议收敛（`--settle-wait`，参考原验证流程的 120 秒）→ 做验证/ping → 下一题先重置基线再导入。`restore_fault_configs.py` 的 `--baseline` 已内置“重置 + 导入场景”两步。
+
+---
+
+## 7. 完整实战示例
 
 ### 示例 A：22 节点 bank22 项目
 
@@ -329,12 +519,15 @@ python D:\program\program\restore_configs.py --configs D:\program\program\Campus
 
 ---
 
-## 7. 常见问题排查
+## 8. 常见问题排查
 
 | 现象 | 可能原因 | 处理方式 |
 |---|---|---|
 | `请求失败: <urlopen error ...>` / 连接超时 | 地址不对、端口不通、服务器未启动 | 确认 `--host`/`--api-port`/`--app-port`；先用浏览器或 `curl` 测 `http://host:3080/v3/status` |
-| `GNS3 v3 登录失败` | 用户名/密码不对或服务未开认证兼容模式 | 检查 `--username/--password`；配置还原时确认服务器允许 Basic 或 Bearer 认证 |
+| `GNS3 登录失败: 用户名或密码错误 (HTTP 401/403)` | 服务器开启了认证，但用户名/密码不对 | 用 `--username/--password` 传入正确账号，或设置环境变量 `GNS3_USERNAME` / `GNS3_PASSWORD`；脚本会立即退出（退出码 1） |
+| `v3 接口认证失败(401)` / `v3 接口无权限(403)` | 凭证无权限或被拒绝 | 确认账号可访问 GNS3 API；`403` 说明认证已通过但账号权限不足 |
+| `无法访问接口 ... 认证失败 HTTP 401（已尝试 ...）` | `/emulation` 或 `/application` 接口不接受当前认证方式或密码错误 | 确认 `--username/--password` 正确；脚本已自动尝试 Bearer、Basic、匿名三种方式 |
+| `无法连接 GNS3 服务器: 登录请求失败` | 服务器地址/端口不可达或未启动 | 检查 `--host`、`--api-port` 与网络连通性 |
 | `已存在同名项目 'xxx'` | 之前还原过同名项目 | 换 `--project-name`，或加 `--reuse-existing`（项目中已有节点时再加 `--allow-nonempty`） |
 | 部署提示 `镜像缺失` | GNS3 环境没有该镜像/模板 | 先在 GNS3 导入镜像，再删除项目重新还原 |
 | 只报 `镜像缺失` 但仍继续 | 镜像检查是非阻塞告警 | 部署后节点可能启动失败，需先补齐镜像 |
@@ -348,10 +541,17 @@ python D:\program\program\restore_configs.py --configs D:\program\program\Campus
 | ZIP 上传后设备名匹配不上 | 原 ZIP 带了 `config_files/` 子目录前缀 | 直接用本脚本，它会自动摊平；如需手动包 ZIP，确保 `.cfg` 在压缩包根目录 |
 | `配置接口请求失败 ... HTTP 404/405` | 端口或网关路径不对 | 确认 `--app-port`（常见为 8000），脚本也会自动尝试 `--api-port` |
 | 默认服务器不是你的环境 | 默认 `10.139.194.175:3080/8000` | 显式传 `--host`、`--api-port`、`--app-port` |
+| `回显中未找到 return 结尾（可能被截断），已跳过` | 回显采集不完整（如终端缓冲截断、只抓了半截） | 重新采集完整 `display current-configuration` 回显；有完整 `.cfg` 时优先用 `.cfg`；`--allow-incomplete`/`--allow-truncated-echo` 仅用于排障验证 |
+| `配置中的设备名(X)与文件名/目录(Y)不一致` | 回显里的 `sysname/hostname` 与 GNS3 节点名不同 | 核对回显是否放到了正确的设备目录；脚本按目录/文件名匹配节点，必要时重命名文件或目录 |
+| 回显解析后匹配数量少于项目节点 | 部分回显被跳过或缺少设备 | 用 `--dry-run` 查看跳过原因与缺失节点列表；补齐回显或改用完整 `.cfg` 配置集 |
+| `--only Q1,Q2` 只命中 Q1/Q2 却多出 Q10 | 旧版按子串匹配会出现 `Q1` 命中 `Q10` | 当前版本已是“精确匹配优先，无同名时子串匹配”；升级到当前脚本 |
+| 批量切换时某题失败后后续题没有执行 | 默认遇到失败即停止 | 修复该题配置，或加 `--keep-going` 继续执行其余场景并在结尾汇总失败项 |
+| 不同故障场景配置上传后设备名全部不匹配 | 场景配置属于另一套拓扑（如 bank22 的 BoardLeaf1/FW1 与 22 节点 Aegis/Hermes 不同名） | 用 `--dry-run` 核对设备名集合；场景配置必须与已还原项目的节点名一一对应 |
+| 切换故障后残留上一题配置 | 某些配置差异需要先恢复正常基线再导入下一题 | 使用 `--baseline`（`restore_fault_configs.py`），或在每题前先 `restore_configs.py --configs <基线>` 重置 |
 
 ---
 
-## 8. 退出码与文件清单
+## 9. 退出码与文件清单
 
 ### 退出码
 
@@ -375,16 +575,40 @@ python D:\program\program\restore_configs.py --configs D:\program\program\Campus
 | `3` | 目标节点未启动（未加 `--start`）或启动等待失败 |
 | `130` | 用户 Ctrl+C 中断 |
 
+`echo_to_configs.py`：
+
+| 退出码 | 含义 |
+|---|---|
+| `0` | 全部回显解析成功并写出（`--dry-run` 时为全部可解析） |
+| `1` | 参数/读取失败，或没有任何可用配置 |
+| `2` | 部分回显被跳过（如被截断），其余已写出/可解析 |
+| `130` | 用户 Ctrl+C 中断 |
+
+`restore_fault_configs.py`：
+
+| 退出码 | 含义 |
+|---|---|
+| `0` | 全部场景配置导入完成 |
+| `1` | 参数/场景发现/配置收集/登录/项目错误，或 dry-run 存在无匹配/未检查场景 |
+| `2` | 至少一个场景失败（配置读取、无匹配、基线导入或场景导入失败） |
+| `3` | 目标节点未启动（未加 `--start`）或启动等待失败 |
+| `130` | 用户 Ctrl+C 中断 |
+
 ### 相关文件
 
 | 文件 | 作用 |
 |---|---|
 | `restore_topology.py` | 拓扑 JSON → GNS3 项目（节点/链路/校验/启动） |
-| `restore_configs.py` | `.cfg` 配置 → GNS3 对应节点（匹配/打包/导入/进度） |
+| `restore_configs.py` | `.cfg`/回显配置 → GNS3 对应节点（匹配/打包/导入/进度） |
+| `echo_to_configs.py` | 回显数据（`display current-configuration`）→ 标准 `.cfg` / 扁平 ZIP |
+| `restore_fault_configs.py` | 多个故障场景（cfg/zip/回显）在同一项目上批量切换，支持基线重置 |
 | `gns3_tools.py` | 原始导出工具（提取节点、链路、端口名，生成拓扑 JSON） |
 | `topo_data_replaced1.json` | 精简格式拓扑示例（22 节点 / 34 链路） |
 | `CampusNetwork(Hub-spoke)-for-GSMA_topology.json` | GNS3 原始项目导出格式示例（47 节点 / 59 链路） |
-| `net_22nodes/config_files/` | 22 节点对应的 `.cfg` 配置示例 |
+| `net_22nodes/config_files/` | 22 节点对应的 `.cfg` 基准配置示例（22 个） |
 | `net_22nodes/config_files.zip` | 带子目录前缀的 ZIP 示例（脚本会自动摊平） |
+| `net_22nodes/replay/` | 回显数据示例（replay 结构；其中 3 个 Aegis 回显截断，默认解析出 19 个） |
+| `done_zipz_new/network_bank22_question_*_full_configuration/` | 按题目划分的 bank22 故障配置（22 设备，设备名 BoardLeaf1/FW1/...，对应其自身拓扑） |
+| `done_zipz_new/network_3_question_*_full_config.zip` | 按题目划分的 network_3 故障配置（32 设备，设备名 Big-Data-Zone1-...，对应其自身拓扑） |
 
 > 安全提醒：`--username/--password` 通过命令行明文传入，会留在终端历史记录中；建议在受控环境使用最小权限账号，并在共享终端执行后清理命令历史。
