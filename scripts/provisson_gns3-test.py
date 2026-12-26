@@ -21,8 +21,17 @@ The input document has two sections::
       }]
     }
 
-Each node is created from its ``node_type``; ``image`` and
-``adapter_numbers`` are sent as ``properties.image`` and ``properties.adapters``. Input ``project_id``/``node_id``/``link_id`` values are
+Each node is created from its ``node_type``:
+
+* ``docker``: ``image`` and ``adapter_numbers`` are sent as
+  ``properties.image`` and ``properties.adapters``.
+* ``qemu``: ``image`` is sent as ``properties.hda_disk_image`` with
+  ``properties.platform`` (optional node field ``platform``, default
+  ``x86_64``), ``properties.hda_disk_interface`` (optional node field,
+  default ``virtio``) and ``properties.adapters``.
+* other node types: no extra properties are sent.
+
+Input ``project_id``/``node_id``/``link_id`` values are
 labels only: GNS3 assigns the real IDs, which the script maps back through the
 input ``node_id`` references in links. Links are created with the explicit
 ``node_id`` + ``adapter_number`` + ``port_number`` endpoints.
@@ -192,16 +201,46 @@ def _normalize_nodes(lab: dict[str, Any]) -> list[dict[str, Any]]:
             raise ValueError(f"node {node_id!r} adapter_numbers must be a positive integer.")
         x = raw.get("x", 40 + (index % 3) * 240)
         y = raw.get("y", 40 + (index // 3) * 180)
+        platform = raw.get("platform")
+        if platform is not None and (not isinstance(platform, str) or not platform):
+            raise ValueError(f"node {node_id!r} has an invalid platform.")
+        disk_interface = raw.get("hda_disk_interface")
+        if disk_interface is not None and (
+            not isinstance(disk_interface, str) or not disk_interface
+        ):
+            raise ValueError(f"node {node_id!r} has an invalid hda_disk_interface.")
         nodes.append({
             "node_id": node_id,
             "name": name,
             "node_type": node_type,
             "image": image,
             "adapter_numbers": adapters,
+            "platform": platform,
+            "hda_disk_interface": disk_interface,
             "x": _require_int(x, f"node {node_id!r} x"),
             "y": _require_int(y, f"node {node_id!r} y"),
         })
     return nodes
+
+
+def _node_properties(node: dict[str, Any]) -> dict[str, Any]:
+    node_type = node["node_type"]
+    properties: dict[str, Any] = {}
+    if node_type == "docker":
+        if node["image"] is None:
+            raise ValueError(f"node {node['node_id']!r} (docker) is missing image.")
+        properties["image"] = node["image"]
+        if node["adapter_numbers"] is not None:
+            properties["adapters"] = node["adapter_numbers"]
+    elif node_type == "qemu":
+        if node["image"] is None:
+            raise ValueError(f"node {node['node_id']!r} (qemu) is missing image.")
+        properties["hda_disk_image"] = node["image"]
+        properties["hda_disk_interface"] = node["hda_disk_interface"] or "virtio"
+        properties["platform"] = node["platform"] or "x86_64"
+        if node["adapter_numbers"] is not None:
+            properties["adapters"] = node["adapter_numbers"]
+    return properties
 
 
 def _normalize_links(lab: dict[str, Any], node_ids: set[str]) -> list[dict[str, Any]]:
@@ -265,6 +304,7 @@ def build_plan(lab: dict[str, Any], project: str) -> dict[str, Any]:
                 "node_type": node["node_type"],
                 "image": node["image"],
                 "adapter_numbers": node["adapter_numbers"],
+                "properties": _node_properties(node),
                 "position": {"x": node["x"], "y": node["y"]},
             }
             for node in nodes
@@ -303,11 +343,7 @@ def create_project(
     created_nodes: dict[str, dict[str, Any]] = {}
     for node_info in nodes:
         name = node_info["name"]
-        properties: dict[str, Any] = {}
-        if node_info["image"] is not None:
-            properties["image"] = node_info["image"]
-        if node_info["adapter_numbers"] is not None:
-            properties["adapters"] = node_info["adapter_numbers"]
+        properties = _node_properties(node_info)
         body: dict[str, Any] = {
             "compute_id": "local",
             "name": name,
