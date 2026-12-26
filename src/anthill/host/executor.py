@@ -1,28 +1,25 @@
 """Bind authorised domain operations to the Case runtime."""
 
-from copy import deepcopy
 from functools import partial
 from time import time
 
 from anthill.case.ledger import LedgerCapability, LedgerTool, UpdateLedger
 from anthill.case.tools import DiagnosisCapability, SaveDiagnosisTool
 from anthill.context.history import history_hooks
-from anthill.context.observation import deliver_stdout
 from anthill.context.projection import project_context, validate_projection
 from anthill.context.tools import RecallContext, recall
 from anthill.context.topology import topology_snapshot
 from anthill.contracts.errors import PermissionDenied
+from anthill.evidence.search import SearchAccess, SearchObservationsTool
 from anthill.evidence.sources import material as resolve_material
 from anthill.evidence.sources import validation_sources
 from anthill.evidence.tools import (
     InspectEvidenceAction,
-    ReadObservation,
+    ObservationReadCapability,
+    ReadObservationTool,
     RecordEvidence,
     SearchEvidence,
-    SearchObservations,
     inspect,
-    prepare_archive_search,
-    read_observation,
     search_evidence,
 )
 from anthill.host import policy
@@ -34,17 +31,17 @@ from anthill.case.results import propose_result
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillService
 from anthill.knowledge.tools import LoadSkillTool
 from anthill.tools import ToolContext
+from anthill.tools.context import ObservationVisibility
 from anthill.tools.registry import (
     ToolRegistry,
     register_feedback_tool,
     register_tool as _tool,
 )
 from anthill.network.tools import (
-    STATIC_CLI_DESCRIPTION,
-    AttributedRead,
+    ReadCliCapability,
+    ReadCliTool,
     ListCommands,
     commands,
-    prepare_read,
 )
 from anthill.network.tools import catalog as command_catalog_for
 from anthill.reasoning.investigation import associate_read
@@ -76,24 +73,7 @@ def runtime_hooks(
     catalog = partial(command_catalog_for, read_gateway=read_gateway)
 
     def select_tools(tx, case_id, actor, available):
-        if "read_cli" not in available:
-            return available
-        _, refresh = read_access(tx, case_id, actor)
-        wire, *binders = available["read_cli"]
-        wire = deepcopy(wire)
-        fields = wire["function"]["parameters"]["properties"]
-        if not refresh:
-            if command_catalog is not None:
-                wire["function"]["description"] = STATIC_CLI_DESCRIPTION
-            fields.pop("refresh_reason", None)
-        if "read_observation" not in available:
-            wire["function"]["description"] = (
-                "Read authorized CLI status and observation metadata. Raw output is disabled. "
-                "No output or a failed read cannot establish absence."
-            )
-        if tx.instances(case_id)[actor]["task_id"] is None:
-            fields.pop("hypothesis_refs", None)
-        return {**available, "read_cli": (wire, *binders)}
+        return available
 
     project_history, recalled_message, interaction = history_hooks(
         authorize=authorize, resolve=resolve, material=material, catalog=catalog,
@@ -105,14 +85,18 @@ def runtime_hooks(
         decision_source=decision_source,
     )
 
-    archive = dict(
-        store=store, allow_model_raw_output=allow_model_raw_output,
-    )
-    network_read = partial(
-        prepare_read, associate=associate_read, read_gateway=read_gateway, read_access=read_access,
-        read_seconds=read_seconds,
-        deliver_stdout=partial(deliver_stdout, material=material, **archive),
-    )
+    def observation_context(tx, case_id, actor):
+        visible = ObservationVisibility(tx, case_id, actor)
+        return ToolContext(
+            case_id=case_id, agent_id=actor, role=tx.instances(case_id)[actor]["capability"],
+            cli=ReadCliCapability(tx, case_id, actor, read_gateway=read_gateway,
+                read_access=read_access, read_seconds=read_seconds, associate=associate_read,
+                store=store, material=material, allow_model_raw_output=allow_model_raw_output),
+            observation=ObservationReadCapability(tx, case_id, actor, store=store,
+                allow_text=allow_model_raw_output, visible=visible),
+            search=SearchAccess(tx, case_id, actor, store=store, allow_text=allow_model_raw_output,
+                visible=visible),
+        )
 
     def hypothesis_context(tx, case_id, actor):
         _, read_capture = validation_sources(tx, case_id)
@@ -182,13 +166,9 @@ def runtime_hooks(
             recall, snapshot=snapshot, recalled_message=recalled_message,
             interaction=interaction,
         ), foldable=True),
-        _tool("search_observations", SearchObservations, partial(
-            prepare_archive_search, store=store, allow_text=allow_model_raw_output,
-        ), external=True, foldable=True),
-        _tool("read_observation", ReadObservation, partial(
-            read_observation, **archive,
-        ), external=True, foldable=True),
-        _tool("read_cli", AttributedRead, network_read, external=True, foldable=True),
+        register_feedback_tool(SearchObservationsTool(), observation_context),
+        register_feedback_tool(ReadObservationTool(), observation_context),
+        register_feedback_tool(ReadCliTool(), observation_context, external=True),
     ])
     return {
         "validate_report": partial(admit_report, snapshot=snapshot),

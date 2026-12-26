@@ -19,23 +19,17 @@ from anthill.communication.tools import (
     communication_rejection,
 )
 from anthill.context.feedback import REPEATED_DENIAL, rejection_signature
-from anthill.context.history import historical_sources
-from anthill.context.material_ranges import Ranges, Source, Span
+from anthill.context.material_ranges import Ranges
 from anthill.context.tools import PERMISSION_GUIDANCE as CONTEXT_GUIDANCE
 from anthill.contracts.references import ReferenceIssue
-from anthill.evidence.anchors import capture_for
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES
-from anthill.evidence.search import SearchSourcesDenied
 from anthill.evidence.tools import (
     PERMISSION_GUIDANCE as EVIDENCE_GUIDANCE,
     EvidenceRangeError,
-    ReadObservation,
-    explain_empty_range,
 )
 from anthill.host.history import CANCEL_EVENTS, COGNITION_WRITE_TOOLS
-from anthill.host.policy import authorized_stdout
 from anthill.host.tools import ACTIONS, tool_arguments
 from anthill.host.validation import protocol_issue, rejection_result, validation_detail
 from anthill.network.tools import (
@@ -89,8 +83,6 @@ def material_action(action):
         or (name == "read_cli" and result.get("status") == "SUCCEEDED"
             and not result.get("error_code"))
         or name == "inspect_evidence" and result.get("text") is not None
-        or (name == "recall_context" and "_interaction_page" in result
-            and result["target"]["ref"].startswith("historical:"))
     )
 
 
@@ -101,30 +93,12 @@ def material_meaningful(action):
 
 
 def uses_paged_material(action):
-    """Historical page addressing is decided inside the legacy result payload."""
-    result = action.get("result") or {}
-    return result.get("status") == "HISTORICAL_ONLY" or action["name"] == "recall_context"
+    """Recalled interaction pages do not introduce raw material ranges."""
+    return action["name"] == "recall_context"
 
 
 def paged_material(tx, case_id, action, prior):
-    """Available ranges for a legacy historical page or recalled interaction page."""
-    result = action["result"]
-    page = result
-    if action["name"] == "recall_context":
-        events = tx.actor_events(case_id, action["actor"], kinds=("action",))
-        pages = historical_sources([*events, (None, action)])
-        page = pages.get((action["turn"], action["ordinal"]))
-        if not page:
-            return Ranges()
-    span = tx.span(case_id, page["evidence_id"])
-    if span is None:
-        return Ranges()
-    observation = tx.observation(case_id, span.observation_id)
-    if not authorized_stdout(tx.get(case_id), observation):
-        return Ranges()
-    raw = capture_for(observation, span)
-    source = Source(case_id, span.observation_id, raw.digest, span.stream)
-    return Ranges([Span(source, *page["byte_range"])]) - prior.visible
+    return Ranges()
 
 
 def recovery_progress(event):
@@ -285,49 +259,6 @@ def has_guarded_read(tools):
     return "read_observation" in tools
 
 
-def visible_repeat(tx, case_id, actor, invocation, args):
-    """Only throttle an exact cache hit covered by this turn's raw receipts."""
-    from datetime import UTC, datetime, timedelta
-
-    from anthill.evidence.sources import delivered_archive_ranges
-    from anthill.evidence.windows import cached_window
-
-    proposal = ReadObservation.model_validate(args)
-    if tx.pending(case_id, actor):
-        return False
-    for item in invocation["read_guard"]:
-        owner, reply, finished = tx.turn(case_id, item["turn"])
-        if owner != actor or not finished:
-            continue
-        call = reply["tool_calls"][item["ordinal"]]
-        _, previous = tool_arguments(call, {"read_observation"})
-        prior = ReadObservation.model_validate(previous)
-        if proposal.model_dump(exclude={"purpose"}) != prior.model_dump(exclude={"purpose"}):
-            continue
-        result = tx.actions(case_id, item["turn"])[item["ordinal"]]["result"]
-        oid = proposal.observation
-        source = tx.observation(case_id, oid)
-        if not authorized_stdout(tx.get(case_id), source):
-            return False
-        now = datetime.now(UTC)
-        if not now - timedelta(minutes=10) <= source.collected_at <= now:
-            return False
-        ref = next(r for r in source.outputs if r.stream == "stdout")
-        stamp = tx.raw_outputs(case_id).archive_stamp(ref.digest, ref.captured_bytes)
-        if ref.digest != result["_archive_digest"] or list(stamp) != result.get("_archive_stamp"):
-            return False
-        bounds = (result["start_byte"], result["end_byte"])
-        selectors = proposal.line_selector() if proposal.lines else {"byte_range": bounds}
-        hit = cached_window(tx, case_id, actor, oid, ref, bounds, selectors, stamp)
-        if not hit or hit["material_ref"] != result["material_ref"]:
-            return False
-        visible = delivered_archive_ranges(
-            tx, case_id, actor, oid, "stdout", ref.digest, visible_only=True,
-        )
-        return not range_gaps(bounds, visible)
-    return False
-
-
 def validation_rejection(tx, case_id, name, args, error, schema):
     """Legacy validation rejection plus tool-specific corrective detail."""
     argument_issue = protocol_issue(args, schema)
@@ -335,8 +266,6 @@ def validation_rejection(tx, case_id, name, args, error, schema):
         "outcome": "REJECTED", "reason_code": "INVALID_ACTION",
         "detail": validation_detail(error, schema, redact_unknown=True),
     }
-    if name == "read_observation":
-        explain_empty_range(tx, case_id, args, feedback["detail"])
     return feedback, argument_issue
 
 
@@ -358,9 +287,7 @@ def permission_rejection(name, args, error):
     code = str(error)
     guidance = PUBLIC_PERMISSION_GUIDANCE.get(code)
     feedback = {"outcome": "REJECTED", "reason_code": code if guidance else "POLICY_DENIED"}
-    if isinstance(error, SearchSourcesDenied):
-        feedback.update(detail=error.detail, guidance=error.guidance)
-    elif name == "read_cli" and code.startswith((
+    if name == "read_cli" and code.startswith((
         "device read denied:", "device not readable:",
     )):
         feedback["detail"] = [{

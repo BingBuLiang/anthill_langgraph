@@ -222,6 +222,16 @@ def authorize_observation(task, observation):
     return True
 
 
+def authorized_observation_stdout(case, observation) -> bool:
+    """Authorize a captured observation independently of command success."""
+    return (
+        observation is not None
+        and observation.case_id == case.case_id
+        and any(ref.stream == "stdout" for ref in observation.outputs)
+        and authorize_observation(case.task, observation)
+    )
+
+
 def authorized_stdout(case, observation) -> bool:
     """Check both the requested scope and the physical capture, including historical reads."""
     return (

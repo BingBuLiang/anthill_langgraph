@@ -49,7 +49,7 @@ def actor_recall(tx, case_id, actor, selection, *, structure=None, message=None,
     if interaction and ref.startswith("T") and ref[1:].isdecimal():
         ref = next((turn for turn, short in turn_refs(tx, case_id, actor).items()
                     if short == ref), ref)
-    if interaction and (ref == "history" or ref.startswith("historical:") or any(
+    if interaction and (ref == "history" or any(
         row.get("turn") == ref
         for _, row in tx.actor_events(case_id, actor, kinds=("delivery", "response"))
     )):

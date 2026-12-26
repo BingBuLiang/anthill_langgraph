@@ -1157,6 +1157,7 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
                 event = complete_external(
                     tx, case_id, turn, ordinal, commit, value, error,
                     admit_read=admit_read if final and not progressed else None,
+                    registry=registry if registry is not None else available,
                 )
                 if event is not None:
                     account_read(tx, event)

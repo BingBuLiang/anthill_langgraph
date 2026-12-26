@@ -13,7 +13,6 @@ from anthill.case.records import CaseStatus
 from anthill.communication.tools import close_request, send
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue
-from anthill.evidence.tools import ReadObservation
 from anthill.host.budget import BudgetLedger, BudgetResource
 from anthill.host.cognition_refs import bind_refs
 from anthill.host.coverage import complete_coverage
@@ -30,9 +29,7 @@ from anthill.host.legacy_contract import (
     permission_rejection,
     savepointless_action,
     validation_rejection,
-    visible_repeat,
 )
-from anthill.host.policy import authorized_stdout
 from anthill.host.tools import ACTIONS, enabled_actions, tool_arguments, validate_action
 from anthill.tools import FeedbackError, ToolFeedback
 from anthill.tools.registry import feedback_metadata, is_external_entry, is_feedback_entry
@@ -331,22 +328,9 @@ def dispatch(
                 for event in prior
             ):
                 raise ValueError("POLICY_DENIED")
-        # Only this archive denial has a side-effect-free authoritative preflight.
-        if (previous_denial and name == "read_observation"
-                and previous_denial["reason_code"] == "ARCHIVE_SOURCE_UNAVAILABLE"):
-            oid = ReadObservation.model_validate(args).observation
-            if not authorized_stdout(tx.get(case_id), tx.observation(case_id, oid)):
-                raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
         # Topology scans charge the Case before the graph delta's own savepoint.
         with nullcontext() if savepointless_action(name) else tx.savepoint():
-            if (name == "read_observation" and invocation.get("read_guard")
-                    and not progressed and visible_repeat(tx, case_id, actor, invocation, args)):
-                feedback = {
-                    "outcome": "REJECTED", "reason_code": REPEATED_READ,
-                    "guidance": "This range is already visible. Use the existing text or inspect "
-                                "a different relevant range to obtain new information.",
-                }
-            elif name == "finish_diagnosis" and is_feedback:
+            if name == "finish_diagnosis" and is_feedback:
                 result = _finish(
                     tx, case_id, actor, finish_references(args), (turn, call["id"]),
                     admit_finish, authorize,
@@ -488,7 +472,8 @@ def dispatch(
     return _record_action(tx, case_id, event, admit_read)
 
 
-def complete_external(tx, case_id, turn, ordinal, commit, value, error, *, admit_read=None):
+def complete_external(tx, case_id, turn, ordinal, commit, value, error, *, admit_read=None,
+                      registry=None):
     """Settle an authorized external read without reviving an ended instance."""
     actor, reply, ended = tx.turn(case_id, turn)
     if ended or not tx.external_started(case_id, turn, ordinal):
@@ -513,14 +498,38 @@ def complete_external(tx, case_id, turn, ordinal, commit, value, error, *, admit
     except (ValueError, RuntimeError, DomainError, TimeoutError):
         logging.exception("External commit failed in %s/%s", turn, ordinal)
         error = "TOOL_ERROR"
-    if isinstance(result, dict) and result.get("status") == "STORAGE_ERROR":
+    name = reply["tool_calls"][ordinal]["function"]["name"]
+    entry = (registry or {}).get(name)
+    if (not (entry and is_feedback_entry(entry)) and isinstance(result, dict)
+            and result.get("status") == "STORAGE_ERROR"):
         terminate(tx, case_id, owner, "STORAGE_ERROR")
         return None
-    if isinstance(result, dict) and result.get("status") == "TOOL_ERROR":
+    if (not (entry and is_feedback_entry(entry)) and isinstance(result, dict)
+            and result.get("status") == "TOOL_ERROR"):
         error = "TOOL_ERROR"
     if late:
         tx.record(case_id, kind="late_return", actor=actor, turn=turn, ordinal=ordinal)
         return None
+    if entry and is_feedback_entry(entry):
+        if error and result is None:
+            public = _public_failure("External execution failed. Do not assume the operation succeeded.")
+            event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal, name=name,
+                         outcome="FAILED", reason_code=error, feedback=public)
+        else:
+            facts = None
+            if isinstance(result, tuple) and len(result) == 2:
+                result, facts = result
+                if not isinstance(facts, dict):
+                    raise ValueError("INVALID_RUNTIME_FACTS")
+            public = result.wire() if hasattr(result, "wire") else result
+            event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal, name=name,
+                         outcome="EXECUTED", feedback=public)
+            if facts:
+                event["runtime_facts"] = facts
+        resident_fields = feedback_metadata(entry).get("resident_fields", ())
+        if resident_fields:
+            event["resident_fields"] = list(resident_fields)
+        return _record_action(tx, case_id, event, admit_read)
     feedback = ({"outcome": "FAILED", "reason_code": error}
                 if error else {"outcome": "EXECUTED", "result": result})
     if error == "TOOL_ERROR":

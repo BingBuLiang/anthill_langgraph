@@ -151,7 +151,7 @@ def raw_spans(tx, case_id, candidates, materials, *, expected=None):
     # A range may be represented by several non-overlapping, verified wire slices.
     parts, windows = {}, {}
     for result in candidates:
-        if not isinstance(result, dict) or result.get("status") == "HISTORICAL_ONLY":
+        if not isinstance(result, dict):
             continue
         pin = result.get("material_ref") or result.get("evidence_ref")
         if pin not in materials or not pin.startswith(("window:", "E")):
@@ -321,7 +321,8 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
         if windows:
             try:
                 with tx.savepoint():
-                    transition, failed = confirmed_features(tx, case_id, actor, windows)
+                    from anthill.host.features import confirmed_material_features
+                    transition, failed = confirmed_material_features(tx, case_id, actor, windows)
             except Exception:
                 logging.exception("Configuration discovery failed for %s", turn)
                 # A mixed delivery can also include non-configuration reads.

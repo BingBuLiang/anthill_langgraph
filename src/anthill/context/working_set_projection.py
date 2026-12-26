@@ -14,7 +14,7 @@ from anthill.evidence.anchors import window_ref
 from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES
 from anthill.evidence.sources import evidence_source
 from anthill.evidence.sources import evidence_coordinates
-from anthill.host.history import covered_spans, evidence_capture, projected_results, raw_spans, search_hits
+from anthill.host.history import covered_spans, projected_results, raw_spans, search_hits
 
 if TYPE_CHECKING:
     from anthill.context.decision_projection import Coverage, Decisions
@@ -169,7 +169,7 @@ def fragments(tx, pieces):
 
 def validate_candidate(tx, choice, view, searches, *, access=None, reductions=(), budget_gaps=None):
     """Recompute actual bytes independently from the structured candidate and the archive."""
-    from anthill.context.checkpoint import _historical_rows, _units
+    from anthill.context.checkpoint import _units
 
     case, actor = choice.scope
     for turn, _, unit in _units(view):
@@ -195,7 +195,7 @@ def validate_candidate(tx, choice, view, searches, *, access=None, reductions=()
     rows = projected_results(view, searches)
     for item in rows:
         if (isinstance(item, dict) and ("text" in item or "text_segments" in item)
-                and "observation_id" in item and item.get("status") != "HISTORICAL_ONLY"
+                and "observation_id" in item
                 and item.get("material_ref") not in pins):
             raise ContractViolation("WORKING_SET_UNBOUND_BODY")
     slices = raw_spans(tx, case, rows, pins)
@@ -218,27 +218,11 @@ def validate_candidate(tx, choice, view, searches, *, access=None, reductions=()
     coords = sorted((s.source.observation_id, s.source.stream, s.start, s.end) for s in observed)
     if coords != sorted(tuple(r[:4]) for r in manifest["resident"]):
         raise ContractViolation("WORKING_SET_PRESENTATION_MISMATCH")
-    if manifest.get("historical") or any(_historical_rows(view)):
-        pages = []
-        for (turn, ordinal), row in _historical_rows(view):
-            pin = row["evidence_id"]
-            if pin in pins or row["current_citation"] is not False or tx.span(case, pin) is None:
-                raise ContractViolation("WORKING_SET_HISTORICAL_RECEIPT")
-            _, bound, raw, left, right, _ = evidence_capture(tx, case, pin)
-            source = Source(case, bound.observation_id, raw.digest, bound.stream)
-            for piece in (row,) if "text" in row else row.get("text_segments", ()):
-                a, b = piece["byte_range"]
-                span = Span(source, a, b)
-                if not left <= a < b <= right:
-                    raise ContractViolation("WORKING_SET_OUT_OF_BOUNDS")
-                expected = "".join(item["text"] for item in fragments(tx, Ranges([span])))
-                if piece["text"] != expected:
-                    raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
-                observed.append(span)
-                pages.append([turn, ordinal, pin, a, b])
-        if pages != manifest.get("historical", []):
-            raise ContractViolation("WORKING_SET_PRESENTATION_MISMATCH")
     actual = Ranges(observed)
+    reuse = Ranges(span for span, reasons in choice.protection_reasons
+                   if any(r.kind == "X" and r.identity.startswith("feedback:") for r in reasons))
+    if not actual.covers(reuse):
+        raise ContractViolation("WORKING_SET_REUSE_UNAVAILABLE")
     if sum(s.end - s.start for s in observed) != sum(s.end - s.start for s in actual.spans):
         raise ContractViolation("WORKING_SET_DUPLICATE")
     omitted = checked_omissions(choice, access, reductions)

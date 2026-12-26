@@ -6,8 +6,9 @@ from json import dumps, loads
 from anthill.case.tools import result_feedback, saved_action_ref
 from anthill.context.decision_history import Delivery, Receipt
 from anthill.context.decision_projection import DecisionInputs
+from anthill.context.material_ranges import Ranges
 from anthill.context.recall import turn_refs
-from anthill.context.working_set_facts import Indeterminate, read_attempts, read_event
+from anthill.context.working_set_facts import Indeterminate, feedback_material, read_attempts, read_event
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
 from anthill.host.budget import BudgetResource
@@ -38,11 +39,21 @@ def decision_manifest(revision, context, tools):
             continue
         # A native index or an acknowledged feedback pointer alone is not a receipt.
         ids = []
+        unavailable = False
         for i, action in enumerate(turn.actions):
             call_id = turn.message["tool_calls"][i]["id"]
             tool = history[pos + i + 1]
             value = loads(tool["content"])
+            if value == {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}:
+                if tool.get("tool_call_id") != call_id:
+                    raise ContractViolation("DECISION_RECEIPT_MISMATCH")
+                unavailable = True
+                continue
             if (feedback := action_feedback(action)) is not None:
+                if action["name"] in {"read_cli", "read_observation", "search_observations"}:
+                    from anthill.context.history import _without_unselected_material
+
+                    feedback = _without_unselected_material(action["name"], feedback)
                 if tool.get("tool_call_id") != call_id or value != feedback:
                     raise ContractViolation("DECISION_RECEIPT_MISMATCH")
             elif (
@@ -53,6 +64,8 @@ def decision_manifest(revision, context, tools):
             ):
                 raise ContractViolation("DECISION_RECEIPT_MISMATCH")
             ids.append(call_id)
+        if unavailable:
+            continue
         receipts[key] = {
             "ids": ids,
             "original": reply.get("content") == turn.message.get("content"),
@@ -74,8 +87,11 @@ def decision_manifest(revision, context, tools):
     }
 
 
-def _unchanged_read(case, reply, actions, before, after, scope):
+def _unchanged_read(tx, case, actor, reply, actions, before, after, scope):
     """Prove both version equality and absence of acquisition or restoration."""
+    from anthill.contracts.errors import DomainError
+    from anthill.host.policy import authorized_observation_stdout
+
     if not scope or after - before:
         return None
     sources = []
@@ -86,14 +102,66 @@ def _unchanged_read(case, reply, actions, before, after, scope):
             args = strict_json(call["function"]["arguments"])
         except (ValueError, RecursionError):
             return None
-        if not isinstance(args, dict) or not isinstance(args.get("observation"), str):
+        if not isinstance(args, dict):
             return None
+        if "feedback" in action:
+            oid, ranges = args.get("observation_id"), args.get("line_range")
+            feedback = action_feedback(action)
+            if (not isinstance(oid, str) or not oid or not isinstance(ranges, list) or not ranges
+                    or action.get("outcome") != "EXECUTED" or not isinstance(feedback, dict)
+                    or feedback.get("status") != "SUCCEEDED" or feedback.get("observation_id") != oid):
+                return None
+            if len(ranges) == 2 and all(type(n) is int for n in ranges):
+                ranges = [ranges]
+            if any(not isinstance(r, list) or len(r) != 2
+                   or any(type(n) is not int for n in r) or not 1 <= r[0] <= r[1]
+                   for r in ranges):
+                return None
+            segments = feedback.get("segments")
+            materials = list(feedback_material(action))
+            if (not isinstance(segments, list) or not segments or len(materials) != len(segments)
+                    or any(row.get("observation_id") != oid for row, _ in materials)
+                    or action.get("actor") != actor):
+                return None
+            observation = tx.observation(case, oid)
+            raw = next((r for r in observation.outputs if r.stream == "stdout"), None) if observation else None
+            if (not observation or not raw or not authorized_observation_stdout(tx.get(case), observation)
+                    or any(row["_archive_digest"] != raw.digest for row, _ in materials)):
+                return None
+            clipped = [(a, min(b, raw.total_lines)) for a, b in sorted(ranges) if a <= raw.total_lines]
+            merged = []
+            for first, last in clipped:
+                if merged and first <= merged[-1][1]:
+                    merged[-1][1] = max(last, merged[-1][1])
+                else:
+                    merged.append([first, last])
+            if [item.get("line_range") for item in segments] != merged:
+                return None
+            try:
+                archive = tx.raw_outputs(case)
+                for (row, text), lines in zip(materials, merged, strict=True):
+                    if (row.get("line_range") != lines or tuple(archive.line_range(
+                            raw.digest, raw.captured_bytes, *lines,
+                            index_digest=raw.index_digest, total_lines=raw.total_lines,
+                    )) != (row["start_byte"], row["end_byte"])):
+                        return None
+                    data = archive.read_range(raw.digest, raw.captured_bytes,
+                                              row["start_byte"], row["end_byte"],
+                                              observation_window=True).data
+                    if data != text.encode():
+                        return None
+            except (DomainError, OSError, ValueError):
+                return None
+        else:
+            oid = args.get("observation")
+            if not isinstance(oid, str):
+                return None
         # Bind even denials to an immutable source present at decision time.
         # A matching Observation created later cannot prove an earlier version.
         spans = [
             (s.source.blob_digest, s.start, s.end)
             for s in before.spans
-            if s.source.observation_id == args["observation"] and s.source.stream == "stdout"
+            if s.source.case_id == case and s.source.observation_id == oid and s.source.stream == "stdout"
         ]
         if not spans:
             return None
@@ -173,11 +241,13 @@ def decision_inputs(tx, case, actor, *, allow_absent_content=False):
             batch = [actions[origin, i] for i in range(len(proof["ids"]))]
             receipts = tuple(Receipt(i, call, batch[i][0]) for i, call in enumerate(proof["ids"]))
             revision = _unchanged_read(
+                tx,
                 case,
+                actor,
                 reply,
                 [a for _, a in batch],
-                attempts[origin].actual,
-                attempts[turn].actual,
+                Ranges(span for _, span in attempts[origin].references),
+                Ranges(span for _, span in attempts[turn].references),
                 proven.get(origin, {}).get("read_scope"),
             )
             if revision:

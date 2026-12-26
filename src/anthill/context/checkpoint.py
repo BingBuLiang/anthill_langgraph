@@ -8,7 +8,7 @@ from anthill.case.tools import saved_action_ref
 from anthill.context.decision_projection import investigation_sources
 from anthill.context.decision_projection import prepare as native_messages
 from anthill.context.decision_selection import classify
-from anthill.context.history import historical_item, material_sources, trial_history
+from anthill.context.history import material_sources, trial_history
 from anthill.context.ledger import compact_ledger
 from anthill.context.working_set_projection import RequestRevision
 from anthill.contracts.base import strict_json
@@ -258,7 +258,6 @@ def _compact(record, index=()):
             elif (
                 name == "recall_context"
                 and ("item_range" in value or "history" in value or "actions" in value)
-                and historical_item(value) is None
             ):
                 value = {
                     k: v
@@ -340,13 +339,6 @@ def _record(turn, sequence, batch, *, source=None, resident_fields=None, foldabl
             if detached:
                 bodies.append({"action": [sequence, len(actions)], **detached})
                 value["resident_body"] = True
-            elif (item := historical_item(value)) is not None:
-                body = {k: item.pop(k) for k in ("text", "text_segments") if k in item}
-                if body:
-                    bodies.append(
-                        {"action": [sequence, len(actions)], **body, "current_citation": False}
-                    )
-                    item["resident_body"] = True
             elif "text" in value or "text_segments" in value:
                 if not value.get("material_ref"):
                     return None
@@ -493,9 +485,6 @@ def present(output, units, state, *, foldable=None):
         ],
         "outstanding": outstanding,
     }
-    historical = list(_historical_ranges(output))
-    if historical:
-        revision["presentation"]["historical"] = historical
     if state["light"]:
         sources = {}
         for row in output.get("observation_summary", ()):
@@ -606,34 +595,6 @@ def _actions(view):
             yield turn, ordinal, action
 
 
-def _historical_rows(view):
-    sequences = dict(view["source_revision"]["units"])
-    bodies = {
-        tuple(row["action"]): row for row in view.get("resident_material", ()) if "action" in row
-    }
-    for turn, ordinal, action in _actions(view):
-        result = action.get("result")
-        if result is None and "outcome" not in action:
-            result = action
-        item = historical_item(result)
-        if item is None:
-            continue
-        row = item.copy()
-        if row.pop("resident_body", False):
-            body = bodies.get((sequences[turn], ordinal), {})
-            row.update(
-                {k: body[k] for k in ("text", "text_segments", "current_citation") if k in body}
-            )
-        yield (turn, ordinal), row
-
-
-def _historical_ranges(view):
-    for (turn, ordinal), row in _historical_rows(view):
-        pieces = (row,) if "text" in row else row.get("text_segments", ())
-        for piece in pieces:
-            yield [turn, ordinal, row["evidence_id"], *piece["byte_range"]]
-
-
 def _valid_bodies(after):
     """Bind each detached payload to exactly one displayed action."""
 
@@ -643,7 +604,7 @@ def _valid_bodies(after):
             result = action.get("result")
             if result is None and "outcome" not in action:
                 result = action
-            row = historical_item(result) or result
+            row = result
             if not isinstance(row, dict) or not row.get("resident_body"):
                 continue
             body = next(bodies, None)
@@ -653,10 +614,6 @@ def _valid_bodies(after):
                 if body.get("material_ref") != pin:
                     return False
             elif body.get("action") != [item["sequence"], ordinal]:
-                return False
-            elif (
-                row.get("status") == "HISTORICAL_ONLY" and body.get("current_citation") is not False
-            ):
                 return False
     return next(bodies, None) is None
 
@@ -669,10 +626,8 @@ def _preserves(before, after, change, candidate):
     manifest = revision["presentation"]
     if revision.get("origins") != before["source_revision"]["origins"]:
         return False
-    if manifest.get("historical", []) != list(_historical_ranges(after)):
-        return False
     if any(manifest.get(k) != before["source_revision"]["presentation"].get(k)
-           for k in ("resident", "outstanding", "historical", "ws_protected_before")):
+           for k in ("resident", "outstanding", "ws_protected_before")):
         return False
     if any(before.get(k) != after.get(k)
            for k in ("material_refs", "undelivered", "evidence_bodies")):

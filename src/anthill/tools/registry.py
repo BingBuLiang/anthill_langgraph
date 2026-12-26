@@ -75,18 +75,22 @@ def register_tool(
     return name, entry
 
 
-def register_feedback_tool(tool, context_factory: Callable) -> tuple:
-    """Register a Tool object whose execute returns ToolFeedback directly."""
+def register_feedback_tool(tool, context_factory: Callable, *, external: bool = False) -> tuple:
+    """Register a feedback tool; external tools prepare (perform, commit) callbacks."""
     schema = tool_wire(tool.name, tool.input_model, tool.description)
 
     def bind(tx, case_id, actor, arguments):
         feedback = tool.execute(arguments, context_factory(tx, case_id, actor))
+        if external:
+            return feedback
         if isinstance(feedback, tuple) and len(feedback) == 2:
             public, facts = feedback
             return (public.wire() if hasattr(public, "wire") else public), facts
         return feedback.wire() if hasattr(feedback, "wire") else feedback
 
     metadata = _feedback_metadata(tool)
+    if external:
+        metadata["external"] = True
     declare_metadata(tool.name, metadata)
     return tool.name, (schema, bind, FEEDBACK_CONTRACT, metadata)
 
@@ -106,7 +110,9 @@ def is_feedback_entry(entry) -> bool:
 
 
 def is_external_entry(entry) -> bool:
-    return len(entry) > 2 and entry[2] == EXTERNAL_CONTRACT
+    return (len(entry) > 2 and entry[2] == EXTERNAL_CONTRACT) or bool(
+        tool_metadata(entry).get("external")
+    )
 
 
 def tool_metadata(entry) -> dict[str, Any]:

@@ -60,6 +60,92 @@ def publish_features(tx, graph, device, added):
         tx.enqueue(case_id, actor, seq)
 
 
+def confirmed_material_features(tx, case_id, actor, origins, *, retry=False):
+    """Detect only confirmed window slices bound to this actor's original feedback."""
+    from anthill.context.working_set_facts import feedback_material
+    from anthill.evidence.capture import is_configuration_source
+    from anthill.network.feature_detector import detect_features
+    from anthill.topology.feature_enrichment import confirmed_features
+    from anthill.topology.versions import topology_version
+
+    legacy, modern = set(), set()
+    for origin in origins:
+        turn, ordinal, _ = origin
+        action = tx.actions(case_id, turn)[ordinal]
+        (modern if "feedback" in action else legacy).add(origin)
+    initial = tx.topology(case_id)
+    transition, failed = confirmed_features(tx, case_id, actor, legacy, retry=retry) if legacy else (None, set())
+    graph = tx.topology(case_id)
+    task_id = tx.instances(case_id)[actor]["task_id"]
+    detected, sources = {}, {}
+    for origin in sorted(modern):
+        try:
+            turn, ordinal, pin = origin
+            action = tx.actions(case_id, turn)[ordinal]
+            if (action["actor"] != actor or action["ordinal"] != ordinal
+                    or action["outcome"] != "EXECUTED"):
+                raise ValueError("Invalid material origin")
+            _, oid, left, right = pin.split(":")
+            left, right = int(left), int(right)
+            row = tx.observation(case_id, oid)
+            if row is None or not is_configuration_source(row):
+                continue
+            match = next(((meta, text) for meta, text in feedback_material(action)
+                          if meta["observation_id"] == oid
+                          and meta["start_byte"] <= left < right <= meta["end_byte"]), None)
+            if match is None:
+                raise ValueError("Unbound delivered material")
+            meta, text = match
+            raw = next(r for r in row.outputs if r.stream == meta["stream"])
+            if raw.digest != meta["_archive_digest"]:
+                raise ValueError("Changed material source")
+            data = text.encode()[left-meta["start_byte"]:right-meta["start_byte"]]
+            store = tx.raw_outputs(case_id)
+            archive = store.read_range(raw.digest, raw.captured_bytes, left, right,
+                                       observation_window=True).data
+            if archive != data:
+                raise ValueError("Changed delivered material")
+            # Resolve the start from the authenticated line index, without reading
+            # bytes preceding the delivered window. Unavailable indexes fail closed.
+            line_start = left == 0
+            if not line_start and raw.index_digest and raw.total_lines:
+                low, high = 1, raw.total_lines
+                while low <= high:
+                    middle = (low + high) // 2
+                    start, _ = store.line_range(raw.digest, raw.captured_bytes, middle, middle,
+                                                index_digest=raw.index_digest, total_lines=raw.total_lines)
+                    if start == left:
+                        line_start = True
+                        break
+                    if start < left:
+                        low = middle + 1
+                    else:
+                        high = middle - 1
+            # A partial window may start inside a description or end inside a
+            # longer command. Neither fragment establishes a complete command.
+            complete = data
+            if not line_start:
+                _, separator, complete = complete.partition(b"\n")
+                if not separator:
+                    complete = b""
+            if right < raw.captured_bytes and complete and not complete.endswith(b"\n"):
+                complete = complete.rpartition(b"\n")[0]
+            device = row.device.upper()
+            detected.setdefault(device, {})
+            for name in detect_features(complete.decode()):
+                detected.setdefault(device, {}).setdefault(name, oid)
+                sources.setdefault(device, {}).setdefault(name, []).append(
+                    {"task_id": task_id, "actor": actor, "origin": list(origin)})
+        except Exception:
+            logging.exception("Configuration discovery failed for %s", origin)
+            failed.add(origin)
+    for device, features in detected.items():
+        graph = merge_features(tx, graph, device, features, task_id=task_id, sources=sources.get(device))
+    first, last = (topology_version(g.model_dump(mode="json")) for g in (initial, graph))
+    transition = [first, last] if first != last else None
+    return transition, failed
+
+
 def retry_features(tx, case_id, authorize, *, turn=None):
     """One pass after this turn's actions, or over durable gaps on explicit restart."""
     pending, staged = tx.feature_backlog(case_id)
@@ -96,7 +182,7 @@ def retry_features(tx, case_id, authorize, *, turn=None):
             continue
         try:
             with tx.savepoint():
-                _, failed = history.confirmed_features(tx, case_id, actor, windows, retry=True)
+                _, failed = confirmed_material_features(tx, case_id, actor, windows, retry=True)
                 if failed != windows:
                     tx.record(case_id, kind="pending_feature_detection", actor=actor,
                               origins=sorted(pending[actor] - (windows - failed)))

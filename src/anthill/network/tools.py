@@ -5,28 +5,24 @@ from difflib import SequenceMatcher
 from json import loads
 from sqlite3 import DatabaseError
 from time import time
-from types import SimpleNamespace
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from pydantic import Field, JsonValue
+from pydantic import Field, JsonValue, ValidationError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.evidence.observations import (
-    InMemoryObservationStore,
-    ObservationRecord,
-    ObservationStatus,
-)
+from anthill.evidence.observations import InMemoryObservationStore
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 from anthill.host.budget import BudgetResource, charge, reservation_key, reserve_tool, settle_tool
 from anthill.host.history import delivered_requests
 from anthill.host.policy import require_current_basis
-from anthill.host.tools import tool_failure
 from anthill.network.acquisition import AcquisitionResult
 from anthill.network.errors import CliCommandDenied
 from anthill.network.reads import ReadRequest
 from anthill.reasoning.records import Text as HypothesisRef
+from anthill.tools import ToolContext
+from anthill.tools.feedback import FeedbackError, ToolFeedback
 
 Text = Annotated[str, Field(min_length=1, max_length=1600, pattern=r"\S")]
 
@@ -68,41 +64,6 @@ def list_commands(case, device: str, gateway) -> list[str]:
     return list(commands)
 
 
-class ReadFeedback(StrictModel):
-    """Execution feedback for one read, including cached observations."""
-
-    request: ReadRequest
-    observation_id: str
-    status: ObservationStatus
-    error_code: str | None = None
-    truncated: bool
-    adapter_calls: int = Field(ge=0, le=1)
-    physical_reads: int | None = Field(default=None, ge=0, le=1)
-    reused: bool = False
-
-
-def read_feedback(
-    observation: ObservationRecord, request: ReadRequest, *, reused=False,
-    acquisition: AcquisitionResult | None = None,
-) -> ReadFeedback:
-    error = observation.error or (acquisition.archive_error if acquisition else None)
-    command = acquisition.cli_status if acquisition else None
-    if not error and command in {"COMMAND_ERROR", "EMPTY_OUTPUT"}:
-        error = command
-    return ReadFeedback(
-        request=request,
-        observation_id=observation.observation_id,
-        status=observation.status,
-        truncated=(acquisition.truncated if acquisition else False)
-                  or any(ref.truncated for ref in observation.outputs),
-        error_code=error,
-        adapter_calls=int(acquisition is not None and acquisition.executor is not None and not reused),
-        reused=reused,
-        physical_reads=(0 if reused else int(acquisition.dispatched)
-                        if acquisition and acquisition.dispatched is not None else None),
-    )
-
-
 _HypothesisRefs = Annotated[
     tuple[HypothesisRef, ...],
     Field(max_length=4, description="Use current delivered versions (H1@1). "
@@ -136,109 +97,200 @@ class AttributedRead(CliReadProposal):
     hypothesis_refs: _HypothesisRefs = ()
 
 
-def prepare_read(tx, case_id, actor, proposal: AttributedRead, *,
-                 read_gateway, read_access, read_seconds, deliver_stdout, associate):
-    """Return the external operation and its transactional completion callback."""
-    require_current_basis(tx, case_id, actor, topology=False)
-    case = tx.get(case_id)
-    request_id = f"read:{uuid4().hex}"
-    observations = InMemoryObservationStore()
-    gateway = read_gateway(case, observations, actor)
-    _, refresh = read_access(tx, case_id, actor, gateway=gateway)
-    instance = tx.instances(case_id)[actor]
-    if not refresh and "refresh_reason" in proposal.model_fields_set:
-        raise tool_failure("UNSUPPORTED_FIELD", "refresh_reason",
-                           "This environment is static. Omit refresh_reason and reuse its observations.")
-    if instance["task_id"] is None and "hypothesis_refs" in proposal.model_fields_set:
-        raise tool_failure("UNSUPPORTED_FIELD", "hypothesis_refs",
-                           "No diagnostic task is assigned. Omit hypothesis_refs.")
-    requests = delivered_requests(tx, case_id, actor) & tx.relations(case_id).keys()
-    binding = next(iter(requests)) if len(requests) == 1 else None
-    try:
-        request, _ = gateway.admit_cli_request(ReadRequest(
-            case_id=case_id, request_id=request_id, device=proposal.device,
-            command=proposal.command, task_ref=binding,
-        ))
-    except CliCommandDenied as exc:
-        if exc.code == "COMMAND_FAMILY_DENIED" and not refresh:
-            exc.allowed_commands = gateway.replay_commands(
-                proposal.device, case_id=case_id,
-                authorized=(proposal.device in case.task.readable_devices), permits=None,
-            ) or ()
-        raise
-    attribute = associate(tx, case_id, actor, proposal, instance["capability"], binding)
-    seconds = max(0, tx.execution(case_id)[1]["deadline"] - time())
-    if read_seconds is not None:
-        seconds = min(seconds, read_seconds)
+class ReadCliInput(StrictModel):
+    """Execute one authorized read-only CLI command."""
 
-    def reusable(current):
-        # Observation records do not carry version anchors; never guess freshness.
-        return None
+    device: _Device
+    command: Text = Field(description="One permitted read-only command for this device.")
+    purpose: Text = Field(description=_READ_PURPOSE)
 
-    if not proposal.refresh_reason and (previous := reusable(tx)) is not None:
-        async def load():
-            return previous
 
-        def commit_reuse(fresh, value, error):
-            if error or value is None:
-                return {"status": error}
-            if reusable(fresh) != previous:
-                raise ContractViolation("READ_REUSE_INVALIDATED")
-            if not attribute(fresh, previous.observation_id):
-                return {"observation_id": previous.observation_id, "status": "READ_CONTEXT_CHANGED"}
-            result = read_feedback(previous, request, reused=True).model_dump(mode="json")
-            return deliver_stdout(fresh, case_id, actor, previous, result)
+class CliFeedbackError(FeedbackError):
+    allowed_commands: list[str] | None = None
 
-        return load, commit_reuse
 
-    reservation = reservation_key(case_id, request_id)
-    reserve_tool(tx, case_id, {BudgetResource.NETWORK_READ: 1}, reservation)
+class ReadCliFeedback(ToolFeedback):
+    errors: list[CliFeedbackError] | None = None
+    observation_id: str | None = None
+    command_status: Literal["SUCCEEDED", "FAILED", "TIMED_OUT", "PERMISSION_DENIED", "UNSUPPORTED"] | None = None
+    collected_at: str | None = None
+    total_lines: int | None = None
+    lines_read: tuple[int, int] | None = None
+    text: str | None = None
+    truncated: bool | None = None
+    note: str | None = None
 
-    async def run():
-        return await gateway.read(request, timeout_seconds=seconds)
 
-    def commit(fresh, value, error):
-        if value is None:
-            if gateway.was_dispatched(request_id):
+class ReadCliTool:
+    name = "read_cli"
+    description = (
+        "Execute a permitted read-only CLI command on a device and save its observation. "
+        "Output is limited to the first 50 complete lines; use read_observation for more. "
+        "Failed, empty, or truncated output does not establish absence."
+    )
+    input_model = ReadCliInput
+    resident_fields = ("text",)
+    foldable = True
+
+    def execute(self, arguments, context: ToolContext):
+        try:
+            request = self.input_model.model_validate(arguments)
+        except ValidationError as exc:
+            errors = [CliFeedbackError(path=".".join(map(str, issue["loc"])) or None,
+                                    message=issue["msg"]) for issue in exc.errors()]
+            async def invalid():
+                return None
+            def reject(_tx, _value, _error):
+                return ReadCliFeedback(status="FAILED", errors=errors)
+            return invalid, reject
+        if not context.cli:
+            async def unavailable():
+                return None
+            def reject_unavailable(_tx, _value, _error):
+                return ReadCliFeedback(status="FAILED", errors=[CliFeedbackError(
+                    message="CLI access is unavailable for this instance.")])
+            return unavailable, reject_unavailable
+        try:
+            return context.cli.prepare(request)
+        except CliCommandDenied as exc:
+            allowed = list(exc.allowed_commands or ())
+            async def denied():
+                return None
+            def reject_denied(_tx, _value, _error):
+                return ReadCliFeedback(status="FAILED", errors=[CliFeedbackError(
+                    path="command", allowed_commands=allowed or None,
+                    message="The command is not authorized for this device. "
+                            "Choose an exact permitted command." if allowed else
+                            "The command is not authorized. Choose a permitted read-only command."
+                )])
+            return denied, reject_denied
+
+
+class ReadCliCapability:
+    """Case-scoped execution and archive publication, without exposing Host to the tool."""
+
+    def __init__(self, tx, case_id, actor, *, read_gateway, read_access, read_seconds,
+                 associate, store, material, allow_model_raw_output):
+        self.tx, self.case_id, self.actor = tx, case_id, actor
+        self.read_gateway, self.read_access, self.read_seconds = read_gateway, read_access, read_seconds
+        self.associate, self.store, self.material = associate, store, material
+        self.allow_model_raw_output = allow_model_raw_output
+
+    def prepare(self, proposal: ReadCliInput):
+        tx, case_id, actor = self.tx, self.case_id, self.actor
+        require_current_basis(tx, case_id, actor, topology=False)
+        case = tx.get(case_id)
+        request_id = f"read:{uuid4().hex}"
+        gateway = self.read_gateway(case, InMemoryObservationStore(), actor)
+        _, refresh = self.read_access(tx, case_id, actor, gateway=gateway)
+        requests = delivered_requests(tx, case_id, actor) & tx.relations(case_id).keys()
+        binding = next(iter(requests)) if len(requests) == 1 else None
+        try:
+            request, _ = gateway.admit_cli_request(ReadRequest(
+                case_id=case_id, request_id=request_id, device=proposal.device,
+                command=proposal.command, task_ref=binding,
+            ))
+        except CliCommandDenied as exc:
+            if exc.code == "COMMAND_FAMILY_DENIED" and not refresh:
+                exc.allowed_commands = gateway.replay_commands(
+                    proposal.device, case_id=case_id,
+                    authorized=proposal.device in case.task.readable_devices, permits=None,
+                ) or ()
+            raise
+        instance = tx.instances(case_id)[actor]
+        attribution = self.associate(tx, case_id, actor, AttributedRead(
+            device=proposal.device, command=proposal.command, purpose=proposal.purpose,
+        ), instance["capability"], binding)
+        seconds = max(0, tx.execution(case_id)[1]["deadline"] - time())
+        if self.read_seconds is not None:
+            seconds = min(seconds, self.read_seconds)
+        reservation = reservation_key(case_id, request_id)
+        reserve_tool(tx, case_id, {BudgetResource.NETWORK_READ: 1}, reservation)
+
+        async def run():
+            return await gateway.read(request, timeout_seconds=seconds)
+
+        def commit(fresh, value, error):
+            if value is None and gateway.was_dispatched(request_id):
                 fresh.record(case_id, kind="read_unconfirmed", actor=actor,
                              turn=fresh.instances(case_id)[actor]["turn"], reservation=reservation)
-                return {"status": error, "usage_uncertain": True}
-            count, observation = 0, None
-        else:
-            if not isinstance(value, AcquisitionResult) or value.request_id != request.request_id:
+                return ReadCliFeedback(status="FAILED", errors=[CliFeedbackError(
+                    message="读取已下发但结果未确认；不要直接重试，也不能推断网络状态。")])
+            if value is not None and (not isinstance(value, AcquisitionResult)
+                                      or value.request_id != request_id):
                 raise ContractViolation("OBSERVATION_REQUEST_MISMATCH")
-            count = int(value.dispatched) if value.dispatched is not None else int(value.executor is not None)
-            observation = value
-        settle_tool(fresh, case_id, reservation, {BudgetResource.NETWORK_READ: count})
-        # A valid adapter response fixes usage even if local publication fails.
-        try:
-            with fresh.savepoint():
-                return publish(fresh, observation, error)
-        except DatabaseError:
-            logging.exception("Storage failure publishing read %s", request_id)
-            return {"status": "STORAGE_ERROR"}
-        except Exception:
-            logging.exception("Could not publish read %s", request_id)
-            return {"status": "TOOL_ERROR"}
+            count = (int(value.dispatched) if value.dispatched is not None
+                     else int(value.executor is not None)) if value is not None else 0
+            settle_tool(fresh, case_id, reservation, {BudgetResource.NETWORK_READ: count})
+            if error or value is None:
+                return ReadCliFeedback(status="FAILED", errors=[CliFeedbackError(
+                    message="读取未完成；请检查设备或稍后重试，不能据此推断网络状态。")])
+            try:
+                with fresh.savepoint():
+                    current = fresh.get(case_id)
+                    if current.revision != case.revision or current.task != case.task:
+                        fresh.record(case_id, kind="read_context_changed", actor=actor,
+                                     acquisition_id=value.acquisition_id,
+                                     reason_code="MODEL_CASE_CONTEXT_CHANGED")
+                        return ReadCliFeedback(status="FAILED", errors=[CliFeedbackError(
+                            message="案件上下文已变更；请在当前上下文重新检查读取需求。")])
+                    observation = fresh.register_acquisition(request, value)
+                    if not attribution(fresh, observation.observation_id):
+                        return ReadCliFeedback(status="FAILED", errors=[CliFeedbackError(
+                            message="读取上下文已变更；请重新检查当前诊断任务。")])
+                    return self._feedback(fresh, observation, value)
+            except DatabaseError:
+                logging.exception("Storage failure publishing read %s", request_id)
+                return ReadCliFeedback(status="FAILED", errors=[CliFeedbackError(
+                    message="保存观测失败；请检查存储状态后再试。")])
 
-    def publish(fresh, observation, error):
-        current_case = fresh.get(case_id)
-        if current_case.revision != case.revision or current_case.task != case.task:
-            fresh.record(case_id, kind="read_context_changed", actor=actor,
-                         acquisition_id=observation.acquisition_id if observation is not None else None,
-                         reason_code="MODEL_CASE_CONTEXT_CHANGED")
-            return {"status": "MODEL_CASE_CONTEXT_CHANGED"}
-        if observation is None:
-            return {"status": error or "READ_FAILED"}
-        acquisition = observation
-        observation = fresh.register_acquisition(request, acquisition)
-        if error:
-            return {"status": error}
-        result = read_feedback(observation, request, acquisition=acquisition).model_dump(mode="json")
-        if not attribute(fresh, observation.observation_id):
-            return {"observation_id": result["observation_id"], "status": "READ_CONTEXT_CHANGED"}
-        return deliver_stdout(fresh, case_id, actor, observation, result)
-    return run, commit
+        return run, commit
+
+    def _feedback(self, tx, observation, acquisition):
+        from anthill.evidence.windows import first_window
+
+        raw = next((ref for ref in observation.outputs if ref.stream == "stdout"), None)
+        status = observation.status.value
+        if status == "SUCCEEDED" and acquisition.cli_status not in (None, "OUTPUT_PRESENT"):
+            status = "FAILED"
+        truncated = acquisition.truncated or bool(raw and (raw.truncated or raw.capture_complete is False))
+        notes = []
+        if status != "SUCCEEDED":
+            notes.append("命令未成功完成；请更换命令或设备、确认权限，不能据此推断目标状态不存在。")
+        if raw is None or raw.total_lines == 0:
+            notes.append("没有可用输出；请尝试其他命令或观测，空输出不能证明目标状态不存在。")
+        if truncated:
+            notes.append("采集不完整；未采集部分不能证明不存在。")
+        window = {}
+        if raw and raw.total_lines and self.allow_model_raw_output and self.store is not None:
+            archive = self.store.raw_outputs(self.case_id)
+            last = min(50, raw.total_lines)
+            # Find the largest complete line range that fits the existing material window.
+            while last:
+                _, end = archive.line_range(raw.digest, raw.captured_bytes, 1, last,
+                                            index_digest=raw.index_digest, total_lines=raw.total_lines)
+                if end <= MAX_WINDOW_BYTES:
+                    break
+                last -= 1
+            if last:
+                window = first_window(tx, self.case_id, self.actor, observation.observation_id,
+                                      raw, end, self.store, self.material)
+        if raw and raw.total_lines and "text" not in window:
+            notes.append("正文未展示；可用 read_observation 查看。")
+        elif raw and window.get("lines_read", [0, 0])[1] < raw.total_lines:
+            notes.append("仅展示部分回显；可用 read_observation 查看其余行。")
+        feedback = ReadCliFeedback(
+            status="SUCCEEDED", observation_id=observation.observation_id,
+            command_status=status, collected_at=observation.collected_at.isoformat(),
+            total_lines=raw.total_lines if raw else 0,
+            lines_read=tuple(window["lines_read"]) if "text" in window else None,
+            text=window.get("text"), truncated=truncated, note=" ".join(notes) or None,
+        )
+        # Runtime material metadata is not part of the agent-facing feedback.
+        facts = {key: value for key, value in window.items() if key != "text"}
+        facts.update(observation_id=observation.observation_id, command_status=status,
+                     adapter_calls=int(acquisition.executor is not None), physical_reads=acquisition.dispatched)
+        return feedback, facts
 
 
 def new_observation(result):

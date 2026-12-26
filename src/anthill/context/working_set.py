@@ -47,7 +47,9 @@ def demand(facts: Facts, k: int, recoverable: Ranges) -> Demand:
         if 0 <= facts.t - start < k:
             add("F", key, ranges, start=start)
     for e in facts.events:
-        if e.kind in {"create", "revise"}:
+        if e.kind == "reuse":
+            add("X", e.identity, e.ranges, e.ranges)
+        elif e.kind in {"create", "revise"}:
             add("F", e.identity, e.ranges & facts.previous)
     for root in facts.active:
         if root.gap:
@@ -80,6 +82,10 @@ def select(facts: Facts, k: int, access: Access) -> Selection:
         raise Indeterminate("Access belongs to another instance or case")
     authorized, recoverable = access.authorized, access.recoverable
     needs = demand(facts, k, recoverable)
+    reuse = Ranges(span for span, reasons in needs.reasons
+                   if any(r.kind == "X" and r.identity.startswith("feedback:") for r in reasons))
+    if not authorized.covers(reuse):
+        raise Indeterminate("Reuse range no longer authorized")
     resident = facts.previous & authorized
     load = needs.load & authorized
     keep = needs.keep & authorized

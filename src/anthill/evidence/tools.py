@@ -1,31 +1,22 @@
 """Observation tools over authorized, immutable captures."""
 
-from typing import Annotated, Self
+from typing import Annotated
 from uuid import uuid4
 
-from pydantic import Field, StringConstraints, ValidationError, field_validator, model_validator
+from pydantic import Field, StringConstraints, ValidationError, field_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import ProposalText, StrictModel
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.evidence.anchors import capture_for, line_bounds
+from anthill.evidence.anchors import capture_for, line_bounds, window_ref
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.pool import register_span
-from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES, MissingLine
-from anthill.evidence.search import SEARCH_PAGE_SIZE, prepare_search
-from anthill.evidence.windows import (
-    cached_window,
-    delivered_before,
-    metered_ranges,
-    new_bytes,
-    public_window,
-    retain_window,
-)
+from anthill.evidence.windows import metered_ranges, new_bytes
 from anthill.host.budget import BudgetResource, charge, reserve_tool, settle_tool
-from anthill.host.policy import authorized_stdout
+from anthill.host.policy import authorize_observation, authorized_stdout
+from anthill.tools import FeedbackError, ToolContext, ToolFeedback, ToolInput
 
 ObservationId = Annotated[str, StringConstraints(pattern=r"^O[1-9][0-9]*$")]
-Offset = Annotated[int, Field(strict=True, ge=0)]
 
 
 class SearchObservations(StrictModel):
@@ -73,88 +64,6 @@ class SearchObservations(StrictModel):
 Line = Annotated[int, Field(strict=True, ge=1)]
 
 
-class ReadObservation(StrictModel):
-    """Read a range of an existing Observation. Each Observation captures device output
-    at a specific point in time. Rereading the same range returns the same original
-    content even if the device state changes. Without a range, return the first window.
-    Use lines or byte_range to read a specific range. Each window is limited to 32768 bytes.
-    Follow continuation, when provided, to read additional requested content.
-    Include purpose on every read, including continuation and restore requests.
-    Changing purpose does not bypass repeated read limits.
-    next_byte indicates a window boundary in the archive, not unread or currently invisible content.
-    Cite via record_evidence using global lines."""
-
-    model_config = {
-        "json_schema_extra": {
-            "not": {
-                "required": ["lines", "byte_range"],
-                "properties": {"lines": {"type": "array"}, "byte_range": {"type": "array"}},
-            },
-        }
-    }
-
-    observation: ObservationId = Field(
-        description="O ID (e.g. O1) for archived stdout, not an evidence or span reference.",
-    )
-    purpose: ProposalText = Field(
-        max_length=1600,
-        description="What specifically should this read confirm, rule out, or explore further? "
-                    "When reviewing an existing observation, state what to recheck.",
-    )
-    lines: tuple[Line, Line] | None = Field(
-        default=None, description="One-based inclusive [start, end], paged by bytes. "
-                                  "Omit when using byte_range."
-    )
-    byte_range: tuple[Offset, Offset] | None = Field(
-        default=None,
-        description=f"Exact UTF-8 aligned [start, end), at most {OBSERVATION_WINDOW_BYTES} bytes.",
-    )
-
-    @field_validator("lines", "byte_range", mode="wrap")
-    @classmethod
-    def valid_range(cls, value, handler, info):
-        if value is None:
-            return None
-        lines = info.field_name == "lines"
-        try:
-            start, end = handler(value)
-        except ValidationError:
-            pass
-        else:
-            if start < end or (lines and start == end):
-                return start, end
-            if start == end:
-                raise PydanticCustomError(
-                    "evidence_invalid_byte_range",
-                    "Empty byte_range. Select 0 <= start < end <= captured_bytes "
-                    "or omit byte_range to read the first window.",
-                )
-        if lines:
-            raise PydanticCustomError(
-                "evidence_invalid_line_range",
-                "Use an inclusive line range [start, end] with 1 <= start <= end.",
-            )
-        raise PydanticCustomError(
-            "evidence_invalid_byte_range",
-            "Provide a non-empty half-open byte_range [start, end) with 0 <= start < end.",
-        )
-
-    def line_selector(self) -> dict[str, int]:
-        """Select the entire inclusive range before applying the byte limit."""
-        if self.lines is None:
-            raise ValueError("line selector required")
-        first, last = self.lines
-        return {"line": first, "before": 0, "after": last - first}
-
-    @model_validator(mode="after")
-    def one_window(self) -> Self:
-        if self.lines is not None and self.byte_range is not None:
-            raise PydanticCustomError(
-                "evidence_read_window_conflict",
-                "Provide either byte_range or lines (not both) when reading an observation.",
-                {"field": "byte_range"},
-            )
-        return self
 class RecordEvidence(StrictModel):
     """Record minimal sufficient excerpts from an authorized observation in the shared
     Evidence Pool. Use separate ranges for disjoint excerpts. Invalid ranges reject
@@ -213,10 +122,10 @@ def search_evidence(tx, case_id, actor, args: SearchEvidence, *, material):
 
 class InspectEvidenceAction(StrictModel):
     """Restore original text for an authorized Evidence ID even if already referenceable.
-    If visible, the result may point to the observation instead. Check citation status.
-    INDEX_ONLY IDs can be shared. Inspect them before citing them as evidence.
-    HISTORICAL_ONLY cannot be cited as current. OBSERVED can support a finding
-    about the collection time, but does not establish the current state."""
+    Evidence IDs can be shared without reading their text. Inspection delivers only
+    the selected excerpt; access to the source observation does not itself establish
+    delivery or citation eligibility. An observation describes its collection time
+    and does not by itself establish the current state."""
 
     ref: Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")] = Field(description="Evidence ID, e.g. E7.")
 
@@ -331,215 +240,164 @@ def inspect(tx, case_id, actor, args: InspectEvidenceAction | RecordEvidence, *,
             "message": "Historical observation at collected_at; its current configuration or state is not established."}
 
 
-def explain_empty_range(tx, case_id, args, details):
-    """Enrich a schema rejection only for an authorized observation."""
-    bounds = args.get("byte_range")
-    if (len(details) != 1 or details[0]["error_type"] != "evidence_invalid_byte_range"
-            or not isinstance(bounds, list) or len(bounds) != 2
-            or not all(type(v) is int for v in bounds) or bounds[0] != bounds[1]):
-        return
-    row = tx.observation(case_id, args["observation"])
-    if not authorized_stdout(tx.get(case_id), row):
-        return
-    size = next(r.captured_bytes for r in row.outputs if r.stream == "stdout")
-    if bounds[0] >= size:
-        details[0].update(
-            code="END_OF_OBSERVATION", captured_bytes=size,
-            message=f"The end of this capture is byte offset {size}. No more bytes follow. "
-                    "Use existing material or select an earlier non-empty range.",
-        )
+class ReadObservationInput(ToolInput):
+    """Read one or more inclusive line ranges from an archived observation."""
 
+    observation_id: ObservationId
+    line_range: tuple[Line, Line] | list[tuple[Line, Line]] = Field(min_length=1)
 
-def read_observation(
-    tx,
-    case_id,
-    actor,
-    proposal: ReadObservation,
-    *,
-    allow_model_raw_output,
-    store,
-):
-    """Prepare a verified window or reuse an exact, still-authorized prior read."""
-    if not allow_model_raw_output or store is None:
-        raise PermissionDenied("ARCHIVE_TEXT_DISABLED")
-    case = tx.get(case_id)
-    observation_id = proposal.observation
-    stream = "stdout"
-    row = tx.observation(case_id, observation_id)
-    if not authorized_stdout(case, row):
-        raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
-    ref = next(item for item in row.outputs if item.stream == stream)
-    bounds = proposal.byte_range
-    if bounds is None:
-        bounds = (0, min(ref.captured_bytes, OBSERVATION_WINDOW_BYTES))
-    if bounds[1] > ref.captured_bytes or bounds[1] - bounds[0] > OBSERVATION_WINDOW_BYTES:
-
-        def invalid_range(fresh, value, error):
-            past_end = bounds[0] >= ref.captured_bytes
-            return {
-                "status": "ARCHIVE_RANGE_INVALID",
-                "max_window_bytes": OBSERVATION_WINDOW_BYTES,
-                "captured_bytes": ref.captured_bytes,
-                "errors": [
-                    {
-                        "field": "byte_range",
-                        "code": "END_OF_OBSERVATION" if past_end else "ARCHIVE_RANGE_INVALID",
-                        "submitted": list(bounds),
-                        "guidance": (
-                            f"The capture ends at byte offset {ref.captured_bytes}. "
-                            "Use existing material or select an earlier range." if past_end else
-                            f"Use 0 <= start < end <= {ref.captured_bytes}, "
-                            f"at most {OBSERVATION_WINDOW_BYTES} bytes. "
-                            "Omit byte_range to read the first window."
-                        ),
-                    }
-                ],
-            }
-
-        async def no_read():
-            return None
-
-        return no_read, invalid_range
-    if proposal.lines is not None:
-        selectors = proposal.line_selector()
-    else:
-        selectors = dict(byte_range=bounds)
-    read_raw_output = store.read_raw_output
-    archive = store.raw_outputs(case_id)
-    stamp = tuple(archive.archive_stamp(ref.digest, ref.captured_bytes))
-
-    def current(fresh):
-        source = fresh.observation(case_id, observation_id)
-        try:
-            unchanged = archive.archive_stamp(ref.digest, ref.captured_bytes) == stamp
-        except ContractViolation:
-            return False
-        return (
-            source == row
-            and fresh.get(case_id).task == case.task
-            and authorized_stdout(fresh.get(case_id), row)
-            and unchanged
-        )
-
-    def present(current_tx, result):
-        window = public_window(result, proposal, ref)
-        window["_redelivered"] = delivered_before(current_tx, case_id, actor, window)
-        return window
-
-    hit = cached_window(tx, case_id, actor, observation_id, ref, bounds, selectors, stamp,
-                        first=proposal.byte_range is None and proposal.lines is None)
-    if hit is not None:
-        charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
-
-        async def reuse(result=hit):
-            return result
-
-        def commit_reuse(fresh, value, error):
-            if error:
-                return {"status": error}
-            if not current(fresh):
-                raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
-            return {**present(fresh, value), "reused": True}
-
-        return reuse, commit_reuse
-    lease = f"archive:{actor}:{uuid4().hex}"
-
-    upper = (0, ref.captured_bytes) if proposal.lines is not None else bounds
-    quotas = {
-        BudgetResource.EVIDENCE_ACCESS: 1,
-        BudgetResource.ARCHIVE_SCAN_BYTES: ref.captured_bytes,
-    }
-    required = new_bytes(tx, case_id, actor, observation_id, ref, upper)
-    if required:
-        quotas[BudgetResource.MODEL_RAW_BYTES] = min(OBSERVATION_WINDOW_BYTES, required)
-    reserve_tool(tx, case_id, quotas, lease)
-    scanned = 0
-
-    def account(count):
-        nonlocal scanned
-        if scanned + count > ref.captured_bytes:
-            raise PermissionDenied("ARCHIVE_SCAN_BUDGET")
-        scanned += count
-
-    async def run():
-        try:
-            value = read_raw_output(
-                case, observation_id, stream, observation_window=True, account=account, **selectors,
-            )
-        except MissingLine as exc:
-            value = exc
-        if archive.archive_stamp(ref.digest, ref.captured_bytes) != stamp:
-            raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
+    @field_validator("line_range")
+    @classmethod
+    def ordered_ranges(cls, value):
+        ranges = [value] if isinstance(value, tuple) else value
+        if any(first > last for first, last in ranges):
+            raise ValueError("Each inclusive line range must have start <= end.")
         return value
 
-    def commit(fresh, value, error):
-        def settle(raw_bytes):
-            settle_tool(
-                fresh, case_id, lease,
-                {
-                    BudgetResource.EVIDENCE_ACCESS: 1,
-                    BudgetResource.ARCHIVE_SCAN_BYTES: scanned,
-                    **({BudgetResource.MODEL_RAW_BYTES: raw_bytes} if raw_bytes else {}),
-                },
-            )
 
-        if value is None or error or not current(fresh):
-            settle(0)
-            return {"status": error or "ARCHIVE_SOURCE_STALE"}
-        if isinstance(value, MissingLine):
-            settle(0)
-            count = value.line_count
-            return {
-                "status": "ARCHIVE_RANGE_INVALID", "observation_id": observation_id,
-                "errors": [{
-                    "field": "lines", "code": "END_OF_OBSERVATION",
-                    "submitted": list(proposal.lines), "line_count": count,
-                    "guidance": (f"Use existing material or select a line in 1..{count}."
-                                 if count else "The capture has no lines."),
-                }],
-            }
-        feedback = retain_window(fresh, case, proposal, value, ref, selectors, stamp)
-        if "material_ref" not in feedback:
-            settle(0)
-            return feedback
-        settle(new_bytes(fresh, case_id, actor, observation_id, ref, (feedback["start_byte"], feedback["end_byte"])))
-        return present(fresh, feedback)
-
-    return run, commit
+class ObservationSegment(StrictModel):
+    line_range: tuple[int, int]
+    text: str
 
 
-def search_feedback(sources, locations, proposal, *, has_more):
-    truncated = any(item["truncated"] for item in sources)
-    return {
-        "status": "OK",
-        **sources[0],
-        "_other_sources": sources[1:],
-        "matching": "regex" if proposal.regex else "literal",
-        "ignore_case": proposal.ignore_case,
-        "truncated": truncated,
-        "page": proposal.page,
-        "page_size": SEARCH_PAGE_SIZE,
-        "has_more": has_more,
-        "next_page": proposal.page + 1 if has_more else None,
-        "search_complete": not has_more,
-        "match_locations": locations,
-        "meaning": (
-            "Search complete. No matching text was found in the entire archived output. "
-            "This does not establish the absence of the underlying network event."
-            if not locations and not truncated and proposal.page == 1
-            else "Locations in verified captures only, not a citation or absence."
-            + (" Capture truncated." if truncated else "")
-            + (" More matches. Use next_page as page with the same inputs." if has_more else "")
-            + (" Page out of range. Try page 1." if not locations and proposal.page > 1 else "")
-        ),
-    }
+class ReadObservationFeedback(ToolFeedback):
+    observation_id: str | None = None
+    command_status: str | None = None
+    collected_at: str | None = None
+    total_lines: int | None = None
+    segments: list[ObservationSegment] | None = None
+    line_ranges: list[tuple[int, int]] | None = None
+    truncated: bool | None = None
+    note: str | None = None
 
 
-def prepare_archive_search(tx, case_id, actor, proposal: SearchObservations, *, store, allow_text):
-    if store is None or not allow_text:
-        raise PermissionDenied("ARCHIVE_TEXT_DISABLED")
-    return prepare_search(tx, case_id, actor, proposal, store=store,
-                          feedback=search_feedback)
+class ReadObservationTool:
+    """Agent-facing tool; the Host supplies its authorized observation capability."""
+
+    name = "read_observation"
+    description = "Read one or more 1-based inclusive line ranges of an authorized observation."
+    input_model = ReadObservationInput
+    resident_fields = ("segments",)
+    foldable = True
+
+    def execute(self, arguments: dict, context: ToolContext):
+        try:
+            request = self.input_model.model_validate(arguments)
+        except ValidationError as exc:
+            return ReadObservationFeedback(status="FAILED", errors=[
+                FeedbackError(path=".".join(str(part) for part in issue["loc"]) or "line_range",
+                              message=issue["msg"])
+                for issue in exc.errors(include_url=False)
+            ])
+        capability = getattr(context, "observation", None)
+        if capability is None:
+            return ReadObservationFeedback(status="FAILED", errors=[FeedbackError(
+                path="observation_id", message="Observation access is unavailable.",
+            )])
+        return capability.read(request)
+
+
+class ObservationReadCapability:
+    """Case-bound reader. visible must confirm all ranges in the next model input."""
+
+    def __init__(self, tx, case_id, actor, *, store, allow_text, visible=None):
+        self.tx, self.case_id, self.actor = tx, case_id, actor
+        self.store, self.allow_text, self.visible = store, allow_text, visible
+
+    def read(self, request: ReadObservationInput):
+        tx, case_id, actor = self.tx, self.case_id, self.actor
+        oid = request.observation_id
+        case = tx.get(case_id)
+        row = tx.observation(case_id, oid)
+        if (not self.allow_text or self.store is None or row is None
+                or row.case_id != case_id or row.observation_id != oid
+                or not authorize_observation(case.task, row)):
+            return ReadObservationFeedback(status="FAILED", errors=[FeedbackError(
+                path="observation_id", message="Use a currently authorized available observation.",
+            )])
+        raw = next((item for item in row.outputs if item.stream == "stdout"), None)
+        if raw is None:
+            return ReadObservationFeedback(status="FAILED", errors=[FeedbackError(
+                path="observation_id", message="This observation has no available stdout capture.",
+            )])
+        requested = ([request.line_range] if isinstance(request.line_range, tuple)
+                     else request.line_range)
+        clipped = [(first, min(last, raw.total_lines)) for first, last in requested
+                   if first <= raw.total_lines]
+        merged = []
+        for first, last in sorted(clipped):
+            if merged and first <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(last, merged[-1][1]))
+            else:
+                merged.append((first, last))
+        notes = []
+        if any(last > raw.total_lines for _, last in requested):
+            notes.append(f"Capture has {raw.total_lines} lines; out-of-range lines were omitted.")
+        if len(merged) < len(clipped):
+            notes.append("Overlapping or duplicate ranges were merged.")
+        truncated = raw.truncated or raw.capture_complete is False
+        if truncated:
+            notes.append("Capture was truncated; uncaptured content cannot establish absence.")
+        if not row.status == "SUCCEEDED":
+            notes.append("The source command did not succeed; do not infer absence from its output.")
+        archive = self.store.raw_outputs(case_id)
+        stamp = archive.archive_stamp(raw.digest, raw.captured_bytes)
+        bounds = [archive.line_range(raw.digest, raw.captured_bytes, first, last,
+                                    index_digest=raw.index_digest, total_lines=raw.total_lines)
+                  for first, last in merged]
+        if (merged and self.visible and self.visible.covers(oid, raw, bounds, stamp)
+                and archive.archive_stamp(raw.digest, raw.captured_bytes) == stamp):
+            return (ReadObservationFeedback(status="UNCHANGED", observation_id=oid,
+                line_ranges=merged, message="These lines remain fully visible; no new content was read."),
+                {"reuse_ranges": [{"observation_id": oid, "_archive_digest": raw.digest,
+                                   "stream": "stdout", "start_byte": start, "end_byte": end}
+                                  for start, end in bounds]})
+        base = dict(observation_id=oid, command_status=row.status.value,
+                    collected_at=row.collected_at.isoformat(), total_lines=raw.total_lines,
+                    truncated=truncated, note=" ".join(notes) or None)
+        if not merged:
+            return ReadObservationFeedback(status="SUCCEEDED", segments=[], **base)
+        prior = metered_ranges(tx, case_id, actor, oid, raw)
+        for _, event in tx.actor_events(case_id, actor, kinds=("action",)):
+            facts = event.get("runtime_facts") or {}
+            if (event.get("outcome") == "EXECUTED" and event.get("name") == "read_observation"
+                    and facts.get("observation_id") == oid
+                    and facts.get("stream") == "stdout"
+                    and facts.get("_archive_digest") == raw.digest):
+                prior.extend((segment["start_byte"], segment["end_byte"], "")
+                             for segment in facts.get("segments", ()))
+        cost = sum(b - a for start, end in bounds for a, b in range_gaps((start, end), prior))
+        lease = f"observation:{actor}:{uuid4().hex}"
+        quotas = {BudgetResource.EVIDENCE_ACCESS: 1,
+                  BudgetResource.ARCHIVE_SCAN_BYTES: raw.captured_bytes}
+        if cost:
+            quotas[BudgetResource.MODEL_RAW_BYTES] = cost
+        reserve_tool(tx, case_id, quotas, lease)
+        scanned = 0
+        def account(count):
+            nonlocal scanned
+            scanned += count
+        delivered = 0
+        try:
+            data = archive.read_capture(raw.digest, raw.captured_bytes, account=account)
+            if (archive.archive_stamp(raw.digest, raw.captured_bytes) != stamp
+                    or tx.observation(case_id, oid) != row or tx.get(case_id).task != case.task):
+                raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
+            segments = [ObservationSegment(line_range=lines, text=data[start:end].decode("utf-8"))
+                        for lines, (start, end) in zip(merged, bounds)]
+            delivered = cost
+            facts = {"observation_id": oid, "stream": "stdout", "_archive_digest": raw.digest,
+                     "_archive_stamp": list(stamp), "segments": [
+                         {"line_range": list(lines), "start_byte": start, "end_byte": end,
+                          "material_ref": window_ref(oid, start, end)}
+                         for lines, (start, end) in zip(merged, bounds)]}
+            return ReadObservationFeedback(status="SUCCEEDED", segments=segments, **base), facts
+        finally:
+            settle_tool(tx, case_id, lease, {
+                BudgetResource.EVIDENCE_ACCESS: int(scanned > 0),
+                BudgetResource.ARCHIVE_SCAN_BYTES: scanned,
+                **({BudgetResource.MODEL_RAW_BYTES: delivered} if delivered else {}),
+            })
 
 
 PERMISSION_GUIDANCE = {

@@ -72,21 +72,41 @@ def _read_key(turn: Turn, body: Body | None, revision):
             args = strict_json(call["function"]["arguments"])
         except (ValueError, RecursionError):
             return None
-        if (not isinstance(args, dict) or not args.get("observation")
-                or not isinstance(args.get("purpose"), str) or not args["purpose"].strip()):
+        if not isinstance(args, dict):
             return None
-        if action["outcome"] in {"FAILED", "REJECTED"}:
-            if not action.get("reason_code"):
+        if "feedback" in action:
+            oid, ranges = args.get("observation_id"), args.get("line_range")
+            if not isinstance(oid, str) or not oid or not isinstance(ranges, list) or not ranges:
+                return None
+            if len(ranges) == 2 and all(type(n) is int for n in ranges):
+                ranges = [ranges]
+            if any(not isinstance(r, list) or len(r) != 2
+                   or any(type(n) is not int for n in r) or not 1 <= r[0] <= r[1]
+                   for r in ranges):
+                return None
+            feedback = action.get("feedback")
+            if (action["outcome"] != "EXECUTED" or not isinstance(feedback, dict)
+                    or feedback.get("status") != "SUCCEEDED"
+                    or feedback.get("observation_id") != oid
+                    or not isinstance(feedback.get("segments"), list)
+                    or not feedback["segments"]):
                 return None
         else:
-            result = action.get("result")
-            if (action["outcome"] != "EXECUTED" or not isinstance(result, dict)
-                    or not result.get("status")):
+            if (not args.get("observation") or not isinstance(args.get("purpose"), str)
+                    or not args["purpose"].strip()):
                 return None
-            if result["status"] == "OK" and (
-                result.get("observation_id") != args["observation"] or not result.get("byte_range")
-            ):
-                return None
+            if action["outcome"] in {"FAILED", "REJECTED"}:
+                if not action.get("reason_code"):
+                    return None
+            else:
+                result = action.get("result")
+                if (action["outcome"] != "EXECUTED" or not isinstance(result, dict)
+                        or not result.get("status")):
+                    return None
+                if result["status"] == "OK" and (
+                    result.get("observation_id") != args["observation"] or not result.get("byte_range")
+                ):
+                    return None
         # Keep unknown fields; only discard checked identities and journal coordinates.
         native = {k: v for k, v in call.items() if k != "id"}
         native["function"] = {**call["function"], "arguments": args}

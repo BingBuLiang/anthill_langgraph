@@ -11,7 +11,7 @@ from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.tools import (
     InspectEvidenceAction,
-    ReadObservation,
+    ReadObservationInput,
     RecordEvidence,
     SearchObservations,
 )
@@ -120,7 +120,7 @@ def _recent_read_facts(view):
         if call["id"] != key or call["function"]["name"] != row["name"]:
             continue
         try:
-            request = ReadObservation.model_validate(strict_json(call["function"]["arguments"]))
+            request = ReadObservationInput.model_validate(strict_json(call["function"]["arguments"]))
             receipt = strict_json(tools[key]["content"])
         except (TypeError, ValueError, RecursionError):
             continue
@@ -131,22 +131,15 @@ def _recent_read_facts(view):
                 and receipt.get("reason_code") == "REPEATED_READ_NO_NEW_MATERIAL"):
             state = "重复读取被拒，未返回新材料"
         elif (receipt.get("outcome") == "EXECUTED" and isinstance(result, dict)
-              and result.get("observation_id") == request.observation
-              and result.get("status") == "OK" and result.get("text")
-              and result.get("reused") is True and not result.get("window_truncated")
-              and (not request.lines or list(request.lines) == result.get("lines_read"))
-              and (not request.byte_range or list(request.byte_range) == result.get("byte_range"))):
-            # A cache hit alone does not establish prior delivery to this actor.
-            state = "已返回缓存原文"
+              and result.get("observation_id") == request.observation_id
+              and result.get("status") == "UNCHANGED"):
+            state = "请求范围仍完整可见"
         else:
             continue
-        if request.lines:
-            span = f"第{request.lines[0]}～{request.lines[1]}行"
-        elif request.byte_range:
-            span = f"字节[{request.byte_range[0]}, {request.byte_range[1]})"
-        else:
-            span = "首个窗口"
-        facts.append(f"{request.observation} {span}（{state}）")
+        ranges = ([request.line_range] if isinstance(request.line_range, tuple)
+                  else request.line_range)
+        span = "、".join(f"第{first}～{last}行" for first, last in ranges)
+        facts.append(f"{request.observation_id} {span}（{state}）")
         if len(facts) == 3:
             break
     return facts
@@ -354,13 +347,18 @@ def action_identity(call):
                 args["refresh_reason"] = True
             if args.get("hypothesis_refs") == []:
                 args.pop("hypothesis_refs")
-        if name in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS:
+        if name in OBSERVATION_READ_ACTIONS:
             try:
-                model = ReadObservation if name in OBSERVATION_READ_ACTIONS else SearchObservations
-                internal = model.model_validate(args)
+                internal = ReadObservationInput.model_validate(args)
                 args = internal.model_dump(mode="json", exclude_none=True)
             except ValidationError:
                 pass  # Preserve the rejected payload's identity without treating it as executable.
+        elif name in OBSERVATION_SEARCH_ACTIONS:
+            try:
+                internal = SearchObservations.model_validate(args)
+                args = internal.model_dump(mode="json", exclude_none=True)
+            except ValidationError:
+                pass
         elif name in {"recall_context", "query_topology"}:
             args = {k: v for k, v in args.items() if v is not None}
         if name in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS | {
@@ -477,7 +475,12 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
             assert type(changed) is bool
             return (event["outcome"], changed), changed
         if isinstance(result, dict):
-            if name in OBSERVATION_READ_ACTIONS | {"read_cli"}:
+            if name in OBSERVATION_READ_ACTIONS:
+                fresh = (result.get("status") == "SUCCEEDED" and any(
+                    isinstance(segment, dict) and bool(segment.get("text"))
+                    for segment in result.get("segments") or ()
+                ))
+            elif name == "read_cli":
                 fresh = ("text" in result or result.get("raw_delivery") == "ATTACHED"
                          or bool(result.get("physical_reads")))
                 if result.get("_redelivered", name == "read_observation" and result.get("reused")):
@@ -630,7 +633,9 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
                 and not isinstance(event.get("result"), dict)):
             # Some legacy receipts carry the operation status on the event itself.
             notice["status"] = event["status"]
-        if result.get("status") == "ALL_OBSERVATION_TEXT_DELIVERED":
+        if name in OBSERVATION_READ_ACTIONS and result.get("status") == "UNCHANGED":
+            notice.update(new_material=False, reason="The requested lines remain fully visible.")
+        elif result.get("status") == "ALL_OBSERVATION_TEXT_DELIVERED":
             notice.update(new_material=False, reason="No unseen capture text remains.",
                           guidance="Use the delivered text or specify a range to restore it.")
         elif result.get("_redelivered"):
@@ -702,7 +707,7 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
                     ):
                         notice["arguments"]["command"] = command
             model = {
-                "read_observation": ReadObservation, "search_observations": SearchObservations,
+                "read_observation": ReadObservationInput, "search_observations": SearchObservations,
                 "record_evidence": RecordEvidence, "inspect_evidence": InspectEvidenceAction,
             }.get(name)
             if model:
@@ -714,7 +719,7 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
                     target = proposal.model_dump(
                         mode="json", exclude_none=True,
                         include={"observation", "observations", "observation_id", "ref",
-                                 "lines", "byte_range"},
+                                 "lines", "byte_range", "line_range"},
                     )
                     if len(dumps(target)) <= 256:
                         notice["arguments"] = target

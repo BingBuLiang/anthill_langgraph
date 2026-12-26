@@ -13,21 +13,21 @@ from anthill.context.recall import interaction_page, observation_card, turn_refs
 from anthill.context.working_set_projection import evidence_locator, fragments, remaining
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
-from anthill.evidence.anchors import capture_for, window_ref
+from anthill.evidence.anchors import window_ref
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
-from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 from anthill.evidence.search import search_locator_current
-from anthill.evidence.sources import evidence_source, inspection_visible, verified_restore
+from anthill.evidence.sources import evidence_source, verified_restore
 from anthill.host.history import (
     COGNITION_WRITE_EVENTS,
     VERIFIER,
-    delivery_receipt,
     material_delivered,
     recipient_message,
     source_only_refs,
 )
-from anthill.host.policy import authorized_stdout, cli_allowed
+from anthill.host.policy import (
+    authorize_observation, authorized_observation_stdout, authorized_stdout, cli_allowed,
+)
 from anthill.reasoning.graph import load_task_graph
 from anthill.topology.pool import Edge, Node, TopologyPool, content as topology_content
 from anthill.topology.query import source_lookup
@@ -35,6 +35,21 @@ from anthill.topology.versions import topology_id, topology_rows, topology_versi
 from anthill.tools.feedback import action_feedback, action_result
 
 _RAW_ACTIONS = OBSERVATION_READ_ACTIONS | {"read_cli", "inspect_evidence"}
+_MATERIAL_FEEDBACK = {"read_cli", "read_observation", "search_observations"}
+
+
+def _without_unselected_material(name, feedback):
+    """Never replay an unselected feedback body outside the material pipeline."""
+    value = dict(feedback)
+    if name == "read_cli":
+        value.pop("text", None)
+    elif name == "read_observation" and isinstance(value.get("segments"), list):
+        value["segments"] = [{k: v for k, v in segment.items() if k != "text"}
+                             for segment in value["segments"]]
+    elif name == "search_observations" and isinstance(value.get("matches"), list):
+        value["matches"] = [{k: v for k, v in match.items() if k != "text"}
+                            for match in value["matches"]]
+    return value
 
 # Legacy tool names still interpreted in this module. Each group is removed as
 # the named tools migrate to ToolFeedback or registration metadata; the read
@@ -125,109 +140,6 @@ def _delivery_ranges(tx, case_id, actor, event, result):
             (start, end), [(a, b, "") for a, b in gaps]
         )]
         result["remaining_ranges"] = [list(part) for part in gaps]
-
-
-def historical_page(result, turn, ordinal, offset, limit):
-    """Keep stale bytes separate from live coverage and citation receipts."""
-    start, end = result["byte_range"]
-    data = result["text"].encode()
-    limit = min(limit, MAX_WINDOW_BYTES)
-    if not start <= offset < end:
-        return None
-    try:
-        text = data[offset - start : offset - start + limit].decode()
-    except UnicodeDecodeError as error:
-        if error.reason != "unexpected end of data" or not error.start:
-            return None
-        text = data[offset - start : offset - start + error.start].decode()
-    stop = offset + len(text.encode())
-    page = {**result, "text": text, "byte_range": [offset, stop]}
-    page.setdefault("original_range", [start, end])
-    if "lines_read" in result:
-        lines = result.get("original_lines", result["lines_read"])
-        first = result["lines_read"][0] + data.count(b"\n", 0, offset - start)
-        page["original_lines"] = lines
-        page["lines_read"] = [first, first + text[:-1].count("\n")]
-    if stop < end:
-        page["recall_context"] = {"ref": f"historical:{turn}:{ordinal}:{stop}"}
-    return page
-
-
-def historical_sources(events):
-    """Reconstruct acquisition bounds from the actor's original journal for validation only."""
-    originals, rows = {}, {}
-    for _, event in events:
-        result = event.get("result")
-        if event["kind"] != "action" or not isinstance(result, dict):
-            continue
-        key = event["turn"], event["ordinal"]
-        if event["name"] == "inspect_evidence" and result.get("status") == "HISTORICAL_ONLY":
-            originals[acquisition(*key)] = _public_action(event)["result"]
-            rows[key] = originals[acquisition(*key)].copy()
-        elif event["name"] == "recall_context" and "_interaction_page" in result:
-            parent, _, offset = result["target"]["ref"].rpartition(":")
-            if parent in originals and offset.isdecimal():
-                _, turn, ordinal = parent.rsplit(":", 2)
-                page = historical_page(originals[parent], turn, ordinal, int(offset), 1600)
-                if page:
-                    rows[key] = {"turn": turn, "source_ordinal": int(ordinal), **page}
-    return rows
-
-
-def historical_item(result):
-    """An inspect result or the single historical slice returned by an explicit restore."""
-    if not isinstance(result, dict):
-        return None
-    if result.get("status") == "HISTORICAL_ONLY":
-        return result
-    rows = result.get("interactions", ())
-    if len(rows) == 1 and rows[0].get("status") == "HISTORICAL_ONLY":
-        return rows[0]
-    return None
-
-
-def acquisition(turn, ordinal):
-    return f"historical:{turn}:{ordinal}"
-
-
-def historical_views(rows, state, *, tx, case_id):
-    """Keep the latest acquisition of each range. Never mix stale and live coverage."""
-    latest = {}
-    for key, row in rows.items():
-        latest[row["evidence_id"], *row["byte_range"]] = key
-    coverage = {}
-    for key, row in reversed(rows.items()):
-        turn, ordinal = key
-        pin = acquisition(turn, ordinal)
-        evidence = row["evidence_id"]
-        start, end = row["byte_range"]
-        source = row.get("turn", turn)
-        source_ordinal = row.get("source_ordinal", ordinal)
-        if latest[evidence, start, end] != key:
-            row.pop("text")
-            if source == turn:
-                row["inspect_evidence"] = {"ref": evidence}
-            if source != turn:
-                row["recall_context"] = {"ref": f"historical:{source}:{source_ordinal}:{start}"}
-            continue
-        span = tx.span(case_id, evidence)
-        observation = tx.observation(case_id, span.observation_id)
-        raw = capture_for(observation, span)
-        identity = Source(case_id, span.observation_id, raw.digest, span.stream)
-        pieces = remaining(state["_allowed_ranges"], coverage, identity, start, end)
-        if sum(p.end - p.start for p in pieces.spans) < end - start:
-            row.pop("text")
-            row["inspect_evidence"] = {"ref": evidence}
-            missing = Ranges([Span(identity, start, end)]) - state["_allowed_ranges"]
-            offset = missing.spans[0].start if missing else start
-            row["recall_context"] = {"ref": f"historical:{source}:{source_ordinal}:{offset}"}
-            for body in fragments(tx, pieces):
-                row.setdefault("text_segments", []).append({
-                    "byte_range": body["byte_range"], "text": body["text"],
-                })
-                record_coverage(body, coverage)
-            continue
-        unique_text(row, coverage, acquisition=pin)
 
 
 def _recall_arguments(call, event):
@@ -424,7 +336,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
         result = event["result"]
         ref = result["target"]["ref"]
         if "_interaction_page" in result:
-            refs = {} if ref.startswith("historical:") else turn_refs(tx, case_id, actor)
+            refs = turn_refs(tx, case_id, actor)
             rows = interaction(tx, case_id, actor, ref, structure, refs=refs, lookup=lookup)
             return interaction_page(case_id, actor, ref, rows, result["_interaction_page"],
                                     short_ref=refs.get(ref))
@@ -441,24 +353,8 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 if refs is None:
                     refs = turn_refs(tx, case_id, actor)
                 refs = {k: ref for k, ref in refs.items() if k in authorized}
-            else:
-                origin = turn.split(":")[1] if turn.startswith("historical:") else turn
-                if origin not in authorized:
-                    raise PermissionDenied("RECALL_UNAVAILABLE")
-        if match := fullmatch(r"historical:([^:]+):([0-9]+):([0-9]+)", turn):
-            source, ordinal, offset = match.groups()
-            for _, action in tx.actor_events(case_id, actor, kinds=("action",)):
-                if (action["turn"] != source or str(action["ordinal"]) != ordinal
-                        or action["name"] != "inspect_evidence" or action["outcome"] != "EXECUTED"):
-                    continue
-                result = action["result"]
-                if (result.get("status") != "HISTORICAL_ONLY" or not tx.turn(case_id,source)[2]
-                        or not can_replay(tx, case_id, actor, action, structure, lookup)):
-                    return []
-                page = historical_page(_public_action(action)["result"], source,
-                                       ordinal, int(offset), 1600)
-                return [{"turn":source, **page}] if page else []
-            return []
+            elif turn not in authorized:
+                raise PermissionDenied("RECALL_UNAVAILABLE")
         if refs is None:
             refs = turn_refs(tx, case_id, actor)
         if turn == "history":
@@ -518,6 +414,8 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                         row = {"name": event["name"], "arguments": args,
                                "status": "HISTORICAL_SOURCE_UNAVAILABLE"}
                     else:
+                        if event["name"] in _MATERIAL_FEEDBACK:
+                            feedback = _without_unselected_material(event["name"], feedback)
                         row = {"name": event["name"], "arguments": args, **feedback}
                     rows.append(row)
                     continue
@@ -626,7 +524,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                         or action["outcome"] != "EXECUTED"
                         or not isinstance(result, dict) or result.get("error_code")
                         or result.get("status") in {"FAILED", "TIMED_OUT", "PERMISSION_DENIED",
-                                                    "UNSUPPORTED", "HISTORICAL_ONLY"}
+                                                    "UNSUPPORTED"}
                         or result.get("cli_status") in {"COMMAND_ERROR", "EMPTY_OUTPUT"}
                         or not result.get("text") or not result.get("material_ref")
                         or turn in state.get("repeated_content_sources", {})):
@@ -727,9 +625,36 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
             attach(pieces, key)
             return {**event, "result": value}
 
+        def feedback_bodies(event, key):
+            from anthill.context.working_set_facts import feedback_material
+
+            if not allow_text or event["outcome"] != "EXECUTED":
+                return
+            for meta, text in feedback_material(event):
+                oid, stream = meta["observation_id"], meta["stream"]
+                source_row = tx.observation(case_id, oid)
+                raw = next((r for r in source_row.outputs if r.stream == stream),
+                           None) if source_row else None
+                permitted = (authorized_observation_stdout if event["name"] == "read_observation"
+                             else authorized_stdout)
+                if (source_row is None or not permitted(tx.get(case_id), source_row) or raw is None
+                        or raw.digest != meta["_archive_digest"]
+                        or meta["end_byte"] > raw.captured_bytes):
+                    continue
+                source = Source(case_id, oid, raw.digest, stream)
+                pieces = remaining(allowed, coverage, source, meta["start_byte"], meta["end_byte"])
+                data = text.encode()
+                for body in fragments(tx, pieces):
+                    left, right = body["start_byte"], body["end_byte"]
+                    if body["text"].encode() != data[left-meta["start_byte"]:right-meta["start_byte"]]:
+                        raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
+                    detached.append(body)
+                    record_coverage(body, coverage)
+                    refs.add(body["material_ref"])
+                    origins.append([*key, body["material_ref"]])
+
         locators = set()
         received_messages = []
-        historical = {}
         # Private trial inputs have already passed the full pairing check. Repeat
         # that check against the journal at commit and at the transport boundary.
         expected = None
@@ -784,6 +709,10 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                             tx, case_id, actor, event, structure, lookup,
                             stale_query=historical_visible if native is not None else None,
                         )
+                        if event["name"] in _MATERIAL_FEEDBACK:
+                            if safe:
+                                feedback_bodies(event, key)
+                            feedback = _without_unselected_material(event["name"], feedback)
                         messages.append((call["id"], dict(feedback) if safe else
                                          {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}))
                         if key in latest and safe:
@@ -832,10 +761,6 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                             value = {**value, "result": {**value["result"], "in_historical_events": True}}
                         else:
                             value = {**value, "result": {**value["result"], "messages": [message_view(msg)]}}
-                    if (item := historical_item(value.get("result"))) is not None:
-                        if "turn" in item:
-                            item["source_ordinal"] = int(result["target"]["ref"].rsplit(":", 2)[1])
-                        historical[key] = item
                     # Legacy v3 copies were already folded with restore locators.
                     legacy_copy = entry["turn"] in state.get("repeated_content_sources", {})
                     if safe and has_body and not legacy_copy:
@@ -888,9 +813,12 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
             # checks for the remaining slices without an index or a synthetic reply.
             for key, event in reversed(actions.items()):
                 result = event.get("result")
-                if key[0] not in native and isinstance(result, dict):
+                if (key[0] not in native and event["name"] in _MATERIAL_FEEDBACK
+                        and action_feedback(event) is not None
+                        and can_replay(tx, case_id, actor, event, structure, lookup)):
+                    feedback_bodies(event, key)
+                elif key[0] not in native and isinstance(result, dict):
                     bounded[key] = selected_action(event, result, key, detached_only=True)
-        historical_views(historical, state, tx=tx, case_id=case_id)
         messages = [tool_result(*msg) if isinstance(msg, tuple) else msg for msg in messages]
         topology_pins = {ref: f"{ref}@{topology_version(basis)}" for ref, basis in structure.items()}
         feedback = []
@@ -906,6 +834,8 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                     if row["name"] == "read_cli" and "result" in projected:
                         _cli_output(projected["result"], row["result"])
                     feedback.append(projected)
+                elif row["name"] in _MATERIAL_FEEDBACK and action_feedback(row) is not None:
+                    feedback.append({**row, "feedback": {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}})
                 elif row["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}:
                     feedback.append({**row, "result": {"status": "ARCHIVE_SOURCE_UNAVAILABLE",
                         "guidance": "The previous result cannot be safely delivered; obtain current evidence."}})
@@ -923,6 +853,8 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                     "name": event["name"],
                 }
                 if call_id is None:
+                    if event["name"] in _MATERIAL_FEEDBACK:
+                        payload = _without_unselected_material(event["name"], payload)
                     row.update(payload)
                 else:
                     row["native_tool_call_id"] = call_id
@@ -999,6 +931,36 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
         if (event["name"] == "query_topology" and feedback.get("status") == "FAILED"
                 and set(feedback) <= {"status", "message", "errors"}):
             return True
+        if event["name"] == "read_cli" and feedback.get("status") == "SUCCEEDED":
+            oid = facts.get("observation_id")
+            case = tx.get(case_id)
+            row = tx.observation(case_id, oid) if isinstance(oid, str) else None
+            # Metadata has the current case/device/command scope, but does not
+            # require a successful capture or the separate raw-text permission.
+            return bool(row and row.case_id == case_id == case.case_id
+                        and event.get("actor") == actor and authorize_observation(case.task, row))
+        if event["name"] in _MATERIAL_FEEDBACK and feedback.get("status") == "SUCCEEDED":
+            if not allow_text:
+                return False
+            sources = facts.get("search_sources") if event["name"] == "search_observations" else [facts]
+            if not isinstance(sources, list):
+                return False
+            if event["name"] != "search_observations" and not facts.get("observation_id"):
+                return False
+            for source in sources:
+                if not isinstance(source, dict):
+                    return False
+                oid = source.get("observation_id")
+                row = tx.observation(case_id, oid) if isinstance(oid, str) else None
+                permitted = (authorized_observation_stdout if event["name"] == "read_observation"
+                             else authorized_stdout)
+                if row is None or not permitted(tx.get(case_id), row):
+                    return False
+                digest = source.get("blob_digest") or source.get("_archive_digest")
+                if digest and not any(raw.stream == source.get("stream") and raw.digest == digest
+                                      for raw in row.outputs):
+                    return False
+            return True
         if event["name"] != "query_topology" and "selection_version" not in facts:
             return True
         result = action_result(event)
@@ -1012,16 +974,6 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
     if event["name"] == "record_evidence":
         return allow_text and all(material(tx, case_id, p) == p for p in result["evidence_refs"])
     if event["name"] == "inspect_evidence":
-        if result.get("status") == "HISTORICAL_ONLY":
-            if material is not evidence_locator:
-                return inspection_visible(tx, case_id, actor, result, allow_text)
-            # Check the original acquisition now. Only selected pages are read
-            # from the archive, and verified independently in validate_candidate.
-            pin = result["evidence_id"]
-            span = tx.span(case_id, pin)
-            if not span or not allow_text or not delivery_receipt(tx, case_id, actor, pin):
-                return False
-            return inspection_visible(tx, case_id, actor, result, allow_text)
         return allow_text and verified_restore(tx, case_id, result, material) is not None
     if event["name"] == "query_topology" or "_selection_version" in result or "selection_version" in facts:
         version = facts.get("selection_version", result.get("_selection_version"))
