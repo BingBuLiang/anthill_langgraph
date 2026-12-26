@@ -1,12 +1,10 @@
-"""Independent interaction (H) and investigation (M) windows over one history."""
+"""Select disjoint interaction (H) and investigation (M) windows over one history."""
 
 import re
 from collections import deque
 from dataclasses import dataclass
-from json import dumps
 
 from anthill.context.decision_history import History, Task, Turn, UnprovenHistory
-from anthill.contracts.base import strict_json
 
 
 @dataclass(frozen=True)
@@ -45,7 +43,12 @@ class Group:
     task: Task
     assessment: str | None
     gap: str | None
-    occurrences: tuple[str, ...]  # The first occurrence fixes age and provenance.
+    occurrences: tuple[str]  # A record always belongs to exactly one turn.
+    ordinal: int
+
+    @property
+    def key(self):
+        return self.occurrences[0], self.ordinal
 
 
 @dataclass(frozen=True)
@@ -59,132 +62,76 @@ class Selection:
     latest: Group | None
 
 
-def _read_key(turn: Turn, body: Body | None, revision):
-    """Revision covers source versions and permissions at the original decision."""
-    if (body is None or not revision or not turn.execution or not turn.actions
-            or any(d.material != "unchanged" for d in turn.deliveries)):
-        return None
-    batch = []
-    for call, action in zip(turn.message["tool_calls"], turn.actions, strict=True):
-        if not action or action["name"] != "read_observation":
-            return None
-        try:
-            args = strict_json(call["function"]["arguments"])
-        except (ValueError, RecursionError):
-            return None
-        if not isinstance(args, dict):
-            return None
-        if "feedback" in action:
-            oid, ranges = args.get("observation_id"), args.get("line_range")
-            if not isinstance(oid, str) or not oid or not isinstance(ranges, list) or not ranges:
-                return None
-            if len(ranges) == 2 and all(type(n) is int for n in ranges):
-                ranges = [ranges]
-            if any(not isinstance(r, list) or len(r) != 2
-                   or any(type(n) is not int for n in r) or not 1 <= r[0] <= r[1]
-                   for r in ranges):
-                return None
-            feedback = action.get("feedback")
-            if (action["outcome"] != "EXECUTED" or not isinstance(feedback, dict)
-                    or feedback.get("status") != "SUCCEEDED"
-                    or feedback.get("observation_id") != oid
-                    or not isinstance(feedback.get("segments"), list)
-                    or not feedback["segments"]):
-                return None
+_TAG = re.compile(r"<(/?)(assessment|gap|plan)>", re.IGNORECASE)
+
+
+def memory_records(turn: Turn):
+    """Recover intact spans locally; only whitespace can separate a paired A and G."""
+    text = turn.message.get("content") or ""
+    opened = pending = None
+    ordinal = 0
+    for tag in _TAG.finditer(text):
+        if not tag[1]:
+            opened = tag
+            continue
+        start, opened = opened, None
+        name = tag[2].lower()
+        if (not start or start[2].lower() != name or name == "plan"
+                or not text[start.end():tag.start()].strip()):
+            continue
+        raw = text[start.start():tag.end()]
+        if pending:
+            assessment, end = pending
+            pending = None
+            paired = name == "gap" and not text[end:start.start()].strip()
+            yield Group(turn.task, assessment, raw if paired else None, (turn.turn,), ordinal)
+            ordinal += 1
+            if paired:
+                continue
+        if name == "assessment":
+            pending = raw, tag.end()
         else:
-            if (not args.get("observation") or not isinstance(args.get("purpose"), str)
-                    or not args["purpose"].strip()):
-                return None
-            if action["outcome"] in {"FAILED", "REJECTED"}:
-                if not action.get("reason_code"):
-                    return None
-            else:
-                result = action.get("result")
-                if (action["outcome"] != "EXECUTED" or not isinstance(result, dict)
-                        or not result.get("status")):
-                    return None
-                if result["status"] == "OK" and (
-                    result.get("observation_id") != args["observation"] or not result.get("byte_range")
-                ):
-                    return None
-        # Keep unknown fields; only discard checked identities and journal coordinates.
-        native = {k: v for k, v in call.items() if k != "id"}
-        native["function"] = {**call["function"], "arguments": args}
-        result = {k: v for k, v in action.items()
-                  if k not in {"turn", "ordinal", "actor", "kind", "call_id"}}
-        batch.append((native, result))
-    original = {k: v for k, v in turn.message.items() if k != "tool_calls"}
-    return turn.execution, revision, dumps((original, batch), sort_keys=True)
+            yield Group(turn.task, None, raw, (turn.turn,), ordinal)
+            ordinal += 1
+    if pending:
+        yield Group(turn.task, pending[0], None, (turn.turn,), ordinal)
 
 
-def select(history: History, *, authorized, revisions, forced=(), h=5, m=15) -> Selection:
-    """Select identities only for H/P, never permission to replay their contents.
-
-    authorized identifies turns currently cleared for private recognition reuse.
-    revisions maps turns to verified source/authority versions at decision time.
-    Unknown comparability prevents folding, not ordinary interaction counting.
-    """
+def select(history: History, *, authorized, revisions, forced=(), h=5, m=10) -> Selection:
+    """Completion counts toward H. Delivery protects turns independently of their age."""
     if type(h) is not int or type(m) is not int or min(h, m) < 1:
         raise ValueError("H and M must be positive integers")
     task = history.current
     forced = set(forced)
-    parsed = {}
+    seen = set()
     window = deque(maxlen=h)
     protected = []
     units = 0
-    blocked = False
-    previous = None
     for turn in history.turns:
         key = turn.turn
-        if turn.task.scope != task.scope or key in parsed:
+        if turn.task.scope != task.scope or key in seen:
             raise UnprovenHistory(f"Wrong owner or duplicate decision: {key}")
-        body = parsed[key] = classify(turn.message.get("content"))
-        if turn.boundary or turn.task != task:
-            previous = None
-        ready = turn.ready
-        if turn.task == task and not ready:
-            blocked = True
-        if key in forced or not ready or (turn.task == task and blocked):
+        seen.add(key)
+        if key in forced or not turn.ready:
             protected.append(key)
-        if turn.task != task or blocked:
-            continue
-        read = _read_key(turn, body, revisions.get(key))
-        if read is not None and read == previous:
-            window.pop()
-        else:
+        if turn.task == task and turn.finished:
             units += 1
-        window.append(key)
-        previous = read
-
-    if forced - parsed.keys():
+            window.append(key)
+    if forced - seen:
         raise UnprovenHistory("Unknown protected turn")
 
-    groups: list[tuple[Task, tuple[str | None, str | None], list[str]]] = []
-    last = None
-    source = None
-    for turn in history.turns:
-        if turn.boundary or source != turn.task:
-            last = None
-        source = turn.task
-        body = parsed[turn.turn]
-        if body is None or not (body.assessment or body.gap):
-            continue
-        pair = body.assessment, body.gap
-        if pair != last:
-            groups.append((source, pair, []))
-        groups[-1][2].append(turn.turn)
-        last = pair
-
+    excluded = set(window).union(protected)
     eligible = deque(maxlen=m)
-    for source, pair, occurrences in groups:
+    for turn in history.turns:
+        if turn.turn in excluded or turn.turn not in authorized:
+            continue
+        source = turn.task
         if source != task and not (
             task.hypothesis_id and task.request and source.request
             and source.hypothesis_id == task.hypothesis_id and source.task_id == task.task_id
         ):
             continue
-        if occurrences[0] in authorized:
-            visible = tuple(t for t in occurrences if t in authorized)
-            eligible.append(Group(source, pair[0], pair[1], visible))
+        eligible.extend(memory_records(turn))
     current = tuple(g for g in eligible if g.task == task)
     prior = tuple(g for g in eligible if g.task != task)
     return Selection(units, tuple(window), tuple(protected), tuple(eligible),

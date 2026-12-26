@@ -6,7 +6,7 @@ from anthill.context.material_ranges import Ranges, Span, segments
 from anthill.context.working_set_facts import Access, Facts, Indeterminate, Scope
 
 # V1 shares one interval for delivery/focus protection and background cleanup.
-K = 3
+K = 5
 
 
 @dataclass(frozen=True)

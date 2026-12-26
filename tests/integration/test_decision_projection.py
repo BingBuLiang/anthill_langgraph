@@ -24,7 +24,7 @@ from anthill.infrastructure.agent_backends.structured_openai import OpenAIStruct
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 TEXT = "left-mark\ncenter-mark\nright-mark\n"
-READ = ("read_observation", {"observation": "O1", "purpose": "Verify output."})
+READ = ("read_observation", {"observation_id": "O1", "line_range": [1, 3]})
 
 
 A = "<assessment>A</assessment>"
@@ -61,18 +61,25 @@ async def snapshot(tmp_path, monkeypatch, inspect, texts=(), *, split=False, par
                                    None if split else reply.get("content")))
         frozen = reconstruct(tx, case, actor, deliveries=proofs)
         ids = frozenset(t.turn for t in frozen.turns)
-        selection = select(frozen, authorized=ids, revisions={})
 
-        def candidate(native, choice=request.choice, *, folded=(), protected=(),
+        def candidate(h=5, choice=request.choice, *, folded=(), forced=(),
                       verify=False, **options):
-            fixed = replace(selection, h=tuple(t.turn for t in frozen.turns if t.turn in native),
-                            protected=selection.protected + tuple(protected))
-            decisions = replace(Decisions(frozen, fixed, ids), **options)
+            selection = select(frozen, authorized=ids, revisions={}, h=h, forced=forced)
+            source = view["source_revision"].decisions.inputs
+            assert source.authorized == ids
+            options.setdefault("allow_absent_content", source.allow_absent_content)
+            decisions = replace(Decisions(frozen, selection, ids, inputs=source), **options)
             state = {**checkpoint(tx, case, actor), "_request": replace(request, choice=choice),
                      "_decisions": decisions, "folded": list(folded)}
             output = project(tx, case, actor, history, events=context["events"], state=state)
             assert output["source_revision"].matches(output)
             output.pop("skill_catalog", None)
+            # Receipt identities exist only before the public model projection.
+            if choice == request.choice and output.get("evidence_bodies"):
+                pins = set(output["material_refs"])
+                parts = raw_spans(tx, case, projected_results(output, dict), pins)
+                assert parts[0] == {("O1", "stdout"): [(0, len(TEXT), TEXT.encode())]}
+                assert covered_spans(tx, case, parts, pins) == [f"window:O1:0:{len(TEXT)}"]
             visible = model_input({**context, "projection": output})
             assert isinstance(visible, dict)
             if verify:
@@ -87,10 +94,10 @@ async def snapshot(tmp_path, monkeypatch, inspect, texts=(), *, split=False, par
                                         resolve, authorize, rebuild)
 
                 validate(visible)
-                if "current_investigation" in output:
+                if "investigation_memory" in output:
                     for field in ("assessment", "turn"):
                         corrupt = deepcopy(visible)
-                        corrupt["projection"]["current_investigation"][0][field] = "forged"
+                        corrupt["projection"]["investigation_memory"][0][field] = "forged"
                         with pytest.raises(PermissionDenied, match="MODEL_INPUT_VIEW_CHANGED"):
                             validate(corrupt)
             return visible
@@ -113,7 +120,7 @@ async def snapshot(tmp_path, monkeypatch, inspect, texts=(), *, split=False, par
     return store, samples
 
 
-async def wire(monkeypatch, context):
+async def wire(monkeypatch, context, *, verify=None, tools=None):
     sent = []
 
     async def receive(request):
@@ -133,28 +140,39 @@ async def wire(monkeypatch, context):
         Mock(), roles=roles, api_key="offline_key", base_url="https://offline.invalid/v1",
         model="offline", provider_input_token_count=lambda *_: 100,
     )
+    checked = []
+
+    def validate(restored):
+        assert restored == context
+        if verify:
+            verify(restored)
+        checked.append(restored)
+
+    backend.validate_input = validate
     with monkeypatch.context() as patch:
         patch.setattr(httpx, "AsyncClient", Offline)
-        await backend.invoke(roles.get(context["capability"]), context, [], 100_000)
+        await backend.invoke(roles.get(context["capability"]), context, tools or [], 100_000)
+    assert len(checked) == 1
     return sent[0]
 
 
 async def test_observation_survives_exit_without_turn_or_index(tmp_path, monkeypatch):
     def inspect(tx, actor, request, candidate):
         turns = [e["turn"] for _, e in tx.actor_events(CASE, actor, kinds=("response",))]
-        control = candidate(set(turns[1:]))
-        detached = candidate({turns[2]}, verify=True)
-        assert detached == candidate({turns[2]})
+        control = candidate(h=2)
+        detached = candidate(h=1, verify=True)
+        assert detached == candidate(h=1)
         assert "history_index" not in detached["projection"]
-        assert "evidence_bodies" not in control["projection"]
+        assert control["projection"]["evidence_bodies"] == detached["projection"]["evidence_bodies"]
         assert detached["projection"]["evidence_bodies"][0]["text"] == TEXT
         full, = request.choice.selected_ranges.spans
-        raw, = tx.observation(CASE, "O1").raw_output_refs
+        raw, = tx.observation(CASE, "O1").outputs
         assert full.source.blob_digest == raw.digest
         assert full.source.stream == raw.stream == "stdout"
         for context in (control, detached):
             revision = context["projection"]["source_revision"]
-            assert revision["origins"] == [[turns[1], 0, f"window:O1:0:{len(TEXT)}"]]
+            # Re-reading resident lines yields UNCHANGED; the first read owns the bytes.
+            assert revision["origins"] == [[turns[0], 0, f"window:O1:0:{len(TEXT)}"]]
         return control, detached
 
     store, contexts = await snapshot(tmp_path, monkeypatch, inspect)
@@ -165,35 +183,39 @@ async def test_observation_survives_exit_without_turn_or_index(tmp_path, monkeyp
         assert len([m for m in messages if m["role"] == "assistant"]) == 2 - index
         projection = json.loads(messages[-1]["content"])["projection"]
         projection["native_history"] = messages[1:-1]
-        pins = set(projection["material_refs"])
-        with store.transaction(write=False) as tx:
-            parts = raw_spans(tx, CASE, projected_results(projection, dict), pins)
-            assert parts[0] == {("O1", "stdout"): [(0, len(TEXT), TEXT.encode())]}
-            assert covered_spans(tx, CASE, parts, pins) == [f"window:O1:0:{len(TEXT)}"]
+        private = context["projection"]
+        pins = set(private["material_refs"])
+        assert not any(pin.startswith("window:") for pin in projection["material_refs"])
+        [body] = projection["evidence_bodies"]
+        assert body["line_range"] == [1, 3] and body["text"] == TEXT
+        assert pins == {f"window:O1:0:{len(TEXT)}"}
+        assert private["source_revision"]["presentation"]["resident"] == [
+            ["O1", "stdout", 0, len(TEXT), f"window:O1:0:{len(TEXT)}"]
+        ]
 
 
 def turns(tx, actor):
     return [e["turn"] for _, e in tx.actor_events(CASE, actor, kinds=("response",))]
 
 
-async def test_plan_removed_from_sdk_copy_only(tmp_path, monkeypatch):
+async def test_plan_preserved_in_sdk_copy(tmp_path, monkeypatch):
     def inspect(tx, actor, request, candidate):
-        first, second, last = turns(tx, actor)
-        normal = candidate({first, second, last}, verify=True)
-        protected = candidate({first, second, last}, protected={second}, folded={second})
+        _, second, _ = turns(tx, actor)
+        normal = candidate(verify=True)
+        protected = candidate(forced={second}, folded={second})
         assert tx.turn(CASE, second)[1]["content"] == FULL
-        assert normal["projection"]["source_revision"].coverage.covered == {second}
-        assert "current_investigation" not in normal["projection"]
+        coverage = normal["projection"]["source_revision"].coverage
+        assert coverage.covered == coverage.independent == coverage.omitted == set()
+        assert "investigation_memory" not in normal["projection"]
         return normal, protected
 
     _, contexts = await snapshot(tmp_path, monkeypatch, inspect, [None, FULL, P])
-    trimmed, original = [await wire(monkeypatch, c) for c in contexts]
-    replies = [m for m in trimmed["messages"] if m["role"] == "assistant"]
-    assert replies[1]["content"] == A + "\n" + G
+    normal, original = [await wire(monkeypatch, c) for c in contexts]
+    replies = [m for m in normal["messages"] if m["role"] == "assistant"]
+    assert replies[1]["content"] == FULL
     assert replies[2]["content"] == P
     assert json.loads(replies[1]["tool_calls"][0]["function"]["arguments"]) == READ[1]
-    replies[1]["content"] = FULL
-    assert trimmed == original
+    assert normal == original
 
 
 @pytest.mark.parametrize("text, split, absent", [
@@ -201,22 +223,17 @@ async def test_plan_removed_from_sdk_copy_only(tmp_path, monkeypatch):
 ])
 async def test_backend_compatibility_and_unproven_plan(tmp_path, monkeypatch, text, split, absent):
     def inspect(tx, actor, request, candidate):
-        _, second, last = turns(tx, actor)
-        return [candidate({second, last}, allow_absent_content=absent)]
+        return [candidate(h=2, allow_absent_content=absent)]
 
     _, (context,) = await snapshot(tmp_path, monkeypatch, inspect, [None, text], split=split)
     body = await wire(monkeypatch, context)
     message = next(m for m in body["messages"] if m["role"] == "assistant")
-    if text == P and absent:
-        assert "content" not in message
-    else:
-        assert message["content"] == text
+    assert message["content"] == text
     assert message["tool_calls"][0]["function"]["name"] == "read_observation"
 
 
 async def test_material_four_combinations_and_disjoint_slices(tmp_path, monkeypatch):
     def inspect(tx, actor, request, candidate):
-        first, second, last = turns(tx, actor)
         choice = request.choice
         full, = choice.selected_ranges.spans
         pieces = Ranges([Span(full.source, 0, 8), Span(full.source, 6, 10),
@@ -225,21 +242,22 @@ async def test_material_four_combinations_and_disjoint_slices(tmp_path, monkeypa
         for keep in (False, True):
             for ranges in (Ranges(), pieces, choice.selected_ranges):
                 selected = replace(choice, selected_ranges=ranges)
-                shown = candidate({first, second, last} if keep else {last}, selected)
+                shown = candidate(h=5 if keep else 1, choice=selected)
                 projection = shown["projection"]
                 assert "history_index" not in projection
                 if keep and not ranges:
-                    result = json.loads(projection["native_history"][3]["content"])["result"]
-                    assert result["restore"] == {"observation": "O1", "byte_range": [0, full.end]}
-                    assert "text" not in result
+                    result = json.loads(projection["native_history"][3]["content"])
+                    assert result["status"] == "UNCHANGED"
+                    assert result["observation_id"] == "O1" and result["line_ranges"] == [[1, 3]]
+                    assert "text" not in result and "segments" not in result
                 if ranges == pieces:
-                    assert [b["byte_range"] for b in projection["evidence_bodies"]] == [
-                        [0, 10], [22, full.end],
+                    assert [b["line_range"] for b in projection["evidence_bodies"]] == [
+                        [1, 1], [3, 3],
                     ]
                 outputs.append(shown)
         wrong = Ranges([replace(full, source=replace(full.source, blob_digest="other"))])
         with pytest.raises(ContractViolation, match="UNAUTHORIZED"):
-            candidate({last}, replace(choice, selected_ranges=wrong))
+            candidate(h=1, choice=replace(choice, selected_ranges=wrong))
         return outputs
 
     _, contexts = await snapshot(tmp_path, monkeypatch, inspect)
@@ -252,38 +270,55 @@ async def test_material_four_combinations_and_disjoint_slices(tmp_path, monkeypa
 async def test_partition_rebinds_in_one_candidate_and_rejects_revocation(tmp_path, monkeypatch):
     def inspect(tx, actor, request, candidate):
         first, second, last = turns(tx, actor)
-        all_ids = {first, second, last}
-        full = candidate(all_ids)
-        folded = candidate(all_ids, folded={first}, verify=True)
-        projection = folded["projection"]
-        assert projection["current_investigation"] == [
-            {"turn": "T1", "assessment": "A", "gap": "B"},
+        full = candidate()
+        folded = candidate(folded={first}, verify=True)
+        for context in (full, folded):
+            assert "investigation_memory" not in context["projection"]
+            assert context["projection"]["source_revision"].coverage.independent == set()
+        moved = candidate(h=2, verify=True)
+        projection = moved["projection"]
+        assert projection["investigation_memory"] == [
+            {"turn": "T1", "assessment": A, "gap": G},
         ]
         coverage = projection["source_revision"].coverage
-        assert coverage.independent == {first} and coverage.covered == {second, last}
-        cut = candidate(all_ids, folded={first}, omissions=((first, "6A-2"),))
-        assert cut["projection"]["source_revision"].coverage.omitted == {first}
-        assert "current_investigation" not in cut["projection"]
-        assert "current_investigation" not in full["projection"]
+        assert coverage.independent == {(first, 0)} and coverage.covered == set()
+        cut = candidate(h=2, omissions=(((first, 0), "6C"),))
+        assert cut["projection"]["source_revision"].coverage.omitted == {(first, 0)}
+        assert "investigation_memory" not in cut["projection"]
+        partial = candidate(h=1, omissions=(((first, 0), "6A-2"),))["projection"]
+        assert partial["source_revision"].coverage.omitted == {(first, 0)}
+        assert partial["source_revision"].coverage.independent == {(second, 0)}
+        assert partial["investigation_memory"] == [{"turn": "T2", "gap": G}]
         with pytest.raises(PermissionDenied):
-            candidate(all_ids, authorized=frozenset({second, last}))
+            candidate(authorized=frozenset({second, last}))
         with pytest.raises(PermissionDenied):
-            candidate({last}, authorized=frozenset({second, last}))
+            candidate(h=1, authorized=frozenset({second, last}))
         with pytest.raises(ContractViolation, match="OMISSION"):
-            candidate({last}, omissions=((first, "6C"),))
-        return [folded]
+            candidate(h=1, omissions=(((first, 0), "6C"),))
+        return [moved]
 
     _, (context,) = await snapshot(tmp_path, monkeypatch, inspect, [FULL, G, FULL])
     body = await wire(monkeypatch, context)
-    projection = json.loads(body["messages"][-1]["content"])["projection"]
-    assert projection["current_investigation"][0]["turn"] == "T1"
+    messages = body["messages"]
+    assert [m["role"] for m in messages] == [
+        "system", "user", "assistant", "tool", "assistant", "tool", "user",
+    ]
+    assert json.loads(messages[1]["content"]) == {
+        "notice": context["projection"]["investigation_guidance"],
+        "investigation_memory": [{"turn": "T1", "assessment": A, "gap": G}],
+    }
+    projection = json.loads(messages[-1]["content"])["projection"]
+    assert "investigation_memory" not in projection
+    assert "investigation_guidance" not in projection
     assert "source_revision" not in projection
 
 
 async def test_parallel_partial_confirmation_protects_whole_suffix(tmp_path, monkeypatch):
     def inspect(tx, actor, request, candidate):
         _, second, last = turns(tx, actor)
-        return [candidate(set(), folded={second, last}, verify=True)]
+        context = candidate(h=1, forced={last}, folded={second, last}, verify=True)
+        assert "investigation_memory" not in context["projection"]
+        return [context]
 
     _, (context,) = await snapshot(tmp_path, monkeypatch, inspect, [None, FULL, P], parallel=True)
     body = await wire(monkeypatch, context)
@@ -296,14 +331,33 @@ async def test_parallel_partial_confirmation_protects_whole_suffix(tmp_path, mon
 
 async def test_last_native_occurrence_disappears_without_refreshing_age(tmp_path, monkeypatch):
     def inspect(tx, actor, request, candidate):
-        first, second, last = turns(tx, actor)
-        held = candidate({second, last})
-        assert held["projection"]["source_revision"].coverage.covered == {first}
-        assert "current_investigation" not in held["projection"]
-        moved = candidate({second, last}, folded={second}, verify=True)
-        assert moved["projection"]["current_investigation"] == [
-            {"turn": "T1", "assessment": "A", "gap": "B"},
+        first, second, _ = turns(tx, actor)
+        held = candidate(h=2)
+        moved = candidate(h=2, folded={second}, verify=True)
+        first_row = {"turn": "T1", "assessment": A, "gap": G}
+        for context in (held, moved):
+            projection = context["projection"]
+            assert projection["source_revision"].coverage.covered == set()
+            assert projection["source_revision"].coverage.independent == {(first, 0)}
+            assert projection["investigation_memory"] == [first_row]
+        assert candidate(h=1)["projection"]["investigation_memory"] == [
+            first_row, {"turn": "T2", "assessment": A, "gap": G},
         ]
         return [moved]
 
     await snapshot(tmp_path, monkeypatch, inspect, [FULL, A + G, P])
+
+
+async def test_memory_keeps_last_fifteen_records_after_exclusions(tmp_path, monkeypatch):
+    def inspect(tx, actor, request, candidate):
+        first, second, _ = turns(tx, actor)
+        projection = candidate(h=1, forced={second}, verify=True)["projection"]
+        assert projection["investigation_memory"] == [
+            {"turn": "T1", "assessment": A, "gap": G} for _ in range(15)
+        ]
+        assert projection["source_revision"].coverage.independent == {
+            (first, ordinal) for ordinal in range(1, 16)
+        }
+        return [projection]
+
+    await snapshot(tmp_path, monkeypatch, inspect, [G + FULL * 15, FULL, FULL])

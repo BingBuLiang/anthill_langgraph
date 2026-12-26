@@ -235,11 +235,20 @@ class OpenAIStructuredModel:
         return self._render(definition, definition.instructions, context, tools, bound)[0]
 
     def _render(self, definition, instructions, context, tools, bound, *, intake=False):
-        history, omitted = _wire_history(context.get("projection", {}).get("native_history", ()))
+        projection = context.get("projection", {})
+        history, omitted = _wire_history(projection.get("native_history", ()))
         # The Host checks this revision at dispatch. It is not Agent-visible material.
-        revision = context.get("projection", {}).get("source_revision")
-        if history or revision is not None:
-            current = dict(context["projection"])
+        revision = projection.get("source_revision")
+        memory = []
+        if history or revision is not None or "investigation_memory" in projection:
+            current = dict(projection)
+            if records := current.pop("investigation_memory", None):
+                payload = {
+                    "notice": current.pop("investigation_guidance"),
+                    "investigation_memory": records,
+                }
+                content = dumps(payload, ensure_ascii=False, allow_nan=False)
+                memory.append({"role": "user", "content": content})
             current.pop("source_revision", None)
             if "material_refs" in current:
                 current["material_refs"] = [pin for pin in current["material_refs"]
@@ -249,6 +258,7 @@ class OpenAIStructuredModel:
             context = {**context, "projection": current}
         messages = [
             {"role": "system", "content": instructions},
+            *memory,
             *history,
             {"role": "user", "content": dumps(context, ensure_ascii=False, allow_nan=False)},
         ]
@@ -319,10 +329,18 @@ class OpenAIStructuredModel:
             decision = None
             if self.validate_input is not None and wire_context.get("instance_handle"):
                 try:
+                    start = 1
+                    if context["projection"].get("investigation_memory"):
+                        memory = strict_json(actual["messages"][start]["content"])
+                        wire_context["projection"].update(
+                            investigation_memory=memory["investigation_memory"],
+                            investigation_guidance=memory["notice"],
+                        )
+                        start += 1
                     if history:
                         # Restore only omitted markers after exact wire verification. The Host
                         # compares this history with a fresh projection for authorization.
-                        replay = actual["messages"][1:-1]
+                        replay = actual["messages"][start:-1]
                         for index in omitted:
                             replay[index] = {**replay[index], "tool_calls": []}
                         wire_context["projection"]["native_history"] = replay

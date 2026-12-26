@@ -681,14 +681,11 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             and authorize(tx, case_id, actor, "menu", "read_observation")):
         rid = tx.active_request(case_id, actor)
         pin = tx.message(case_id, rid)["hypothesis"]
-        candidates, pins, hints = reassigned_investigation(
+        candidates, pins = reassigned_investigation(
             tx, case_id, actor, rid, pin, revision["execution"],
         )
         inherited = recoverable_observations(case, observations, candidates)
         locators.update(pins)
-        if (hints and candidates == inherited and all(material(tx, case_id, ref) == ref for ref in pins)
-                and any(msg["message_id"] == rid and not msg.get("body_withheld") for msg in messages)):
-            output.update(hints)
     output["observation_summary"] = observation_index(
         observations, actor=actor, verification=verification, inherited=inherited,
     )

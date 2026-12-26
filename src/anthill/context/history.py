@@ -658,6 +658,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
             entries = read(tx, case_id, actor, kinds=("delivery", "response"))
         for entry in entries:
             if entry["kind"] == "delivery":
+                show_event = native is None or entry.get("turn") in native
                 received = []
                 for item in entry["received"]:
                     if "message_id" not in item:
@@ -665,9 +666,9 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                     elif visible := historical_message(tx, case_id, actor, item):
                         received.append({"message": message_view(visible)})
                         received_messages.append(visible)
-                        if visible.get("verdict"):
+                        if show_event and visible.get("verdict"):
                             visible_reports[visible["message_id"]] = visible
-                if received:
+                if show_event and received:
                     content = dumps({"historical_events": received}, ensure_ascii=False)
                     messages.append({"role": "user", "content": content})
                 continue

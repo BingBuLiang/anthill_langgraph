@@ -89,7 +89,8 @@ def test_v01_plain_and_ambiguous(store):
         proofs = [decision(tx, i, text, [read()]) for i, text in enumerate(
             ["plain", "plain", "if " + A, "if " + A, None, "", " ", " "], 100)]
         choice = choose(tx, proofs, h=6)
-        assert choice.h == ("T101", "T102", "T103", "T104", "T105", "T107")
+        assert choice.units == 108
+        assert choice.h == ("T102", "T103", "T104", "T105", "T106", "T107")
         assert not choice.m
 
 
@@ -99,8 +100,8 @@ def test_v02_parallel_split_joint_and_incomplete(store):
         first = replace(d, receipts=d.receipts[:1])
         second = replace(d, receipts=d.receipts[1:], content=None, attempt="other")
         partial = choose(tx, [first])
-        assert not partial.h and partial.protected == ("T1",)
-        assert partial.latest and partial.latest.assessment == "A"
+        assert partial.units == 1 and partial.h == partial.protected == ("T1",)
+        assert not partial.m and partial.latest is None
         split, = reconstruct(tx, CASE, "A1", deliveries=[first, second]).turns
         assert split.ready and not split.jointly_delivered
         assert [a["outcome"] for a in split.actions] == ["EXECUTED", "REJECTED"]
@@ -111,7 +112,10 @@ def test_v02_parallel_split_joint_and_incomplete(store):
         separate, = reconstruct(tx, CASE, "A1", deliveries=[plan_only, receipts_only]).turns
         assert separate.ready and not separate.jointly_delivered
         decision(tx, 2, G, [read(result=None)], finish=False)
-        assert choose(tx, [d]).protected == ("T2",)
+        incomplete = choose(tx, [d])
+        assert incomplete.protected == ("T2",)
+        assert incomplete.units == 1 and incomplete.h == ("T1",)
+        assert not incomplete.m
 
 
 @pytest.mark.parametrize("change", [
@@ -143,24 +147,101 @@ def test_v03_compare_whole_batch(store, change):
             d1 = replace(d1, material=None if change == "unknown" else change)
         revisions = {"T1": "v1", "T2": "v2" if change == "source" else "v1"}
         choice = choose(tx, [d1, d2], revisions=revisions)
-        assert choice.h == (("T2",) if change == "equivalent" else ("T1", "T2"))
-        assert choice.latest and choice.latest.occurrences == ("T1", "T2")
+        assert choice.units == 2 and choice.h == ("T1", "T2")
+        assert not choice.protected and not choice.m and choice.latest is None
+        decision(tx, 3, P)
+        older = choose(tx, [d1, d2], revisions=revisions, h=1)
+        assert [(g.occurrences, g.assessment) for g in older.m] == [(("T1",), A), (("T2",), A)]
+        assert older.latest == older.m[-1]
 
 
-def test_v04_v05_group_before_authorization_and_before_windowing(store):
+def test_v04_v05_exclude_h_and_authorize_before_windowing(store):
     with store.transaction() as tx:
         for i, text in enumerate([A, P, None, "plain", A + P, B, A], 1):
             decision(tx, i, text)
         choice = choose(tx, m=2)
         assert choice.h == ("T3", "T4", "T5", "T6", "T7")
-        assert [g.assessment for g in choice.m] == ["B", "A"]
+        assert [(g.key, g.assessment) for g in choice.m] == [(("T1", 0), A)]
         choice = choose(tx, authorized={"T1", "T5", "T7"})
-        assert [g.occurrences for g in choice.m] == [("T1", "T5"), ("T7",)]
+        assert [g.occurrences for g in choice.m] == [("T1",)]
         decision(tx, 8, G + A)
         decision(tx, 9, A + G)
         decision(tx, 10, G)
-        assert [g.occurrences for g in choose(tx, m=2).m] == [("T8", "T9"), ("T10",)]
-        assert choose(tx, authorized=set()).latest is None
+        assert [g.occurrences for g in choose(tx, m=2).m] == [("T1",), ("T5",)]
+        for i in range(11, 16):
+            decision(tx, i, P)
+        choice = choose(tx, authorized={"T1", "T5", "T7"})
+        assert [g.occurrences for g in choice.m] == [("T1",), ("T5",), ("T7",)]
+        assert [g.assessment for g in choose(tx, authorized={"T1", "T6", "T7"}, m=2).m] == [B, A]
+        assert [(g.key, g.assessment, g.gap) for g in choose(tx, m=4).m] == [
+            (("T8", 0), None, G), (("T8", 1), A, None),
+            (("T9", 0), A, G), (("T10", 0), None, G),
+        ]
+        denied = choose(tx, authorized=set())
+        assert not denied.m and denied.latest is None
+        assert denied.h == ("T11", "T12", "T13", "T14", "T15")
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    pytest.param(A + B + G, [(A, None), (B, G)], id="AAG"),
+    pytest.param(A + G + "<gap>E</gap>", [(A, G), (None, "<gap>E</gap>")], id="AGG"),
+    pytest.param(G + A, [(None, G), (A, None)], id="GA"),
+    pytest.param(A + G + B + G, [(A, G), (B, G)], id="AGAG"),
+    pytest.param(A + A, [(A, None), (A, None)], id="AA"),
+    pytest.param(G + G, [(None, G), (None, G)], id="GG"),
+    pytest.param(A + G + P, [(A, G)], id="AGP"),
+    pytest.param(A + P + G, [(A, None), (None, G)], id="APG"),
+    pytest.param(A + " note " + G, [(A, None), (None, G)], id="intervening-text"),
+    pytest.param(A + "<gap></gap>" + G, [(A, None), (None, G)], id="empty-between"),
+    pytest.param("before " + A + " \n\t" + G + " after", [(A, G)], id="whitespace"),
+    pytest.param("<Assessment> A\n</Assessment><GAP> D </GAP>",
+                 [("<Assessment> A\n</Assessment>", "<GAP> D </GAP>")], id="case"),
+    pytest.param("<assessment></assessment><gap> \n </gap>" + P, [], id="empty"),
+    pytest.param("<assessment>broken" + G + B + "<gap>unfinished",
+                 [(None, G), (B, None)], id="incomplete"),
+    pytest.param("</gap><gap>bad</assessment>" + A, [(A, None)], id="mismatched"),
+    pytest.param(A + G + A + G, [(A, G), (A, G)], id="duplicate-pair"),
+])
+def test_memory_scans_intact_xml_in_original_order(store, text, expected):
+    with store.transaction() as tx:
+        decision(tx, 1, text)
+        decision(tx, 2, A + G)
+        choice = choose(tx, h=1)
+        assert choice.h == ("T2",) and choice.units == 2
+        assert choice.m == choice.current and not choice.prior
+        assert [(g.key, g.occurrences, g.assessment, g.gap) for g in choice.m] == [
+            (("T1", i), ("T1",), assessment, gap)
+            for i, (assessment, gap) in enumerate(expected)
+        ]
+        assert choice.latest == (choice.m[-1] if expected else None)
+
+
+def test_default_m_evicts_only_oldest_record_without_renumbering(store):
+    with store.transaction() as tx:
+        decision(tx, 1, A + B + G)
+        for i in range(2, 21):
+            decision(tx, i, G)
+        choice = choose(tx)
+        assert choice.h == ("T16", "T17", "T18", "T19", "T20")
+        assert [(g.key, g.occurrences, g.assessment, g.gap) for g in choice.m] == [
+            (("T1", 1), ("T1",), B, G),
+            *[((f"T{i}", 0), (f"T{i}",), None, G) for i in range(2, 16)],
+        ]
+
+
+def test_protection_and_authorization_filter_whole_turns_before_m_limit(store):
+    with store.transaction() as tx:
+        proofs = [decision(tx, i, text, [read()]) for i, text in enumerate(
+            [A, G, A + A, B + B, G + G, A + G, B], 1)]
+        choice = choose(tx, proofs[:2] + proofs[3:], h=1, m=3, forced={"T4", "T7"},
+                        authorized={"T1", "T2", "T3", "T4", "T6", "T7"})
+        assert choice.units == 7 and choice.h == ("T7",)
+        assert choice.protected == ("T3", "T4", "T7")
+        assert [(g.key, g.assessment, g.gap) for g in choice.m] == [
+            (("T1", 0), A, None), (("T2", 0), None, G), (("T6", 0), A, G),
+        ]
+        with pytest.raises(UnprovenHistory, match="Unknown protected turn"):
+            choose(tx, proofs, forced={"T8"})
 
 
 def assign(tx, rid, version):
@@ -184,22 +265,50 @@ def test_v06_v07_v11_queued_then_activated(store, version):
         assert latest and latest.task.request == "Q1"
         tx.close_request(CASE, "Q1", "A2")
         choice = choose(tx, actor="A2")
-        assert not choice.h and choice.latest is None and len(choice.prior) == 15
+        assert choice.units == 0 and not choice.h and choice.latest is None
+        assert choice.m == choice.prior and not choice.current
+        assert [g.key for g in choice.prior] == [(f"T{i}", 0) for i in range(1, 15)]
         assert choice.protected == ("T15",) and choice.prior[-1].task.version == "H1@1"
         for i, text in enumerate([A, B, G, A, B], 16):
             decision(tx, i, text, actor="A2", request="Q2")
         choice = choose(tx, [d], "A2")
-        assert len(choice.prior) == 10 and len(choice.current) == 5
-        assert choice.latest and choice.latest.task.version == version
-        assert choice.latest.task.request == "Q2"
+        assert choice.units == 5 and choice.m == choice.prior
+        assert [g.key for g in choice.prior] == [(f"T{i}", 0) for i in range(1, 16)]
+        assert not choice.current and choice.latest is None
         assert choice.h == ("T16", "T17", "T18", "T19", "T20")
         assert not choice.protected
         for i in range(21, 31):
             decision(tx, i, f"<gap>{i}</gap>", actor="A2", request="Q2")
+        mixed = choose(tx, [d], "A2")
+        assert mixed.units == 15 and mixed.h == ("T26", "T27", "T28", "T29", "T30")
+        assert mixed.m == mixed.prior + mixed.current
+        assert [g.key for g in mixed.prior] == [(f"T{i}", 0) for i in range(11, 16)]
+        assert [g.key for g in mixed.current] == [(f"T{i}", 0) for i in range(16, 26)]
+        assert mixed.latest == mixed.current[-1] and mixed.latest.task.version == version
+        assert mixed.latest.task.request == "Q2"
+        for i in range(31, 36):
+            decision(tx, i, P, actor="A2", request="Q2")
         full = choose(tx, [d], "A2")
         assert not full.prior and len(full.current) == 15
+        assert [g.key for g in full.m] == [(f"T{i}", 0) for i in range(16, 31)]
         with pytest.raises(UnprovenHistory):
             choose(tx, [replace(d, scope=(CASE, "A1"))], "A2")
+
+
+def test_authorized_prior_requires_same_hypothesis_and_task(store):
+    with store.transaction() as tx:
+        assign(tx, "Q1", "H1@1")
+        decision(tx, 1, A, actor="A2", request="Q1")
+        tx.close_request(CASE, "Q1", "A2")
+        assign(tx, "Q2", "H1@2")
+        history = reconstruct(tx, CASE, "A2")
+        prior, = history.turns
+        assert [g.key for g in choose(tx, actor="A2").prior] == [("T1", 0)]
+        assert not choose(tx, actor="A2", authorized=set()).m
+        for task in (replace(prior.task, hypothesis_id="H2", version="H2@1"),
+                     replace(prior.task, task_id="other")):
+            other = replace(history, turns=(replace(prior, task=task),))
+            assert not select(other, authorized={"T1"}, revisions={"T1": "v1"}).m
 
 
 def test_v18_formal_first_delivery_only(store):
@@ -223,20 +332,22 @@ def test_v18_formal_first_delivery_only(store):
             tx.record(CASE, kind="ledger", actor="A1")
             proofs.append(decision(tx, i, A, [read()]))
         choice = choose(tx, proofs)
-        assert choice.h == ("T1", "T11")
-        assert len(choice.m) == 2 and choice.latest
-        assert len(choice.latest.occurrences) == 10
-        assert choose(tx, proofs, boundaries={"T5"}).h == ("T1", "T4", "T11")
+        assert choice.units == 11 and choice.h == ("T7", "T8", "T9", "T10", "T11")
+        assert [g.occurrences for g in choice.m] == [(f"T{i}",) for i in range(1, 7)]
+        assert choice.latest == choice.m[-1] and choice.latest.occurrences == ("T6",)
+        history = reconstruct(tx, CASE, "A1", deliveries=proofs)
+        assert [t.turn for t in history.turns if t.boundary] == ["T2"]
+        assert choose(tx, proofs, boundaries={"T5"}) == choice
 
 
 def test_v19_out_of_order_then_restart(store):
     with store.transaction() as tx:
         proofs = [decision(tx, i, A, [read()]) for i in range(1, 4)]
         choice = choose(tx, proofs[::2])
-        assert choice.h == ("T1",) and choice.protected == ("T2", "T3")
-        assert choice.latest and choice.latest.occurrences == ("T1", "T2", "T3")
+        assert choice.units == 3 and choice.h == ("T1", "T2", "T3")
+        assert choice.protected == ("T2",) and not choice.m and choice.latest is None
         completed = choose(tx, proofs)
-        assert completed.h == ("T3",) and not completed.protected
+        assert completed == replace(choice, protected=())
     with SQLiteDomainStore(store.path).transaction(write=False) as tx:
         assert choose(tx, [proofs[0], proofs[2], proofs[1]]) == completed
 
@@ -248,9 +359,11 @@ def test_long_repeat_keeps_all_refusals(store):
         proofs = [decision(tx, i, P, [read()]) for i in range(6, 21)]
         before = choose(tx, proofs[:-1])
         after = choose(tx, proofs)
-        assert before.h == ("T2", "T3", "T4", "T5", "T19") and before.protected == ("T20",)
-        assert after.h == ("T2", "T3", "T4", "T5", "T20") and not after.protected
-        assert before.units == after.units == 6 and len(before.m) == len(after.m) == 5
+        assert before.h == after.h == ("T16", "T17", "T18", "T19", "T20")
+        assert before.protected == ("T20",) and not after.protected
+        assert before.units == after.units == 20 and len(before.m) == len(after.m) == 5
+        assert before.m == after.m
+        assert [g.key for g in after.m] == [(f"T{i}", 0) for i in range(1, 6)]
         assert len(list(tx.actor_events(CASE, "A1", kinds=("action",)))) == 15
 
 
@@ -294,7 +407,12 @@ def test_redelegation_after_failure_and_no_cross_instance_reuse(store):
         decision(tx, 2, A, actor="A2", request="Q2")
         choice = choose(tx, actor="A2", forced={"T1"})
         assert choice.h == ("T2",) and choice.protected == ("T1",)
-        assert [g.task.request for g in choice.m] == ["Q1", "Q2"]
+        assert not choice.m and choice.latest is None
+        for i in range(3, 8):
+            decision(tx, i, P, actor="A2", request="Q2")
+        assert [g.task.request for g in choose(tx, actor="A2").m] == ["Q1", "Q2"]
+        forced = choose(tx, actor="A2", forced={"T1"})
+        assert [g.key for g in forced.m] == [("T2", 0)]
         actor = tx.add_instance(CASE, VERIFIER, fingerprint="test", task_id="T0",
                                 hypothesis_id="H2")
         assert not choose(tx, actor=actor).m
@@ -309,7 +427,7 @@ def test_unproven_material_unknown_source_or_missing_receipt_never_fold(store):
         assert choose(tx).protected == ("T1", "T2", "T3")
         assert choose(tx, proofs, revisions={}).h == ("T1", "T2", "T3")
         assert choose(tx, proofs, forced={"T1"}).protected == ("T1",)
-        assert choose(tx, proofs).h == ("T3",)
+        assert choose(tx, proofs).h == ("T1", "T2", "T3")
         for h, m in [(0, 1), (1, -1), (True, 1)]:
             with pytest.raises(ValueError):
                 choose(tx, proofs, h=h, m=m)
@@ -317,15 +435,19 @@ def test_unproven_material_unknown_source_or_missing_receipt_never_fold(store):
 
 def test_only_original_assistant_body_and_exact_group_identity(store):
     with store.transaction() as tx:
-        decision(tx, 1, G, [read({**READ, "purpose": A}, {**DENIED, "guidance": B})])
+        proof = decision(tx, 1, G, [read({**READ, "purpose": A}, {**DENIED, "guidance": B})])
         decision(tx, 2, "<assessment>x < y</assessment>")
         decision(tx, 3, "<assessment>x < y </assessment>")
         for n in range(4, 103):
             decision(tx, n, P)
         choice = choose(tx)
-        assert choice.protected[0] == "T1" and not choice.h
-        assert [(g.assessment, g.gap) for g in choice.m] == [
-            (None, " D "), ("x < y", None), ("x < y ", None),
+        assert choice.protected == ("T1",) and choice.units == 102
+        assert choice.h == ("T98", "T99", "T100", "T101", "T102")
+        confirmed = choose(tx, [proof])
+        assert choice.m == confirmed.m[1:]
+        assert [(g.assessment, g.gap) for g in confirmed.m] == [
+            (None, G), ("<assessment>x < y</assessment>", None),
+            ("<assessment>x < y </assessment>", None),
         ]
 
 
@@ -333,7 +455,8 @@ def test_no_crossing_a_non_equivalent_or_unknown_read(store):
     with store.transaction() as tx:
         proofs = [decision(tx, n, A, [read({**READ, "purpose": purpose})])
                   for n, purpose in enumerate(["a", "b", "a", "b", "b"], 1)]
-        assert choose(tx, proofs).h == ("T1", "T2", "T3", "T5")
+        assert choose(tx, proofs).h == ("T1", "T2", "T3", "T4", "T5")
         assert choose(tx, proofs, revisions={"T5": "v1"}).units == 5
         assert choose(tx, proofs, boundaries={"T5"}).units == 5
-        assert len(choose(tx, proofs).m) == 1
+        assert not choose(tx, proofs).m
+        assert [g.key for g in choose(tx, proofs, h=1).m] == [(f"T{i}", 0) for i in range(1, 5)]

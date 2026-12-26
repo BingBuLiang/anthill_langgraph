@@ -30,20 +30,24 @@ def test_old_request_metadata_stays_with_its_occurrence(store):
         fixed = Decisions(history, selected, ids)
         native = prepare(tx, history.current.scope, fixed, ())
         fields, coverage = investigation(fixed, native)
-        assert coverage.covered == {"T2"} and coverage.independent == {"T1"}
-        assert fields["prior_investigation"] == [{
-            "turn": "T1", "request_id": "Q1", "hypothesis": "H1@1", "assessment": "A", "gap": " D ",
+        assert not coverage.covered and coverage.independent == {("T1", 0)}
+        assert fields["investigation_memory"] == [{
+            "turn": "T1", "request_id": "Q1", "hypothesis": "H1@1", "assessment": A, "gap": G,
         }]
         assert "独立验证" in fields["investigation_guidance"]
-        held = replace(fixed, selection=replace(selected, protected=("T1",)))
+        held = replace(
+            fixed, selection=select(history, authorized=ids, revisions={}, forced={"T1"})
+        )
         replies = prepare(tx, history.current.scope, held, {"T1"})
         fields, coverage = investigation(held, replies)
-        assert coverage.covered == ids and "prior_investigation" not in fields
+        assert not coverage.covered and "investigation_memory" not in fields
         assert fields["prior_interactions"] == [{
             "turn": "T1", "request_id": "Q1", "hypothesis": "H1@1", "assistant_position": 1,
         }]
         with pytest.raises(ContractViolation, match="PARTIAL_GROUP"):
-            investigation(fixed, {"T2": {"content": A}})
+            bad = replace(selected.prior[0], gap=None)
+            invalid = replace(selected, m=(bad,), prior=(bad,))
+            investigation(replace(fixed, selection=invalid), native)
         with pytest.raises(PermissionDenied):
             investigation(replace(fixed, authorized=frozenset({"T2"})), native)
         tx.close_request(CASE, "Q2", "A2")
@@ -53,18 +57,18 @@ def test_old_request_metadata_stays_with_its_occurrence(store):
 
 def test_omission_cannot_split_groups_or_promote_a_predecessor(store):
     with store.transaction() as tx:
-        decision(tx, 1, A)
+        decision(tx, 1, A + A + G)
         decision(tx, 2, G)
         history = reconstruct(tx, CASE, "A1")
         ids = frozenset({"T1", "T2"})
-        choice = select(history, authorized=ids, revisions={})
-        fixed = Decisions(history, choice, ids, omissions=(("T2", "6C"),))
+        choice = select(history, authorized=ids, revisions={}, h=1)
+        fixed = Decisions(history, choice, ids, omissions=((("T1", 1), "6C"),))
         fields, coverage = investigation(fixed, {})
-        assert coverage.omitted == {"T2"} and coverage.independent == {"T1"}
-        assert fields["current_investigation"] == [{"turn": "T1", "assessment": "A"}]
+        assert coverage.omitted == {("T1", 1)} and coverage.independent == {("T1", 0)}
+        assert fields["investigation_memory"] == [{"turn": "T1", "assessment": A}]
         assert choice.latest == choice.m[1]
-        fields, coverage = investigation(fixed, {"T2": {"content": G}})
-        assert coverage.covered == {"T2"} and not coverage.omitted
+        with pytest.raises(ContractViolation, match="SOURCE_MISMATCH"):
+            investigation(fixed, {"T1": {"content": A + A + G}})
         with pytest.raises(ContractViolation, match="SOURCE_MISMATCH"):
             forged = replace(choice.m[0], occurrences=("missing",))
             groups = (forged, choice.m[1])
@@ -100,5 +104,6 @@ def test_unfinished_protection_does_not_authorize_incomplete_messages(store):
         ids = frozenset({"T1"})
         choice = select(history, authorized=ids, revisions={})
         fixed = Decisions(history, choice, ids)
-        with pytest.raises(ContractViolation, match="INCOMPLETE_TURN"):
-            prepare(tx, history.current.scope, fixed, ())
+        assert choice.protected == ("T1",)
+        assert not choice.h and not choice.m
+        assert prepare(tx, history.current.scope, fixed, ()) == {}

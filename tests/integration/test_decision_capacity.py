@@ -14,7 +14,6 @@ from anthill.context.decision_history import Delivery, Receipt
 from anthill.context.decision_projection import DecisionInputs
 from anthill.context.projection import load_context, model_input, validate_projection
 from anthill.contracts.errors import PermissionDenied
-from anthill.evidence.observations import ContextEpochs
 from anthill.host.budget import BudgetResource
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.executor import runtime_hooks
@@ -50,7 +49,6 @@ class Offline:
         self.roles = AgentRoleRegistry.from_package()
         self.hooks = runtime_hooks(
             roles=self.roles, read_gateway=None, store=self.store, allow_model_raw_output=True,
-            epochs=ContextEpochs(config_epoch="cfg", state_epoch="state"),
             decision_source=lambda *_: self.inputs,
         )
         self.project = self.hooks["project"]
@@ -157,9 +155,12 @@ def test_frozen_groups_are_request_local(tmp_path, blocked):
         limit = host.measure(initial).size - (300 if not blocked else 1800)
         result = host.fit(tx, initial, lambda c: replace(host.measure(c), byte_limit=limit))
         revision = result["projection"]["source_revision"]
-        expected = (("turn0", "6A-2"), ("turn1", "6C"))
+        expected = ((("turn0", 0), "6A-2"), (("turn1", 0), "6C"))
         assert revision.decisions.omissions == (expected if blocked else expected[:1])
-        assert revision.decisions.selection.latest.occurrences == ("turn1",)
+        assert revision.decisions.selection.latest.key == ("turn1", 0)
+        expected = {("turn0", 0), ("turn1", 0)} if blocked else {("turn0", 0)}
+        assert revision.coverage.omitted == expected
+        assert revision.coverage.independent == (set() if blocked else {("turn1", 0)})
         host.validate(tx, result)
         assert host.load(tx) == initial
         assert not list(tx.actor_events(CASE, host.actor, kinds=("context_checkpoint",)))
@@ -174,10 +175,15 @@ def test_provider_retry_and_failed_trials_do_not_commit(tmp_path):
         assert host.load(tx) == initial
         result = host.fit(tx, initial, host.measure, rejected=True)
         assert host.measure(result).size < host.measure(initial).size
-        assert checkpoint(tx, CASE, host.actor, decision_mode=True)["folded"] == ["turn1"]
+        assert checkpoint(tx, CASE, host.actor, decision_mode=True)["folded"] == ["turn0"]
+        assert "investigation_memory" not in result["projection"]
         host.validate(tx, result)
+        retry = host.fit(tx, result, host.measure, rejected=True)
+        assert host.measure(retry).size < host.measure(result).size
+        assert checkpoint(tx, CASE, host.actor, decision_mode=True)["folded"] == ["turn0", "turn1"]
+        host.validate(tx, retry)
         with pytest.raises(ModelCallFailed):
-            host.fit(tx, result, host.measure, rejected=True)
+            host.fit(tx, retry, host.measure, rejected=True)
 
 
 def test_fold_is_bound_to_turn_not_replacement_or_slot(tmp_path):
@@ -194,10 +200,11 @@ def test_fold_is_bound_to_turn_not_replacement_or_slot(tmp_path):
         with SQLiteDomainStore(host.path).transaction() as tx:
             fresh = host.load(tx)
             revision = fresh["projection"]["source_revision"]
-            assert revision.decisions.selection.h == ("turn0", "turn1", f"turn{count + 1}")
-            assert [k for k, _ in revision["units"]] == [
-                "turn0", "turn1", *[f"turn{i}" for i in range(count + 1, 5)]
-            ]
+            assert revision.decisions.selection.h == tuple(f"turn{i}" for i in range(5))
+            assert revision.decisions.selection.protected == tuple(
+                f"turn{i}" for i in range(count + 2, 5)
+            )
+            assert [k for k, _ in revision["units"]] == ["turn0", "turn1", "turn3", "turn4"]
             host.validate(tx, fresh)
 
 
@@ -205,7 +212,7 @@ def test_soft_stop_and_rollback(tmp_path):
     host = Offline(tmp_path / "case.db", ["<gap>A</gap>", "unique", "<gap>B</gap>"])
 
     def measure(context):
-        tokens = 580 if context["projection"].get("current_investigation") else 900
+        tokens = 580 if len(context["projection"]["native_history"]) == 2 else 900
         return replace(host.measure(context), tokens=tokens, work=1000,
                        size=tokens)
 
@@ -213,7 +220,9 @@ def test_soft_stop_and_rollback(tmp_path):
         with host.store.transaction() as tx:
             result = host.fit(tx, host.load(tx), measure)
             revision = result["projection"]["source_revision"]
-            assert revision.coverage.independent == {"turn0"}
+            assert revision.decisions.selection.m == ()
+            assert revision.coverage.independent == frozenset()
+            assert "investigation_memory" not in result["projection"]
             assert not revision.decisions.omissions
             assert [k for k, _ in revision["units"]] == ["turn1", "turn2"]
             assert measure(result).tokens == 580
@@ -231,10 +240,12 @@ async def test_default_selection_and_recall_without_index(tmp_path, monkeypatch)
         assert host.fit(tx, context, host.measure) is context
         view = context["projection"]
         assert "history_index" not in view
-        assert [row["turn"] for row in view["current_investigation"]] == [
-            f"T{i}" for i in range(86, 96)
+        assert view["investigation_memory"] == [
+            {"turn": f"T{i + 1}", "gap": f"<gap>fact-{i}</gap>"} for i in range(80, 95)
         ]
-        assert len(view["source_revision"].decisions.selection.m) == 15
+        assert [g.key for g in view["source_revision"].decisions.selection.m] == [
+            (f"turn{i}", 0) for i in range(80, 95)
+        ]
         host.validate(tx, context)
     sent = await wire(monkeypatch, model_input(context))
     assert [m["content"] for m in sent["messages"] if m["role"] == "assistant"] == [
@@ -287,8 +298,18 @@ async def test_directory_then_fragmented_recall_and_revoked_replay(tmp_path, rec
     assert len(sizes) > 3 and sum(sizes) >= len(body.encode())
     record_property("recall_tool_message_bytes", sizes)
     with host.store.transaction() as tx:
+        # Unconfirmed pages occupy H and cannot be folded until their receipt is proven.
+        pending = host.load(tx)
+        with pytest.raises(ModelCallFailed, match="LLM_INPUT_LIMIT"):
+            host.fit(tx, pending, host.measure, rejected=True)
+        seq, page_event = list(tx.actor_events(CASE, host.actor, kinds=("action",)))[-2]
+        origin = page_event["turn"]
+        proof = Delivery((CASE, host.actor), origin, "page", (Receipt(0, "call_" + origin, seq),))
+        host.inputs = replace(host.inputs, deliveries=(proof,),
+                              recoverable=host.inputs.recoverable | {origin})
         view = host.load(tx)
         adapted = host.fit(tx, view, host.measure, rejected=True)
+        assert checkpoint(tx, CASE, host.actor, decision_mode=True)["folded"] == [origin]
         host.validate(tx, adapted)
         assert host.measure(adapted).size < host.measure(view).size
     host.inputs = replace(host.inputs, authorized=host.inputs.authorized - {"turn8"})
@@ -317,7 +338,7 @@ async def test_remeasure_migrated_assessment_and_observation(tmp_path, monkeypat
 
     with monkeypatch.context() as patch:
         patch.setattr("tests.archive_fixture.record_reply", annotate)
-        first = await host.call(byte_range=[0, 16])
+        first = await host.call(line_range=[1, 1])
     second = await host.call("search_observations", query="absent")
     origin = first["turn"]
     keys = frozenset({origin, second["turn"]})
@@ -333,9 +354,11 @@ async def test_remeasure_migrated_assessment_and_observation(tmp_path, monkeypat
         def measure(ctx):
             measured = host.measure(ctx)
             view = ctx["projection"]
-            moved = view.get("current_investigation")
+            revision = view["source_revision"]
+            moved = origin not in dict(revision["units"])
             if moved:
-                assert moved == [{"turn": "T1", "assessment": "material finding"}]
+                assert revision.decisions.selection.m == ()
+                assert "investigation_memory" not in view
                 assert view["evidence_bodies"][0]["text"] == "alpha beta gamma"
                 trials.append(measured.size)
             return replace(measured, tokens=500 if moved and gain else 900, work=1000,
@@ -350,7 +373,7 @@ async def test_remeasure_migrated_assessment_and_observation(tmp_path, monkeypat
 
 
 def test_old_assignment_before_current_and_no_promotion(tmp_path):
-    texts = [f"<gap>{i}</gap>" for i in range(5)] + ["last"]
+    texts = [f"<gap>{i}</gap>" for i in range(5)] + ["last"] * 5
     host = Offline(tmp_path / "case.db", texts, switch=4)
 
     def measure(ctx):
@@ -360,19 +383,21 @@ def test_old_assignment_before_current_and_no_promotion(tmp_path):
 
     with host.store.transaction() as tx:
         initial = host.load(tx)
-        prior = initial["projection"]["prior_investigation"]
-        assert [item["request_id"] for item in prior] == ["Q1"] * 4
+        memory = [
+            {"turn": f"T{i + 1}", "gap": texts[i], "request_id": "Q1", "hypothesis": "H1@1"}
+            for i in range(4)
+        ] + [{"turn": "T5", "gap": texts[4]}]
+        assert initial["projection"]["investigation_memory"] == memory
         result = host.fit(tx, initial, measure)
         rev = result["projection"]["source_revision"]
         assert rev.decisions.omissions == (
-            *((f"turn{i}", "6A-1") for i in range(4)), ("turn4", "6C")
+            *(((f"turn{i}", 0), "6A-1") for i in range(4)), (("turn4", 0), "6C")
         )
         assert rev.decisions.selection.latest.task.request == "Q2"
-        assert len(rev.coverage.omitted) == 5
+        assert rev.coverage.omitted == {(f"turn{i}", 0) for i in range(5)}
         host.validate(tx, result)
         restored = host.load(tx)
-        assert restored["projection"]["prior_investigation"] == prior
-        assert restored["projection"]["current_investigation"][0]["turn"] == "T5"
+        assert restored["projection"]["investigation_memory"] == memory
         recall = host.hooks["tools"]["recall_context"][1]
         assert recall(tx, CASE, host.actor, {"ref": "T2", "purpose": "Check history."})["target"]["ref"] == "turn1"
 

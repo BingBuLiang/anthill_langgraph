@@ -15,7 +15,6 @@ from anthill.evidence.observations import ObservationRecord, RawOutputRef
 from anthill.host.history import delivered_messages, formal_reports
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.reads import ReadRequest
 
 CASE = "case:independent"
 GDA = "diagnosis.general"
@@ -59,25 +58,17 @@ def append_observation(store, fact=FACT, *, epochs=None, data=b"sample state clo
     """Only source data is pre-recorded. No request, judgment, subject or receipt is seeded."""
     now = datetime.now(UTC)
     with store.transaction() as tx:
-        operation = "READ_CLI"
+        from anthill.evidence.observations import captured_line_count
+
         sample = "O" + str(len(tx.observations(CASE)) + 1)
-        digest = store.raw_outputs(CASE).put(data)
-        request = ReadRequest(
-            request_id=f"source:{sample}", case_id=CASE, device="EXAMPLE", command="show version"
-        )
+        archive = store.raw_outputs(CASE)
         source = ObservationRecord(
-            observation_id=sample,
-            request_id=request.request_id,
-            case_id=CASE,
-            device="EXAMPLE",
-            operation=operation,
-            request=request,
-            status="SUCCEEDED",
-            collected_at=now,
-            payload={"executed_command":request.command, **(epochs or {"config_epoch":"cfg", "state_epoch":"state"})},
-            raw_archive_status="AVAILABLE",
-            raw_output_refs=(RawOutputRef(stream="stdout", digest=digest, captured_bytes=len(data),
-                                         capture_complete=True),),
+            observation_id=sample, case_id=CASE, device="EXAMPLE", command="show version",
+            origin="OBSERVED_STATE", status="SUCCEEDED", collected_at=now,
+            outputs=(RawOutputRef(stream="stdout", digest=archive.put(data),
+                                  index_digest=archive.index_digest(data),
+                                  total_lines=captured_line_count(data),
+                                  captured_bytes=len(data), capture_complete=True),),
         )
         tx.append_observation(source)
 

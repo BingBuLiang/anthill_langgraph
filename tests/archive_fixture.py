@@ -10,14 +10,12 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.contracts.errors import DomainError
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.evidence.observations import ContextEpochs
-from anthill.evidence.observations import ObservationRecord, RawOutputRef
+from anthill.evidence.observations import ObservationRecord, RawOutputRef, captured_line_count
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.host.dispatch import complete_external, dispatch, start
 from anthill.host.executor import runtime_hooks
 from anthill.host.history import confirm_delivery, record_reply
 from anthill.context.projection import load_context
-
-from anthill.network.reads import ReadRequest
 
 
 def add_replay_purpose(calls):
@@ -38,9 +36,7 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None,
         readable_devices={"CE"}, allowed_operations={"READ_CLI"}, allowed_config_sections={"bgp"},
     ))
     roles = AgentRoleRegistry.from_package()
-    hooks = runtime_hooks(roles=roles, read_gateway=None, store=store, allow_model_raw_output=allow,
-                          epochs=epochs or ContextEpochs(config_epoch="cfg", state_epoch="state"),
-                          )
+    hooks = runtime_hooks(roles=roles, read_gateway=None, store=store, allow_model_raw_output=allow)
     with store.transaction() as tx:
         if not existing:
             tx.create(case)
@@ -52,16 +48,18 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None,
                epoch="cfg", command="show running-config bgpd", committed=True):
         archive = store.raw_outputs(case_id)
         refs = [RawOutputRef(stream="stdout", digest=archive.put(data), captured_bytes=len(data),
+                             index_digest=archive.index_digest(data),
+                             total_lines=captured_line_count(data),
                              truncated=truncated, capture_complete=not truncated)]
         if stderr:
             refs.append(RawOutputRef(stream="stderr", digest=archive.put(stderr),
+                                     index_digest=archive.index_digest(stderr),
+                                     total_lines=captured_line_count(stderr),
                                      captured_bytes=len(stderr), capture_complete=True))
-        request = ReadRequest(case_id=case_id, request_id=oid, device=device, command="show running-config bgpd")
         row = ObservationRecord(
-            case_id=case_id, observation_id=oid, request_id=oid, device=device, request=request,
-            operation="READ_CLI", status="SUCCEEDED", collected_at=datetime.now(UTC),
-            payload={"config_epoch": epoch, "state_epoch": "state", "executed_command": command},
-            raw_archive_status="AVAILABLE", raw_output_refs=tuple(refs), truncated=truncated,
+            case_id=case_id, observation_id=oid, device=device, command=command,
+            origin="EXPLICIT_CONFIG", status="SUCCEEDED", collected_at=datetime.now(UTC),
+            outputs=tuple(refs),
         )
         if committed:
             with store.transaction() as tx:
@@ -70,7 +68,9 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None,
 
     async def call(name="read_observation", *, pause=None, presented=None, **args):
         turn = uuid4().hex
-        if name == "read_observation":
+        if name == "read_observation" and "line_range" in args:
+            args.setdefault("observation_id", "O1")
+        elif name == "read_observation":
             args.setdefault("observation", "O1")
             args.setdefault("purpose", "Verify captured output.")
         elif name == "search_observations":

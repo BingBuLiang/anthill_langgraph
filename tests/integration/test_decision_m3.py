@@ -1,5 +1,6 @@
 """Independent expectations for the M2-A/B/C pipeline, without model calls."""
 
+import json
 from dataclasses import replace
 from functools import partial
 
@@ -26,8 +27,28 @@ def baseline(host, tx):
     )
 
 
+def check_memory(projection, messages, expected):
+    assert "current_investigation" not in projection
+    assert messages[0]["role"] == "system" and messages[-1]["role"] == "user"
+    assert "investigation_memory" not in messages[-1]["content"]
+    assert "current_investigation" not in messages[-1]["content"]
+    users = [i for i, message in enumerate(messages) if message["role"] == "user"]
+    if expected:
+        assert projection["investigation_memory"] == expected
+        assert users == [1, len(messages) - 1]
+        assert json.loads(messages[1]["content"]) == {
+            "notice": projection["investigation_guidance"], "investigation_memory": expected,
+        }
+        assert "investigation_guidance" not in messages[-1]["content"]
+    else:
+        assert "investigation_memory" not in projection
+        assert users == [len(messages) - 1]
+
+
 @pytest.mark.parametrize("confirmed", [14, 15])
-async def test_twenty_turns_advance_only_on_confirmation(tmp_path, monkeypatch, confirmed):
+async def test_twenty_finished_turns_advance_independently_of_confirmation(
+    tmp_path, monkeypatch, confirmed
+):
     texts = [f"<assessment>{n}</assessment>" for n in range(1, 6)] + [None] * 15
     host = Offline(tmp_path / "case.db", texts, reads=range(5, 20))
     host.inputs = replace(host.inputs, deliveries=tuple(host.proofs[:confirmed]))
@@ -38,12 +59,12 @@ async def test_twenty_turns_advance_only_on_confirmation(tmp_path, monkeypatch, 
         adapted = host.fit(tx, initial, host.measure)
         rev = adapted["projection"]["source_revision"]
         choice = rev.decisions.selection
-        assert choice.units == 6
-        assert choice.h == ("turn1", "turn2", "turn3", "turn4", f"turn{confirmed + 4}")
+        assert choice.units == 20
+        assert choice.h == tuple(f"turn{i}" for i in range(15, 20))
         assert choice.protected == (("turn19",) if confirmed == 14 else ())
-        assert len(choice.m) == 5 and rev.coverage.independent == {"turn0"}
-        assert len(rev.coverage.covered) == 4 and not rev.coverage.omitted
-        assert adapted["projection"]["current_investigation"] == [{"turn": "T1", "assessment": "1"}]
+        keys = [(f"turn{i}", 0) for i in range(5)]
+        assert [g.key for g in choice.m] == keys
+        assert rev.coverage.independent == set(keys) and not rev.coverage.omitted
         assert adapted["repetition_feedback"] == before["repetition_feedback"]
         assert adapted["repetition_feedback"]["count"] == 15
         assert tx.diagnosis_events(CASE) == journal
@@ -51,14 +72,19 @@ async def test_twenty_turns_advance_only_on_confirmation(tmp_path, monkeypatch, 
         host.validate(tx, adapted)
     body = await wire(monkeypatch, model_input(adapted))
     ids = [m["tool_call_id"] for m in body["messages"] if m["role"] == "tool"]
-    assert ids == (["id-turn18", "id-turn19"] if confirmed == 14 else ["id-turn19"])
+    assert ids == [f"id-turn{i}" for i in range(15, 20)]
+    check_memory(
+        adapted["projection"],
+        body["messages"],
+        [{"turn": f"T{i + 1}", "assessment": texts[i]} for i in range(5)],
+    )
 
 
 @pytest.mark.parametrize(
     "texts,reads,expected",
     [
         ([f"ordinary {i}" for i in range(100)], (), list(range(95, 100))),
-        ([None] * 15, range(15), [14]),
+        ([None] * 15, range(15), list(range(10, 15))),
         (["<gap>unchanged</gap>"] + [None] * 100, range(1, 101), list(range(96, 101))),
     ],
 )
@@ -79,8 +105,45 @@ async def test_default_sdk_history(tmp_path, monkeypatch, texts, reads, expected
     body = await wire(monkeypatch, model_input(result))
     replies = [m for m in body["messages"] if m["role"] == "assistant"]
     assert [r.get("content") for r in replies] == [texts[i] for i in expected]
-    if len(texts) == 101:
-        assert result["projection"]["current_investigation"] == [{"turn": "T1", "gap": "unchanged"}]
+    records = [{"turn": "T1", "gap": texts[0]}] if len(texts) == 101 else []
+    check_memory(result["projection"], body["messages"], records)
+
+
+async def test_memory_counts_records_after_exclusions_and_keeps_native_plans(tmp_path, monkeypatch):
+    gap = "<gap> same </gap>"
+    assessment = "<assessment> A\nB </assessment>"
+    plan = "<plan> retain in H </plan>"
+    pair = assessment + "\n" + gap
+    texts = [gap] * 14 + ["<gap>pending</gap>", pair + pair, "<gap>forced</gap>"]
+    texts += [pair + plan] * 5
+    host = Offline(tmp_path / "case.db", texts, reads=[14])
+    with host.store.transaction() as tx:
+        context = host.load(tx)
+        rev = context["projection"]["source_revision"]
+        choice = rev.decisions.selection
+        assert choice.h == tuple(f"turn{i}" for i in range(17, 22))
+        assert choice.protected == ("turn14",)
+        repeated = [(f"turn{i}", 0) for i in range(2, 14)]
+        keys = [*repeated, ("turn15", 0), ("turn15", 1), ("turn16", 0)]
+        assert [g.key for g in choice.m] == keys
+        assert [g.occurrences for g in choice.m] == [(k,) for k, _ in keys]
+        assert rev.coverage.independent == set(keys) and not rev.coverage.omitted
+        forced = select(
+            rev.decisions.history,
+            authorized=host.inputs.authorized,
+            revisions=host.inputs.revisions,
+            forced=("turn16",),
+        )
+        assert forced.protected == ("turn14", "turn16") and forced.h == choice.h
+        assert [g.key for g in forced.m] == [("turn1", 0), *keys[:-1]]
+        host.validate(tx, context)
+    body = await wire(monkeypatch, model_input(context))
+    records = [{"turn": f"T{i + 1}", "gap": gap} for i in range(2, 14)]
+    records += [{"turn": "T16", "assessment": assessment, "gap": gap}] * 2
+    records.append({"turn": "T17", "gap": texts[16]})
+    check_memory(context["projection"], body["messages"], records)
+    replies = [m["content"] for m in body["messages"] if m["role"] == "assistant"]
+    assert replies == [texts[14], *texts[17:]]
 
 
 def test_v04_coverage_is_bounded_by_selected_groups(tmp_path):
@@ -92,7 +155,8 @@ def test_v04_coverage_is_bounded_by_selected_groups(tmp_path):
         native = prepare(tx, (CASE, host.actor), fixed, ())
         fields, coverage = investigation(fixed, native)
         assert tuple(native) == ("turn0", "turn1", "turn2")
-        assert not fields and coverage.covered == {"turn1", "turn2"}
+        assert not fields and not choice.m
+        assert not coverage.independent and not coverage.omitted
 
 
 def test_v10_latest_stays_native_and_budget_alone_cannot_evict(tmp_path):
@@ -104,7 +168,9 @@ def test_v10_latest_stays_native_and_budget_alone_cannot_evict(tmp_path):
         limit = host.measure(context).size - 1
         result = host.fit(tx, context, lambda c: replace(host.measure(c), byte_limit=limit))
         rev = result["projection"]["source_revision"]
-        assert rev.coverage.covered == {"turn1"} and not rev.decisions.omissions
+        assert [key for key, _ in rev["units"]] == ["turn1"]
+        assert not rev.coverage.independent and not rev.coverage.omitted
+        assert not rev.decisions.omissions and "investigation_memory" not in result["projection"]
         with pytest.raises(ModelCallFailed):
             host.fit(tx, result, lambda c: replace(host.measure(c), byte_limit=1))
         host.validate(tx, result)
@@ -117,14 +183,16 @@ def test_v13_v19_restart_ledger_and_confirmation_order(tmp_path):
     with host.store.transaction() as tx:
         initial = host.load(tx)
         choice = initial["projection"]["source_revision"].decisions.selection
-        assert choice.h == ("turn0",) and choice.protected == ("turn1", "turn2")
+        assert choice.h == ("turn0", "turn1", "turn2")
+        assert choice.protected == ("turn1",) and not choice.m
         tx.add_task(CASE, "other", ("CE",))
         tx.ensure_ledger_devices(CASE, "other", ["CE"])
         host.validate(tx, initial)
         assert host.load(tx) == initial
         host.inputs = replace(host.inputs, deliveries=(first, third, second))
         complete = host.load(tx)
-        assert complete["projection"]["source_revision"].decisions.selection.h == ("turn2",)
+        confirmed = complete["projection"]["source_revision"].decisions.selection
+        assert confirmed.h == choice.h and not confirmed.protected and not confirmed.m
     with SQLiteDomainStore(host.path).transaction(write=False) as tx:
         host.inputs = replace(host.inputs, deliveries=(first, second, third))
         assert host.load(tx) == complete
@@ -133,11 +201,17 @@ def test_v13_v19_restart_ledger_and_confirmation_order(tmp_path):
 async def test_v14_partial_confirmation_and_explicit_restore(tmp_path):
     from anthill.context.decision_history import Delivery, Receipt
     from anthill.context.working_set_facts import read_attempts
+    from anthill.infrastructure.storage.sqlite_store import EvidenceSpan
 
     host = Offline(tmp_path / "case.db", [])
-    data = b"x" * 4096
+    data = b"xxx\n" * 1024
     host.record(data=data)
-    first = await host.call(byte_range=[0, len(data)])
+    with host.store.transaction() as tx:
+        # Only a retained, readable span supplies the recovery proof for step 7.
+        tx.retain_span(CASE, EvidenceSpan(
+            span_id="E1", observation_id="O1", stream="stdout", start_line=1, end_line=1024,
+        ))
+    first = await host.call(line_range=[1, 1024])
     key = first["turn"]
     host.inputs = replace(host.inputs, authorized=frozenset({key}))
     with host.store.transaction() as tx:
@@ -154,7 +228,7 @@ async def test_v14_partial_confirmation_and_explicit_restore(tmp_path):
         seq = next(
             n for n, e in tx.actor_events(CASE, host.actor, kinds=("action",)) if e["turn"] == key
         )
-    restore = await host.call(byte_range=[stop, len(data)], presented=split)
+    restore = await host.call(line_range=[stop // 4 + 1, 1024], presented=split)
     assert restore["outcome"] == "EXECUTED"
     proof = Delivery(
         (CASE, host.actor),
@@ -177,9 +251,10 @@ async def test_v14_partial_confirmation_and_explicit_restore(tmp_path):
         host.validate(tx, context)
         revision = context["projection"]["source_revision"]
         assert len(revision.decisions.history.turns) == 2
-        assert any(
-            a == stop and b == len(data) for _, _, a, b, _ in revision["presentation"]["resident"]
-        )
+        assert revision["presentation"]["resident"] == [
+            ["O1", "stdout", 0, len(data), f"window:O1:0:{len(data)}"]
+        ]
+        assert restore["feedback"]["segments"][0]["text"].encode() == data[stop:]
         assert read_attempts(tx, CASE, host.actor)[-1].actual == actual
 
 

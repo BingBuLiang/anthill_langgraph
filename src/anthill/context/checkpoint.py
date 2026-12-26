@@ -533,8 +533,7 @@ def _same_facts(before, after):
     # A migration may change their carriers, but never formal facts or feedback.
     def fixed(view):
         fields = _protected(view)
-        for name in ("prior_interactions", "prior_investigation", "current_investigation",
-                     "investigation_guidance"):
+        for name in ("prior_interactions", "investigation_memory", "investigation_guidance"):
             fields.pop(name, None)
         return fields
 
@@ -983,9 +982,8 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False, fo
                 if not needs_space():
                     break
                 coverage = context["projection"]["source_revision"].coverage
-                origin = group.occurrences[0]
-                if origin in coverage.independent:
-                    trial(omit=(origin, step))
+                if group.key in coverage.independent:
+                    trial(omit=(group.key, step))
 
         material((5,))
         if decisions is not None and needs_space():

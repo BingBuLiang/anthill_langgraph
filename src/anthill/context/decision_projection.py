@@ -4,14 +4,14 @@ from copy import deepcopy
 from dataclasses import dataclass
 
 from anthill.case.tools import saved_action_ref
-from anthill.context.decision_history import Delivery, History, Turn, UnprovenHistory, reconstruct
-from anthill.context.decision_selection import Selection, classify, select
+from anthill.context.decision_history import Delivery, History, UnprovenHistory, reconstruct
+from anthill.context.decision_selection import Selection, memory_records, select
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.history import delivered_messages, request_execution
 
 _HISTORY = (
-    "以下是当时的判断和未知条件，可能已被修订或解决。旧判断不是当前事实或证据，"
-    "旧问题不是当前待办。请结合后续观测和当前有效对象重新判断。"
+    "以下是早期调查形成的阶段性判断和当时尚未解决的问题。部分判断可能已被修订，"
+    "部分问题可能已经解决，请结合后续交互和当前诊断状态使用。"
 )
 _PRIOR = "此前委托仅供复核。按当前 REQUEST 指定的命题和版本独立验证并提交本次 REPORT。"
 
@@ -38,7 +38,7 @@ class Decisions:
     history: History
     selection: Selection
     authorized: frozenset[str]  # Currently authorized private text, including native copies.
-    omissions: tuple[tuple[str, str], ...] = ()  # First occurrence and approved capacity step.
+    omissions: tuple[tuple[tuple[str, int], str], ...] = ()  # (turn, ordinal), capacity step.
     # Only for backends verified to accept tool calls with the content field absent.
     allow_absent_content: bool = False
     inputs: DecisionInputs | None = None
@@ -59,28 +59,9 @@ def freeze_decisions(tx, case, actor, inputs: DecisionInputs):
 
 @dataclass(frozen=True)
 class Coverage:
-    covered: frozenset[str]
-    omitted: frozenset[str]
-    independent: frozenset[str]
-
-
-def _assistant(turn: Turn, keep_plan: bool, allow_absent: bool):
-    message = deepcopy(turn.message)
-    if keep_plan or not turn.ready or not turn.jointly_delivered:
-        return message
-    body = classify(message["content"])
-    if not body or not body.plan:
-        return message
-    before, _, after = message["content"].partition(f"<plan>{body.plan}</plan>")
-    # Drop only the separator belonging to the removed paragraph.
-    text = before + after if before.strip() and after.strip() else (
-        before.rstrip() if before.strip() else after.lstrip()
-    )
-    if text:
-        return {**message, "content": text}
-    if allow_absent:
-        return {key: value for key, value in message.items() if key != "content"}
-    return message
+    covered: frozenset[tuple[str, int]]
+    omitted: frozenset[tuple[str, int]]
+    independent: frozenset[tuple[str, int]]
 
 
 def prepare(tx, scope, decisions: Decisions, folded):
@@ -101,13 +82,9 @@ def prepare(tx, scope, decisions: Decisions, folded):
         raise ContractViolation("DECISION_INVALID_SELECTION")
     if not native <= decisions.authorized:
         raise PermissionDenied("DECISION_ACCESS_CHANGED")
-    latest = next((t.turn for t in reversed(history.turns) if t.finished), None)
     messages = {}
-    blocked = False
     for key, turn in turns.items():
-        if turn.task == task and not turn.ready:
-            blocked = True
-        if (not turn.ready or (turn.task == task and blocked)) and key not in protected:
+        if not turn.ready and key not in protected:
             raise ContractViolation("DECISION_MISSING_PROTECTION")
         if (turn.task.scope != scope or turn.task.task_id != task.task_id
                 or turn.task.hypothesis_id != task.hypothesis_id):
@@ -117,12 +94,11 @@ def prepare(tx, scope, decisions: Decisions, folded):
             if (not request or request != turn.task.request
                     or tx.message(case, request)["hypothesis"] != turn.task.version):
                 raise PermissionDenied("DECISION_TASK_CHANGED")
-        if key not in native:
+        if key not in native or not turn.finished:
             continue
-        if not turn.finished or None in turn.actions:
+        if None in turn.actions:
             raise ContractViolation("DECISION_INCOMPLETE_TURN")
-        messages[key] = _assistant(turn, key == latest or key in protected,
-                                   decisions.allow_absent_content)
+        messages[key] = deepcopy(turn.message)
     return messages
 
 
@@ -137,14 +113,14 @@ def reassigned_investigation(tx, case, actor, rid, pin, execution):
     """Only the failed executor's work for this exact assignment, never its receipts."""
     binding = request_execution(tx, case, rid)
     previous = binding.recovered_from
-    observations, evidence, hints = set(), set(), {}
+    observations, evidence = set(), set()
     if (not previous or binding.executor() != actor
             or pin not in dict(delivered_messages(tx, case, previous)).get(rid, ())):
-        return observations, evidence, hints
+        return observations, evidence
     try:
         history = reconstruct(tx, case, previous)
     except UnprovenHistory:
-        return observations, evidence, hints
+        return observations, evidence
     for turn in history.turns:
         if (not turn.finished or turn.task.request != rid or turn.task.version != pin
                 or turn.execution != execution):
@@ -160,16 +136,8 @@ def reassigned_investigation(tx, case, actor, rid, pin, execution):
                 evidence.add(ref)
             if action["name"] == "search_evidence":
                 evidence.update(item["evidence_id"] for item in result.get("matches", ()))
-        # Keep just the latest unambiguous pair. Local turn aliases and plans stay private.
-        body = classify(turn.message.get("content"))
-        if body and (body.assessment or body.gap):
-            note = {"request_id": rid, "hypothesis": pin}
-            if body.assessment:
-                note["assessment"] = body.assessment
-            if body.gap:
-                note["gap"] = body.gap
-            hints = {"prior_investigation": [note], "investigation_guidance": _HISTORY}
-    return observations, evidence, hints
+    # A replacement inherits references, not another instance's private text.
+    return observations, evidence
 
 
 def investigation_sources(history):
@@ -189,60 +157,57 @@ def investigation(decisions: Decisions, messages, sources=None):
     cuts = dict(decisions.omissions)
     if len(cuts) != len(decisions.omissions):
         raise ContractViolation("DECISION_INVALID_OMISSION")
-    covered, omitted, independent = set(), set(), set()
+    omitted, independent = set(), set()
     fields = {}
-    first = {key: g.occurrences[0] for g in choice.prior for key in g.occurrences}
     prior_native = [
-        {**_source(turns[key].task, refs[key]), "assistant_position": i,
-         **({"first_turn": refs[first[key]]} if key in first and first[key] != key else {})}
+        {**_source(turns[key].task, refs[key]), "assistant_position": i}
         for i, key in enumerate(messages, 1) if turns[key].task != task
     ]
     if prior_native:
         fields["prior_interactions"] = prior_native
 
-    last_sequence = -1
+    excluded = set(choice.h).union(choice.protected, messages)
+    last = (-1, -1)
+    records = {}
     for group in choice.m:
-        if not group.occurrences:
+        if len(group.occurrences) != 1:
             raise ContractViolation("DECISION_SOURCE_MISMATCH")
-        origin = group.occurrences[0]
+        origin, ordinal = group.key
         prior = group.task != task
-        if (group.task.scope != task.scope or not set(group.occurrences) <= decisions.authorized
+        if (group.task.scope != task.scope or origin not in decisions.authorized
                 or prior and not (task.request and group.task.request and task.hypothesis_id
                                   and group.task.hypothesis_id == task.hypothesis_id
                                   and group.task.task_id == task.task_id)):
             raise PermissionDenied("DECISION_ACCESS_CHANGED")
-        for key in group.occurrences:
-            turn = turns.get(key)
-            if not turn or turn.task != group.task or turn.sequence <= last_sequence:
-                raise ContractViolation("DECISION_SOURCE_MISMATCH")
-            last_sequence = turn.sequence
-            body = classify(messages.get(key, turn.message).get("content"))
-            if (not body or not (body.assessment or body.gap)
-                    or (body.assessment, body.gap) != (group.assessment, group.gap)):
-                raise ContractViolation("DECISION_PARTIAL_GROUP")
-        step = cuts.pop(origin, None)
-        if any(key in messages for key in group.occurrences):
-            covered.add(origin)
-        elif step is not None:
+        turn = turns.get(origin)
+        if (not turn or turn.task != group.task or origin in excluded or not turn.ready
+                or (turn.sequence, ordinal) <= last):
+            raise ContractViolation("DECISION_SOURCE_MISMATCH")
+        if turn.sequence != last[0]:
+            records = {item.ordinal: item for item in memory_records(turn)}
+        last = turn.sequence, ordinal
+        if records.get(ordinal) != group:
+            raise ContractViolation("DECISION_PARTIAL_GROUP")
+        step = cuts.pop(group.key, None)
+        if step is not None:
             expected = "6A-1" if prior else "6C" if group == choice.latest else "6A-2"
             if step != expected:
                 raise ContractViolation("DECISION_INVALID_OMISSION")
-            omitted.add(origin)
-        else:
-            independent.add(origin)
-            row = _source(group.task, refs[origin])
-            if group.assessment is not None:
-                row["assessment"] = group.assessment
-            if group.gap is not None:
-                row["gap"] = group.gap
-            section = "prior_investigation" if prior else "current_investigation"
-            fields.setdefault(section, []).append(row)
-    if cuts or len(covered | omitted | independent) != len(choice.m):
+            omitted.add(group.key)
+            continue
+        independent.add(group.key)
+        row = _source(group.task, refs[origin]) if prior else {"turn": refs[origin]}
+        if group.assessment is not None:
+            row["assessment"] = group.assessment
+        if group.gap is not None:
+            row["gap"] = group.gap
+        fields.setdefault("investigation_memory", []).append(row)
+    if cuts or len(omitted | independent) != len(choice.m):
         raise ContractViolation("DECISION_INVALID_PARTITION")
-    if fields:
-        prior = "prior_investigation" in fields or prior_native
+    if independent:
+        prior = prior_native or any(g.key in independent for g in choice.prior)
         fields["investigation_guidance"] = _HISTORY + (_PRIOR if prior else "")
-    return fields, Coverage(frozenset(covered), frozenset(omitted), frozenset(independent))
+    return fields, Coverage(frozenset(), frozenset(omitted), frozenset(independent))
 
 
 def check_pending_saves(decisions: Decisions, native, notices):

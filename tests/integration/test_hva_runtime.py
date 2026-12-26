@@ -430,6 +430,7 @@ async def test_stalled_verifier_reuses_investigation_and_finishes(tmp_path, monk
     from anthill.host.grounding import received_content
 
     store = SQLiteDomainStore(tmp_path / "takeover.db")
+    read = ("read_observation", {"observation_id": "O1", "line_range": [1, 1]})
     turns = Counter()
     report = ("report", {"request_id": "Q1", "coverage": "FULL_MECHANISM", "verdict": "SUPPORTED",
                          "references": ["C1"], "reason": "Closure blocks the path."})
@@ -451,44 +452,60 @@ async def test_stalled_verifier_reuses_investigation_and_finishes(tmp_path, monk
         if actor == "A2":
             if n == 1:
                 append_observation(store)
-                return [hypotheses(1), RECORD_SAMPLE]
+                return [hypotheses(1), RECORD_SAMPLE, read]
             if n == 2:
                 return [request("H1@1", "Verify closure."), WAIT]
             if n == 3:
                 [event] = ctx["events"]
                 msg = event["message"]
                 assert (msg["sender"], msg["request_id"], msg["hypothesis"]) == ("A4", "Q1", "H1@1")
-                return [proposal("H1@1", [msg["message_id"]])]
-            assert n == 4 and view["feedback"][0]["result"] == "R1", view["feedback"]
+                return [("save_diagnosis", {
+                    "kind": "CONCLUDE", "hypothesis": "H1@1", "reports": [msg["message_id"]],
+                    "summary": "The closed state explains the missing entry.",
+                    "locations": [{"device": "EXAMPLE", "object": "closed state record",
+                                   "fault_kind": "OPERATIONAL", "sources": ["E1"]}],
+                })]
+            assert n == 4 and view["feedback"][0].get("result_ref") == "R1", view["feedback"]
             return [("finish_diagnosis", {"results": ["R1"]})]
         assert ctx["inbound"] == ["Q1"]
         if actor == "A3":
             if n == 1:
-                return [RECORD_SAMPLE]
+                return [read]
             if n == 2:
                 return [("update_claim", {"claims": [{"statement": "State closed.", "sources": ["E1"]}]})]
-            return [("read_observation", {"purpose": "Verify closure.", "observation": "O1"})]
+            return [read]
         assert actor == "A4"
         if n == 1:
             assert ctx["events"][0]["message"]["instruction"] == "Verify closure."
             assert not view["native_history"] and "stall_feedback" not in ctx
             assert "Repeat the original" not in str(ctx)
-            assert view["prior_investigation"] == [
-                {"request_id": "Q1", "hypothesis": "H1@1", "assessment": "The state was closed.",
-                 "gap": "Check impact."}
-            ]
+            assert "prior_investigation" not in view and "investigation_memory" not in view
+            assert "The state was closed." not in str(ctx) and "Check impact." not in str(ctx)
             assert [row["observation_id"] for row in view["observation_summary"]] == ["O1"]
             assert "C1@1" in view["material_refs"]
             assert view["evidence_index"][0]["consumption"] == "INDEX_ONLY"
             return [report]
         if n == 2:
             assert view["feedback"][0]["reason_code"] == "REPORT_INDEPENDENT_EVIDENCE_REQUIRED", view["feedback"]
-            return [("inspect_evidence", {"ref": "E1"})]
+            return [read]
         assert n == 3
         return [report, WAIT]
 
-    result, wires = await diagnose(store, monkeypatch, respond, root=SCOPING, wire_reply=content,
-                                   max_concurrent_model_calls=concurrency)
+    submitted = []
+    result, wires = await diagnose(
+        store, monkeypatch, respond, root=SCOPING, wire_reply=content,
+        max_concurrent_model_calls=concurrency, submitted=submitted,
+    )
+    takeover = [
+        body["messages"] for ctx, body in zip(wires, submitted, strict=True)
+        if ctx["instance_handle"] == "A4"
+    ]
+    assert len(takeover) == 3
+    assert [m["role"] for m in takeover[0]] == ["system", "user"]
+    for messages in takeover:
+        assert "The state was closed." not in str(messages)
+        assert "Check impact." not in str(messages)
+        assert "Repeat the original" not in str(messages)
     assert result.status == "COMPLETED"
     with store.transaction(write=False) as tx:
         assert tx.message(CASE, "Q1")["receiver"] == "A3"

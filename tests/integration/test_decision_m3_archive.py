@@ -1,9 +1,10 @@
-"""Read-only Q37 replay. The SDK artifact is parsed JSON, not the original HTTP buffer."""
+"""Read-only replay. The SDK artifact is parsed JSON, not the original HTTP buffer."""
 
 import json
 import os
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import Mock
@@ -11,10 +12,11 @@ from unittest.mock import Mock
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.records import current_epochs
 from anthill.context.checkpoint import prepare
-from anthill.context.decision_history import Delivery, Receipt, reconstruct
-from anthill.context.decision_projection import DecisionInputs
+from anthill.context.decision_history import Delivery, History, Receipt, reconstruct
+from anthill.context.decision_projection import DecisionInputs, freeze_decisions
+from anthill.context.decision_selection import select
+from anthill.context.decision_source import decision_inputs
 from anthill.context.projection import load_context, model_input, validate_projection
 from anthill.context.working_set_facts import read_attempts
 from anthill.evidence.raw_outputs import RawOutputStore
@@ -130,7 +132,6 @@ def replay(tx, case, artifacts, request, number, first_run, invocation):
         read_gateway=None,
         store=True,
         allow_model_raw_output=True,
-        epochs=current_epochs(tx, case),
         decision_source=lambda *_: inputs,
     )
     project = hooks["project"]
@@ -180,12 +181,8 @@ def replay(tx, case, artifacts, request, number, first_run, invocation):
     turns = decisions.history.turns
     assert len(turns) == len(manifest["native"]) == (number - (60 if first_run else 26))
     assert [t.turn for t in turns] == manifest["native"]
-    assert coverage.covered | coverage.independent | coverage.omitted == {
-        group.occurrences[0] for group in choice.m
-    }
-    assert len(choice.m) == len(coverage.covered) + len(coverage.independent) + len(
-        coverage.omitted
-    )
+    assert coverage.independent | coverage.omitted == {group.key for group in choice.m}
+    assert len(choice.m) == len(coverage.independent) + len(coverage.omitted)
     native = [m for m in candidate["messages"] if m["role"] == "assistant"]
     by_key = {t.turn: t for t in turns}
     exits = sum(
@@ -198,7 +195,7 @@ def replay(tx, case, artifacts, request, number, first_run, invocation):
         len(native),
         len(choice.protected),
         len(choice.m),
-        len(coverage.covered),
+        len(choice.h),
         len(coverage.independent),
         len(coverage.omitted),
         exits,
@@ -236,17 +233,15 @@ def replay(tx, case, artifacts, request, number, first_run, invocation):
         rounds,
         flush=True,
     )
-    assert len(native) == 6
-    if first_run:
-        assert choice.units == len(turns) - 1
-        assert positions == list(range(len(turns) - 5, len(turns) + 1))
-    else:
-        assert choice.units == min(number - 31, 100)
-        assert positions == (
-            [98, 100, 101, 102, 103, 104]
-            if number == 130
-            else [100, 101, 102, 103, len(turns) - 1, len(turns)]
-        )
+    assert choice.units == len(turns)
+    assert choice.h == tuple(manifest["native"][-5:])
+    assert len(native) == 5
+    assert positions == list(range(len(turns) - 4, len(turns) + 1))
+    assert "investigation_memory" not in result["projection"]
+    assert "current_investigation" not in result["projection"]
+    assert [m["role"] for m in candidate["messages"] if m["role"] == "user"] == ["user"]
+    assert "investigation_memory" not in candidate["messages"][-1]["content"]
+    if not first_run:
         repeated = turns[103:]
         for t in repeated:
             assert not t.boundary and t.task == turns[103].task
@@ -403,3 +398,124 @@ def test_archived_requests(run):
                 replay(
                     tx, case, artifacts, request, number, run.startswith("20261222-03"), invocation
                 )
+
+
+def check_prefixes(tx, case, requests):
+    # Replay selection, not past C snapshots: never count a later response as an earlier ACK.
+    for actor in {r["actor"] for r in requests}:
+        inputs = decision_inputs(tx, case, actor)
+        turns = freeze_decisions(tx, case, actor, inputs).history.turns
+        recorded = [r["turn"] for r in requests if r["actor"] == actor]
+        assert recorded == [t.turn for t in turns]
+        assert not inputs.forced
+        seen = set()
+        for i, current in enumerate(turns):
+            prefix = tuple(
+                replace(t, deliveries=tuple(
+                    d for d in t.deliveries if json.loads(d.attempt)[0] in seen
+                ))
+                for t in turns[:i]
+            )
+            choice = select(History(current.task, prefix), authorized=seen, revisions={})
+            finished = [t.turn for t in prefix if t.finished and t.task == current.task]
+            assert choice.h == tuple(finished[-5:])
+            assert {t.turn for t in prefix if not t.ready} <= set(choice.protected)
+            assert len(choice.m) <= 15
+            assert {g.key[0] for g in choice.m} <= seen.difference(choice.h, choice.protected)
+            assert all(g.task == current.task for g in choice.m)
+            seen.add(current.turn)
+
+
+def check_wire(messages, decisions):
+    choice = decisions.selection
+    assert len(choice.h) == 5 and len(choice.m) == 15
+    assert [m["role"] for m in messages[:2]] == ["system", "user"]
+    memory = json.loads(messages[1]["content"])
+    assert memory["notice"] and len(memory["investigation_memory"]) == 15
+    assert messages[-1]["role"] == "user"
+    view = json.loads(messages[-1]["content"])["projection"]
+    assert not {
+        "investigation_memory", "investigation_guidance", "current_investigation",
+        "prior_investigation", "latest_diagnostic_state",
+    }.intersection(view)
+    keys = set(choice.h).union(choice.protected)
+    originals = [t for t in decisions.history.turns if t.turn in keys and t.finished]
+    assert len(originals) == 5
+    history = iter(messages[2:-1])
+    for turn in originals:
+        reply = next(history)
+        while reply["role"] == "user":
+            assert json.loads(reply["content"])["historical_events"]
+            reply = next(history)
+        assert reply["role"] == "assistant"
+        assert reply.get("content") == turn.message.get("content")
+        assert reply.get("tool_calls") == turn.message.get("tool_calls")
+        for call in reply.get("tool_calls", []):
+            receipt = next(history)
+            assert receipt["role"] == "tool" and receipt["tool_call_id"] == call["id"]
+            result = json.loads(receipt["content"])
+            if "observation_id" in result:
+                assert not {"text", "stdout", "body"}.intersection(result)
+    assert not list(history)
+    seen = set()
+    for body in view["evidence_bodies"]:
+        start, end = body["line_range"]
+        lines = {(body["observation_id"], body["stream"], n) for n in range(start, end + 1)}
+        assert lines and seen.isdisjoint(lines)
+        seen.update(lines)
+    assert seen
+
+
+@pytest.mark.parametrize(
+    "run,actor,count",
+    [("20261226-102503-Q1", "A3", 73), ("20261226-123715-Q1", "A2", 84)],
+)
+async def test_q1_windows_and_final_snapshot(monkeypatch, run, actor, count):
+    from tests.integration.test_decision_projection import wire
+
+    root = Path(os.environ.get("ANTHILL_TRACE_ROOT", ".anthill/ctbench")) / run
+    if not root.is_dir():
+        pytest.skip("Private Q1 trace unavailable")
+    uri = (root / "state.sqlite3").resolve().as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        tx = DomainTransaction(
+            db, raw_for=lambda c: RawOutputStore(root / "state.sqlite3.raw_outputs", c)
+        )
+        (case,) = [r[0] for r in db.execute("select case_id from cases")]
+        events = tx.diagnosis_events(case)
+        requests = [e["payload"] for e in events if e["kind"] == "provider_request"]
+        assert len(requests) == count and requests[-1]["actor"] == actor
+        check_prefixes(tx, case, requests)
+        # Only reuse the archived menu. The final committed state is not the last pre-call state.
+        old = json.loads((root / "sdk" / f"{count:04}-request.json").read_bytes())
+        assert old["body_sha256"] == requests[-1]["wire_sha256"]
+        roles = AgentRoleRegistry.from_package()
+        hooks = runtime_hooks(
+            roles=roles, read_gateway=None, store=True, allow_model_raw_output=True,
+            decision_source=decision_inputs,
+        )
+        authorize, resolve, project = hooks["authorize"], hooks["resolve"], hooks["project"]
+        ctx = load_context(tx, case, actor, roles, authorize, resolve, project)
+
+        def verify(restored):
+            validate_projection(tx, case, actor, ctx["owner"], restored, resolve, authorize, project)
+
+        body = await wire(
+            monkeypatch, model_input(ctx), verify=verify, tools=old["body"]["tools"]
+        )
+        check_wire(body["messages"], ctx["projection"]["source_revision"].decisions)
+        assert tx.diagnosis_events(case) == events
+
+
+def test_q37_failed_attempt_has_no_delivery():
+    root = Path(os.environ.get("ANTHILL_TRACE_ROOT", ".anthill/ctbench")) / "20261225-095515-Q37"
+    if not root.is_dir():
+        pytest.skip("Private failed Q37 trace unavailable")
+    uri = (root / "state.sqlite3").resolve().as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        events = [json.loads(row[0]) for row in db.execute("select payload from diagnosis_events")]
+    (request,) = [e["payload"] for e in events if e["kind"] == "provider_request"]
+    (failure,) = [e["payload"] for e in events if e["kind"] == "provider_failure"]
+    assert failure["wire_sha256"] == request["wire_sha256"]
+    assert not any(e["kind"] in {"provider_response", "material_delivered"} for e in events)
