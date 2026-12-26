@@ -25,6 +25,11 @@ def attempts(reply):
         yield dict(name=fn["name"], args=args, id=tool.get("id"))
 
 
+def action_result(raw):
+    feedback = raw.get("feedback")
+    return feedback if isinstance(feedback, dict) else raw.get("result")
+
+
 def normalize(tx, case_id, trace, sdk_root):
     instances = tx.instances(case_id)
     rounds = Counter()
@@ -90,17 +95,32 @@ def normalize(tx, case_id, trace, sdk_root):
                 ordinal = raw["ordinal"]
                 if 0 <= ordinal < len(tools) and tools[ordinal]["name"] == raw["name"]:
                     e["tool"] = tools[ordinal]
-                result = raw.get("result")
+                result = action_result(raw)
+                facts = raw.get("runtime_facts") or {}
                 if raw["name"] in ("save_diagnosis", "finish_diagnosis", "finish"):
                     e["submission"] = raw["outcome"]
                 if isinstance(result, dict):
-                    e["result"] = result.get("status") or e["result"]
-                    if raw["name"] == "read_cli" and result.get(
-                        "observation_id"
-                    ):
-                        read_request = result.get("request") or {}
-                        e["read"] = [read_request.get("device"), read_request.get("command")]
-                        e["physical"] = result.get("physical_reads", 0)
+                    status = result.get("status") or result.get("command_status")
+                    if status:
+                        e["result"] = status
+                    oid = result.get("observation_id") or facts.get("observation_id")
+                    args = (e.get("tool") or {}).get("args") or {}
+                    if raw["name"] == "read_cli" and result.get("observation_id"):
+                        request = result.get("request") or args
+                        e["read"] = [request.get("device"), request.get("command")]
+                        e["observation_id"] = oid
+                        physical = facts.get("physical_reads", result.get("physical_reads", 0))
+                        e["physical"] = physical or 0
+                    elif raw["name"] == "read_observation":
+                        e["observation_id"] = oid
+                    elif raw["name"] == "read_evidence":
+                        e["read"] = [result.get("device"), result.get("command")]
+                        e["observation_id"] = oid
+                        e["evidence_id"] = result.get("evidence_id")
+                    elif raw["name"] == "record_evidence":
+                        e["observation_id"] = args.get("observation_id")
+                if facts:
+                    e["runtime_facts"] = facts
         if raw.get("outcome") in ("REJECTED", "FAILED") or e["result"] == "FAILED":
             e["failure"] = e["result"]
         if kind in ("sent", "closed") and raw.get("message_id"):
@@ -130,7 +150,7 @@ def build_runtime(db_path, case_id, *, sdk_root=None):
         for obs in tx.observations(case_id):
             row = obs.model_dump(mode="json")
             row["streams"] = {}
-            for ref in obs.raw_output_refs:
+            for ref in obs.outputs:
                 if ref.stream not in ("stdout", "stderr"):
                     continue
                 try:

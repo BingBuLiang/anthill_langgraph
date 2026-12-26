@@ -55,7 +55,10 @@ def parse(root):
     if tables["evidence_invalidations"]:
         raise ValueError("Unsupported invalidation history")
     for obs in tables["observations"]:
-        obs["streams"] = {ref["stream"]: archived_text(root, ref) for ref in obs["raw_output_refs"]}
+        obs["streams"] = {
+            ref["stream"]: archived_text(root, ref)
+            for ref in (obs.get("raw_output_refs") or obs.get("outputs") or ())
+        }
     return result, tables, load(root / "public_question.json")
 
 

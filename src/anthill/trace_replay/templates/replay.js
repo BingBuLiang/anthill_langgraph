@@ -80,7 +80,7 @@ const tabs=['观测回显','Evidence Pool','topology pool','E-C-H graph','agent 
 let n,cur,past,state,evidence,activity,changes,selected=0,timer,filtered
 const title=e=>D.runtime?(e.read?.join(' · ')||e.tool?.name||e.message?.[0]||e.raw.name||e.kind):e.raw.payload.action_kind&&e.kind==='verification_action_result'?e.raw.payload.action_kind+' · '+e.result:e.read?.join(' · ')||e.tool?.name||e.message?.[0]||e.failure||
   (e.kind==='llm_finished'?'模型返回 · '+(e.attempts?.map(t=>t.name).join(' / ')||e.result):
-  e.kind==='llm_started'?'模型请求 '+e.call:e.kind==='cognition_committed'?'认识提交 · '+e.raw.payload.revision:
+  e.kind==='llm_started'?'模型请求 '+e.call:e.kind==='cognition_committed'?'认识提交 · '+(e.raw.payload?.revision??'已提交'):
   e.submission?'提交 RCA':e.kind==='diagnosis_stopped'?'终止 · '+e.result:e.kind)
 function modal(html){
   pause()
@@ -125,27 +125,45 @@ function inspect(k,revision){
   if(v.streams)html+=echoFold('原始 stdout',v.streams.stdout,k)
   modal(html)
 }
+// Tool feedback is stored in the current feedback field, with legacy result fallback.
+const actionResult=raw=>raw.feedback&&typeof raw.feedback==='object'?raw.feedback:raw.result
+const isJsonObject=value=>!!value&&typeof value==='object'&&!Array.isArray(value)
 // Only executed actions in this call count. Delivery and presence in a prompt are insufficient.
 function investigation(){
   const devices=new Map(), observations=new Map()
   for(const e of past){
     if(!cur.call||e.call!==cur.call||!['GDA','HVA'].includes(e.role||e.agent)||e.kind!=='action'||e.raw.outcome!=='EXECUTED')continue
-    const {name,result:r}=e.raw, id=r?.observation_id, obs=state.get(id)?.value
+    const {name}=e.raw, r=actionResult(e.raw)||{}, id=r.observation_id||e.observation_id, obs=state.get(id)?.value
     if(!obs?.device)continue
-    const ranges=[]
+    const ranges=[], facts=e.raw.runtime_facts||{}, stream=facts.stream||r.stream||'stdout'
     if(name==='record_evidence'){
-      for(const ref of r.evidence_refs||[]){
+      for(const entry of r.evidence_refs||[]){
+        const ref=typeof entry==='string'?entry:entry?.ref
         const span=state.get(ref)?.value
         if(span?.observation_id===id&&span.text)ranges.push(span)
       }
       if(!ranges.length)continue
-    }else if(['read_cli','read_observation','inspect_evidence'].includes(name)){
-      if(!r.text&&r.status!=='ALREADY_VISIBLE'&&r.status!=='SUCCEEDED')continue
-      if(r.text)ranges.push({start:r.start_byte??r.byte_range?.[0],end:r.end_byte??r.byte_range?.[1],stream:r.stream,text:r.text})
+    }else if(['read_cli','read_observation','read_evidence','inspect_evidence'].includes(name)){
+      if(Array.isArray(r.segments)){
+        const metas=facts.segments||[]
+        r.segments.forEach((segment,i)=>{
+          if(!segment?.text)return
+          const lines=segment.line_range
+          const meta=metas.find(m=>lines&&m.line_range&&m.line_range[0]===lines[0]&&m.line_range[1]===lines[1])||metas[i]||{}
+          const start=segment.start_byte??segment.byte_range?.[0]??meta.start_byte
+          const end=segment.end_byte??segment.byte_range?.[1]??meta.end_byte
+          if(start>=0&&end>start)ranges.push({start,end,stream:segment.stream||stream,text:segment.text})
+        })
+      }else if(r.text){
+        const start=r.start_byte??r.byte_range?.[0]??facts.start_byte
+        const end=r.end_byte??r.byte_range?.[1]??facts.end_byte
+        if(start>=0&&end>start)ranges.push({start,end,stream,text:r.text})
+      }
+      if(!ranges.length)continue
     }else continue
     if(!devices.has(obs.device))devices.set(obs.device,[])
     devices.get(obs.device).push(e)
-    if(!ranges.length||!obs.streams.stdout)continue
+    if(!ranges.length||!obs.streams?.stdout)continue
     const data=new TextEncoder().encode(obs.streams.stdout)
     const decoder=new TextDecoder('utf-8',{ignoreBOM:true})
     const slice=(a,b)=>decoder.decode(data.subarray(a,b))
@@ -175,20 +193,21 @@ function echoFold(title,text,id,open=false,step){
   return fold(title,text,open,html)
 }
 function deviceActions(c){
-  const device=c.value.id, actions=activity.devices.get(device)
+  const device=c.value.id, actions=activity.devices.get(device)||[]
   const cards=actions.map(e=>{
-    const {name,result}=e.raw, id=result.observation_id, obs=state.get(id).value
+    const {name}=e.raw, result=actionResult(e.raw)||{}, id=result.observation_id||e.observation_id, obs=state.get(id)?.value
     const source=name==='read_cli'?(result.reused?'复用已有回显':'执行命令'):
       name==='record_evidence'?'选取证据':name==='inspect_evidence'?'查看证据':'读取历史观测'
-    const command=obs.payload.executed_command||result.request?.command||obs.request?.command
-    const refs=result.evidence_refs||[result.evidence_id].filter(Boolean)
-    const note=result.status==='ALREADY_VISIBLE'?'该范围已在上下文中，本次没有返回新文本。':''
+    const command=obs?.command||result.command||obs?.payload?.executed_command||result.request?.command||obs?.request?.command
+    const refs=(result.evidence_refs||[]).map(entry=>typeof entry==='string'?entry:entry?.ref).filter(Boolean)
+    if(result.evidence_id)refs.push(result.evidence_id)
+    const note=['ALREADY_VISIBLE','UNCHANGED'].includes(result.status)?'该范围已在上下文中，本次没有返回新文本。':''
     return `<div class="card device-action">
-      <div class="row">${badge(e.agent)} ${jump(e.step)} <b>${source}</b> ${esc(name)} · ${esc([id,...refs].join(' · '))}</div>
+      <div class="row">${badge(e.agent)} ${jump(e.step)} <b>${source}</b> ${esc(name)} · ${esc([id,...refs].filter(Boolean).join(' · '))}</div>
       <h3>${name==='read_cli'?'命令':'来源命令'}　<code>${esc(command||'未记录')}</code></h3>
       ${actionPurpose(e,true)}${note?empty(note):''}
-      ${obs.streams.stdout!=null?echoFold('归档回显 · '+id,obs.streams.stdout,id,true,e.step):empty('未找到归档回显。')}
-      ${fold('操作参数 JSON',e.tool?.args)}
+      ${obs?.streams?.stdout!=null?echoFold('归档回显 · '+id,obs.streams.stdout,id,true,e.step):empty('未找到归档回显。')}
+      ${fold('操作参数 JSON',e.tool?.args)}${isJsonObject(result)&&Object.keys(result).length?fold('执行反馈 JSON',result):''}
     </div>`
   })
   modal('<h2>'+esc(device)+' · 本轮操作 '+cards.length+'</h2>'+keyButton(c,'查看拓扑记录')+
@@ -204,12 +223,20 @@ function observations(){
     const access=accesses.filter(e=>e.text.includes(JSON.stringify(c.key)))
     return `<div class="card${active(c)?' active-observation':''}">${jump(c.step)} ${badge(c.agent)} ${keyButton(c)}
       ${active(c)?[...new Set(activity.observations.get(c.key).ranges.map(r=>r.step))].map(i=>badge(E[i-1].agent)+jump(i)+esc(E[i-1].raw.name)).join(' '):''}
-      <p><b>${esc(obs.device)}</b> · ${esc(obs.payload.executed_command)} · ${esc(obs.payload.cli_status||obs.status)}</p>
+      <p><b>${esc(obs.device)}</b> · ${esc(obs.command??obs.payload?.executed_command)} · ${esc(obs.status??obs.payload?.cli_status)}</p>
       <h3>访问、交付与结果引用</h3>${access.map(e=>jump(e.step)).join('')}
-      <div>${spans.map(s=>keyButton(s,s.key+' · 字节 ['+s.value.start+', '+s.value.end+')')).join('')||empty('暂无证据片段')}</div>
+      <div>${spans.map(s=>keyButton(s,spanRange(s))).join('')||empty('暂无证据片段')}</div>
       ${echoFold('原始 stdout',obs.streams.stdout,c.key,active(c))}</div>`
   })
   return empty('访问步骤包含明确引用该观测 ID 的事件。')+(cards.join('')||empty('尚无记录'))
+}
+function spanRange(s){
+  const v=s.value||{}
+  if(Array.isArray(v.line_range)||v.start_line!=null){
+    const [a,b]=v.line_range||[v.start_line,v.end_line]
+    return s.key+' · 行 ['+a+', '+b+']'
+  }
+  return s.key+' · 字节 ['+v.start+', '+v.end+')'
 }
 // Only confirmed raw receipts and committed graph edges count at the selected step.
 function evidenceAt(events,spans,relations){
@@ -229,23 +256,27 @@ function evidenceAt(events,spans,relations){
   return rows
 }
 function evidenceCard({c,agents,links},detail=false){
-  const v=c.value, obs=state.get(v.observation_id).value
-  const raw=v.version?v:obs.raw_output_refs.find(r=>r.stream===v.stream)
+  const v=c.value, obs=state.get(v.observation_id)?.value||{}
+  const outputs=obs.outputs||obs.raw_output_refs||[]
+  const raw=v.version?v:outputs.find(r=>r.stream===v.stream)||{}
   const size=raw?.captured_bytes
   const integrity=raw?.truncated||obs.truncated?'已截断':raw?.capture_complete?'完整':raw?.capture_complete===false?'不完整':'完整性未知'
-  const coverage=v.start===0&&v.end===size?'全部归档字节':'部分归档字节'
+  const lineRange=v.line_range||(v.start_line!=null&&v.end_line!=null?[v.start_line,v.end_line]:null)
+  const byteRange=v.start!=null&&v.end!=null?[v.start,v.end]:null
+  const coverage=lineRange?`第 ${lineRange[0]}–${lineRange[1]} 行`:
+    (byteRange?(byteRange[0]===0&&byteRange[1]===size?'全部归档字节':'部分归档字节'):'范围未记录')
   const deliveries=[...agents].map(([agent,step])=>badge(agent)+jump(step)).join(' ')
   const citations=links.map(a=>{
     const target=a.value.target||a.value.subject
     return jump(a.step)+keyButton(a,a.value.relation||'评价依据')+' → '+refButton(target.ref)+' '+esc(target.version?'v'+target.version:'')
   })
   return `<div class="card" data-span="${esc(c.key)}">
-    <div class="row">${detail?esc(c.key):keyButton(c)} ${refButton(v.observation_id)} <b>${esc(v.device??obs.device)}</b> <code>${esc(v.command??obs.payload.executed_command??obs.request?.command)}</code></div>
+    <div class="row">${detail?esc(c.key):keyButton(c)} ${refButton(v.observation_id)} <b>${esc(v.device??obs.device)}</b> <code>${esc(v.command??obs.command??obs.payload?.executed_command??obs.request?.command)}</code></div>
     <p>采集 ${esc(v.version?.observed_at||obs.collected_at||'时间未知')} · ${D.runtime?'首次注册':'首次记录'} ${jump(c.step)}</p>
-    <p>${esc(v.stream)} · ${integrity} · ${size??'未知'} 字节<br>
-    <code>[${v.start}, ${v.end})</code> · ${v.end-v.start} 字节 · ${coverage}</p>
-    ${v.version?`<p>来源 ${esc(v.origin)} · 采集完整 ${v.capture_complete??'未知'} · 截断 ${v.truncated}<br>
-    覆盖域 ${esc(v.coverage.domain)} · ${esc(v.coverage.completeness)} · ${esc(v.coverage.negative_proof)}<br>
+    <p>${esc(v.stream)} · ${integrity} · 总行 ${raw?.total_lines??obs.total_lines??'未知'} · ${size??'未知'} 字节<br>
+    ${lineRange?`<code>行 [${lineRange[0]}, ${lineRange[1]}]</code> · `:''}${byteRange?`<code>字节 [${byteRange[0]}, ${byteRange[1]})</code> · ${byteRange[1]-byteRange[0]} 字节 · `:''}${esc(coverage)}</p>
+    ${v.version?`<p>来源 ${esc(v.origin)} · 采集完整 ${v.capture_complete??'未知'} · 截断 ${v.truncated}
+    ${v.coverage?`<br>覆盖域 ${esc(v.coverage.domain)} · ${esc(v.coverage.completeness)} · ${esc(v.coverage.negative_proof)}`:''}<br>
     发起 ${esc(v.initiator??'未知')} · 执行 ${esc(v.executor??'未知')} · 任务 ${esc(v.task_ref??'未记录')}</p>`:''}
     <div class="row">确认交付 ${deliveries||'暂无回执'}</div>
     <div>图引用 ${citations.join('<br>')||'暂无引用'}</div>
@@ -301,8 +332,10 @@ if(D.runtime){
 function projectedEvidence(data){
   const index=data.projection.evidence_index||[]
   const windows=data.windows
+  const range=v=>v.byte_range?`[${v.byte_range.join(', ')}]`:v.line_range?`行 [${v.line_range.join(', ')}]`:
+    (v.start_line!=null?`行 [${v.start_line}, ${v.end_line}]`:'范围未记录')
   const card=(label,v)=>'<div class="card"><b>'+esc(label)+'</b> · '+esc(v.device)+' '+esc(v.command)+
-    '<p>'+esc(v.observation_id)+' · '+esc(v.stream)+' · ['+esc(v.byte_range?.join(', '))+')</p>'+
+    '<p>'+esc(v.observation_id)+' · '+esc(v.stream)+' · '+esc(range(v))+'</p>'+
     (v.text!=null?fold('原文',v.text):'')+fold('投影 JSON',v)+'</div>'
   return '<h3>原文窗口 · '+windows.length+'</h3>'+windows.map(({row})=>card(row.material_ref||'原文',row)).join('')+
     '<h3>证据索引 · '+index.length+'</h3>'+empty('索引只说明本轮可见的证据条目。原文以请求中的实际窗口为准。')+
@@ -377,7 +410,7 @@ function inspector(){
   const goal=D.runtime?delivered.findLast(e=>e.message[2]===cur.agent&&e.mail.primitive==='REQUEST')?.mail:past.find(e=>e.kind==='verification_assignment')?.raw.payload.goal
   const last=cur.call&&E.findLast(e=>e.call===cur.call)
   const context=past.find(e=>e.kind==='scoping_result')
-  const oid=p.observation_id||p.result?.observation_id
+  const oid=cur.observation_id||p.observation_id||actionResult(cur.raw)?.observation_id||p.result?.observation_id
   const serialized=JSON.stringify(p)
   const referenced=group('obs').filter(c=>serialized.includes(JSON.stringify(c.key)))
   const changesHere=cur.changes.map(c=>keyButton(c)).join('')
@@ -388,7 +421,7 @@ function inspector(){
     ${fold('原始事件 · '+cur.kind,cur.raw)}
     ${cur.tool?fold('Action · '+cur.tool.name+' · 参数 JSON',cur.tool.args,true):''}
     ${(cur.read||activity.observations.has(oid))&&state.has(oid)?echoFold('原始回显',state.get(oid).value.streams.stdout,oid):''}
-    ${referenced.map(c=>keyButton(c,c.value.device+' · '+c.value.payload.executed_command)).join('')}
+    ${referenced.map(c=>keyButton(c,c.value.device+' · '+(c.value.command??c.value.payload?.executed_command??''))).join('')}
     <h3>本步变更</h3><p>${delta(cur)}</p>
     ${cur.kind==='material_delivered'?(cur.raw.raw_spans||[]).filter(k=>evidence.get(k)?.agents.get(cur.agent)===n).map(k=>keyButton(state.get(k),'首次交付 '+instanceLabel(cur.agent)+' · '+k)).join(''):''}
     ${changesHere?'<details><summary>变更对象</summary>'+changesHere+'</details>':''}

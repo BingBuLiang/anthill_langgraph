@@ -20,8 +20,9 @@ const topologyLayers={
 // Open property graph: match only stored types, relations and field names. Never parse CLI or device IDs.
 function topologyFields(c){
   const {properties={}}=c.value
+  const unwrap=r=>r&&typeof r==='object'&&!Array.isArray(r)&&'value' in r?r.value:r
   return Object.entries(properties).flatMap(([key,raw])=>{
-    const values=c.group==='node'?raw.map(r=>r.value):[raw]
+    const values=Array.isArray(raw)?raw.map(unwrap):[unwrap(raw)]
     return [...new Set(values.map(v=>typeof v==='string'?v:JSON.stringify(v)))].map(value=>({key,value}))
   })
 }
@@ -37,7 +38,7 @@ function inLayer(key,layer){
 function topo(projection){
   const rows=projection?[...projection.values()]:[...group('node'),...group('edge')]
   if(!rows.length)return empty(projection?'本轮拓扑投影为空':'尚无拓扑写入')
-  const records=list=>list.map(c=>'<div>'+jump(c.step)+keyButton(c)+' '+esc(c.value.type||c.value.relation_type||'')+
+  const records=list=>list.map(c=>'<div>'+jump(c.step)+keyButton(c)+' '+esc(c.value.type||c.value.relation_type||c.value.relation||'')+
     (c.value.retracted?' · 已撤回':'')+'</div>').join('')
   if(!D.runtime)return records(rows)
   const layer=topologyLayer
@@ -104,7 +105,8 @@ function topo(projection){
     }
     const fields=fieldsFor(c)
     const info=[v.id,label(c),...fields.map(f=>f.key+' = '+f.value)].join(' · ')
-    const tag=[v.id,specialized?short(v.relation):layer!=='physical'&&v.properties?.aggregate].filter(Boolean).join(' · ')
+    const aggregate=topologyFields(c).find(f=>f.key==='aggregate')?.value
+    const tag=[v.id,specialized?short(v.relation):layer!=='physical'&&aggregate].filter(Boolean).join(' · ')
     return `<g class="ech-edge topo-edge" ${recordAttr(c)} data-from="${esc(v.source)}" data-to="${esc(v.target)}"
       tabindex="0" role="button" aria-label="${esc(info)}"><path class="ech-hit" d="${path}"/><path d="${path}"/>
       <text x="${x}" y="${y+4}">${esc(tag)}</text></g>`
@@ -162,7 +164,7 @@ function cognition(projection){
     col.forEach((c,j)=>{
       const y=padding+height*(j+.5)/col.length
       const v=c.value, obs=projection?null:state.get(v.observation_id)?.value
-      const text=c.group==='span'?[v.device??obs?.device,v.command??obs?.payload?.executed_command].filter(Boolean).join(' · '):
+      const text=c.group==='span'?[v.device??obs?.device,v.command??obs?.command??obs?.payload?.executed_command].filter(Boolean).join(' · '):
         v.mechanism||v.statement||label(c)
       const id=i===2?(c.group==='span'&&c.key.startsWith('span:')?'E · '+c.key.slice(5,10):short(c.key)):['H','C'][i]+(j+1)+' · v'+v.version
       pos.set(c,{x,y,id,index:nodes.length})

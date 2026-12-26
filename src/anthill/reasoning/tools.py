@@ -61,7 +61,7 @@ class UpdateClaimTool:
 class UpdateHypothesisTool:
     name = "update_hypothesis"
     input_model = UpdateHypothesis
-    description = "Create or revise up to eight fault hypotheses atomically."
+    description = "Create or revise exactly one fault hypothesis per call. Use separate calls for different hypotheses."
     foldable = True
     resident_fields = ()
 

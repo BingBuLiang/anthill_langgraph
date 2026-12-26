@@ -97,7 +97,7 @@ def memory_records(turn: Turn):
         yield Group(turn.task, pending[0], None, (turn.turn,), ordinal)
 
 
-def select(history: History, *, authorized, revisions, forced=(), h=5, m=10) -> Selection:
+def select(history: History, *, authorized, revisions, forced=(), h=4, m=8) -> Selection:
     """Completion counts toward H. Delivery protects turns independently of their age."""
     if type(h) is not int or type(m) is not int or min(h, m) < 1:
         raise ValueError("H and M must be positive integers")

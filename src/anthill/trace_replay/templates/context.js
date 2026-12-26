@@ -5,6 +5,12 @@ const percent=(part,total)=>total?(100*part/total).toFixed(1)+'%':'—'
 const signed=num=>(num>0?'+':'')+fmt(num)
 const metric=(label,value)=>'<div><small>'+esc(label)+'</small><b>'+esc(value)+'</b></div>'
 const rowButton=(field,value,active,label=value)=>'<button data-'+field+'="'+esc(value)+'" class="'+(active===value?'active':'')+'">'+esc(label)+'</button>'
+const rangeLabel=row=>{
+  const lines=row?.line_range||(row?.start_line!=null&&row?.end_line!=null?[row.start_line,row.end_line]:null)
+  if(lines)return '行 ['+lines[0]+', '+lines[1]+']'
+  if(row?.start_byte!=null||row?.start!=null)return '['+(row.start_byte??row.start)+', '+(row.end_byte??row.end)+')'
+  return '范围未记录'
+}
 function bySection(data){
   return [...data.sections].map(([name,items])=>({name,items,size:items.reduce((a,b)=>a+b.size,0)})).sort((a,b)=>b.size-a.size)
 }
@@ -81,7 +87,7 @@ function projectionDetails(ctx,data){
     metric('上次有、本次未见',previous?gone.length:'—')+metric('可识别配置 ≈ Token',fmt(estimate(size)))+'</div>'+
     empty('配置按输入内的配置读取命令识别，其他原文不强行归为运行状态。历史重复按观测、流、字节范围及文本核对，跨轮重投与同一请求重复分开。')+
     evidence.map(({row,part,command,matches,copies})=>'<div class="card"><b>'+esc([row.device,command].filter(Boolean).join(' · ')||row.observation_id)+'</b> · ≈ '+fmt(estimate(part.size))+' · '+percent(part.size,data.total)+
-      '<p><code>'+esc(row.observation_id)+' ['+esc(row.start_byte)+', '+esc(row.end_byte)+')</code></p>'+
+      '<p><code>'+esc(row.observation_id)+' '+esc(rangeLabel(row))+'</code></p>'+
       esc(row.projection_source||part.path)+' · 本次 '+copies+' 份 · 历史 '+matches.length+' 次 '+matches.map(([e])=>jump(e.step)).join('')+fold('实际窗口',row)+'</div>').join('')+
     (gone.length?fold('本次未见的上轮范围 · 原因未判定',gone.map(w=>w.ref)):'')+
     '<h3>可见证据与反证</h3>'+
@@ -99,7 +105,7 @@ function knowledgeView(request){
   const linked=rows.filter(r=>r.global&&r.agent&&r.status==='已投影').length
   const display=c=>c.group==='rel'?c.value.relation+' · '+c.value.source.ref+' → '+c.value.target.ref:
     c.group==='edge'?c.value.id+' · '+endpoint(c.value,'source')+' → '+endpoint(c.value,'target'):
-    c.group==='span'?c.value.observation_id+' ['+(c.value.start_byte??c.value.start)+', '+(c.value.end_byte??c.value.end)+')':
+    c.group==='span'?c.value.observation_id+' '+rangeLabel(c.value):
     subject(c.value)||c.key||c.group
   return '<div class="row">'+[['topology','Topology Pool'],['cognition','E–C–H Graph'],['materials','观测与证据']].map(([key,title])=>'<button data-scope="'+key+'" class="'+(scope===key?'active':'')+'">'+title+'</button>').join('')+'</div>'+
     '<div class="row">'+['Global View','Agent View','Diff View'].map(v=>rowButton('mode',v,viewMode)).join('')+'</div>'+

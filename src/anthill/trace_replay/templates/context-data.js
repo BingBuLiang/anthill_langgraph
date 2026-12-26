@@ -65,18 +65,31 @@ function profile(e){
   function windowText(row,path){
     const source=residentSources.get(row?.material_ref??row?.action?.join('/'))||row
     if(!source?.observation_id)return row
-    function slice(text,range,at){
-      const [start_byte,end_byte]=range
+    function slice(text,range,at,byLine=false){
       const {observation_id,stream='stdout'}=source
+      if(byLine){
+        const [start_line,end_line]=range
+        const ref=[observation_id,stream,start_line,end_line].join('/')
+        const part=add('原始回显',at,text,ref)
+        windows.push({row:{...source,stream,start_line,end_line,line_range:range,text},ref,part})
+        return
+      }
+      const [start_byte,end_byte]=range
       const ref=[observation_id,stream,start_byte,end_byte].join('/')
       const part=add('原始回显',at,text,ref)
       windows.push({row:{...source,stream,start_byte,end_byte,byte_range:range,text},ref,part})
     }
     const {text,text_segments,...rest}=row
-    if(typeof text==='string')slice(text,source.byte_range||[source.start_byte,source.end_byte],path+'.text')
-    if(Array.isArray(text_segments))rest.text_segments=text_segments.map(({byte_range,text},i)=>{
-      slice(text,byte_range,path+'.text_segments['+i+'].text')
-      return {byte_range}
+    const bytes=source.byte_range||(source.start_byte!=null?[source.start_byte,source.end_byte]:null)
+    const lines=source.line_range||(source.start_line!=null?[source.start_line,source.end_line]:null)
+    if(typeof text==='string'){
+      if(bytes)slice(text,bytes,path+'.text')
+      else if(lines)slice(text,lines,path+'.text',true)
+    }
+    if(Array.isArray(text_segments))rest.text_segments=text_segments.map(({byte_range,line_range,text},i)=>{
+      if(byte_range)slice(text,byte_range,path+'.text_segments['+i+'].text')
+      else if(line_range)slice(text,line_range,path+'.text_segments['+i+'].text',true)
+      return byte_range?{byte_range}:{line_range}
     })
     return rest
   }
@@ -199,12 +212,18 @@ function visibility(request,scope){
     for(const v of graph?.relations||[])append('rel',v)
   }else{
     for(const v of projection?.observation_summary||[])append('obs',v)
-    for(const v of projection?.evidence_index||[])append('span',{...v,start:v.byte_range?.[0],end:v.byte_range?.[1]})
+    for(const v of projection?.evidence_index||[])append('span',{...v,
+      start:v.byte_range?.[0],end:v.byte_range?.[1],
+      start_line:v.line_range?.[0],end_line:v.line_range?.[1]})
     for(const w of data?.windows||[])append('span',w.row)
   }
   function key(c){
     const v=c.value
-    if(c.group==='span')return canonical([v.observation_id,v.stream,v.start_byte??v.start,v.end_byte??v.end])
+    if(c.group==='span'){
+      const lineRange=v.line_range||(v.start_line!=null&&v.end_line!=null?[v.start_line,v.end_line]:null)
+      if(lineRange)return canonical([v.observation_id,v.stream,'line',lineRange[0],lineRange[1]])
+      return canonical([v.observation_id,v.stream,v.start_byte??v.start,v.end_byte??v.end])
+    }
     if(c.group==='eval')return canonical([v.subject,v.producer])
     return viewKey(c.group,v)
   }
