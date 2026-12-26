@@ -184,3 +184,245 @@ async def test_shadow_and_off_have_the_same_complete_provider_wires(tmp_path, mo
         return normalized, metered, usage, reads, result.status, decision
 
     assert await run("off") == await run("shadow")
+
+@pytest.mark.parametrize("case", ["stall", "existing_guidance", "changed_gap", "progress"])
+async def test_hva_composite_stall_on_mock_sdk(tmp_path, monkeypatch, case):
+    store = SQLiteDomainStore(tmp_path / "hva-stall.db")
+    contexts = []
+
+    def respond(ctx):
+        if ctx["capability"] == GDA:
+            if not ctx["projection"].get("diagnostic_hypotheses"):
+                return [hypotheses(1)]
+            if not contexts:
+                return [request("H1", "Check the path."), WAIT]
+            return [WAIT]
+        contexts.append(ctx)
+        step = len(contexts)
+        if step == 1:
+            return [read("ip addr")]
+        if step == 5 and case == "progress":
+            return [("record_evidence", {"observation_id": "O1", "line_ranges": [[2, 2]]})]
+        if step <= 5:
+            line = (1, 2, 3, 1)[step - 2]
+            # A different complete, empty locator adds no device material or
+            # diagnosis change. The byte range is still a proven old slice.
+            locator = ("query_topology", {"limit": step, "purpose": "Check topology."})
+            if case == "existing_guidance":
+                locator = ("search_observations", {
+                    "observations": ["O1"], "query": f"absent-{step}",
+                    "purpose": "Look for corroboration.",
+                })
+            return [window(line, line), locator]
+        return [inconclusive(ctx["inbound"][0], "Insufficient evidence."), WAIT]
+
+    def reply(ctx, payload):
+        if ctx["capability"] == HVA and len(contexts) in {2, 3, 4, 5}:
+            gap = "return path is known" if case == "changed_gap" and len(contexts) == 5 else (
+                "return path not observed"
+            )
+            payload["choices"][0]["message"]["content"] = (
+                f"<assessment>local path unclear</assessment><gap>{gap}</gap>"
+            )
+
+    await run_captures(
+        store, monkeypatch, respond, {"EXAMPLE": {"ip addr": "alpha\nbeta\ngamma\n"}},
+        pos_wink="assist", wire_reply=reply,
+    )
+    with store.transaction(write=False) as tx:
+        log = tx.diagnosis_events(CASE)
+    marks = [e for e in log
+             if e.get("pos_wink", {}).get("trigger") == "stalled_investigation"]
+    assert bool(marks) == (case in {"stall", "existing_guidance"})
+    if case == "existing_guidance":
+        [mark] = marks
+        assert mark["pos_wink"]["suppressed"] == "EXISTING_GUIDANCE"
+        assert not any(_has_wink(ctx) for ctx in contexts)
+    if case == "stall":
+        [mark] = marks
+        assert [i for i, ctx in enumerate(contexts, 1) if _has_wink(ctx)] == [6]
+        assert any(e.get("pos_wink_delivered") for e in log if e.get("turn") == mark["turn"])
+
+@pytest.mark.parametrize("scenario", [
+    "archive", "cached", "new_material", "different_range", "existing_priority", "capacity",
+    "pending", "retry", "cooldown", "off",
+])
+async def test_hva_mixed_empty_cli_stall(tmp_path, monkeypatch, scenario):
+    """Use the actual CLI/replay, committed SQLite actions, and metered SDK input."""
+    store = SQLiteDomainStore(tmp_path / "mixed.db")
+    caps = {"EXAMPLE": {
+        "ip addr": "alpha\nbeta\n", "ip route": "gamma\ndelta\n", "ip neigh show dev eth0": "",
+        "show interfaces": "epsilon\n",
+    }}
+    first = [read("ip addr"), read("ip route"), read("ip neigh show dev eth0")]
+    contexts = []
+    intercepted = []
+    cutoff = 9 if scenario in {"new_material", "different_range"} else 6
+    if scenario == "pending":
+        infer = loop._infer
+
+        async def before_send(prepared, attempt, invoke):
+            if prepared.context["capability"] == HVA and "pos_wink" in prepared.context:
+                intercepted.append(prepared.turn)
+                with store.transaction() as tx:
+                    sequence = tx.record(
+                        CASE, kind="system", actor=prepared.actor, reason_code="TEST_NEW_INPUT",
+                    )
+                    tx.enqueue(CASE, prepared.actor, sequence)
+            return await infer(prepared, attempt, invoke)
+
+        monkeypatch.setattr(loop, "_infer", before_send)
+
+    def count(messages, _tools):
+        encoded = json.dumps(messages)
+        if scenario == "capacity" and (
+            "pos_wink" in encoded or "investigation_guidance" in encoded
+        ):
+            return 8192
+        return 100
+
+    def mixed(step):
+        valid = first[:2]
+        if scenario == "archive":
+            valid = [
+                ("read_observation", {
+                    "observation": oid, "byte_range": [0, len(text)],
+                    "purpose": "Verify the same captured output.",
+                })
+                for oid, text in zip(("O1", "O2"), ("alpha\nbeta\n", "gamma\ndelta\n"), strict=True)
+            ]
+        empty = (first[-1][0], {**first[-1][1], "purpose": f"Recheck the open question {step}."})
+        return [*valid, empty]
+
+    def respond(ctx):
+        if ctx["capability"] == GDA:
+            if not ctx["projection"].get("diagnostic_hypotheses"):
+                return [hypotheses(1)]
+            if not contexts:
+                return [request("H1", "Check the path."), WAIT]
+            return [WAIT]
+        assert ctx["capability"] == HVA
+        if not ctx["inbound"]:
+            # A queued system event can wake the verifier once more after REPORT closed the job.
+            assert scenario == "pending" and ctx["events"] and not _has_wink(ctx)
+            return [WAIT]
+        contexts.append(ctx)
+        step = len(contexts)
+        if step == 1:
+            return first
+        if step == 4 and scenario == "new_material":
+            return [read("show interfaces")]
+        if step == 4 and scenario == "different_range":
+            return [window(1, 1), *mixed(step)[1:]]
+        if scenario == "existing_priority" and step == cutoff - 1:
+            actor = ctx["instance_handle"]
+            with store.transaction() as tx:
+                sequence = tx.record(CASE, kind="system", actor=actor, reason_code="TEST_NEW_INPUT")
+                tx.enqueue(CASE, actor, sequence)
+        if step < cutoff or (scenario == "cooldown" and step == cutoff):
+            return mixed(step)
+        if step == cutoff and scenario == "retry":
+            return httpx.Response(400, json={"error": {"code": "context_length_exceeded"}})
+        if step == cutoff and scenario == "cached":
+            return [read("show interfaces")]
+        return [inconclusive(ctx["inbound"][0], "The return path remains unresolved."), WAIT]
+
+    def reply(ctx, payload):
+        if ctx["capability"] == HVA:
+            payload["choices"][0]["message"]["content"] = (
+                "<assessment>the local path is unclear</assessment>"
+                "<gap>the return path is not observed</gap>"
+            )
+
+    _, wire, reads = await run_captures(
+        store, monkeypatch, respond, caps, pos_wink="off" if scenario == "off" else "assist",
+        wire_reply=reply, provider_options={"provider_input_token_count": count},
+    )
+    with store.transaction(write=False) as tx:
+        events = tx.diagnosis_events(CASE)
+        [actor] = {ctx["instance_handle"] for ctx in contexts}
+        prior = loop._read_inputs(tx, CASE, actor, tx.history(CASE, actor))
+    invocations = [e for e in events if e["kind"] == "invoked" and e["actor"] == actor]
+    candidates = [(i, e) for i, e in enumerate(invocations, 1)
+                  if e.get("pos_wink", {}).get("trigger") == "stalled_investigation"]
+    assert sum(_has_wink(ctx) for ctx in wire if ctx["capability"] != HVA) == 0
+    assert all("mixed_empty_cli" not in json.dumps(ctx) and "trigger_detail" not in ctx
+               for ctx in contexts)
+    empty = [e["result"] for e in events
+             if e["kind"] == "action" and e["actor"] == actor and e["name"] == "read_cli"
+             and (e.get("result") or {}).get("error_code") == "EMPTY_OUTPUT"]
+    assert len(empty) >= 5 and len({r["observation_id"] for r in empty}) == len(empty)
+    assert all(r["status"] == "SUCCEEDED" and r["cli_status"] == "EMPTY_OUTPUT"
+               and r["truncated"] is False and r["physical_reads"] == 1 for r in empty)
+    assert reads.count(("EXAMPLE", "ip neigh show dev eth0")) == len(empty)
+    assert not any(e.get("pos_wink", {}).get("trigger") == "short_repeat" for e in invocations)
+    from anthill.context.material_ranges import Ranges
+    from anthill.context.working_set_facts import read_event
+
+    # Independently check the actual, confirmed input of every matching round.
+    # A cached delivery label alone cannot establish that either byte range was present.
+    targets = set()
+    for inv in invocations[cutoff - 5:cutoff - 1]:
+        turn = inv["turn"]
+        batch = [e for e in events if e["kind"] == "action" and e["turn"] == turn]
+        assert len(batch) == 3 and batch[-1]["result"]["error_code"] == "EMPTY_OUTPUT"
+        ids = []
+        for action in batch[:2]:
+            committed = read_event(CASE, action, Ranges(), meaningful=True)
+            assert committed and committed.load and prior[turn].visible.covers(committed.load)
+            ids.append((action["result"]["observation_id"], action["result"]["start_byte"],
+                        action["result"]["end_byte"]))
+        targets.add(tuple(ids))
+    assert len(targets) == 1
+    advised = [i for i, ctx in enumerate(contexts, 1) if _has_wink(ctx)]
+    deliveries = [e for e in events if e.get("pos_wink_delivered")]
+    if scenario in {"off", "existing_priority"}:
+        assert not candidates and not advised and not deliveries
+        if scenario == "off":
+            assert all("pos_wink" not in e for e in events)
+        else:
+            assert invocations[cutoff - 1]["pos_wink"]["priority_reason"] == "NEW_EVENT"
+        return
+
+    assert [i for i, _ in candidates] == ([cutoff, cutoff + 1] if scenario == "cooldown"
+                                          else [cutoff])
+    first_turn = candidates[0][1]["turn"]
+    mark = candidates[0][1]["pos_wink"]
+    assert mark["trigger"] == "stalled_investigation"
+    assert mark["candidate"] and mark["last_sample"] == "MIXED_BATCH"
+    assert mark["trigger_detail"] == "mixed_empty_cli"
+    # No fallback score from the empty result or from mixed batches.
+    assert mark["h"] is None and mark["valid"] == 0
+    if scenario in {"archive", "capacity"}:
+        assert mark["suppressed"] == ("EXISTING_GUIDANCE" if scenario == "archive"
+                                      else "INPUT_CAPACITY")
+        assert not mark["attempted"] and not advised and not deliveries
+    elif scenario == "pending":
+        assert intercepted == [first_turn] and mark["attempted"]
+        assert not advised and not deliveries
+        assert any(e.get("pos_wink_suppression") == "NEW_PENDING_INPUT"
+                   for e in events if e.get("turn") == first_turn)
+    elif scenario == "retry":
+        assert mark["attempted"] and advised == [cutoff] and not deliveries
+        assert sum(e["kind"] == "retry" and e.get("reason_code") == "LLM_INPUT_LIMIT"
+                   for e in events if e.get("turn") == first_turn) == 1
+    else:
+        assert mark["attempted"] and advised == [cutoff]
+        [delivery] = deliveries
+        assert delivery["turn"] == first_turn
+        ctx = contexts[cutoff - 1]
+        guidance = (ctx.get("pos_wink", {}).get("guidance"),
+                    ctx.get("repetition_feedback", {}).get("investigation_guidance"))
+        [tip] = [text for text in guidance if text]
+        assert "assessment and open gap have stayed the same" in tip
+        assert "undetermined is valid" in tip
+        if scenario == "cooldown":
+            cooled = candidates[1][1]["pos_wink"]
+            assert cooled["suppressed"] == "COOLDOWN" and not cooled["attempted"]
+        if scenario == "cached":
+            assert any(e["kind"] == "action" and e["name"] == "read_cli"
+                       and e["outcome"] == "EXECUTED"
+                       and (e.get("result") or {}).get("text") == "epsilon\n"
+                       for e in events if e.get("turn") == first_turn)
+        assert any(e.get("name") == "report" and e.get("outcome") == "ACCEPTED"
+                   for e in events if e.get("actor") == actor)

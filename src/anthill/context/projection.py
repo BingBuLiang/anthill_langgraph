@@ -461,6 +461,11 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     instance = tx.instances(case_id)[actor]
     role = instance["capability"]
     structure = selection.citation_basis()
+    owner, _ = tx.execution(case_id)
+    execution = (owner, case.task.revision, current_epochs(tx, case_id).model_dump())
+    execution_revision = sha256(dumps(execution).encode()).hexdigest()
+    if decisions is not None and role == SCOPING and owner == actor:
+        state = {**state, "_topology_execution": execution_revision}
     output, refs, received = project_history(
         tx, case_id, actor, history, structure, state=state,
     )
@@ -473,8 +478,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     revision["origins"] = output.pop("_origins")
     if "_visible_skills" in output:
         revision["visible_skills"] = output.pop("_visible_skills")
-    execution = (tx.execution(case_id)[0], case.task.revision, current_epochs(tx, case_id).model_dump())
-    revision["execution"] = sha256(dumps(execution).encode()).hexdigest()
+    revision["execution"] = execution_revision
     output["source_revision"] = revision
     if "load_skill" in roles.get(role).tool_tags:
         output["skill_catalog"] = skills.catalog()

@@ -11,6 +11,7 @@ from time import time
 from uuid import uuid4
 
 from anthill.agents.models import AgentBlueprint
+from anthill.case.records import current_epochs
 from anthill.communication.tools import close_request, correctable_report
 from anthill.context.checkpoint import prepare
 from anthill.context.feedback import (
@@ -53,13 +54,14 @@ from anthill.host.history import (
     confirm_delivery,
     delivered_messages,
     delivered_requests,
-    replyable_requests,
     record_reply,
+    replyable_requests,
     source_revision,
 )
 from anthill.host.inference import Attempt
 from anthill.host.instances import Agent
 from anthill.host.pos_wink import evaluate as evaluate_pos_wink
+from anthill.host.pos_wink import outbound_signature
 from anthill.host.tools import (
     ACTIONS,
     action_tools,
@@ -253,6 +255,7 @@ class _ReadBasis:
     seen: Ranges
     pending: Ranges
     supplement: bool
+    confirmed_feedback: frozenset[str] = frozenset()
 
 
 def _read_inputs(tx, case_id, actor, history):
@@ -269,7 +272,7 @@ def _read_inputs(tx, case_id, actor, history):
         supplement = bool((actual - seen - requested) & pending)
         pending = (pending | requested) - actual
         seen |= actual
-        prior = _ReadBasis(actual, seen, pending, supplement)
+        prior = _ReadBasis(actual, seen, pending, supplement, attempt.included)
         inputs[attempt.turn] = prior
         requested = Ranges()
         for action in actions.get(attempt.turn, ()):
@@ -666,8 +669,12 @@ def _prepare_turn(
         wink_mode = limits.get("pos_wink", "off")
         if wink_mode != "off" and row["capability"] in {SCOPING, GENERAL, VERIFIER}:
             try:
+                wink_history = history or tx.history(case_id, actor)
+                wink_inputs = inputs or (_read_inputs(tx, case_id, actor, wink_history)
+                                         if wink_history and basis.get("execution") else {})
                 metadata, advisory = evaluate_pos_wink(
-                    tx, case_id, actor, row["task_id"], context, names, history, inputs, resolve,
+                    tx, case_id, actor, row["task_id"], context, names, wink_history, wink_inputs,
+                    resolve,
                     available=_available, progress=_batch_progress, hard_guard=bool(guarded),
                 )
             except (ContractViolation, PermissionDenied):
@@ -701,9 +708,16 @@ def _prepare_turn(
         if advisory is not None and wink_mode == "assist":
             # Preserve the baseline checkpoint and all of its required evidence. If the extra
             # paragraph cannot fit the unchanged input, discard only the paragraph.
+            feedback = advisory.pop("_unchanged_feedback", ())
+            visible = {
+                (row["turn"], row["ordinal"]) for row in context["projection"].get("feedback", ())
+                if row["name"] == "record_evidence"
+                and (row.get("status") == "UNCHANGED" or
+                     (row.get("result") or {}).get("status") == "UNCHANGED")
+            } if feedback else set()
             candidate = {**context, "pos_wink": advisory}
             try:
-                fits = bool(measure) and not cost(candidate).blocked
+                fits = set(feedback) <= visible and bool(measure) and not cost(candidate).blocked
             except (BudgetExceeded, ModelCallFailed, ContractViolation, PermissionDenied):
                 fits = False
             if fits:
@@ -711,36 +725,51 @@ def _prepare_turn(
                 metadata["attempted"] = True
                 request_id = context["inbound"][0] if context["inbound"] else None
                 pin = tx.message(case_id, request_id).get("hypothesis") if request_id else None
+                outbound = metadata.get("outbound_fingerprint")
 
                 def wink_current():
                     try:
                         with store.transaction(write=False) as latest:
                             if latest.pending(case_id, actor):
-                                return False
+                                return "NEW_PENDING_INPUT"
+                            owner_now, _ = latest.execution(case_id)
+                            if owner_now != context["owner"]:
+                                return "OWNER_CHANGED"
+                            active = latest.instances(case_id)[actor]
                             links = latest.relations(case_id)
-                            if row["capability"] != VERIFIER:
-                                active = latest.instances(case_id)[actor]
-                                inbound = [rid for rid, (_, target) in links.items()
-                                           if target == actor]
-                                return (
-                                    latest.execution(case_id)[0] == context["owner"]
-                                    and active["turn"] == turn
-                                    and active["task_id"] == row["task_id"]
-                                    and active["capability"] == row["capability"]
-                                    and inbound == context["inbound"]
-                                    and not any(caller == actor for caller, _ in links.values())
-                                    and all(basis.get(k) == v for k, v in
-                                            source_revision(latest, case_id).items())
-                                )
-                            return (
-                                latest.active_request(case_id, actor) == request_id
-                                and resolve(latest, case_id, actor, pin) == pin
-                                and not any(caller == actor for caller, _ in links.values())
-                            )
+                            inbound = {rid for rid, (_, target) in links.items() if target == actor}
+                            epochs = current_epochs(latest, case_id).model_dump()
+                            execution = (owner_now, latest.get(case_id).task.revision, epochs)
+                            execution = sha256(dumps(execution).encode()).hexdigest()
+                            if (active["turn"] != turn or active["status"] != "RUNNING"
+                                    or active["task_id"] != row["task_id"]
+                                    or active["capability"] != row["capability"]):
+                                return "ACTOR_ASSIGNMENT_CHANGED"
+                            if inbound != set(context["inbound"]):
+                                return "REQUEST_SET_CHANGED"
+                            if (execution != basis.get("execution") or any(
+                                basis.get(k) != v for k, v in
+                                source_revision(latest, case_id).items()
+                            )):
+                                return "SOURCE_REVISION_CHANGED"
+                            if row["capability"] == GENERAL:
+                                return (True if outbound_signature(latest, case_id, actor, links)
+                                        == outbound else "REQUEST_SET_CHANGED")
+                            if any(caller == actor for caller, _ in links.values()):
+                                return "REQUEST_SET_CHANGED"
+                            if row["capability"] == VERIFIER and (
+                                latest.active_request(case_id, actor) != request_id
+                                or resolve(latest, case_id, actor, pin) != pin
+                            ):
+                                return "UNVERIFIED_REQUEST_VERSION"
+                            return True
                     except (ContractViolation, PermissionDenied, KeyError):
                         return False
             else:
-                metadata["suppressed"] = "INPUT_CAPACITY"
+                metadata["suppressed"] = (
+                    "MISSING_EVIDENCE_FEEDBACK" if not set(feedback) <= visible
+                    else "INPUT_CAPACITY"
+                )
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
             menu=names,
@@ -762,12 +791,15 @@ async def _infer(prepared, attempt, invoke):
     try:
         with attempt.activate():
             async with asyncio.timeout(prepared.limits["deadline"] - time()):
-                if ("pos_wink" in prepared.context and prepared.wink_current is not None
-                        and not prepared.wink_current()):
-                    prepared.context = {
-                        k: v for k, v in prepared.context.items() if k != "pos_wink"
-                    }
-                    attempt.pos_wink_suppression = "PRIORITY_OR_AUTHORITY_CHANGED"
+                if "pos_wink" in prepared.context and prepared.wink_current is not None:
+                    check = prepared.wink_current()
+                    if check is not True:
+                        prepared.context = {
+                            k: v for k, v in prepared.context.items() if k != "pos_wink"
+                        }
+                        attempt.pos_wink_suppression = (
+                            check if isinstance(check, str) else "PRIORITY_OR_AUTHORITY_CHANGED"
+                        )
                 visible = model_input(prepared.context, prepared.menu)
                 attempt.pos_wink_shown = "pos_wink" in prepared.context
                 reply = await invoke(prepared.definition, visible, prepared.menu,

@@ -14,6 +14,8 @@ MAX_LAG = 4
 DISTANCE = 0.15
 HEALTH = 0.25
 RECURRENCE = 0.75
+INVESTIGATION_ROUNDS = 4
+INVESTIGATION_LOOKBACK = 8
 
 READ_ONLY = frozenset({
     "read_cli", "read_observation", "search_observations", "inspect_evidence", "search_evidence",
@@ -116,6 +118,10 @@ class Receipt:
     repeat: bool = False
     denied: bool = False
     blocked: bool = False
+    seen: bool = False
+    complete: bool = False
+    restored: bool = False
+    refresh: bool = False
 
 
 def _digest(value):
@@ -170,6 +176,59 @@ def short_repeat(previous, current) -> bool:
         and a.identity == b.identity and a.result == b.result and (b.repeat or b.denied)
         for a, b in zip(previous, current, strict=True)
     ))
+
+
+def repeated_unchanged_evidence(previous, current) -> bool:
+    """Each host-proven action is a canonical selection; batch multiplicity matters."""
+    return bool(previous and current and sorted(previous) == sorted(current))
+
+
+def stalled_investigation(history) -> bool:
+    """An unchanged judgment plus multiple proven visits, including a non-adjacent one."""
+    tail = history[-INVESTIGATION_LOOKBACK:]
+    recent = tail[-INVESTIGATION_ROUNDS:]
+    if len(recent) < INVESTIGATION_ROUNDS:
+        return False
+    judgment = recent[0][0]
+    if not judgment or any(item[0] != judgment for item in recent):
+        return False
+    revisits, nonadjacent = 0, False
+    start = len(tail) - INVESTIGATION_ROUNDS
+    for i, (_, _, already_seen) in enumerate(recent, start):
+        if already_seen:
+            revisits += 1
+        if any(already_seen & windows for _, windows, _ in tail[:max(0, i - 1)]):
+            nonadjacent = True
+    return revisits >= 2 and nonadjacent
+
+
+def evidence_guidance(*, chinese):
+    if chinese:
+        return ("这两次登记都没有产生新证据。请复用已有证据，核对所选范围是否"
+                "确实包含待验证的事实；如果只选中了命令标题，请重新定位相关内容。")
+    return ("Neither of the last two registrations created evidence. Reuse existing evidence "
+            "and check that the selection actually contains the fact being tested. If it only "
+            "contains a command heading, locate the relevant lines instead.")
+
+
+def stalled_guidance(*, report, low_budget, chinese):
+    if chinese:
+        tip = "当前判断与待核实问题已连续多轮未变。请指出哪项缺失证据能改变结论。"
+        if report:
+            tip += ("若已能评估委托，请优先报告已核实内容、反证和未决项；允许部分覆盖或无法确定。"
+                    if low_budget else
+                    "若材料已足以评估委托，请报告支持、反证和未决项；允许部分覆盖或无法确定。")
+        return tip
+    tip = ("The assessment and open gap have stayed the same across several checks. "
+           "Identify which missing fact would change the assessment.")
+    if report:
+        tip += (" If the assignment can already be assessed, prioritize reporting "
+                "what is verified, counterevidence, and open conditions. "
+                "Partial or undetermined is valid."
+                if low_budget else
+                " If the evidence is sufficient to assess the assignment, report support, "
+                "counterevidence, and open conditions. Partial or undetermined is valid.")
+    return tip
 
 
 def suppression(previous: tuple[int, ...], current: int) -> str | None:

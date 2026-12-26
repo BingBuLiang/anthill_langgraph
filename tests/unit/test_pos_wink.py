@@ -139,3 +139,166 @@ def test_restore_an_evicted_window_is_not_a_repeat_but_next_resident_read_is():
     resident, fresh = examine(material)
     assert not fresh and resident[0].repeat and not resident[0].blocked
     assert short_repeat(restored, resident)
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [("proper", True), ("too_short", False), ("one_restore", False),
+     ("new_material", False), ("changed_gap", False), ("adjacent_only", False)],
+)
+def test_composite_stall_requires_stable_judgment_and_nonadjacent_revisits(case, expected):
+    from anthill.context import pos_wink
+
+    x, y, z = (("span", key, "stdout", 0, 9, "archive", None) for key in "xyz")
+    warm = [(None, frozenset({key}), frozenset()) for key in (x, y, z)]
+    same = ("path might be blocked", "no return route confirmation")
+    rounds = [(same, frozenset({key}), frozenset({key})) for key in (x, y, z, x)]
+    if case == "too_short":
+        rounds.pop()
+    if case == "one_restore":
+        rounds = [(same, windows, revisits if i == 3 else frozenset())
+                  for i, (_, windows, revisits) in enumerate(rounds)]
+    if case == "new_material":
+        rounds[2] = (None, frozenset({z}), frozenset())
+    if case == "changed_gap":
+        rounds[-1] = ((same[0], "return route confirmed"), *rounds[-1][1:])
+    if case == "adjacent_only":
+        warm = []
+        rounds = [(same, frozenset({key}), frozenset({key}) if i in {1, 3} else frozenset())
+                  for i, key in enumerate((x, x, y, y))]
+    assert pos_wink.stalled_investigation(warm + rounds) is expected
+
+
+def _mixed_fixture(turn):
+    # Deliberately repeat exactly one authenticated window, then a fresh empty
+    # observation for the same probe. Only the first item is a span receipt.
+    reply = {"content": "<assessment>Undetermined</assessment><gap>Check path</gap>"}
+    reply["tool_calls"] = [
+        {"id": f"span-{turn}", "function": {
+            "name": "read_observation",
+            "arguments": json.dumps({"observation": "O1", "purpose": f"Check {turn}"}),
+        }},
+        {"id": f"empty-{turn}", "function": {
+            "name": "read_cli",
+            "arguments": json.dumps({"device": "SYNTHETIC", "command": "show probe",
+                                     "purpose": f"Probe {turn}", "hypothesis_refs": ["H1@1"]}),
+        }},
+    ]
+    actions = [
+        {"ordinal": 0, "actor": "A3", "turn": turn, "name": "read_observation",
+         "outcome": "EXECUTED", "result": {"status": "OK", "observation_id": "O1",
+                                           "next_byte": 10}},
+        {"ordinal": 1, "actor": "A3", "turn": turn, "name": "read_cli",
+         "outcome": "EXECUTED", "result": {
+             "status": "SUCCEEDED", "cli_status": "EMPTY_OUTPUT", "truncated": False,
+             "error_code": "EMPTY_OUTPUT", "raw_delivery": "ARCHIVE_SOURCE_UNAVAILABLE",
+             "observation_id": f"O{turn + 10}", "request": {
+                 "case_id": "case:test", "request_id": f"probe:{turn}", "task_ref": "Q1",
+                 "device": "SYNTHETIC", "command": "show probe",
+             },
+         }},
+    ]
+    span = Receipt("read:O1", ("span", "O1", "stdout", 0, 10, "archive", "slice"),
+                   repeat=True, complete=True, seen=True)
+    return reply, actions, (span, None)
+
+
+@pytest.mark.parametrize("defect", [
+    "only_empty", "unknown_action", "rejected", "timeout", "command_error",
+    "adapter_error", "body", "refresh", "unconfirmed", "half_batch", "no_gap",
+    "partial", "absent", "restored", "no_source", "not_seen", "wrong_request",
+    "changed_authority", "bad_ordinal", "duplicate_call",
+])
+def test_mixed_investigation_rejects_unproven_round(defect):
+    from anthill.host.pos_wink import _investigation_row
+
+    reply, actions, rows = _mixed_fixture(2)
+    calls = reply["tool_calls"]
+    empty = actions[1]
+    result = empty["result"]
+    if defect == "only_empty":
+        calls.pop(0)
+        actions.pop(0)
+        empty["ordinal"] = 0
+        rows = (None,)
+    if defect == "unknown_action":
+        calls[1]["function"]["name"] = empty["name"] = "query_unknown"
+    if defect in {"rejected", "timeout"}:
+        empty["outcome"] = "REJECTED" if defect == "rejected" else "FAILED"
+    if defect in {"command_error", "adapter_error"}:
+        result["error_code"] = ("COMMAND_ERROR" if defect == "command_error"
+                                else "CTBENCH_CLI_ERROR")
+    if defect == "body":
+        result["text"] = "nonempty"
+    if defect == "refresh":
+        args = json.loads(calls[1]["function"]["arguments"])
+        calls[1]["function"]["arguments"] = json.dumps({**args, "refresh_reason": "explicit"})
+    if defect == "unconfirmed":
+        result["usage_uncertain"] = True
+    if defect == "half_batch":
+        calls.pop()
+    if defect == "no_gap":
+        reply["content"] = "<assessment>Unchanged</assessment>"
+    if defect == "partial":
+        rows = (replace(rows[0], complete=False), None)
+    if defect == "absent":
+        rows = (replace(rows[0], repeat=False), None)
+    if defect == "restored":
+        rows = (replace(rows[0], restored=True), None)
+    if defect == "no_source":
+        rows = (replace(rows[0], result=(*rows[0].result[:-2], None, "slice")), None)
+    if defect == "not_seen":
+        rows = (replace(rows[0], seen=False), None)
+    if defect == "wrong_request":
+        result["request"]["task_ref"] = "Q2"
+    if defect == "bad_ordinal":
+        empty["ordinal"] = 0
+    if defect == "duplicate_call":
+        calls[1]["id"] = calls[0]["id"]
+    assert _investigation_row(
+        reply, actions, rows, defect != "changed_authority",
+        mixed_scope=("case:test", "Q1"),
+    )[0] is None
+
+
+@pytest.mark.parametrize("change", [
+    None, "gap", "device", "command", "hypothesis", "order", "count", "page", "version", "digest",
+])
+def test_mixed_investigation_compares_full_ordered_batch(change):
+    from anthill.context.pos_wink import stalled_investigation
+    from anthill.host.pos_wink import _investigation_row
+
+    history = []
+    for turn in range(1, 6):
+        reply, actions, rows = _mixed_fixture(turn)
+        calls = reply["tool_calls"]
+        if turn == 2:
+            args = json.loads(calls[1]["function"]["arguments"])
+            request = actions[1]["result"]["request"]
+            if change == "gap":
+                reply["content"] = "<assessment>Undetermined</assessment><gap>Different</gap>"
+            if change in {"device", "command"}:
+                args[change] = request[change] = "different"
+            if change == "hypothesis":
+                args["hypothesis_refs"] = ["H2@1"]
+            calls[1]["function"]["arguments"] = json.dumps(args)
+            if change == "order":
+                calls.reverse()
+                actions.reverse()
+                for ordinal, action in enumerate(actions):
+                    action["ordinal"] = ordinal
+                rows = rows[::-1]
+            if change == "count":
+                calls.append({**calls[-1], "id": "another"})
+                actions.append({**actions[-1], "ordinal": 2})
+                rows = (*rows, None)
+            if change in {"page", "version", "digest"}:
+                altered = list(rows[0].result)
+                index = {"page": 4, "version": 5, "digest": 6}[change]
+                altered[index] = 11 if change == "page" else "other"
+                rows = (replace(rows[0], result=tuple(altered)), None)
+        assert all(receipt(a) is None for a in actions if a["name"] == "read_cli")
+        history.append(_investigation_row(
+            reply, actions, rows, turn > 1, mixed_scope=("case:test", "Q1"),
+        ))
+    assert not stalled_investigation(history[:4])
+    assert stalled_investigation(history) is (change is None)

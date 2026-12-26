@@ -723,6 +723,14 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                     limited = raw and event is not actions[key]
                     safe = limited or can_replay(tx, case_id, actor, event, structure, lookup)
                     value = _project_feedback(event) if safe else {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
+                    if not safe and native is not None and _expired_empty_topology(
+                        tx, case_id, event, structure, state,
+                    ):
+                        # Keep the original native pair, but never re-disclose the stale graph.
+                        value = _project_feedback({**event, "result": {
+                            "status": "HISTORICAL_TOPOLOGY_EXPIRED",
+                            "guidance": "Snapshot expired. Query current topology if needed.",
+                        }})
                     if (safe and event["name"] == "search_observations"
                             and isinstance(result, dict) and result.get("_search_windows")):
                         for window in result["_search_windows"]:
@@ -891,6 +899,28 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
         return output, refs, received_messages
 
     return project_history, recalled_message, interaction
+
+
+def _expired_empty_topology(tx, case_id, event, structure, state):
+    """Recognize a previously delivered empty graph, not a revoked selection."""
+    execution = state.get("_topology_execution")
+    if (not execution or not structure or event["name"] != "query_topology"
+            or event["outcome"] != "EXECUTED"
+            or event.get("result") != {"nodes": [], "edges": [], "truncated": False,
+                                       "_selection_version": topology_version({})}):
+        return False
+    history = state["_decisions"].history
+    turn = next((row for row in history.turns if row.turn == event["turn"]), None)
+    if (not turn or turn.task != history.current or turn.execution != execution
+            or not turn.ready):
+        return False
+    if not any(len(delivery.receipts) == len(turn.actions) for delivery in turn.deliveries):
+        return False
+    # A filtered/empty selection could have lost access. The source graph must
+    # itself have been empty; the newer authorized view must be nonempty.
+    basis = tx.turn_basis(case_id, turn.turn) or {}
+    origin = topology_version({"case_id": case_id, "nodes": {}, "edges": {}})
+    return basis.get("case") == tx.get(case_id).revision and basis.get("topology") == origin
 
 
 def _feedback_current(event, material, tx, case_id, structure, actor, allow_text):
