@@ -1,18 +1,36 @@
-"""Provision a GNS3 project skeleton from a lab.json produced by ctbench_to_lab.py.
+"""Provision a GNS3 project from a lab JSON document.
 
 Standalone usage (no packages required):
-python provision_gns3.py --lab lab.json --dotenv .env --project my-network
+python provisson_gns3-test.py --lab lab.json --dotenv .env --project my-network
 Set GNS3_HOST, GNS3_USERNAME, GNS3_PASSWORD and optionally GNS3_PORT in
 the environment or in a UTF-8 file with one KEY=value per line.
+
+The input document has two sections::
+
+    {
+      "nodes": [{
+        "project_id": "...", "node_id": "...", "node_type": "docker",
+        "image": "ce12800:latest", "adapter_numbers": 4, "x": 0, "y": 0
+      }],
+      "links": [{
+        "link_id": "...",
+        "nodes": [{
+          "node_id": "...", "name": "...", "port_name": "eth0",
+          "adapter_number": 0, "port_number": 0
+        }]
+      }]
+    }
+
+Each node is created from its ``node_type``; ``image`` and
+``adapter_numbers`` are sent as ``properties.image`` and ``properties.adapters``. Input ``project_id``/``node_id``/``link_id`` values are
+labels only: GNS3 assigns the real IDs, which the script maps back through the
+input ``node_id`` references in links. Links are created with the explicit
+``node_id`` + ``adapter_number`` + ``port_number`` endpoints.
 
 This is a write-path provisioning tool, kept separate from the read-only
 ``anthill.gns3`` diagnosis adapter. It only creates a brand-new project and
 never touches existing projects. Default mode is a dry run; pass ``--apply``
-to send POST/PUT requests. Nodes stay stopped by design (the skeleton uses
-built-in placeholders only: Linux hosts use the built-in VPCS template and
-network devices use the built-in Ethernet switch template with original
-interface names mapped onto switch ports, so real images can be attached
-later).
+to send POST/PUT requests. Nodes stay stopped by design.
 """
 
 from __future__ import annotations
@@ -20,22 +38,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
-
-_PORT_SUFFIX = re.compile(r"\([^)]*\)\s*$")
-_PORT_ALIASES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"^hundredgig(?:abit)?e(?:thernet)?|^hge(?=\d)"), "hge"),
-    (re.compile(r"^gigabitethernet|^ge(?=\d)|^gi(?=\d)"), "ge"),
-    (re.compile(r"^ethernet|^eth(?=\d)"), "eth"),
-    (re.compile(r"^eth-?trunk|^port-?channel|^po(?=\d)"), "po"),
-)
-HOST_PLACEHOLDER = "VPCS"
-NETWORK_PLACEHOLDER = "Ethernet switch"
 
 
 def load_dotenv(path: Path) -> dict[str, str | None]:
@@ -58,15 +65,6 @@ def load_dotenv(path: Path) -> dict[str, str | None]:
     else:
         values = dict(dotenv_values(path, encoding="utf-8-sig"))
     return {**values, **os.environ}
-
-
-def canon_port(port: str) -> str:
-    value = _PORT_SUFFIX.sub("", port.strip()).lower().replace(" ", "")
-    for pattern, replacement in _PORT_ALIASES:
-        match = pattern.match(value)
-        if match:
-            return replacement + value[match.end():]
-    return value
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -159,28 +157,87 @@ def build_provision_client(config: dict[str, str | None]) -> Gns3ProvisionClient
     )
 
 
-def _placeholder(node: dict[str, Any]) -> str:
-    return HOST_PLACEHOLDER if node.get("kind") == "host" else NETWORK_PLACEHOLDER
+def _require_int(value: Any, field: str) -> int:
+    if type(value) is not int:
+        raise ValueError(f"{field} must be an integer.")
+    return value
 
 
-def _positions(nodes: list[dict[str, Any]]) -> dict[str, tuple[int, int]]:
-    ordered = sorted(nodes, key=lambda item: str(item["name"]))
-    columns = 4 if len(ordered) > 6 else 3
-    return {
-        str(node["name"]): (40 + (index % columns) * 240, 40 + (index // columns) * 180)
-        for index, node in enumerate(ordered)
-    }
+def _normalize_nodes(lab: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_nodes = lab.get("nodes") or []
+    if not isinstance(raw_nodes, list) or not raw_nodes:
+        raise ValueError("lab.json has no nodes.")
+    nodes: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(raw_nodes):
+        if not isinstance(raw, dict):
+            raise ValueError("lab.json nodes must be JSON objects.")
+        node_id = raw.get("node_id")
+        if not isinstance(node_id, str) or not node_id:
+            raise ValueError(f"node[{index}] is missing node_id.")
+        if node_id in seen:
+            raise ValueError(f"duplicate node_id {node_id!r}.")
+        seen.add(node_id)
+        node_type = raw.get("node_type")
+        if not isinstance(node_type, str) or not node_type:
+            raise ValueError(f"node {node_id!r} is missing node_type.")
+        name = raw.get("name") or node_id
+        if not isinstance(name, str):
+            raise ValueError(f"node {node_id!r} has an invalid name.")
+        image = raw.get("image")
+        if image is not None and (not isinstance(image, str) or not image):
+            raise ValueError(f"node {node_id!r} has an invalid image.")
+        adapters = raw.get("adapter_numbers")
+        if adapters is not None and (type(adapters) is not int or adapters < 1):
+            raise ValueError(f"node {node_id!r} adapter_numbers must be a positive integer.")
+        x = raw.get("x", 40 + (index % 3) * 240)
+        y = raw.get("y", 40 + (index // 3) * 180)
+        nodes.append({
+            "node_id": node_id,
+            "name": name,
+            "node_type": node_type,
+            "image": image,
+            "adapter_numbers": adapters,
+            "x": _require_int(x, f"node {node_id!r} x"),
+            "y": _require_int(y, f"node {node_id!r} y"),
+        })
+    return nodes
 
 
-def _used_ports(lab: dict[str, Any]) -> dict[str, list[str]]:
-    used: dict[str, list[str]] = {}
-    for link in lab["links"]:
-        for side in ("a", "b"):
-            endpoint = link[side]
-            ports = used.setdefault(endpoint["device"], [])
-            if endpoint["port"] not in ports:
-                ports.append(endpoint["port"])
-    return used
+def _normalize_links(lab: dict[str, Any], node_ids: set[str]) -> list[dict[str, Any]]:
+    raw_links = lab.get("links") or []
+    if not isinstance(raw_links, list):
+        raise ValueError("lab.json links must be a JSON array.")
+    links: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_links):
+        if not isinstance(raw, dict):
+            raise ValueError("lab.json links must be JSON objects.")
+        link_id = raw.get("link_id") or f"link-{index}"
+        if not isinstance(link_id, str):
+            raise ValueError(f"link[{index}] has an invalid link_id.")
+        raw_endpoints = raw.get("nodes") or []
+        if not isinstance(raw_endpoints, list) or len(raw_endpoints) < 2:
+            raise ValueError(f"link {link_id!r} must have at least two endpoints.")
+        endpoints: list[dict[str, Any]] = []
+        for endpoint in raw_endpoints:
+            if not isinstance(endpoint, dict):
+                raise ValueError(f"link {link_id!r} endpoints must be JSON objects.")
+            node_id = endpoint.get("node_id")
+            if node_id not in node_ids:
+                raise ValueError(f"link {link_id!r} references unknown node_id {node_id!r}.")
+            endpoints.append({
+                "node_id": node_id,
+                "name": str(endpoint.get("name") or node_id),
+                "port_name": endpoint.get("port_name"),
+                "adapter_number": _require_int(
+                    endpoint.get("adapter_number"), f"link {link_id!r} adapter_number",
+                ),
+                "port_number": _require_int(
+                    endpoint.get("port_number"), f"link {link_id!r} port_number",
+                ),
+            })
+        links.append({"link_id": link_id, "nodes": endpoints})
+    return links
 
 
 def check_project_name(client: Gns3ProvisionClient, project: str) -> list[str]:
@@ -196,140 +253,94 @@ def check_project_name(client: Gns3ProvisionClient, project: str) -> list[str]:
 
 
 def build_plan(lab: dict[str, Any], project: str) -> dict[str, Any]:
-    nodes = lab.get("nodes") or []
-    links = lab.get("links") or []
-    if not nodes:
-        raise ValueError("lab.json has no nodes.")
-    positions = _positions(nodes)
+    nodes = _normalize_nodes(lab)
+    links = _normalize_links(lab, {node["node_id"] for node in nodes})
     return {
         "project": project,
         "mode": "dry-run",
         "nodes": [
             {
+                "node_id": node["node_id"],
                 "name": node["name"],
-                "platform": node.get("platform"),
-                "kind": node.get("kind"),
-                "placeholder_template": _placeholder(node),
-                "position": {"x": positions[node["name"]][0], "y": positions[node["name"]][1]},
+                "node_type": node["node_type"],
+                "image": node["image"],
+                "adapter_numbers": node["adapter_numbers"],
+                "position": {"x": node["x"], "y": node["y"]},
             }
-            for node in sorted(nodes, key=lambda item: str(item["name"]))
+            for node in nodes
         ],
         "links": [
             {
-                "a": f"{link['a']['device']}:{link['a']['port']}",
-                "b": f"{link['b']['device']}:{link['b']['port']}",
-                "evidence": link.get("evidence", []),
+                "link_id": link["link_id"],
+                "nodes": [
+                    {
+                        "node_id": endpoint["node_id"],
+                        "name": endpoint["name"],
+                        "port_name": endpoint["port_name"],
+                        "adapter_number": endpoint["adapter_number"],
+                        "port_number": endpoint["port_number"],
+                    }
+                    for endpoint in link["nodes"]
+                ],
             }
             for link in links
         ],
-        "used_ports": {dev: ports for dev, ports in sorted(_used_ports(lab).items())},
     }
-
-
-def _resolve_endpoint(
-    node: dict[str, Any], port: str, used_index: int | None = None,
-) -> tuple[int, int]:
-    ports = node.get("ports") or []
-    lookup: dict[str, tuple[int, int]] = {}
-    for entry in ports:
-        if not isinstance(entry, dict):
-            continue
-        name = entry.get("name")
-        adapter = entry.get("adapter_number")
-        number = entry.get("port_number")
-        if isinstance(name, str) and type(adapter) is int and type(number) is int:
-            lookup.setdefault(canon_port(name), (adapter, number))
-    key = canon_port(port)
-    if key in lookup:
-        return lookup[key]
-    if node.get("node_type") == "vpcs" and ports:
-        entry = ports[0]
-        return int(entry.get("adapter_number", 0)), int(entry.get("port_number", 0))
-    if used_index is not None and 0 <= used_index < len(ports):
-        entry = ports[used_index]
-        return int(entry.get("adapter_number", 0)), int(entry.get("port_number", 0))
-    raise ValueError(f"No GNS3 port for {node.get('name')} {port!r}")
 
 
 def create_project(
     client: Gns3ProvisionClient, project: str, lab: dict[str, Any],
 ) -> dict[str, Any]:
-    """Create a fixed project with placeholder nodes and links; return its node records."""
+    """Create a project with the lab's nodes and links; return the created records."""
     check_project_name(client, project)
-    nodes = lab.get("nodes") or []
-    if not nodes:
-        raise ValueError("lab.json has no nodes.")
-    positions = _positions(nodes)
-    used = _used_ports(lab)
+    nodes = _normalize_nodes(lab)
+    links = _normalize_links(lab, {node["node_id"] for node in nodes})
     created = client.write("POST", "/v3/projects", {"name": project})
     project_id = created.get("project_id") if isinstance(created, dict) else None
     if not isinstance(project_id, str) or not project_id:
         raise ValueError("GNS3 did not return a project_id.")
 
     created_nodes: dict[str, dict[str, Any]] = {}
-    warnings: list[str] = []
-    for node_info in sorted(nodes, key=lambda item: str(item["name"])):
-        name = str(node_info["name"])
-        is_host = _placeholder(node_info) == HOST_PLACEHOLDER
-        x, y = positions[name]
+    for node_info in nodes:
+        name = node_info["name"]
+        properties: dict[str, Any] = {}
+        if node_info["image"] is not None:
+            properties["image"] = node_info["image"]
+        if node_info["adapter_numbers"] is not None:
+            properties["adapters"] = node_info["adapter_numbers"]
         body: dict[str, Any] = {
             "compute_id": "local",
             "name": name,
-            "node_type": "vpcs" if is_host else "ethernet_switch",
-            "x": x,
-            "y": y,
+            "node_type": node_info["node_type"],
+            "x": node_info["x"],
+            "y": node_info["y"],
         }
-        if not is_host:
-            ordered_ports = used.get(name, [])
-            if ordered_ports:
-                body["properties"] = {
-                    "ports_mapping": [
-                        {"name": port, "port_number": index, "type": "access", "vlan": 1}
-                        for index, port in enumerate(ordered_ports)
-                    ],
-                }
+        if properties:
+            body["properties"] = properties
         node = client.write("POST", f"/v3/projects/{project_id}/nodes", body)
         if not isinstance(node, dict) or not isinstance(node.get("node_id"), str):
-            raise ValueError(f"GNS3 did not return a node for {name}.")
-        if node.get("name") != name:
-            node = client.write(
-                "PUT", f"/v3/projects/{project_id}/nodes/{node['node_id']}", {"name": name},
-            )
-        if not node.get("ports"):
-            node = client.get(f"/v3/projects/{project_id}/nodes/{node['node_id']}")
-        created_nodes[name] = node
-        if not is_host and used.get(name):
-            actual = {canon_port(str(p.get("name", ""))) for p in node.get("ports") or []
-                      if isinstance(p, dict)}
-            requested = {canon_port(port) for port in used[name]}
-            if not requested <= actual:
-                warnings.append(
-                    f"{name}: some interface names not mapped by GNS3 switch placeholder"
-                )
+            raise ValueError(f"GNS3 did not return a node for {name!r}.")
+        created_nodes[node_info["node_id"]] = node
 
-    created_links = 0
-    for link in lab.get("links") or []:
+    created_links: dict[str, Any] = {}
+    for link in links:
         endpoint_refs = []
-        for side in ("a", "b"):
-            endpoint = link[side]
-            name = endpoint["device"]
-            node = created_nodes[name]
-            used_index = used.get(name, []).index(endpoint["port"])
-            adapter, number = _resolve_endpoint(node, endpoint["port"], used_index)
+        for endpoint in link["nodes"]:
+            node = created_nodes[endpoint["node_id"]]
             endpoint_refs.append({
                 "node_id": node["node_id"],
-                "adapter_number": adapter,
-                "port_number": number,
+                "adapter_number": endpoint["adapter_number"],
+                "port_number": endpoint["port_number"],
             })
-        client.write("POST", f"/v3/projects/{project_id}/links", {"nodes": endpoint_refs})
-        created_links += 1
+        payload = client.write("POST", f"/v3/projects/{project_id}/links", {"nodes": endpoint_refs})
+        created_links[link["link_id"]] = payload
 
     return {
         "project": project,
         "project_id": project_id,
         "nodes": created_nodes,
-        "created_links": created_links,
-        "warnings": warnings,
+        "links": created_links,
+        "created_links": len(created_links),
     }
 
 
@@ -362,7 +373,6 @@ def apply_lab(args: argparse.Namespace, lab: dict[str, Any]) -> int:
             str(item.get("name")) for item in final_nodes or []
             if isinstance(item, dict) and item.get("status") == "started"
         ),
-        "warnings": created["warnings"],
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
