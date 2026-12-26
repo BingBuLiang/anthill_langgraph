@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from hashlib import sha256
 from typing import TYPE_CHECKING
 
 from anthill.contracts.errors import ContractViolation
@@ -33,28 +32,6 @@ class RawOutputWindow:
         return self.data.decode("utf-8", errors="replace")
 
 
-def line_bounds(raw: RawOutputRef, data: bytes, start_line: int, end_line: int) -> tuple[int, int]:
-    """Resolve a 1-based inclusive LF line range from authenticated archive bytes."""
-    if (
-        len(data) != raw.captured_bytes
-        or sha256(data).hexdigest() != raw.digest
-        or type(start_line) is not int or type(end_line) is not int
-        or start_line < 1 or end_line < start_line
-    ):
-        raise ContractViolation("EVIDENCE_ARCHIVE_INTEGRITY")
-    total = data.count(b"\n") + int(bool(data) and not data.endswith(b"\n"))
-    if total != raw.total_lines or end_line > total:
-        raise ContractViolation("EVIDENCE_ARCHIVE_INTEGRITY")
-    start = 0
-    for _ in range(start_line - 1):
-        start = data.index(b"\n", start) + 1
-    end = start
-    for _ in range(end_line - start_line + 1):
-        newline = data.find(b"\n", end)
-        end = len(data) if newline < 0 else newline + 1
-    return start, end
-
-
 def capture_for(source: ObservationRecord, span: EvidenceSpan):
     raw = next((r for r in source.outputs if r.stream == span.stream), None)
     if (
@@ -68,42 +45,20 @@ def capture_for(source: ObservationRecord, span: EvidenceSpan):
     return raw
 
 
-def span_bytes(archive, raw, span, *, read_capture=None):
-    """Slice a capture obtained by an authorized, budgeted reader."""
-    if raw.stream != span.stream or span.end_line > raw.total_lines:
-        raise ContractViolation("EVIDENCE_ARCHIVE_INTEGRITY")
-    if read_capture is None:
-        raise ContractViolation("EVIDENCE_BUDGETED_READ_REQUIRED")
-    data = read_capture(raw.digest, raw.captured_bytes)
-    start, end = line_bounds(raw, data, span.start_line, span.end_line)
-    return data[start:end]
-
-
-def verify_slice(
-    source: ObservationRecord, raw: RawOutputRef, span: EvidenceSpan, data: bytes,
-    *, capture: bytes | None = None,
-) -> None:
-    """Verify a slice against its authenticated complete capture, never by shape alone."""
-    if capture is None or capture_for(source, span) != raw:
-        raise ContractViolation("EVIDENCE_ARCHIVE_INTEGRITY")
-    start, end = line_bounds(raw, capture, span.start_line, span.end_line)
-    if capture[start:end] != data:
-        raise ContractViolation("EVIDENCE_ARCHIVE_INTEGRITY")
-
-
 def substantive_text(text: str) -> bool:
     return any(not char.isspace() and char not in '[]{},:"' for char in text)
 
 
-def window_ref(oid, start, end):
+def window_ref(oid, start, end, stream="stdout"):
     """Private read receipt identity. Never a citation or a pool entry."""
-    return f"window:{oid}:{start}:{end}"
+    suffix = "" if stream == "stdout" else f":{stream}"
+    return f"window:{oid}{suffix}:{start}:{end}"
 
 
-def stdout_source(tx, case_id, ref):
+def span_source(tx, case_id, ref):
     """Resolve a case-local span and its original observation before access checks."""
     span = tx.span(case_id, ref)
-    if not span or span.stream != "stdout" or span.span_id != ref:
+    if not span or span.span_id != ref:
         raise ContractViolation("EVIDENCE_SPAN_INVALID")
     source = tx.observation(case_id, span.observation_id)
     if source is None or source.case_id != case_id or source.observation_id != span.observation_id:
@@ -111,15 +66,18 @@ def stdout_source(tx, case_id, ref):
     return source, span
 
 
-def verify_source(tx, case_id, source, span, *, verify_archive, read_capture):
-    """Check capture coordinates and bytes only after Host authorization."""
-    raw = capture_for(source, span)
-    if verify_archive:
-        if read_capture is None:
-            raise ContractViolation("EVIDENCE_BUDGETED_READ_REQUIRED")
-        capture = read_capture(raw.digest, raw.captured_bytes)
-        start, end = line_bounds(raw, capture, span.start_line, span.end_line)
-        verify_slice(source, raw, span, capture[start:end], capture=capture)
+def matches_binding(case_id, ref, binding, observation, span):
+    """Compare a frozen Result audit binding with its immutable Case sources."""
+    if (span is None or span.span_id != ref or span != binding.span
+            or observation is None or observation.case_id != case_id
+            or observation.command != binding.operation
+            or observation.collected_at != binding.observed_at):
+        return False
+    try:
+        capture_for(observation, span)
+    except ContractViolation:
+        return False
+    return True
 
 
 def observation_citation(tx, case_id, observation, delivered, resolve):

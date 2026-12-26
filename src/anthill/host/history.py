@@ -1,7 +1,6 @@
 """Per-instance interaction facts backed by the existing turn, event and message journal."""
 
 import logging
-from hashlib import sha256
 from json import loads
 from typing import NamedTuple
 
@@ -134,19 +133,6 @@ def _confirmed_material(tx, case_id, actor, projection, materials):
     return covered_spans(tx, case_id, parts, materials)
 
 
-def evidence_capture(tx, case_id, pin):
-    """Resolve authorized evidence against a budgeted, authenticated capture."""
-    # Local import avoids the sources/host.history dependency cycle.
-    from anthill.evidence.anchors import capture_for, line_bounds
-    from anthill.evidence.sources import _read_capture, evidence_source
-
-    observation, span = evidence_source(tx, case_id, pin)
-    raw = capture_for(observation, span)
-    data = _read_capture(tx, case_id, raw)
-    start, end = line_bounds(raw, data, span.start_line, span.end_line)
-    return observation, span, raw, start, end, data[start:end]
-
-
 def raw_spans(tx, case_id, candidates, materials, *, expected=None):
     # A range may be represented by several non-overlapping, verified wire slices.
     parts, windows = {}, {}
@@ -162,15 +148,14 @@ def raw_spans(tx, case_id, candidates, materials, *, expected=None):
         key = oid, result.get("stream", "stdout")
         if pin.startswith("window:"):
             start, end = result["start_byte"], result["end_byte"]
-            if pin != window_ref(oid, start, end):
+            if pin != window_ref(oid, start, end, key[1]):
                 continue
             windows[pin] = key, start, end
         else:
             span = tx.span(case_id, pin)
             if not span or (span.observation_id, span.stream) != key:
                 continue
-            # Coordinates alone do not authenticate candidate text; covered_spans
-            # and projection validation still compare it with verified archive bytes.
+            # Projection validation independently verifies text against archive bytes.
             from anthill.evidence.sources import evidence_coordinates
 
             _, _, _, start, end = evidence_coordinates(tx, case_id, pin)
@@ -206,23 +191,24 @@ def raw_spans(tx, case_id, candidates, materials, *, expected=None):
 
 def covered_spans(tx, case_id, slices, materials):
     parts, windows = slices
-    def covered(key, start, end, digest=None):
-        actual = sha256()
-        for a, b, data in sorted(parts.get(key, ())):
+    def covered(key, start, end):
+        for a, b, _ in sorted(parts.get(key, ())):
             if a > start:
                 break
             if b > start:
-                actual.update(data[start-a:min(end, b)-a])
                 start = min(end, b)
             if start == end:
-                return digest is None or actual.hexdigest() == digest
+                return True
         return False
 
     spans = {pin for pin, args in windows.items() if covered(*args)}
     for pin in materials:
         if pin.startswith("E") and tx.span(case_id, pin):
-            _, span, _, start, end, data = evidence_capture(tx, case_id, pin)
-            if covered((span.observation_id, span.stream), start, end, sha256(data).hexdigest()):
+            from anthill.evidence.sources import evidence_coordinates
+
+            _, span, _, start, end = evidence_coordinates(tx, case_id, pin)
+            # validate_candidate independently authenticates every submitted slice.
+            if covered((span.observation_id, span.stream), start, end):
                 spans.add(pin)
     return sorted(spans)
 
@@ -314,7 +300,8 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
         origins = [entry for entry in context["projection"].get("source_revision", {}).get("origins", ())
                    if entry[2] in raw]
         transition = None
-        windows = {tuple(o) for o in origins if o[2].startswith("window:")}
+        windows = {tuple(o) for o in origins
+                   if o[2].startswith("window:") and ":stderr:" not in o[2]}
         if windows:
             for _, receipt in tx.actor_events(case_id, actor, kinds=("material_delivered",)):
                 windows.difference_update(map(tuple, receipt.get("origins", ())))
@@ -358,10 +345,9 @@ def source_revision(tx, case_id):
 
 def delivery_receipt(tx, case_id: str, actor: str, pin: str) -> str | None:
     """The first confirmed raw delivery is stable for all subsequent uses by this actor."""
-    return next((
-        row["turn"] for _, row in tx.actor_events(case_id, actor)
-        if row["kind"] == "material_delivered" and pin in row.get("raw_spans", ())
-    ), None)
+    from anthill.host.grounding import content_receipt
+
+    return content_receipt(tx, case_id, actor)(pin)
 
 
 def delivered_requests(tx, case_id, actor):

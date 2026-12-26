@@ -2,6 +2,7 @@
 
 from functools import cache, lru_cache
 from hashlib import sha256
+from itertools import pairwise
 from uuid import uuid4
 
 from anthill.host.budget import BudgetResource, reserve_tool
@@ -9,36 +10,59 @@ from anthill.host.budget import BudgetResource, reserve_tool
 from anthill.case.result import SourceBinding
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.evidence.anchors import (
-    capture_for, line_bounds, stdout_source, window_ref,
+    capture_for, span_source, window_ref,
 )
 from anthill.evidence.coverage import range_gaps
-from anthill.evidence.raw_outputs import RawOutputError
 from anthill.host.exceptions import BudgetExceeded
-from anthill.host.history import delivery_receipt, material_delivered, raw_span_visible
-from anthill.host.policy import ReadPermissionPolicy
-from anthill.network.reads import ReadRequest
+from anthill.host.policy import authorize_observation, authorized_stdout
 
 
-def _authorized_stdout(case, source):
-    """Authorize the recorded device and command against the current task."""
-    if (source is None or source.case_id != case.case_id
-            or source.status != "SUCCEEDED"
-            or not any(raw.stream == "stdout" for raw in source.outputs)):
-        return False
-    try:
-        request = ReadRequest(request_id=source.observation_id, case_id=source.case_id,
-                              device=source.device, command=source.command)
-        ReadPermissionPolicy.for_task(case.task).check(case.task, request)
-    except DomainError:
-        return False
-    return True
+def evidence_metadata(observation, span):
+    """Public locator derived from an authorized source, without archive I/O."""
+    return {
+        "evidence_id": span.span_id, "observation_id": span.observation_id,
+        "device": observation.device, "command": observation.command,
+        "stream": span.stream, "line_range": [span.start_line, span.end_line],
+    }
 
 
-def _read_capture(tx, case_id, raw):
-    """Charge a full verified archive scan before reading its contents."""
-    reserve_tool(tx, case_id, {BudgetResource.ARCHIVE_SCAN_BYTES: raw.captured_bytes},
-                 uuid4().hex, settle=True)
-    return tx.raw_outputs(case_id).read_capture(raw.digest, raw.captured_bytes, account=lambda _: None)
+def public_window(body, index):
+    """Label shared lines without expanding overlapping excerpts more than once."""
+    first, last = body["line_range"]
+    matches = [item for item in index
+               if item["observation_id"] == body["observation_id"]
+               and item["stream"] == body["stream"]
+               and item["line_range"][0] <= last and first <= item["line_range"][1]]
+    if not matches:
+        yield body
+        return
+    edges = {first, last + 1}
+    for item in matches:
+        a, b = item["line_range"]
+        edges.update((max(a, first), min(b, last) + 1))
+    lines = body["text"].split("\n")
+    for left, right in pairwise(sorted(edges)):
+        text = "\n".join(lines[left-first:right-first])
+        if right <= last or body["text"].endswith("\n"):
+            text += "\n"
+        part = dict(body, line_range=[left, right - 1], text=text)
+        covering = [item for item in matches
+                    if item["line_range"][0] <= left <= item["line_range"][1]]
+        if covering:
+            covering.sort(key=lambda item: item["line_range"] != part["line_range"])
+            part["evidence_id"] = covering[0]["evidence_id"]
+            if covering[0]["line_range"] != part["line_range"]:
+                part["partial"] = True
+            if len(covering) > 1:
+                part["also_in"] = [item["evidence_id"] for item in covering[1:]]
+        yield part
+
+
+def authorized_source(case, observation, stream):
+    return (observation is not None and observation.case_id == case.case_id
+            and observation.status == "SUCCEEDED"
+            and any(raw.stream == stream for raw in observation.outputs)
+            and authorize_observation(case.task, observation))
 
 
 def verified_restore(tx, case_id, result, material):
@@ -47,7 +71,7 @@ def verified_restore(tx, case_id, result, material):
     if pin and pin.startswith("window:"):
         oid = result["observation_id"]
         source = tx.observation(case_id, oid)
-        if (not _authorized_stdout(tx.get(case_id), source)
+        if (not authorized_stdout(tx.get(case_id), source)
                 or result.get("_source_digest") != sha256(source.model_dump_json().encode()).hexdigest()):
             return None
         raw = next((r for r in source.outputs if r.stream == "stdout"), None)
@@ -66,28 +90,13 @@ def verified_restore(tx, case_id, result, material):
         if data != result["text"].encode():
             raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
         return raw
-    if not pin or material(tx, case_id, pin) != pin:
-        return None
-    span = tx.span(case_id, pin)
-    if not span or not isinstance(result.get("text"), str):
-        raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
-    source, span = evidence_source(tx, case_id, pin)
-    raw = capture_for(source, span)
-    data = _read_capture(tx, case_id, raw)
-    start, end = line_bounds(raw, data, span.start_line, span.end_line)
-    if (span.observation_id != result.get("observation_id")
-            or span.stream != result.get("stream")
-            or (start, end) != (result.get("start_byte"), result.get("end_byte"))
-            or raw.digest != result.get("_archive_digest")
-            or data[start:end] != result["text"].encode()):
-        raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
-    return span
+    return None
 
 
-def evidence_source(tx, case_id, ref, *, verify_archive=True, read_capture=None):
-    """Resolve authorized historical metadata; currentness requires an attested version."""
-    source, span = stdout_source(tx, case_id, ref)
-    if not _authorized_stdout(tx.get(case_id), source):
+def evidence_source(tx, case_id, ref):
+    """Resolve the case-local immutable locator under current task authority."""
+    source, span = span_source(tx, case_id, ref)
+    if not authorized_source(tx.get(case_id), source, span.stream):
         raise ContractViolation("EVIDENCE_SOURCE_UNAVAILABLE")
     capture_for(source, span)
     return source, span
@@ -105,19 +114,12 @@ def evidence_coordinates(tx, case_id, ref):
 
 
 def validation_sources(tx, case_id):
-    """Reuse verified bytes within a Result check, never across transactions."""
-
-    @lru_cache(maxsize=8)
-    def read_capture(digest, size):
-        reserve_tool(tx, case_id, {BudgetResource.ARCHIVE_SCAN_BYTES: size},
-                     uuid4().hex, settle=True)
-        return tx.raw_outputs(case_id).read_capture(digest, size, account=lambda _: None)
-
+    """Cache authorized source resolution only for the current transaction."""
     @lru_cache(maxsize=128)
     def lookup(pin):
-        return evidence_source(tx, case_id, pin, read_capture=read_capture)
+        return evidence_source(tx, case_id, pin)
 
-    return lookup, read_capture
+    return lookup
 
 
 def outstanding_ranges(tx, case_id, actor, span, visible):
@@ -131,74 +133,18 @@ def outstanding_ranges(tx, case_id, actor, span, visible):
 
 def delivered_archive_ranges(tx, case_id, actor, observation_id, stream, blob_digest, *,
                              visible_only=False):
-    shown = material_delivered(tx, case_id, actor)
-    # A bounded wire may have delivered just a prefix of a larger tool result.
-    # Bind the receipt to the original stream and digest, never the unsent tail.
-    captures = {}
-    source = tx.observation(case_id, observation_id)
-    raw = next((r for r in source.outputs if r.stream == stream and r.digest == blob_digest), None) if source else None
-    def bounds(span):
-        if not raw or not _authorized_stdout(tx.get(case_id), source):
-            return None
-        if span.observation_id != observation_id or span.stream != stream:
-            return None
-        _, bound, selected, start, end = evidence_coordinates(tx, case_id, span.span_id)
-        if bound != span or selected.digest != blob_digest:
-            return None
-        return start, end
+    """Use only complete, confirmed model attempts, including pre-registration reads."""
+    from anthill.context.working_set_facts import Indeterminate, read_attempts
 
-    for _, event in tx.actor_events(case_id, actor, kinds=("action", "material_delivered")):
-        for pin, ref in event.get("evidence_prefixes", {}).items():
-            span = tx.span(case_id, ref)
-            if pin in shown and span and (interval := bounds(span)):
-                start, end = interval
-                captures[start] = max(captures.get(start, 0), end)
-        result = event.get("result")
-        if not isinstance(result, dict):
-            continue
-        for window in result.get("_search_windows", (result,)):
-            if (window.get("observation_id") == observation_id and window.get("stream") == stream
-                    and window.get("_archive_digest") == blob_digest
-                    and window.get("material_ref") and "text" in window):
-                start = window["start_byte"]
-                captures[start] = max(captures.get(start, 0), window["end_byte"])
-    windows = []
-    for pin in shown:
-        if not pin.startswith(f"window:{observation_id}:"):
-            continue
-        if visible_only and not raw_span_visible(tx, case_id, actor, pin):
-            continue
-        start, end = map(int, pin.split(":")[2:])
-        if 0 <= start < end <= captures.get(start, 0):
-            windows.append((start, end, ""))
-    return windows + [
-        (interval[0], interval[1], "")
-        for pin in shown
-        if pin.startswith("E")
-        for span in (tx.span(case_id, pin),)
-        if span and (interval := bounds(span))
-        and (not visible_only or raw_span_visible(tx, case_id, actor, pin))
-    ]
-
-
-def inspection_visible(tx, case_id, actor, result, allow_text):
-    """Verify the exact historical range again before wire dispatch, without a new grant."""
-    if not allow_text:
-        return False
-    pin = result.get("evidence_id")
-    span = tx.span(case_id, pin)
-    if not span or not delivery_receipt(tx, case_id, actor, pin):
-        return False
-    row = tx.observation(case_id, span.observation_id)
-    if not _authorized_stdout(tx.get(case_id), row) or result.get("observation_id") != span.observation_id:
-        return False
     try:
-        raw = capture_for(row, span)
-        capture = _read_capture(tx, case_id, raw)
-        start, end = line_bounds(raw, capture, span.start_line, span.end_line)
-        return result.get("byte_range") == [start, end] and capture[start:end] == result["text"].encode()
-    except (DomainError, RawOutputError):
-        return False
+        attempts = read_attempts(tx, case_id, actor)
+    except Indeterminate:
+        return []
+    return [(part.start, part.end, "")
+            for attempt in (attempts[-1:] if visible_only else attempts) if attempt.completed
+            for part in attempt.actual.spans
+            if (part.source.observation_id, part.source.stream, part.source.blob_digest)
+            == (observation_id, stream, blob_digest)]
 
 
 def bounded_lookup(tx, case, allow_text, reserve=None):
@@ -209,22 +155,21 @@ def bounded_lookup(tx, case, allow_text, reserve=None):
         if not ref.startswith("E") or not allow_text:
             return None
         try:
-            evidence_source(tx, case_id, ref, verify_archive=False)
+            evidence_source(tx, case_id, ref)
             return ref
         except BudgetExceeded:
             raise
         except (DomainError, KeyError):
             return None
-        return None
 
     return lookup
 
 
-def material(tx, case_id, ref, *, allow_model_raw_output, read_capture=None):
+def material(tx, case_id, ref, *, allow_model_raw_output):
     if ref.startswith("E") and not allow_model_raw_output:
         return None
     try:
-        _, span = evidence_source(tx, case_id, ref, read_capture=read_capture)
+        _, span = evidence_source(tx, case_id, ref)
     except (DomainError, KeyError):
         return None
     return span.span_id

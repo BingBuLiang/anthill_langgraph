@@ -1,19 +1,28 @@
-"""Observation tools over authorized, immutable captures."""
+"""Observation and Evidence tools over authorized, immutable captures."""
 
+from hashlib import sha256
 from typing import Annotated
 from uuid import uuid4
 
-from pydantic import Field, StringConstraints, ValidationError, field_validator
+from pydantic import Field, StrictInt, StringConstraints, ValidationError, field_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import ProposalText, StrictModel
-from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.evidence.anchors import capture_for, line_bounds, window_ref
+from anthill.contracts.errors import ContractViolation
+from anthill.evidence.anchors import capture_for, window_ref
 from anthill.evidence.coverage import range_gaps
+from anthill.evidence.observations import OutputStream
 from anthill.evidence.pool import register_span
+from anthill.evidence.raw_outputs import RawOutputError
+from anthill.evidence.sources import (
+    authorized_source,
+    evidence_coordinates,
+    evidence_metadata,
+    evidence_source,
+)
 from anthill.evidence.windows import metered_ranges, new_bytes
 from anthill.host.budget import BudgetResource, charge, reserve_tool, settle_tool
-from anthill.host.policy import authorize_observation, authorized_stdout
+from anthill.host.policy import authorize_observation
 from anthill.tools import FeedbackError, ToolContext, ToolFeedback, ToolInput
 
 ObservationId = Annotated[str, StringConstraints(pattern=r"^O[1-9][0-9]*$")]
@@ -64,15 +73,16 @@ class SearchObservations(StrictModel):
 Line = Annotated[int, Field(strict=True, ge=1)]
 
 
-class RecordEvidence(StrictModel):
+class RecordEvidence(ToolInput):
     """Record minimal sufficient excerpts from an authorized observation in the shared
     Evidence Pool. Use separate ranges for disjoint excerpts. Invalid ranges reject
     the whole batch. You can share valid Evidence IDs without reading the text.
     An empty selection records no evidence and does not establish absence.
-    Recording evidence never releases observation windows. Context limits still apply."""
+    Registration does not deliver text. Read the lines before citing them."""
 
     observation_id: ObservationId = Field(description="Authorized observation ID, e.g. O7.")
-    line_ranges: list[tuple[Line, Line]] = Field(
+    stream: OutputStream = "stdout"
+    line_ranges: list[tuple[StrictInt, StrictInt]] = Field(
         description=(
             "Inclusive [first, last] pairs using global line numbers starting at 1. "
             "Include relevant facts and necessary context. Use [] to select nothing."
@@ -80,15 +90,17 @@ class RecordEvidence(StrictModel):
     )
 
 
-class SearchEvidence(StrictModel):
+class SearchEvidence(ToolInput):
     """Find shared E IDs and metadata in this case using optional exact filters.
     Use next_after as after with identical filters. Omit after when changing filters.
-    Use inspect_evidence for text. An empty page cannot prove absence."""
+    Optional query matches literal text within a span. Use read_evidence for text.
+    An empty page cannot prove absence."""
 
     purpose: ProposalText = Field(
         max_length=1600, description="What question should the saved evidence help answer and why?",
     )
     observation_id: ObservationId | None = Field(None, description="Exact source observation ID.")
+    query: ProposalText | None = Field(None, max_length=256)
     device: str | None = Field(None, description="Exact device name.")
     command: str | None = Field(None, description="Exact source command.")
     after: Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")] | None = Field(
@@ -96,148 +108,236 @@ class SearchEvidence(StrictModel):
     )
 
 
-def search_evidence(tx, case_id, actor, args: SearchEvidence, *, material):
-    charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
-    rows = tx.spans(case_id, limit=-1, device=args.device, command=args.command)
-    matches = []
-    for span in reversed(rows):
-        if args.after and int(span.span_id[1:]) <= int(args.after[1:]):
-            continue
-        if args.observation_id and args.observation_id != span.observation_id:
-            continue
-        if material(tx, case_id, span.span_id) != span.span_id:
-            continue
-        if len(matches) == 12:
-            return {"matches": matches, "next_after": matches[-1]["ref"]}
-        source = tx.observation(case_id, span.observation_id)
-        if source is None or not authorized_stdout(tx.get(case_id), source):
-            continue
-        matches.append({
-            "ref": span.span_id, "observation_id": span.observation_id,
-            "device": source.device, "command": source.command,
-            "stream": span.stream, "line_range": [span.start_line, span.end_line],
-        })
-    return {"matches": matches, "next_after": None}
+class ReadEvidence(ToolInput):
+    evidence_id: Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")]
 
 
-class InspectEvidenceAction(StrictModel):
-    """Restore original text for an authorized Evidence ID even if already referenceable.
-    Evidence IDs can be shared without reading their text. Inspection delivers only
-    the selected excerpt; access to the source observation does not itself establish
-    delivery or citation eligibility. An observation describes its collection time
-    and does not by itself establish the current state."""
-
-    ref: Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")] = Field(description="Evidence ID, e.g. E7.")
+class RecordError(FeedbackError):
+    line_count: int | None = None
 
 
-class EvidenceRangeError(ContractViolation):
-    def __init__(self, index, first, last, count):
-        super().__init__("EVIDENCE_LINE_RANGE_INVALID")
-        self.detail = {
-            "field_path": f"line_ranges[{index}]", "submitted": [first, last],
-            "line_count": count, "committed": False,
-            "message": f"Use global inclusive lines 1 <= first <= last <= {count}. "
-                       "Correct or remove this pair and resubmit all desired ranges.",
+class RecordFeedback(ToolFeedback):
+    errors: list[RecordError] | None = None
+    evidence_refs: list[dict] | None = None
+
+
+class ReadFeedback(ToolFeedback):
+    evidence_id: str
+    observation_id: str
+    device: str
+    command: str
+    stream: OutputStream
+    line_range: tuple[int, int]
+    text: str | None = None
+
+
+class SearchFeedback(ToolFeedback):
+    matches: list[dict]
+    next_after: str | None = None
+
+
+def _execute(model, arguments, operation):
+    try:
+        request = model.model_validate(arguments)
+    except ValidationError as error:
+        errors = []
+        for issue in error.errors(include_url=False):
+            path = "".join(f"[{part}]" if isinstance(part, int) else str(part)
+                           for part in issue["loc"])
+            errors.append(FeedbackError(path=path, message=issue["msg"]))
+        return ToolFeedback(status="FAILED", errors=errors)
+    try:
+        return operation(request)
+    except (RawOutputError, UnicodeDecodeError):
+        return ToolFeedback(status="FAILED", message="归档原文不可用，请换用其他授权观测。")
+
+
+class RecordEvidenceTool:
+    name = "record_evidence"
+    description = RecordEvidence.__doc__
+    input_model = RecordEvidence
+    foldable = True
+    resident_fields = ()
+
+    def execute(self, arguments, context: ToolContext):
+        return _execute(self.input_model, arguments, context.evidence.record)
+
+
+class ReadEvidenceTool:
+    name = "read_evidence"
+    description = "Read the exact original lines of an authorized Evidence ID into working context."
+    input_model = ReadEvidence
+    foldable = True
+    resident_fields = ("text",)
+
+    def execute(self, arguments, context: ToolContext):
+        return _execute(self.input_model, arguments, context.evidence.read)
+
+
+class SearchEvidenceTool:
+    name = "search_evidence"
+    description = SearchEvidence.__doc__
+    input_model = SearchEvidence
+    foldable = True
+    resident_fields = ()
+
+    def execute(self, arguments, context: ToolContext):
+        return _execute(self.input_model, arguments, context.evidence.search)
+
+
+class EvidenceAccess:
+    """Case-bound operations. Only a confirmed model input establishes delivery."""
+
+    def __init__(self, tx, case_id, actor, *, visible, enabled):
+        self.tx, self.case_id, self.actor = tx, case_id, actor
+        self.visible, self.enabled = visible, enabled
+
+    def record(self, request):
+        tx, case_id = self.tx, self.case_id
+        oid, stream = request.observation_id, request.stream
+        row = tx.observation(case_id, oid)
+        if (not self.enabled or not authorized_source(tx.get(case_id), row, stream)
+                or row.observation_id != oid):
+            return ToolFeedback(status="FAILED", message="请使用当前有权读取的观测和输出流。")
+        raw = next(r for r in row.outputs if r.stream == stream)
+        errors = []
+        for i, (first, last) in enumerate(request.line_ranges):
+            if not 1 <= first <= last <= raw.total_lines:
+                message = ("起始行不能大于结束行。" if first > last else
+                           f"{oid} 共 {raw.total_lines} 行，请在范围内选择从 1 开始的行号。")
+                errors.append(RecordError(path=f"line_ranges[{i}]", line_count=raw.total_lines,
+                                          message=f"[{first}, {last}] {message}"))
+        if errors:
+            return RecordFeedback(status="FAILED", errors=errors)
+        if not request.line_ranges:
+            return RecordFeedback(status="UNCHANGED", evidence_refs=[], message="未选择任何行。")
+        archive = tx.raw_outputs(case_id)
+        bounds = {
+            lines: archive.line_range(raw.digest, raw.captured_bytes, *lines,
+                                      index_digest=raw.index_digest, total_lines=raw.total_lines)
+            for lines in dict.fromkeys(request.line_ranges)
+        }
+        prior = metered_ranges(tx, case_id, self.actor, oid, raw)
+        cost, created, refs = 0, [], []
+        for (first, last), (start, end) in bounds.items():
+            span, new = register_span(tx, case_id, oid, stream, first, last)
+            locator = evidence_metadata(row, span)
+            refs.append({"line_range": locator["line_range"], "ref": span.span_id})
+            if new:
+                created.append(span.span_id)
+                cost += sum(b - a for a, b in range_gaps((start, end), prior))
+                prior.append((start, end, ""))
+        # Dispatch rolls back the complete writer savepoint on a failed reservation.
+        quotas = {BudgetResource.EVIDENCE_ACCESS: 1}
+        if cost:
+            quotas[BudgetResource.MODEL_RAW_BYTES] = cost
+        reserve_tool(tx, case_id, quotas, uuid4().hex, settle=True)
+        reused = [item["ref"] for item in refs if item["ref"] not in created]
+        note = f"已登记 {', '.join(reused)}，可复用 ID。引用前须完整阅读相应原文。" if reused else None
+        return RecordFeedback(status="RECORDED" if created else "UNCHANGED",
+                              evidence_refs=refs, message=note), {
+            "created_refs": created,
         }
 
-
-def _line_bounds(data, selections):
-    """Resolve all inclusive LF line pairs before any write. Preserve CRLF and final bytes."""
-    if not selections:
-        return []
-    starts = [0]
-    while (pos := data.find(b"\n", starts[-1])) >= 0:
-        starts.append(pos + 1)
-    if starts[-1] != len(data):
-        starts.append(len(data))
-    ranges = []
-    for index, (first, last) in enumerate(selections):
-        if not first <= last < len(starts):
-            raise EvidenceRangeError(index, first, last, len(starts) - 1)
-    for first, last in dict.fromkeys(selections):
-        start, end = starts[first - 1], starts[last]
+    def read(self, request):
+        tx, case_id, actor = self.tx, self.case_id, self.actor
+        pin = request.evidence_id
         try:
-            data[start:end].decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ContractViolation("ARCHIVE_INVALID_UTF8_RANGE") from exc
-        ranges.append((start, end))
-    return ranges
-
-
-def inspect(tx, case_id, actor, args: InspectEvidenceAction | RecordEvidence, *,
-            material, allow_text):
-    """Select or restore exact bytes. Only subsequent wire confirmation grants citation."""
-    creating = isinstance(args, RecordEvidence)
-    span = None if creating else tx.span(case_id, args.ref)
-    if not allow_text or (not creating and (not span or span.span_id != args.ref)):
-        raise PermissionDenied("EVIDENCE_UNAVAILABLE")
-    oid = args.observation_id if creating else span.observation_id
-    source = tx.observation(case_id, oid)
-    if not authorized_stdout(tx.get(case_id), source) or source.observation_id != oid:
-        raise PermissionDenied("EVIDENCE_UNAVAILABLE")
-
-    raw = next(r for r in source.outputs if r.stream == "stdout")
-    if span and capture_for(source, span) != raw:
-        raise PermissionDenied("EVIDENCE_UNAVAILABLE")
-    if creating and not args.line_ranges:
-        charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
-        return {"status": "UNCHANGED", "observation_id": oid, "evidence_refs": []}
-    reserve_tool(tx, case_id, {
-        BudgetResource.EVIDENCE_ACCESS: 1, BudgetResource.ARCHIVE_SCAN_BYTES: raw.captured_bytes,
-    }, uuid4().hex, settle=True)
-    scanned = 0
-
-    def account(count):
-        nonlocal scanned
-        scanned += count
-        if scanned > raw.captured_bytes:
-            raise PermissionDenied("ARCHIVE_SCAN_BUDGET")
-
-    data = tx.raw_outputs(case_id).read_capture(raw.digest, raw.captured_bytes, account=account)
-    if creating:
-        bounds = _line_bounds(data, args.line_ranges)
-        prior = metered_ranges(tx, case_id, actor, oid, raw)
-        cost = 0
-        for start, end in bounds:
-            cost += sum(b - a for a, b in range_gaps((start, end), prior))
-            prior.append((start, end, ""))
+            if not self.enabled:
+                raise ContractViolation("EVIDENCE_SOURCE_UNAVAILABLE")
+            row, span, raw, start, end = evidence_coordinates(tx, case_id, pin)
+        except ContractViolation:
+            return ToolFeedback(status="FAILED", message="请用 search_evidence 选择可用的证据 ID。")
+        locator = evidence_metadata(row, span)
+        oid = span.observation_id
+        archive = tx.raw_outputs(case_id)
+        stamp = archive.archive_stamp(raw.digest, raw.captured_bytes)
+        facts = {"observation_id": oid, "stream": span.stream, "_archive_digest": raw.digest,
+                 "start_byte": start, "end_byte": end}
+        if (self.visible.covers(oid, raw, [(start, end)], stamp)
+                and archive.archive_stamp(raw.digest, raw.captured_bytes) == stamp):
+            return (ReadFeedback(status="UNCHANGED", **locator, message="完整原文仍在当前上下文。"),
+                    {"reuse_ranges": [facts]})
+        cost = new_bytes(tx, case_id, actor, oid, raw, (start, end))
+        quotas = {BudgetResource.EVIDENCE_ACCESS: 1,
+                  BudgetResource.ARCHIVE_SCAN_BYTES: raw.captured_bytes}
         if cost:
-            reserve_tool(tx, case_id, {BudgetResource.MODEL_RAW_BYTES: cost}, uuid4().hex, settle=True)
-        # Host dispatch wraps the entire action and its resource changes in one savepoint.
-        before = tx.changes
-        pins = [register_span(tx, case_id, oid, raw, start, data[start:end], capture=data).span_id
-                for start, end in bounds]
-        receipt = {"status": "RECORDED", "observation_id": oid, "evidence_refs": pins,
-                   "_recorded_ranges": [list(bounds) for bounds in bounds],
-                   "_archive_digest": raw.digest}
-        if tx.changes == before:
-            receipt.update(status="UNCHANGED", message="These spans already exist. No new evidence was created.")
-        return receipt
+            quotas[BudgetResource.MODEL_RAW_BYTES] = cost
+        lease = uuid4().hex
+        reserve_tool(tx, case_id, quotas, lease)
+        actual = {BudgetResource.EVIDENCE_ACCESS: 1}
 
-    start, end = line_bounds(raw, data, span.start_line, span.end_line)
-    try:
-        text = data[start:end].decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ContractViolation("ARCHIVE_INVALID_UTF8_RANGE") from exc
-    result = {
-        "evidence_id": span.span_id, "observation_id": oid, "device": source.device,
-        "command": source.command, "stream": span.stream, "byte_range": [start, end],
-        "lines_read": [span.start_line, span.end_line],
-        "truncated": raw.truncated, "capture_complete": raw.capture_complete,
-        "collected_at": source.collected_at.isoformat(),
-        "origin": source.origin.value,
-        "text": text,
-        "material_ref": span.span_id,
-        "start_byte": start, "end_byte": end,
-        "_archive_digest": raw.digest,
-    }
-    if material(tx, case_id, span.span_id) != span.span_id:
-        raise PermissionDenied("EVIDENCE_UNAVAILABLE")
-    cost = new_bytes(tx, case_id, actor, oid, raw, (start, end))
-    if cost:
-        reserve_tool(tx, case_id, {BudgetResource.MODEL_RAW_BYTES: cost}, uuid4().hex, settle=True)
-    return {**result, "status": "OBSERVED", "current_citation": False,
-            "message": "Historical observation at collected_at; its current configuration or state is not established."}
+        def account(count):
+            actual[BudgetResource.ARCHIVE_SCAN_BYTES] = count
+
+        try:
+            data = archive.read_capture(raw.digest, raw.captured_bytes, account=account)
+            if archive.archive_stamp(raw.digest, raw.captured_bytes) != stamp:
+                raise RawOutputError("ARCHIVE_SOURCE_CHANGED")
+            text = data[start:end].decode()
+            if cost:
+                actual[BudgetResource.MODEL_RAW_BYTES] = cost
+        finally:
+            settle_tool(tx, case_id, lease, actual)
+        return ReadFeedback(status="SUCCEEDED", **locator, text=text), {
+            **facts, "_archive_stamp": list(stamp),
+            "material_ref": window_ref(oid, start, end, span.stream),
+        }
+
+    def search(self, request):
+        tx, case_id = self.tx, self.case_id
+        if not self.enabled:
+            return ToolFeedback(status="FAILED", message="当前无法访问原文。")
+        case = tx.get(case_id)
+        archive = tx.raw_outputs(case_id)
+        candidates = []
+        identity = sha256(case.task.model_dump_json().encode())
+        identity.update(request.model_dump_json(exclude={"purpose"}).encode())
+        spans = tx.spans(case_id, limit=-1, device=request.device, command=request.command)
+        for span in reversed(spans):
+            if request.after and int(span.span_id[1:]) <= int(request.after[1:]):
+                continue
+            if request.observation_id and request.observation_id != span.observation_id:
+                continue
+            try:
+                row, span = evidence_source(tx, case_id, span.span_id)
+            except ContractViolation:
+                continue
+            raw = capture_for(row, span)
+            stamp = bounds = None
+            if request.query:
+                bounds = archive.line_range(
+                    raw.digest, raw.captured_bytes, span.start_line, span.end_line,
+                    index_digest=raw.index_digest, total_lines=raw.total_lines,
+                )
+                stamp = archive.archive_stamp(raw.digest, raw.captured_bytes)
+            locator = evidence_metadata(row, span)
+            identity.update(repr((locator, raw.digest, stamp)).encode())
+            candidates.append((locator, raw, stamp, bounds))
+        key = identity.hexdigest()
+        if previous := self.visible.evidence_search(key):
+            return SearchFeedback(**{**previous, "status": "UNCHANGED"}), {"search_key": key}
+        charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
+        matches, captures = [], {}
+        for locator, raw, stamp, bounds in candidates:
+            if request.query:
+                start, end = bounds
+                if raw.digest not in captures:
+                    cost = {BudgetResource.ARCHIVE_SCAN_BYTES: raw.captured_bytes}
+                    reserve_tool(tx, case_id, cost, uuid4().hex, settle=True)
+                    captures[raw.digest] = archive.read_capture(
+                        raw.digest, raw.captured_bytes, account=lambda _: None)
+                if archive.archive_stamp(raw.digest, raw.captured_bytes) != stamp:
+                    raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
+                if request.query.encode() not in captures[raw.digest][start:end]:
+                    continue
+            matches.append(locator)
+            if len(matches) > 12:
+                break
+        after = matches[11]["evidence_id"] if len(matches) > 12 else None
+        return SearchFeedback(status="SUCCEEDED", matches=matches[:12], next_after=after), {
+            "search_key": key,
+        }
 
 
 class ReadObservationInput(ToolInput):

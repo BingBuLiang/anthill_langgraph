@@ -233,7 +233,7 @@ def _compact(record, index=()):
             if name == "search_observations" and any(search_hits(action)):
                 actions.append(action)
                 continue
-            if name in {"search_observations", "search_evidence"}:
+            if name == "search_observations":
                 # Only exact, still visible results of the same tool may be shared.
                 origin = next(
                     (
@@ -288,7 +288,6 @@ def _compact(record, index=()):
                 "handoff",
                 "inform",
                 "save_diagnosis",
-                "record_evidence",
                 "read_cli",
                 "read_observation",
             }
@@ -495,19 +494,6 @@ def present(output, units, state, *, foldable=None):
                 row["source_in"] = sources[key]
             else:
                 sources[key] = row["observation_id"]
-        versions = {}
-        for row in output.get("evidence_index", ()):
-            version = row.get("version")
-            if version is None:
-                continue
-            if row["collected_at"] == version.get("observed_at", "").replace("Z", "+00:00"):
-                row.pop("collected_at")
-            key = row["observation_id"], dumps(version, sort_keys=True)
-            if key in versions:
-                del row["version"]
-                row["version_in"] = versions[key]
-            else:
-                versions[key] = row["version_ref"]
     return output
 
 
@@ -538,19 +524,7 @@ def _protected(view):
         fixed["observation_summary"] = rows
     fixed["pins"] = [pin for pin in view["material_refs"] if not pin.startswith(("window:", "E"))]
     fixed["messages"] = [msg for msg in view["native_history"] if msg["role"] == "user"]
-    versions = {}
-    for row in view.get("evidence_index", ()):
-        version = row.get("version") or versions.get(row.get("version_in"))
-        versions[row["version_ref"]] = version
-        fixed.setdefault("evidence", []).append(
-            {
-                **{k: v for k, v in row.items() if k not in {"version_in", "collected_at"}},
-                "version": version,
-                "collected_at": row.get(
-                    "collected_at", (version or {}).get("observed_at", "").replace("Z", "+00:00")
-                ),
-            }
-        )
+    fixed["evidence"] = view.get("evidence_index", [])
     return fixed
 
 

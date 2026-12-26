@@ -8,7 +8,7 @@ from anthill.evidence.anchors import substantive_text, window_ref
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS
 from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES
-from anthill.evidence.sources import delivered_archive_ranges
+from anthill.evidence.sources import delivered_archive_ranges, evidence_coordinates
 from anthill.host.budget import BudgetResource
 from anthill.host.policy import authorize_raw_stream
 
@@ -249,8 +249,21 @@ def metered_ranges(tx, case_id, actor, observation_id, ref):
     """Account for earlier reserved bytes, including this turn. Never grant delivery."""
     prior = delivered_archive_ranges(tx, case_id, actor, observation_id, ref.stream, ref.digest)
     for _, event in tx.actor_events(case_id, actor, kinds=("action",)):
+        facts = event.get("runtime_facts") or {}
+        if event["outcome"] != "EXECUTED":
+            continue
+        for pin in facts.get("created_refs", ()):
+            span = tx.span(case_id, pin)
+            if span and span.observation_id == observation_id and span.stream == ref.stream:
+                _, _, raw, start, end = evidence_coordinates(tx, case_id, pin)
+                if raw == ref:
+                    prior.append((start, end, ""))
+        if (facts.get("observation_id") == observation_id and facts.get("material_ref")
+                and facts.get("_archive_digest") == ref.digest
+                and facts.get("stream") == ref.stream):
+            prior.append((facts["start_byte"], facts["end_byte"], ""))
         result = event.get("result")
-        if event["outcome"] != "EXECUTED" or not isinstance(result, dict):
+        if not isinstance(result, dict):
             continue
         for window in result.get("_search_windows", ()):
             if (window["observation_id"] == observation_id
@@ -258,11 +271,9 @@ def metered_ranges(tx, case_id, actor, observation_id, ref):
                 prior.append((window["start_byte"], window["end_byte"], ""))
         if result.get("observation_id") != observation_id:
             continue
-        if event["name"] == "record_evidence":
-            if result.get("_archive_digest") == ref.digest:
-                prior.extend((a, b, "") for a, b in result.get("_recorded_ranges", ()))
-        elif (event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli", "inspect_evidence"}
-              and result.get("_archive_digest") == ref.digest and result.get("stream") == ref.stream):
+        if (event["name"] in OBSERVATION_READ_ACTIONS | {"read_cli"}
+                and result.get("_archive_digest") == ref.digest
+                and result.get("stream") == ref.stream):
             prior.append((result["start_byte"], result["end_byte"], ""))
     return prior
 

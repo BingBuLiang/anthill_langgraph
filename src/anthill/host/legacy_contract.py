@@ -25,10 +25,7 @@ from anthill.contracts.references import ReferenceIssue
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES
-from anthill.evidence.tools import (
-    PERMISSION_GUIDANCE as EVIDENCE_GUIDANCE,
-    EvidenceRangeError,
-)
+from anthill.evidence.tools import PERMISSION_GUIDANCE as EVIDENCE_GUIDANCE
 from anthill.host.history import CANCEL_EVENTS, COGNITION_WRITE_TOOLS
 from anthill.host.tools import ACTIONS, tool_arguments
 from anthill.host.validation import protocol_issue, rejection_result, validation_detail
@@ -47,7 +44,6 @@ def topology_changed(event):
 # Stage at which each legacy interpretation block is deleted.
 REMOVAL_CONDITIONS = {
     "material_read_facts": "M6 (read_observation/read_cli/search_observations/recall_context)",
-    "evidence_result_fields": "M6 (record_evidence/inspect_evidence/search_evidence)",
     "communication_result_fields": "M7 (request/report/handoff/inform/cancel_request/wait)",
     "feedback_error_enrichment": "M2-M7 per migrated tool; delete with the last old tool",
 }
@@ -73,6 +69,8 @@ PUBLIC_PERMISSION_GUIDANCE = EVIDENCE_GUIDANCE | NETWORK_GUIDANCE | CONTEXT_GUID
 
 def material_action(action):
     """Legacy read that can supply new raw material to the current context."""
+    if action["outcome"] == "EXECUTED" and (action.get("runtime_facts") or {}).get("material_ref"):
+        return True
     result = action.get("result")
     if action["outcome"] != "EXECUTED" or not isinstance(result, dict):
         return False
@@ -82,7 +80,6 @@ def material_action(action):
         or name in OBSERVATION_READ_ACTIONS and result.get("status") == "OK"
         or (name == "read_cli" and result.get("status") == "SUCCEEDED"
             and not result.get("error_code"))
-        or name == "inspect_evidence" and result.get("text") is not None
     )
 
 
@@ -110,6 +107,8 @@ def recovery_progress(event):
     if event["outcome"] != "EXECUTED":
         return False
     facts = event.get("runtime_facts") or {}
+    if "search_key" in facts:
+        return False
     if event["name"] in COGNITION_WRITE_TOOLS:
         changed = facts.get("cognition_changed", False)
         assert type(changed) is bool
@@ -144,7 +143,7 @@ def material_progress(action, prior, delta):
     if action["name"] == "query_topology":
         return False
     if material_action(action):
-        if action["name"] == "read_cli" and new_observation(action["result"]):
+        if action["name"] == "read_cli" and new_observation(action_result(action)):
             return True
         return bool(delta - prior.seen)
     return recovery_progress(action)
@@ -158,7 +157,7 @@ def scoping_progress(event, *, by_id, seen, archive_intervals):
     if not isinstance(result, dict):
         return False
     name = event["name"]
-    reset = False
+    reset = bool((event.get("runtime_facts") or {}).get("created_refs"))
     new_region = None
     if name in OBSERVATION_READ_ACTIONS | {"read_cli"} and "text" in result:
         observation = by_id.get(result.get("observation_id"))
@@ -189,11 +188,7 @@ def scoping_progress(event, *, by_id, seen, archive_intervals):
             seen.add(ref)
     elif name in TOPOLOGY_WRITE_EVENTS and topology_changed(event):
         reset = True
-    elif name == "record_evidence":
-        if set(result["evidence_refs"]) - seen:
-            reset = True
-            seen.update(result["evidence_refs"])
-    elif name in OBSERVATION_READ_ACTIONS | {"inspect_evidence"}:
+    elif name in OBSERVATION_READ_ACTIONS:
         ref = result.get("material_ref")
         observation = by_id.get(result.get("observation_id"))
         if observation and observation.status != "SUCCEEDED":
@@ -302,8 +297,7 @@ def permission_rejection(name, args, error):
         }]
     elif guidance:
         feedback["guidance"] = guidance
-        field = {"inspect_evidence": "ref", "record_evidence": "observation_id",
-                 "read_observation": "observation", "list_commands": "device"}.get(name)
+        field = {"read_observation": "observation", "list_commands": "device"}.get(name)
         if field and field in args:
             feedback["detail"] = [{"field_path": field, "reference": args[field],
                                    "message": guidance}]
@@ -317,9 +311,7 @@ def contract_rejection(tx, case_id, actor, name, args, error):
         code if isinstance(code, str) and fullmatch("[A-Z][A-Z0-9_]{1,95}", code)
         else "CONTRACT_DENIED"
     )}
-    if isinstance(error, EvidenceRangeError):
-        feedback["detail"] = [error.detail]
-    elif isinstance(error, HandoffReferencesDenied):
+    if isinstance(error, HandoffReferencesDenied):
         feedback["detail"] = error.detail
     elif isinstance(error, ReferenceIssue):
         detail = {"stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],

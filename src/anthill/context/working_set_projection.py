@@ -123,7 +123,7 @@ def checked_omissions(choice, access, reductions):
 def evidence_locator(tx, case, pin):
     """For authorized metadata only. Actual text must independently pass archive checks."""
     try:
-        _, span = evidence_source(tx, case, pin, verify_archive=False)
+        _, span = evidence_source(tx, case, pin)
     except (DomainError, KeyError):
         return None
     return span.span_id
@@ -162,7 +162,7 @@ def fragments(tx, pieces):
             yield {
                 "observation_id": oid, "stream": source.stream, "text": text,
                 "start_byte": start, "end_byte": end, "byte_range": [start, end],
-                "material_ref": window_ref(oid, start, end),
+                "material_ref": window_ref(oid, start, end, source.stream),
             }
             start = end
 

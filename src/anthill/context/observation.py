@@ -2,31 +2,12 @@
 
 
 from anthill.context.feedback import STALL_ROUNDS
-from anthill.evidence.coverage import range_gaps
 from anthill.evidence.sources import verified_restore
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, ObservationRecord
-from anthill.evidence.pool import EvidenceSpan
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
 from anthill.evidence.windows import delivered_before, first_window
 from anthill.host.history import raw_span_visible
 from anthill.host.policy import authorized_stdout
-
-Source = tuple[ObservationRecord, EvidenceSpan]
-
-
-def evidence_metadata(case_id: str, pin: str, source: Source) -> dict | None:
-    observation, span = source
-    if (observation is None or span is None or observation.case_id != case_id
-            or span.span_id != pin or span.observation_id != observation.observation_id):
-        return None
-    return {
-        "version_ref": pin, "observation_id": span.observation_id,
-        "stream": span.stream, "line_range": [span.start_line, span.end_line],
-        "device": observation.device, "command": observation.command,
-        "origin": observation.origin.value,
-        "collected_at": observation.collected_at.isoformat(),
-        "current_citation": False,
-    }
 
 
 def recoverable_observations(case, observations, candidates):
@@ -49,33 +30,10 @@ def observation_index(observations, *, actor: str, verification: bool, inherited
     ]
 
 
-def visible_observations(summary, resident):
-    """Current stdout bytes [start, end). Omission means no confirmed visible range."""
-    # The presentation already separates historical versions from live, immutable captures.
-    spans = {}
-    for oid, stream, start, end, pin in resident:
-        if stream == "stdout" and start < end:
-            spans.setdefault(oid, []).append((start, end, pin))
-
-    rows = []
-    for item in summary:
-        row = {key: item[key] for key in ("observation_id", "device", "command", "origin", "error", "source_in")
-               if key in item}
-        if "status" in item:
-            row["status"] = item["status"]
-        windows = spans.get(row["observation_id"])
-        if not windows:
-            rows.append(row)
-            continue
-        start = min(a for a, _, _ in windows)
-        end = max(b for _, b, _ in windows)
-        ranges = []
-        for left, right in range_gaps((start, end), windows):
-            ranges.append([start, left])
-            start = right
-        ranges.append([start, end])
-        rows.append({**row, "visible_ranges": ranges})
-    return rows
+def visible_observations(summary):
+    """Actual line ranges are shown together with the selected original text."""
+    return [{key: value for key, value in item.items() if key != "collected_at"}
+            for item in summary]
 
 
 def deliver_stdout(

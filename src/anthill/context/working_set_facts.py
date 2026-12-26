@@ -6,14 +6,15 @@ from dataclasses import dataclass
 
 from anthill.context.material_ranges import Ranges, Source, Span
 from anthill.contracts.errors import DomainError
-from anthill.evidence.sources import evidence_coordinates
+from anthill.evidence.anchors import window_ref
+from anthill.evidence.sources import authorized_source, evidence_coordinates
 from anthill.host.dispatch import REPEATED_READ
 from anthill.host.history import (
     delivered_messages,
     formal_reports,
     formal_request,
 )
-from anthill.host.policy import authorized_observation_stdout, authorized_stdout
+from anthill.host.policy import authorized_observation_stdout
 from anthill.reasoning.graph import load_task_graph
 
 # (case_id, agent_instance_id). Neither task nor role starts a new clock.
@@ -53,8 +54,9 @@ def _resident(tx, case, presentation):
             if bound_raw.digest != raw.digest or not left <= start < end <= right:
                 raise Indeterminate("Evidence binding mismatch")
         elif pin.startswith("window:"):
-            _, window_oid, left, right = pin.split(":")
-            if window_oid != oid or not int(left) <= start < end <= int(right):
+            left, right = pin.split(":")[-2:]
+            if (pin != window_ref(oid, left, right, stream)
+                    or not int(left) <= start < end <= int(right)):
                 raise Indeterminate("Window binding mismatch")
         else:
             raise Indeterminate("Unknown presentation reference")
@@ -288,7 +290,7 @@ def feedback_material(action):
         return
     name = action.get("name")
     pairs = []
-    if name == "read_cli":
+    if name in {"read_cli", "read_evidence"}:
         pairs = [(facts, feedback.get("text"))]
     elif name == "read_observation":
         rows, segments = facts.get("segments"), feedback.get("segments")
@@ -311,9 +313,10 @@ def feedback_material(action):
     for row, text in pairs:
         oid, stream, digest = row.get("observation_id"), row.get("stream"), row.get("_archive_digest")
         start, end, pin = row.get("start_byte"), row.get("end_byte"), row.get("material_ref")
-        if (not isinstance(oid, str) or stream != "stdout" or not isinstance(digest, str)
+        if (not isinstance(oid, str) or not isinstance(digest, str)
+                or stream not in ("stdout", "stderr")
                 or type(start) is not int or type(end) is not int or not 0 <= start < end
-                or pin != f"window:{oid}:{start}:{end}" or not isinstance(text, str)
+                or pin != window_ref(oid, start, end, stream) or not isinstance(text, str)
                 or len(text.encode()) != end - start):
             continue
         yield row, text
@@ -331,7 +334,9 @@ def read_event(case, action, visible, *, requested=None, meaningful):
         return None
     if result.get("status") in {"FAILED", "TIMED_OUT", "PERMISSION_DENIED"}:
         return None
-    if action.get("name") in {"read_cli", "read_observation", "search_observations"} and "feedback" in action:
+    if "feedback" in action and action.get("name") in {
+        "read_cli", "read_evidence", "read_observation", "search_observations",
+    }:
         requested = Ranges(
             Span(Source(case, row["observation_id"], row["_archive_digest"], row["stream"]),
                  row["start_byte"], row["end_byte"])
@@ -343,7 +348,7 @@ def read_event(case, action, visible, *, requested=None, meaningful):
                  w["start_byte"], w["end_byte"])
             for w in result.get("_search_windows", ()) if w.get("text")
         )
-    elif action["name"] not in {"read_cli", "inspect_evidence", "read_observation"}:
+    elif action["name"] not in {"read_cli", "read_evidence", "read_observation"}:
         return None
     elif requested is None and result.get("text") and result.get("_archive_digest"):
         source = Source(case, result["observation_id"], result["_archive_digest"], result["stream"])
@@ -481,8 +486,6 @@ def action_events(tx, case, actor, attempts):
     """
     _check_attempts((case, actor), attempts)
     visible = {a.turn: a.actual for a in attempts if a.completed}
-    seen = Ranges()
-    issued = None
     journal = tx.diagnosis_events(case)
 
     def lookup(pin):
@@ -492,25 +495,22 @@ def action_events(tx, case, actor, attempts):
         if (action["kind"] != "action" or action["actor"] != actor
                 or action["turn"] not in visible):
             continue
-        if issued != action["turn"]:
-            issued = action["turn"]
-            seen |= visible[issued]
         name = action["name"]
         result = action.get("result") or {}
         key = f"feedback:{action['turn']}:{action['ordinal']}"
         feedback = action.get("feedback") or {}
-        if (name in {"read_observation", "search_observations"}
+        if (name in {"read_observation", "read_evidence", "search_observations"}
                 and action.get("outcome") == "EXECUTED"
                 and feedback.get("status") == "UNCHANGED"):
             facts = action.get("runtime_facts") or {}
             rows = facts.get("reuse_ranges")
-            if not isinstance(rows, list) or (name == "read_observation" and not rows):
+            if not isinstance(rows, list) or (name != "search_observations" and not rows):
                 raise Indeterminate("Missing reuse range proof")
             spans = []
             for row in rows:
                 if (not isinstance(row, dict) or not isinstance(row.get("observation_id"), str)
                         or not isinstance(row.get("_archive_digest"), str)
-                        or row.get("stream") != "stdout"
+                        or row.get("stream") not in ("stdout", "stderr")
                         or type(row.get("start_byte")) is not int
                         or type(row.get("end_byte")) is not int
                         or not 0 <= row["start_byte"] < row["end_byte"]):
@@ -523,7 +523,7 @@ def action_events(tx, case, actor, attempts):
             if not live.covers(required):
                 raise Indeterminate("Reuse range not visible in issuing input")
             yield Event((case, actor), key, "reuse", required)
-        elif name in {"read_observation", "read_cli", "inspect_evidence", "search_observations"}:
+        elif name in {"read_observation", "read_cli", "read_evidence", "search_observations"}:
             if not isinstance(result, dict):
                 continue
             # Suppressed CLI repeats have no independent positive focus evidence.
@@ -531,15 +531,6 @@ def action_events(tx, case, actor, attempts):
                                meaningful=result.get("raw_delivery") != "ALREADY_VISIBLE")
             if event:
                 yield event
-        elif name == "record_evidence" and action["outcome"] == "EXECUTED":
-            if result.get("status") in {"RECORDED", "UNCHANGED"} and result.get("evidence_refs"):
-                spans = Ranges(map(lookup, result["evidence_refs"]))
-                # The metered line selection can include bytes never shown to this actor.
-                # Registering an alias for previously delivered bytes does not restore them.
-                if result["status"] == "RECORDED":
-                    yield Event((case, actor), key, "evidence", spans, spans - seen)
-                elif unseen := spans - seen:
-                    yield Event((case, actor), key, "delivery", unseen, unseen)
         elif name == "update_hypothesis":
             result = action.get("feedback") or {}
             if action["outcome"] != "EXECUTED" or result.get("status") != "UPDATED":
@@ -621,6 +612,7 @@ def request_access(tx, facts: Facts, roles, authorize) -> Access:
     raw_enabled = authorize(tx, case_id, actor, "menu", "read_observation")
     # Do not defer pending material without a verified recoverability proof.
     authorized, recoverable = [], []
+    can_restore = "read_evidence" in tags and authorize(tx, case_id, actor, "menu", "read_evidence")
     actions = {}
     for _, action in tx.actor_events(case_id, actor, kinds=("action",)):
         identity = f"feedback:{action['turn']}:{action['ordinal']}"
@@ -639,7 +631,7 @@ def request_access(tx, facts: Facts, roles, authorize) -> Access:
         if (event.scope != facts.scope or event.kind != "read" or not action
                 or action.get("actor") != actor or action.get("outcome") != "EXECUTED"
                 or action.get("name") not in {
-                    "read_cli", "read_observation", "inspect_evidence", "search_observations"
+                    "read_cli", "read_observation", "read_evidence", "search_observations"
                 }
                 or action["name"] not in tags
                 or not authorize(tx, case_id, actor, "menu", action["name"])):
@@ -661,7 +653,7 @@ def request_access(tx, facts: Facts, roles, authorize) -> Access:
             continue
         wanted = pending.get(event.identity, Ranges()) | facts.previous | retry
         reads |= event.load & wanted
-        if action["name"] in {"read_observation", "inspect_evidence"}:
+        if action["name"] in {"read_observation", "read_evidence"}:
             observation_reads |= event.load & wanted
     candidates = facts.previous | Ranges(
         span for _, pending in facts.pending for span in pending.spans
@@ -669,12 +661,19 @@ def request_access(tx, facts: Facts, roles, authorize) -> Access:
     for span in candidates.spans:
         key = span.source
         row = tx.observation(case_id, key.observation_id)
-        if not raw_enabled or key.stream != "stdout" or not authorized_observation_stdout(case, row):
+        successful = authorized_source(case, row, key.stream)
+        if not raw_enabled or not (successful or key.stream == "stdout"
+                                   and authorized_observation_stdout(case, row)):
             continue
         raw = next(r for r in row.outputs if r.stream == key.stream)
         if raw.digest != key.blob_digest or span.end > raw.captured_bytes:
             continue
-        access = reads if authorized_stdout(case, row) else observation_reads
+        access = reads if successful else observation_reads
         permitted = Ranges([span]) & access
         authorized.extend(permitted.spans)
+        if permitted and can_restore and successful:
+            for bound in tx.observation_spans(case_id, key.observation_id):
+                if bound.stream == key.stream:
+                    interval = _evidence_span(tx, case_id, bound.span_id)
+                    recoverable.extend((permitted & Ranges([interval])).spans)
     return Access(facts.scope, Ranges(authorized), Ranges(recoverable))

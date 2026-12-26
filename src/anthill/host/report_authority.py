@@ -84,7 +84,7 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
                     "REPORT", "INDEPENDENT_EVIDENCE_REQUIRED", "references", "",
                     guidance=(
                         "Request remains open. SUPPORTED or REFUTED requires you to receive "
-                        "at least one full span from this report. Use inspect_evidence or "
+                        "at least one full span from this report. Use read_evidence or "
                         "read_observation before retrying. Do not re-register. Choose from "
                         + ", ".join(refs)
                     ),
@@ -134,7 +134,7 @@ def current_reports(
 ):
     """Keep every applicable reply, including counterevidence pending delivery."""
     active = {}
-    lookup, _ = validation_sources(tx, case_id)
+    lookup = validation_sources(tx, case_id)
     if state.case_id != case_id or state.task_id != tx.instances(case_id)[actor]["task_id"]:
         raise ContractViolation("REPORT_TASK_MISMATCH")
     for msg in formal_reports(tx, case_id, receiver=actor):

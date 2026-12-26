@@ -6,15 +6,19 @@ from functools import cache
 
 from anthill.agents.general_diagnosis.terminal import TerminalAction
 from anthill.case.tools import result_feedback
-from anthill.context.observation import Source, evidence_metadata
 from anthill.context.topology import topology_overview
 from anthill.contracts.errors import ContractViolation
+from anthill.evidence.observations import ObservationRecord
+from anthill.evidence.pool import EvidenceSpan
+from anthill.evidence.sources import evidence_metadata
 from anthill.host.history import delivered_messages, formal_reports, material_delivered
 from anthill.host.report_authority import current_reports
 from anthill.reasoning.graph import EpistemicState
 from anthill.reasoning.records import BoundRef, Hypothesis
 from anthill.topology.pool import TopologyPool
 from anthill.topology.versions import topology_id, topology_ref, topology_version
+
+Source = tuple[ObservationRecord, EvidenceSpan]
 
 
 def _pin(binding: BoundRef) -> str:
@@ -47,8 +51,7 @@ def project_knowledge(
 
     The caller supplies authorized topology support and disclosure checks
     (exact object, relation, message and Result pins); no identifier grants access.
-    evidence_index must resolve only authorized, current, source-verified indices,
-    including epoch and archive checks. None means unavailable, not absent.
+    evidence_index resolves authorized immutable source metadata only.
     evaluations are authorized applicable current_reports keyed by (message, target).
     results are *revalidated* saved proposals by Result ID, never the raw save log.
     Result admission, actual original text and delivery remain outside this view.
@@ -86,7 +89,7 @@ def project_knowledge(
                 return topology_version(basis[ref])
             if ref.startswith("E") and can_view(ref):
                 source = evidence_index(ref)
-                if source and evidence_metadata(state.case_id, ref, source):
+                if source:
                     return ref
             return None
 
@@ -104,7 +107,7 @@ def project_knowledge(
             return True
         if pin.startswith("E") and can_view(pin):
             source = evidence_index(pin)
-            if source and (index := evidence_metadata(state.case_id, pin, source)):
+            if source and (index := evidence_metadata(*source)):
                 evidence[pin] = index
                 return True
         return False

@@ -18,6 +18,7 @@ from anthill.case.result import (
 from anthill.case.tools import reject_result
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue, canonical_ref
+from anthill.evidence.anchors import matches_binding
 from anthill.evidence.raw_outputs import RawOutputError
 from anthill.evidence.sources import bind_source, validation_sources
 from anthill.host.grounding import received_content, require_content
@@ -93,7 +94,7 @@ def propose_result(tx, case_id, actor, action, *, topology_basis=None, check_out
 
 
 def _result_binder(tx, case, actor, topology_basis, check_output):
-    """Use one graph, report set and verified byte cache for this transaction."""
+    """Use one graph, report set and authorized source cache for this transaction."""
     case_id = case.case_id
     task_id = tx.instances(case_id)[actor]["task_id"]
     events = tx.cognition_events(case_id, task_id) if task_id is not None else ()
@@ -103,8 +104,7 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
     received = material_delivered(tx, case_id, actor)
 
     structure_version = _structure_version(tx, state, topology_basis)
-    validation = validation_sources(tx, case_id)
-    lookup, _ = validation
+    lookup = validation_sources(tx, case_id)
     current = current_reports(
         tx, case_id, actor, state, topology_version=structure_version,
     )
@@ -113,7 +113,7 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
     bind_version = _version_binder(received)
     bind_basis, bind_location = response_sources(
         tx, case_id, actor, state, bind_version, topology_version=structure_version,
-        validation=validation,
+        validation=lookup,
     )
 
     received_span = received_content(tx, case_id, actor)
@@ -365,14 +365,12 @@ def _snapshot_check(tx, case, actor, candidate, index, topology_basis):
     state = load_task_graph(tx, case_id, actor)
     task_id = tx.instances(case_id)[actor]["task_id"]
     cognition = tx.cognition_events(case_id, task_id)
-    lookup, _ = validation_sources(tx, case_id)
+    lookup = validation_sources(tx, case_id)
     for key, frozen in bindings.items():
         if key != frozen.span.span_id:
             invalid("SOURCE_IDENTITY_CHANGED")
         source, span = lookup(key)
-        current = bind_source(source, span)
-        if ((current.operation, current.observed_at, current.span)
-                != (frozen.operation, frozen.observed_at, frozen.span)):
+        if not matches_binding(case_id, key, frozen, source, span):
             invalid("SOURCE_IDENTITY_CHANGED")
     if any(key not in bindings for item in result.basis_bindings for key in item.source_refs):
         invalid("SOURCE_IDENTITY_CHANGED")

@@ -50,9 +50,9 @@ def decision_manifest(revision, context, tools):
                 unavailable = True
                 continue
             if (feedback := action_feedback(action)) is not None:
-                if action["name"] in {"read_cli", "read_observation", "search_observations"}:
-                    from anthill.context.history import _without_unselected_material
+                from anthill.context.history import _MATERIAL_FEEDBACK, _without_unselected_material
 
+                if action["name"] in _MATERIAL_FEEDBACK:
                     feedback = _without_unselected_material(action["name"], feedback)
                 if tool.get("tool_call_id") != call_id or value != feedback:
                     raise ContractViolation("DECISION_RECEIPT_MISMATCH")

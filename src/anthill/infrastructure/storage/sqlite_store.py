@@ -26,7 +26,7 @@ from anthill.case.records import CaseRecord, CaseStatus
 from anthill.case.result import DiagnosisDecision
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.anchors import RawOutputWindow, capture_for
+from anthill.evidence.anchors import RawOutputWindow, capture_for, matches_binding
 from anthill.evidence.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.evidence.pool import EvidenceSpan
 from anthill.evidence.raw_outputs import (
@@ -319,11 +319,7 @@ class DomainTransaction:
             raise ContractViolation("DECISION_AUDIT_MISMATCH")
         for ref, source in result.source_bindings.items():
             observation = self.observation(case_id, source.span.observation_id)
-            if (self.span(case_id, ref) != source.span or observation is None
-                    or observation.case_id != case_id
-                    or observation.observation_id != source.span.observation_id
-                    or source.operation != observation.command
-                    or source.observed_at != observation.collected_at):
+            if not matches_binding(case_id, ref, source, observation, self.span(case_id, ref)):
                 raise ContractViolation("DECISION_EVIDENCE_CHANGED")
         digest = self.finish_digest(result, identity)
         completed = current.advance(expected_status, result=result)

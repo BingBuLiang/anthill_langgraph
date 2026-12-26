@@ -5,7 +5,6 @@ from functools import cache, partial
 from re import fullmatch
 
 from pydantic import ValidationError
-from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.references import ReferenceIssue, bind_delivered_version
 from anthill.evidence.sources import evidence_source
@@ -242,31 +241,6 @@ def cognition_rejection(feedback):
     }
 
 
-def _evidence_lines(tx, case_id, span):
-    """Use only line selections attached to the committed Evidence receipt."""
-    for event in tx.diagnosis_events(case_id):
-        if event.get("kind") != "action" or event.get("name") != "record_evidence" or event.get("outcome") != "EXECUTED":
-            continue
-        result = event.get("feedback") or event.get("result") or {}
-        if result.get("observation_id") != span.observation_id:
-            continue
-        refs = result.get("evidence_refs") or []
-        if span.span_id not in refs:
-            continue
-        _, reply, _ = tx.turn(case_id, event["turn"])
-        try:
-            arguments = strict_json(reply["tool_calls"][event["ordinal"]]["function"]["arguments"])
-            ranges = list(dict.fromkeys(tuple(item) for item in arguments["line_ranges"]))
-            if (arguments.get("observation_id") != span.observation_id or len(refs) != len(ranges)
-                    or any(len(row) != 2 or any(type(v) is not int for v in row)
-                           or not 1 <= row[0] <= row[1] for row in ranges)):
-                continue
-            return [list(ranges[refs.index(span.span_id)])]
-        except (KeyError, IndexError, TypeError, ValueError):
-            continue
-    return None
-
-
 def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
     capability = tx.instances(case_id)[actor]["capability"]
     producer = Producer(role=capability, instance_handle=actor)
@@ -434,11 +408,9 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
     except ReferenceIssue as error:
         if isinstance(proposal, UpdateClaim):
             if error.code == "EVIDENCE_CONTENT_REQUIRED":
-                span = tx.span(case_id, error.ref)
-                if span is not None:
-                    error.details["observation_id"] = span.observation_id
-                    if lines := _evidence_lines(tx, case_id, span):
-                        error.details["line_ranges"] = lines
+                _, span = evidence_source(tx, case_id, error.ref)
+                error.details.update(observation_id=span.observation_id,
+                                     line_ranges=[[span.start_line, span.end_line]])
             error.field = error.field.replace(".basis_refs", ".sources")
             if error.field.startswith("relations["):
                 number = int(error.field.partition("[")[2].partition("]")[0])

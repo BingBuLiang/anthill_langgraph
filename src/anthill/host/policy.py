@@ -353,7 +353,8 @@ def authorize(
             return owns_diagnostic_task(tx, case_id, actor)
         if target == "read_cli":
             return read_access(tx, case_id, actor)[0]
-        if target in {"read_observation", "search_observations", "search_evidence", "record_evidence", "inspect_evidence"}:
+        if target in {"read_observation", "search_observations", "search_evidence",
+                      "record_evidence", "read_evidence"}:
             if not allow_model_raw_output or store is None:
                 if op == "dispatch":
                     raise PermissionDenied("ARCHIVE_TEXT_DISABLED")

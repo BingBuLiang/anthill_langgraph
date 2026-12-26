@@ -241,6 +241,9 @@ class OpenAIStructuredModel:
         if history or revision is not None:
             current = dict(context["projection"])
             current.pop("source_revision", None)
+            if "material_refs" in current:
+                current["material_refs"] = [pin for pin in current["material_refs"]
+                                            if not pin.startswith("window:")]
             if history:
                 current.pop("native_history")
             context = {**context, "projection": current}
@@ -325,6 +328,9 @@ class OpenAIStructuredModel:
                         wire_context["projection"]["native_history"] = replay
                     if revision is not None:
                         wire_context["projection"]["source_revision"] = revision
+                        # Restore private receipt identities only after exact SDK wire comparison.
+                        refs = context["projection"]["material_refs"]
+                        wire_context["projection"]["material_refs"] = refs
                     self.validate_input(wire_context)
                     if getattr(revision, "decisions", None) is not None:
                         decision = decision_manifest(revision, wire_context, actual["tools"])

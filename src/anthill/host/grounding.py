@@ -8,7 +8,7 @@ from anthill.context.material_ranges import Ranges, Source, Span
 from anthill.evidence.sources import evidence_coordinates
 
 
-def received_content(tx, case_id, actor):
+def content_receipt(tx, case_id, actor):
     """Bind to the action transaction. Call only for currently validated Evidence."""
 
     @cache
@@ -42,7 +42,7 @@ def received_content(tx, case_id, actor):
             required = Ranges((Span(Source(case_id, source.observation_id, raw.digest,
                                            evidence.stream), start, end),))
         except (DomainError, KeyError, ValueError):
-            return False
+            return None
         delivered = Ranges()
         for turn, actual in inputs():
             if result_ref:
@@ -50,9 +50,16 @@ def received_content(tx, case_id, actor):
                 if turn not in turns or result_ref not in saves or turns[turn] >= saves[result_ref]:
                     continue
             delivered = delivered | actual
-        return delivered.covers(required)
+            if delivered.covers(required):
+                return turn
+        return None
 
     return received
+
+
+def received_content(tx, case_id, actor):
+    receipt = content_receipt(tx, case_id, actor)
+    return lambda ref, result_ref=None: receipt(ref, result_ref) is not None
 
 
 def require_content(received, refs, field=None, *, result_ref=None):
@@ -62,7 +69,7 @@ def require_content(received, refs, field=None, *, result_ref=None):
         if field is None:
             field = refs[missing[0]]
         guidance = (
-            "Obtain missing full spans via inspect_evidence "
+            "Obtain missing full spans via read_evidence "
             "or read_observation in a model input. Do not re-register or reread complete spans. "
         )
         if result_ref:

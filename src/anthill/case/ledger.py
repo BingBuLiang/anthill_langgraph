@@ -10,7 +10,7 @@ from anthill.case.provenance import response_sources
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue, canonical_ref
-from anthill.host.history import material_delivered
+from anthill.host.history import delivery_receipt, material_delivered
 from anthill.host.policy import owns_diagnostic_task
 from anthill.reasoning.graph import load_task_graph
 from anthill.topology.pool import Edge, Node, content
@@ -224,8 +224,8 @@ def _reference_checker(tx, case_id, actor, pool, material):
         if ref.startswith("E"):
             if material(tx, case_id, ref) != ref:
                 return "EVIDENCE_UNAVAILABLE", "Use an accessible, current Evidence ID."
-            if ref not in delivered:
-                return "EVIDENCE_NOT_DELIVERED", f"Use inspect_evidence(ref='{ref}') first."
+            if not delivery_receipt(tx, case_id, actor, ref):
+                return "EVIDENCE_NOT_DELIVERED", f"Use read_evidence(evidence_id='{ref}') first."
             return "evidence", ""
         if ref not in delivered:
             return "REFERENCE_NOT_DELIVERED", "Use a delivered Claim or Hypothesis version_ref."

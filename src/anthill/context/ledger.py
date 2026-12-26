@@ -11,7 +11,7 @@ _CLOSED = {"INVESTIGATED", "IRRELEVANT"}
 def investigation_view(entries, *, delivered, assigned, request, graph, evidence):
     """SQLite orders device rows before their features. Never infer scope from a note."""
     current = {node["version_ref"] for node in graph["nodes"]}
-    current.update(row["version_ref"] for row in evidence)
+    current.update(row["evidence_id"] for row in evidence)
     related, devices = set(), set()
     if request:
         target_pin = request["hypothesis"]
@@ -34,7 +34,7 @@ def investigation_view(entries, *, delivered, assigned, request, graph, evidence
             pending.extend(unseen)
             related.update(unseen)
         related.update(current.intersection(request.get("references", ())))
-        devices.update(row["device"] for row in evidence if row["version_ref"] in related)
+        devices.update(row["device"] for row in evidence if row["evidence_id"] in related)
         devices.update(row["device"] for row in entries if related.intersection(row["refs"]))
 
     groups = {}

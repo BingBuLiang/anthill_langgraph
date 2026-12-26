@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -341,6 +342,20 @@ class RawOutputStore:
         if (type(first_line) is not int or type(last_line) is not int
                 or first_line < 1 or last_line < first_line):
             raise RawOutputError("RAW_OUTPUT_INVALID_LINE")
+        offsets = self._offsets(digest, size, total_lines, index_digest)
+        if last_line > total_lines:
+            raise MissingLine(total_lines)
+        return offsets[first_line - 1], offsets[last_line]
+
+    def window_lines(self, raw, start, end):
+        """Translate a confirmed byte slice into public line numbers, including partial lines."""
+        offsets = self._offsets(raw.digest, raw.captured_bytes, raw.total_lines, raw.index_digest)
+        if not 0 <= start < end <= raw.captured_bytes:
+            raise RawOutputError("RAW_OUTPUT_INVALID_RANGE")
+        first, last = bisect_right(offsets, start), bisect_right(offsets, end - 1)
+        return first, last, (offsets[first - 1], offsets[last]) != (start, end)
+
+    def _offsets(self, digest, size, total_lines, index_digest):
         if (not isinstance(digest, str) or not _SHA256.fullmatch(digest)
                 or not isinstance(index_digest, str) or not _SHA256.fullmatch(index_digest)
                 or type(size) is not int or size < 0
@@ -387,10 +402,7 @@ class RawOutputStore:
                                 _INDEX_CACHE.popitem(last=False)
         except (OSError, ValueError, TypeError, RecursionError) as exc:
             raise RawOutputError("RAW_OUTPUT_INDEX_INTEGRITY") from exc
-        count = len(offsets) - 1
-        if last_line > count:
-            raise MissingLine(count)
-        return offsets[first_line - 1], offsets[last_line]
+        return offsets
 
     def read_lines(
         self, digest: str, size: int, line: int, *, before: int = 0, after: int = 0,

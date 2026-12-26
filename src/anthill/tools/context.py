@@ -38,6 +38,12 @@ class ObservationProvider(Protocol):
     def read(self, request): ...
 
 
+class EvidenceProvider(Protocol):
+    def record(self, request): ...
+    def read(self, request): ...
+    def search(self, request): ...
+
+
 class SearchProvider(Protocol):
     def run(self, request): ...
 
@@ -66,7 +72,7 @@ class ObservationVisibility:
             Indeterminate, current_material, delivered_actions, feedback_material,
         )
 
-        source = Source(self.case_id, oid, raw.digest, "stdout")
+        source = Source(self.case_id, oid, raw.digest, raw.stream)
         required = Ranges(Span(source, start, end) for start, end in bounds)
         try:
             live = current_material(self.tx, self.case_id, self.actor)
@@ -77,13 +83,13 @@ class ObservationVisibility:
             for _, _, action in delivered_actions(self.tx, self.case_id, self.actor):
                 facts = action.get("runtime_facts") or {}
                 if action.get("name") == "search_observations":
-                    valid = any(s.get("observation_id") == oid and s.get("stream") == "stdout"
+                    valid = any(s.get("observation_id") == oid and s.get("stream") == raw.stream
                                 and s.get("blob_digest") == raw.digest
                                 and s.get("archive_revision") == revision
                                 for s in facts.get("search_sources", ()))
                 else:
                     valid = (facts.get("observation_id") == oid
-                             and facts.get("stream") == "stdout"
+                             and facts.get("stream") == raw.stream
                              and facts.get("_archive_digest") == raw.digest
                              and facts.get("_archive_stamp") == list(stamp))
                 if valid:
@@ -91,10 +97,28 @@ class ObservationVisibility:
                                    for item, _ in feedback_material(action)
                                    if item.get("observation_id") == oid
                                    and item.get("_archive_digest") == raw.digest
-                                   and item.get("stream") == "stdout")
+                                   and item.get("stream") == raw.stream)
             return Ranges(trusted).covers(required)
         except (Indeterminate, KeyError, TypeError, ValueError):
             return False
+
+    def evidence_search(self, key):
+        from anthill.context.working_set_facts import Indeterminate, delivered_actions
+
+        current = self._current()
+        if current is None:
+            return None
+        try:
+            confirmed = delivered_actions(self.tx, self.case_id, self.actor)
+        except Indeterminate:
+            return None
+        for turn, ordinal, action in confirmed:
+            if (action.get("name") == "search_evidence"
+                    and action.get("outcome") == "EXECUTED"
+                    and (action.get("runtime_facts") or {}).get("search_key") == key
+                    and f"feedback:{turn}:{ordinal}" in current.included):
+                return action["feedback"]
+        return None
 
     def search(self, request, sources):
         from anthill.context.material_ranges import Ranges, Source, Span
@@ -163,4 +187,5 @@ class ToolContext:
     ledger: LedgerProvider | None = None
     cli: CliProvider | None = None
     observation: ObservationProvider | None = None
+    evidence: EvidenceProvider | None = None
     search: SearchProvider | None = None

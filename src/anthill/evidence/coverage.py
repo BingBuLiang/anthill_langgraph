@@ -1,32 +1,5 @@
 """Byte coverage of one capture, independent of its diagnostic interpretation."""
 
-from __future__ import annotations
-
-from enum import StrEnum
-
-from pydantic import Field
-
-from anthill.contracts.base import StrictModel
-
-class CoverageCompleteness(StrEnum):
-    COMPLETE = "COMPLETE"
-    PARTIAL = "PARTIAL"
-    UNKNOWN = "UNKNOWN"
-
-
-class NegativeProofStatus(StrEnum):
-    CLOSED_WORLD = "CLOSED_WORLD"
-    OPEN_WORLD = "OPEN_WORLD"
-    UNKNOWN = "UNKNOWN"
-
-
-class Coverage(StrictModel):
-    """Scope of the captured view. Byte completeness alone cannot prove absence."""
-
-    domain: str = Field(min_length=1)
-    completeness: CoverageCompleteness = CoverageCompleteness.UNKNOWN
-    negative_proof: NegativeProofStatus = NegativeProofStatus.OPEN_WORLD
-
 
 def range_gaps(
     bounds: tuple[int, int],

@@ -17,7 +17,9 @@ from anthill.evidence.anchors import window_ref
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.search import search_locator_current
-from anthill.evidence.sources import evidence_source, verified_restore
+from anthill.evidence.sources import (
+    authorized_source, evidence_metadata, evidence_source, verified_restore,
+)
 from anthill.host.history import (
     COGNITION_WRITE_EVENTS,
     VERIFIER,
@@ -34,14 +36,14 @@ from anthill.topology.query import source_lookup
 from anthill.topology.versions import topology_id, topology_rows, topology_version
 from anthill.tools.feedback import action_feedback, action_result
 
-_RAW_ACTIONS = OBSERVATION_READ_ACTIONS | {"read_cli", "inspect_evidence"}
-_MATERIAL_FEEDBACK = {"read_cli", "read_observation", "search_observations"}
+_RAW_ACTIONS = OBSERVATION_READ_ACTIONS | {"read_cli"}
+_MATERIAL_FEEDBACK = {"read_cli", "read_evidence", "read_observation", "search_observations"}
 
 
 def _without_unselected_material(name, feedback):
     """Never replay an unselected feedback body outside the material pipeline."""
     value = dict(feedback)
-    if name == "read_cli":
+    if name in {"read_cli", "read_evidence"}:
         value.pop("text", None)
     elif name == "read_observation" and isinstance(value.get("segments"), list):
         value["segments"] = [{k: v for k, v in segment.items() if k != "text"}
@@ -58,9 +60,8 @@ def _without_unselected_material(name, feedback):
 LEGACY_DEPENDENCIES = {
     "material_read_and_restore": (
         "M6: read_cli, read_observation, search_observations, recall_context, "
-        "inspect_evidence, list_commands"
+        "list_commands"
     ),
-    "evidence_result_fields": "M6: record_evidence, search_evidence, inspect_evidence",
     "cognition_result_fields": "M4: update_hypothesis, update_claim, retract_relation",
     "communication_result_fields": "M7: request",
 }
@@ -93,8 +94,6 @@ def segment(result, limit, sources=None):
     partial["partial_for"] = result["material_ref"]
     if "continuation" in result:
         partial["after_window"] = result["continuation"]
-    if result["material_ref"].startswith("E"):
-        partial["inspect_evidence"] = {"ref": result["material_ref"]}
     return partial
 
 
@@ -228,7 +227,7 @@ def trial_history(tx, case, actor, history, native, choice):
     observations = {s.source.observation_id for s in choice.selected_ranges.spans}
 
     def needed(event):
-        if event["turn"] in native or event["name"] == "record_evidence":
+        if event["turn"] in native or event["name"] in {"record_evidence", "read_evidence"}:
             return True
         result = event.get("result")
         if not isinstance(result, dict):
@@ -444,13 +443,10 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                             result.pop("text")
                             if result.get("material_ref"):
                                 _delivery_ranges(tx, case_id, actor, event, result)
-                            if event["name"] == "inspect_evidence":
-                                result["inspect_evidence"] = {"ref": result["evidence_id"]}
-                            else:
-                                result["read_observation"] = {
-                                    "observation": result["observation_id"],
-                                    "byte_range": [result["start_byte"], result["end_byte"]],
-                                }
+                            result["read_observation"] = {
+                                "observation": result["observation_id"],
+                                "byte_range": [result["start_byte"], result["end_byte"]],
+                            }
                     if result is not None:
                         row["result"] = result
                 rows.append(row)
@@ -473,7 +469,10 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
         for _, batch in history:
             for event in batch:
                 if event["name"] == "record_evidence" and event["outcome"] == "EXECUTED":
-                    selected.update(event["result"]["evidence_refs"])
+                    refs_written = event["feedback"].get("evidence_refs", ())
+                    selected.update(item["ref"] for item in refs_written)
+                if event["name"] == "read_evidence" and "evidence_id" in event.get("feedback", {}):
+                    selected.add(event["feedback"]["evidence_id"])
         coverage, origins, sources = {}, [], {}
         allowed = state["_allowed_ranges"]
         detached, bounded = [], {}
@@ -616,12 +615,6 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
             if pin.startswith("window:"):
                 for field in ("observation_id", "start_byte", "end_byte", "byte_range"):
                     value.pop(field, None)
-            if pin.startswith("E"):
-                if verified_restore(tx, case_id, result, material) is None:
-                    raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
-                locators.add(pin)
-                _delivery_ranges(tx, case_id, actor, event, value)
-                value["inspect_evidence"] = {"ref": pin}
             attach(pieces, key)
             return {**event, "result": value}
 
@@ -635,9 +628,10 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 source_row = tx.observation(case_id, oid)
                 raw = next((r for r in source_row.outputs if r.stream == stream),
                            None) if source_row else None
-                permitted = (authorized_observation_stdout if event["name"] == "read_observation"
-                             else authorized_stdout)
-                if (source_row is None or not permitted(tx.get(case_id), source_row) or raw is None
+                permitted = (authorized_observation_stdout(tx.get(case_id), source_row)
+                             if event["name"] == "read_observation" and stream == "stdout"
+                             else authorized_source(tx.get(case_id), source_row, stream))
+                if (not permitted or raw is None
                         or raw.digest != meta["_archive_digest"]
                         or meta["end_byte"] > raw.captured_bytes):
                     continue
@@ -653,7 +647,6 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                     refs.add(body["material_ref"])
                     origins.append([*key, body["material_ref"]])
 
-        locators = set()
         received_messages = []
         # Private trial inputs have already passed the full pairing check. Repeat
         # that check against the journal at commit and at the transport boundary.
@@ -778,20 +771,15 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                         reason = "REPLACED"
                         closed.append([*key, result["material_ref"], reason,
                                        value["result"].get("remaining_ranges", [])])
-                        if result["material_ref"].startswith("E"):
-                            locators.add(result["material_ref"])
-                            value["result"]["inspect_evidence"] = {"ref": result["material_ref"]}
-                        else:
-                            row = tx.observation(case_id, result["observation_id"])
-                            value["result"].update(device=row.device, command=row.command)
-                            value["result"]["restore"] = {
-                                "observation": result["observation_id"],
-                                "byte_range": [result["start_byte"], result["end_byte"]],
-                            }
-                            # restore already carries the exact observation and coordinates.
-                            for field in ("material_ref", "start_byte", "end_byte",
-                                          "byte_range", "observation_id"):
-                                value["result"].pop(field, None)
+                        row = tx.observation(case_id, result["observation_id"])
+                        value["result"].update(device=row.device, command=row.command)
+                        value["result"]["restore"] = {
+                            "observation": result["observation_id"],
+                            "byte_range": [result["start_byte"], result["end_byte"]],
+                        }
+                        for field in ("material_ref", "start_byte", "end_byte",
+                                      "byte_range", "observation_id"):
+                            value["result"].pop(field, None)
                     if safe and key in latest:
                         replayed[key] = call["id"]
                     if value.get("status") == "HISTORICAL_SOURCE_UNAVAILABLE":
@@ -914,7 +902,6 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
         output["_selected"] = selected
         output["_units"] = units
         output["_coverage"] = coverage
-        output["_locators"] = locators
         if resident_fields:
             output["_resident_fields"] = resident_fields
         return output, refs, received_messages
@@ -926,6 +913,22 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
     facts = event.get("runtime_facts") or {}
     if (feedback := action_feedback(event)) is not None:
         if event.get("outcome") != "EXECUTED":
+            return True
+        if event["name"] in {"record_evidence", "search_evidence", "read_evidence"}:
+            if feedback["status"] == "FAILED":
+                return True
+            if not allow_text:
+                return False
+            for ref in feedback.get("evidence_refs", ()):
+                if material(tx, case_id, ref["ref"]) != ref["ref"]:
+                    return False
+            for item in feedback.get("matches", [feedback] if "evidence_id" in feedback else []):
+                try:
+                    locator = evidence_metadata(*evidence_source(tx, case_id, item["evidence_id"]))
+                except (DomainError, KeyError):
+                    return False
+                if any(item.get(k) != v for k, v in locator.items()):
+                    return False
             return True
         # A failed query contains only its failure feedback, not topology data.
         if (event["name"] == "query_topology" and feedback.get("status") == "FAILED"
@@ -968,13 +971,6 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
         result = event.get("result")
     if not isinstance(result, dict):
         return not (event["name"] == "query_topology" and event.get("outcome") == "EXECUTED")
-    if event["name"] == "search_evidence":
-        return allow_text and all(material(tx, case_id, m["ref"]) == m["ref"]
-                                  for m in result["matches"])
-    if event["name"] == "record_evidence":
-        return allow_text and all(material(tx, case_id, p) == p for p in result["evidence_refs"])
-    if event["name"] == "inspect_evidence":
-        return allow_text and verified_restore(tx, case_id, result, material) is not None
     if event["name"] == "query_topology" or "_selection_version" in result or "selection_version" in facts:
         version = facts.get("selection_version", result.get("_selection_version"))
         if version == topology_version(structure):

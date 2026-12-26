@@ -28,9 +28,7 @@ def response_sources(
     topology_version=lambda ref: None,
     validation=None,
 ):
-    lookup, _ = (
-        validation if validation is not None else validation_sources(tx, case_id)
-    )
+    lookup = validation if validation is not None else validation_sources(tx, case_id)
 
     def bind_reference(reference, version, receipts, field, *, producer=None):
         reader = actor

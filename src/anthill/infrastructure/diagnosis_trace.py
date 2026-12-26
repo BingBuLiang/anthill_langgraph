@@ -10,6 +10,7 @@ from pydantic import JsonValue
 from anthill.case.records import CaseStatus
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation
+from anthill.evidence.anchors import matches_binding
 from anthill.infrastructure.storage.sqlite_store import (
     DomainTransaction,
     SQLiteDomainStore,
@@ -129,12 +130,8 @@ def diagnosis_snapshot(tx: DomainTransaction, case_id: str) -> dict:
     active = {span.span_id: span for span in evidence}
     invalid = sorted(
         ref for ref, source in result.source_bindings.items()
-        if (ref not in active or active[ref] != source.span
-            or active[ref].observation_id not in observations_by_id
-            or observations_by_id[active[ref].observation_id].case_id != case_id
-            or observations_by_id[active[ref].observation_id].observation_id != active[ref].observation_id
-            or source.operation != observations_by_id[active[ref].observation_id].command
-            or source.observed_at != observations_by_id[active[ref].observation_id].collected_at)
+        if not matches_binding(case_id, ref, source,
+                               observations_by_id.get(source.span.observation_id), active.get(ref))
     ) if result else []
     budgets = {}
     try:

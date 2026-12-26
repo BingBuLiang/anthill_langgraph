@@ -150,16 +150,16 @@ def reassigned_investigation(tx, case, actor, rid, pin, execution):
                 or turn.execution != execution):
             continue
         for action in turn.actions:
-            result = action.get("result")
+            result = action.get("feedback") or action.get("result")
             if action["outcome"] != "EXECUTED" or not isinstance(result, dict):
                 continue
             if oid := result.get("observation_id"):
                 observations.add(oid)
-            evidence.update(result.get("evidence_refs", ()))
+            evidence.update(item["ref"] for item in result.get("evidence_refs", ()))
             if ref := result.get("evidence_id"):
                 evidence.add(ref)
             if action["name"] == "search_evidence":
-                evidence.update(item["ref"] for item in result.get("matches", ()))
+                evidence.update(item["evidence_id"] for item in result.get("matches", ()))
         # Keep just the latest unambiguous pair. Local turn aliases and plans stay private.
         body = classify(turn.message.get("content"))
         if body and (body.assessment or body.gap):

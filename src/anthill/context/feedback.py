@@ -10,9 +10,7 @@ from anthill.tools.feedback import action_result
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.tools import (
-    InspectEvidenceAction,
     ReadObservationInput,
-    RecordEvidence,
     SearchObservations,
 )
 from anthill.host.history import COGNITION_WRITE_EVENTS, GENERAL
@@ -29,10 +27,8 @@ REPEATED_DENIAL = "REPEATED_ACTION_DENIED"
 # together with the read tools in M6.
 LEGACY_DEPENDENCIES = {
     "material_read_facts": (
-        "M6: read_observation, read_cli, search_observations, recall_context, "
-        "inspect_evidence"
+        "M6: read_observation, read_cli, search_observations, recall_context"
     ),
-    "evidence_writes": "M6: record_evidence",
     "cognition_effects": "M4: cognition writes",
     "protocol_action_recovery": "M7: request",
 }
@@ -91,7 +87,7 @@ def diagnostic_read_guidance(visible):
         return (phase + "请重新检查当前解释和反证。若有可检验的因果机制，可登记假设，"
                 "收到版本引用后再考虑独立验证。也可针对能区分候选解释的缺口继续调查。")
     if "evidence_index" in view:
-        resident = {row["version_ref"] for row in view["evidence_index"]
+        resident = {row["evidence_id"] for row in view["evidence_index"]
                     if row.get("consumption") == "RESIDENT"}
         phase += f"当前可见 {len(resident)} 条证据正文。"
     return (phase + "当前未见已登记假设。请核对已有材料是否回答了调查问题，并考虑反证。"
@@ -155,18 +151,6 @@ def recovery_guidance(visible, menu):
     view = visible["projection"]
     receipts = view.get("feedback", ())
     names = {r["name"] for r in receipts}
-    ids = {r["native_tool_call_id"] for r in receipts
-           if r["name"] == "record_evidence" and "native_tool_call_id" in r}
-    writes = [strict_json(m["content"]) for m in view.get("native_history", ())
-              if m.get("tool_call_id") in ids]
-    writes.extend(r for r in receipts if r["name"] == "record_evidence" and "result" in r)
-    evidence = []
-    for row in writes:
-        result = row.get("result")
-        name = row.get("name")
-        if (name == "record_evidence" and isinstance(result, dict)
-                and result.get("status") == "UNCHANGED"):
-            evidence.extend(result.get("evidence_refs", ()))
     lines = [notice["guidance"]]
     reads = []
     if (visible.get("capability") == GENERAL and visible.get("owner")
@@ -179,8 +163,6 @@ def recovery_guidance(visible, menu):
             lines.append("相同的拓扑查询未提供新信息。")
         if not reads and names & {"read_cli", "read_observation"}:
             lines.append("重复读取未提供新材料，请核对已有内容或调查未覆盖的范围。")
-    if evidence:
-        lines.append(f"证据 {'、'.join(dict.fromkeys(evidence))} 已存在，请直接复用。")
     if notice.get("remaining_corrections") == 1 and notice["reason_code"] == "REPEATED_NO_PROGRESS":
         lines.append("仅剩一次纠正机会。继续重复可能进入等待或因停滞而终止。")
 
@@ -234,9 +216,6 @@ def _visible_read(action, resident, confirmed):
         if (result.get("status") != "SUCCEEDED" or result.get("cli_status") != "OUTPUT_PRESENT"
                 or not result.get("_redelivered") or result.get("physical_reads") != 0
                 or result.get("raw_delivery") != "ATTACHED"):
-            return False
-    elif action["name"] == "inspect_evidence":
-        if result.get("status") not in {"CURRENT", "OBSERVED"} or result.get("byte_range") != [start, end]:
             return False
     else:
         return False
@@ -708,7 +687,6 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
                         notice["arguments"]["command"] = command
             model = {
                 "read_observation": ReadObservationInput, "search_observations": SearchObservations,
-                "record_evidence": RecordEvidence, "inspect_evidence": InspectEvidenceAction,
             }.get(name)
             if model:
                 try:

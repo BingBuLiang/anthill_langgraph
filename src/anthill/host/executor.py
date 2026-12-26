@@ -12,15 +12,9 @@ from anthill.context.topology import topology_snapshot
 from anthill.contracts.errors import PermissionDenied
 from anthill.evidence.search import SearchAccess, SearchObservationsTool
 from anthill.evidence.sources import material as resolve_material
-from anthill.evidence.sources import validation_sources
 from anthill.evidence.tools import (
-    InspectEvidenceAction,
-    ObservationReadCapability,
-    ReadObservationTool,
-    RecordEvidence,
-    SearchEvidence,
-    inspect,
-    search_evidence,
+    EvidenceAccess, ObservationReadCapability, ReadObservationTool,
+    RecordEvidenceTool, ReadEvidenceTool, SearchEvidenceTool,
 )
 from anthill.host import policy
 from anthill.host.coverage import orphan_devices
@@ -92,6 +86,8 @@ def runtime_hooks(
             cli=ReadCliCapability(tx, case_id, actor, read_gateway=read_gateway,
                 read_access=read_access, read_seconds=read_seconds, associate=associate_read,
                 store=store, material=material, allow_model_raw_output=allow_model_raw_output),
+            evidence=EvidenceAccess(tx, case_id, actor, visible=visible,
+                                    enabled=allow_model_raw_output and store is not None),
             observation=ObservationReadCapability(tx, case_id, actor, store=store,
                 allow_text=allow_model_raw_output, visible=visible),
             search=SearchAccess(tx, case_id, actor, store=store, allow_text=allow_model_raw_output,
@@ -99,12 +95,9 @@ def runtime_hooks(
         )
 
     def hypothesis_context(tx, case_id, actor):
-        _, read_capture = validation_sources(tx, case_id)
-        return HypothesisCapability(tx, case_id, actor, snapshot,
-                                    partial(material, read_capture=read_capture))
+        return HypothesisCapability(tx, case_id, actor, snapshot, material)
 
     topology = partial(update_topology, allow_model_raw_output=allow_model_raw_output)
-    evidence = partial(inspect, material=material, allow_text=allow_model_raw_output)
 
     def diagnosis_context(tx, case_id, actor):
         return DiagnosisCapability(tx, case_id, actor, snapshot, check_output, propose_result)
@@ -147,10 +140,9 @@ def runtime_hooks(
                            topology=QueryProvider(tx, case_id, actor))
 
     tools = ToolRegistry([
-        _tool("search_evidence", SearchEvidence, partial(search_evidence, material=material),
-              foldable=True),
-        _tool("record_evidence", RecordEvidence, evidence, foldable=True),
-        _tool("inspect_evidence", InspectEvidenceAction, evidence, foldable=True),
+        register_feedback_tool(RecordEvidenceTool(), observation_context),
+        register_feedback_tool(ReadEvidenceTool(), observation_context),
+        register_feedback_tool(SearchEvidenceTool(), observation_context),
         _tool("list_commands", ListCommands, partial(commands, catalog=catalog), foldable=True),
         register_feedback_tool(QueryTopologyTool(), query_context),
         register_feedback_tool(LedgerTool(), ledger_context),
