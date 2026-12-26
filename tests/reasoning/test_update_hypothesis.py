@@ -33,6 +33,28 @@ def test_input_requires_creation_mechanism_and_non_null_edits():
     assert schema["$defs"]["HypothesisUpdate"]["properties"]["ref"]["pattern"].startswith("^H")
 
 
+def test_update_hypothesis_single_item_contract():
+    _, entry = register_feedback_tool(UpdateHypothesisTool(), Mock())
+    schema = entry[0]["function"]["parameters"]
+    items = schema["properties"]["hypotheses"]
+    assert items["minItems"] == items["maxItems"] == 1
+    assert items["description"]
+    fields = schema["$defs"]["HypothesisUpdate"]["properties"]
+    assert all(field["description"] for field in fields.values())
+    for name, expected in (("mechanism", "string"), ("rationale", "string"), ("fault_targets", "array")):
+        assert fields[name].get("type") == expected
+        assert "anyOf" not in fields[name]
+        with pytest.raises(ValidationError):
+            UpdateHypothesis(hypotheses=[{"ref": "hyp:abc@1", name: None}])
+    assert fields["fault_targets"]["maxItems"] == 10
+    for name in ("mechanism", "rationale"):
+        assert (fields[name]["minLength"], fields[name]["maxLength"]) == (1, 1600)
+    for batch in ([], [{"mechanism": "A"}, {"mechanism": "B"}]):
+        with pytest.raises(ValidationError):
+            UpdateHypothesis(hypotheses=batch)
+    UpdateHypothesis(hypotheses=[{"ref": "hyp:abc@1", "mechanism": "revised"}])
+
+
 def test_versions_and_duplicate_registration():
     state = EpistemicState(case_id="case", task_id="task")
     first = stage(state, [{"mechanism": "fault", "fault_targets": ["R1"]}], "1")

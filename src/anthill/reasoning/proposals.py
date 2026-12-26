@@ -187,16 +187,31 @@ class HypothesisProposal(StrictModel):
     )
 
 
+_EditText = Annotated[Text | None, WithJsonSchema(TypeAdapter(Text).json_schema())]
+_EditTargets = Annotated[
+    FaultTargets | None, WithJsonSchema(TypeAdapter(FaultTargets).json_schema())
+]
+
+
 class HypothesisUpdate(StrictModel):
     """One new hypothesis or edits to a current hypothesis version."""
 
     ref: Annotated[Ref | None, WithJsonSchema({"type": "string", "pattern": r"^H[1-9][0-9]*@[1-9][0-9]*$"})] = Field(
-        default=None, pattern=r"^hyp:[^@]+@[1-9][0-9]*$"
+        default=None, pattern=r"^hyp:[^@]+@[1-9][0-9]*$",
+        description="Omit to create. To revise, " + _HYPOTHESIS_REF,
     )
-    mechanism: Text | None = None
-    rationale: Text | None = None
-    fault_targets: FaultTargets | None = None
-    sources: tuple[Ref, ...] = Field(default=(), max_length=8)
+    mechanism: _EditText = Field(
+        default=None, description="Required to create. Explain how the suspected fault could cause the symptoms.",
+    )
+    rationale: _EditText = Field(
+        default=None, description="Explain why this mechanism is plausible and what remains uncertain.",
+    )
+    fault_targets: _EditTargets = Field(
+        default=None, description="Suspected fault locations. " + _DEVICES,
+    )
+    sources: tuple[Ref, ...] = Field(
+        default=(), max_length=8, description=_BASIS + " Omit if no sources are available yet.",
+    )
 
     @field_validator("ref", "mechanism", "rationale", "fault_targets", mode="before")
     @classmethod
@@ -215,9 +230,13 @@ class HypothesisUpdate(StrictModel):
 
 
 class UpdateHypothesis(StrictModel):
-    """Create or revise up to eight hypotheses atomically."""
+    """Create or revise exactly one fault hypothesis per call."""
 
-    hypotheses: tuple[HypothesisUpdate, ...] = Field(min_length=1, max_length=8)
+    hypotheses: tuple[HypothesisUpdate, ...] = Field(
+        min_length=1, max_length=1,
+        description="Create with mechanism and no ref, or revise with ref and at least one edit. "
+                    "Omit unused fields instead of passing null.",
+    )
 
 
 class RecordHypotheses(StrictModel):
@@ -231,12 +250,6 @@ class RecordHypotheses(StrictModel):
         min_length=1, max_length=8,
         description="Distinct candidate mechanisms to record together.",
     )
-
-
-_EditText = Annotated[Text | None, WithJsonSchema(TypeAdapter(Text).json_schema())]
-_EditTargets = Annotated[
-    FaultTargets | None, WithJsonSchema(TypeAdapter(FaultTargets).json_schema())
-]
 
 
 class ReviseHypothesis(StrictModel):
