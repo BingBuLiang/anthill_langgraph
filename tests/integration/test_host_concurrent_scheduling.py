@@ -9,7 +9,7 @@ from time import time
 import httpx
 import pytest
 from test_communication_runtime import allow, create, handoff, inform, pin, role, run
-from test_hva_runtime import hypotheses, request
+from test_hva_runtime import request
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose, inconclusive
 from test_runtime_p2a import ABSTAIN
 
@@ -26,6 +26,15 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 FINISH = ("finish_diagnosis", {"results": ["R1"]})
 CALL = BudgetResource.LLM_CALL
+
+
+def hypotheses(count):
+    return "update_hypothesis", {
+        "hypotheses": [
+            {"mechanism": f"Closure blocks path {i}.", "fault_targets": ["EXAMPLE"]}
+            for i in range(count)
+        ]
+    }
 
 
 @pytest.fixture
@@ -225,8 +234,10 @@ async def test_overlapping_delegation(store, monkeypatch, transport, mode):
             if mode == "cancel":
                 return [("cancel_request", {"request_id": "Q1"}), WAIT]
             if mode == "revise":
-                [ref] = owner_views[1]["projection"]["feedback"][0]["result"]["hypotheses"]
-                return [("revise_hypothesis", {"ref": ref, "mechanism": "Changed path."}), WAIT]
+                [created] = owner_views[1]["projection"]["feedback"][0]["hypotheses"]
+                ref = created["ref"]
+                return [("update_hypothesis", {"hypotheses": [
+                    {"ref": ref, "mechanism": "Changed path."}]}), WAIT]
         return [WAIT]
 
     async with asyncio.timeout(10):
@@ -263,8 +274,9 @@ async def test_overlapping_delegation(store, monkeypatch, transport, mode):
         assert sum(incoming["sequence"] in e["confirmed"] for e in events
                    if e["kind"] == "delivery") == 1
     else:
-        [revision] = [e for e in events if e.get("name") == "revise_hypothesis"]
-        assert revision["result"]["current"].endswith("@2")
+        [revision] = [e for e in events if e.get("name") == "update_hypothesis"
+                      and e["feedback"]["hypotheses"][0]["outcome"] == "REVISED"]
+        assert revision["feedback"]["hypotheses"][0]["ref"].endswith("@2")
         with store.transaction(write=False) as tx:
             [old] = formal_reports(tx, CASE)
             assert old["hypothesis"].endswith("@1")

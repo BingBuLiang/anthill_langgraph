@@ -142,7 +142,7 @@ async def test_undelivered_terminal(tmp_path, monkeypatch, failure):
     )
 
 
-@pytest.mark.parametrize("budget", [70_000, 39_000, 38_750, 38_500])
+@pytest.mark.parametrize("budget", [70_000, 36_500, 36_000, 35_500])
 async def test_review_capacity(tmp_path, monkeypatch, budget):
     store = SQLiteDomainStore(tmp_path / "capacity.db")
     limit = budget + len(AgentRoleRegistry.from_package().get(GDA).instructions.encode())

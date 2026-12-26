@@ -36,7 +36,7 @@ from anthill.context.history import (
 from anthill.context.ledger import compact_ledger, investigation_view
 from anthill.context.material_ranges import Source
 from anthill.context.observation import (
-    observation_index, recoverable_observations, visible_observations,
+    observation_index, observation_ranges, recoverable_observations, visible_observations,
 )
 from anthill.context.topology import focused_devices
 from anthill.context.working_set_projection import (
@@ -71,7 +71,7 @@ from anthill.host.history import (
 )
 from anthill.host.inference import current_attempt
 from anthill.host.instances import Workspace
-from anthill.host.policy import owns_diagnostic_task
+from anthill.host.policy import authorize_observation, owns_diagnostic_task
 from anthill.reasoning.graph import load_task_graph, resolve_target, statement_at
 from anthill.topology.versions import entity_ref, topology_id, topology_version
 
@@ -510,6 +510,8 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         state = {**state, "_native_turns": native_replies, "folded": [], "compact": [],
                  "repeated_content_sources": {}}
     case, selection, observations = snapshot(tx, case_id)
+    observations = [row for row in observations
+                    if row.case_id == case_id and authorize_observation(case.task, row)]
     instance = tx.instances(case_id)[actor]
     role = instance["capability"]
     structure = selection.citation_basis()
@@ -583,6 +585,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             )
             view.update(fields)
         _omit_arguments(view, revision)
+        observation_ranges(tx, case_id, actor, observations, view)
         manifest = revision["presentation"]
         manifest["ws_protected_before"] = protection_rows(choice.protected_before)
         for cut in reductions:

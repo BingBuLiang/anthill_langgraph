@@ -28,7 +28,7 @@ def request(hypothesis, instruction):
 
 
 def hypotheses(count):
-    return "record_hypotheses", {
+    return "update_hypothesis", {
         "hypotheses": [
             {"mechanism": f"Closure blocks path {i}.", "fault_targets": ["EXAMPLE"]}
             for i in range(count)
@@ -59,7 +59,7 @@ async def test_handoff_three_verifiers_revision_and_finish(tmp_path, monkeypatch
             if n == 3:
                 return [
                     (
-                        "record_claims",
+                        "update_claim",
                         {
                             "claims": [
                                 {"statement": "The state is closed.", "sources": ["E1"]},
@@ -86,19 +86,19 @@ async def test_handoff_three_verifiers_revision_and_finish(tmp_path, monkeypatch
             append_observation(store)
             return [hypotheses(3), RECORD_SAMPLE]
         if n == 2:
-            targets.extend(feedback[0]["result"]["hypotheses"])
+            targets.extend(item["ref"] for item in feedback[0]["hypotheses"])
             return [request(h, "Verify the path.") for h in ("H1", "H2", "H3")] + [WAIT]
         if n == 3:
             reports.update((e["message"]["request_id"], e["message"]) for e in ctx["events"])
             assert list(reports) == ["Q1", "Q2", "Q3"]
             return [
                 (
-                    "revise_hypothesis",
-                    {"ref": targets[0], "mechanism": "Closed input blocks receipt."},
+                    "update_hypothesis",
+                    {"hypotheses": [{"ref": targets[0], "mechanism": "Closed input blocks receipt."}]},
                 )
             ]
         if n == 4:
-            targets.append(feedback[0]["result"]["current"])
+            targets.append(feedback[0]["hypotheses"][0]["ref"])
             assert targets[-1] == targets[0].removesuffix("@1") + "@2"
             return [request("H1", "Verify the revised path."), WAIT]
         if n == 5:
@@ -170,7 +170,7 @@ async def test_queued_intents_and_sibling_progress(tmp_path, monkeypatch, mode):
         if not ctx["projection"]["feedback"] and not notices:
             return [hypotheses(2)]
         feedback = ctx["projection"]["feedback"]
-        if feedback and feedback[0]["name"] == "record_hypotheses":
+        if feedback and feedback[0]["name"] == "update_hypothesis":
             requests = [
                 request("H1", "First"),
                 request("H1", "Second"),
@@ -233,7 +233,7 @@ async def test_two_verified_results_with_shared_claim(tmp_path, monkeypatch):
                 if feedback[0]["name"] == "record_evidence":
                     return [
                         (
-                            "record_claims",
+                            "update_claim",
                             {
                                 "claims": [
                                     {"statement": "State closed.", "sources": ["E1"]},
@@ -271,8 +271,8 @@ async def test_two_verified_results_with_shared_claim(tmp_path, monkeypatch):
         if not feedback:
             append_observation(store)
             return [hypotheses(2), RECORD_SAMPLE]
-        if feedback[0]["name"] == "record_hypotheses":
-            targets.extend(feedback[0]["result"]["hypotheses"])
+        if feedback[0]["name"] == "update_hypothesis":
+            targets.extend(item["ref"] for item in feedback[0]["hypotheses"])
             return [request("H1", "Review input."), WAIT]
         if feedback[0]["result"] == "R1":
             progress = feedback[0]["diagnostic_progress"]
@@ -334,7 +334,7 @@ async def test_first_assignment_rolls_back_and_recovers(tmp_path, monkeypatch):
         feedback = ctx["projection"]["feedback"]
         if not feedback:
             return [hypotheses(1)]
-        if feedback[0]["name"] == "record_hypotheses":
+        if feedback[0]["name"] == "update_hypothesis":
             return [request("H1", "Investigate."), WAIT]
         if ctx["events"]:
             return [("save_diagnosis", {"kind": "ABSTAIN", "reason": "No evidence."})]
@@ -393,7 +393,7 @@ async def test_queued_verification_survives_multiple_reassignments(tmp_path, mon
         if ctx["capability"] == GDA:
             if not ctx["projection"]["feedback"] and not notices:
                 return [hypotheses(1)]
-            if ctx["projection"]["feedback"][0]["name"] == "record_hypotheses":
+            if ctx["projection"]["feedback"][0]["name"] == "update_hypothesis":
                 return [request("H1", part) for part in ("First", "Second", "Third")] + [WAIT]
             if len(notices) == 3:
                 return [WAIT]
@@ -466,7 +466,7 @@ async def test_stalled_verifier_reuses_investigation_and_finishes(tmp_path, monk
             if n == 1:
                 return [RECORD_SAMPLE]
             if n == 2:
-                return [("record_claims", {"claims": [{"statement": "State closed.", "sources": ["E1"]}]})]
+                return [("update_claim", {"claims": [{"statement": "State closed.", "sources": ["E1"]}]})]
             return [("read_observation", {"purpose": "Verify closure.", "observation": "O1"})]
         assert actor == "A4"
         if n == 1:

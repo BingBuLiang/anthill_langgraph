@@ -18,7 +18,7 @@ from test_diagnostic_ledger import (
     topology,
     update,
 )
-from test_ledger_w2 import claim, hypothesis, record, request, save
+from test_ledger_w2 import claim, request, save
 from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT, inconclusive, stored_pin
 from test_runtime_p2a import ABSTAIN
 from test_structural_assertions_k4 import SCOPING
@@ -49,7 +49,7 @@ def workflow(after_save, *, scope=("B",), initial=()):
             return {1: [topology()], 2: [query()], 3: [handoff(*scope)]}[n]
         if role == HVA:
             if n == 1:
-                return [record(claim("B is down."))]
+                return [("update_claim", {"claims": [claim("B is down.")]})]
             if not ctx["inbound"]:
                 return [WAIT]
             [rid] = ctx["inbound"]
@@ -65,7 +65,8 @@ def workflow(after_save, *, scope=("B",), initial=()):
         if n == 2:
             return [RECORD_SAMPLE]
         if n == 3:
-            return [hypothesis("B cannot forward.", "E1"), *initial]
+            return [("update_hypothesis", {"hypotheses": [{"mechanism": "B cannot forward.",
+                                                               "fault_targets": ["B"], "sources": ["E1"]}]}), *initial]
         if n == 4:
             return [request("H1", "E1"), WAIT]
         if n == 5:
@@ -196,7 +197,7 @@ async def test_saved_result_does_not_authorize_bad_ledger(tmp_path, monkeypatch,
                 elif damage == "note":
                     db.execute("UPDATE diagnostic_ledger SET note=' ' WHERE feature='Peer'")
                 else:
-                    pin = actions(store, "record_hypotheses")[0]["result"]["hypotheses"][0]
+                    pin = stored_pin(store, actions(store, "update_hypothesis")[0]["feedback"]["hypotheses"][0]["ref"])
                     refs = {"refs": "[]", "hypothesis": f'["{pin}"]',
                             "mixed": '["E1","E999"]'}[damage]
                     db.execute("UPDATE diagnostic_ledger SET refs=? WHERE feature='Peer'", (refs,))
@@ -421,7 +422,8 @@ async def test_indirect_basis_at_finish(tmp_path, monkeypatch, expire):
     fresh = anchors.observation_fresh
     extra = iter([[read(COMMAND, "D")],
                   [("record_evidence", {"observation_id": "O2", "line_ranges": [[1, 1]]})],
-                  [record(claim("D down.", "E2", name="down"), claim("Peer down.", "local:down"))]])
+                  [("update_claim", {"claims": [claim("D down.", "E2")]})],
+                  [("update_claim", {"claims": [claim("Peer down.", "C2@1")]})]])
     pin = []
 
     def attempt(n, ctx):
@@ -454,7 +456,7 @@ async def test_indirect_basis_at_finish(tmp_path, monkeypatch, expire):
         if ctx["capability"] == HVA and "Q2" in ctx["inbound"]:
             if step := next(extra, None):
                 return step
-            pin.append(ctx["projection"]["feedback"][0]["result"]["claims"][1])
+            pin.append(ctx["projection"]["feedback"][0]["claims"][0])
             return [("inform", dict(receiver=GDA, note="Check D.", references=pin)),
                     inconclusive("Q2", "D down."), WAIT]
         return base(ctx)

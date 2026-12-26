@@ -18,8 +18,8 @@ from anthill.communication.tools import (
     HandoffReferencesDenied,
     communication_rejection,
 )
-from anthill.context.feedback import REPEATED_DENIAL, rejection_signature
-from anthill.context.material_ranges import Ranges
+from anthill.context.feedback import REPEATED_DENIAL, action_identity, rejection_signature
+from anthill.context.material_ranges import Ranges, Source, Span
 from anthill.context.tools import PERMISSION_GUIDANCE as CONTEXT_GUIDANCE
 from anthill.contracts.references import ReferenceIssue
 from anthill.evidence.coverage import range_gaps
@@ -69,6 +69,10 @@ PUBLIC_PERMISSION_GUIDANCE = EVIDENCE_GUIDANCE | NETWORK_GUIDANCE | CONTEXT_GUID
 
 def material_action(action):
     """Legacy read that can supply new raw material to the current context."""
+    if action["outcome"] == "EXECUTED" and "feedback" in action:
+        from anthill.context.working_set_facts import feedback_material
+
+        return any(feedback_material(action))
     if action["outcome"] == "EXECUTED" and (action.get("runtime_facts") or {}).get("material_ref"):
         return True
     result = action.get("result")
@@ -107,7 +111,13 @@ def recovery_progress(event):
     if event["outcome"] != "EXECUTED":
         return False
     facts = event.get("runtime_facts") or {}
-    if "search_key" in facts:
+    if event["name"] in {"read_cli", "load_skill"}:
+        return False
+    if "search_key" in facts or "created_refs" in facts:
+        return False
+    if "feedback" in event and event["name"] in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS | {
+        "read_evidence",
+    }:
         return False
     if event["name"] in COGNITION_WRITE_TOOLS:
         changed = facts.get("cognition_changed", False)
@@ -125,10 +135,6 @@ def recovery_progress(event):
     legacy_reuse = event["name"] in OBSERVATION_READ_ACTIONS and result.get("reused")
     if result.get("_redelivered", legacy_reuse):
         return False
-    if event["name"] == "read_cli" and (
-        result.get("error_code") or result.get("cli_status") not in {None, "OUTPUT_PRESENT"}
-    ):
-        return False
     return not (
         result.get("status") in {"REJECTED", "FAILED", "READ_FAILED", "UNCHANGED",
                                  "ALREADY_VISIBLE", "REUSED_QUERY", "ALL_OBSERVATION_TEXT_DELIVERED"}
@@ -138,14 +144,30 @@ def recovery_progress(event):
     )
 
 
-def material_progress(action, prior, delta):
+def _source_identity(source, by_id):
+    observation = by_id.get(source.observation_id)
+    if (observation and observation.case_id == source.case_id
+            and any(ref.stream == source.stream and ref.digest == source.blob_digest
+                    for ref in observation.outputs)):
+        return (observation.case_id, observation.device, observation.command,
+                source.stream, source.blob_digest)
+    # Without verified source facts, never merge distinct observations.
+    return (source.case_id, source.observation_id, None, source.stream, source.blob_digest)
+
+
+def canonical_material(ranges, by_id):
+    """Compare verified bytes by their origin, retaining IDs when origin is unknown."""
+    return Ranges(Span(Source(s.source.case_id, repr(_source_identity(s.source, by_id)),
+                              s.source.blob_digest, s.source.stream), s.start, s.end)
+                  for s in ranges.spans)
+
+
+def material_progress(action, prior, delta, *, by_id):
     """Progress fact for one material action within an existing read basis."""
     if action["name"] == "query_topology":
         return False
     if material_action(action):
-        if action["name"] == "read_cli" and new_observation(action_result(action)):
-            return True
-        return bool(delta - prior.seen)
+        return bool(canonical_material(delta, by_id) - canonical_material(prior.seen, by_id))
     return recovery_progress(action)
 
 
@@ -157,7 +179,24 @@ def scoping_progress(event, *, by_id, seen, archive_intervals):
     if not isinstance(result, dict):
         return False
     name = event["name"]
-    reset = bool((event.get("runtime_facts") or {}).get("created_refs"))
+    reset = False
+    if "feedback" in event:
+        from anthill.context.working_set_facts import feedback_material
+
+        for row, _ in feedback_material(event):
+            observation = by_id.get(row["observation_id"])
+            if observation and observation.status != "SUCCEEDED":
+                continue
+            if not observation:
+                key = (None, row["observation_id"], None, row["stream"], row["_archive_digest"])
+            else:
+                key = _source_identity(Source(observation.case_id, row["observation_id"],
+                                              row["_archive_digest"], row["stream"]), by_id)
+            ranges = archive_intervals.setdefault(key, [])
+            start, end = row["start_byte"], row["end_byte"]
+            reset |= bool(range_gaps((start, end), ranges))
+            ranges.append((start, end, ""))
+        return reset or name in TOPOLOGY_WRITE_EVENTS and topology_changed(event)
     new_region = None
     if name in OBSERVATION_READ_ACTIONS | {"read_cli"} and "text" in result:
         observation = by_id.get(result.get("observation_id"))
@@ -166,21 +205,25 @@ def scoping_progress(event, *, by_id, seen, archive_intervals):
         if (digest and result.get("observation_id") and type(start) is int and type(end) is int
                 and 0 <= start < end
                 and (not observation or observation.status == "SUCCEEDED")):
-            key = (result["observation_id"], result.get("stream"), digest)
+            key = (_source_identity(Source(observation.case_id, result["observation_id"], digest,
+                                           result.get("stream")), by_id) if observation else
+                   (None, result["observation_id"], None, result.get("stream"), digest))
             ranges = archive_intervals.setdefault(key, [])
             new_region = bool(range_gaps((start, end), ranges))
             ranges.append((start, end, ""))
     if name == "read_cli":
         if new_observation(result):
             # A refreshed request can produce the same capture under a new observation ID.
-            request = result.get("request", {})
             observation = by_id.get(result["observation_id"])
             digest = result.get("_archive_digest")
             if not digest and observation:
                 digest = next((ref.digest for ref in observation.outputs
                                if ref.stream == "stdout"), None)
-            key = (name, request.get("device"), request.get("command"),
-                   digest or result["observation_id"])
+            if observation and digest and any(ref.stream == "stdout" and ref.digest == digest
+                                              for ref in observation.outputs):
+                key = (name, observation.case_id, observation.device, observation.command, digest)
+            else:
+                key = (name, result["observation_id"])
             if key not in seen:
                 reset = True
                 seen.add(key)
@@ -205,7 +248,17 @@ def scoping_progress(event, *, by_id, seen, archive_intervals):
 
 def verifier_action_fact(event, calls):
     """Return (accepted, key) for one action during repeated-verifier stall detection."""
-    result = event.get("result")
+    result = action_result(event)
+    facts = event.get("runtime_facts") or {}
+    if (event["name"] == "search_observations" and event["outcome"] == "EXECUTED"
+            and isinstance(result, dict) and "feedback" in event
+            and result.get("status") == "SUCCEEDED"):
+        call = calls().get((event["turn"], event["ordinal"]))
+        if not call or not isinstance(facts.get("search_sources"), list):
+            return False, None
+        return True, ("REPEATED_SEARCH", action_identity(call)[0],
+                      repr(facts["search_sources"]), repr(result.get("matches")),
+                      result.get("next_page"), result.get("truncated"))
     if (event["name"] in OBSERVATION_SEARCH_ACTIONS and event["outcome"] == "EXECUTED"
             and isinstance(result, dict) and result.get("status") == "REUSED_QUERY"):
         return True, ("REPEATED_SEARCH", result["observation_id"], result["archive_revision"],

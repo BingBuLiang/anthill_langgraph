@@ -84,7 +84,7 @@ async def test_q37_verifier_connect_timeout(store, monkeypatch, limit, failures,
         if n == 1:
             return [
                 (
-                    "record_hypotheses",
+                    "update_hypothesis",
                     {
                         "hypotheses": [
                             {"mechanism": mechanism, "fault_targets": [device]},
@@ -107,7 +107,7 @@ async def test_q37_verifier_connect_timeout(store, monkeypatch, limit, failures,
                 assert not tx.relations(CASE)
             if revise:
                 return [
-                    ("revise_hypothesis", {"ref": "H1@1", "mechanism": mechanism + " Check Gi1."})
+                    ("update_hypothesis", {"hypotheses": [{"ref": "H1@1", "mechanism": mechanism + " Check Gi1."}]})
                 ]
             return [verify(1), WAIT]
         if revise and n == 4:
@@ -379,7 +379,7 @@ async def test_q37_concurrent_ledger_refresh(store, monkeypatch):
             assert next(row for row in ledger if row["device"] == device)["status"] == "INVESTIGATING"
             return [inconclusive("Q1", "More evidence needed."), WAIT]
         if calls[GDA] == 1:
-            return [("record_hypotheses", {"hypotheses": [
+            return [("update_hypothesis", {"hypotheses": [
                 {"mechanism": "NAT inside on Internet port.", "fault_targets": [device]}
             ]})]
         if calls[GDA] == 2:
@@ -458,7 +458,7 @@ async def test_wire_ledger_race_is_bounded_per_turn(store, monkeypatch, role, ch
             assert ctx["inbound"] == ["Q1"]
             return [inconclusive("Q1", "More evidence needed."), WAIT]
         if calls[GDA] == 1:
-            return [("record_hypotheses", {"hypotheses": [
+            return [("update_hypothesis", {"hypotheses": [
                 {"mechanism": "Routing loop at B.", "fault_targets": ["B"]}
             ]})]
         if calls[GDA] == 2:

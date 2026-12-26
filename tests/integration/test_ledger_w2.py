@@ -6,7 +6,7 @@ import pytest
 from test_ca_a_structural_discovery import query, read, run_captures
 from test_diagnostic_ledger import COMMAND, actions, handoff, item, rows, topology, update
 from test_runtime_evaluation import (
-    CASE, GDA, HVA, RECORD_SAMPLE, WAIT, inconclusive, proposal, stored_pin,
+    CASE, GDA, HVA, RECORD_SAMPLE, WAIT, feedback_from_wire, inconclusive, proposal, stored_pin,
 )
 from test_structural_assertions_k4 import SCOPING
 
@@ -21,15 +21,17 @@ from anthill.reasoning.tools import recover_cognition
 
 
 def claim(text, source="E1", **fields):
+    if "revise" in fields:
+        fields["ref"] = fields.pop("revise")
     return dict(statement=text, sources=[source], **fields)
 
 
 def record(*claims, **fields):
-    return "record_claims", dict(claims=list(claims), **fields)
+    return "update_claim", dict(claims=list(claims), **fields)
 
 
 def hypothesis(text, *sources, device="B"):
-    return "record_hypotheses", {
+    return "update_hypothesis", {
         "hypotheses": [
             dict(mechanism=text, fault_targets=[device], sources=list(sources)),
         ]
@@ -126,19 +128,19 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
         turns[actor] += 1
         n = turns[actor]
         view = ctx["projection"]
-        feedback = view["feedback"]
+        feedback = feedback_from_wire(ctx, bodies[-1])
         menu = {t["function"]["name"]: t["function"] for t in bodies[-1]["tools"]}
         assert bodies[-1]["messages"][0] == {
             "role": "system",
             "content": roles.get(role).instructions,
         }
         assert {"record_evidence", "query_topology", "read_cli"} <= menu.keys()
-        assert ("record_claims" in menu) == (role == HVA)
+        assert ("update_claim" in menu) == (role == HVA)
         assert ("update_ledger" in menu) == (role == GDA)
         ledger = view.get("diagnostic_ledger")
         if role == SCOPING:
             assert {"record_topology", "correct_topology", "handoff"} <= menu.keys()
-            assert not {"record_hypotheses", "save_diagnosis"} & menu.keys()
+            assert not {"update_hypothesis", "save_diagnosis"} & menu.keys()
             assert ledger is None
             return {
                 1: [topology(), record(claim("Forbidden")), hypothesis("Forbidden.")],
@@ -147,7 +149,7 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
             }[n]
         if role == HVA:
             assert {"report", "inform"} <= menu.keys()
-            assert not {"record_hypotheses", "save_diagnosis"} & menu.keys()
+            assert not {"update_hypothesis", "save_diagnosis"} & menu.keys()
             [rid] = ctx["inbound"]
             assert len(rows(store)) == 7
             assert ctx["task"] == question
@@ -166,7 +168,7 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                         record(claim("B permits the flow."), claim("PBR redirects.", "E2")),
                     ]
                 assert n == 4
-                refs["c1"], refs["c2"] = feedback[0]["result"]["claims"]
+                refs["c1"], refs["c2"] = feedback[0]["claims"]
                 return [
                     (
                         "inform",
@@ -200,7 +202,7 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                         "report",
                         dict(
                             request_id=rid,
-                            references=feedback[0]["result"]["claims"],
+                            references=feedback[0]["claims"],
                             coverage="FULL_MECHANISM",
                             verdict="SUPPORTED",
                             reason="The disabled port independently prevents return traffic.",
@@ -238,8 +240,10 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                     record(claim("Redirected traffic hits the down hop.", refs["c1"])),
                 ]
             assert n == 2
-            assert feedback[0]["reason_code"] == "COGNITION_EDIT_FORBIDDEN"
-            [refs["own"]] = feedback[1]["result"]["claims"]
+            assert feedback[0]["status"] == "FAILED"
+            assert feedback[0]["errors"][0]["path"] == "claims[1].ref"
+            assert "you produced" in feedback[0]["errors"][0]["message"]
+            [refs["own"]] = feedback[1]["claims"]
             return [
                 (
                     "report",
@@ -254,8 +258,7 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                 WAIT,
             ]
         assert {
-            "record_hypotheses",
-            "revise_hypothesis",
+            "update_hypothesis",
             "save_diagnosis",
             "finish_diagnosis",
             "request",
@@ -272,10 +275,10 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
             assert all(f["status"] == "PENDING" for f in progress.values())
             return [RECORD_SAMPLE, record(claim("Not yet delivered."))]
         if n == 3:
-            assert feedback[1]["outcome"] == "REJECTED"
+            assert feedback[1]["status"] == "FAILED" and feedback[1]["errors"][0]["path"] == "function.name"
             return [hypothesis("Security policy blocks the flow.", "E1")]
         if n == 4:
-            refs["h1"] = feedback[0]["result"]["hypotheses"][0]
+            refs["h1"] = feedback[0]["hypotheses"][0]["ref"]
             return [
                 save(refs["h1"]),
                 request(refs["h1"], "E1"),
@@ -294,8 +297,8 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
                 hypothesis("PBR directs the flow to the down hop.", refs["c2"], refs["c1"]),
             ]
         if n == 6:
-            assert feedback[0]["outcome"] == "REJECTED"
-            refs["h2"] = feedback[1]["result"]["hypotheses"][0]
+            assert feedback[0]["status"] == "FAILED" and feedback[0]["errors"][0]["path"] == "function.name"
+            refs["h2"] = feedback[1]["hypotheses"][0]["ref"]
             return [
                 update(
                     item("B", "PBR", "INVESTIGATING", refs=[refs["h2"], refs["c2"]]),
@@ -343,7 +346,7 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
             if n == 11:
                 return [hypothesis("Disabled port blocks the return path.", "E3", device="C")]
             if n == 12:
-                [refs["h3"]] = feedback[0]["result"]["hypotheses"]
+                refs["h3"] = feedback[0]["hypotheses"][0]["ref"]
                 return [request(refs["h3"], "E3"), WAIT]
             if n == 13:
                 report = ctx["events"][0]["message"]
@@ -386,14 +389,14 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
             assert progress["Routing"]["status"] == "PENDING"
             assert feedback[0]["reason_code"] == "COVERAGE_REVIEW"
             if invalidate == "hypothesis":
-                return [("revise_hypothesis", {"ref": refs["h2"], "mechanism": "New route."})]
+                return [("update_hypothesis", {"hypotheses": [{"ref": refs["h2"], "mechanism": "New route."}]})]
             return [resolve_coverage()]
         if n == 12 and not invalidate:
             assert feedback[0]["status"] == "UPDATED"
             assert_resolved_coverage()
             return [("finish_diagnosis", {"results": ["R1"]})]
         if n == 12 and invalidate == "hypothesis":
-            new = feedback[0]["result"]["current"]
+            new = feedback[0]["hypotheses"][0]["ref"]
             assert new.endswith("@2")
             return [save(new, refs["report"])]
         if n == 13 and invalidate == "hypothesis":
@@ -437,10 +440,10 @@ async def test_independent_discovery_and_result(tmp_path, monkeypatch, invalidat
             (loc.device, loc.object) for r in result.diagnosis_result.results for loc in r.locations
         ] == [("B", "B next hop"), ("C", "return port")]
         return
-    for name in ("record_claims", "record_hypotheses"):
+    for name in ("update_claim", "update_hypothesis"):
         denied = actions(store, name)[0]
-        assert denied["reason_code"] == "INVALID_ACTION"
-        assert denied["detail"][0]["field_path"] == "function.name"
+        assert denied["reason_code"] == "TOOL_NOT_EXPOSED"
+        assert denied["feedback"]["errors"][0]["path"] == "function.name"
     assert len(actions(store, "inform")) == 1
     assert rows(store)[2]["refs"] == [refs["h2"], refs["c2"]]
     attempts = actions(store, "finish_diagnosis")
@@ -492,7 +495,7 @@ async def test_general_has_no_claim_tool_even_with_delivered_evidence(tmp_path, 
     bodies = []
 
     def respond(ctx):
-        assert "record_claims" not in {t["function"]["name"] for t in bodies[-1]["tools"]}
+        assert "update_claim" not in {t["function"]["name"] for t in bodies[-1]["tools"]}
         if len(bodies) == 1:
             append_observation(store)
             return [RECORD_SAMPLE]
@@ -503,11 +506,12 @@ async def test_general_has_no_claim_tool_even_with_delivered_evidence(tmp_path, 
                 hypothesis("Closure.", "E1", device="EXAMPLE"),
             ]
         if len(bodies) == 3:
-            assert ctx["projection"]["feedback"][0]["reason_code"] == "INVALID_ACTION"
+            denied = feedback_from_wire(ctx, bodies[-1])[0]
+            assert denied["status"] == "FAILED" and denied["errors"][0]["path"] == "function.name"
             [edge] = ctx["projection"]["cognition"]["relations"]
             return [("retract_relation", {"relation_ref": edge["ref"], "reason": "Wrong basis."})]
         if len(bodies) == 4:
-            assert ctx["projection"]["feedback"][0]["result"]["status"] == "RETRACTED"
+            assert feedback_from_wire(ctx, bodies[-1])[0]["status"] == "RETRACTED"
         return [WAIT]
 
     await diagnose(store, monkeypatch, respond, submitted=bodies)
@@ -527,7 +531,7 @@ async def test_claim_grant_follows_configured_tools(tmp_path, monkeypatch):
     writer = replace(
         registry.get(GDA),
         definition_id="fixture.writer",
-        tool_tags=("record_evidence", "record_claims", "save_diagnosis", "wait"),
+        tool_tags=("record_evidence", "update_claim", "save_diagnosis", "wait"),
     )
     roles = AgentRoleRegistry([*(registry.get(k) for k in registry.ids()), writer])
     store = SQLiteDomainStore(tmp_path / "configured.db")
@@ -535,7 +539,7 @@ async def test_claim_grant_follows_configured_tools(tmp_path, monkeypatch):
 
     def respond(ctx):
         menu = {tool["function"]["name"] for tool in bodies[-1]["tools"]}
-        assert "record_claims" in menu and "record_hypotheses" not in menu
+        assert "update_claim" in menu and "update_hypothesis" not in menu
         if len(bodies) == 1:
             append_observation(store)
             return [RECORD_SAMPLE]
@@ -546,8 +550,8 @@ async def test_claim_grant_follows_configured_tools(tmp_path, monkeypatch):
     await diagnose(
         store, monkeypatch, respond, roles=roles, root=writer.definition_id, submitted=bodies
     )
-    assert actions(store, "record_claims")[0]["outcome"] == "EXECUTED"
-    assert actions(store, "record_hypotheses")[0]["reason_code"] == "INVALID_ACTION"
+    assert actions(store, "update_claim")[0]["outcome"] == "EXECUTED"
+    assert actions(store, "update_hypothesis")[0]["reason_code"] == "TOOL_NOT_EXPOSED"
     with store.transaction(write=False) as tx:
         graph = load_task_graph(tx, CASE, tx.execution(CASE)[0])
         assert graph and not graph.hypothesis_refs
@@ -585,7 +589,7 @@ async def test_same_role_and_foreign_graph(tmp_path, monkeypatch):
             if n == 2:
                 assert "E1" in ctx["projection"]["material_refs"]
                 calls: list[tuple[str, dict]] = [
-                    ("revise_hypothesis", {"ref": refs["h"], "mechanism": "Wrong author."})
+                    ("update_hypothesis", {"hypotheses": [{"ref": refs["h"], "mechanism": "Wrong author."}]})
                 ]
                 if actor == actors["T1"]:
                     calls.extend(
@@ -604,7 +608,7 @@ async def test_same_role_and_foreign_graph(tmp_path, monkeypatch):
         if n == 3:
             return [hypothesis("Same mechanism.", "E1")]
         if n == 4:
-            refs["h"] = feedback[0]["result"]["hypotheses"][0]
+            refs["h"] = feedback[0]["hypotheses"][0]["ref"]
             return [query()]
         return [WAIT]
 
@@ -618,9 +622,10 @@ async def test_same_role_and_foreign_graph(tmp_path, monkeypatch):
     )
     assert rows(store)[1]["note"] == "original"
     assert rows(store, "T1")[1]["note"] == "other"
-    edits = actions(store, "revise_hypothesis")
+    edits = [next(a for a in actions(store, "update_hypothesis") if a["actor"] == actor)
+             for actor in actors.values()]
     assert {a["actor"] for a in edits} == set(actors.values())
-    assert all(a["outcome"] == "REJECTED" for a in edits)
+    assert all(a["feedback"]["status"] == "FAILED" for a in edits), edits
     assert actions(store, "request")[0]["outcome"] == "REJECTED"
     with store.transaction(write=False) as tx:
         for task in actors:
@@ -706,7 +711,7 @@ async def test_shared_nat_candidates_keep_independent_claims(tmp_path, monkeypat
             if n == 1:
                 assert "E1" in view["material_refs"]
                 return [record(claim(interpretations[rid]))]
-            [pin] = view["feedback"][0]["result"]["claims"]
+            [pin] = view["feedback"][0]["claims"]
             return [
                 (
                     "report",
@@ -730,7 +735,7 @@ async def test_shared_nat_candidates_keep_independent_claims(tmp_path, monkeypat
                 hypothesis("A reverse mapping diverts replies.", "E1"),
             ]
         if n == 4:
-            targets.extend(a["result"]["hypotheses"][0] for a in view["feedback"])
+            targets.extend(a["hypotheses"][0]["ref"] for a in view["feedback"])
             return [request(targets[0], "E1"), WAIT]
         if n in (5, 6):
             report = ctx["events"][0]["message"]

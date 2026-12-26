@@ -103,9 +103,10 @@ async def test_public_validation_paths_and_mode_requirements(tmp_path, monkeypat
         if len(wires) == 1:
             return [
                 *(("save_diagnosis", {"kind": k}) for k in ("CONCLUDE", "PARTIAL", "ABSTAIN")),
-                *(("revise_hypothesis", {"ref": "hyp:x@1", **edit}) for edit in (
-                    {"mechanism": ""}, {"mechanism": None}, {"fault_targets": ["A", True]},
+                *(("update_hypothesis", {"hypotheses": [edit]}) for edit in (
+                    {"mechanism": ""}, {"mechanism": None}, {"mechanism": "fault", "fault_targets": ["A", True]},
                 )),
+                ("revise_hypothesis", {"ref": "hyp:x@1", "mechanism": "fault"}),
                 ("query_topology", {"purpose": "Check links.", "limit": True}),
                 ("inspect_evidence", {"ref": "O1"}),
                 ("save_diagnosis", {"kind": "BAD"}),
@@ -117,13 +118,21 @@ async def test_public_validation_paths_and_mode_requirements(tmp_path, monkeypat
     await diagnose(store, monkeypatch, respond, submitted=wires)
     assert "handoff" not in {t["function"]["name"] for t in wires[0]["tools"]}
     rows = [json.loads(m["content"]) for m in wires[1]["messages"] if m["role"] == "tool"]
-    assert all(r["outcome"] == "REJECTED" for r in rows)
+    assert all(r["outcome"] == "REJECTED" for r in rows[:3])
     assert [{d["field_path"] for d in r["detail"]} for r in rows[:3]] == [
         {"summary", "locations", "hypothesis", "explains"}, {"summary", "unresolved", "sources"}, {"reason"}
     ]
-    for row, path, hint in zip(rows[3:9], (
-        "mechanism", "mechanism", "fault_targets[1]", "limit", "ref", "kind"
-    ), ("non-empty", "Omit", "string", "1 to 200", "E1", "ABSTAIN"), strict=True):
+    for row, path, hint in zip(rows[3:6], (
+        "hypotheses[0].mechanism", "hypotheses[0].mechanism", "hypotheses[0].fault_targets[1]"
+    ), ("at least 1", "Omit", "string"), strict=True):
+        assert row["status"] == "FAILED"
+        issue = next(e for e in row["errors"] if e["path"] == path)
+        assert hint in issue["message"]
+    assert rows[6]["outcome"] == "REJECTED" and "TOOL_NOT_EXPOSED" in str(rows[6])
+    assert rows[7]["status"] == "FAILED"
+    assert rows[7]["errors"][0]["path"] == "limit" and "1～200" in rows[7]["errors"][0]["message"]
+    for row, path, hint in zip(rows[8:10], ("ref", "kind"), ("E1", "ABSTAIN"), strict=True):
+        assert row["outcome"] == "REJECTED"
         [issue] = row["detail"]
         assert issue["field_path"] == path and hint in issue["message"]
     assert "TOOL_NOT_EXPOSED" in str(rows[-2])
@@ -131,60 +140,115 @@ async def test_public_validation_paths_and_mode_requirements(tmp_path, monkeypat
     assert not any(s in str(rows) for s in ("none_required", "<field>", "Traceback"))
 
 
-async def test_local_claim_name_requires_explicit_selection(tmp_path, monkeypatch):
+async def test_deprecated_claim_aliases_rejected_and_batch_atomic(tmp_path, monkeypatch):
     from test_runtime_evaluation import RECORD_SAMPLE, append_observation
 
     store = SQLiteDomainStore(tmp_path / "alias.db")
     wires = []
-    target = []
-    claims = [{"name": "port", "statement": "Closed", "sources": ["E1"]}]
+    turns = []
+    relation = {"source": "E1", "target": "H1@1", "relation": "SUPPORTS", "reason": "Closed state"}
 
     def respond(ctx):
-        n = len(wires)
         if ctx["capability"] == GDA:
-            if n == 1:
+            if len(wires) == 1:
                 append_observation(store)
                 return [hypotheses(1)]
-            return [request("H1", "Verify"), WAIT] if n == 2 else [WAIT]
-        if n == 3:
-            target.append(ctx["events"][0]["message"]["hypothesis"])
+            return [request("H1", "Verify"), WAIT] if len(wires) == 2 else [WAIT]
+        turns.append(ctx["instance_handle"])
+        if len(turns) == 1:
             return [RECORD_SAMPLE]
-        [event] = ctx["projection"]["feedback"]
-        if n == 5:
-            assert event["result"]["committed"] is False
-            assert "local:port" in str(event["result"])
-            assert "relations[0].source" in str(event)
-        if n in (4, 5):
-            return [("record_claims", {"claims": claims, "relations": [{
-                "source": "port" if n == 4 else "local:port", "target": target[0],
-                "relation": "SUPPORTS", "reason": "Closed state",
-            }]})]
-        assert event["result"]["status"] == "RECORDED"
+        if len(turns) == 2:
+            return [("update_claim", {"claims": [{"name": "port", "statement": "Closed", "sources": ["E1"]}]}),
+                    ("update_claim", {"relations": [{**relation, "source": "local:port"}]}),
+                    ("record_claims", {"claims": []})]
+        if len(turns) == 3:
+            return [("update_claim", {"claims": [{"statement": "Closed", "sources": ["E1"]}],
+                                      "relations": [relation, {**relation, "source": "E999"}]})]
+        if len(turns) == 4:
+            return [("update_claim", {"claims": [{"statement": "Closed", "sources": ["E1"]}],
+                                      "relations": [relation]})]
         return [inconclusive("Q1", "Incomplete"), WAIT]
 
     await diagnose(store, monkeypatch, respond, submitted=wires)
-    assert len(wires) >= 6
+    assert len(set(turns)) == 1 and len(turns) == 5
+    with store.transaction(write=False) as tx:
+        events = tx.diagnosis_events(CASE)
+        actions = [e for e in events if e.get("name") == "update_claim"]
+        assert [a["feedback"]["status"] for a in actions] == ["FAILED", "FAILED", "FAILED", "RECORDED"]
+        assert actions[0]["feedback"]["errors"][0]["path"] == "claims[0].name"
+        assert actions[1]["feedback"]["errors"][0]["path"] == "relations[0].source"
+        assert actions[2]["feedback"]["errors"][0]["path"] == "relations[1].source"
+        assert actions[3]["feedback"]["claims"] == ["C1@1"]
+        assert actions[3]["feedback"]["relations_added"] == 2
+        old = next(e for e in events if e.get("name") == "record_claims")
+        assert old["outcome"] == "REJECTED" and "TOOL_NOT_EXPOSED" in str(old)
+        commits = [e for e in events if e["kind"] == "cognition_committed"
+                   and e["payload"]["producer"]["role"] == HVA]
+        assert len(commits) == 1
+        assert len(commits[0]["payload"]["claims"]) == 1
+        assert any(r["relation"] == "SUPPORTS" for r in commits[0]["payload"]["relations"])
 
 
 async def test_disabled_raw_menu_and_invalid_arguments_for_every_tool(tmp_path, monkeypatch):
     from test_p30_nested_resource_budget import ReadEnvironment
 
     from anthill.agents.registry import AgentRoleRegistry
+    from anthill.host import loop
     from anthill.host.executor import runtime_hooks
-    from anthill.host.exceptions import ModelCallFailed
-    from anthill.host.tools import action_tools, native_action
+    from anthill.host.tools import ACTIONS, action_tools
+    from anthill.tools.registry import is_feedback_entry
     from pydantic import ValidationError
 
     tools = runtime_hooks(
         roles=AgentRoleRegistry.from_package(), read_gateway=None, epochs=None,
     )["tools"]
     names = set(tools) | {t["function"]["name"] for t in action_tools()}
-    assert len(names) == 25 and "update_ledger" in names
-    for name in names:
-        call = {"function": {"name": name, "arguments": '{"private_key":1}'}}
-        with pytest.raises((ModelCallFailed, ValidationError)):
-            _, args = native_action(call, tools)
-            tools[name][1](None, None, None, args)
+    assert names == {
+        "cancel_request", "correct_topology", "finish_diagnosis", "handoff", "inform",
+        "inspect_evidence", "list_commands", "load_skill", "query_topology", "read_cli",
+        "read_observation", "recall_context", "record_evidence", "record_topology", "report",
+        "request", "retract_relation", "save_diagnosis", "search_evidence", "search_observations",
+        "update_claim", "update_hypothesis", "update_ledger", "wait",
+    }
+    assert not {"record_claims", "revise_hypothesis"} & names
+    store = SQLiteDomainStore(tmp_path / "invalid.db")
+    dispatch = loop.dispatch
+    checked = set()
+
+    def check_invalid(tx, case_id, turn, ordinal, **kwargs):
+        actor, reply, _ = tx.turn(case_id, turn)
+        call = reply["tool_calls"][ordinal]
+        name = call["function"]["name"]
+        if name not in names or json.loads(call["function"]["arguments"]) != {"private_key": 1}:
+            return dispatch(tx, case_id, turn, ordinal, **kwargs)
+        if name in ACTIONS:
+            event = dispatch(tx, case_id, turn, ordinal, **kwargs)
+            assert event["outcome"] == "REJECTED" and event["reason_code"] == "INVALID_ACTION", (name, event)
+        else:
+            try:
+                value = tools[name][1](tx, case_id, actor, {"private_key": 1})
+            except ValidationError:
+                assert not is_feedback_entry(tools[name]) or name == "update_ledger"
+            else:
+                if isinstance(value, tuple):
+                    value = value[0]
+                assert is_feedback_entry(tools[name]) and value["status"] == "FAILED", (name, value)
+        checked.add(name)
+        return dispatch(tx, case_id, turn, ordinal, **kwargs)
+
+    sent = False
+
+    def respond(ctx):
+        nonlocal sent
+        if not sent:
+            sent = True
+            return [(name, {"private_key": 1}) for name in sorted(names)]
+        return [WAIT]
+
+    with monkeypatch.context() as scripted:
+        scripted.setattr(loop, "dispatch", check_invalid)
+        await diagnose(store, scripted, respond)
+    assert checked == names
 
     wires = []
     await diagnose(

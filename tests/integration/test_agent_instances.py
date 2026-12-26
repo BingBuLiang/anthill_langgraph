@@ -29,7 +29,7 @@ def test_persistent_instances_and_binding_constraint(tmp_path):
         assert first.blueprint is second.blueprint
         assert first.workspace != second.workspace
         assert (
-            "record_claims" in blueprint.tool_tags and "save_diagnosis" not in blueprint.tool_tags
+            "update_claim" in blueprint.tool_tags and "save_diagnosis" not in blueprint.tool_tags
         )
         with pytest.raises(sqlite3.IntegrityError):
             create_agent(tx, CASE, blueprint, task_id="T0", hypothesis_id="hyp:a")
@@ -107,7 +107,7 @@ async def test_workspace_history_receipts_and_checkpoint_survive_reopen(tmp_path
     ],
 )
 async def test_failure_boundary_and_unbound_inform(tmp_path, monkeypatch, failure):
-    from test_runtime_evaluation import CANDIDATE, GDA, HVA, WAIT, diagnose, inconclusive
+    from test_runtime_evaluation import GDA, HVA, WAIT, diagnose, inconclusive
     from test_runtime_evaluation import CASE as case
 
     from anthill.host import loop
@@ -189,7 +189,9 @@ async def test_failure_boundary_and_unbound_inform(tmp_path, monkeypatch, failur
         assert ctx["capability"] == GDA
         calls.append(ctx)
         if len(calls) == 1:
-            return [("inform", {"receiver": HVA, "note": "Unassigned"}), CANDIDATE]
+            return [("inform", {"receiver": HVA, "note": "Unassigned"}),
+                    ("update_hypothesis", {"hypotheses": [
+                        {"mechanism": "A local condition blocks the operation."}]})]
         if len(calls) == 2:
             with store.transaction(write=False) as tx:
                 assert len(tx.instances(case)) == 1
@@ -201,7 +203,8 @@ async def test_failure_boundary_and_unbound_inform(tmp_path, monkeypatch, failur
             assert notice["reason_code"] == "VERIFICATION_UNAVAILABLE"
             assert notice["can_request_again"] is True
             assert "No REPORT" in notice["guidance"] and "unverified" in notice["guidance"]
-            return [("revise_hypothesis", {"ref": "H1@1", "mechanism": "Changed path."})]
+            return [("update_hypothesis", {"hypotheses": [
+                {"ref": "H1@1", "mechanism": "Changed path."}]})]
         if len(calls) == 4:
             return [("request", {"receiver": HVA, "hypothesis": "H1@2"}), WAIT]
         if len(calls) == 5:

@@ -96,10 +96,10 @@ async def test_feature_handoff_and_verification(tmp_path, monkeypatch):
                 ]
                 return [update(item(feature="OSPF"), item(feature="ACL"),
                                item(feature="NAT", note="Check if translation is required.")),
-                        ("record_hypotheses", {"hypotheses": [
+                        ("update_hypothesis", {"hypotheses": [
                             {"mechanism": "An ACL on B may block the destination."}]})]
             if n == 2:
-                return [("request", {"receiver": "HVA", "hypothesis": "H1"}), WAIT]
+                return [("request", {"receiver": "HVA", "hypothesis": "H1@1"}), WAIT]
             for event in ctx["events"]:
                 if event.get("system", {}).get("kind") == "feature_discovered":
                     notices.append(event["system"])
@@ -287,14 +287,14 @@ async def test_changed_pin_between_handoff_and_first_projection(tmp_path, monkey
             assert topology["observed_features"]["B"] == ["ACL", "OSPF", "NAT"]
             return [window(4, 6)]
         if n == 2:
-            return [("record_hypotheses", {"hypotheses": [
+            return [("update_hypothesis", {"hypotheses": [
                 {"mechanism": "A policy on B could drop the target traffic."}]})]
         return [WAIT]
 
     await run_captures(store, monkeypatch, respond, {"B": {COMMAND: CONFIG}},
                        root=SCOPING, question="B is unreachable.", allow_model_raw_output=True)
     assert notices == [["NAT"], ["QOS"]]
-    assert actions(store, "record_hypotheses")[0]["result"]["status"] == "RECORDED"
+    assert actions(store, "update_hypothesis")[0]["feedback"]["status"] == "UPDATED"
 
 
 def test_pending_keeps_reader_task_and_rejects_unauthorized_feature_edits(tmp_path):
@@ -450,8 +450,8 @@ async def test_request_topology_focus(tmp_path, monkeypatch, targets, fault_targ
     steps = [graph, read(COMMAND, "B"), read(COMMAND, "C"), query(),
              handoff("e1", "e2", "p3", "p4", "B:unknown", "D")]
     hypothesis = {"mechanism": "An ACL on B blocks traffic to C.", "fault_targets": fault_targets}
-    request = {"receiver": "HVA", "hypothesis": "H1", "targets": targets}
-    general = [[("record_hypotheses", {"hypotheses": [hypothesis]})], [("request", request), WAIT]]
+    request = {"receiver": "HVA", "hypothesis": "H1@1", "targets": targets}
+    general = [[("update_hypothesis", {"hypotheses": [hypothesis]})], [("request", request), WAIT]]
 
     def respond(ctx):
         if ctx["capability"] == SCOPING:
@@ -559,10 +559,10 @@ async def test_cli_delta_and_repeat_during_diagnosis(tmp_path, monkeypatch, read
                     reports.append(event["message"]["request_id"])
             if reader == HVA:
                 if n == 1:
-                    return [("record_hypotheses", {"hypotheses": [
+                    return [("update_hypothesis", {"hypotheses": [
                         {"mechanism": "A missing route on B could block return traffic."}]})]
                 if n == 2:
-                    return [("request", {"receiver": "HVA", "hypothesis": "H1"}), WAIT]
+                    return [("request", {"receiver": "HVA", "hypothesis": "H1@1"}), WAIT]
                 return [WAIT]
         if n <= 2:
             return [read(COMMAND, "B")]

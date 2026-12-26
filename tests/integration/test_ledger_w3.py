@@ -8,7 +8,7 @@ import pytest
 from test_ca_a_structural_discovery import query, read, run_captures
 from test_diagnostic_ledger import COMMAND, actions, handoff, item, rows, scenario, topology, update
 from test_ledger_w2 import claim, hypothesis, record, request
-from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT, inconclusive
+from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT, feedback_from_wire, inconclusive
 from test_structural_assertions_k4 import SCOPING
 
 from anthill.agents.registry import AgentRoleRegistry
@@ -16,7 +16,7 @@ from anthill.host.history import delivery_receipt, material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
-@pytest.mark.parametrize("budget", [70_000, 41_000, 38_000, 36_280, 31_000])
+@pytest.mark.parametrize("budget", [70_000, 38_738, 35_738, 34_018, 31_000])
 async def test_long_ledger_wire_budget(tmp_path, monkeypatch, budget):
     store = SQLiteDomainStore(tmp_path / "long.db")
     limit = budget + len(AgentRoleRegistry.from_package().get(GDA).instructions.encode())
@@ -55,7 +55,7 @@ async def test_long_ledger_wire_budget(tmp_path, monkeypatch, budget):
     assert len(rows(store)) == 45 and rows(store)[1]["note"] == "detail " * 8
     with store.transaction(write=False) as tx:
         blocked = [r for r in tx.diagnosis_events(CASE) if r["kind"] == "context_blocked"]
-    if budget in (36_280, 31_000):
+    if budget in (34_018, 31_000):
         assert len(views) == 1
         size = blocked[0]["request_bytes"]
         assert isinstance(size, int) and size > limit
@@ -72,7 +72,7 @@ async def test_long_ledger_wire_budget(tmp_path, monkeypatch, budget):
     ]
     if budget == 70_000:
         assert len(device["features"]) == 43 and device["features"][3]["note"] == "detail " * 8
-    elif budget == 41_000:
+    elif budget == 38_738:
         assert device["features"][3:] == [
             {"feature": r["feature"], "status": r["status"]} for r in closed
         ]
@@ -84,7 +84,7 @@ async def test_long_ledger_wire_budget(tmp_path, monkeypatch, budget):
 
 async def test_indirect_claim_index_then_inspect_and_supplement(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "indirect.db")
-    turns, pins, actors = Counter(), {}, {}
+    turns, pins, actors, bodies = Counter(), {}, {}, []
     captures = {"B": {COMMAND: "upstream marker\nprivate remainder\n"}, "F": {COMMAND: "new fact"}}
 
     def respond(ctx):
@@ -92,7 +92,7 @@ async def test_indirect_claim_index_then_inspect_and_supplement(tmp_path, monkey
         turns[actor] += 1
         n = turns[actor]
         view = ctx["projection"]
-        feedback = view["feedback"]
+        feedback = feedback_from_wire(ctx, bodies[-1])
         if role == SCOPING:
             return {1: [topology()], 2: [query()], 3: [handoff("B")]}[n]
         if role == GDA:
@@ -115,8 +115,11 @@ async def test_indirect_claim_index_then_inspect_and_supplement(tmp_path, monkey
             if n == 2:
                 return [RECORD_SAMPLE]
             if n == 3:
-                return [record(claim("Marker.", name="seen"), claim("Indirect.", "local:seen"))]
-            pins["derived"] = feedback[0]["result"]["claims"][1]
+                return [record(claim("Marker."))]
+            if n == 4:
+                [pin] = feedback[0]["claims"]
+                return [record(claim("Indirect.", pin))]
+            [pins["derived"]] = feedback[0]["claims"]
             return [
                 ("inform", dict(receiver=GDA, references=[pins["derived"]], note="Check route.")),
                 inconclusive(rid, "Path unknown."),
@@ -138,16 +141,20 @@ async def test_indirect_claim_index_then_inspect_and_supplement(tmp_path, monkey
                 ("inspect_evidence", {"ref": index["version_ref"]}),
             ]
         if n == 2:
-            assert feedback[0]["outcome"] == "EXECUTED"
-            assert feedback[1]["outcome"] == "EXECUTED"
+            assert feedback[0]["status"] == "FAILED"
+            assert feedback[0]["errors"][0]["path"] == "claims[0].sources[0]"
+            assert "Missing: E1" in feedback[0]["errors"][0]["message"]
+            assert feedback[1]["status"] == "RECORDED"
             assert feedback[2]["result"]["text"].strip() == "upstream marker"
             assert "E1" in view["material_refs"]
             return [record(claim("Confirmed marker.")), read(COMMAND, "F")]
-        assert feedback[0]["outcome"] == feedback[1]["outcome"] == "EXECUTED"
+        assert feedback[0]["status"] == "RECORDED"
+        assert feedback[1]["outcome"] == "EXECUTED"
         return [inconclusive(rid, "Further evidence needed."), WAIT]
 
     _, _, reads = await run_captures(
-        store, monkeypatch, respond, captures, root=SCOPING, question="B cannot reach F."
+        store, monkeypatch, respond, captures, root=SCOPING, question="B cannot reach F.",
+        submitted=bodies,
     )
     assert reads == [("B", COMMAND), ("F", COMMAND)]
     assert len(actions(store, "inspect_evidence")) == 1

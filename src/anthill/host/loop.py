@@ -13,6 +13,7 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.communication.tools import close_request, correctable_report
 from anthill.context.checkpoint import prepare
 from anthill.host.legacy_contract import (
+    canonical_material,
     has_guarded_read,
     material_action,
     material_meaningful,
@@ -76,6 +77,7 @@ from anthill.host.tools import (
     tool_arguments,
 )
 from anthill.infrastructure.diagnosis_trace import trace_event
+from anthill.tools.feedback import action_result
 
 PROVIDER_BACKOFF = (1, 2)
 HANDOFF_ATTEMPTS = 3
@@ -193,13 +195,17 @@ def _read_inputs(tx, case_id, actor, history, *, failed_turn=None):
     actions = {batch[0]["turn"]: batch for _, batch in history if batch}
     inputs = {}
     seen = pending = requested = Ranges()
+    observations = {row.observation_id: row for row in tx.observations(case_id)}
     for attempt in read_attempts(tx, case_id, actor):
         if not attempt.completed and attempt.turn != failed_turn:
             continue
         # The previous action already got credit for its new ranges. Credit
         # delayed first delivery only once, never a return of historical bytes.
         actual = attempt.actual
-        supplement = bool((actual - seen - requested) & pending)
+        supplement = bool((canonical_material(actual, observations)
+                           - canonical_material(seen, observations)
+                           - canonical_material(requested, observations))
+                          & canonical_material(pending, observations))
         pending = (pending | requested) - actual
         seen |= actual
         prior = _ReadBasis(actual, seen, pending, supplement)
@@ -222,8 +228,12 @@ def _available(tx, case_id, action, prior):
 
 
 def _batch_progress(tx, case_id, actions, prior):
-    return prior.supplement or any(
-        material_progress(a, prior, _available(tx, case_id, a, prior)) for a in actions
+    observations = {row.observation_id: row for row in tx.observations(case_id)}
+    if prior.supplement:
+        return True
+    return any(
+        material_progress(a, prior, _available(tx, case_id, a, prior), by_id=observations)
+        for a in actions
     )
 
 
@@ -305,20 +315,14 @@ def _no_progress_rounds(tx, case_id, actor, task_id, history, basis, menu, input
                    for k in ("case", "execution", "dependencies", "topology"))):
         return 0
     rounds = invocation.get("no_progress_rounds", 0)
-    journal = tx.diagnosis_events(case_id)
     if _batch_progress(tx, case_id, actions, inputs[turn]):
         return 0
-    # During read recovery even a first failure cannot renew the shared budget.
-    if rounds >= NO_PROGRESS_LIMIT:
-        return NO_PROGRESS_LIMIT
-    if invocation.get("read_guard"):
-        return rounds + 1
-    if not any(a["outcome"] in {"EXECUTED", "ACCEPTED"} for a in actions):
-        return 0
-    if _new_batch_result(history, journal, actor, task_id, basis["execution"],
-                         include_rejections=True):
-        return 0
-    return rounds + 1
+    if rounds < NO_PROGRESS_LIMIT and not invocation.get("read_guard"):
+        journal = tx.diagnosis_events(case_id)
+        if _new_batch_result(history, journal, actor, task_id, basis["execution"],
+                             include_rejections=True):
+            return 0
+    return min(NO_PROGRESS_LIMIT, rounds + 1)
 
 
 def _voluntary_handoff(calls):
@@ -560,6 +564,24 @@ def _prepare_turn(
             rounds = _no_progress_rounds(
                 tx, case_id, actor, row.get("task_id"), history, basis, names, inputs,
             )
+        # Sustained no-progress is not evidence that a report is ready. Keep this
+        # separate from the narrower repeated-search/denial opportunity above.
+        if (rounds >= STALL_ROUNDS and row["capability"] == VERIFIER
+                and len(context["inbound"]) == 1 and not context["events"]
+                and not context["outbound"] and not context.get("report_opportunity")
+                and hypothesis
+                and hypothesis in dict(delivered_messages(tx, case_id, actor)).get(rid, ())
+                and resolve(tx, case_id, actor, hypothesis) == hypothesis):
+            context["report_opportunity"] = {
+                "reason_code": "SUSTAINED_NO_PROGRESS",
+                "guidance": (
+                    "Recent actions have not produced new results. Review the material already "
+                    "delivered and identify what it supports, contradicts, or leaves uncertain. "
+                    "Where needed, record relevant Evidence and establish grounded Claims; "
+                    "otherwise explain what cannot be determined and why. Continue investigating "
+                    "if an available action can resolve an important uncertainty."
+                ),
+            }
         if rounds >= STALL_ROUNDS and (not notice or notice["reason_code"] == "REPEATED_READ"):
             remaining = NO_PROGRESS_LIMIT - rounds
             if guarded:
@@ -602,7 +624,8 @@ def _prepare_turn(
             **({"no_progress_rounds": rounds} if rounds else {}),
             **({"read_guard": guarded, "blocked_rounds": blocked} if guarded else {}),
             **({"handoff": handoff} if handoff else {}),
-            **({"report_opportunity": "advisory"} if "report_opportunity" in context else {}),
+            **({"report_opportunity": "advisory"} if context.get("report_opportunity", {}).get(
+                "reason_code") in {"REPEATED_SEARCH", "REPEATED_COMMAND_DENIAL"} else {}),
             basis=context.get("projection", {}).get("source_revision"),
             **({"bindings": bindings} if bindings else {}),
         )
@@ -1056,10 +1079,21 @@ def _new_batch_result(history, journal, actor, task_id, execution, *, include_re
         e["outcome"] in {"EXECUTED", "ACCEPTED"}
         or (include_rejections and e.get("reason_code") not in {REPEATED_READ, REPEATED_DENIAL})
     )}
-    # First receipts still get the existing denial repair opportunity. A new
-    # selector, search term or Evidence alias cannot renew the generic interval.
+    # Rejections and unchanged receipts are not investigative progress, even
+    # when this is the first such result in the current interval.
     if include_rejections:
-        unseen.difference_update(e["ordinal"] for e in actions if material_action(e))
+        def receipt_only(e):
+            feedback = action_result(e)
+            if e["outcome"] == "REJECTED":
+                return True
+            if e["name"] == "read_cli" and e["outcome"] == "EXECUTED":
+                return True
+            return (material_action(e) or e["outcome"] == "EXECUTED"
+                    and (e.get("status") in {"FAILED", "UNCHANGED"}
+                         or isinstance(feedback, dict)
+                         and feedback.get("status") in {"FAILED", "UNCHANGED"}))
+
+        unseen.difference_update(e["ordinal"] for e in actions if receipt_only(e))
     if not unseen:
         return False
     occurrences = {}
@@ -1107,15 +1141,20 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
         # accepting a further historical-only load that cannot be delivered.
         assert prior is not None
         delta = _available(tx, case_id, event, prior)
-        return not delta or bool(delta - prior.seen)
+        return not delta or material_progress(
+            event, prior, delta,
+            by_id={row.observation_id: row for row in tx.observations(case_id)},
+        )
 
     def account_read(tx, event):
         nonlocal available_delta, progressed
         if prior:
             delta = _available(tx, case_id, event, prior)
-            available_delta |= delta
+            observations = {row.observation_id: row for row in tx.observations(case_id)}
+            if canonical_material(delta, observations) - canonical_material(prior.seen, observations):
+                available_delta |= delta
             if guarded or final:
-                progressed |= material_progress(event, prior, delta)
+                progressed |= material_progress(event, prior, delta, by_id=observations)
 
     exhausted_denial = False
     for ordinal, call in enumerate(message["tool_calls"]):

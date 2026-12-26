@@ -103,7 +103,7 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
                 return [
                     query(node="C"),
                     (
-                        "record_hypotheses",
+                        "update_hypothesis",
                         {"hypotheses": [{"mechanism": "An unavailable port blocks the path."}]},
                     ),
                 ]
@@ -129,7 +129,7 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
         if n == 3:
             return [
                 (
-                    "record_claims",
+                    "update_claim",
                     {
                         "claims": [
                             {
@@ -175,23 +175,23 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
         cli = menu["read_cli"]["description"]
         assert "same captured state" in cli and "read_observation" in cli
     general = menus[GDA]
-    assert "working explanation" in general["record_hypotheses"]["description"]
-    assert "record_claims" not in general and "record_claims" not in menus[SCOPING]
-    assert "relations" in menus[HVA]["record_claims"]["parameters"]["properties"]
-    assert "before the complete fault" in menus[HVA]["record_claims"]["description"]
-    assert "when new findings change" in general["revise_hypothesis"]["description"]
+    assert "working explanation" in general["update_hypothesis"]["description"]
+    assert "update_claim" not in general and "update_claim" not in menus[SCOPING]
+    assert set(menus[HVA]["update_claim"]["parameters"]["$defs"]["ClaimUpdate"]["properties"]) >= {"relations"}
+    assert "grounded findings" in menus[HVA]["update_claim"]["description"]
+    assert "revise" in general["update_hypothesis"]["description"]
     assert "other possible faults" in general["save_diagnosis"]["description"]
     assert "independent judgment open" in general["request"]["description"]
     for name in ("request", "save_diagnosis"):
         ref = general[name]["parameters"]["properties"]["hypothesis"]["description"]
-        assert "record_hypotheses" in ref and "revise_hypothesis" in ref
+        assert "update_hypothesis" in ref
         assert "Do not construct" in ref
     request = general["request"]["parameters"]["properties"]
     assert "targets or instruction" in request["receiver"]["description"]
     assert "current, delivered" in request["hypothesis"]["description"]
     assert "never access restrictions" in request["targets"]["description"]
-    revision = general["revise_hypothesis"]["parameters"]["properties"]["ref"]
-    assert "record_hypotheses" in revision["description"]
+    revision = general["update_hypothesis"]["parameters"]["$defs"]["HypothesisUpdate"]["properties"]["ref"]
+    assert revision["pattern"].startswith("^H")
     for menu in menus.values():
         search = menu["search_observations"]
         assert "only to this page" in search["description"]
@@ -228,7 +228,7 @@ async def test_separate_requests_invalid_reports_and_inform(tmp_path, monkeypatc
             if n == 1:
                 return [
                     (
-                        "record_hypotheses",
+                        "update_hypothesis",
                         {
                             "hypotheses": [
                                 {"mechanism": "First cause."},
@@ -297,17 +297,19 @@ async def test_request_revised_before_delivery_keeps_original_material(tmp_path,
                 append_observation(store)
                 return [RECORD_SAMPLE]
             if turns[actor] == 2:
-                return [("record_hypotheses", {"hypotheses": [
+                return [("update_hypothesis", {"hypotheses": [
                     {"mechanism": "First cause.", "sources": ["E1"]},
                 ]})]
             if turns[actor] == 3:
-                [pin] = view["feedback"][0]["result"]["hypotheses"]
+                [item] = view["feedback"][0]["hypotheses"]
+                pin = item["ref"]
                 return [("request", {"receiver": HVA, "hypothesis": pin}),
-                        ("revise_hypothesis", {"ref": pin, "mechanism": "Second cause."}), WAIT]
+                        ("update_hypothesis", {"hypotheses": [{"ref": pin, "mechanism": "Second cause."}]}), WAIT]
             return [WAIT]
         if turns[actor] == 2:
             [rejection] = view["feedback"]
-            assert rejection["reason_code"] == "HYPOTHESIS_OUTSIDE_SCOPE"
+            assert rejection["status"] == "FAILED", rejection
+            assert "authorized scope" in rejection["errors"][0]["message"], rejection
             return [inconclusive("Q1", "More material needed."), WAIT]
         [message] = [e["message"] for e in ctx["events"]]
         target = message["hypothesis"]
@@ -315,8 +317,9 @@ async def test_request_revised_before_delivery_keeps_original_material(tmp_path,
         assert target.endswith("@1") and nodes[target]["mechanism"] == "First cause."
         assert len(nodes) == 2 and "E1" in view["material_refs"]
         [unassigned] = nodes.keys() - {target}
-        return [("record_claims", {"relations": [{
-            "source": "E1", "target": unassigned, "relation": "GROUNDS",
+        return [("update_claim", {"claims": [{
+            "statement": "Evidence grounds the unassigned hypothesis.", "sources": ["E1"],
+            "relations": [{"target": unassigned, "relation": "SUPPORTS", "reason": "Observed."}],
         }]})]
 
     await diagnose(store, monkeypatch, respond)
@@ -339,15 +342,15 @@ async def test_open_verifications_keep_exact_versions_across_revisions(tmp_path,
         feedback = view["feedback"]
         if actor == GDA:
             if n == 1:
-                return [("record_hypotheses", {"hypotheses": [{"mechanism": "Original cause."}]})]
+                return [("update_hypothesis", {"hypotheses": [{"mechanism": "Original cause."}]})]
             if n == 2:
-                versions.extend(feedback[0]["result"]["hypotheses"])
+                versions.extend(item["ref"] for item in feedback[0]["hypotheses"])
                 return [request]
             if n == 3:
                 assert ctx["outbound"] == ["Q1"]
-                return [("revise_hypothesis", {"ref": versions[0], "mechanism": "Second cause."})]
+                return [("update_hypothesis", {"hypotheses": [{"ref": versions[0], "mechanism": "Second cause."}]})]
             if n == 4:
-                versions.append(feedback[0]["result"]["current"])
+                versions.append(feedback[0]["hypotheses"][0]["ref"])
                 return [request, WAIT]
             if n == 5:
                 messages = [e["message"] for e in ctx["events"]]
@@ -366,9 +369,9 @@ async def test_open_verifications_keep_exact_versions_across_revisions(tmp_path,
                 [candidate] = view["diagnostic_hypotheses"]
                 assert candidate["version_ref"] == versions[1]
                 assert [r["verdict"] for r in candidate["reports"]] == ["UNDETERMINED"]
-                return [("revise_hypothesis", {
+                return [("update_hypothesis", {"hypotheses": [{
                     "ref": versions[1], "mechanism": "Third cause.", "sources": ["E1"],
-                })]
+                }]})]
             return [WAIT]
         assert actor == HVA
         if n == 1:
@@ -388,16 +391,16 @@ async def test_open_verifications_keep_exact_versions_across_revisions(tmp_path,
             assert feedback[1]["reason_code"] == "READ_HYPOTHESIS_VERSION_UNAVAILABLE"
             return [RECORD_SAMPLE]
         if n == 4:
-            return [("record_claims", {"claims": [{
+            return [("update_claim", {"claims": [{
                 "statement": "The interface is down.", "sources": ["E1"],
-                "supports": [{"target": versions[0], "reason": "The original path is blocked."}],
+                "relations": [{"relation": "SUPPORTS", "target": versions[0], "reason": "The original path is blocked."}],
             }]})]
         if n == 6:
             assert ctx["inbound"] == ["Q2"]
             assert ctx["events"][0]["message"]["hypothesis"] == versions[1]
             assert feedback[0]["reason_code"] == "REQUEST_NOT_DELIVERED"
             return [inconclusive("Q2", "Insufficient evidence."), WAIT]
-        assert feedback[0]["outcome"] == "EXECUTED"
+        assert feedback[0]["status"] == "RECORDED"
         return [inconclusive("Q2", "Insufficient evidence."), ("report", {
             "request_id": "Q1", "coverage": "FULL_MECHANISM", "verdict": "SUPPORTED",
             "references": ["C1"], "reason": "The original path is blocked.",
@@ -421,8 +424,6 @@ async def test_open_verifications_keep_exact_versions_across_revisions(tmp_path,
 
 
 async def test_new_version_opens_another_request_and_cancel_is_local(tmp_path, monkeypatch):
-    from test_runtime_evaluation import CANDIDATE
-
     store = SQLiteDomainStore(tmp_path / "versions.db")
     turns = Counter()
     original = []
@@ -434,24 +435,24 @@ async def test_new_version_opens_another_request_and_cancel_is_local(tmp_path, m
         request = "request", {"receiver": HVA, "hypothesis": "H1"}
         if actor == GDA:
             if n == 1:
-                return [CANDIDATE]
+                return [("update_hypothesis", {"hypotheses": [{"mechanism": "A local condition blocks the operation."}]})]
             if n == 2:
-                original.extend(ctx["projection"]["feedback"][0]["result"]["hypotheses"])
+                original.extend(item["ref"] for item in ctx["projection"]["feedback"][0]["hypotheses"])
                 return [request]
             if n == 3:
                 assert ctx["outbound"] == ["Q1"]
                 return [
                     (
-                        "revise_hypothesis",
-                        {
+                        "update_hypothesis",
+                        {"hypotheses": [{
                             "ref": original[0],
                             "mechanism": "A different local condition.",
                             "rationale": "A new mechanism to test.",
-                        },
+                        }]},
                     )
                 ]
             if n == 4:
-                assert ctx["projection"]["feedback"][0]["outcome"] == "EXECUTED"
+                assert ctx["projection"]["feedback"][0]["status"] == "UPDATED"
                 cancel = "cancel_request", {"request_id": "Q1"}
                 stale = ("request", {"receiver": HVA, "hypothesis": original[0]})
                 return [stale, request, cancel, cancel, WAIT]
@@ -479,7 +480,7 @@ async def test_new_version_opens_another_request_and_cancel_is_local(tmp_path, m
 
 
 async def test_reference_and_reply_errors_on_wire(tmp_path, monkeypatch):
-    from test_runtime_evaluation import CANDIDATE, proposal
+    from test_runtime_evaluation import proposal
 
     store = SQLiteDomainStore(tmp_path / "admission.db")
     turns = Counter()
@@ -498,7 +499,7 @@ async def test_reference_and_reply_errors_on_wire(tmp_path, monkeypatch):
                     ("request", {"receiver": HVA}),
                     ("request", {"receiver": HVA, "hypothesis": fabricated}),
                     ("request", {"receiver": SCOPING}),
-                    CANDIDATE,
+                    ("update_hypothesis", {"hypotheses": [{"mechanism": "A local condition blocks the operation."}]}),
                 ]
             if turns[actor] == 2:
                 assert [item["reason_code"] for item in feedback[:-1]] == [
@@ -506,8 +507,9 @@ async def test_reference_and_reply_errors_on_wire(tmp_path, monkeypatch):
                     "REQUEST_TARGET_UNAVAILABLE", "EXPLORATION_TARGET_REQUIRED",
                 ]
                 [issue] = feedback[0]["result"]["errors"]
-                assert issue["field"] == "hypothesis" and "record_hypotheses" in issue["guidance"]
-                [pin] = feedback[-1]["result"]["hypotheses"]
+                assert issue["field"] == "hypothesis" and "update_hypothesis" in issue["guidance"]
+                [item] = feedback[-1]["hypotheses"]
+                pin = item["ref"]
                 return [("request", {"receiver": HVA, "hypothesis": pin}), WAIT]
             return [WAIT]
         assert actor == HVA and ctx["inbound"] == ["Q1"]
@@ -536,8 +538,6 @@ async def test_reference_and_reply_errors_on_wire(tmp_path, monkeypatch):
 async def test_short_versions_on_wire_and_exact_pins_in_storage(tmp_path, monkeypatch):
     import re
 
-    from test_runtime_evaluation import CANDIDATE
-
     store = SQLiteDomainStore(tmp_path / "short-versions.db")
     submitted, turns = [], Counter()
 
@@ -550,9 +550,9 @@ async def test_short_versions_on_wire_and_exact_pins_in_storage(tmp_path, monkey
         if role == GDA:
             if n == 1:
                 append_observation(store)
-                return [CANDIDATE, RECORD_SAMPLE]
+                return [("update_hypothesis", {"hypotheses": [{"mechanism": "A local condition blocks the operation."}]}), RECORD_SAMPLE]
             if n == 2:
-                assert feedback[0]["result"]["hypotheses"] == ["H1@1"]
+                assert [item["ref"] for item in feedback[0]["hypotheses"]] == ["H1@1"]
                 return [("request", {"receiver": HVA, "hypothesis": "H1@1",
                                      "references": ["E1"]}), WAIT]
             if n > 3:
@@ -563,23 +563,23 @@ async def test_short_versions_on_wire_and_exact_pins_in_storage(tmp_path, monkey
         assert role == HVA
         if n == 1:
             assert ctx["events"][0]["message"]["hypothesis"] == "H1@1"
-            return [("record_claims", {"claims": [{"statement": "Initial", "sources": ["E1"]}]})]
+            return [("update_claim", {"claims": [{"statement": "Initial", "sources": ["E1"]}]})]
         if n == 2:
-            assert feedback[0]["result"]["claims"] == ["C1@1"]
-            return [("record_claims", {"claims": [{
-                "revise": "C1@1", "statement": "H1@1", "sources": ["E1"],
-                "supports": [{"target": "H1@1", "reason": "Matches the revised finding."}],
+            assert feedback[0]["claims"] == ["C1@1"]
+            return [("update_claim", {"claims": [{
+                "ref": "C1@1", "statement": "H1@1", "sources": ["E1"],
+                "relations": [{"relation": "SUPPORTS", "target": "H1@1", "reason": "Matches the revised finding."}],
             }]})]
         if n == 3:
-            assert feedback[0]["result"]["claims"] == ["C1@2"]
+            assert feedback[0]["claims"] == ["C1@2"]
             assert {"C1@2", "H1@1", "E1"} <= set(view["material_refs"])
             return [
-                ("record_claims", {"claims": [{"revise": "C1@1", "statement": "Stale"}]}),
+                ("update_claim", {"claims": [{"ref": "C1@1", "statement": "Stale"}]}),
                 ("recall_context", {"purpose": "Recheck prior findings.", "ref": "C1@1"}),
             ]
         assert n == 4
-        assert feedback[0]["reason_code"] == "CLAIM_STALE"
-        assert feedback[0]["detail"][0]["current_ref"] == "C1@2"
+        assert feedback[0]["status"] == "FAILED"
+        assert feedback[0]["errors"][0]["current_ref"] == "C1@2"
         [old] = feedback[1]["result"]["cognition_graph"]["nodes"]
         assert old["version_ref"] == "C1@1" and old["statement"] == "Initial"
         return [("report", {"request_id": "Q1", "references": ["C1@2"],
@@ -619,7 +619,7 @@ async def test_request_without_references_survives_retracted_grounding(tmp_path,
             append_observation(store)
             return [RECORD_SAMPLE]
         if turns[role] == 2:
-            return [("record_hypotheses", {"hypotheses": [
+            return [("update_hypothesis", {"hypotheses": [
                 {"mechanism": "Path is blocked.", "sources": ["E1"]},
             ]})]
         if turns[role] == 3:

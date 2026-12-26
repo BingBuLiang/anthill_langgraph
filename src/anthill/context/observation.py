@@ -2,6 +2,9 @@
 
 
 from anthill.context.feedback import STALL_ROUNDS
+from anthill.context.material_ranges import Ranges, Source, Span
+from anthill.context.working_set_facts import read_attempts
+from anthill.evidence.raw_outputs import RawOutputError
 from anthill.evidence.sources import verified_restore
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, ObservationRecord
 from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
@@ -18,22 +21,71 @@ def recoverable_observations(case, observations, candidates):
 
 
 def observation_index(observations, *, actor: str, verification: bool, inherited=()) -> list[dict]:
-    """Temporary discovery list. Verification defaults to the actor's own observations."""
+    """List observations already authorized for discovery in the current case."""
     return [
         {
             "observation_id": row.observation_id, "device": row.device,
             "command": row.command, "origin": row.origin.value,
             "status": row.status.value, "collected_at": row.collected_at.isoformat(),
+            **({"total_lines": raw.total_lines, "truncated": raw.truncated}
+               if (raw := next((r for r in row.outputs if r.stream == "stdout"), None))
+               else {}),
             **({"error": row.error} if row.error is not None else {}),
         }
-        for row in observations if not verification or row.observation_id in inherited
+        for row in observations
     ]
 
 
+def observation_ranges(tx, case_id, actor, observations, view):
+    """Project current and confirmed historical stdout coverage, scoped to each capture."""
+    if not view.get("observation_summary"):
+        return
+    rows = {row.observation_id: row for row in observations}
+    live = []
+    for oid, stream, start, end, _ in view["source_revision"]["presentation"]["resident"]:
+        row = rows.get(oid)
+        raw = next((r for r in row.outputs if r.stream == stream), None) if row else None
+        if raw and stream == "stdout" and 0 <= start < end <= raw.captured_bytes:
+            live.append(Span(Source(case_id, oid, raw.digest, stream), start, end))
+    delivered = Ranges(span for attempt in read_attempts(tx, case_id, actor)
+                       for span in attempt.actual.spans)
+    current = Ranges(live)
+    archive = tx.raw_outputs(case_id)
+    for item in view.get("observation_summary", ()):
+        item["visible_ranges"] = []
+        item["delivered_ranges"] = []
+        row = rows[item["observation_id"]]
+        raw = next((r for r in row.outputs if r.stream == "stdout"), None)
+        if not raw:
+            continue
+        source = Source(case_id, row.observation_id, raw.digest, "stdout")
+        for field, ranges in (("visible_ranges", current), ("delivered_ranges", delivered)):
+            lines = []
+            for span in ranges.spans:
+                if span.source != source:
+                    continue
+                try:
+                    first, last, _ = archive.window_lines(raw, span.start, span.end)
+                    a, _ = archive.line_range(raw.digest, raw.captured_bytes, first, first,
+                                              index_digest=raw.index_digest, total_lines=raw.total_lines)
+                    _, b = archive.line_range(raw.digest, raw.captured_bytes, last, last,
+                                              index_digest=raw.index_digest, total_lines=raw.total_lines)
+                except RawOutputError:
+                    continue
+                first += a < span.start
+                last -= b > span.end
+                if first <= last:
+                    if lines and first <= lines[-1][1] + 1:
+                        lines[-1][1] = max(lines[-1][1], last)
+                    else:
+                        lines.append([first, last])
+            if lines:
+                item[field] = lines
+
+
 def visible_observations(summary):
-    """Actual line ranges are shown together with the selected original text."""
-    return [{key: value for key, value in item.items() if key != "collected_at"}
-            for item in summary]
+    """Expose authorized summary metadata and independently established coverage."""
+    return [dict(item) for item in summary]
 
 
 def deliver_stdout(

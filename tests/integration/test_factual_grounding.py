@@ -69,7 +69,7 @@ async def test_three_agents_admission_before_publication(tmp_path, monkeypatch, 
             return next(scope)
         if role == GDA:
             if n == 1:
-                return [hypotheses(1)]
+                return [("update_hypothesis", hypotheses(1)[1])]
             if n == 2:
                 return [("request", dict(receiver=HVA, hypothesis="H1", references=["E1"])), WAIT]
             if unread:
@@ -88,28 +88,65 @@ async def test_three_agents_admission_before_publication(tmp_path, monkeypatch, 
             assert feedback[2]["result"] == "R1"
             return [("finish_diagnosis", {"results": ["R1"]})]
         if n == 1:
-            claim = {"name": "fact", "statement": "Link down.", "sources": []}
-            edges = []
-            if basis in ("explicit", "unread"):
-                edges = [relation("E1", "local:fact"), relation("local:fact")]
-            else:
-                claim["sources"] = ["E1"]
-                if basis == "direction":
-                    edges = [relation("local:fact")]
-            return [("record_claims", dict(claims=[claim], relations=edges))]
+            if basis == "explicit":
+                claim = {"statement": "Link down.", "sources": ["E1"],
+                         "relations": [{"target": "H1@1", "relation": "SUPPORTS",
+                                        "reason": "Link state."}]}
+                return [("update_claim", {"claims": [claim], "relations": [
+                    relation("E1"), relation("E999"),
+                ]})]
+            claim = {"statement": "Link down.", "sources": ["E1"]}
+            if basis in ("direction", "unread"):
+                claim["relations"] = [{"target": "H1@1", "relation": "SUPPORTS",
+                                       "reason": "Link state."}]
+            batch = {"claims": [claim]}
+            if basis == "unread":
+                batch["relations"] = [relation("E1")]
+                return [("update_claim", batch),
+                        ("update_claim", {"relations": [relation("E1")]})]
+            return [("update_claim", batch)]
+        if basis == "explicit":
+            if n == 2:
+                assert feedback[0]["status"] == "FAILED", feedback
+                assert any(e["path"] == "relations[1].source" for e in feedback[0]["errors"])
+                with store.transaction(write=False) as tx:
+                    graph = recover_cognition(tx, CASE)["T0"]
+                    assert not graph.claims and not graph.relations
+                    assert not [e for e in tx.cognition_events(CASE, "T0")
+                                if e["kind"] == "cognition_committed"
+                                and e["payload"]["producer"]["role"] == HVA]
+                return [("update_claim", {"claims": [{
+                    "statement": "Link down.", "sources": ["E1"],
+                    "relations": [{"target": "H1@1", "relation": "SUPPORTS",
+                                   "reason": "Link state."}],
+                }]})]
+            if n == 3:
+                assert feedback[0]["status"] == "RECORDED", feedback
+                assert feedback[0]["claims"] == ["C1@1"]
+                return [("update_claim", {"relations": [relation("E1", "C1@1")]})]
+            assert n == 4 and feedback[0]["status"] == "RECORDED", feedback
+            return [report(), WAIT]
         if unread:
             assert ctx["inbound"] == ["Q1"]
-            assert feedback[0]["reason_code"] == CONTENT
-            assert "inspect_evidence" in str(feedback[0])
+            assert feedback[0]["status"] == "FAILED"
+            [issue] = feedback[0]["errors"]
+            assert issue["path"] == "claims[0].sources[0]"
+            assert "inspect_evidence" in issue["message"] and "E1" in issue["message"]
+            if basis == "unread":
+                assert feedback[1]["status"] == "FAILED"
+                [edge_issue] = feedback[1]["errors"]
+                assert edge_issue["path"] == "relations[0].source"
+                assert "inspect_evidence" in edge_issue["message"] and "E1" in edge_issue["message"]
             return [report(verdict="UNDETERMINED", refs=()), WAIT]
-        assert feedback[0]["outcome"] == "EXECUTED"
+        assert feedback[0]["status"] == "RECORDED", feedback
+        assert feedback[0]["claims"] == ["C1@1"]
         return [report(), WAIT]
 
     result, _, reads = await run_captures(
         store, monkeypatch, respond, {"EXAMPLE": {"ip addr": "x" * 52 + "\n"}},
         root=SCOPING, provider_options=pressure(*roles),
     )
-    assert len(reads) == 1 and turns[HVA] == 2
+    assert len(reads) == 1 and turns[HVA] == (4 if basis == "explicit" else 2)
     with SQLiteDomainStore(store.path).transaction(write=False) as tx:
         assert not any(a.actual for a in read_attempts(tx, CASE, "A2"))
         assert received_content(tx, CASE, "A3")("E1") == (not unread)
@@ -117,12 +154,33 @@ async def test_three_agents_admission_before_publication(tmp_path, monkeypatch, 
         if unread:
             graph = recover_cognition(tx, CASE)["T0"]
             assert not graph.claims and not graph.relations
+            assert not [e for e in tx.cognition_events(CASE, "T0")
+                        if e["kind"] == "cognition_committed"
+                        and e["payload"]["producer"]["role"] == HVA]
             assert review["verdict"] == "UNDETERMINED"
             assert not tx.saved_result(CASE, "R1")
         else:
             assert result.status == "COMPLETED" and result.diagnosis_result
             assert result.diagnosis_result.evidence_ids == ("E1",)
             assert review["verdict"] == "SUPPORTED"
+            graph = recover_cognition(tx, CASE)["T0"]
+            [ground] = [r for r in graph.active_relations
+                        if r.source.ref == "E1" and r.relation == "GROUNDS"]
+            claim_links = [r for r in graph.active_relations
+                           if r.source == ground.target and r.relation == "SUPPORTS"]
+            assert len(claim_links) == (0 if basis == "neutral" else 1)
+            if claim_links:
+                assert claim_links[0].target.ref in graph.hypothesis_refs
+                assert claim_links[0].target.version == 1
+            if basis == "explicit":
+                graph = recover_cognition(tx, CASE)["T0"]
+                [evidence_edge] = [r for r in graph.active_relations
+                                   if r.source.ref == "E1" and r.relation == "SUPPORTS"]
+                [claim_edge] = [r for r in graph.active_relations
+                                if r.source == evidence_edge.target and r.relation == "SUPPORTS"]
+                assert evidence_edge.target.version == claim_edge.source.version == 1
+                assert claim_edge.target.ref in graph.hypothesis_refs
+                assert claim_edge.target.version == 1
 
 
 @pytest.mark.parametrize("verdict", ["SUPPORTED", "REFUTED"])
@@ -143,7 +201,7 @@ async def test_reviewer_must_personally_receive_one_frozen_span(
             if n == 1:
                 append_observation(store, data=b"first\nsecond\n")
                 append_observation(store, data=b"unrelated\n")
-                return [hypotheses(2)]
+                return [("update_hypothesis", hypotheses(2)[1])]
             if n <= 3:
                 return [request(f"H{n - 1}", "Check separately."), WAIT]
             return [WAIT]
@@ -151,11 +209,11 @@ async def test_reviewer_must_personally_receive_one_frozen_span(
             if n == 1:
                 return [select([1, 1], [2, 2])]
             if n == 2:
-                return [("record_claims", {
-                    "claims": [dict(name="a", statement="Observed link.")],
-                    "relations": [relation(e, "local:a") for e in ("E1", "E2")],
+                return [("update_claim", {
+                    "claims": [dict(statement="Observed link.", sources=["E1", "E2"])],
                 })]
-            assert n == 3 and feedback[0]["outcome"] == "EXECUTED"
+            assert n == 3 and feedback[0]["status"] == "RECORDED"
+            assert feedback[0]["claims"] == ["C1@1"]
             return [report(coverage="PARTIAL"), WAIT]
         assert actor == "A3" and ctx["inbound"] == ["Q2"]
         if n == 1:
@@ -187,13 +245,11 @@ async def test_reviewer_must_personally_receive_one_frozen_span(
 async def test_bound_directions_are_atomic_and_require_each_source(tmp_path, monkeypatch, kind):
     store = SQLiteDomainStore(tmp_path / "claims.db")
     turns = Counter()
-    link = {"target": "H1@1", "reason": "Link state."}
-    original = {"name": "a", "statement": "Link.", "sources": ["E1"]}
-    direction = {kind.lower(): [link]}
-    targets = ["C1@1", "H1@1"]
+    link = {"target": "H1@1", "relation": kind, "reason": "Link state."}
+    original = {"statement": "Link.", "sources": ["E1"]}
 
     def write(*edges, claims=()):
-        return "record_claims", {"claims": list(claims), "relations": list(edges)}
+        return "update_claim", {"claims": list(claims), "relations": list(edges)}
 
     def respond(ctx):
         role = ctx["capability"]
@@ -203,58 +259,65 @@ async def test_bound_directions_are_atomic_and_require_each_source(tmp_path, mon
         if role == GDA:
             if n == 1:
                 append_observation(store, data=b"link\nother\n")
-                return [hypotheses(2), select([1, 1], [2, 2])]
+                return [("update_hypothesis", hypotheses(2)[1]), select([1, 1], [2, 2])]
             if n == 2:
-                return [("revise_hypothesis", {"ref": "H2@1", "sources": ["E1", "E2"]})]
+                return [("update_hypothesis", {"hypotheses": [{"ref": "H2@1", "sources": ["E1", "E2"]}]})]
             if n == 3:
                 return [request("H1", "Check link."), WAIT]
             return [WAIT]
         if n == 1:
-            return [write(claims=[original, dict(statement="Chain.", sources=["local:a"])]),
-                    write(claims=[original | direction]), INSPECT, write(relation("E1", kind=kind))]
+            return [write(claims=[original]), write(claims=[original | {"relations": [link]}]),
+                    INSPECT, write(relation("E1", kind=kind))]
         if n == 2:
-            assert [r.get("reason_code") for r in feedback] == [CONTENT, CONTENT, None, CONTENT]
+            assert [r.get("status") for r in feedback] == ["FAILED", "FAILED", None, "FAILED"]
             assert "claims[0].sources[0]" in str(feedback[0])
+            assert "inspect_evidence" in str(feedback[0])
             assert ctx["inbound"] == ["Q1"]
-            assert len(ctx["projection"]["cognition"]["relations"]) == 2
-            return [write(claims=[original, dict(statement="Chain.", sources=["local:a"])])]
+            return [write(claims=[original | {"name": "a"}]),
+                    write(claims=[dict(statement="Chain.", sources=["local:a"])]),
+                    write(claims=[original | {"relations": [link]}])]
         if n == 3:
-            assert feedback[0]["result"]["claims"] == ["C1@1", "C2@1"]
+            assert [r["status"] for r in feedback] == ["FAILED", "FAILED", "RECORDED"], json.dumps(feedback)
+            assert feedback[0]["errors"][0]["path"] == "claims[0].name"
+            assert feedback[1]["errors"][0]["path"] == "claims[0].sources[0]"
+            assert "exact reference" in feedback[1]["errors"][0]["message"]
+            assert feedback[2]["claims"] == ["C1@1"]
             return [
-                write(relation("E1", "local:a", kind), relation("E2", kind=kind),
-                      claims=[original, {"statement": "Must not survive."}]),
-                write(claims=[dict(statement="Changed.", revise="C1@1", sources=["E2"],
-                                   **direction)]),
-                write(relation("E2", "C1@1", "GROUNDS")),
-                *(write(relation("E2", target, kind)) for target in targets),
+                write(relation("E1", kind=kind), relation("E2", kind=kind),
+                      claims=[dict(statement="Must not survive.", sources=["E1"])]),
+                write(claims=[dict(statement="Changed.", ref="C1@1", sources=["E2"],
+                                   relations=[link])]),
+                write(relation("E2", "C1@1", kind)),
+                write(relation("E2", kind=kind)),
             ]
         if n == 4:
-            assert [r.get("reason_code") for r in feedback] == [CONTENT] * 5
-            assert all("E2" in str(r) for r in feedback)
-            assert "relations[0].source" in str(feedback[2])
-            assert len(ctx["projection"]["cognition"]["relations"]) == 4
-            return [
-                write(*(relation("E1", target, kind) for target in targets)),
-                write(relation("C2@1", kind=kind)),
-                write(relation("C1@1", kind=kind)),
-                write(relation("C2@1", "C1@1", kind)),
-                report(refs=["E1"]),
-            ]
-        assert n == 5 and [r.get("reason_code") for r in feedback] == [
-            None, None, None, None, "REPORT_EVIDENCE_DENIED",
-        ], feedback
+            assert [r["status"] for r in feedback] == ["FAILED"] * 4, json.dumps(feedback)
+            for i, path in enumerate(("relations[1].source", "claims[0].sources[0]",
+                                      "relations[0].source", "relations[0].source")):
+                assert any(e["path"] == path and "inspect_evidence" in e["message"]
+                           for e in feedback[i]["errors"]), json.dumps(feedback[i])
+            with store.transaction(write=False) as tx:
+                graph = recover_cognition(tx, CASE)["T0"]
+                assert len(graph.claims) == 1
+                assert [c.version for c in graph.claims.values()] == [1]
+                assert not any(r.source.ref == "E2" and r.target.ref != graph.hypothesis_refs[1]
+                               for r in graph.relations)
+            return [write(relation("E1", "C1@1", kind), relation("E1", kind=kind)),
+                    report(refs=["E1"])]
+        assert n == 5 and feedback[0]["status"] == "RECORDED", json.dumps(feedback)
+        assert feedback[1]["reason_code"] == "REPORT_EVIDENCE_DENIED"
         return [report(verdict="PROVISIONAL"), WAIT]
 
     await diagnose(store, monkeypatch, respond)
     with SQLiteDomainStore(store.path).transaction(write=False) as tx:
         graph = recover_cognition(tx, CASE)["T0"]
-        assert [c.version for c in graph.claims.values()] == [1, 1]
-        assert len(graph.relations) == 9
+        assert [c.version for c in graph.claims.values()] == [1]
+        assert len(graph.relations) == 6
         [review] = formal_reports(tx, CASE)
         assert review["verdict"] == "PROVISIONAL"
         assert len([r for r in tx.cognition_events(CASE, "T0")
                     if r["kind"] == "cognition_committed"
-                    and r["payload"]["producer"]["role"] == HVA]) == 5
+                    and r["payload"]["producer"]["role"] == HVA]) == 2
 
 
 async def test_unread_topology_and_ordinary_references(tmp_path, monkeypatch):
@@ -468,15 +531,18 @@ async def test_reuse_claim_after_source_or_relation_change(tmp_path, monkeypatch
         if role == GDA:
             if n == 1:
                 append_observation(store, data=b"link\npeer\n")
-                return [hypotheses(1)]
+                return [("update_hypothesis", hypotheses(1)[1])]
             if n == 2:
                 return [request("H1", "Check link."), WAIT]
             if n == 3:
                 reviews["H1@1"] = [ctx["events"][0]["message"]["message_id"]]
                 return [("save_diagnosis", partial | {"sources": ["C1@1"]}),
+                        ("retract_relation", {"relation_ref": "rel:2", "reason": "Not mine."}),
                         request("H1", "Recheck the exact source."), WAIT]
             if n == 4:
                 assert feedback[0]["result"] == "R1"
+                assert feedback[1]["status"] == "FAILED", json.dumps(feedback)
+                assert "originating" in str(feedback[1])
                 pin = "C1@2" if change == "revise" else "C1@1"
                 action: dict[str, object] = {**partial, "sources": [pin]}
                 if change == "append":
@@ -490,24 +556,25 @@ async def test_reuse_claim_after_source_or_relation_change(tmp_path, monkeypatch
         if n == 1:
             return [select([1, 1], [2, 2])]
         if n == 2:
-            return [("record_claims", {"claims": [dict(
+            return [("update_claim", {"claims": [dict(
                 statement="Link.", sources=["E1"],
-                supports=[dict(target="H1@1", reason="Observed.")],
+                relations=[dict(target="H1@1", relation="SUPPORTS", reason="Observed.")],
             )]})]
         if n == 3:
             return [report(), WAIT]
         if n == 4:
             if change == "append":
-                return [("record_claims", {"relations": [
-                    relation("E2", "C1@1", "GROUNDS"),
-                    relation("C1@1") | {"reason": "Observed."},
+                return [("update_claim", {"claims": [
+                    dict(ref="C1@1", sources=["E1", "E2"]),
                 ]})]
             if change == "revise":
-                return [("record_claims", {"claims": [
-                    dict(revise="C1@1", statement="Revised.", sources=["E1"]),
+                return [("update_claim", {"claims": [
+                    dict(ref="C1@1", statement="Revised.", sources=["E1"]),
                 ]})]
             return [("retract_relation", dict(relation_ref="rel:2", reason="Wrong link."))]
-        assert n == 5 and feedback[0]["outcome"] == "EXECUTED"
+        assert n == 5 and feedback[0]["status"] in ("RECORDED", "RETRACTED"), json.dumps(feedback)
+        if change == "append":
+            assert feedback[0]["claims"] == ["C1@1"] and feedback[0]["relations_added"] == 1
         return [report("Q2", "UNDETERMINED", refs=()), WAIT]
 
     result, _ = await diagnose(store, monkeypatch, respond, provider_options=pressure(GDA))

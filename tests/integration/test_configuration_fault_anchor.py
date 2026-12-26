@@ -114,14 +114,13 @@ async def runtime_anchor(
                 return [request_window()]
             if n == 2:
                 refs["claim_spans"] = [row["result"]["evidence_refs"][0] for row in feedback]
-                return [("record_claims", {"claims": [{
-                    "name": "omission",
+                return [("update_claim", {"claims": [{
                     "statement": "The observed configuration supports the stated missing property.",
                     "sources": refs["claim_spans"],
                 }]})]
             if n == 3:
-                assert feedback[0]["outcome"] == "EXECUTED", feedback
-                [source] = feedback[0]["result"]["claims"]
+                assert feedback[0]["status"] == "RECORDED", feedback
+                [source] = feedback[0]["claims"]
                 refs["claim"] = source
                 return [
                     (
@@ -145,7 +144,7 @@ async def runtime_anchor(
             captured_config(store, data, command=command, complete=complete, metadata=metadata)
             return [
                 (
-                    "record_hypotheses",
+                    "update_hypothesis",
                     {
                         "hypotheses": [
                             {
@@ -159,8 +158,9 @@ async def runtime_anchor(
                 *(request_window(bounds) for bounds in (windows if windows is not None else [None])),
             ]
         if n == 2:
-            assert all(e["outcome"] == "EXECUTED" for e in feedback), feedback
-            refs["hypothesis"] = feedback[0]["result"]["hypotheses"][0]
+            assert feedback[0]["status"] == "UPDATED", feedback
+            assert all(e["outcome"] == "EXECUTED" for e in feedback[1:]), feedback
+            refs["hypothesis"] = feedback[0]["hypotheses"][0]["ref"]
             spans.extend(row["result"]["evidence_refs"][0] for row in feedback[1:])
             return [
                 (

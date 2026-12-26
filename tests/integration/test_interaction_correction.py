@@ -20,7 +20,7 @@ async def test_owner_reassessment_same_version(tmp_path, monkeypatch):
     wires = []
     turns = Counter()
     targets, reports, claims = [], [], []
-    record = ("record_hypotheses", {"hypotheses": [
+    record = ("update_hypothesis", {"hypotheses": [
         {"mechanism": "Closed state blocks operation.", "fault_targets": ["EXAMPLE"]},
     ]})
     correction = ("retract_relation", {"relation_ref": "rel:2", "reason": "Wrong target."})
@@ -36,18 +36,18 @@ async def test_owner_reassessment_same_version(tmp_path, monkeypatch):
                 return [RECORD_SAMPLE]
             if n == 2:
                 assert view["evidence_index"][0]["referenceable"]
-                return [("record_claims", {"claims": [{
+                return [("update_claim", {"claims": [{
                     "statement": "Other check passed.", "sources": [FACT],
-                    "refutes": [{"target": targets[0], "reason": "Alternative excluded."}],
+                    "relations": [{"target": targets[0], "relation": "REFUTES",
+                                   "reason": "Alternative excluded."}],
                 }]})]
             if n == 3:
-                claims.extend(feedback[0]["result"]["claims"])
+                claims.extend(feedback[0]["claims"])
             if n == 4:
                 assert "rel:2" in ctx["events"][0]["message"]["instruction"]
                 return [correction, correction]
             if n == 5:
-                assert [item["result"]["status"] for item in feedback] == ["RETRACTED", "UNCHANGED"]
-                assert all(not item["result"]["active"] for item in feedback)
+                assert [item["status"] for item in feedback] == ["RETRACTED", "UNCHANGED"]
                 assert [e["ref"] for e in view["cognition"]["relations"]] == ["rel:1"]
             assert n in (3, 5)
             return [("report", {
@@ -61,21 +61,24 @@ async def test_owner_reassessment_same_version(tmp_path, monkeypatch):
             append_observation(store)
             return [record, RECORD_SAMPLE]
         if n == 2:
-            targets.extend(feedback[0]["result"]["hypotheses"])
-            return [record, RECORD_SAMPLE, ("record_hypotheses", {"hypotheses": [
+            targets.extend(row["ref"] for row in feedback[0]["hypotheses"])
+            return [record, RECORD_SAMPLE, ("update_hypothesis", {"hypotheses": [
                 {"mechanism": "Oversized input.", "sources": [FACT] * 18},
-            ]}), ("revise_hypothesis", {
+            ]}), ("update_hypothesis", {"hypotheses": [{
                 "ref": targets[0], "mechanism": "Closed state blocks operation.",
-            })]
+            }]})]
         if n == 3:
-            duplicate, evidence, invalid, revision = [item["result"] for item in feedback]
-            [issue] = invalid["errors"]
-            assert issue["field"] == "hypotheses[0].sources"
-            assert "at most 8" in issue["guidance"] and "18" in issue["guidance"]
-            assert duplicate["hypotheses"] == targets and "Already recorded" in duplicate["message"]
-            assert evidence["status"] == "UNCHANGED" and evidence["evidence_refs"] == [FACT]
-            assert revision["status"] == "UNCHANGED" and revision["current"] == targets[0]
-            assert "No new version" in revision["message"]
+            duplicate, evidence, invalid, revision = feedback
+            issue = next(issue for issue in invalid["errors"]
+                         if issue["path"] == "hypotheses[0].sources")
+            assert invalid["status"] == "FAILED"
+            assert "at most 8" in issue["message"] and "18" in issue["message"]
+            assert duplicate["status"] == "UNCHANGED"
+            assert [row["ref"] for row in duplicate["hypotheses"]] == targets
+            assert "already exists" in duplicate["hypotheses"][0]["message"]
+            assert evidence["result"]["status"] == "UNCHANGED" and evidence["result"]["evidence_refs"] == [FACT]
+            assert revision["status"] == "UNCHANGED"
+            assert revision["hypotheses"] == [{"outcome": "UNCHANGED", "ref": targets[0]}]
             return [("request", {"receiver": HVA, "hypothesis": targets[0]}), WAIT]
         if n == 4:
             return [proposal(targets[0], reports)]
@@ -99,7 +102,8 @@ async def test_owner_reassessment_same_version(tmp_path, monkeypatch):
             assert json.dumps(verifier) not in json.dumps(wire)
             return [correction]
         if n == 6:
-            assert feedback[0]["reason_code"] == "RELATION_OWNER_REQUIRED"
+            assert feedback[0]["status"] == "FAILED"
+            assert "originating" in feedback[0]["message"]
             return [("request", {"receiver": HVA, "hypothesis": targets[0],
                                  "instruction": "Review rel:2 independently."}), WAIT]
         if n == 7:
@@ -146,7 +150,7 @@ async def test_same_role_does_not_grant_relation_ownership(tmp_path, monkeypatch
         if ctx["capability"] == GDA:
             if n == 1:
                 append_observation(store)
-                return [hypotheses(2)]
+                return [("update_hypothesis", hypotheses(2)[1])]
             if n in (2, 3):
                 return [request(f"H{n - 1}", "Review."), WAIT]
             return [WAIT]
@@ -157,13 +161,16 @@ async def test_same_role_does_not_grant_relation_ownership(tmp_path, monkeypatch
             if n == 1:
                 return [RECORD_SAMPLE]
             if n == 2:
-                return [("record_claims", {"claims": [{"statement": "Closed.", "sources": [FACT]}]})]
+                return [("update_claim", {"claims": [{"statement": "Closed.", "sources": [FACT]}]})]
         elif n == 1:
             assert workers["Q1"] != actor
             assert "rel:1" in {r["ref"] for r in ctx["projection"]["cognition"]["relations"]}
             return [retract("rel:1"), retract("rel:999")]
         else:
-            assert [f["reason_code"] for f in feedback] == ["RELATION_OWNER_REQUIRED", "RELATION_NOT_FOUND"]
+            assert [f["status"] for f in feedback] == ["FAILED", "FAILED"]
+            assert "Only the originating" in feedback[0]["message"]
+            assert "rel:1" in feedback[0]["message"]
+            assert "rel:999 is not a delivered relation" in feedback[1]["message"]
             assert workers["Q1"] not in json.dumps(feedback)
         return [inconclusive(rid, "Insufficient evidence."), WAIT]
 

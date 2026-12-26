@@ -144,7 +144,7 @@ async def test_saved_faults_on_wire_and_at_exit(tmp_path, monkeypatch, mode):
             if n == 2:
                 return [
                     (
-                        "record_claims",
+                        "update_claim",
                         {"claims": [{"statement": "State closed.", "sources": ["E1"]}]},
                     )
                 ]
@@ -172,7 +172,7 @@ async def test_saved_faults_on_wire_and_at_exit(tmp_path, monkeypatch, mode):
                 mechanisms.append("Closed output blocks transmission.")
             return [
                 (
-                    "record_hypotheses",
+                    "update_hypothesis",
                     {
                         "hypotheses": [
                             {"mechanism": text, "fault_targets": ["EXAMPLE"]} for text in mechanisms
@@ -182,7 +182,7 @@ async def test_saved_faults_on_wire_and_at_exit(tmp_path, monkeypatch, mode):
                 RECORD_SAMPLE,
             ]
         if n == 2:
-            pins.extend(feedback[0]["result"]["hypotheses"])
+            pins.extend(item["ref"] for item in feedback[0]["hypotheses"])
             return [request(pins[0]), WAIT]
         if n == 3 or (n == 5 and mode == "multi"):
             [report] = [e["message"] for e in ctx["events"] if "message" in e]
@@ -225,16 +225,16 @@ async def test_saved_faults_on_wire_and_at_exit(tmp_path, monkeypatch, mode):
                 action = proposal(pins[0], saved["saved_results"][0]["reports"])
                 action[1]["summary"] = "Updated explanation of the closed input."
                 repeat = {"mechanism": "Closed input blocks receipt.", "fault_targets": ["EXAMPLE"]}
-                return [("record_hypotheses", {"hypotheses": [repeat]}), action]
+                return [("update_hypothesis", {"hypotheses": [repeat]}), action]
             if mode == "stale":
                 return [
-                    ("revise_hypothesis", {"ref": pins[0], "mechanism": "Revised explanation."})
+                    ("update_hypothesis", {"hypotheses": [{"ref": pins[0], "mechanism": "Revised explanation."}]})
                 ]
             return [request(pins[1]), WAIT]
         if mode == "conflict":
             if n == 5:
-                assert feedback[0]["result"]["hypotheses"] == pins
-                assert feedback[0]["result"]["status"] == "UNCHANGED"
+                assert [(item["ref"], item["outcome"]) for item in feedback[0]["hypotheses"]] == [(pins[0], "UNCHANGED")]
+                assert feedback[0]["status"] == "UNCHANGED"
                 return [close("R1", "R2")]
             assert n == 6 and feedback[0]["reason_code"] == "FINISH_INCOMPATIBLE_RESULTS"
             return [close("R2")]

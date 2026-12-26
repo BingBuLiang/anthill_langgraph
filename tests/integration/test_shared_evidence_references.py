@@ -58,7 +58,7 @@ async def test_scoping_cites_evicted_q37_ranges_without_reloading(tmp_path, monk
             if n == 8:
                 assert all(c * 30 not in wire for c in "bcde") and "f" * 30 in wire
         if n in (7, 9):
-            assert view["feedback"][0]["result"]["status"] == "UPDATED"
+            assert view["feedback"][0]["status"] == "UPDATED"
         return steps[n - 1]
 
     _, _, reads = await run_captures(store, monkeypatch, respond, captures, root=SCOPING, submitted=wires)
@@ -97,7 +97,7 @@ async def test_shared_claim_report_and_reverse_reference_across_restart(tmp_path
 
     monkeypatch.setattr(runtime, "run_case", restart)
 
-    shared = ("record_claims", {"claims": [{"statement": "Shared basis.", "sources": ["E1"]}]})
+    shared = ("update_claim", {"claims": [{"statement": "Shared basis.", "sources": ["E1"]}]})
 
     def respond(ctx):
         role = ctx["capability"]
@@ -114,7 +114,7 @@ async def test_shared_claim_report_and_reverse_reference_across_restart(tmp_path
             if n == 2:
                 return [select([1, 1])]
             if n == 3:
-                return [("record_hypotheses", {"hypotheses": [
+                return [("update_hypothesis", {"hypotheses": [
                     {"mechanism": "Check route."}, {"mechanism": "Check link.", "sources": ["E1"]},
                 ]})]
             if n == 4:
@@ -123,9 +123,9 @@ async def test_shared_claim_report_and_reverse_reference_across_restart(tmp_path
                 assert ctx["events"][0]["message"]["primitive"] == "REPORT"
                 assert index["E2"]["consumption"] == "INDEX_ONLY" and not index["E2"]["referenceable"]
                 assert "route-marker" not in wire and "E2" not in view["material_refs"]
-                return [("revise_hypothesis", {"ref": "H2@1", "mechanism": "Recheck.", "sources": ["E2"]})]
+                return [("update_hypothesis", {"hypotheses": [{"ref": "H2@1", "mechanism": "Recheck.", "sources": ["E2"]}]})]
             if n == 6:
-                assert feedback[0]["outcome"] == "EXECUTED"
+                assert feedback[0]["status"] == "UPDATED", feedback
                 assert "route-marker" not in wire
                 return [("inspect_evidence", {"ref": "E2"})]
             if n == 7:
@@ -139,23 +139,29 @@ async def test_shared_claim_report_and_reverse_reference_across_restart(tmp_path
         if n == 1:
             return [shared, read("ip route")]
         if n == 2:
-            assert feedback[0]["reason_code"] == "EVIDENCE_CONTENT_REQUIRED"
+            assert feedback[0]["status"] == "FAILED", feedback
+            assert any("inspect_evidence" in issue["message"] and "E1" in issue["message"]
+                       for issue in feedback[0]["errors"])
             assert {x["communication_id"] for x in view["cognition"]["nodes"]} == {"H1", "H2"}
             return [select([1, 1], oid="O2")]
         if n == 3:
-            return [("record_claims", {"claims": [{"statement": "Route.", "sources": ["E2"]}]})]
+            return [("update_claim", {"claims": [{"statement": "Route.", "sources": ["E2"]}]})]
         if n == 4:
-            assert feedback[0]["result"]["claims"] == ["C1@1"]
+            assert feedback[0]["status"] == "RECORDED"
+            assert feedback[0]["claims"] == ["C1@1"]
             return [shared]
         if n == 5:
-            assert feedback[0]["reason_code"] == "EVIDENCE_CONTENT_REQUIRED"
+            assert feedback[0]["status"] == "FAILED", feedback
+            assert any("inspect_evidence" in issue["message"] and "E1" in issue["message"]
+                       for issue in feedback[0]["errors"])
             assert ctx["inbound"] == ["Q1"]
             return [("inspect_evidence", {"ref": "E1"})]
         if n == 6:
             assert feedback[0]["result"]["text"] == "owner-marker\n"
             return [shared]
         assert n == 7
-        refs = feedback[0]["result"]["claims"]
+        assert feedback[0]["status"] == "RECORDED"
+        refs = feedback[0]["claims"]
         assert refs == ["C2@1"]
         return [("report", {"request_id": "Q1", "references": refs, "coverage": "PARTIAL",
                             "verdict": "SUPPORTED", "reason": "Review C1 as well."}), WAIT]
@@ -197,6 +203,12 @@ async def test_unauthorized_or_invalid_evidence_never_binds(tmp_path, failure):
         assert hooks["resolve"](tx, case, actor, ref) is None
         assert not hooks["authorize"](tx, case, actor, "disclose", (HVA, ref))
         assert not material_delivered(tx, case, actor)
-    result = await call("record_hypotheses", presented=context(), hypotheses=[{"mechanism": "Invalid.", "sources": [ref]}])
-    assert result["outcome"] == "REJECTED"
-    assert result["reason_code"] == "COGNITION_MATERIAL_NOT_DELIVERED"
+    result = await call("update_hypothesis", presented=context(), hypotheses=[{"mechanism": "Invalid.", "sources": [ref]}])
+    assert result["outcome"] == "EXECUTED"
+    assert result["feedback"]["status"] == "FAILED", result
+    [issue] = result["feedback"]["errors"]
+    assert issue["path"] == "hypotheses[0].sources[0]"
+    assert ref in issue["message"] and "unavailable" in issue["message"]
+    with store.transaction(write=False) as tx:
+        graph = recover_cognition(tx, case)["T0"]
+        assert not graph.hypothesis_refs and not graph.relations

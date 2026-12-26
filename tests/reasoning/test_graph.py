@@ -358,7 +358,7 @@ def test_new_relation_content_matrix(s, source, kind, target, read):
 
     def validate(commit, fields):
         check_directions(s, commit, fields, lambda pin, field: M[pin.ref], M.get,
-                         lambda refs: require_content(lambda ref, _: read, refs))
+                         lambda refs: require_content(lambda ref, _=None: read, refs))
 
     def submit():
         write(s, 2, claims=[dict(C, ref="local:d")], validate_relations=validate,
