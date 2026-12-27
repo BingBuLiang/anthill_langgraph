@@ -1,6 +1,7 @@
 """Host checks for investigation scope, ledger integrity and complete closure."""
 
 from functools import partial
+from uuid import uuid4
 
 from anthill.case.ledger import (
     LedgerEntry,
@@ -14,11 +15,71 @@ from anthill.case.ledger import (
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.anchors import window_ref
 from anthill.evidence.capture import is_configuration_source
-from anthill.evidence.sources import material, verified_restore
+from anthill.evidence.sources import authorized_source, material, verified_restore
+from anthill.host.budget import BudgetResource, reserve_tool
+from anthill.host.policy import authorized_observation_stdout
 from anthill.host.history import SCOPING
 from anthill.host.instances import ROOT_TASK
 from anthill.host.tools import tool_arguments
 from anthill.topology.query import source_lookup
+
+
+def _pending_source(tx, case, event, devices, delivered):
+    from anthill.context.working_set_facts import feedback_material
+
+    legacy = "feedback" not in event
+    if legacy:
+        result = event["result"]
+        if (not result.get("text") or result.get("raw_delivery", "ATTACHED") != "ATTACHED"
+                or result.get("status") in {"FAILED", "ALREADY_VISIBLE"}):
+            return
+        if result.get("material_ref") != window_ref(
+                result["observation_id"], result["start_byte"], result["end_byte"]):
+            raise RuntimeError("Invalid legacy configuration window")
+        windows = [(result, result["text"])]
+    else:
+        feedback = event["feedback"]
+        observation = event["name"] == "read_observation"
+        facts = event.get("runtime_facts") or {}
+        if observation:
+            expected = len(feedback.get("segments") or [])
+            if expected != len(facts.get("segments") or []):
+                raise RuntimeError("Unbound read feedback")
+        else:
+            expected = int(bool(feedback.get("text") or facts.get("material_ref")))
+        windows = list(feedback_material(event))
+        if len(windows) != expected or any(
+                row["observation_id"] != feedback.get("observation_id") for row, _ in windows):
+            raise RuntimeError("Unbound read feedback")
+
+    for row, text in windows:
+        if (event["actor"], event["turn"], event["ordinal"], row["material_ref"]) in delivered:
+            continue
+        source = tx.observation(case.case_id, row["observation_id"])
+        if source is None:
+            raise RuntimeError("Missing read source")
+        if source.device.upper() not in devices or not is_configuration_source(source):
+            continue
+        if legacy:
+            if verified_restore(tx, case.case_id, row, material=None) is None:
+                raise RuntimeError("Unverified legacy configuration window")
+            return source
+        stream = row["stream"]
+        raw = next((r for r in source.outputs if r.stream == stream), None)
+        allowed = (authorized_observation_stdout(case, source) if observation and stream == "stdout"
+                   else authorized_source(case, source, stream))
+        if (not allowed or raw is None or raw.digest != row["_archive_digest"]
+                or row["end_byte"] > raw.captured_bytes):
+            raise RuntimeError("Unverified configuration source")
+        reserve_tool(tx, case.case_id, {BudgetResource.ARCHIVE_SCAN_BYTES: raw.captured_bytes},
+                     uuid4().hex, settle=True)
+        data = tx.raw_outputs(case.case_id).read_range(
+            raw.digest, raw.captured_bytes, row["start_byte"], row["end_byte"],
+            observation_window=observation,
+        ).data
+        if data != text.encode():
+            raise RuntimeError("Changed configuration window")
+        return source
 
 
 def _pending_config(tx, case, actor, instances, journal, devices):
@@ -44,19 +105,8 @@ def _pending_config(tx, case, actor, instances, journal, devices):
                              if pin in event.get("raw_spans", ()))
         elif (event["kind"] == "action" and event["outcome"] == "EXECUTED"
               and event["name"] in {"read_cli", "read_observation"}):
-            result = event["result"]
-            if (not result.get("text") or result.get("raw_delivery", "ATTACHED") != "ATTACHED"
-                    or result.get("status") in {"FAILED", "ALREADY_VISIBLE"}):
-                continue
-            oid = result["observation_id"]
-            pin = window_ref(oid, result["start_byte"], result["end_byte"])
-            if (result.get("material_ref") != pin
-                    or (reader, event["turn"], event["ordinal"], pin) in delivered):
-                continue
-            source = tx.observation(case.case_id, oid)
-            if (source is None or source.device.upper() not in devices
-                    or not is_configuration_source(source)
-                    or verified_restore(tx, case.case_id, result, material=None) is None):
+            source = _pending_source(tx, case, event, devices, delivered)
+            if source is None:
                 continue
             peer = instances[reader]
             if peer["status"] == "SUSPENDED":
@@ -176,8 +226,11 @@ def complete_coverage(tx, case_id, actor, instances, journal, allow_text):
     graph = tx.topology(case_id)
     try:
         devices = _scope(tx, case_id, actor, journal, graph, case.task.readable_devices)
-        if allow_text and (work := _pending_config(tx, case, actor, instances, journal, devices)):
-            return None, work
+        try:
+            if allow_text and (work := _pending_config(tx, case, actor, instances, journal, devices)):
+                return None, work
+        except (KeyError, IndexError, ValueError, TypeError, AttributeError) as exc:
+            raise RuntimeError("Invalid pending material journal") from exc
         _, select = source_lookup(tx, case, allow_text)
         visible = select(graph)
         rows = tx.ledger_entries(case_id, ROOT_TASK)
