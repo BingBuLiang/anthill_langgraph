@@ -516,6 +516,8 @@ def _prepare_turn(
         hidden = ACTIONS.keys() - enabled_actions(definition.tool_tags)
         if row["capability"] == SCOPING:
             hidden.add("request")
+        if row["capability"] in {SCOPING, GENERAL}:
+            hidden.add("inform")
         if row["capability"] in {GENERAL, VERIFIER}:
             hidden.add("handoff")
         if not context["inbound"]:
