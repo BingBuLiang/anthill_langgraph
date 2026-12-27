@@ -1,0 +1,1104 @@
+{
+  "schema": "anthill.pos_wink.fixtures.v1",
+  "description": "Synthetic unit vectors and a hand-abstracted excerpt of a previous trace. No raw command outputs. For tests only.",
+  "parameters": {
+    "K": 8,
+    "L": 4,
+    "epsilon_W": 0.15,
+    "theta_H": 0.25,
+    "theta_R": 0.75
+  },
+  "conventions": {
+    "world": "All snapshots have the same singleton entity set {d} and singleton relation set {r}. full_state and focus_state are their two state-set views. Compare sets, not array order.",
+    "E": "unresolved epistemic gaps",
+    "A": "unresolved achievement gaps",
+    "u": "0 = no verified diagnostic change, 1 = verified diagnostic change, null = unscored, omit whole row",
+    "expected": "Pos health kernel only, before reminder gates. Insufficient samples yield no numeric score. Lag ties use the shortest lag."
+  },
+  "vectors": [
+    {
+      "id": "static",
+      "rows": [
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        }
+      ],
+      "expected": {
+        "P_E": 1,
+        "P_A": 0,
+        "S": 1,
+        "R": 1,
+        "lag": 1,
+        "H": 0,
+        "pattern": "Static"
+      }
+    },
+    {
+      "id": "alternating",
+      "rows": [
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "Y",
+            "aux-b"
+          ],
+          "focus_state": [
+            "Y"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 1
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "Y",
+            "aux-b"
+          ],
+          "focus_state": [
+            "Y"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 1
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "Y",
+            "aux-b"
+          ],
+          "focus_state": [
+            "Y"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 1
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "Y",
+            "aux-b"
+          ],
+          "focus_state": [
+            "Y"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 1
+        }
+      ],
+      "expected": {
+        "P_E": 1,
+        "P_A": 0,
+        "S": 0.5,
+        "R": 1,
+        "lag": 2,
+        "H": 0,
+        "pattern": "Cycle"
+      }
+    },
+    {
+      "id": "other_changes",
+      "rows": [
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-b"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-c"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-d"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-e"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-f"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-g"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-h"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        }
+      ],
+      "expected": {
+        "P_E": 1,
+        "P_A": 0,
+        "S": 1,
+        "R": 1,
+        "lag": 1,
+        "H": 0,
+        "pattern": "Drift"
+      }
+    },
+    {
+      "id": "cutoff",
+      "rows": [
+        {
+          "full_state": [
+            "A",
+            "aux-a"
+          ],
+          "focus_state": [
+            "A"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 1
+        },
+        {
+          "full_state": [
+            "B",
+            "aux-b"
+          ],
+          "focus_state": [
+            "B"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "C",
+            "aux-c"
+          ],
+          "focus_state": [
+            "C"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "D",
+            "aux-d"
+          ],
+          "focus_state": [
+            "D"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "E",
+            "aux-e"
+          ],
+          "focus_state": [
+            "E"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 1
+        },
+        {
+          "full_state": [
+            "F",
+            "aux-f"
+          ],
+          "focus_state": [
+            "F"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "G",
+            "aux-g"
+          ],
+          "focus_state": [
+            "G"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "H",
+            "aux-h"
+          ],
+          "focus_state": [
+            "H"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        }
+      ],
+      "expected": {
+        "P_E": 1,
+        "P_A": 0,
+        "S": 0.75,
+        "R": 0,
+        "lag": 1,
+        "H": 0.25,
+        "pattern": "Unclassified"
+      }
+    },
+    {
+      "id": "productive",
+      "rows": [
+        {
+          "full_state": [
+            "A",
+            "aux-a"
+          ],
+          "focus_state": [
+            "A"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 1
+        },
+        {
+          "full_state": [
+            "B",
+            "aux-b"
+          ],
+          "focus_state": [
+            "B"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 1
+        },
+        {
+          "full_state": [
+            "C",
+            "aux-c"
+          ],
+          "focus_state": [
+            "C"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "D",
+            "aux-d"
+          ],
+          "focus_state": [
+            "D"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 1
+        },
+        {
+          "full_state": [
+            "E",
+            "aux-e"
+          ],
+          "focus_state": [
+            "E"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 1
+        },
+        {
+          "full_state": [
+            "F",
+            "aux-f"
+          ],
+          "focus_state": [
+            "F"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "G",
+            "aux-g"
+          ],
+          "focus_state": [
+            "G"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 1
+        },
+        {
+          "full_state": [
+            "H",
+            "aux-h"
+          ],
+          "focus_state": [
+            "H"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 1
+        }
+      ],
+      "expected": {
+        "P_E": 1,
+        "P_A": 0,
+        "S": 0.25,
+        "R": 0,
+        "lag": 1,
+        "H": 0.75,
+        "pattern": null
+      }
+    },
+    {
+      "id": "gap_replaced",
+      "rows": [
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-2"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-2"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-2"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-2"
+          ],
+          "A": [],
+          "u": 0
+        }
+      ],
+      "expected": {
+        "P_E": 0,
+        "P_A": 0,
+        "S": 1,
+        "R": 1,
+        "lag": 1,
+        "H": 1,
+        "pattern": null
+      }
+    },
+    {
+      "id": "missing_score",
+      "rows": [
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": null
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [
+            "e-1"
+          ],
+          "A": [],
+          "u": 0
+        }
+      ],
+      "expected": {
+        "valid_count": 7,
+        "pattern": null
+      }
+    },
+    {
+      "id": "achievement_only",
+      "rows": [
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [],
+          "A": [
+            "return-report"
+          ],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [],
+          "A": [
+            "return-report"
+          ],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [],
+          "A": [
+            "return-report"
+          ],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [],
+          "A": [
+            "return-report"
+          ],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [],
+          "A": [
+            "return-report"
+          ],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [],
+          "A": [
+            "return-report"
+          ],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [],
+          "A": [
+            "return-report"
+          ],
+          "u": 0
+        },
+        {
+          "full_state": [
+            "X",
+            "aux-a"
+          ],
+          "focus_state": [
+            "X"
+          ],
+          "E": [],
+          "A": [
+            "return-report"
+          ],
+          "u": 0
+        }
+      ],
+      "expected": {
+        "P_E": 0,
+        "P_A": 1,
+        "S": 1,
+        "R": 1,
+        "lag": 1,
+        "H": 0,
+        "pattern": "Static"
+      }
+    }
+  ],
+  "Q37_excerpt": {
+    "source": "20261224-230044-Q37-deepseek-flash",
+    "role": "A4",
+    "description": "Test abstraction of executed tool receipts. This is not a complete replay. N = first window for A4, O = previously delivered, D = deterministic denial. Second field is an opaque signature excluding purpose and delivery status. O41 is a new observation. Full content and the cognitive snapshots are not included.",
+    "turns": [
+      [
+        70,
+        "N:O36/8192-40960",
+        "D:hrp_1",
+        "D:hrp_2"
+      ],
+      [
+        71,
+        "O:O36/8192-40960",
+        "D:hrp_1",
+        "D:hrp_2"
+      ],
+      [
+        72,
+        "O:O20/0-8192",
+        "O:O24/0-8192"
+      ],
+      [
+        73,
+        "O:O20/8192-9245",
+        "O:O24/8192-9258"
+      ],
+      [
+        74,
+        "O:O27/0-3647",
+        "N:O41/0-279"
+      ],
+      [
+        75,
+        "O:O28/0-2062",
+        "O:O32/0-3753"
+      ],
+      [
+        76,
+        "D:hrp_unspecified",
+        "D:route_suffix"
+      ],
+      [
+        77,
+        "O:O37/0-8192",
+        "O:O16/0-6428"
+      ],
+      [
+        78,
+        "O:O39/0-4896",
+        "O:O38/0-4896"
+      ],
+      [
+        79,
+        "N:O37/8192-40960",
+        "O:O36/0-8192"
+      ],
+      [
+        80,
+        "O:O37/8192-40960",
+        "O:O36/0-8192"
+      ]
+    ],
+    "expected": {
+      "adjacent_repeat_ends": [
+        71,
+        80
+      ],
+      "first_next_turn": 72,
+      "protected_new_windows": [
+        74,
+        79
+      ],
+      "tail_75_80": {
+        "O": 9,
+        "D": 2,
+        "N": 1
+      },
+      "no_followup_after": 80
+    }
+  }
+}

@@ -4,12 +4,15 @@ import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from hashlib import sha256
+from json import dumps
 from sqlite3 import DatabaseError
 from time import time
 from uuid import uuid4
 
 from anthill.agents.models import AgentBlueprint
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.case.records import current_epochs
 from anthill.communication.tools import close_request, correctable_report
 from anthill.context.checkpoint import prepare
 from anthill.host.legacy_contract import (
@@ -72,6 +75,8 @@ from anthill.host.history import (
 )
 from anthill.host.inference import Attempt
 from anthill.host.instances import Agent
+from anthill.host.pos_wink import evaluate as evaluate_pos_wink
+from anthill.host.pos_wink import outbound_signature
 from anthill.host.tools import (
     ACTIONS,
     TOOL_CALL_IN_CONTENT,
@@ -200,6 +205,7 @@ class _ReadBasis:
     seen: Ranges
     pending: Ranges
     supplement: bool
+    confirmed_feedback: frozenset[str] = frozenset()
 
 
 def _read_inputs(tx, case_id, actor, history, *, failed_turn=None):
@@ -220,7 +226,7 @@ def _read_inputs(tx, case_id, actor, history, *, failed_turn=None):
                           & canonical_material(pending, observations))
         pending = (pending | requested) - actual
         seen |= actual
-        prior = _ReadBasis(actual, seen, pending, supplement)
+        prior = _ReadBasis(actual, seen, pending, supplement, attempt.included)
         inputs[attempt.turn] = prior
         requested = Ranges()
         for action in actions.get(attempt.turn, ()):
@@ -436,6 +442,7 @@ class PreparedTurn:
     roles: AgentRoleRegistry
     rebuilt: bool = False
     retry_offset: int = 0
+    wink_current: Callable | None = None
 
 
 def _prepare_turn(
@@ -620,6 +627,24 @@ def _prepare_turn(
         if notice and not handoff:
             context["stall_feedback"] = notice
 
+        advisory = metadata = wink_current = None
+        wink_mode = limits.get("pos_wink", "off")
+        if wink_mode != "off" and row["capability"] in {SCOPING, GENERAL, VERIFIER}:
+            try:
+                wink_history = history or tx.history(case_id, actor)
+                wink_inputs = inputs or (_read_inputs(tx, case_id, actor, wink_history)
+                                         if wink_history and basis.get("execution") else {})
+                metadata, advisory = evaluate_pos_wink(
+                    tx, case_id, actor, row["task_id"], context, names, wink_history, wink_inputs,
+                    resolve,
+                    available=_available, progress=_batch_progress, hard_guard=bool(guarded),
+                )
+            except (ContractViolation, PermissionDenied):
+                metadata = {"suppressed": "UNVERIFIED_REQUEST_VERSION"}
+            metadata["mode"] = wink_mode
+            if advisory is not None and wink_mode == "shadow":
+                metadata["suppressed"] = "SHADOW_ONLY"
+
         def cost(candidate):
             return measure(definition, model_input(candidate, menu), menu, limits["token_bound"])
 
@@ -642,6 +667,71 @@ def _prepare_turn(
                     tx.record(case_id, kind="context_blocked", actor=actor, reason_code=str(error))
                 terminate(tx, case_id, actor, reason)
                 return
+        if advisory is not None and wink_mode == "assist":
+            # Preserve the baseline checkpoint and all of its required evidence. If the extra
+            # paragraph cannot fit the unchanged input, discard only the paragraph.
+            feedback = advisory.pop("_unchanged_feedback", ())
+            visible = {
+                (row["turn"], row["ordinal"]) for row in context["projection"].get("feedback", ())
+                if row["name"] == "record_evidence"
+                and (row.get("native_tool_call_id") or row.get("status") == "UNCHANGED" or
+                     (row.get("result") or {}).get("status") == "UNCHANGED")
+            } if feedback else set()
+            candidate = {**context, "pos_wink": advisory}
+            try:
+                fits = set(feedback) <= visible and bool(measure) and not cost(candidate).blocked
+            except (BudgetExceeded, ModelCallFailed, ContractViolation, PermissionDenied):
+                fits = False
+            if fits:
+                context = candidate
+                metadata["attempted"] = True
+                request_id = context["inbound"][0] if context["inbound"] else None
+                pin = tx.message(case_id, request_id).get("hypothesis") if request_id else None
+                outbound = metadata.get("outbound_fingerprint")
+
+                def wink_current():
+                    try:
+                        with store.transaction(write=False) as latest:
+                            if latest.pending(case_id, actor):
+                                return "NEW_PENDING_INPUT"
+                            owner_now, _ = latest.execution(case_id)
+                            if owner_now != context["owner"]:
+                                return "OWNER_CHANGED"
+                            active = latest.instances(case_id)[actor]
+                            links = latest.relations(case_id)
+                            inbound = {rid for rid, (_, target) in links.items() if target == actor}
+                            epochs = current_epochs(latest, case_id).model_dump()
+                            execution = (owner_now, latest.get(case_id).task.revision, epochs)
+                            execution = sha256(dumps(execution).encode()).hexdigest()
+                            if (active["turn"] != turn or active["status"] != "RUNNING"
+                                    or active["task_id"] != row["task_id"]
+                                    or active["capability"] != row["capability"]):
+                                return "ACTOR_ASSIGNMENT_CHANGED"
+                            if inbound != set(context["inbound"]):
+                                return "REQUEST_SET_CHANGED"
+                            if (execution != basis.get("execution") or any(
+                                basis.get(k) != v for k, v in
+                                source_revision(latest, case_id).items()
+                            )):
+                                return "SOURCE_REVISION_CHANGED"
+                            if row["capability"] == GENERAL:
+                                return (True if outbound_signature(latest, case_id, actor, links)
+                                        == outbound else "REQUEST_SET_CHANGED")
+                            if any(caller == actor for caller, _ in links.values()):
+                                return "REQUEST_SET_CHANGED"
+                            if row["capability"] == VERIFIER and (
+                                latest.active_request(case_id, actor) != request_id
+                                or resolve(latest, case_id, actor, pin) != pin
+                            ):
+                                return "UNVERIFIED_REQUEST_VERSION"
+                            return True
+                    except (ContractViolation, PermissionDenied, KeyError):
+                        return False
+            else:
+                metadata["suppressed"] = (
+                    "MISSING_EVIDENCE_FEEDBACK" if not set(feedback) <= visible
+                    else "INPUT_CAPACITY"
+                )
         bind_projection(context)
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
@@ -651,12 +741,14 @@ def _prepare_turn(
             **({"handoff": handoff} if handoff else {}),
             **({"report_opportunity": "advisory"} if context.get("report_opportunity", {}).get(
                 "reason_code") in {"REPEATED_SEARCH", "REPEATED_COMMAND_DENIAL"} else {}),
+            **({"pos_wink": metadata} if metadata is not None else {}),
             basis=context.get("projection", {}).get("source_revision"),
             **({"bindings": bindings} if bindings else {}),
         )
 
     return PreparedTurn(actor, turn, definition, context, menu, limits, initial, handoff,
-                        cost, authorize, resolve, roles, retry_offset=offset)
+                        cost, authorize, resolve, roles, retry_offset=offset,
+                        wink_current=wink_current)
 
 
 async def _infer(prepared, attempt, invoke):
@@ -664,7 +756,17 @@ async def _infer(prepared, attempt, invoke):
     try:
         with attempt.activate():
             async with asyncio.timeout(prepared.limits["deadline"] - time()):
+                if "pos_wink" in prepared.context and prepared.wink_current is not None:
+                    check = prepared.wink_current()
+                    if check is not True:
+                        prepared.context = {
+                            k: v for k, v in prepared.context.items() if k != "pos_wink"
+                        }
+                        attempt.pos_wink_suppression = (
+                            check if isinstance(check, str) else "PRIORITY_OR_AUTHORITY_CHANGED"
+                        )
                 visible = model_input(prepared.context, prepared.menu)
+                attempt.pos_wink_shown = "pos_wink" in prepared.context
                 reply = await invoke(prepared.definition, visible, prepared.menu,
                                      prepared.limits["token_bound"])
                 message, finish, attempt.tokens, confirmed, materials = reply
@@ -703,7 +805,7 @@ def _prepare_retry(store, case_id, prepared, first, project):
     rejected = first.error.stage == "PROVIDER_REJECTED"
     key = f"{turn}:capacity" if rejected else first.reservation
     second = Attempt(turn, first.number + 1, key)
-    context = prepared.context
+    context = {k: v for k, v in prepared.context.items() if k != "pos_wink"}
     with store.transaction() as tx, second.activate():
         restore_ledger_devices(tx, case_id, tx.instances(case_id)[actor]["task_id"])
         if rejected:
@@ -712,7 +814,12 @@ def _prepare_retry(store, case_id, prepared, first, project):
                 k: ledger.remaining(k) for k in sorted(ledger.limits)
             }}
         try:
-            context = prepare(tx, case_id, actor, context, project, prepared.cost, rejected=True)
+            # Dropping the advisory can already reduce a rejected request.
+            reduced = ("pos_wink" in prepared.context and prepared.cost(context).improves(
+                prepared.cost(prepared.context), rejected=True,
+            ))
+            context = prepare(tx, case_id, actor, context, project, prepared.cost,
+                              rejected=not reduced)
         except ModelCallFailed:
             # Retain the blocked candidate diagnostic, without a receipt or a new attempt.
             return None
@@ -772,7 +879,8 @@ def _provider_retry(store, case_id, prepared, failed):
 
 def _refresh_input(store, case_id, prepared, attempt, project):
     """Revalidate the original batch and selection under the existing reservation."""
-    context, actor = prepared.context, prepared.actor
+    context = {k: v for k, v in prepared.context.items() if k != "pos_wink"}
+    actor = prepared.actor
     attempt.backoff = 0
     try:
         with store.transaction() as tx, attempt.activate():
@@ -971,7 +1079,11 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
             else:
                 terminate(tx, case_id, actor, error)
         else:
-            record_reply(tx, case_id, actor, turn, message)
+            record_reply(
+                tx, case_id, actor, turn, message,
+                pos_wink_delivered=outcome.pos_wink_shown and outcome.authorized is not False,
+                pos_wink_suppression=outcome.pos_wink_suppression,
+            )
 
     if retry_truncated or leaked:
         # As on the action path, commit delivery and its backlog before recovery.

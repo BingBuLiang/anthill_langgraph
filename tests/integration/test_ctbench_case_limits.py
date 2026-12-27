@@ -34,6 +34,7 @@ def test_open_case_limits_only_enter_end_to_end_ctbench(tmp_path, monkeypatch):
     ("CTBENCH_CASE_TIMEOUT_SECONDS", "0"), ("CTBENCH_CASE_CALL_LIMIT", "-1"),
     ("CTBENCH_CASE_TIMEOUT_SECONDS", ""), ("CTBENCH_CASE_TIMEOUT_SECONDS", "0.5"),
     ("CTBENCH_CASE_CALL_LIMIT_ENABLED", "off"), ("CTBENCH_CASE_DEADLINE_ENABLED", "maybe"),
+    ("ANTHILL_POS_WINK", "invalid"),
     ("CTBENCH_TOPOLOGY_SHOW", "2"), ("CTBENCH_ARCHIVE_SDK", "invalid"),
 ])
 def test_invalid_case_config_fails_before_run(tmp_path, monkeypatch, capsys, key, value):

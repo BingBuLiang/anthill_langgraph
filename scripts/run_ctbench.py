@@ -75,6 +75,9 @@ def _configure_case(args: argparse.Namespace, config: dict[str, str | None]) -> 
     else:
         args.case_call_limit = _positive_int(config, "CTBENCH_CASE_CALL_LIMIT", DEFAULT_CASE_CALL_LIMIT)
     args.max_concurrent_model_calls = _positive_int(config, "ANTHILL_MAX_CONCURRENT_MODEL_CALLS", 1)
+    args.pos_wink = (config.get("ANTHILL_POS_WINK") or "off").strip()
+    if args.pos_wink not in {"off", "shadow", "assist"}:
+        raise ValueError("ANTHILL_POS_WINK must be off, shadow, or assist.")
     args.case_timeout_seconds = _positive_int(config, "CTBENCH_CASE_TIMEOUT_SECONDS", CASE_MODEL_SECONDS)
     args.no_case_call_limit = args.no_case_call_limit or not config_enabled(
         config, "CTBENCH_CASE_CALL_LIMIT_ENABLED", True,
@@ -198,6 +201,7 @@ async def _diagnose(
         quotas=quotas,
         case_timeout_seconds=case_timeout_seconds,
         max_concurrent_model_calls=args.max_concurrent_model_calls,
+        pos_wink=getattr(args, "pos_wink", "off"),
     )
     return await app.start(StartDiagnosisCommand(
         case_id=case_prefix + uuid4().hex, question=case.question,
