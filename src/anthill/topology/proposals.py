@@ -62,27 +62,34 @@ _SOURCES = (
 
 # Defer only the array elements: one malformed item must not discard its valid siblings.
 class RecordTopology(StrictModel):
-    """Record discovered network objects and structural relationships using supporting
-    observations. Record useful structural discoveries incrementally without waiting for
-    a complete topology. Distinguish observed facts from inferred relationships. Existing
-    objects and matching relationships are merged automatically. UPDATED or UNCHANGED
-    accepts the batch. PARTIAL keeps valid items, so retry only failed items. FAILED
-    accepts none. Check changes by path for IDs and outcomes."""
+    """Record network objects and directed relationships as you discover them.
+    Supply at least one node or relation. All items share sources, basis and note;
+    submit direct observations and inferences separately. Reuse existing node IDs.
+    Matching records merge automatically. Use correct_topology to fix errors.
+    Check changes by path for IDs and outcomes. UPDATED or UNCHANGED accepts the
+    batch. PARTIAL keeps valid items; retry only failed items. FAILED accepts none.
+
+    Observed device and interface:
+    {"sources":["E1"],"basis":"observed","nodes":[{"id":"R1","type":"device"},{"id":"R1:GE0/0/1","type":"interface","properties":{"name":"GE0/0/1"}}],"relations":[{"source":"R1","relation":"has_interface","target":"R1:GE0/0/1"}]}
+    Inferred link between visible nodes:
+    {"sources":["E2","E3"],"basis":"inferred","note":"Both interfaces use the same /31 subnet.","relations":[{"source":"R1:GE0/0/1","relation":"peer_of","target":"R2:GE0/0/2"}]}
+    Unconfirmed device mentioned in the task:
+    {"sources":["task:question"],"basis":"unresolved","note":"R3 is named in the question but has not been observed.","nodes":[{"id":"R3","type":"device"}]}
+    """
 
     sources: list[Text] = Field(
         min_length=1,
         description=(
-            "Cite authorized Evidence IDs. For observed or inferred facts, "
-            "use excerpts you have read. "
-            "Raw window: references are invalid. An observation ID (e.g. O3) works only "
-            "when it resolves to exactly one current delivered Evidence ID. "
+            "Cite authorized Evidence IDs (e.g. E1) for excerpts you have read. "
+            "Use an observation ID (e.g. O3) only if it identifies exactly one current "
+            "Evidence excerpt delivered to you. Do not cite raw window references. "
             "For task:question use basis unresolved and explain the gap in note."
         ),
     )
     basis: Basis = Field(
-        description="Distinguish direct observations, inferences and unresolved structure.",
+        description="Use observed for explicit facts, inferred for deductions, or unresolved for unconfirmed structure.",
     )
-    note: str | None = Field(None, description="Explain uncertainty. Required when citing task:question.")
+    note: str | None = Field(None, description="Explain the inference or uncertainty. A nonblank gap description is required for task:question.")
     nodes: list[SkipValidation[Discovery]] = Field(
         default_factory=list, description="Objects to add or merge. Supply nodes or relations.",
     )

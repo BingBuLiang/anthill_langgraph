@@ -15,10 +15,7 @@ class LoadSkillInput(ToolInput):
         str,
         StringConstraints(strip_whitespace=True, min_length=1, max_length=1600),
     ] = Field(
-        description=(
-            "技能唯一标识，从上下文 skill_catalog 中选择；"
-            "1~1600 字符，去空白后不能为空。"
-        )
+        description="Copy the exact skill ID from the current skill_catalog. Do not guess IDs or use blank text.",
     )
 
 
@@ -58,9 +55,13 @@ class LoadSkillTool:
 
     name = "load_skill"
     description = (
-        "加载指定技能的完整指导文本，帮助理解网络功能、配置语义、诊断方法与验证方法。"
-        "仅支持通过 skill_id 加载完整正文。技能文本属于通用指导，不构成当前网络的事实依据，"
-        "不产生 Observation 或 Evidence，不占用网络读取与证据访问预算。"
+        "Load the full guidance for one skill from skill_catalog. Use it to understand network "
+        "features, configuration semantics, operating conditions, fault mechanisms, and how to "
+        "diagnose and verify them.\n"
+        "Skill guidance is not evidence about the current network. It cannot be cited as Evidence. "
+        "Loading a skill creates no Observation or Evidence and consumes no network read or "
+        "evidence access budget.\n"
+        'Example if listed in skill_catalog: {"skill_id":"diagnostic.ospf"}'
     )
     input_model = LoadSkillInput
     resident_fields = ("content",)

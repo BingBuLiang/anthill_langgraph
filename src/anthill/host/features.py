@@ -160,9 +160,15 @@ def retry_features(tx, case_id, authorize, *, turn=None):
         reader, _, _ = tx.turn(case_id, turn)
         actors = [reader]
         # Only newly published nodes and this delivery can have failed a merge.
-        affected = {op["id"].upper() for action in tx.actions(case_id, turn)
-                    if action["name"] == "record_topology" and action["outcome"] == "EXECUTED"
-                    for op in action["result"].get("_operations", ()) if op.get("changed")}
+        affected = set()
+        for action in tx.actions(case_id, turn):
+            if action["name"] != "record_topology" or action["outcome"] != "EXECUTED":
+                continue
+            if "feedback" in action:
+                affected.update(node.upper() for node in action["feedback"].get("nodes", ()))
+            else:  # Replay a turn committed before the ToolFeedback migration.
+                affected.update(op["id"].upper() for op in action["result"].get("_operations", ())
+                                if op.get("changed"))
     else:
         actors = pending.keys() & rows.keys()
         affected = staged

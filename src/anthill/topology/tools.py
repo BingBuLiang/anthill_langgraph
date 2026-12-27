@@ -267,7 +267,7 @@ class _TopologyWriteTool:
 class RecordTopologyTool(_TopologyWriteTool):
     name = "record_topology"
     input_model = RecordTopology
-    description = "增量登记有依据的网络对象和结构关系；已有信息有误时使用 correct_topology。"
+    description = RecordTopology.__doc__
 
 
 class CorrectTopologyTool(_TopologyWriteTool):

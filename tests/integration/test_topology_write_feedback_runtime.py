@@ -1,10 +1,56 @@
 """Topology writes use public feedback and private facts in the real runtime."""
 
+from test_ca_a_structural_discovery import read, run_captures
+from test_runtime_evaluation import CASE, WAIT
+from test_runtime_p2a import ABSTAIN
+from test_structural_assertions_k4 import SCOPING, structural_case
+
 from anthill.context.feedback import topology_discovery_feedback
 from anthill.host.legacy_contract import recovery_progress, scoping_progress
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from test_runtime_evaluation import CASE, WAIT
-from test_structural_assertions_k4 import structural_case
+from anthill.topology import tools as topology_tools
+
+
+async def test_staged_features_retry_changed_nodes_after_partial_write(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "staged.db")
+    command = "display current-configuration"
+    attempts = []
+
+    def fail_initial_merge(tx, graph, device):
+        attempts.append(device)
+        raise RuntimeError("initial merge unavailable")
+
+    monkeypatch.setattr(topology_tools, "merge_features", fail_initial_merge)
+    record = {"sources": ["task:question"], "basis": "unresolved", "note": "Check links."}
+    steps = iter([
+        [read(command)],
+        [("record_topology", {**record, "nodes": [{"id": "R1", "type": "router"}]})],
+        [("record_topology", {
+            **record, "nodes": [{"id": "EXAMPLE", "type": "router"}],
+            "relations": [{"source": "EXAMPLE", "relation": "connected_to", "target": "missing"}],
+        })],
+        [WAIT],
+        [("handoff", {"receiver": "GDA", "references": []})],
+        [ABSTAIN],
+        [("finish_diagnosis", {"results": ["R1"]})],
+    ])
+    result, _, reads = await run_captures(
+        store, monkeypatch, lambda _: next(steps), {"EXAMPLE": {command: "ospf 1\nreturn\n"}},
+        root=SCOPING,
+    )
+    assert reads == [("EXAMPLE", command)]
+    assert attempts == ["EXAMPLE"]
+    assert result.status == "ABSTAINED"
+    with store.transaction(write=False) as tx:
+        events = tx.diagnosis_events(CASE)
+        writes = [e for e in events if e.get("name") == "record_topology"]
+        assert [e["feedback"]["status"] for e in writes] == ["UPDATED", "PARTIAL"]
+        assert [e["features"] for e in events if e["kind"] == "pending_features"] == [
+            {"OSPF": ["O1", None]}, {},
+        ]
+        features = tx.topology(CASE).nodes["EXAMPLE"].properties["observed_features"]
+        assert [item.value for item in features] == ["OSPF"]
+        assert all(not row["turn"] for row in tx.instances(CASE).values())
 
 
 async def test_topology_feedback_runtime(tmp_path, monkeypatch):

@@ -74,37 +74,58 @@ Line = Annotated[int, Field(strict=True, ge=1)]
 
 
 class RecordEvidence(ToolInput):
-    """Record minimal sufficient excerpts from an authorized observation in the shared
-    Evidence Pool. Use separate ranges for disjoint excerpts. Invalid ranges reject
-    the whole batch. You can share valid Evidence IDs without reading the text.
-    An empty selection records no evidence and does not establish absence.
-    Registration does not deliver text. Read the lines before citing them."""
+    """Register original lines from one authorized observation as shared Evidence.
+    Select the fewest lines that show the observed facts and their context, not a
+    diagnosis. Use separate ranges for disjoint excerpts. Any invalid range rejects
+    the whole batch. An empty selection does not establish absence.
 
-    observation_id: ObservationId = Field(description="Authorized observation ID, e.g. O7.")
-    stream: OutputStream = "stdout"
+    Each distinct range returns an Evidence ID (e.g. E1), reusing an existing ID
+    for the same excerpt. You can share IDs without reading the text. Registration
+    returns no text; use read_evidence if you have not read the full excerpt before citing it.
+
+    Single excerpt: {"observation_id":"O7","line_ranges":[[10,20]]}
+    Disjoint excerpts: {"observation_id":"O7","stream":"stdout","line_ranges":[[10,20],[35,40]]}
+    """
+
+    observation_id: ObservationId = Field(
+        description="ID of the authorized observation containing the original lines, e.g. O7.",
+    )
+    stream: OutputStream = Field(
+        default="stdout", description="Output stream to select lines from. Omit for stdout; use stderr for error output.",
+    )
     line_ranges: list[tuple[StrictInt, StrictInt]] = Field(
         description=(
-            "Inclusive [first, last] pairs using global line numbers starting at 1. "
-            "Include relevant facts and necessary context. Use [] to select nothing."
+            "List of inclusive [first, last] pairs using line numbers in the full selected stream. "
+            "Each pair must satisfy 1 <= first <= last <= total lines. Use [[10,10]] for line 10 "
+            "or [] to record nothing."
         )
     )
 
 
 class SearchEvidence(ToolInput):
-    """Find shared E IDs and metadata in this case using optional exact filters.
-    Use next_after as after with identical filters. Omit after when changing filters.
-    Optional query matches literal text within a span. Use read_evidence for text.
-    An empty page cannot prove absence."""
+    """Find shared Evidence IDs and metadata in this case, not full observation output.
+    All supplied filters must match. Omit filters to browse registered excerpts.
+    Use read_evidence for the original text. No matches do not prove absence.
+
+    Each page contains up to 12 matches. If next_after is present and non-null,
+    copy it into after with the same filters; otherwise stop.
+
+    First page: {"purpose":"Check whether R1 reported a down interface.","device":"R1","query":"DOWN"}
+    Next page if next_after is E18: {"purpose":"Check whether R1 reported a down interface.","device":"R1","query":"DOWN","after":"E18"}
+    """
 
     purpose: ProposalText = Field(
-        max_length=1600, description="What question should the saved evidence help answer and why?",
+        max_length=1600, description="Diagnostic question and why it matters. This is not a search filter.",
     )
-    observation_id: ObservationId | None = Field(None, description="Exact source observation ID.")
-    query: ProposalText | None = Field(None, max_length=256)
+    observation_id: ObservationId | None = Field(None, description="Exact source observation ID, e.g. O7.")
+    query: ProposalText | None = Field(
+        None, max_length=256,
+        description="Case-sensitive literal substring within one registered excerpt, not a regex. Omit to skip text matching.",
+    )
     device: str | None = Field(None, description="Exact device name.")
     command: str | None = Field(None, description="Exact source command.")
     after: Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")] | None = Field(
-        None, description="Use next_after from the previous page with the same filters."
+        None, description="Copy next_after (e.g. E18) from the previous page. Omit on the first page or when filters change."
     )
 
 
@@ -343,8 +364,14 @@ class EvidenceAccess:
 class ReadObservationInput(ToolInput):
     """Read one or more inclusive line ranges from an archived observation."""
 
-    observation_id: ObservationId
-    line_range: tuple[Line, Line] | list[tuple[Line, Line]] = Field(min_length=1)
+    observation_id: ObservationId = Field(description="ID of the authorized observation to read (e.g. O1).")
+    line_range: tuple[Line, Line] | list[tuple[Line, Line]] = Field(
+        min_length=1,
+        description="One [start, end] pair or a non-empty list of pairs. Lines start at 1; both endpoints are included and start must not exceed end.",
+        json_schema_extra=lambda schema: schema.update(
+            type="array", oneOf=schema.pop("anyOf"), minItems=schema.pop("minLength"),
+        ),
+    )
 
     @field_validator("line_range")
     @classmethod
@@ -375,7 +402,12 @@ class ReadObservationTool:
     """Agent-facing tool; the Host supplies its authorized observation capability."""
 
     name = "read_observation"
-    description = "Read one or more 1-based inclusive line ranges of an authorized observation."
+    description = (
+        "Read captured output from one authorized observation. Line numbers start at 1 and include both endpoints. "
+        "Use the read parameters from search_observations or specify ranges directly.\n"
+        'Single range:\n{"observation_id":"O1","line_range":[10,20]}\n'
+        'Multiple ranges:\n{"observation_id":"O1","line_range":[[10,20],[35,40]]}'
+    )
     input_model = ReadObservationInput
     resident_fields = ("segments",)
     foldable = True

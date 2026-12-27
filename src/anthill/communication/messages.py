@@ -111,9 +111,19 @@ class Report(StrictModel):
 
 
 class Inform(StrictModel):
-    """Share important discoveries or unresolved conditions, even during an active
-    request. Provide a note or references. A message ID confirms enqueueing, not delivery.
-    This neither opens nor closes a request and does not replace a report."""
+    """Proactively notify another agent of newly discovered anomalies, unexpected
+    configurations, contradictory evidence, potential fault mechanisms, or unresolved
+    issues that may affect the diagnosis.
+
+    Share important findings promptly, even if they fall outside your current assignment.
+    Do not wait for the investigation to finish or the root cause to be confirmed.
+
+    Clearly distinguish observed facts from speculation. Identify the affected devices
+    or features, describe the anomaly and its potential impact, and include supporting
+    references when available.
+
+    Sending a notification does not change your assignment or close an active request.
+    Continue your assigned investigation after sending it."""
 
     receiver: Text = Field(
         description="Another role (GDA, Scoping or an unambiguous assigned HVA)."

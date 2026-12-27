@@ -24,7 +24,8 @@ async def test_sdk_and_host_exclude_both_legacy_writes(tmp_path, monkeypatch, de
         turns[capability] += 1
         if menus[-1] != {"handoff"}:
             assert ("request" in menus[-1]) == (capability == GDA)
-            assert {"inform", "wait"} <= menus[-1]
+            assert "wait" in menus[-1]
+            assert "inform" not in menus[-1]
         if capability == SCOPE:
             if turns[capability] == 1:
                 return RETIRED_TOOLS
