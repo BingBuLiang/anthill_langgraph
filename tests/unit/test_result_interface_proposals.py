@@ -25,6 +25,48 @@ _ABSTAIN = {"kind": "ABSTAIN", "reason": "Not enough evidence."}
 _TERMINAL = TypeAdapter(TerminalAction)
 
 
+@pytest.mark.parametrize("device, kind, key, required", [
+    ("FW_01", "MISSING", "device", "configuration evidence"),
+    ("Core_SW", "MISSING", "sources", "configuration evidence"),
+    ("Core_SW", "OPERATIONAL", "sources", "observed state"),
+])
+def test_save_diagnosis_location_feedback(monkeypatch, device, kind, key, required):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from anthill.case import provenance
+    from anthill.case.tools import SaveDiagnosisTool, reject_result, submit_result
+
+    observation = SimpleNamespace(device="Core_SW", status="SUCCEEDED", origin=None)
+    leaf = SimpleNamespace(span=SimpleNamespace(span_id="E1"))
+    monkeypatch.setattr(provenance, "bind_decision_basis", lambda *a, **kw: ((), ()))
+    monkeypatch.setattr(provenance, "Citation", lambda *args: SimpleNamespace(sources=(leaf,)))
+    monkeypatch.setattr(provenance, "is_configuration_source", lambda obs: kind == "OPERATIONAL")
+    _, locate = provenance.response_sources(Mock(), "case", "A2", None, None,
+                                            validation=lambda ref: (observation, None))
+
+    def propose(tx, case_id, actor, action, **kwargs):
+        try:
+            locate(action.locations[0], "locations[0]")
+        except ReferenceIssue as error:
+            reject_result(error, error.field, None, action, {}, (), None)
+
+    def save(action):
+        return submit_result(None, "case", "A2", action, snapshot=None, check_output=None, propose_result=propose)
+
+    feedback = SaveDiagnosisTool().execute({
+        "kind": "CONCLUDE", "hypothesis": "hyp:test@1", "summary": "Policy failure.",
+        "locations": [dict(_LOCATION, device=device, fault_kind=kind)],
+    }, SimpleNamespace(save=save))
+    assert feedback["status"] == "FAILED"
+    assert len(feedback["errors"]) == 1, feedback
+    [issue] = feedback["errors"]
+    assert issue["path"] == f"locations[0].{key}"
+    assert "finish_diagnosis" not in issue["message"]
+    for part in (device, "Core_SW", kind, "locations[0].sources", required):
+        assert part in issue["message"]
+
+
 def test_save_diagnosis_public_examples():
     from types import SimpleNamespace
 

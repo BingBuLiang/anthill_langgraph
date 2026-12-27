@@ -17,6 +17,7 @@ from anthill.agents.models import AgentBlueprint
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.context.capacity import MAX_INPUT_BYTES, check_wire_size, measure_request
 from anthill.context.decision_source import decision_manifest
+from anthill.context.feedback import user_message_context
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.exceptions import AgentBackendUnavailable, ModelCallFailed, ProviderError
@@ -256,6 +257,8 @@ class OpenAIStructuredModel:
             if history:
                 current.pop("native_history")
             context = {**context, "projection": current}
+        if not intake:
+            context = user_message_context(context)
         messages = [
             {"role": "system", "content": instructions},
             *memory,
@@ -326,6 +329,12 @@ class OpenAIStructuredModel:
             if self._api_key.encode() in request.content:
                 raise _unsent("MODEL_WIRE_CONTAINS_CREDENTIAL")
             wire_context = strict_json(actual["messages"][-1]["content"])
+            # After exact wire verification, only inbox events participate in receipts.
+            if not intake and "events" in wire_context:
+                wire_context["events"] = [
+                    event for event in wire_context["events"]
+                    if event.get("type") != "DIAGNOSTIC_REVIEW"
+                ]
             decision = None
             if self.validate_input is not None and wire_context.get("instance_handle"):
                 try:

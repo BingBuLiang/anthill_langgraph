@@ -104,8 +104,16 @@ def response_sources(
                 "Name the fault device when the usable sources are not unique.",
             )
         key = next(iter(rows)) if device is None else device.casefold()
+        required = "observed state" if location.fault_kind == "OPERATIONAL" else "configuration evidence"
         if key not in rows:
-            issue("DEVICE_MISMATCH", "device", "Use a device identified by the cited sources.")
+            devices = ", ".join(group[0][0].device for group in rows.values()) or "none"
+            issue(
+                "DEVICE_MISMATCH", "device",
+                f"{field}.sources contains no successful observation from '{device}'. "
+                f"Observed devices: {devices}. If '{device}' is the fault device, cite {required} "
+                f"from it in {field}.sources for {location.fault_kind}, directly or via a delivered Claim. "
+                f"Otherwise correct {field}.device.",
+            )
         material = rows[key]
         config = [(source, leaf) for source, leaf in material if is_configuration_source(source)]
         if location.fault_kind == "OPERATIONAL":
@@ -116,7 +124,9 @@ def response_sources(
             issue(
                 "WRONG_SOURCE",
                 "references",
-                "Cite material of the selected fault type on this device.",
+                f"{field}.sources includes observations from '{material[0][0].device}' but no "
+                f"{required} from that device. For {location.fault_kind}, cite {required} "
+                f"from this device directly or via a delivered Claim in {field}.sources.",
             )
 
         return location.model_copy(update={"device": material[0][0].device}), bounds

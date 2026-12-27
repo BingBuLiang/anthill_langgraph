@@ -18,6 +18,30 @@ from anthill.host.tools import ACTIONS
 from anthill.network.tools import new_observation
 from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS
 
+_DIAGNOSTIC_REVIEW = """当前假设已获得支持，请复核剩余调查方向：
+
+1. 是否存在尚未解释的独立异常？
+2. 当前故障机制依赖的前提是否本身存在异常？
+3. 假设当前故障已修复，是否仍存在其他业务阻断？
+4. 此前的重要未知是否均已获得有依据的回答？
+
+对仍然合理的调查方向继续取证或建立独立假设。"""
+
+
+def user_message_context(context):
+    """Keep review reminders out of the Host's sequenced inbox and receipts."""
+    if context.get("capability") != GENERAL or not context.get("events"):
+        return context
+    events = []
+    for event in context["events"]:
+        events.append(event)
+        message = event.get("message", {})
+        # Only verifier reports carry a verdict in the communication contract.
+        if message.get("primitive") == "REPORT" and message.get("verdict") == "SUPPORTED":
+            events.append({"type": "DIAGNOSTIC_REVIEW", "message": _DIAGNOSTIC_REVIEW})
+    return {**context, "events": events}
+
+
 STALL_ROUNDS = 3
 REPEATED_DENIAL = "REPEATED_ACTION_DENIED"
 

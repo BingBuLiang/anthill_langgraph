@@ -71,6 +71,39 @@ def completion(request, *, finish="tool_calls", usage=None):
     })
 
 
+async def test_supported_report_review_is_wire_only(monkeypatch):
+    events = [
+        {"sequence": 1, "message": {"primitive": "REPORT", "verdict": "SUPPORTED", "hypothesis": "H1@1"}},
+        {"sequence": 2, "message": {"primitive": "REPORT", "verdict": "REFUTED"}},
+        {"sequence": 3, "message": {"primitive": "REPORT", "verdict": "UNDETERMINED"}},
+        {"sequence": 4, "message": {"primitive": "REPORT", "reason": "topology"}},
+        {"sequence": 5, "message": {"primitive": "INFORM"}},
+        {"sequence": 6, "message": {"primitive": "REPORT", "verdict": "SUPPORTED", "hypothesis": "H2@1"}},
+    ]
+    context = {"instance_handle": "A2", "capability": ROLE, "events": events, "projection": {}}
+    validated = []
+    sent = []
+
+    async def receive(request):
+        messages = json.loads(request.content)["messages"]
+        assert messages[-1]["role"] == "user"
+        sent.append(json.loads(messages[-1]["content"])["events"])
+        return completion(request)
+
+    install_transport(monkeypatch, receive)
+    model, definition = assemble(Trace(), validate_input=validated.append)
+    _, _, _, receipts, _ = await model.invoke(definition, context, WAIT, 500)
+    review = sent[0][1]
+    assert review["type"] == "DIAGNOSTIC_REVIEW"
+    assert "当前故障机制依赖的前提是否本身存在异常？" in review["message"]
+    assert sent[0] == [events[0], review, *events[1:], review]
+    assert validated == [context]
+    assert receipts == (1, 2, 3, 4, 5, 6)
+    for other in ({**context, "events": []}, {**context, "capability": "diagnosis.verifier"}):
+        await model.invoke(definition, other, WAIT, 500)
+        assert sent[-1] == other["events"]
+
+
 async def test_production_sdk_confirms_only_the_exact_serialized_input(monkeypatch):
     context = {
         "instance_handle": "i:reader", "events": [{"sequence": 4, "message": {"content": "note"}}],

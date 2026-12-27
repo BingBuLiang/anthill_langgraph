@@ -195,7 +195,8 @@ def reject_result(error, field, result_ref, action, current, delivered, report_g
             details["referenceable"] = False
         if error.ref and error.ref != details.get("target"):
             details["reference"] = error.ref
-        if code in {"RCA_CONTESTED_MECHANISM", "EVIDENCE_CONTENT_REQUIRED",
+        if code in {"FAULT_LOCATION_DEVICE_REQUIRED", "FAULT_LOCATION_DEVICE_MISMATCH",
+                    "FAULT_LOCATION_WRONG_SOURCE", "RCA_CONTESTED_MECHANISM", "EVIDENCE_CONTENT_REQUIRED",
                     "RCA_DUPLICATE_REPORT_REFERENCE", "RCA_INVALID_REPORT_SELECTION",
                     "RCA_LOCATION_OUTSIDE_MECHANISM_FAULT_TARGETS", "RCA_INVALID_SYMPTOM"}:
             guidance = error.guidance
