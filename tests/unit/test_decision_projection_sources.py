@@ -34,6 +34,7 @@ def test_old_request_metadata_stays_with_its_occurrence(store):
         assert fields["investigation_memory"] == [{
             "turn": "T1", "request_id": "Q1", "hypothesis": "H1@1", "assessment": A, "gap": G,
         }]
+        assert "last_assessment_and_gap" not in fields
         assert "独立验证" in fields["investigation_guidance"]
         held = replace(
             fixed, selection=select(history, authorized=ids, revisions={}, forced={"T1"})
@@ -107,3 +108,38 @@ def test_unfinished_protection_does_not_authorize_incomplete_messages(store):
         assert choice.protected == ("T1",)
         assert not choice.h and not choice.m
         assert prepare(tx, history.current.scope, fixed, ()) == {}
+
+
+def test_runs_keep_exact_transitions_across_tool_only_turns(store):
+    with store.transaction() as tx:
+        pair = A + G
+        other = "<assessment>B</assessment>"
+        changed = "<gap>D</gap>"
+        decision(tx, 1, pair)
+        proof = decision(tx, 2, None, [("wait", {}, {"outcome": "EXECUTED"})])
+        for i, text in enumerate([pair, A + changed, other + changed, pair, pair, "end"], 3):
+            decision(tx, i, text)
+        history = reconstruct(tx, CASE, "A1", deliveries=[proof])
+        ids = frozenset(t.turn for t in history.turns)
+        choice = select(history, authorized=ids, revisions={}, h=1)
+        fixed = Decisions(history, choice, ids)
+        native = prepare(tx, history.current.scope, fixed, ())
+        fields, _ = investigation(fixed, native)
+        assert fields["investigation_memory"] == [
+            {"first_turn": "T1", "turn": "T3", "assessment": A, "gap": G},
+            {"turn": "T4", "assessment": A, "gap": changed},
+            {"turn": "T5", "assessment": other, "gap": changed},
+            {"first_turn": "T6", "turn": "T7", "assessment": A, "gap": G},
+        ]
+        assert "last_assessment_and_gap" not in fields
+        cut = replace(fixed, omissions=((("T7", 0), "6C"),))
+        assert investigation(cut, native)[0]["last_assessment_and_gap"] == {
+            "turn": "T7", "assessment": A, "gap": G,
+        }
+        assert "last_assessment_and_gap" not in investigation(
+            replace(cut, omit_last=True), native
+        )[0]
+        for boundary, authorized in [({"T2"}, ids), (set(), ids - {"T2"})]:
+            split = reconstruct(tx, CASE, "A1", deliveries=[proof], boundaries=boundary)
+            selected = select(split, authorized=authorized, revisions={}, h=1)
+            assert [g.key for g in selected.m[:2]] == [("T1", 0), ("T3", 0)]

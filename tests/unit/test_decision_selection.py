@@ -8,7 +8,7 @@ from test_case_runtime import make_task
 
 from anthill.case.records import CaseRecord
 from anthill.context.decision_history import Delivery, Receipt, UnprovenHistory, reconstruct
-from anthill.context.decision_selection import Body, classify, select
+from anthill.context.decision_selection import Body, classify, memory_records, select
 from anthill.host.history import GENERAL, VERIFIER, record_reply
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
@@ -85,7 +85,7 @@ def test_v01_plain_and_ambiguous(store):
         for i in range(100):
             decision(tx, i, str(i))
         choice = choose(tx)
-        assert choice.h == ("T95", "T96", "T97", "T98", "T99") and not choice.m
+        assert choice.h == ("T96", "T97", "T98", "T99") and not choice.m
         proofs = [decision(tx, i, text, [read()]) for i, text in enumerate(
             ["plain", "plain", "if " + A, "if " + A, None, "", " ", " "], 100)]
         choice = choose(tx, proofs, h=6)
@@ -160,14 +160,14 @@ def test_v04_v05_exclude_h_and_authorize_before_windowing(store):
         for i, text in enumerate([A, P, None, "plain", A + P, B, A], 1):
             decision(tx, i, text)
         choice = choose(tx, m=2)
-        assert choice.h == ("T3", "T4", "T5", "T6", "T7")
+        assert choice.h == ("T4", "T5", "T6", "T7")
         assert [(g.key, g.assessment) for g in choice.m] == [(("T1", 0), A)]
         choice = choose(tx, authorized={"T1", "T5", "T7"})
         assert [g.occurrences for g in choice.m] == [("T1",)]
         decision(tx, 8, G + A)
         decision(tx, 9, A + G)
         decision(tx, 10, G)
-        assert [g.occurrences for g in choose(tx, m=2).m] == [("T1",), ("T5",)]
+        assert [g.occurrences for g in choose(tx, m=2).m] == [("T5",), ("T6",)]
         for i in range(11, 16):
             decision(tx, i, P)
         choice = choose(tx, authorized={"T1", "T5", "T7"})
@@ -179,7 +179,7 @@ def test_v04_v05_exclude_h_and_authorize_before_windowing(store):
         ]
         denied = choose(tx, authorized=set())
         assert not denied.m and denied.latest is None
-        assert denied.h == ("T11", "T12", "T13", "T14", "T15")
+        assert denied.h == ("T12", "T13", "T14", "T15")
 
 
 @pytest.mark.parametrize(("text", "expected"), [
@@ -206,14 +206,19 @@ def test_memory_scans_intact_xml_in_original_order(store, text, expected):
     with store.transaction() as tx:
         decision(tx, 1, text)
         decision(tx, 2, A + G)
+        turn, _ = reconstruct(tx, CASE, "A1").turns
         choice = choose(tx, h=1)
         assert choice.h == ("T2",) and choice.units == 2
         assert choice.m == choice.current and not choice.prior
-        assert [(g.key, g.occurrences, g.assessment, g.gap) for g in choice.m] == [
+        records = tuple(memory_records(turn))
+        assert [(g.key, g.occurrences, g.assessment, g.gap) for g in records] == [
             (("T1", i), ("T1",), assessment, gap)
             for i, (assessment, gap) in enumerate(expected)
         ]
-        assert choice.latest == (choice.m[-1] if expected else None)
+        while records and (records[-1].assessment, records[-1].gap) == (A, G):
+            records = records[:-1]
+        assert choice.m == records
+        assert choice.latest == (records[-1] if records else None)
 
 
 def test_default_m_evicts_only_oldest_record_without_renumbering(store):
@@ -222,10 +227,9 @@ def test_default_m_evicts_only_oldest_record_without_renumbering(store):
         for i in range(2, 21):
             decision(tx, i, G)
         choice = choose(tx)
-        assert choice.h == ("T16", "T17", "T18", "T19", "T20")
+        assert choice.h == ("T17", "T18", "T19", "T20")
         assert [(g.key, g.occurrences, g.assessment, g.gap) for g in choice.m] == [
-            (("T1", 1), ("T1",), B, G),
-            *[((f"T{i}", 0), (f"T{i}",), None, G) for i in range(2, 16)],
+            *[((f"T{i}", 0), (f"T{i}",), None, G) for i in range(9, 17)],
         ]
 
 
@@ -261,17 +265,17 @@ def test_v06_v07_v11_queued_then_activated(store, version):
         report = ("report", {"request_id": "Q1"}, {"outcome": "ACCEPTED", "request_id": "Q1"})
         d = decision(tx, 15, A, [report],
                      actor="A2", request="Q1")
-        latest = choose(tx, actor="A2").latest
+        latest = choose(tx, actor="A2", h=5, m=15).latest
         assert latest and latest.task.request == "Q1"
         tx.close_request(CASE, "Q1", "A2")
-        choice = choose(tx, actor="A2")
+        choice = choose(tx, actor="A2", h=5, m=15)
         assert choice.units == 0 and not choice.h and choice.latest is None
         assert choice.m == choice.prior and not choice.current
         assert [g.key for g in choice.prior] == [(f"T{i}", 0) for i in range(1, 15)]
         assert choice.protected == ("T15",) and choice.prior[-1].task.version == "H1@1"
         for i, text in enumerate([A, B, G, A, B], 16):
             decision(tx, i, text, actor="A2", request="Q2")
-        choice = choose(tx, [d], "A2")
+        choice = choose(tx, [d], "A2", h=5, m=15)
         assert choice.units == 5 and choice.m == choice.prior
         assert [g.key for g in choice.prior] == [(f"T{i}", 0) for i in range(1, 16)]
         assert not choice.current and choice.latest is None
@@ -279,7 +283,7 @@ def test_v06_v07_v11_queued_then_activated(store, version):
         assert not choice.protected
         for i in range(21, 31):
             decision(tx, i, f"<gap>{i}</gap>", actor="A2", request="Q2")
-        mixed = choose(tx, [d], "A2")
+        mixed = choose(tx, [d], "A2", h=5, m=15)
         assert mixed.units == 15 and mixed.h == ("T26", "T27", "T28", "T29", "T30")
         assert mixed.m == mixed.prior + mixed.current
         assert [g.key for g in mixed.prior] == [(f"T{i}", 0) for i in range(11, 16)]
@@ -288,7 +292,7 @@ def test_v06_v07_v11_queued_then_activated(store, version):
         assert mixed.latest.task.request == "Q2"
         for i in range(31, 36):
             decision(tx, i, P, actor="A2", request="Q2")
-        full = choose(tx, [d], "A2")
+        full = choose(tx, [d], "A2", h=5, m=15)
         assert not full.prior and len(full.current) == 15
         assert [g.key for g in full.m] == [(f"T{i}", 0) for i in range(16, 31)]
         with pytest.raises(UnprovenHistory):
@@ -332,9 +336,9 @@ def test_v18_formal_first_delivery_only(store):
             tx.record(CASE, kind="ledger", actor="A1")
             proofs.append(decision(tx, i, A, [read()]))
         choice = choose(tx, proofs)
-        assert choice.units == 11 and choice.h == ("T7", "T8", "T9", "T10", "T11")
-        assert [g.occurrences for g in choice.m] == [(f"T{i}",) for i in range(1, 7)]
-        assert choice.latest == choice.m[-1] and choice.latest.occurrences == ("T6",)
+        assert choice.units == 11 and choice.h == ("T8", "T9", "T10", "T11")
+        assert [g.occurrences for g in choice.m] == [(f"T{i}",) for i in range(1, 8)]
+        assert choice.latest == choice.m[-1] and choice.latest.occurrences == ("T7",)
         history = reconstruct(tx, CASE, "A1", deliveries=proofs)
         assert [t.turn for t in history.turns if t.boundary] == ["T2"]
         assert choose(tx, proofs, boundaries={"T5"}) == choice
@@ -359,7 +363,7 @@ def test_long_repeat_keeps_all_refusals(store):
         proofs = [decision(tx, i, P, [read()]) for i in range(6, 21)]
         before = choose(tx, proofs[:-1])
         after = choose(tx, proofs)
-        assert before.h == after.h == ("T16", "T17", "T18", "T19", "T20")
+        assert before.h == after.h == ("T17", "T18", "T19", "T20")
         assert before.protected == ("T20",) and not after.protected
         assert before.units == after.units == 20 and len(before.m) == len(after.m) == 5
         assert before.m == after.m
@@ -442,7 +446,7 @@ def test_only_original_assistant_body_and_exact_group_identity(store):
             decision(tx, n, P)
         choice = choose(tx)
         assert choice.protected == ("T1",) and choice.units == 102
-        assert choice.h == ("T98", "T99", "T100", "T101", "T102")
+        assert choice.h == ("T99", "T100", "T101", "T102")
         confirmed = choose(tx, [proof])
         assert choice.m == confirmed.m[1:]
         assert [(g.assessment, g.gap) for g in confirmed.m] == [
@@ -455,8 +459,8 @@ def test_no_crossing_a_non_equivalent_or_unknown_read(store):
     with store.transaction() as tx:
         proofs = [decision(tx, n, A, [read({**READ, "purpose": purpose})])
                   for n, purpose in enumerate(["a", "b", "a", "b", "b"], 1)]
-        assert choose(tx, proofs).h == ("T1", "T2", "T3", "T4", "T5")
+        assert choose(tx, proofs).h == ("T2", "T3", "T4", "T5")
         assert choose(tx, proofs, revisions={"T5": "v1"}).units == 5
         assert choose(tx, proofs, boundaries={"T5"}).units == 5
-        assert not choose(tx, proofs).m
+        assert [g.key for g in choose(tx, proofs).m] == [("T1", 0)]
         assert [g.key for g in choose(tx, proofs, h=1).m] == [(f"T{i}", 0) for i in range(1, 5)]

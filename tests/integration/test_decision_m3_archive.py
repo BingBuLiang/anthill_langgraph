@@ -418,9 +418,9 @@ def check_prefixes(tx, case, requests):
             )
             choice = select(History(current.task, prefix), authorized=seen, revisions={})
             finished = [t.turn for t in prefix if t.finished and t.task == current.task]
-            assert choice.h == tuple(finished[-5:])
+            assert choice.h == tuple(finished[-4:])
             assert {t.turn for t in prefix if not t.ready} <= set(choice.protected)
-            assert len(choice.m) <= 15
+            assert len(choice.m) <= 8
             assert {g.key[0] for g in choice.m} <= seen.difference(choice.h, choice.protected)
             assert all(g.task == current.task for g in choice.m)
             seen.add(current.turn)
@@ -428,10 +428,10 @@ def check_prefixes(tx, case, requests):
 
 def check_wire(messages, decisions):
     choice = decisions.selection
-    assert len(choice.h) == 5 and len(choice.m) == 15
+    assert len(choice.h) == 4 and len(choice.m) == 8
     assert [m["role"] for m in messages[:2]] == ["system", "user"]
     memory = json.loads(messages[1]["content"])
-    assert memory["notice"] and len(memory["investigation_memory"]) == 15
+    assert memory["notice"] and len(memory["investigation_memory"]) == 8
     assert messages[-1]["role"] == "user"
     view = json.loads(messages[-1]["content"])["projection"]
     assert not {
@@ -440,7 +440,7 @@ def check_wire(messages, decisions):
     }.intersection(view)
     keys = set(choice.h).union(choice.protected)
     originals = [t for t in decisions.history.turns if t.turn in keys and t.finished]
-    assert len(originals) == 5
+    assert len(originals) == 4
     history = iter(messages[2:-1])
     for turn in originals:
         reply = next(history)
@@ -519,3 +519,67 @@ def test_q37_failed_attempt_has_no_delivery():
     (failure,) = [e["payload"] for e in events if e["kind"] == "provider_failure"]
     assert failure["wire_sha256"] == request["wire_sha256"]
     assert not any(e["kind"] in {"provider_response", "material_delivered"} for e in events)
+
+
+def test_q37_0056_exact_runs():
+    """Replay the decision prefix with the archived C, tools, prompt and native receipts."""
+    from anthill.context.decision_projection import Decisions, investigation
+
+    root = Path(os.environ.get("ANTHILL_TRACE_ROOT", ".anthill/ctbench")) / "20261227-204927-Q37"
+    if not root.is_dir():
+        pytest.skip("Private Q37 trace unavailable")
+    old = json.loads((root / "sdk/0056-request.json").read_bytes())
+    body = old["body"]
+    messages = body["messages"]
+    ctx = json.loads(messages[-1]["content"])
+    actor = ctx["instance_handle"]
+    uri = (root / "state.sqlite3").resolve().as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        tx = DomainTransaction(
+            db, raw_for=lambda c: RawOutputStore(root / "state.sqlite3.raw_outputs", c)
+        )
+        case, = [r[0] for r in db.execute("select case_id from cases")]
+        requests = [e["payload"] for e in tx.diagnosis_events(case)
+                    if e["kind"] == "provider_request"]
+        request = requests[55]
+        assert request["wire_sha256"] == old["body_sha256"]
+        inputs = decision_inputs(tx, case, actor)
+        turns = freeze_decisions(tx, case, actor, inputs).history.turns
+    seen = {r["turn"] for r in requests[:55] if r["actor"] == actor}
+    prefix = tuple(replace(t, deliveries=tuple(
+        d for d in t.deliveries if json.loads(d.attempt)[0] in seen
+    )) for t in turns if t.turn in seen)
+    assert len(prefix) == len(seen) == 31
+    history = History(next(t.task for t in turns if t.turn == request["turn"]), prefix)
+    authorized = inputs.authorized & seen
+    choice = select(history, authorized=authorized, revisions=inputs.revisions,
+                    forced=inputs.forced & seen)
+    native = {t.turn: t.message for t in prefix if t.turn in choice.h + choice.protected}
+    assert list(native) == request["presentation"]["native"] == list(choice.h)
+    assert len(native) == 4
+    for original, wire in zip(native.values(), messages[2:-1:2], strict=True):
+        assert original["content"] == wire["content"] and calls(original) == calls(wire)
+    fields, coverage = investigation(Decisions(history, choice, authorized), native)
+    assert len(coverage.independent) == 8 and not coverage.omitted
+    assert "last_assessment_and_gap" not in fields
+    last = ctx["projection"].pop("last_assessment_and_gap")
+    ctx["projection"].update(fields, native_history=messages[2:-1])
+    roles = AgentRoleRegistry.from_package()
+    backend = OpenAIStructuredModel(
+        Mock(), roles=roles, api_key=None, base_url="https://api.deepseek.com",
+        model=body["model"], deepseek_thinking=body["thinking"]["type"] == "enabled",
+    )
+    manifest = request["presentation"]
+    limit = manifest["input_limit"] + manifest["output_reserve"] + manifest["safety_reserve"]
+    cost, rendered, *_ = backend._render(
+        roles.get(ctx["capability"]), messages[0]["content"], ctx, body["tools"], limit,
+    )
+    assert not cost.blocked
+    after = rendered["messages"]
+    assert after[2:-1] == messages[2:-1]
+    memory = json.loads(after[1]["content"])["investigation_memory"]
+    assert [row["turn"] for row in memory] == [f"T{i}" for i in (6, 7, 8, 10, 11, 12, 13, 14)]
+    assert [row["first_turn"] for row in memory if "first_turn" in row] == ["T9"]
+    for wire, expected in [(messages, 13), (after, 4)]:
+        assert sum(m["content"].count(last["assessment"]) for m in wire) == expected

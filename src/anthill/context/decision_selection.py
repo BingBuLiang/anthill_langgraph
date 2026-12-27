@@ -60,6 +60,7 @@ class Selection:
     current: tuple[Group, ...]
     prior: tuple[Group, ...]
     latest: Group | None
+    limit: int = 8
 
 
 _TAG = re.compile(r"<(/?)(assessment|gap|plan)>", re.IGNORECASE)
@@ -97,6 +98,46 @@ def memory_records(turn: Turn):
         yield Group(turn.task, pending[0], None, (turn.turn,), ordinal)
 
 
+@dataclass(frozen=True)
+class Run:
+    first: Group
+    last: Group
+    covered: bool
+
+
+def memory_runs(history, authorized, native):
+    """Only intact pairs coalesce. A boundary survives intervening tool-only turns."""
+    task = history.current
+    run = previous = None
+    for turn in history.turns:
+        source = turn.task
+        allowed = turn.finished and turn.turn in authorized and (
+            source == task or (
+                task.hypothesis_id and task.request and source.request
+                and source.hypothesis_id == task.hypothesis_id and source.task_id == task.task_id
+                and source.scope == task.scope
+            )
+        )
+        identity = source, turn.execution
+        if run and (turn.boundary or not allowed or identity != previous):
+            yield run
+            run = None
+        previous = identity
+        if not allowed:
+            continue
+        for group in memory_records(turn):
+            visible = turn.turn in native
+            if (run and group.assessment and group.gap
+                    and (group.assessment, group.gap) == (run.last.assessment, run.last.gap)):
+                run = Run(run.first, group, run.covered or visible)
+            else:
+                if run:
+                    yield run
+                run = Run(group, group, visible)
+    if run:
+        yield run
+
+
 def select(history: History, *, authorized, revisions, forced=(), h=4, m=8) -> Selection:
     """Completion counts toward H. Delivery protects turns independently of their age."""
     if type(h) is not int or type(m) is not int or min(h, m) < 1:
@@ -120,19 +161,24 @@ def select(history: History, *, authorized, revisions, forced=(), h=4, m=8) -> S
     if forced - seen:
         raise UnprovenHistory("Unknown protected turn")
 
-    excluded = set(window).union(protected)
-    eligible = deque(maxlen=m)
-    for turn in history.turns:
-        if turn.turn in excluded or turn.turn not in authorized:
-            continue
-        source = turn.task
-        if source != task and not (
-            task.hypothesis_id and task.request and source.request
-            and source.hypothesis_id == task.hypothesis_id and source.task_id == task.task_id
-        ):
-            continue
-        eligible.extend(memory_records(turn))
+    return _window(history, authorized, units, tuple(window), tuple(protected), m)
+
+
+def after_fold(history, authorized, choice, native):
+    """Keep frozen H and protection, even when a fold frees a memory source."""
+    if not set(choice.h).difference(native):
+        return choice
+    return _window(history, authorized, choice.units, choice.h, choice.protected,
+                   choice.limit, native)
+
+
+def _window(history, authorized, units, window, protected, m, native=None):
+    task = history.current
+    if native is None:
+        native = set(window).union(protected)
+    eligible = deque((run.last for run in memory_runs(history, authorized, native)
+                      if not run.covered), maxlen=m)
     current = tuple(g for g in eligible if g.task == task)
     prior = tuple(g for g in eligible if g.task != task)
     return Selection(units, tuple(window), tuple(protected), tuple(eligible),
-                     current, prior, current[-1] if current else None)
+                     current, prior, current[-1] if current else None, m)

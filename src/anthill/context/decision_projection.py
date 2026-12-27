@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from anthill.case.tools import saved_action_ref
 from anthill.context.decision_history import Delivery, History, UnprovenHistory, reconstruct
-from anthill.context.decision_selection import Selection, memory_records, select
+from anthill.context.decision_selection import Selection, memory_runs, select
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.history import delivered_messages, request_execution
 
@@ -42,6 +42,7 @@ class Decisions:
     # Only for backends verified to accept tool calls with the content field absent.
     allow_absent_content: bool = False
     inputs: DecisionInputs | None = None
+    omit_last: bool = False
 
 
 def freeze_decisions(tx, case, actor, inputs: DecisionInputs):
@@ -145,6 +146,14 @@ def investigation_sources(history):
     return turns, {key: f"T{i}" for i, key in enumerate(turns, 1)}
 
 
+def _memory_row(group, row):
+    if group.assessment is not None:
+        row["assessment"] = group.assessment
+    if group.gap is not None:
+        row["gap"] = group.gap
+    return row
+
+
 def investigation(decisions: Decisions, messages, sources=None):
     """Rebind complete groups by original occurrences, never by searching for text."""
     history, choice = decisions.history, decisions.selection
@@ -166,9 +175,18 @@ def investigation(decisions: Decisions, messages, sources=None):
     if prior_native:
         fields["prior_interactions"] = prior_native
 
-    excluded = set(choice.h).union(choice.protected, messages)
+    native = {key for key, reply in messages.items()
+              if reply.get("content") == turns[key].message.get("content")}
+    selected = {g.key for g in choice.m if len(g.occurrences) == 1}
+    runs = {}
+    latest = None
+    for run in memory_runs(history, decisions.authorized, native):
+        if run.last.task == task:
+            latest = run
+        if not run.covered and run.last.key in selected:
+            runs[run.last.key] = run
+    excluded = set(choice.protected).union(messages)
     last = (-1, -1)
-    records = {}
     for group in choice.m:
         if len(group.occurrences) != 1:
             raise ContractViolation("DECISION_SOURCE_MISMATCH")
@@ -183,10 +201,9 @@ def investigation(decisions: Decisions, messages, sources=None):
         if (not turn or turn.task != group.task or origin in excluded or not turn.ready
                 or (turn.sequence, ordinal) <= last):
             raise ContractViolation("DECISION_SOURCE_MISMATCH")
-        if turn.sequence != last[0]:
-            records = {item.ordinal: item for item in memory_records(turn)}
         last = turn.sequence, ordinal
-        if records.get(ordinal) != group:
+        run = runs.get(group.key)
+        if not run or run.last != group:
             raise ContractViolation("DECISION_PARTIAL_GROUP")
         step = cuts.pop(group.key, None)
         if step is not None:
@@ -197,11 +214,14 @@ def investigation(decisions: Decisions, messages, sources=None):
             continue
         independent.add(group.key)
         row = _source(group.task, refs[origin]) if prior else {"turn": refs[origin]}
-        if group.assessment is not None:
-            row["assessment"] = group.assessment
-        if group.gap is not None:
-            row["gap"] = group.gap
-        fields.setdefault("investigation_memory", []).append(row)
+        if run.first.key != group.key:
+            row["first_turn"] = refs[run.first.key[0]]
+        fields.setdefault("investigation_memory", []).append(_memory_row(group, row))
+    if (not decisions.omit_last and latest and not latest.covered
+            and latest.last.key not in independent):
+        fields["last_assessment_and_gap"] = _memory_row(
+            latest.last, {"turn": refs[latest.last.key[0]]}
+        )
     if cuts or len(omitted | independent) != len(choice.m):
         raise ContractViolation("DECISION_INVALID_PARTITION")
     if independent:

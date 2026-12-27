@@ -533,7 +533,8 @@ def _same_facts(before, after):
     # A migration may change their carriers, but never formal facts or feedback.
     def fixed(view):
         fields = _protected(view)
-        for name in ("prior_interactions", "investigation_memory", "investigation_guidance"):
+        for name in ("prior_interactions", "investigation_memory", "investigation_guidance",
+                     "last_assessment_and_gap"):
             fields.pop(name, None)
         return fields
 
@@ -831,13 +832,17 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False, fo
             events.append(event)
         return {**context, "events": events, "projection": view}
 
-    def trial(*, omit=None, **change):
+    def trial(*, omit=None, omit_last=False, **change):
         nonlocal state, context, cost, attempts, decisions
         updated = decisions
-        if omit is not None:
+        if omit_last:
+            candidate = state
+            updated = replace(decisions, omit_last=True)
+        elif omit is not None:
             assert decisions is not None
             candidate = state
-            updated = replace(decisions, omissions=(*decisions.omissions, omit))
+            updated = replace(decisions, omissions=(*decisions.omissions, omit),
+                              omit_last=decisions.omit_last or omit[1] == "6C")
         else:
             candidate = {**state, **change, "boundary": boundary}
             if decisions is not None:
@@ -867,9 +872,14 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False, fo
         measured = measure(proposed)
         attempts += 1
         if measured.improves(cost, rejected=rejected):
+            if decisions is not None:
+                updated = view["source_revision"].decisions
             state, context, cost, decisions = candidate, proposed, measured, updated
             return True
         return False
+
+    if decisions is not None and "last_assessment_and_gap" in context["projection"]:
+        trial(omit_last=True)
 
     if not state["light"] and (
         context["projection"].get("evidence_index")
@@ -910,6 +920,9 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False, fo
                 continue
             unclassified = bool(text and text.strip()
                                 and not (body.assessment or body.gap or body.plan))
+            # Keep the cut partition fixed on retries. Tool/plan folds cannot change M.
+            if decisions.omissions and (body.assessment or body.gap):
+                continue
             if unclassified != hard_only:
                 continue
             if (not decisions.inputs or key not in decisions.inputs.recoverable

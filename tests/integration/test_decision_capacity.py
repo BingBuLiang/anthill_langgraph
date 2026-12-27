@@ -152,6 +152,7 @@ def test_frozen_groups_are_request_local(tmp_path, blocked):
     host.inputs = replace(host.inputs, recoverable=frozenset())
     with host.store.transaction() as tx:
         initial = host.load(tx)
+        assert "last_assessment_and_gap" not in initial["projection"]
         limit = host.measure(initial).size - (300 if not blocked else 1800)
         result = host.fit(tx, initial, lambda c: replace(host.measure(c), byte_limit=limit))
         revision = result["projection"]["source_revision"]
@@ -167,23 +168,27 @@ def test_frozen_groups_are_request_local(tmp_path, blocked):
 
 
 def test_provider_retry_and_failed_trials_do_not_commit(tmp_path):
-    host = Offline(tmp_path / "case.db", ["<assessment>a</assessment>", "plain" * 300, "latest"])
+    pair = "<assessment>a</assessment><gap>b</gap>"
+    plan = "<plan>" + "details" * 300 + "</plan>"
+    host = Offline(tmp_path / "case.db", [pair + plan, "plain" * 300, "latest"])
     with host.store.transaction() as tx:
         initial = host.load(tx)
         with pytest.raises(ModelCallFailed):
             host.fit(tx, initial, lambda c: replace(host.measure(c), byte_limit=1))
         assert host.load(tx) == initial
-        result = host.fit(tx, initial, host.measure, rejected=True)
-        assert host.measure(result).size < host.measure(initial).size
-        assert checkpoint(tx, CASE, host.actor, decision_mode=True)["folded"] == ["turn0"]
-        assert "investigation_memory" not in result["projection"]
-        host.validate(tx, result)
-        retry = host.fit(tx, result, host.measure, rejected=True)
-        assert host.measure(retry).size < host.measure(result).size
-        assert checkpoint(tx, CASE, host.actor, decision_mode=True)["folded"] == ["turn0", "turn1"]
-        host.validate(tx, retry)
+        result = initial
+        for folded, visible in [(["turn0"], True), (["turn0", "turn1"], True),
+                                (["turn0", "turn1"], False)]:
+            reduced = host.fit(tx, result, host.measure, rejected=True)
+            assert host.measure(reduced).size < host.measure(result).size
+            assert checkpoint(tx, CASE, host.actor, decision_mode=True)["folded"] == folded
+            view = reduced["projection"]
+            assert "last_assessment_and_gap" not in view
+            assert ("investigation_memory" in view) == visible
+            host.validate(tx, reduced)
+            result = reduced
         with pytest.raises(ModelCallFailed):
-            host.fit(tx, retry, host.measure, rejected=True)
+            host.fit(tx, result, host.measure, rejected=True)
 
 
 def test_fold_is_bound_to_turn_not_replacement_or_slot(tmp_path):
@@ -200,11 +205,11 @@ def test_fold_is_bound_to_turn_not_replacement_or_slot(tmp_path):
         with SQLiteDomainStore(host.path).transaction() as tx:
             fresh = host.load(tx)
             revision = fresh["projection"]["source_revision"]
-            assert revision.decisions.selection.h == tuple(f"turn{i}" for i in range(5))
+            assert revision.decisions.selection.h == tuple(f"turn{i}" for i in range(1, 5))
             assert revision.decisions.selection.protected == tuple(
                 f"turn{i}" for i in range(count + 2, 5)
             )
-            assert [k for k, _ in revision["units"]] == ["turn0", "turn1", "turn3", "turn4"]
+            assert [k for k, _ in revision["units"]] == ["turn1", "turn3", "turn4"]
             host.validate(tx, fresh)
 
 
@@ -220,9 +225,10 @@ def test_soft_stop_and_rollback(tmp_path):
         with host.store.transaction() as tx:
             result = host.fit(tx, host.load(tx), measure)
             revision = result["projection"]["source_revision"]
-            assert revision.decisions.selection.m == ()
-            assert revision.coverage.independent == frozenset()
-            assert "investigation_memory" not in result["projection"]
+            assert revision.coverage.independent == {("turn0", 0)}
+            assert result["projection"]["investigation_memory"] == [
+                {"turn": "T1", "gap": "<gap>A</gap>"}
+            ]
             assert not revision.decisions.omissions
             assert [k for k, _ in revision["units"]] == ["turn1", "turn2"]
             assert measure(result).tokens == 580
@@ -241,15 +247,15 @@ async def test_default_selection_and_recall_without_index(tmp_path, monkeypatch)
         view = context["projection"]
         assert "history_index" not in view
         assert view["investigation_memory"] == [
-            {"turn": f"T{i + 1}", "gap": f"<gap>fact-{i}</gap>"} for i in range(80, 95)
+            {"turn": f"T{i + 1}", "gap": f"<gap>fact-{i}</gap>"} for i in range(88, 96)
         ]
         assert [g.key for g in view["source_revision"].decisions.selection.m] == [
-            (f"turn{i}", 0) for i in range(80, 95)
+            (f"turn{i}", 0) for i in range(88, 96)
         ]
         host.validate(tx, context)
     sent = await wire(monkeypatch, model_input(context))
     assert [m["content"] for m in sent["messages"] if m["role"] == "assistant"] == [
-        f"<gap>fact-{i}</gap>" for i in range(95, 100)
+        f"<gap>fact-{i}</gap>" for i in range(96, 100)
     ]
     with host.store.transaction() as tx:
         recall = host.hooks["tools"]["recall_context"][1]
@@ -357,8 +363,8 @@ async def test_remeasure_migrated_assessment_and_observation(tmp_path, monkeypat
             revision = view["source_revision"]
             moved = origin not in dict(revision["units"])
             if moved:
-                assert revision.decisions.selection.m == ()
-                assert "investigation_memory" not in view
+                assert revision.coverage.independent == {(origin, 0)}
+                assert view["investigation_memory"] == [{"turn": "T1", "assessment": text}]
                 assert view["evidence_bodies"][0]["text"] == "alpha beta gamma"
                 trials.append(measured.size)
             return replace(measured, tokens=500 if moved and gain else 900, work=1000,
@@ -403,7 +409,7 @@ def test_old_assignment_before_current_and_no_promotion(tmp_path):
 
 
 async def test_window_advances_without_backfill_and_forced_turn_wins(tmp_path):
-    host = Offline(tmp_path / "case.db", ["a" * 1200, "b" * 1200, "c", "d", "e"])
+    host = Offline(tmp_path / "case.db", ["a" * 1200, "b" * 1200, "c", "d"])
     host.record()
     with host.store.transaction() as tx:
         initial = host.load(tx)
@@ -421,8 +427,8 @@ async def test_window_advances_without_backfill_and_forced_turn_wins(tmp_path):
                               deliveries=(proof,))
         fresh = host.load(tx)
         rev = fresh["projection"]["source_revision"]
-        assert rev.decisions.selection.h == ("turn1", "turn2", "turn3", "turn4", last)
-        assert [k for k, _ in rev["units"]] == ["turn2", "turn3", "turn4", last]
+        assert rev.decisions.selection.h == ("turn1", "turn2", "turn3", last)
+        assert [k for k, _ in rev["units"]] == ["turn2", "turn3", last]
         host.inputs = replace(host.inputs, forced=frozenset({"turn1"}))
         with pytest.raises(PermissionDenied):
             host.validate(tx, fresh)

@@ -60,7 +60,7 @@ async def test_twenty_finished_turns_advance_independently_of_confirmation(
         rev = adapted["projection"]["source_revision"]
         choice = rev.decisions.selection
         assert choice.units == 20
-        assert choice.h == tuple(f"turn{i}" for i in range(15, 20))
+        assert choice.h == tuple(f"turn{i}" for i in range(16, 20))
         assert choice.protected == (("turn19",) if confirmed == 14 else ())
         keys = [(f"turn{i}", 0) for i in range(5)]
         assert [g.key for g in choice.m] == keys
@@ -72,7 +72,7 @@ async def test_twenty_finished_turns_advance_independently_of_confirmation(
         host.validate(tx, adapted)
     body = await wire(monkeypatch, model_input(adapted))
     ids = [m["tool_call_id"] for m in body["messages"] if m["role"] == "tool"]
-    assert ids == [f"id-turn{i}" for i in range(15, 20)]
+    assert ids == [f"id-turn{i}" for i in range(16, 20)]
     check_memory(
         adapted["projection"],
         body["messages"],
@@ -83,9 +83,9 @@ async def test_twenty_finished_turns_advance_independently_of_confirmation(
 @pytest.mark.parametrize(
     "texts,reads,expected",
     [
-        ([f"ordinary {i}" for i in range(100)], (), list(range(95, 100))),
-        ([None] * 15, range(15), list(range(10, 15))),
-        (["<gap>unchanged</gap>"] + [None] * 100, range(1, 101), list(range(96, 101))),
+        ([f"ordinary {i}" for i in range(100)], (), list(range(96, 100))),
+        ([None] * 15, range(15), list(range(11, 15))),
+        (["<gap>unchanged</gap>"] + [None] * 100, range(1, 101), list(range(97, 101))),
     ],
 )
 async def test_default_sdk_history(tmp_path, monkeypatch, texts, reads, expected):
@@ -109,6 +109,19 @@ async def test_default_sdk_history(tmp_path, monkeypatch, texts, reads, expected
     check_memory(result["projection"], body["messages"], records)
 
 
+async def test_last_assessment_and_gap_in_final_context(tmp_path, monkeypatch):
+    a, g = "<assessment>new</assessment>", "<gap>unknown</gap>"
+    text = "<gap>old</gap>" + a + g
+    host = Offline(tmp_path / "case.db", [text, "<plan>check</plan>"])
+    with host.store.transaction() as tx:
+        context = host.load(tx)
+        host.validate(tx, context)
+    messages = (await wire(monkeypatch, model_input(context)))["messages"]
+    assert messages[1]["role"] == "assistant" and messages[1]["content"] == text
+    current = json.loads(messages[-1]["content"])["projection"]
+    assert "last_assessment_and_gap" not in current
+
+
 async def test_memory_counts_records_after_exclusions_and_keeps_native_plans(tmp_path, monkeypatch):
     gap = "<gap> same </gap>"
     assessment = "<assessment> A\nB </assessment>"
@@ -121,10 +134,10 @@ async def test_memory_counts_records_after_exclusions_and_keeps_native_plans(tmp
         context = host.load(tx)
         rev = context["projection"]["source_revision"]
         choice = rev.decisions.selection
-        assert choice.h == tuple(f"turn{i}" for i in range(17, 22))
+        assert choice.h == tuple(f"turn{i}" for i in range(18, 22))
         assert choice.protected == ("turn14",)
-        repeated = [(f"turn{i}", 0) for i in range(2, 14)]
-        keys = [*repeated, ("turn15", 0), ("turn15", 1), ("turn16", 0)]
+        repeated = [(f"turn{i}", 0) for i in range(8, 14)]
+        keys = [*repeated, ("turn15", 1), ("turn16", 0)]
         assert [g.key for g in choice.m] == keys
         assert [g.occurrences for g in choice.m] == [(k,) for k, _ in keys]
         assert rev.coverage.independent == set(keys) and not rev.coverage.omitted
@@ -135,15 +148,15 @@ async def test_memory_counts_records_after_exclusions_and_keeps_native_plans(tmp
             forced=("turn16",),
         )
         assert forced.protected == ("turn14", "turn16") and forced.h == choice.h
-        assert [g.key for g in forced.m] == [("turn1", 0), *keys[:-1]]
+        assert [g.key for g in forced.m] == [("turn7", 0), *keys[:-1]]
         host.validate(tx, context)
     body = await wire(monkeypatch, model_input(context))
-    records = [{"turn": f"T{i + 1}", "gap": gap} for i in range(2, 14)]
-    records += [{"turn": "T16", "assessment": assessment, "gap": gap}] * 2
+    records = [{"turn": f"T{i + 1}", "gap": gap} for i in range(8, 14)]
+    records.append({"first_turn": "T16", "turn": "T16", "assessment": assessment, "gap": gap})
     records.append({"turn": "T17", "gap": texts[16]})
     check_memory(context["projection"], body["messages"], records)
     replies = [m["content"] for m in body["messages"] if m["role"] == "assistant"]
-    assert replies == [texts[14], *texts[17:]]
+    assert replies == [texts[14], *texts[18:]]
 
 
 def test_v04_coverage_is_bounded_by_selected_groups(tmp_path):
@@ -155,7 +168,8 @@ def test_v04_coverage_is_bounded_by_selected_groups(tmp_path):
         native = prepare(tx, (CASE, host.actor), fixed, ())
         fields, coverage = investigation(fixed, native)
         assert tuple(native) == ("turn0", "turn1", "turn2")
-        assert not fields and not choice.m
+        assert fields == {}
+        assert not choice.m
         assert not coverage.independent and not coverage.omitted
 
 
@@ -166,6 +180,7 @@ def test_v10_latest_stays_native_and_budget_alone_cannot_evict(tmp_path):
         context["remaining_budget"] = {"EVIDENCE_ACCESS": 0}
         assert host.fit(tx, context, host.measure) is context
         limit = host.measure(context).size - 1
+        assert "last_assessment_and_gap" not in context["projection"]
         result = host.fit(tx, context, lambda c: replace(host.measure(c), byte_limit=limit))
         rev = result["projection"]["source_revision"]
         assert [key for key, _ in rev["units"]] == ["turn1"]

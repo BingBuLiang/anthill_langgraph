@@ -19,6 +19,7 @@ from anthill.context.decision_projection import (
     prepare,
     reassigned_investigation,
 )
+from anthill.context.decision_selection import after_fold
 from anthill.context.feedback import (
     diagnostic_read_feedback,
     diagnostic_read_guidance,
@@ -511,6 +512,10 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                               if k not in state["folded"] or k in decisions.selection.protected}
         else:
             native_replies = prepare(tx, choice.scope, decisions, state["folded"])
+        if state["folded"]:
+            decisions = replace(decisions, selection=after_fold(
+                decisions.history, decisions.authorized, decisions.selection, native_replies,
+            ))
         # Apply folds once, by original identity. The legacy index builder must
         # neither re-fold protected turns nor substitute a previous representative.
         state = {**state, "_native_turns": native_replies, "folded": [], "compact": [],

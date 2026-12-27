@@ -95,7 +95,7 @@ async def snapshot(tmp_path, monkeypatch, inspect, texts=(), *, split=False, par
 
                 validate(visible)
                 if "investigation_memory" in output:
-                    for field in ("assessment", "turn"):
+                    for field in ("assessment", "turn", "first_turn"):
                         corrupt = deepcopy(visible)
                         corrupt["projection"]["investigation_memory"][0][field] = "forged"
                         with pytest.raises(PermissionDenied, match="MODEL_INPUT_VIEW_CHANGED"):
@@ -272,9 +272,12 @@ async def test_partition_rebinds_in_one_candidate_and_rejects_revocation(tmp_pat
         first, second, last = turns(tx, actor)
         full = candidate()
         folded = candidate(folded={first}, verify=True)
-        for context in (full, folded):
-            assert "investigation_memory" not in context["projection"]
-            assert context["projection"]["source_revision"].coverage.independent == set()
+        assert "investigation_memory" not in full["projection"]
+        assert not full["projection"]["source_revision"].coverage.independent
+        assert folded["projection"]["source_revision"].coverage.independent == {(first, 0)}
+        assert folded["projection"]["investigation_memory"] == [
+            {"turn": "T1", "assessment": A, "gap": G}
+        ]
         moved = candidate(h=2, verify=True)
         projection = moved["projection"]
         assert projection["investigation_memory"] == [
@@ -334,30 +337,27 @@ async def test_last_native_occurrence_disappears_without_refreshing_age(tmp_path
         first, second, _ = turns(tx, actor)
         held = candidate(h=2)
         moved = candidate(h=2, folded={second}, verify=True)
-        first_row = {"turn": "T1", "assessment": A, "gap": G}
-        for context in (held, moved):
+        assert "investigation_memory" not in held["projection"]
+        assert not held["projection"]["source_revision"].coverage.independent
+        for context in (moved, candidate(h=1)):
             projection = context["projection"]
             assert projection["source_revision"].coverage.covered == set()
-            assert projection["source_revision"].coverage.independent == {(first, 0)}
-            assert projection["investigation_memory"] == [first_row]
-        assert candidate(h=1)["projection"]["investigation_memory"] == [
-            first_row, {"turn": "T2", "assessment": A, "gap": G},
-        ]
+            assert projection["source_revision"].coverage.independent == {(second, 0)}
+            assert projection["investigation_memory"] == [
+                {"first_turn": "T1", "turn": "T2", "assessment": A, "gap": G},
+            ]
+            assert "last_assessment_and_gap" not in projection
         return [moved]
 
     await snapshot(tmp_path, monkeypatch, inspect, [FULL, A + G, P])
 
 
-async def test_memory_keeps_last_fifteen_records_after_exclusions(tmp_path, monkeypatch):
+async def test_protected_and_native_cover_only_the_same_run(tmp_path, monkeypatch):
     def inspect(tx, actor, request, candidate):
         first, second, _ = turns(tx, actor)
         projection = candidate(h=1, forced={second}, verify=True)["projection"]
-        assert projection["investigation_memory"] == [
-            {"turn": "T1", "assessment": A, "gap": G} for _ in range(15)
-        ]
-        assert projection["source_revision"].coverage.independent == {
-            (first, ordinal) for ordinal in range(1, 16)
-        }
+        assert projection["investigation_memory"] == [{"turn": "T1", "gap": G}]
+        assert projection["source_revision"].coverage.independent == {(first, 0)}
         return [projection]
 
     await snapshot(tmp_path, monkeypatch, inspect, [G + FULL * 15, FULL, FULL])
