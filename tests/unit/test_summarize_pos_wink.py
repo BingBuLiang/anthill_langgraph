@@ -171,3 +171,103 @@ def test_duplicate_response_and_invocation_do_not_manufacture_delivery_or_reads(
     assert out["reread_visibility"]["unknown"] == 1
     assert out["delivered"] == 0
     assert out["ambiguous_invocation_rows"] == 2
+
+
+def test_phase4_observed_combinations_recovery_and_score_updates():
+    events = []
+
+    def add(kind, **data):
+        events.append(dict(kind=kind, **data))
+
+    full = {"observation_id": "O", "stream": "stdout", "_archive_digest": "V",
+            "start_byte": 0, "end_byte": 4, "_slice_digest": "S", "status": "SUCCEEDED"}
+    add("agent_created", actor="A", task_id="T", role="diagnosis.verifier")
+    for i in range(1, 7):
+        turn = str(i)
+        sample = "CONFIRMED_IDLE" if i == 2 else "NEW_MATERIAL" if i == 3 else "RESTORED_MATERIAL"
+        add("invoked", actor="A", turn=turn, basis={"execution": "x",
+            "visible_skills": [["private skill", "sec", "V", None, "secret"]]},
+            bindings={"report": "r"}, pos_wink={"scope": "s", "h": None if i == 1 else 0,
+                "valid": 8, "round": i, "last_sample": sample, "candidate": i == 3})
+        key = {"actor": "A", "turn": turn, "attempt": 1, "wire_sha256": "wire"}
+        add("provider_request", payload=key | {"presentation": {"resident": []}})
+        add("provider_response", payload=key)
+        add("material_delivered", actor="A", turn=turn, raw_spans=[])
+        if i < 6:
+            add("response", actor="A", turn=turn, pos_wink_delivered=i == 3)
+        result = full | ({"raw_delivery": "ALREADY_VISIBLE"} if i in {2, 3} else {
+            "_redelivered": True})
+        add("action", actor="A", turn=turn, name="read_cli", outcome="EXECUTED", ordinal=0,
+            result=result)
+        if i != 5:
+            add("action", actor="A", turn=turn, name="load_skill", outcome="EXECUTED", ordinal=1,
+                result={
+                "status": "ALREADY_VISIBLE", "skill_id": "private skill", "skill_version": "V",
+                "section_id": "sec", "content_digest": "secret", "version_verified": False,
+            })
+    report = summarize({"diagnosis_trace": events})
+    assert report["total"]["already_visible_without_flag"] == 2
+    assert report["total"]["reread"]["numerator"] == 4
+    extra = report["offline_observations"]
+    assert extra["first_candidates"][0]["global_call"] == 3
+    assert extra["first_deliveries"][0]["global_call"] == 3
+    assert extra["mixed_skill_read_segments"][0]["calls"] == [1, 2, 3, 4]
+    assert extra["repeated_restorations"][0]["calls"] == [1, 4, 5]
+    assert extra["score_updates"]["counts"]["no_new_sample"] == 4
+    marks = report["after_delivery"][0]["observations"]
+    assert [m["mixed_skill_read_batch_recurrence"] for m in marks] == [True, True, False]
+    assert "secret" not in json.dumps(report)
+
+
+def test_phase4_full_window_can_rotate_and_scope_must_not_bridge():
+    events = [{"kind": "agent_created", "actor": "A", "task_id": "T",
+               "role": "diagnosis.verifier"}]
+    for n, scope in enumerate(("old", "old", "other", "old", None), 1):
+        t = str(n)
+        events += [
+            {"kind": "invoked", "actor": "A", "turn": t, "basis": {"execution": "x"},
+             "bindings": {"report": "r"}, "pos_wink": {
+                 "scope": scope, "round": n, "h": 0, "valid": 8,
+                 "last_sample": "CONFIRMED_IDLE", "candidate": True,
+             }},
+            {"kind": "response", "actor": "different", "turn": t, "pos_wink_delivered": True},
+            {"kind": "response", "actor": "A", "turn": t},
+        ]
+    result = summarize({"diagnosis_trace": events})["offline_observations"]
+    assert [row["global_call"] for row in result["first_candidates"]] == [1, 3, 4, 5]
+    assert not result["first_deliveries"]
+    assert result["score_updates"]["counts"] == {"first_score": 3, "new_sample": 1, "unknown": 1}
+
+
+def test_phase4_mixed_scope_requires_proof_and_restoration_visits_are_unique():
+    events = [{"kind": "started", "actor": "A", "role": "diagnosis.general", "task_id": "t"}]
+    skill = dict(skill_id="id", section_id="sec", skill_version="v",
+                 reference_version=None, content_digest="digest", status="ALREADY_VISIBLE")
+    pin = ["id", "sec", "v", None, "digest"]
+    raw = dict(observation_id="O", stream="stdout", _archive_digest="v", _slice_digest="S",
+               start_byte=0, end_byte=8, _redelivered=True, status="SUCCEEDED")
+    for i in range(1, 8):
+        turn = str(i)
+        base = dict(actor="A", turn=turn)
+        pair = dict(**base, attempt=1, wire_sha256="w")
+        events += [
+            dict(kind="invoked", **base, pos_wink={"scope": "same"},
+                 basis={"execution": "x", "case": 1, "topology": 1 if i < 7 else 2,
+                        "visible_skills": [pin] if i != 3 else [pin[:-1] + ["other"]]}),
+            dict(kind="provider_request", payload=pair | {"presentation": {"resident": []}}),
+            dict(kind="provider_response", payload=pair),
+            dict(kind="material_delivered", **base, raw_spans=[]),
+            dict(kind="response", **base),
+            dict(kind="action", **base, name="load_skill", outcome="EXECUTED",
+                 ordinal=0 if i != 4 else None, result=skill | {"truncated": i == 5}),
+            dict(kind="action", **base, name="read_cli", outcome="EXECUTED",
+                 ordinal=1, result=raw | {"error_code": "ERR" if i == 6 else None}),
+        ]
+        if i == 1:
+            events.append(dict(kind="action", **base, name="read_cli", outcome="EXECUTED",
+                               ordinal=2, result=raw))
+    report = summarize({"diagnosis_trace": events})["offline_observations"]
+    assert [s["calls"] for s in report["mixed_skill_read_segments"]] == [[1], [2], [7]]
+    assert {g["global_call"] for g in report["mixed_skill_read_unverified_calls"]} == {3, 4, 5, 6}
+    assert all(gap > 0 for group in report["repeated_restorations"]
+               for gap in group["gaps_global_calls"])

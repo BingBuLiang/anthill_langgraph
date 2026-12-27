@@ -127,6 +127,216 @@ def _visible(action, view, sources, invocation_position):
     return "full" if cursor == end else "partial"
 
 
+
+def _already_visible_without_flag(action):
+    result = _result(action)
+    return (
+        action.get("name") in _READS and action.get("outcome") == "EXECUTED"
+        and not result.get("error_code") and not _empty(action)
+        and type(result.get("_redelivered")) is not bool
+        and result.get("raw_delivery") == "ALREADY_VISIBLE"
+    )
+
+
+def _proven_scope(row, other):
+    return bool(
+        row["scope"] and other["scope"] and row["execution"] and other["execution"]
+        and (row["role"] != "hva" or row["request"]) and _same_scope(row, other)
+        and all(
+            row[field] is None or other[field] is None or row[field] == other[field]
+            for field in ("case_version", "topology_version")
+        )
+    )
+
+
+def _completed(row):
+    if row["ambiguous_invocation"] or not row["response"]:
+        return False
+    actions = row["actions"]
+    slots = [a.get("ordinal") for a in actions if type(a.get("ordinal")) is int]
+    return slots == list(range(len(actions)))
+
+
+def _raw_key(action):
+    key = _read_key(action)
+    result = _result(action)
+    if key is None or result.get("error_code") or result.get("truncated"):
+        return None
+    if result.get("window_truncated") or result.get("_selection_end_byte", key[-1]) != key[-1]:
+        return None
+    if action.get("name") == "read_cli":
+        if (result.get("status") != "SUCCEEDED"
+                or result.get("cli_status") not in {None, "OUTPUT_PRESENT"}):
+            return None
+    elif result.get("status") != "OK":
+        return None
+    return (*key, result.get("_slice_digest"))
+
+
+def _mixed_key(row):
+    """Return an observed batch identity, never an online eligibility judgment."""
+    if not _completed(row):
+        return None
+    tagged = []
+    for action in row["actions"]:
+        if key := _raw_key(action):
+            result = _result(action)
+            if result.get("_redelivered") is not True and not _already_visible_without_flag(action):
+                return None
+            tagged.append(("read", key))
+        elif action.get("name") == "load_skill" and action.get("outcome") == "EXECUTED":
+            result = _result(action)
+            identity = tuple(result.get(k) for k in (
+                "skill_id", "section_id", "skill_version", "reference_version", "content_digest",
+            ))
+            if (result.get("status") != "ALREADY_VISIBLE" or result.get("truncated")
+                    or result.get("error_code")
+                    or not all(isinstance(identity[i], str) and identity[i] for i in (0, 1, 2, 4))
+                    or (identity[3] is not None and not isinstance(identity[3], str))):
+                return None
+            visible = row["visible_skills"]
+            if identity not in visible and list(identity) not in visible:
+                return None
+            tagged.append(("skill", identity))
+        else:
+            return None
+    return tuple(tagged) if {item[0] for item in tagged} == {"skill", "read"} else None
+
+
+def _batch_recurrence(row, other, references):
+    if not references or not _proven_scope(row, other) or not _completed(other):
+        return None
+    key = _mixed_key(other)
+    if key is None:
+        actions = other["actions"]
+        if not actions or any(a.get("name") == "load_skill" for a in actions):
+            return None
+        if not all(map(_read_key, actions)):
+            return None
+    return key in references
+
+
+def _score_update(previous, row, seen_score):
+    status = row["meta"].get("last_sample")
+    if not _proven_scope(row, row):
+        return "unknown"
+    if not seen_score:
+        return "first_score"
+    if previous is None or not _completed(previous):
+        return "unknown"
+    old, new = previous["meta"], row["meta"]
+    older_round, next_round = old.get("round"), new.get("round")
+    if type(older_round) is int and type(next_round) is int and next_round != older_round + 1:
+        return "unknown"
+    if type(old.get("valid")) is not int or type(new.get("valid")) is not int:
+        return "unknown"
+    if status in {"CONFIRMED_IDLE", "CONFIRMED_PROGRESS"}:
+        if new["valid"] == old["valid"] + 1:
+            return "new_sample"
+        if old["valid"] == new["valid"] == 8 and type(next_round) is int:
+            return "new_sample"
+    if status in {"NEW_MATERIAL", "RESTORED_MATERIAL"} and old["valid"] == new["valid"]:
+        return "no_new_sample"
+    return "unknown"
+
+
+def _role_segments(rows):
+    previous = {}
+    episodes = defaultdict(list)
+    for row in rows:
+        actor = row["actor"]
+        older, serial = previous.get(actor, (None, 0))
+        if older is None or not _proven_scope(older, row) or not _completed(older):
+            serial += 1
+        episodes[actor, serial].append(row)
+        previous[actor] = row, serial
+    return episodes.values()
+
+
+def _offline_observations(rows):
+    mixed, mixed_gaps, restorations, candidates, deliveries, scores = [], [], [], [], [], []
+    for episode in _role_segments(rows):
+        actor = episode[0]["actor"]
+        label = {"actor": actor, "role": episode[0]["role"], "scope_start": episode[0]["number"]}
+        found_candidate = found_delivery = seen_score = False
+        previous = None
+        last_key, segment = None, None
+        recovered = defaultdict(list)
+        for row in episode:
+            number, meta = row["number"], row["meta"]
+            info = {**label, "global_call": number,
+                    "trigger_detail": meta.get("trigger_detail") or "unknown"}
+            if (not found_candidate and meta.get("candidate") is True
+                    and not row["ambiguous_invocation"]):
+                candidates.append(info)
+                found_candidate = True
+            if not found_delivery and row["response"].get("pos_wink_delivered") is True:
+                deliveries.append(info)
+                found_delivery = True
+            if meta.get("h") is not None:
+                scores.append({
+                    **label, "global_call": number, "last_sample": meta.get("last_sample"),
+                    "valid": meta.get("valid"), "update": _score_update(previous, row, seen_score),
+                })
+                seen_score = True
+            previous = row
+            proven_scope = _proven_scope(row, row)
+            key = _mixed_key(row) if proven_scope else None
+            if key is None and any(
+                a.get("name") == "load_skill" and _result(a).get("status") == "ALREADY_VISIBLE"
+                for a in row["actions"]
+            ) and any(
+                a.get("name") in _READS and (_result(a).get("_redelivered") is True
+                                            or _already_visible_without_flag(a))
+                for a in row["actions"]
+            ):
+                mixed_gaps.append({
+                    **label, "global_call": number,
+                    "reason": "unknown_scope" if not proven_scope else "unconfirmed_batch",
+                })
+            if not proven_scope:
+                last_key, segment = None, None
+                continue
+            if key is None:
+                last_key, segment = None, None
+            elif key != last_key:
+                last_key = key
+                segment = {**label, "calls": [], "start": number, "end": number, "length": 0,
+                           "full": 0, "full_without_flag": 0, "already_visible_without_flag": 0,
+                           "unknown": 0}
+                mixed.append(segment)
+            if segment is not None:
+                segment["calls"].append(number)
+                segment["end"] = number
+                segment["length"] += 1
+                segment["full"] += sum(v == "full" for v in row["reread_visibility"])
+                segment["full_without_flag"] += sum(
+                    v == "full" for v in row["unflagged_visibility"]
+                )
+                segment["already_visible_without_flag"] += sum(
+                    v is not None for v in row["unflagged_visibility"]
+                )
+                segment["unknown"] += sum(
+                    v not in {None, "full", "partial", "absent"}
+                    for v in [*row["reread_visibility"], *row["unflagged_visibility"]]
+                )
+            if _completed(row):
+                for action, status in row["observed_rereads"]:
+                    if status == "absent" and (window := _raw_key(action)):
+                        recovered[window].append(number)
+        for visits in recovered.values():
+            calls = sorted(set(visits))
+            if len(calls) > 1:
+                restorations.append({**label, "calls": calls,
+                    "gaps_global_calls": [b - a for a, b in zip(calls, calls[1:], strict=False)]})
+    return {
+        "first_candidates": candidates, "first_deliveries": deliveries,
+        "mixed_skill_read_segments": mixed, "mixed_skill_read_unverified_calls": mixed_gaps,
+        "repeated_restorations": restorations,
+        "score_updates": {"counts": Counter(row["update"] for row in scores), "calls": scores},
+    }
+
+
 def _rollup(rows):
     out = dict.fromkeys((
         "calls", "pos_scored", "candidates", "attempted", "delivered", "wink_metadata_missing",
@@ -139,6 +349,10 @@ def _rollup(rows):
     )
     out["reread_visibility"] = dict.fromkeys(("full", "partial", "absent", "unknown"), 0)
     out["reread_visibility_unknown_reasons"] = Counter()
+    out["already_visible_without_flag"] = 0
+    out["already_visible_without_flag_visibility"] = dict.fromkeys(
+        ("full", "partial", "absent", "unknown"), 0
+    )
     out["empty_output_actions"] = out["mixed_empty_output_batches"] = 0
     out["trigger_detail_missing"] = 0
     out["trigger_details"] = {key: Counter() for key in (
@@ -189,6 +403,11 @@ def _rollup(rows):
             out["reread_visibility"][category] += 1
             if category == "unknown":
                 out["reread_visibility_unknown_reasons"][status] += 1
+        for status in row["unflagged_visibility"]:
+            if status is not None:
+                out["already_visible_without_flag"] += 1
+                key = status if status in {"full", "partial", "absent"} else "unknown"
+                out["already_visible_without_flag_visibility"][key] += 1
         unchanged = sum(map(_unchanged, actions))
         out["unchanged_evidence_actions"] += unchanged
         out["unchanged_evidence_batches"] += unchanged > 0
@@ -247,6 +466,8 @@ def _after_delivery(rows, commits):
         # or reconstructed detector decision.
         references = {value for old in older for a in old["actions"] if (value := _read_key(a))}
         evidence = {value for old in older for a in old["actions"] if (value := _evidence_key(a))}
+        combinations = {key for old in older
+                        if _proven_scope(row, old) and (key := _mixed_key(old))}
         window = []
         for other in (item for item in mine if item["number"] >= i + 1):
             if other["ambiguous_invocation"] or not _same_scope(row, other):
@@ -258,6 +479,7 @@ def _after_delivery(rows, commits):
             window.append({
                 "global_call": other["number"],
                 "response_recorded": bool(other["response"]),
+                "mixed_skill_read_batch_recurrence": _batch_recurrence(row, other, combinations),
                 "matched_reference_reads": sum(_read_key(a) in references for a in reads),
                 "empty_output_reads": sum(map(_empty, reads)),
                 "unmatchable_reads": sum(_read_key(a) is None for a in reads),
@@ -305,6 +527,9 @@ def summarize(report):
                 "meta": meta, "scope": meta.get("scope"), "position": position,
                 "request": (event.get("bindings") or {}).get("report"),
                 "execution": (event.get("basis") or {}).get("execution"),
+                "case_version": (event.get("basis") or {}).get("case"),
+                "topology_version": (event.get("basis") or {}).get("topology"),
+                "visible_skills": (event.get("basis") or {}).get("visible_skills") or (),
             })
         elif kind == "response":
             responses[actor, turn].append(event)
@@ -345,14 +570,20 @@ def summarize(report):
         view = None if ambiguous else _delivery_view(
             provider_requests[key], provider_responses[key], receipts[key]
         )
+        observed = [
+            (action, _visible(action, view, sources, row["position"]))
+            for action in batch if action.get("name") in _READS
+            and _result(action).get("_redelivered") is True
+        ]
         row.update(
             response=completed[0] if len(completed) == 1 and not ambiguous else {},
             actions=batch, ambiguous_invocation=ambiguous, ambiguous_response=len(completed) > 1,
-            reread_visibility=[
-            _visible(action, view, sources, row["position"])
-            for action in batch if action.get("name") in _READS
-            and _result(action).get("_redelivered") is True
-        ])
+            reread_visibility=[value for _, value in observed], observed_rereads=observed,
+            unflagged_visibility=[
+                _visible(action, view, sources, row["position"])
+                for action in batch if _already_visible_without_flag(action)
+            ],
+        )
         by_role[row["role"]].append(row)
         by_actor[row["actor"] or "unknown"].append(row)
     return {
@@ -361,6 +592,7 @@ def summarize(report):
         "by_actor": {actor: {"role": group[0]["role"], **_rollup(group)}
                      for actor, group in by_actor.items()},
         "after_delivery": _after_delivery(rows, commits),
+        "offline_observations": _offline_observations(rows),
         "termination": (report.get("termination") or {}).get("reason_code"),
         "case_status": report.get("status"),
         # STOPPED may still carry rendered text; presence is not a completed submission.

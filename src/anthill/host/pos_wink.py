@@ -30,6 +30,7 @@ from anthill.context.pos_wink import (
 from anthill.context.working_set_facts import read_event
 from anthill.host.budget import BudgetResource
 from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivered_messages, formal_request
+from anthill.knowledge.tools import skill_identity
 
 
 def _id(value):
@@ -204,6 +205,72 @@ def _mixed_investigation(reply, actions, old, scope):
             return None
         signature.append((identity, row.result))
     return tuple(signature) if empty else None
+
+
+def _visible_skill_read_batch(reply, actions, old, invocation_basis, prior, scope):
+    """Prove a whole mixed batch without making skills into scoring receipts."""
+    calls = reply.get("tool_calls", ())
+    if not calls or not len(calls) == len(actions) == len(old) or prior.supplement:
+        return None
+    visible_skills = invocation_basis.get("visible_skills") or ()
+    signature, ids = [], set()
+    has_skill = has_span = False
+    for ordinal, (call, action, row) in enumerate(zip(calls, actions, old, strict=True)):
+        identity, args = action_identity(call)
+        call_id, result = call.get("id"), action.get("result")
+        name = action["name"]
+        if (not isinstance(call_id, str) or not call_id or call_id in ids
+                or type(action.get("ordinal")) is not int or action["ordinal"] != ordinal
+                or name != identity[0] or action["outcome"] != "EXECUTED"
+                or action.get("reason_code") or not isinstance(args, dict)
+                or not isinstance(result, dict) or result.get("error_code")
+                or args.get("refresh") or args.get("refresh_reason")):
+            return None
+        ids.add(call_id)
+        if name == "load_skill":
+            section = args.get("section")
+            if (result.get("status") != "ALREADY_VISIBLE" or result.get("truncated")
+                    or args.get("query") is not None or set(args) - {"skill_id", "section", "query"}
+                    or args.get("skill_id") != result.get("skill_id")
+                    or (section if section is not None else "SKILL") != result.get("section_id")
+                    or any(not isinstance(result.get(key), str) or not result[key]
+                           for key in ("skill_id", "section_id", "skill_version", "content_digest"))
+                    or (result.get("reference_version") is not None
+                        and not isinstance(result["reference_version"], str))
+                    or (result["section_id"] != "SKILL" and not result.get("reference_version"))):
+                return None
+            key = skill_identity(result)
+            if key not in visible_skills and list(key) not in visible_skills:
+                return None
+            signature.append((name, key))
+            has_skill = True
+            continue
+        if name == "read_cli":
+            if (not _cli_matches(result, args, *scope) or result.get("status") != "SUCCEEDED"
+                    or result.get("cli_status") not in (None, "OUTPUT_PRESENT")):
+                return None
+        elif (name != "read_observation" or not args.get("observation")
+              or args["observation"] != result.get("observation_id")
+              or result.get("status") != "OK"):
+            return None
+        if (not row or row.result[0] != "span" or row.blocked or row.restored or row.refresh
+                or not result.get("_archive_digest") or not result.get("_slice_digest")):
+            return None
+        if result.get("raw_delivery") == "ALREADY_VISIBLE" and not result.get("text"):
+            # The Host omitted redundant bytes. The input's exact archive range,
+            # not the label alone, proves visibility for this branch.
+            _, obs, stream, start, end, version, _ = row.result
+            covered = Ranges([Span(Source(scope[0], obs, version, stream), start, end)])
+            if (result.get("window_truncated")
+                    or result.get("_selection_end_byte", end) != end
+                    or not prior.visible.covers(covered) or not prior.seen.covers(covered)
+                    or covered & prior.pending):
+                return None
+        elif not (row.complete and row.seen and row.repeat):
+            return None
+        signature.append((identity, row.result))
+        has_span = True
+    return tuple(signature) if has_skill and has_span else None
 
 
 def _investigation_row(reply, actions, old, unchanged, *, mixed_scope=None):
@@ -413,6 +480,7 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
     samples, recent, targets = [], [], []
     sample_status = deque(maxlen=WINDOW)
     investigations = deque(maxlen=INVESTIGATION_LOOKBACK)
+    skill_ready = set()
     episode = []
     step = 0
     for index in reversed(range(len(eligible))):
@@ -464,10 +532,14 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
                 prior_basis.get(key) is not None and prior_basis[key] == next_basis.get(key)
                 for key in ("case", "topology")
             ) else None
+            unchanged = (
+                not material and not progressed and bool(before)
+                and before == after and not commits.get(turn)
+            )
+            if mixed_scope and unchanged and turn in responded:
+                skill_ready.add(turn)
             investigations.append(_investigation_row(
-                reply, actions, old, not material and not progressed and bool(before)
-                and before == after and not commits.get(turn),
-                mixed_scope=mixed_scope,
+                reply, actions, old, unchanged, mixed_scope=mixed_scope,
             ))
         else:
             sample = _task_sample(before, after, old, progressed, known_idle)
@@ -519,8 +591,20 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
     metadata.update(material_new=last[1], diagnosis_changed=last[2],
                     material_only=last[1] and not last[2])
     pattern = suppressed = None
-    if not any(last[1:5]) and short_repeat(first[0], last[0]):
+    mixed_repeat = False
+    ordinary_repeat = not any(last[1:5]) and short_repeat(first[0], last[0])
+    paired = episode[-2:]
+    if verifier and not ordinary_repeat and set(paired) <= skill_ready:
+        prior_batch, latest_batch = (
+            _visible_skill_read_batch(*batches[turn], row[0], rounds[turn]["basis"],
+                                      inputs[turn], (case_id, rid))
+            for turn, row in zip(paired, recent, strict=True)
+        )
+        mixed_repeat = bool(prior_batch and prior_batch == latest_batch)
+    if ordinary_repeat or mixed_repeat:
         pattern = "short_repeat"
+        if mixed_repeat:
+            metadata["trigger_detail"] = "mixed_visible_skill_read"
     elif repeated_unchanged_evidence(first[-1], last[-1]):
         previous, evidence_turn = episode[-2:]
         current_input = inputs[evidence_turn]

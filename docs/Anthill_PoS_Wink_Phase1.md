@@ -136,3 +136,43 @@ python -B scripts/summarize_pos_wink.py \
 ### 后续实验口径
 
 用户另行启动真实实验。隔离本次修复时对比完整 Phase 2 + assist 和 Phase 3 + assist；衡量整套防停滞时才用同源码的 off 与 assist 对照。不以历史不同配置代替因果对照。先记合格片段数、首次候选延迟、误提示及抑制，再记实际送达和后续三次窗口里的同批复发、有效新增证据、认知修订、已接受报告和截尾。同步记录全部启动的停止原因、预算及正式提交质量。未遇到混合模式、识别到候选、实际收到提示和诊断脱困是四个不同结论。
+
+
+## Phase 4：已可见技能与原文一起复读
+
+基线为 `experiment/pos-wink-q37` / `54b06af0667f8310b6dc77a7f8ba1939b9b6ef5d`，开始时工作区和暂存区均无差异。
+
+- **唯一新增在线行为。** HVA 的同一委托内，若最近两个已完成批次各自只包含已可见的精确技能和各自输入中完整可见的相同读取，且有证明两批无进展，则可产生原有 `short_repeat`，日志细分为 `mixed_visible_skill_read`。技能身份取 ID、章节、技能版本、引用版本和内容摘要；依据各自输入的 `visible_skills` 与原文范围核对，不靠适用性标记或自由文本。首次加载、目录查询、未知或被拒动作、缺回复、作用域或快照变化、部分可见、真实恢复和新材料都不合格。交错的另一个实例不占用其相邻窗口。
+- **评分和投递不变。** 技能不加入通用只读回执，不贡献 PoS 样本；该候选仍可与 `last_sample=MIXED_BATCH`、`h=null` 并存。保留原提示、候选边界、节流、容量、新输入、授权检查及重试规则。只有同轮确认回执算实际送达。比较键不进入提示和日志；Scoping/GDA 与关闭模式不走新路径。
+- **离线新增字段。** `already_visible_without_flag` 是旧缺布尔标志读动作的子集，而不是旧重读分子或分母的增量，另外独立核对可见性。顶层 `offline_observations` 记录连续观察片段、未知缺口、实际候选/送达、重复恢复的轮次和评分样本更新。送达后的三次同作用域回复区分原文命中与整批复发；参照仅以前两批为限。仅靠分数或窗口大小不变，不能认定样本没有更新；缺字段或范围证据时保留未知。离线反复恢复不触发新策略，也不能直接判定为浪费。
+
+### Phase 4 复现与证据
+
+在原 WSL 项目目录、已有 Python 3.13 测试环境执行；全量命令不启动真实模型，不运行 shadow。
+
+```bash
+OUT=$(mktemp -d /tmp/anthill-wink-phase4.XXXXXX)
+python -B scripts/run_r1_guarded_regression.py "$OUT/green.json" -q \
+  -p no:cacheprovider --tb=short -k '(visible_skill_read or phase4) and not shadow' \
+  tests/integration/test_verifier_pos_wink.py tests/unit/test_summarize_pos_wink.py
+python -B scripts/run_r1_guarded_regression.py "$OUT/all.json" -q \
+  -p no:cacheprovider --tb=short -k 'not shadow'
+python -B scripts/summarize_pos_wink.py \
+  "$HOME"/anthill-claude-runs/20261226-{201002,202001,204542}-Q37-deepseek-flash
+```
+
+真实 Host、模拟 SDK 的同一正例在旧代码上到达触发断言但没有候选。修复后，第 4 次 HVA 输入收到一次提醒；当轮模拟执行新读取，第 5 轮登记证据，第 6 轮接受报告。脚本证明投递，不衡量真实模型。
+
+三份 Phase 3 归档原有的 236 次调用、179/379 重读、15/5/159/0 可见性、9 次可评分调用及 1/1/1 候选/尝试/送达不变。新增的明确已可见但缺布尔标志计数依次为 2/1/0。E 的 #65 是首次技能加载和读取；#67、#69 在各自输入中证据齐备，新规则用准备 #71 前的前缀得出最早候选，不依赖 #71 之后的回复。独立的后段核查显示 #75 虽无布尔标志，窗口仍可证明完整可见。E 历史真实送达仍仅 A2 #32，A4 无历史送达。D A3 的 #60/#66、#61/#68 反复恢复同一组范围，并非驻留复读；F A3 #72–79 的八次评分也不是八个独立停滞片段。
+
+下轮实验只由用户单独启动。比较冻结的 Phase 3 + assist 与 Phase 4 + assist 时，分别记录适用片段、候选延迟、抑制/撤回、确认送达、原批次复发、实质新增证据和报告。没有适用片段不等于机制无效；送达不等于诊断质量提升。
+
+### WSL 重启后的离线补跑
+
+| 范围 | 通过 | 失败 | 跳过 | 排除 | 守卫记录的连接尝试 | 真实模型请求／费用 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Phase 4 专项 | 17 | 0 | 0 | 27 | 0 | 0／0 |
+| 关联回归 | 257 | 87 | 2 | 2 | 0 | 0／0 |
+| 全量守卫回归 | 2250 | 242 | 71 | 16 | 27（被拦截） | 0／0 |
+
+关联回归未出现 WSL 挂载 I/O 错误；其中 24 项为并发超时。全量用时 3:20:32，退出码 1；实际筛选为 `-k 'not shadow and not test_gns3_console and not test_console_script_pushes_commands_and_detects_rejection'`。失败清单末段包含 GNS3 client/environment 测试；守卫没有放行记录中的连接尝试。关联与全量失败数不可相加。WSL 临时审计目录在最终核对时已不可用，以上全量数据来自完整进程的退出摘要，不据此推断全量挂载错误数或逐项基线归因。专项验证通过，但不能宣称全量通过或没有新增回归。8037 未由本次验证启动，未运行 shadow 或真实模型。

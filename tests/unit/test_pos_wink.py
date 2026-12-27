@@ -302,3 +302,87 @@ def test_mixed_investigation_compares_full_ordered_batch(change):
         ))
     assert not stalled_investigation(history[:4])
     assert stalled_investigation(history) is (change is None)
+
+
+@pytest.mark.parametrize("scenario", [
+    "complete", "visible_without_flag", "skill_only", "first_skill",
+    "directory", "nonselected_skill",
+    "wrong_skill", "wrong_section", "digest", "version", "truncated_skill",
+    "partial", "restore", "no_span", "refresh", "wrong_range", "source_version",
+    "duplicate_call", "wrong_ordinal", "outcome", "reason", "extra_write", "half_batch",
+])
+def test_visible_skill_read_batch_requires_exact_whole_input_proof(scenario):
+    from anthill.host.pos_wink import _visible_skill_read_batch
+
+    full = Ranges([Span(Source("case:test", "O1", "archive", "stdout"), 0, 8)])
+    half = Ranges([Span(Source("case:test", "O1", "archive", "stdout"), 0, 4)])
+    skill = {
+        "status": "ALREADY_VISIBLE", "skill_id": "anonymous", "section_id": "SKILL",
+        "skill_version": "1", "content_digest": "digest", "version_verified": False,
+    }
+    read = {
+        "status": "OK", "observation_id": "O1", "stream": "stdout", "start_byte": 0,
+        "end_byte": 8, "_archive_digest": "archive", "_slice_digest": "slice",
+        "text": "data xyz", "next_byte": 8, "_selection_end_byte": 8,
+        "_redelivered": True,
+    }
+    keys = {"visible_skills": [["anonymous", "SKILL", "1", None, "digest"]]}
+    batches = [
+        ("load_skill", {"skill_id": "anonymous"}, skill),
+        ("read_observation", {"observation": "O1", "purpose": "Check the path"}, read),
+    ]
+    if scenario == "visible_without_flag":
+        read["raw_delivery"] = "ALREADY_VISIBLE"
+        del read["text"], read["_redelivered"]
+    if scenario == "skill_only":
+        batches.pop()
+    if scenario == "first_skill":
+        skill["status"] = "LOADED"
+    if scenario == "directory":
+        batches[0][1]["query"] = "lookup"
+    if scenario == "nonselected_skill":
+        keys.clear()
+    if scenario in {"wrong_skill", "wrong_section", "digest", "version"}:
+        skill[{
+            "wrong_skill": "skill_id", "wrong_section": "section_id",
+            "digest": "content_digest", "version": "skill_version",
+        }[scenario]] = "different"
+    if scenario == "truncated_skill":
+        skill["truncated"] = True
+    if scenario == "no_span":
+        read.pop("_archive_digest")
+    if scenario == "refresh":
+        batches[1][1]["refresh_reason"] = "recheck"
+    if scenario == "wrong_range":
+        read["_selection_end_byte"] = 10
+    if scenario == "source_version":
+        read["_archive_digest"] = "other version"
+    if scenario == "extra_write":
+        batches.append(("record_claims", {}, {"status": "RECORDED"}))
+    calls, actions = [], []
+    for ordinal, (name, args, result) in enumerate(batches):
+        calls.append({"id": f"call{ordinal}", "function": {
+            "name": name, "arguments": json.dumps(args),
+        }})
+        actions.append({"actor": "V", "turn": "old", "ordinal": ordinal, "name": name,
+                        "outcome": "EXECUTED", "result": result})
+    if scenario == "duplicate_call":
+        calls[1]["id"] = calls[0]["id"]
+    if scenario == "wrong_ordinal":
+        actions[1]["ordinal"] = 0
+    if scenario == "outcome":
+        actions[0]["outcome"] = "REJECTED"
+    if scenario == "reason":
+        actions[0]["reason_code"] = "INVALID_ARGUMENT"
+    basis = SimpleNamespace(
+        visible=half if scenario == "partial" else Ranges() if scenario == "restore" else full,
+        seen=full, pending=Ranges(), supplement=False,
+    )
+    rows, _ = _receipts(None, "case:test", calls, actions, basis, lambda *args: Ranges())
+    assert rows[0] is None
+    if scenario == "half_batch":
+        calls.pop()
+    sign = _visible_skill_read_batch(
+        {"tool_calls": calls}, actions, rows, keys, basis, ("case:test", "delegate"),
+    )
+    assert bool(sign) is (scenario in {"complete", "visible_without_flag"})
