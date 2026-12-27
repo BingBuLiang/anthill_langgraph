@@ -650,6 +650,14 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
 
     verification = role == VERIFIER
     state = load_task_graph(tx, case_id, actor)
+    if state is not None:
+        # Request-private source identity. Graph revisions need not advance the Case.
+        revision.graph_basis = (
+            state.task_id,
+            tuple((ref, state.hypothesis(ref).version) for ref in state.hypothesis_refs),
+            tuple((ref, claim.version) for ref, claim in state.claims.items()),
+            tuple(edge.ref for edge in state.active_relations),
+        )
     targets = assigned_hypotheses(tx, case_id, actor) if verification else set()
     requests = tx.relations(case_id)
     if verification:
@@ -842,10 +850,82 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     return presentation()
 
 
+def bind_projection(context):
+    """Seal the final public candidate after compression and reference translation."""
+    revision = context["projection"].get("source_revision")
+    if isinstance(revision, RequestRevision):
+        revision.public_digest = _projection_digest(model_input(context))
+
+
+def _projection_digest(context):
+    frozen = [context[k] for k in ("owner", "capabilities", "inbound", "events", "projection")]
+    return sha256(dumps(frozen, sort_keys=True).encode()).digest()
+
+
+def _retired_queries(frozen, visible):
+    """A topology revision can withdraw stale query receipts, never rewrite a tool body."""
+    feedback = frozen.get("feedback", [])
+    remaining = [r for r in feedback if r["name"] != "query_topology"]
+    if visible.get("feedback", []) not in (feedback, remaining):
+        return False
+    old, new = frozen.get("native_history", []), visible.get("native_history", [])
+    if len(old) != len(new):
+        return False
+    queries = set()
+    for prior, current in zip(old, new, strict=True):
+        if prior["role"] == "assistant":
+            queries = {call["id"] for call in prior.get("tool_calls", ())
+                       if call["function"]["name"] == "query_topology"}
+        if prior != current and not (
+            prior["role"] == "tool" and prior["tool_call_id"] in queries
+            and current == {**prior, "content": '{"status":"HISTORICAL_SOURCE_UNAVAILABLE"}'}
+        ):
+            return False
+    return True
+
+
+def _shared_change(context, visible):
+    frozen = context["projection"]
+    before, after = frozen["source_revision"], visible["source_revision"]
+    if (not isinstance(after, RequestRevision)
+            or getattr(before, "public_digest", None) != _projection_digest(context)
+            or before["case"] != after["case"] or before["execution"] != after["execution"]):
+        return False
+    # Private material must remain identical, except for withdrawn query results.
+    shared = {"source_revision", "topology", "cognition", "evidence_index", "material_refs",
+              "diagnostic_ledger"}
+    topology_changed = before["topology"] != after["topology"]
+    if topology_changed and _retired_queries(frozen, visible):
+        shared.update(("feedback", "native_history"))
+    if ({k: v for k, v in frozen.items() if k not in shared}
+            != {k: v for k, v in visible.items() if k not in shared}):
+        return False
+    return (topology_changed or
+            getattr(before, "graph_basis", None) != getattr(after, "graph_basis", None))
+
+
+def assignment_changed(tx, case_id, actor, context):
+    inbound = context["inbound"]
+    if not inbound:
+        return False
+    if context["capability"] == VERIFIER:
+        return tx.active_request(case_id, actor) not in inbound
+    if context["capability"] == SCOPING:
+        frozen = set(inbound)
+        return frozen != set(replyable_requests(tx, case_id, actor, frozen))
+    return False
+
+
 def validate_projection(
     tx, case_id, actor, owner, context, resolve, authorize, project, *, refresh=False,
 ):
     """Refresh only the authorized ledger view, preserving the frozen batch and selection."""
+    if assignment_changed(tx, case_id, actor, context):
+        revision = context["projection"].get("source_revision")
+        if (hasattr(revision, "public_digest")
+                and revision.public_digest != _projection_digest(context)):
+            raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
+        raise PermissionDenied("MODEL_ASSIGNMENT_CHANGED")
     pending = dict(tx.pending(case_id, actor))
     events = []
     messages = []
@@ -907,8 +987,9 @@ def validate_projection(
     if project:
         visible = public_refs(_model_projection(current, context["capability"]), aliases)
         if visible != projection:
-            # Only investigation progress can change independently of this frozen input.
             if visible | {"diagnostic_ledger": None} != projection | {"diagnostic_ledger": None}:
+                if _shared_change(context, visible):
+                    raise PermissionDenied("MODEL_INPUT_STALE")
                 raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
             if not refresh:
                 raise PermissionDenied("MODEL_INPUT_LEDGER_CHANGED")

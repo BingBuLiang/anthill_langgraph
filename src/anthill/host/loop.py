@@ -33,7 +33,13 @@ from anthill.context.feedback import (
     repeated_actions,
 )
 from anthill.context.material_ranges import Ranges
-from anthill.context.projection import load_context, model_input, validate_projection
+from anthill.context.projection import (
+    assignment_changed,
+    bind_projection,
+    load_context,
+    model_input,
+    validate_projection,
+)
 from anthill.context.working_set_facts import (
     read_attempts,
     read_event,
@@ -87,6 +93,15 @@ READ_RECOVERY_ROUNDS = 10
 NO_PROGRESS_LIMIT = READ_BLOCK_ROUNDS + READ_RECOVERY_ROUNDS
 
 
+def _decision_events(journal, actor):
+    """An abandoned input cannot consume a forced handoff or report opportunity."""
+    events = [e for e in journal if e.get("actor") == actor]
+    abandoned = {e["turn"] for e in events if e["kind"] == "turn_abandoned"}
+    if not abandoned:
+        return events
+    return [e for e in events if e["kind"] != "invoked" or e.get("turn") not in abandoned]
+
+
 def scoping_handoff(journal, *, actor, observations=(), notice=None):
     """Derive the next initial handoff attempt from committed exchanges, including on restart."""
     by_id = {obs.observation_id: obs for obs in observations}
@@ -94,9 +109,7 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None):
     archive_intervals = {}
     pending = None
     idle = 0
-    for event in journal:
-        if event.get("actor") != actor:
-            continue
+    for event in _decision_events(journal, actor):
         kind = event["kind"]
         if kind == "invoked" and (offer := event.get("handoff")):
             # The caller has checked the owner. Only unsuccessful attempts can still be active.
@@ -139,9 +152,8 @@ def repeated_verifier_stall(journal, actor, request_id, history, *, execution):
     """Only matching, whole turns under the same assignment and execution conditions."""
     rounds, actions, previous = 0, set(), None
     calls = None
+    journal = _decision_events(journal, actor)
     for event in reversed(journal):
-        if event.get("actor") != actor:
-            continue
         if event["kind"] == "action":
             def all_calls():
                 nonlocal calls
@@ -423,6 +435,7 @@ class PreparedTurn:
     resolve: Callable
     roles: AgentRoleRegistry
     rebuilt: bool = False
+    retry_offset: int = 0
 
 
 def _prepare_turn(
@@ -548,8 +561,17 @@ def _prepare_turn(
         names = [item["function"]["name"] for item in menu]
         # A correction is part of the next natural input, never a wakeup or a decision.
         latest = None
-        for _, event in tx.actor_events(case_id, actor, kinds=("response", "model_failure")):
-            latest = event
+        continuation = None
+        kinds = ("response", "model_failure", "turn_abandoned")
+        for _, event in tx.actor_events(case_id, actor, kinds=kinds):
+            if event["kind"] == "turn_abandoned":
+                continuation = event
+            else:
+                latest, continuation = event, None
+        offset = 0
+        if continuation and (actor == owner or
+                             set(context["inbound"]).intersection(continuation["inbound"])):
+            offset = continuation["retry_offset"]
         if latest and latest.get("cause_code") == TOOL_CALL_IN_CONTENT:
             prior = tx.invocation(case_id, latest["turn"])
             previous = prior.get("basis") or {}
@@ -618,6 +640,7 @@ def _prepare_turn(
                     tx.record(case_id, kind="context_blocked", actor=actor, reason_code=str(error))
                 terminate(tx, case_id, actor, reason)
                 return
+        bind_projection(context)
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
             menu=names,
@@ -631,7 +654,7 @@ def _prepare_turn(
         )
 
     return PreparedTurn(actor, turn, definition, context, menu, limits, initial, handoff,
-                        cost, authorize, resolve, roles)
+                        cost, authorize, resolve, roles, retry_offset=offset)
 
 
 async def _infer(prepared, attempt, invoke):
@@ -701,22 +724,38 @@ def _prepare_retry(store, case_id, prepared, first, project):
             settle(tx, case_id, first.reservation, None)
             tx.record(case_id, kind="retry", actor=actor, turn=turn,
                       reason_code="LLM_INPUT_LIMIT", reservation=key, attempt=second.number)
+    bind_projection(context)
     prepared.context = context
     return second
+
+
+def _abandon_turn(tx, case_id, prepared, attempt, reason):
+    """End an obsolete decision without a reply, delivery receipt or Agent failure."""
+    # A cancellation can precede reservation (a real 503), or follow it (unsent).
+    sent = attempt.authorized is True
+    consumed = attempt.number if sent else attempt.number - 1
+    if sent:
+        _audit(tx, case_id, attempt, "PROVIDER_ERROR")
+    settle(tx, case_id, attempt.reservation, None, dispatched=sent)
+    tx.record(case_id, kind="turn_abandoned", actor=prepared.actor, turn=prepared.turn,
+              reason_code=reason, inbound=prepared.context["inbound"],
+              retry_offset=prepared.retry_offset + consumed)
+    tx.end_turn(case_id, prepared.turn)
 
 
 def _provider_retry(store, case_id, prepared, failed):
     turn, actor = prepared.turn, prepared.actor
     number = failed.number + 1
-    delay = max(PROVIDER_BACKOFF[failed.number - 1], failed.error.retry_after)
+    index = prepared.retry_offset + failed.number - 1
+    delay = max(PROVIDER_BACKOFF[index], failed.error.retry_after)
     key = f"{turn}:provider:{number}"
     with store.transaction() as tx:
         if time() >= prepared.limits["deadline"]:
             return None
         context = prepared.context
-        if (context["capability"] == VERIFIER and context["inbound"]
-                and tx.active_request(case_id, actor) not in context["inbound"]):
-            return None
+        if assignment_changed(tx, case_id, actor, context):
+            _abandon_turn(tx, case_id, prepared, failed, "MODEL_ASSIGNMENT_CHANGED")
+            return False
         remaining = reserve(
             tx, case_id, key, prepared.limits["token_bound"], handoff=bool(prepared.handoff),
             delivery_cost=context["projection"].get("source_revision", {}).get("delivery_cost"),
@@ -735,20 +774,25 @@ def _refresh_input(store, case_id, prepared, attempt, project):
     attempt.backoff = 0
     try:
         with store.transaction() as tx, attempt.activate():
-            if (context["capability"] == VERIFIER and context["inbound"]
-                    and tx.active_request(case_id, actor) not in context["inbound"]):
-                settle(tx, case_id, attempt.reservation, None, dispatched=False)
-                tx.end_turn(case_id, prepared.turn)
+            if not project and assignment_changed(tx, case_id, actor, context):
+                _abandon_turn(tx, case_id, prepared, attempt, "MODEL_ASSIGNMENT_CHANGED")
                 return False
             if project:
                 owner, _ = tx.execution(case_id)
-                view = validate_projection(
-                    tx, case_id, actor, owner, model_input(context), prepared.resolve,
-                    prepared.authorize, project, refresh=True,
-                )
+                try:
+                    view = validate_projection(
+                        tx, case_id, actor, owner, model_input(context), prepared.resolve,
+                        prepared.authorize, project, refresh=True,
+                    )
+                except PermissionDenied as exc:
+                    if str(exc) not in {"MODEL_INPUT_STALE", "MODEL_ASSIGNMENT_CHANGED"}:
+                        raise
+                    _abandon_turn(tx, case_id, prepared, attempt, str(exc))
+                    return False
                 if view != context["projection"]:
                     context = prepare(tx, case_id, actor, {**context, "projection": view},
                                       project, prepared.cost)
+                    bind_projection(context)
         prepared.context = context
     except (ContractViolation, PermissionDenied) as exc:
         attempt.error = ModelCallFailed.authority_changed(exc)
@@ -969,6 +1013,13 @@ def _stale_input(attempt):
 def _handle_outcome(store, case_id, prepared, first, retry, project, measure):
     """Return the saved turn, a reserved retry in the same slot, or no action batch."""
     exc = first.error
+    if (first.authorized is False and first.tokens is None and first.response is None
+            and isinstance(exc, ModelCallFailed) and exc.stage == "BEFORE_DISPATCH"
+            and exc.code == "MODEL_WIRE_AUTHORITY_CHANGED"
+            and exc.cause_code in {"MODEL_INPUT_STALE", "MODEL_ASSIGNMENT_CHANGED"}):
+        with store.transaction() as tx:
+            _abandon_turn(tx, case_id, prepared, first, exc.cause_code)
+        return None
     if _stale_input(first) and not prepared.rebuilt and project and measure:
         prepared.rebuilt = True
         with store.transaction() as tx:
@@ -982,8 +1033,10 @@ def _handle_outcome(store, case_id, prepared, first, retry, project, measure):
         if again.error:
             return _commit_model(store, case_id, prepared, again, retry)
         return again
+    # Keep wire attempt IDs local to this Turn. Only the retry allowance carries over.
+    within_bound = prepared.retry_offset + first.number <= len(PROVIDER_BACKOFF)
     if (isinstance(exc, ProviderError) and exc.retryable and first.authorized is True
-            and first.tokens is None and first.number <= len(PROVIDER_BACKOFF)):
+            and first.tokens is None and within_bound):
         try:
             attempt = _provider_retry(store, case_id, prepared, first)
         except BudgetExceeded as error:
@@ -991,9 +1044,13 @@ def _handle_outcome(store, case_id, prepared, first, retry, project, measure):
                 _audit(tx, case_id, first, "PROVIDER_ERROR")
             first.error = error
             return _commit_model(store, case_id, prepared, first, retry, audited=True)
+        if attempt is False:
+            return None
         if attempt:
             return attempt
     capacity_available = first.number == 1 or first.reservation == f"{first.turn}:provider:2"
+    if prepared.retry_offset and not within_bound:
+        capacity_available = False
     if not (capacity_available and measure and project and isinstance(exc, ModelCallFailed)
             and exc.code == "LLM_INPUT_LIMIT" and first.tokens is None
             and (exc.stage == "PROVIDER_REJECTED"

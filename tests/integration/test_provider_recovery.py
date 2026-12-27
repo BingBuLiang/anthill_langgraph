@@ -520,3 +520,340 @@ async def test_no_refresh_for_unauthorized_input(store, monkeypatch, reason):
         assert failure["cause_code"] == reason
     else:
         assert reason not in str(events)
+
+
+def during_backoff(monkeypatch, writer):
+    import asyncio
+    import json
+
+    ready = asyncio.Event()
+    retry = loop._provider_retry
+    transport = httpx.MockTransport.handle_async_request
+
+    def reserve(*args):
+        result = retry(*args)
+        ready.set()
+        return result
+
+    async def gate(self, wire):
+        ctx = json.loads(json.loads(wire.content)["messages"][-1]["content"])
+        if ctx.get("capability") == writer and (ctx["outbound"] or ctx["inbound"]):
+            await asyncio.wait_for(ready.wait(), 3)
+        return await transport(self, wire)
+
+    monkeypatch.setattr(loop, "_provider_retry", reserve)
+    monkeypatch.setattr(loop, "PROVIDER_BACKOFF", (0.25, 0.5))
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", gate)
+
+
+def explore(note):
+    return "request", {"receiver": SCOPING, "instruction": note}
+
+
+@pytest.mark.parametrize("change", ["cancel", "partial", "add", "replace"])
+async def test_scoping_retry_inbound(store, monkeypatch, change):
+    during_backoff(monkeypatch, GDA)
+    calls = Counter()
+
+    def respond(ctx):
+        role = ctx["capability"]
+        calls[role] += 1
+        n = calls[role]
+        if role == GDA:
+            if n == 1:
+                return [explore("first")] + ([explore("second")] if change == "partial" else [])
+            if n == 2:
+                actions = [] if change == "add" else [("cancel_request", {"request_id": "Q1"})]
+                if change in {"add", "replace"}:
+                    actions.append(explore("second"))
+                return [*actions, WAIT]
+        elif n == 1:
+            return httpx.Response(503)
+        elif ctx["inbound"]:
+            return [("report", {"request_id": ctx["inbound"][0], "reason": "No links."}), WAIT]
+        return [WAIT]
+
+    result, wires = await diagnose(store, monkeypatch, respond, max_concurrent_model_calls=2,
+                                   inbox_capacity=2 if change == "partial" else 1)
+    scope = [w for w in wires if w["capability"] == SCOPING]
+    assert scope[0]["inbound"] == (["Q1", "Q2"] if change == "partial" else ["Q1"])
+    expected = {"cancel": [], "partial": ["Q2"], "replace": ["Q2"], "add": ["Q1", "Q2"]}
+    assert [rid for w in scope[1:] for rid in w["inbound"]] == expected[change]
+    if change != "add":
+        assert all(e.get("message", {}).get("message_id") != "Q1"
+                   for w in scope[1:] for e in w["events"])
+        assert scope[1]["backlog"] == int(change == "replace")
+    events = result.diagnosis_trace
+    assert [e["request_id"] for e in events if e["kind"] == "closed"
+            and e["outcome"] == "REPORTED"] == expected[change]
+    assert sum(e["kind"] == "not_dispatched" for e in events) == int(change != "add")
+    with store.transaction(write=False) as tx:
+        assert not tx.relations(CASE) and not tx.pending(CASE, "A2")
+        if change != "add":
+            assert tx.message(CASE, "Q1")["primitive"] == "REQUEST"
+            assert not any(e.get("message_id") == "Q1" for _, e in tx.confirmed(CASE, "A2"))
+
+
+@pytest.mark.parametrize("change", ["topology", "verifier_topology", "claim", "hypothesis"])
+async def test_shared_projection_retry(store, monkeypatch, change):
+    from test_hva_runtime import hypotheses, request
+    from test_runtime_evaluation import RECORD_SAMPLE, append_observation
+    from test_runtime_p2a import ABSTAIN
+
+    writer = {"claim": HVA, "hypothesis": GDA}.get(change, SCOPING)
+    target = GDA if change in {"topology", "claim"} else HVA
+    during_backoff(monkeypatch, writer)
+    calls = Counter()
+
+    def respond(ctx):
+        role = ctx["capability"]
+        calls[role] += 1
+        n = calls[role]
+        if role == GDA:
+            if n == 1:
+                if change == "claim":
+                    append_observation(store)
+                return [hypotheses(1)]
+            if n == 2:
+                if change == "topology":
+                    return [explore("Find R1")]
+                return [request("H1", "Check")] + ([WAIT] if change == "verifier_topology" else [])
+            if change == "hypothesis" and n == 3:
+                return [("update_hypothesis", {"hypotheses": [
+                    {"ref": "H1@1", "mechanism": "New explanation"}]}), WAIT]
+            if target == GDA and n == 3:
+                return httpx.Response(503)
+            feedback = ctx["projection"]["feedback"]
+            if feedback and feedback[0]["name"] == "save_diagnosis":
+                return [("finish_diagnosis", {"results": ["R1"]})]
+            return [ABSTAIN]
+        if role == SCOPING:
+            if n == 1:
+                return [("record_topology", {
+                    "sources": ["task:question"], "basis": "unresolved", "note": "unknown",
+                    "nodes": [{"id": "R1", "type": "router"}],
+                })]
+            return [("report", {"request_id": ctx["inbound"][0], "reason": "No links."}), WAIT]
+        if change == "claim":
+            if n == 1:
+                return [RECORD_SAMPLE]
+            if n == 2:
+                return [("read_evidence", {"evidence_id": "E1"})]
+            if n == 3:
+                claim = {"statement": "New finding", "sources": ["E1"]}
+                return [("update_claim", {"claims": [claim]})]
+        elif change == "verifier_topology" and n == 1:
+            return [explore("Find R1")]
+        elif n == (2 if change == "verifier_topology" else 1):
+            return httpx.Response(503)
+        return [inconclusive("Q1", "Need more"), WAIT]
+
+    result, wires = await diagnose(store, monkeypatch, respond, max_concurrent_model_calls=2)
+    events = result.diagnosis_trace
+    assert result.status == "ABSTAINED"
+    [retry] = [e for e in events if e["kind"] == "retry" and e["reason_code"] == "PROVIDER_ERROR"]
+    attempts = [w for w in wires if w["capability"] == target]
+    idx = 2 if target == GDA else int(change == "verifier_topology")
+    old, new = attempts[idx:idx + 2]
+    assert old["instance_handle"] == new["instance_handle"] == retry["actor"]
+    assert old["owner"] == new["owner"]
+    field = "topology" if "topology" in change else "cognition"
+    assert old["projection"][field] != new["projection"][field]
+    if target == HVA:
+        assert new["inbound"] == ["Q1"]
+    closed = [e["outcome"] for e in events if e["kind"] == "closed"]
+    assert closed == ["REPORTED"] * (2 if change == "verifier_topology" else 1)
+    with store.transaction(write=False) as tx:
+        assert tx.turn(CASE, retry["turn"]) == (retry["actor"], None, True)
+        assert retry["reservation"] in tx.budget(CASE)[1].released
+        assert not tx.relations(CASE)
+    assert not any(e["kind"] in {"delivery", "model_failure", "response"}
+                   and e["turn"] == retry["turn"] for e in events)
+    delivered = [seq for e in events if e["kind"] == "delivery" for seq in e["confirmed"]]
+    assert len(set(delivered)) == len(delivered)
+    assert all(e["sequence"] in delivered for e in new["events"])
+
+
+def add_router(store):
+    from anthill.topology.pool import Node, Support
+
+    with store.transaction() as tx:
+        before = tx.topology(CASE)
+        after = before.model_copy(deep=True)
+        name = f"R{len(before.nodes) + 1}"
+        after.nodes[name] = Node(id=name, type="router", supports=[
+            Support(sources=["task:question"], basis="unresolved", note="Check link")])
+        tx.replace_topology(before, after)
+        return name
+
+
+@pytest.mark.parametrize("tamper", [True, False])
+async def test_retry_after_topology_query(store, monkeypatch, tamper):
+    from test_ca_a_structural_discovery import query
+
+    refresh = loop._refresh_input
+    calls = []
+
+    def change(db, case, prepared, attempt, project):
+        add_router(db)
+        if tamper:
+            prepared.context["projection"]["native_history"][-1]["content"] = '{"forged":true}'
+        return refresh(db, case, prepared, attempt, project)
+
+    def respond(ctx):
+        calls.append(ctx)
+        if len(calls) == 1:
+            return [read("ip addr")]
+        if len(calls) == 2:
+            return [query()]
+        if len(calls) == 4:
+            return httpx.Response(400, json={"error": {"code": "context_length_exceeded"}})
+        return httpx.Response(503)
+
+    monkeypatch.setattr(loop, "_refresh_input", change)
+    result, _, reads = await run_captures(
+        store, monkeypatch, respond, {"EXAMPLE": {"ip addr": "local sample\n"}})
+    assert len(reads) == 1
+    if tamper:
+        assert len(calls) == 3
+        assert result.termination["reason_code"] == "MODEL_WIRE_AUTHORITY_CHANGED"
+    else:
+        assert len(calls) == 5 and result.termination["reason_code"] == "PROVIDER_ERROR"
+        assert sum(e["kind"] == "turn_abandoned" for e in result.diagnosis_trace) == 1
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+@pytest.mark.parametrize("race", [
+    "refresh", "wire", "tamper", "revoke", "wire_revoke", "wire_tamper", "restart", "handoff",
+])
+async def test_retry_projection_boundaries(store, monkeypatch, limit, race):
+    from anthill.host import runtime
+
+    validate = runtime.validate_runtime_input
+    refresh = loop._refresh_input
+    changes = []
+
+    def during_refresh(db, case, prepared, attempt, project):
+        if not race.startswith("wire"):
+            changes.append(add_router(store))
+            if race == "tamper":
+                prepared.context["projection"]["topology"]["nodes"] = [{"id": "forged"}]
+            if race == "revoke":
+                original = prepared.authorize
+                prepared.authorize = lambda tx, c, a, op, target: (
+                    op != "discover" and original(tx, c, a, op, target))
+        return refresh(db, case, prepared, attempt, project)
+
+    def before_wire(db, case, ctx, resolve, authorize, **kwargs):
+        if race.startswith("wire") and current_attempt.get().number == 2:
+            changes.append(add_router(store))
+            if race == "wire_revoke":
+                original = authorize
+                def authorize(tx, c, a, op, target):
+                    return op != "invoke" and original(tx, c, a, op, target)
+            if race == "wire_tamper":
+                ctx["projection"]["topology"]["nodes"] = [{"id": "forged"}]
+        return validate(db, case, ctx, resolve, authorize, **kwargs)
+
+    monkeypatch.setattr(loop, "_refresh_input", during_refresh)
+    monkeypatch.setattr(runtime, "validate_runtime_input", before_wire)
+    if race == "restart":
+        run = runtime.run_case
+
+        async def restart(db, case, **options):
+            with monkeypatch.context() as fault:
+                def cut(*args):
+                    if not during_refresh(*args):
+                        raise RuntimeError("after abandon")
+                    return True
+
+                fault.setattr(loop, "_refresh_input", cut)
+                with pytest.raises(RuntimeError, match="after abandon"):
+                    await run(db, case, **options)
+            with db.transaction(write=False) as tx:
+                assert tx.instances(case)["A1"]["turn"] is None
+                assert tx.instances(case)["A1"]["status"] == "RUNNING"
+                assert len(tx.budget(case)[1].released) == 1
+            return await run(SQLiteDomainStore(db.path), case, **options | {"recover": True})
+
+        monkeypatch.setattr(runtime, "run_case", restart)
+
+    def respond(ctx):
+        if race == "handoff" and not ctx.get("handoff"):
+            return [WAIT]
+        return httpx.Response(503)
+
+    result, wires = await diagnose(store, monkeypatch, respond, max_concurrent_model_calls=limit,
+                                   root=SCOPING if race == "handoff" else GDA)
+    events = result.diagnosis_trace
+    if race == "handoff":
+        wires = wires[1:]
+        assert [w["handoff"]["remaining_corrections"] for w in wires] == [2, 2, 2]
+    if race.endswith(("tamper", "revoke")):
+        assert result.termination["reason_code"] == "MODEL_WIRE_AUTHORITY_CHANGED"
+        assert changes == ["R1"] and len(wires) == 1
+        cause = "MODEL_INPUT_INACTIVE" if race == "wire_revoke" else "MODEL_INPUT_VIEW_CHANGED"
+        assert any(e.get("payload", {}).get("cause_code") == cause for e in events)
+        assert not any(e["kind"] == "turn_abandoned" for e in events)
+        return
+    assert result.termination["reason_code"] == "PROVIDER_ERROR"
+    assert [len(w["projection"]["topology"]["nodes"]) for w in wires] == [0, 1, 2]
+    delays = [e["delay_seconds"] for e in events if e["kind"] == "retry"]
+    assert delays == list(loop.PROVIDER_BACKOFF)
+    assert sum(e["kind"] == "usage_uncertain" for e in events) == 3
+    assert sum(e["kind"] == "not_dispatched" for e in events) == 2
+    assert not any(e.get("no_progress_rounds") for e in events)
+
+
+def test_abandoned_report_offer_is_still_available(monkeypatch):
+    monkeypatch.setattr(loop, "verifier_action_fact",
+                        lambda event, calls: (True, ("REPEATED_SEARCH",)))
+    journal = []
+    for i in range(loop.STALL_ROUNDS):
+        journal.extend([dict(kind="invoked", turn=str(i), actor="A2", bindings={"report": "Q1"}),
+                        dict(kind="action", turn=str(i), actor="A2")])
+    journal.append(dict(kind="invoked", turn="old", actor="A2", bindings={"report": "Q1"},
+                        report_opportunity="advisory"))
+    assert loop.repeated_verifier_stall(journal, "A2", "Q1", None, execution=None) is None
+    journal.append(dict(kind="turn_abandoned", turn="old", actor="A2"))
+    reason = loop.repeated_verifier_stall(journal, "A2", "Q1", None, execution=None)
+    assert reason == "REPEATED_SEARCH"
+
+
+@pytest.mark.parametrize("phase", ["before_reserve", "before_wire"])
+async def test_scoping_cancel_on_retry_boundary(store, monkeypatch, phase):
+    from anthill.host import runtime
+
+    validate = runtime.validate_runtime_input
+    calls = Counter()
+
+    def cancel():
+        with store.transaction() as tx:
+            loop.close_request(tx, CASE, "A1", "Q1", "A2", outcome="CANCELLED",
+                               reason_code="CALLER_CANCELLED")
+
+    def check(*args, **kwargs):
+        if phase == "before_wire" and current_attempt.get().number == 2:
+            cancel()
+        return validate(*args, **kwargs)
+
+    def respond(ctx):
+        role = ctx["capability"]
+        calls[role] += 1
+        if calls[role] == 1:
+            if role == GDA:
+                return [explore("first"), WAIT]
+            if phase == "before_reserve":
+                cancel()
+            return httpx.Response(503)
+        return [WAIT]
+
+    monkeypatch.setattr(runtime, "validate_runtime_input", check)
+    result, wires = await diagnose(store, monkeypatch, respond)
+    first, notification = [w for w in wires if w["capability"] == SCOPING]
+    assert first["inbound"] == ["Q1"] and notification["inbound"] == []
+    assert notification["events"][0]["system"]["outcome"] == "CANCELLED"
+    events = result.diagnosis_trace
+    assert sum(e["kind"] == "usage_uncertain" for e in events) == 1
+    assert sum(e["kind"] == "not_dispatched" for e in events) == int(phase == "before_wire")
+    assert not any(e["kind"] == "agent_failed" for e in events)

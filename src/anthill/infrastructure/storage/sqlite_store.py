@@ -784,6 +784,9 @@ class DomainTransaction:
                     AND m.message_id=json_extract(e.payload,'$.message_id')
                WHERE i.case_id=? AND i.recipient=? AND i.confirmed IS NULL
                AND (a.hypothesis_id IS NULL OR m.primitive IS NOT 'REQUEST' OR m.message_id=?)
+               AND (a.capability != 'diagnosis.scoping' OR m.primitive IS NOT 'REQUEST'
+                    OR EXISTS (SELECT 1 FROM open_requests q WHERE q.case_id=i.case_id
+                               AND q.request_id=m.message_id AND q.callee=i.recipient))
                ORDER BY (json_extract(e.payload,'$.kind')='retry'
                          AND json_extract(e.payload,'$.reason_code')='OUTPUT_TRUNCATED') DESC,
                         i.sequence""", (case_id, actor, active),
