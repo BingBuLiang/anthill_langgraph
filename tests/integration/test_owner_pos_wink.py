@@ -353,3 +353,83 @@ async def test_confirmed_reused_search_page(tmp_path, monkeypatch):
         "UNCHANGED",
     ]
     assert [i for i, ctx in enumerate(contexts, 1) if _has_wink(ctx)] == [4]
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_q37_ledger_replay(tmp_path, monkeypatch, confirmed):
+    if not confirmed:
+        from dataclasses import replace
+
+        from anthill.host import loop
+
+        read_inputs = loop._read_inputs
+
+        def without_confirmation(*args, **kwargs):
+            return {turn: replace(row, confirmed_feedback=frozenset())
+                    for turn, row in read_inputs(*args, **kwargs).items()}
+
+        monkeypatch.setattr(loop, "_read_inputs", without_confirmation)
+
+    # Q37 SDK 0042–0057, with abbreviated notes and a local observation for E1.
+    devices = ["BJHQ_CSR1000V_GW_01", "CORE_SW_01", "CORE_SW_02", "FW_01", "FW_02"]
+    updates = [
+        {"device": device, "feature": "STATIC_ROUTE" if index else "NAT",
+         "status": "INVESTIGATED", "refs": ["E1"], "note": "Checked configuration."}
+        for index, device in enumerate(devices)
+    ]
+    ledger = ("update_ledger", {"updates": updates})
+    steps = iter([[read("ip addr")],
+                  [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})],
+                  *([[ledger]] * 15), [hypotheses(2)], [WAIT]])
+    store = SQLiteDomainStore(tmp_path / "ledger.db")
+    captures = {device: {"ip addr": "client\n"} for device in ["EXAMPLE", *devices]}
+    await run_captures(store, monkeypatch, lambda _: next(steps, [WAIT]), captures,
+                       pos_wink="assist")
+    with store.transaction(write=False) as tx:
+        log = tx.diagnosis_events(CASE)
+    writes = [e for e in log if e["kind"] == "action" and e.get("name") == "update_ledger"]
+    assert [e["feedback"]["status"] for e in writes] == ["UPDATED"] + ["UNCHANGED"] * 14
+    [failed] = [e for e in log if e["kind"] == "action" and e.get("name") == "update_hypothesis"]
+    assert failed["feedback"]["status"] == "FAILED"
+    assert failed["runtime_facts"]["cognition_changed"] is False
+    assert any(e.get("reason_code") == "EXECUTION_LOOP_STALLED" for e in log)
+    marks = [e["pos_wink"] for e in log if "pos_wink" in e]
+    assert [m["last_sample"] for m in marks[2:4]] == ["CONFIRMED_PROGRESS"] * 2
+    assert [m["last_sample"] for m in marks[4:18]] == ["CONFIRMED_IDLE"] * 14
+    assert not marks[4]["candidate"]
+    if confirmed:
+        assert marks[5]["trigger"] == "short_repeat"
+        assert marks[5]["attempted"]
+    else:
+        assert marks[5]["suppressed"] == "MISSING_WRITE_FEEDBACK"
+    assert sum(bool(e.get("pos_wink_delivered")) for e in log) == int(confirmed)
+    assert marks[17]["valid"] == 8
+    assert marks[17]["pattern"] == "Static"
+    assert marks[17]["s"] == 1 and marks[17]["h"] == 0
+
+
+async def test_ledger_note_change_and_failed_write_are_not_idle(tmp_path, monkeypatch):
+    def ledger(note):
+        return "update_ledger", {"updates": [
+            {"device": "EXAMPLE", "feature": "NAT", "status": "INVESTIGATED",
+             "refs": ["E1"], "note": note}
+        ]}
+
+    first, revised = ledger("Checked."), ledger("New finding.")
+    steps = iter([[read("ip addr")],
+                  [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})],
+                  [first], [first], [revised], [revised, hypotheses(2)], [WAIT]])
+    store = SQLiteDomainStore(tmp_path / "revised.db")
+    await run_captures(store, monkeypatch, lambda _: next(steps, [WAIT]), CAPTURES,
+                       pos_wink="assist")
+    with store.transaction(write=False) as tx:
+        log = tx.diagnosis_events(CASE)
+    writes = [e for e in log if e["kind"] == "action" and e.get("name", "").startswith("update_")]
+    assert [e["feedback"]["status"] for e in writes] == [
+        "UPDATED", "UNCHANGED", "UPDATED", "UNCHANGED", "FAILED",
+    ]
+    marks = [e["pos_wink"] for e in log if "pos_wink" in e]
+    assert [m["last_sample"] for m in marks[3:7]] == [
+        "CONFIRMED_PROGRESS", "CONFIRMED_IDLE", "CONFIRMED_PROGRESS", "MIXED_BATCH",
+    ]
+    assert not any(m["candidate"] for m in marks)

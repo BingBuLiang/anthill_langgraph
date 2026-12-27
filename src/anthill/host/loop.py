@@ -673,8 +673,7 @@ def _prepare_turn(
             feedback = advisory.pop("_unchanged_feedback", ())
             visible = {
                 (row["turn"], row["ordinal"]) for row in context["projection"].get("feedback", ())
-                if row["name"] == "record_evidence"
-                and (row.get("native_tool_call_id") or row.get("status") == "UNCHANGED" or
+                if (row.get("native_tool_call_id") or row.get("status") == "UNCHANGED" or
                      (row.get("result") or {}).get("status") == "UNCHANGED")
             } if feedback else set()
             candidate = {**context, "pos_wink": advisory}

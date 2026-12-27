@@ -14,6 +14,7 @@ from anthill.context.pos_wink import (
     INVESTIGATION_LOOKBACK,
     MIN_WINDOW,
     WINDOW,
+    Receipt,
     Sample,
     World,
     evidence_guidance,
@@ -31,7 +32,8 @@ from anthill.context.working_set_facts import feedback_material, read_event
 from anthill.evidence.sources import evidence_coordinates
 from anthill.host.budget import BudgetResource
 from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivered_messages, formal_request
-from anthill.host.legacy_contract import canonical_material
+from anthill.host.legacy_contract import canonical_material, diagnostic_progress
+from anthill.host.tools import ACTIONS
 from anthill.tools.feedback import action_result
 
 
@@ -76,6 +78,18 @@ def _receipts(tx, case_id, calls, actions, basis, available, by_id):
             action = {**action, "reason_code": reason}
         facts = action.get("runtime_facts") or {}
         payload = action_result(action) or {}
+        changed = diagnostic_progress(action)
+        if changed is not None:
+            target = _id(identity)
+            if not changed and action["name"] == "record_evidence":
+                selection = _unchanged_evidence(tx, case_id, payload, basis)
+                if not selection:
+                    result.append(None)
+                    continue
+                target = _id(selection)
+            result.append(Receipt(target, ("write", action["name"], target, changed),
+                                  repeat=not changed))
+            continue
         reuse = facts.get("reuse_ranges", ())
         if "feedback" in action and action["name"] in {
             "read_cli", "read_observation", "read_evidence",
@@ -123,30 +137,24 @@ def _receipts(tx, case_id, calls, actions, basis, available, by_id):
     return tuple(result), fresh
 
 
-def _unchanged_evidence(tx, case_id, actions, basis):
-    batch = []
-    for action in actions:
-        result = action_result(action) or {}
-        if (action["name"] != "record_evidence" or action["outcome"] != "EXECUTED"
-                or not isinstance(result, dict) or result.get("status") != "UNCHANGED"
-                or not result.get("evidence_refs")):
+def _unchanged_evidence(tx, case_id, result, basis):
+    if not result.get("evidence_refs"):
+        return ()
+    targets = []
+    oid = result.get("observation_id")
+    for item in result["evidence_refs"]:
+        pin = item["ref"] if isinstance(item, dict) else item
+        if not tx.span(case_id, pin):
             return ()
-        targets = []
-        oid = result.get("observation_id")
-        for item in result["evidence_refs"]:
-            pin = item["ref"] if isinstance(item, dict) else item
-            if not tx.span(case_id, pin):
-                return ()
-            _, span, raw, start, end = evidence_coordinates(tx, case_id, pin)
-            if oid and span.observation_id != oid:
-                return ()
-            oid = span.observation_id
-            source = Source(case_id, oid, raw.digest, span.stream)
-            if not basis.seen.covers(Ranges([Span(source, start, end)])):
-                return ()
-            targets.append((pin, start, end, raw.digest))
-        batch.append((oid, tuple(sorted(targets))))
-    return tuple(batch)
+        _, span, raw, start, end = evidence_coordinates(tx, case_id, pin)
+        if oid and span.observation_id != oid:
+            return ()
+        oid = span.observation_id
+        source = Source(case_id, oid, raw.digest, span.stream)
+        if not basis.seen.covers(Ranges([Span(source, start, end)])):
+            return ()
+        targets.append((pin, start, end, raw.digest))
+    return oid, tuple(sorted(targets))
 
 
 def _assessment(reply):
@@ -351,7 +359,7 @@ def _world(snapshot):
     return World(*(frozenset(snapshot[key]) for key in ("entities", "states", "relations")))
 
 
-def _task_sample(before, after, receipts, progressed, idle):
+def _task_sample(before, after, receipts, progressed, idle, written):
     """Use the next authorized pre-turn view as the previous turn's committed post-state."""
     if not before or not after:
         return None
@@ -361,14 +369,16 @@ def _task_sample(before, after, receipts, progressed, idle):
     # A resident observation can be the only known focus before the first topology write.
     sources = frozenset(_id(r.result[1]) for r in receipts
                         if r and r.result[0] in {"span", "search"})
-    actions = sources or frozenset(_id(r.identity) for r in receipts if r)
+    writes = frozenset(r.identity for r in receipts if r and r.result[0] == "write")
+    actions = sources | writes or frozenset(_id(r.identity) for r in receipts if r)
     spans = frozenset(_id(r.result) for r in receipts if r and not r.denied)
-    focus = World(sources, pending, spans) if sources or pending else full
+    focus = World(sources, pending, spans) if sources or pending or writes else full
     return Sample(full, focus, pending, actions,
-                  1 if progressed and changed else 0 if idle and not changed else None)
+                  1 if written or progressed and changed
+                  else 0 if idle and not changed else None)
 
 
-def _post_sample(record, events, hypothesis, rid, idle, new_input):
+def _post_sample(record, events, hypothesis, rid, idle, written):
     if record is None:
         return None
     full, focus = (_world(record[k]) for k in ("full", "focus"))
@@ -389,7 +399,7 @@ def _post_sample(record, events, hypothesis, rid, idle, new_input):
     focus = replace(focus, states=focus.states | {_id(key[0]) for key in relevant},
                     relations=focus.relations | {_id(key) for key in relevant})
     return Sample(full, focus, frozenset({hypothesis}), frozenset({rid}),
-                  1 if new else 0 if idle and not new_input else None)
+                  1 if new or written else 0 if idle else None)
 
 
 def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, *,
@@ -484,9 +494,7 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
             } for a in actions
         ):
             blocked = "FAILED_ACTION"
-        if not blocked and any(
-            a["name"] in {"wait", "report", "inform", "request"} for a in actions
-        ):
+        if not blocked and any(a["name"] in ACTIONS for a in actions):
             blocked = "COMMUNICATION_BATCH"
         if blocked:
             sample_status.append(blocked)
@@ -504,11 +512,12 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
         known_idle = (not material and not progressed and bool(old)
                       and all(row is not None and not row.blocked and (row.repeat or row.denied)
                               for row in old))
+        written = any(r and r.result[0] == "write" and not r.repeat for r in old)
         before = invocation.get("pos_wink", {}).get("snapshot")
         after = (eligible[index - 1][1]["pos_wink"].get("snapshot") if index else current_snapshot)
         if verifier:
             sample = _post_sample(before, commits.get(turn, ()), hypothesis, rid,
-                                  known_idle, False)
+                                  known_idle and before == after, written)
             prior_basis = invocation.get("basis") or {}
             next_basis = (
                 (eligible[index - 1][1].get("basis") or {}) if index
@@ -524,7 +533,7 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
                 mixed_scope=mixed_scope, observations=observations,
             ))
         else:
-            sample = _task_sample(before, after, old, progressed, known_idle)
+            sample = _task_sample(before, after, old, progressed, known_idle, written)
             if before != after:
                 recent.clear()
                 targets.clear()
@@ -537,8 +546,8 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
             sample, old, actions, fresh=fresh, supplement=prior.supplement, progressed=progressed,
         ))
         u = sample.progress if sample is not None else None
-        evidence = (_unchanged_evidence(tx, case_id, actions, prior)
-                    if not material and not progressed and before and before == after else ())
+        evidence = (tuple(r.identity for r in old)
+                    if u == 0 and all(a["name"] == "record_evidence" for a in actions) else ())
         recent = [*recent[-1:], (old, material, u == 1, progressed, False, u, evidence)]
 
     result = score(samples, minimum=MIN_WINDOW)
@@ -573,17 +582,12 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
     metadata.update(material_new=last[1], diagnosis_changed=last[2],
                     material_only=last[1] and not last[2])
     pattern = suppressed = None
-    if not any(last[1:5]) and short_repeat(first[0], last[0]):
+    writes = any(r and r.result[0] == "write" for r in last[0])
+    if repeated_unchanged_evidence(first[-1], last[-1]):
+        pattern = "repeated_unchanged_evidence"
+    elif (not any(last[1:5]) and short_repeat(first[0], last[0])
+          and (not writes or first[5] == last[5] == 0)):
         pattern = "short_repeat"
-    elif repeated_unchanged_evidence(first[-1], last[-1]):
-        previous, evidence_turn = episode[-2:]
-        current_input = inputs[evidence_turn]
-        previous_actions = batches[previous][1]
-        if all(f"feedback:{previous}:{row['ordinal']}" in current_input.confirmed_feedback
-               for row in previous_actions):
-            pattern = "repeated_unchanged_evidence"
-        else:
-            suppressed = "MISSING_EVIDENCE_FEEDBACK"
     elif result.pattern and all(row[5] == 0 and not any(row[1:5]) for row in recent):
         if result.valid < WINDOW and (result.s is None or result.s < EARLY_STAGNATION):
             suppressed = "RECENT_PROGRESS"
@@ -591,6 +595,15 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
             suppressed = "NEW_READ_TARGET"
         else:
             pattern = result.pattern
+    if writes and pattern:
+        previous, write_turn = episode[-2:]
+        current_input = inputs[write_turn]
+        previous_actions = batches[previous][1]
+        if not all(f"feedback:{previous}:{row['ordinal']}" in current_input.confirmed_feedback
+                   for row in previous_actions):
+            suppressed = ("MISSING_EVIDENCE_FEEDBACK" if pattern == "repeated_unchanged_evidence"
+                          else "MISSING_WRITE_FEEDBACK")
+            pattern = None
     if (pattern is None and not suppressed and verifier
             and stalled_investigation(list(investigations))):
         pattern = "stalled_investigation"
@@ -626,8 +639,11 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
         text = task_guidance(scoping=role == SCOPING, delegated=bool(rid), chinese=chinese,
                              denied=any(r and r.denied for r in last[0]))
     advisory = {"guidance": text}
-    if pattern == "repeated_unchanged_evidence":
+    if writes:
+        write_turn = episode[-1]
         advisory["_unchanged_feedback"] = tuple(
-            (evidence_turn, row["ordinal"]) for row in batches[evidence_turn][1]
+            (write_turn, row["ordinal"])
+            for row, r in zip(batches[write_turn][1], last[0], strict=True)
+            if r and r.result[0] == "write"
         )
     return metadata, advisory

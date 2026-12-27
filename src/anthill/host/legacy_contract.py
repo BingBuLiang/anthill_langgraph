@@ -102,6 +102,37 @@ def paged_material(tx, case_id, action, prior):
     return Ranges()
 
 
+DIAGNOSTIC_WRITES = COGNITION_WRITE_TOOLS | TOPOLOGY_WRITE_EVENTS | {
+    "record_evidence", "update_ledger", "save_diagnosis", "record_claims",
+}
+
+
+def diagnostic_progress(event) -> bool | None:
+    """True for committed changes, False for explicit no-ops, None for unproven effects."""
+    name = event["name"]
+    if event["outcome"] != "EXECUTED" or name not in DIAGNOSTIC_WRITES:
+        return None
+    facts = event.get("runtime_facts") or {}
+    result = action_result(event) or {}
+    status = result.get("status")
+    if name in COGNITION_WRITE_TOOLS:
+        changed = facts.get("cognition_changed", False)
+        assert type(changed) is bool
+    elif name in TOPOLOGY_WRITE_EVENTS:
+        changed = topology_changed(event)
+    elif name == "record_evidence":
+        changed = bool(facts.get("created_refs"))
+    elif name == "update_ledger":
+        changed = status in {"UPDATED", "CREATED"}
+    elif name == "save_diagnosis":
+        changed = status == "SAVED"
+    else:  # Legacy record_claims
+        changed = status == "RECORDED"
+    if changed:
+        return True
+    return False if status == "UNCHANGED" else None
+
+
 def recovery_progress(event):
     """A legacy accepted/executed action advanced communication or investigation state."""
     if event["outcome"] == "ACCEPTED":
@@ -110,24 +141,18 @@ def recovery_progress(event):
         }
     if event["outcome"] != "EXECUTED":
         return False
-    facts = event.get("runtime_facts") or {}
-    if event["name"] in {"read_cli", "load_skill"}:
-        return False
-    if "search_key" in facts or "created_refs" in facts:
-        return False
-    if "feedback" in event and event["name"] in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS | {
-        "read_evidence",
+    if event["name"] in DIAGNOSTIC_WRITES:
+        return diagnostic_progress(event) is True
+    if event["name"] in {
+        "read_cli", "load_skill", "list_commands", "query_topology", "recall_context",
+        "search_evidence", "wait", "finish_diagnosis",
     }:
         return False
-    if event["name"] in COGNITION_WRITE_TOOLS:
-        changed = facts.get("cognition_changed", False)
-        assert type(changed) is bool
-        return changed
+    if "feedback" in event and event["name"] in OBSERVATION_READ_ACTIONS | {"read_evidence"}:
+        return False
     if event.get("status") == "UNCHANGED":
         return False
     result = action_result(event)
-    if event["name"] in TOPOLOGY_WRITE_EVENTS:
-        return topology_changed(event)
     if event["name"] in OBSERVATION_SEARCH_ACTIONS:
         return False  # A locator is not newly delivered raw material.
     if not isinstance(result, dict):
