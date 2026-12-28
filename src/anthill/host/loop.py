@@ -661,6 +661,7 @@ def _prepare_turn(
                     tx, case_id, actor, row["task_id"], context, names, wink_history, wink_inputs,
                     resolve,
                     available=_available, progress=_batch_progress, hard_guard=bool(guarded),
+                    no_progress_rounds=rounds, host_triggered=rounds >= READ_BLOCK_ROUNDS,
                 )
             except (ContractViolation, PermissionDenied):
                 metadata = {"suppressed": "UNVERIFIED_REQUEST_VERSION"}

@@ -563,8 +563,21 @@ async def test_hva_mixed_empty_cli_stall(tmp_path, monkeypatch, scenario):
         )
     else:
         assert mark["attempted"]
-        assert advised == ([cutoff, cutoff + 1] if scenario == "cooldown" else [cutoff])
-        assert [e["turn"] for e in deliveries] == [e["turn"] for _, e in candidates]
+        expected = [i for i, _ in candidates]
+        if scenario == "different_range":
+            # Different ranges delay the PoS pattern but add no new bytes.
+            expected = [7, 8, 9]
+            for i in expected:
+                wink = contexts[i - 1]["pos_wink"]
+                assert wink["no_progress_rounds"] == i - 2
+                assert invocations[i - 1]["pos_wink"]["host_triggered"]
+                if i < cutoff:
+                    assert "pattern" not in wink
+                    assert "different investigation strategy" in wink["guidance"]
+                else:
+                    assert wink["pattern"] == "stalled_investigation"
+        assert advised == expected
+        assert [e["turn"] for e in deliveries] == [invocations[i - 1]["turn"] for i in expected]
         if scenario in {"archive", "default"}:
             assert contexts[cutoff - 1]["report_opportunity"]
         ctx = contexts[cutoff - 1]

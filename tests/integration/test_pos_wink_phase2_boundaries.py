@@ -128,7 +128,9 @@ async def test_recovered_same_boundary_preserves_wink_without_redispatch(tmp_pat
         with recovered.transaction(write=False) as tx:
             actor = prepared.actor
             task = tx.instances(case)[actor]["task_id"]
-            previous = tx.invocation(case, prepared.turn)["pos_wink"]
+            invocation = tx.invocation(case, prepared.turn)
+            previous = invocation["pos_wink"]
+            rounds = invocation.get("no_progress_rounds", 0)
             assert previous["attempted"] and previous["boundary"]
             history = tx.history(case, actor)
             inputs = loop._read_inputs(tx, case, actor, history)
@@ -136,6 +138,7 @@ async def test_recovered_same_boundary_preserves_wink_without_redispatch(tmp_pat
                 tx, case, actor, task, prepared.context,
                 [tool["function"]["name"] for tool in prepared.menu], history, inputs,
                 prepared.resolve, available=loop._available, progress=loop._batch_progress,
+                no_progress_rounds=rounds, host_triggered=rounds >= loop.READ_BLOCK_ROUNDS,
             )
             assert advisory == prepared.context["pos_wink"]
             assert mark["active"] == previous["active"]

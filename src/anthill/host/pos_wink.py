@@ -407,7 +407,7 @@ def _post_sample(record, events, hypothesis, rid, idle, written):
 
 
 def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, *,
-             available, progress, hard_guard=False):
+             available, progress, no_progress_rounds, host_triggered, hard_guard=False):
     """Read only committed turns and return one optional, non-authoritative suggestion."""
     role = context["capability"]
     verifier = role == VERIFIER
@@ -591,20 +591,28 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
             # A healthy score must include this turn. Unknown receipts can leave an old
             # score unchanged, and insufficient samples cannot establish recovery.
             active = None
-    if not active:
+    # Only PoS carries a pattern between turns. Recompute the Host source from
+    # the same counter used for the stop decision, even when PoS has recovered.
+    if active:
+        metadata["active"] = active
+    if host_triggered:
+        metadata["host_triggered"] = True
+    if not active and not host_triggered:
         return {**metadata, "suppressed": reason or "NO_REPEATED_OR_STALLED_BATCH"}, None
-    metadata["active"] = active
     if priority or hard_guard:
         return {**metadata, "suppressed": "PRIORITY_INPUT" if priority else "HARD_GUARD"}, None
-    if not active_rows:
+    if active and not active_rows and not host_triggered:
         return {**metadata, "suppressed": "MISSING_RECEIPT"}, None
     if not metadata["candidate"]:
         metadata["no_trigger"] = reason or "NO_REPEATED_OR_STALLED_BATCH"
-    pattern = active["trigger"]
+    pattern = active["trigger"] if active and active_rows else None
     current = tx.get(case_id)
     instruction = tx.message(case_id, rid).get("instruction") if rid else None
     chinese = bool(search(r"[\u3400-\u9fff]", instruction or current.task.question))
-    if pattern == "repeated_unchanged_evidence":
+    if not pattern:
+        text = ("请重新评估尚未解决的问题，换一种调查策略。" if chinese else
+                "Reassess the unresolved gap and choose a different investigation strategy.")
+    elif pattern == "repeated_unchanged_evidence":
         text = evidence_guidance(chinese=chinese)
     elif pattern == "stalled_investigation":
         remaining = context.get("remaining_budget", {}).get(BudgetResource.LLM_CALL)
@@ -616,7 +624,19 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
     else:
         text = task_guidance(scoping=role == SCOPING, delegated=bool(rid), chinese=chinese,
                              denied=any(r and r.denied for r in active_rows))
-    advisory = {"guidance": text}
+    advisory = {"no_progress_rounds": no_progress_rounds, "guidance": text}
+    if pattern:
+        advisory["pattern"] = pattern
+    latest = batches.get(eligible[0][0], (None, ()))[1] if eligible else ()
+    if latest and all(
+        a["name"] in {"search_observations", "search_evidence"} and a["outcome"] == "EXECUTED"
+        and (action_result(a) or {}).get("status") == "UNCHANGED" for a in latest
+    ):
+        advisory["facts"] = ["上轮搜索结果均未变化。" if chinese else
+                             "All searches in the last round returned unchanged results."]
+    elif no_progress_rounds:
+        advisory["facts"] = ["尚未确认新的调查进展。" if chinese else
+                             "No new investigation progress has been confirmed."]
     if any(r and r.result[0] == "write" for r in active_rows):
         write_turn = active["turn"]
         # A carried Wink can rely on a previously confirmed receipt even after it

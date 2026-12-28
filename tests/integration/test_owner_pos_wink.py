@@ -383,8 +383,9 @@ async def test_q37_ledger_replay(tmp_path, monkeypatch, confirmed):
                   *([[ledger]] * 15), [hypotheses(2)], [WAIT]])
     store = SQLiteDomainStore(tmp_path / "ledger.db")
     captures = {device: {"ip addr": "client\n"} for device in ["EXAMPLE", *devices]}
-    await run_captures(store, monkeypatch, lambda _: next(steps, [WAIT]), captures,
-                       pos_wink="assist")
+    _, wires, _ = await run_captures(
+        store, monkeypatch, lambda _: next(steps, [WAIT]), captures, pos_wink="assist",
+    )
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
     writes = [e for e in log if e["kind"] == "action" and e.get("name") == "update_ledger"]
@@ -402,7 +403,17 @@ async def test_q37_ledger_replay(tmp_path, monkeypatch, confirmed):
         assert marks[5]["attempted"]
     else:
         assert marks[5]["suppressed"] == "MISSING_WRITE_FEEDBACK"
-    assert sum(bool(e.get("pos_wink_delivered")) for e in log) == (13 if confirmed else 0)
+        # Unconfirmed writes cannot justify a PoS pattern. Host can still
+        # report its independent counter without claiming a specific result.
+        assert not any("pos_wink" in w for w in wires[:8])
+        for count, wire in enumerate(wires[8:18], 5):
+            wink = wire["pos_wink"]
+            assert wink["no_progress_rounds"] == count
+            assert "pattern" not in wink
+            assert wink["facts"] == ["No new investigation progress has been confirmed."]
+            assert "different investigation strategy" in wink["guidance"]
+        assert all(m["host_triggered"] and not m["candidate"] for m in marks[8:18])
+    assert sum(bool(e.get("pos_wink_delivered")) for e in log) == (13 if confirmed else 10)
     assert marks[17]["valid"] == 8
     assert marks[17]["pattern"] == "Static"
     assert marks[17]["s"] == 1 and marks[17]["h"] == 0
@@ -506,7 +517,11 @@ async def test_active_evidence_wink_replaced_by_search_wink(tmp_path, monkeypatc
     assert marks[4]["trigger"] == "repeated_unchanged_evidence"
     assert marks[5]["active"] == marks[4]["active"]
     assert marks[6]["trigger"] == "short_repeat"
-    assert contexts[4]["pos_wink"] == contexts[5]["pos_wink"] != contexts[6]["pos_wink"]
+    previous, carried, updated = [ctx["pos_wink"] for ctx in contexts[4:7]]
+    assert previous["pattern"] == carried["pattern"] == "repeated_unchanged_evidence"
+    assert previous["guidance"] == carried["guidance"] != updated["guidance"]
+    assert [wink["no_progress_rounds"] for wink in (previous, carried, updated)] == [2, 0, 1]
+    assert updated["pattern"] == "short_repeat"
 
 
 async def test_hard_guard_preempts_active_wink(tmp_path, monkeypatch):

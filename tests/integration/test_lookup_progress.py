@@ -29,7 +29,7 @@ async def run_steps(tmp_path, monkeypatch, steps, mode="assist"):
     return log, turns, wires
 
 
-@pytest.mark.parametrize("mode", ["assist", "off"])
+@pytest.mark.parametrize("mode", ["assist", "shadow", "off"])
 async def test_mixed_search_stops_after_repeated_empty_page(tmp_path, monkeypatch, mode):
     batch = [search("missing"), search("client")]
     log, turns, wires = await run_steps(
@@ -43,7 +43,47 @@ async def test_mixed_search_stops_after_repeated_empty_page(tmp_path, monkeypatc
     assert log[-1]["reason_code"] == "EXECUTION_LOOP_STALLED"
     if mode == "assist":
         assert all(e["pos_wink"]["last_sample"] == "CONFIRMED_IDLE" for e in turns[3:])
-        assert all(w["pos_wink"] for w in wires[3:])
+        for count, wire in enumerate(wires[3:], 1):
+            wink = wire["pos_wink"]
+            assert wink["no_progress_rounds"] == count
+            assert wink["pattern"] == "short_repeat"
+            assert wink["facts"] == ["All searches in the last round returned unchanged results."]
+            assert turns[count + 2]["pos_wink"].get("host_triggered", False) == (
+                count >= READ_BLOCK_ROUNDS
+            )
+    else:
+        assert all("pos_wink" not in wire for wire in wires)
+        if mode == "shadow":
+            assert turns[-1]["pos_wink"]["host_triggered"]
+            assert turns[-1]["pos_wink"]["suppressed"] == "SHADOW_ONLY"
+
+
+async def test_host_continues_after_pos_recovers_until_progress(tmp_path, monkeypatch):
+    from anthill.context.pos_wink import Score
+    from anthill.host import pos_wink
+
+    # Isolate recovery from the real Host counter and the real search receipts.
+    detect = pos_wink._detect
+
+    def recover(*args):
+        if args[-1]["round"] >= 8:
+            return None, None
+        return detect(*args)
+
+    monkeypatch.setattr(pos_wink, "_detect", recover)
+    monkeypatch.setattr(pos_wink, "score", lambda *a, **kw: Score(valid=8, h=1))
+    steps = [[read("ip addr")], *([[search("absent")]] * 9), [read("ip route")], [WAIT]]
+    _, turns, wires = await run_steps(tmp_path, monkeypatch, steps)
+    assert wires[7]["pos_wink"]["pattern"] == "short_repeat"
+    assert turns[7]["pos_wink"]["host_triggered"]
+    for i in range(8, 11):
+        mark = turns[i]["pos_wink"]
+        assert mark["host_triggered"] and "active" not in mark
+        wink = wires[i]["pos_wink"]
+        assert "pattern" not in wink and wink["no_progress_rounds"] == i - 2
+        assert "different investigation strategy" in wink["guidance"]
+    assert "pos_wink" not in wires[11]
+    assert turns[11].get("no_progress_rounds", 0) == 0
 
 
 @pytest.mark.parametrize("cycle", ["ab", "abc", "aab"])
