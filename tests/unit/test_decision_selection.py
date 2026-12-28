@@ -8,7 +8,14 @@ from test_case_runtime import make_task
 
 from anthill.case.records import CaseRecord
 from anthill.context.decision_history import Delivery, Receipt, UnprovenHistory, reconstruct
-from anthill.context.decision_selection import Body, classify, memory_records, select
+from anthill.context.decision_selection import (
+    Body,
+    Group,
+    _equivalent,
+    classify,
+    memory_records,
+    select,
+)
 from anthill.host.history import GENERAL, VERIFIER, record_reply
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
@@ -151,7 +158,10 @@ def test_v03_compare_whole_batch(store, change):
         assert not choice.protected and not choice.m and choice.latest is None
         decision(tx, 3, P)
         older = choose(tx, [d1, d2], revisions=revisions, h=1)
-        assert [(g.occurrences, g.assessment) for g in older.m] == [(("T1",), A), (("T2",), A)]
+        expected = (
+            [(("T1",), A), (("T2",), A)] if change == "execution" else [(("T2",), A)]
+        )
+        assert [(g.occurrences, g.assessment) for g in older.m] == expected
         assert older.latest == older.m[-1]
 
 
@@ -161,7 +171,8 @@ def test_v04_v05_exclude_h_and_authorize_before_windowing(store):
             decision(tx, i, text)
         choice = choose(tx, m=2)
         assert choice.h == ("T4", "T5", "T6", "T7")
-        assert [(g.key, g.assessment) for g in choice.m] == [(("T1", 0), A)]
+        # T1 and T5 now coalesce into one run reaching H, so M excludes the whole run.
+        assert not choice.m
         choice = choose(tx, authorized={"T1", "T5", "T7"})
         assert [g.occurrences for g in choice.m] == [("T1",)]
         decision(tx, 8, G + A)
@@ -217,19 +228,46 @@ def test_memory_scans_intact_xml_in_original_order(store, text, expected):
         ]
         while records and (records[-1].assessment, records[-1].gap) == (A, G):
             records = records[:-1]
-        assert choice.m == records
-        assert choice.latest == (records[-1] if records else None)
+        merged = []
+        for group in records:
+            if merged and _equivalent(merged[-1], group):
+                merged[-1] = group
+            else:
+                merged.append(group)
+        assert choice.m == tuple(merged)
+        assert choice.latest == (merged[-1] if merged else None)
+
+
+@pytest.mark.parametrize(("previous", "current", "merged"), [
+    (("A1", "G1"), ("A1", "G1"), True),
+    (("A1", "G1"), ("A1\n", "G1"), True),
+    (("A1", None), ("A1", None), True),
+    ((None, "G1"), (None, "G1"), True),
+    (("A1", None), ("A1", "  "), True),
+    (("A1", "G1"), ("A1", None), False),
+    (("A1", "G1"), ("A1", "G2"), False),
+    (("A1", "G1"), ("A2", "G1"), False),
+    (("A1\r\nB", "G1"), ("A1\nB", "G1"), True),
+    ((" A1 ", "G1"), ("A1", "G1"), True),
+    ((None, "G1"), ("A1", "G1"), False),
+    ((None, None), (None, None), False),
+    ((None, None), ("  ", "\n"), False),
+])
+def test_memory_equivalence_normalizes_comparison_fields(previous, current, merged):
+    def group(assessment, gap):
+        return Group(None, assessment, gap, ("T1",), 0)
+    assert _equivalent(group(*previous), group(*current)) is merged
 
 
 def test_default_m_evicts_only_oldest_record_without_renumbering(store):
     with store.transaction() as tx:
         decision(tx, 1, A + B + G)
         for i in range(2, 21):
-            decision(tx, i, G)
+            decision(tx, i, f"<gap>{i}</gap>")
         choice = choose(tx)
         assert choice.h == ("T17", "T18", "T19", "T20")
         assert [(g.key, g.occurrences, g.assessment, g.gap) for g in choice.m] == [
-            *[((f"T{i}", 0), (f"T{i}",), None, G) for i in range(9, 17)],
+            *[((f"T{i}", 0), (f"T{i}",), None, f"<gap>{i}</gap>") for i in range(9, 17)],
         ]
 
 
@@ -337,11 +375,14 @@ def test_v18_formal_first_delivery_only(store):
             proofs.append(decision(tx, i, A, [read()]))
         choice = choose(tx, proofs)
         assert choice.units == 11 and choice.h == ("T8", "T9", "T10", "T11")
-        assert [g.occurrences for g in choice.m] == [(f"T{i}",) for i in range(1, 8)]
-        assert choice.latest == choice.m[-1] and choice.latest.occurrences == ("T7",)
+        # Later identical assessment-only records merge into the H-covered run.
+        assert [g.occurrences for g in choice.m] == [("T1",)]
+        assert choice.latest == choice.m[-1] and choice.latest.occurrences == ("T1",)
         history = reconstruct(tx, CASE, "A1", deliveries=proofs)
         assert [t.turn for t in history.turns if t.boundary] == ["T2"]
-        assert choose(tx, proofs, boundaries={"T5"}) == choice
+        bounded = choose(tx, proofs, boundaries={"T5"})
+        assert bounded.h == choice.h
+        assert [g.occurrences for g in bounded.m] == [("T1",), ("T4",)]
 
 
 def test_v19_out_of_order_then_restart(store):
@@ -462,5 +503,5 @@ def test_no_crossing_a_non_equivalent_or_unknown_read(store):
         assert choose(tx, proofs).h == ("T2", "T3", "T4", "T5")
         assert choose(tx, proofs, revisions={"T5": "v1"}).units == 5
         assert choose(tx, proofs, boundaries={"T5"}).units == 5
-        assert [g.key for g in choose(tx, proofs).m] == [("T1", 0)]
-        assert [g.key for g in choose(tx, proofs, h=1).m] == [(f"T{i}", 0) for i in range(1, 5)]
+        assert not choose(tx, proofs).m
+        assert not choose(tx, proofs, h=1).m

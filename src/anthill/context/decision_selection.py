@@ -105,8 +105,21 @@ class Run:
     covered: bool
 
 
+def _normalize(text: str | None) -> str | None:
+    if text is None:
+        return None
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text.strip() or None
+
+
+def _equivalent(previous: Group, current: Group) -> bool:
+    prev = (_normalize(previous.assessment), _normalize(previous.gap))
+    curr = (_normalize(current.assessment), _normalize(current.gap))
+    return curr != (None, None) and prev == curr
+
+
 def memory_runs(history, authorized, native):
-    """Only intact pairs coalesce. A boundary survives intervening tool-only turns."""
+    """Coalesce equivalent adjacent records; a boundary survives tool-only turns."""
     task = history.current
     run = previous = None
     for turn in history.turns:
@@ -127,8 +140,7 @@ def memory_runs(history, authorized, native):
             continue
         for group in memory_records(turn):
             visible = turn.turn in native
-            if (run and group.assessment and group.gap
-                    and (group.assessment, group.gap) == (run.last.assessment, run.last.gap)):
+            if run and _equivalent(run.last, group):
                 run = Run(run.first, group, run.covered or visible)
             else:
                 if run:

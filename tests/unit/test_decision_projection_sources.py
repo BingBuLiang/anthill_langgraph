@@ -98,6 +98,29 @@ def test_no_call_plan_and_mandatory_save_receipt(store):
             check_pending_saves(fixed, {"T3"}, notices)
 
 
+def test_memory_run_equivalence_normalizes_without_rewriting_source(store):
+    with store.transaction() as tx:
+        texts = [
+            "<gap>G1\r\nX</gap>",
+            "<gap>G1\nX</gap>",
+            "<assessment>Only</assessment>",
+            "<assessment>Only</assessment>",
+            "<assessment>Other</assessment>",
+        ]
+        for i, text in enumerate(texts, 1):
+            decision(tx, i, text)
+        history = reconstruct(tx, CASE, "A1")
+        ids = frozenset(f"T{i}" for i in range(1, 6))
+        choice = select(history, authorized=ids, revisions={}, h=1)
+        fixed = Decisions(history, choice, ids)
+        native = prepare(tx, history.current.scope, fixed, ())
+        fields, _ = investigation(fixed, native)
+        assert fields["investigation_memory"] == [
+            {"first_turn": "T1", "turn": "T2", "gap": "<gap>G1\nX</gap>"},
+            {"first_turn": "T3", "turn": "T4", "assessment": "<assessment>Only</assessment>"},
+        ]
+
+
 def test_unfinished_protection_does_not_authorize_incomplete_messages(store):
     with store.transaction() as tx:
         decision(tx, 1, A, [("wait", {}, None)], finish=False)

@@ -136,7 +136,7 @@ async def test_memory_counts_records_after_exclusions_and_keeps_native_plans(tmp
         choice = rev.decisions.selection
         assert choice.h == tuple(f"turn{i}" for i in range(18, 22))
         assert choice.protected == ("turn14",)
-        repeated = [(f"turn{i}", 0) for i in range(8, 14)]
+        repeated = [("turn13", 0)]
         keys = [*repeated, ("turn15", 1), ("turn16", 0)]
         assert [g.key for g in choice.m] == keys
         assert [g.occurrences for g in choice.m] == [(k,) for k, _ in keys]
@@ -148,10 +148,10 @@ async def test_memory_counts_records_after_exclusions_and_keeps_native_plans(tmp
             forced=("turn16",),
         )
         assert forced.protected == ("turn14", "turn16") and forced.h == choice.h
-        assert [g.key for g in forced.m] == [("turn7", 0), *keys[:-1]]
+        assert [g.key for g in forced.m] == keys[:-1]
         host.validate(tx, context)
     body = await wire(monkeypatch, model_input(context))
-    records = [{"turn": f"T{i + 1}", "gap": gap} for i in range(8, 14)]
+    records = [{"first_turn": "T1", "turn": "T14", "gap": gap}]
     records.append({"first_turn": "T16", "turn": "T16", "assessment": assessment, "gap": gap})
     records.append({"turn": "T17", "gap": texts[16]})
     check_memory(context["projection"], body["messages"], records)
