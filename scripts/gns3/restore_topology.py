@@ -9,16 +9,23 @@ JSON 结构来源: gns3_tools.generate_topo_data() 导出的
 流程:
     1. 读取并校验 JSON（节点/链路引用关系、端口字段）
     2. 重新分配 uuid（node_id / link_id），保证在新项目里全局唯一
-    3. 在 GNS3 创建项目（POST /emulation/projects）
-    4. 部署拓扑（POST /application/projects/{project_id}/topo）
+    3. 在 GNS3 创建项目（默认 POST /emulation/projects；无该后端时自动改用标准 v3 API POST /v3/projects）
+    4. 部署拓扑（默认 POST /application/projects/{project_id}/topo；
+       自动回退时走标准 v3 API：逐个 POST /v3/projects/{id}/nodes、POST /v3/projects/{id}/links）
     5. 通过 v3 API 校验节点数、链路数、名称与端口对应关系
     6. 可选: 启动全部节点（--start），并等待全部进入 started 状态
+
+两种部署后端:
+    * emulation: 平台自定义后端（/emulation/*、/application/*），原服务器 3080+8000 使用
+    * v3: 标准 GNS3 REST API（/v3/projects、/nodes、/links），适用于只有 3080 的纯 v3 服务器
+    --api-mode auto（默认）会先用只读请求探测，再自动选择；--probe 可单独诊断服务器。
 
 零第三方依赖，直接使用标准库 urllib（不读取系统代理，访问内网 GNS3）。
 
 用法:
     python restore_topology.py topo_data_replaced1.json
     python restore_topology.py topo_data_replaced1.json --project-name my_restore --start
+    python restore_topology.py topo_data_replaced1.json --host 10.139.194.174 --probe
     python restore_topology.py topo_data_replaced1.json --dry-run
 """
 
@@ -26,6 +33,7 @@ import argparse
 import base64
 import json
 import os
+import socket
 import sys
 import time
 import uuid
@@ -33,7 +41,7 @@ import urllib.error
 import urllib.request
 from collections import Counter
 
-DEFAULT_HOST = "10.139.194.175"
+DEFAULT_HOST = os.environ.get("GNS3_HOST", "10.139.194.175")
 DEFAULT_API_PORT = 3080
 DEFAULT_APP_PORT = 8000
 DEFAULT_USERNAME = os.environ.get("GNS3_USERNAME", "admin")
@@ -46,6 +54,10 @@ class RestoreError(RuntimeError):
 
 class TransportError(RestoreError):
     """网络层错误（连接失败、超时等）。"""
+
+
+class BackendUnavailableError(RestoreError):
+    """自定义后端（/emulation/*、/application/*）不可用：端口不可达、路由不存在或认证被拒。"""
 
 
 class Resp:
@@ -88,6 +100,20 @@ def warn(msg):
 
 def err(msg):
     print(f"[错误] {msg}", file=sys.stderr)
+
+
+def _transport_reason(exc) -> str:
+    """从 TransportError('POST http://... 请求失败: <原因>') 里提取真正的原因。"""
+    text = str(exc)
+    marker = "请求失败: "
+    if marker in text:
+        text = text.split(marker, 1)[1]
+    return f"连接失败（{text}）"
+
+
+def _is_refused(exc) -> bool:
+    text = str(exc).lower()
+    return "10061" in text or "connection refused" in text or "积极拒绝" in text
 
 
 # ---------------------------------------------------------------------------
@@ -349,11 +375,15 @@ def expected_link_signatures(payload: dict) -> Counter:
 # ---------------------------------------------------------------------------
 
 class GNS3Client:
-    def __init__(self, host: str, api_port: int, app_port: int, username: str, password: str):
+    def __init__(self, host: str, api_port: int, app_port: int, username: str, password: str,
+                 api_mode: str = "auto"):
         self.api_base = f"http://{host}:{api_port}"
         self.app_base = f"http://{host}:{app_port}" if app_port and app_port != api_port else self.api_base
         self.username = username
         self.password = password
+        self.api_mode = api_mode          # auto / emulation / v3
+        self.backend = "emulation"        # 当前实际使用的部署后端：emulation 或 v3
+        self.probe_report = None
         self.token = None
         self.login_error = ""
         self.login_rejected = False
@@ -462,39 +492,158 @@ class GNS3Client:
 
     # -- /emulation、/application 接口（兼容 3080/8000 两种部署） -----------
     def request_auto(self, method: str, path: str, body=None, timeout=60) -> Resp:
-        """按 3080→8000 端口、Bearer→Basic→匿名 依次尝试。"""
+        """按 3080→8000 端口、Bearer→Basic→匿名 依次尝试。
+
+        全部失败时抛出 BackendUnavailableError，并在消息里列出每一次尝试的结果。
+        （旧版只保留最后一次失败：3080 的真实原因会被 8000 的“连接被拒绝”覆盖，
+        导致无法判断到底是接口不存在还是认证被拒。）
+        """
         bases = [self.api_base]
         if self.app_base not in bases:
             bases.append(self.app_base)
 
-        last_error = ""
+        attempts = []
         last_resp = None
+        last_exc_text = ""
         for base_index, base in enumerate(bases):
             url = f"{base}{path}"
+            is_last_base = base_index == len(bases) - 1
             for auth_label, authorization in self._auth_variants():
                 try:
                     resp = self._send(method, url, body=body, authorization=authorization,
                                       timeout=timeout)
                 except TransportError as exc:
-                    last_error = str(exc)
+                    last_exc_text = str(exc)
+                    attempts.append(f"{url} -> {_transport_reason(exc)}")
                     break  # 网络不通，换下一个 base
                 last_resp = resp
                 if resp.status in (401, 403):
-                    last_error = f"{method} {url} 认证失败 HTTP {resp.status}（已尝试 {auth_label}）"
+                    attempts.append(f"{url} [{auth_label}] -> HTTP {resp.status}")
+                    if not is_last_base:
+                        break  # 当前端口有该路由但认证被拒，换下一个 base
                     continue  # 换下一种认证方式
-                if resp.status in (404, 405) and base_index < len(bases) - 1:
-                    last_error = f"{method} {url} 返回 HTTP {resp.status}"
+                if resp.status in (404, 405) and not is_last_base:
+                    attempts.append(f"{url} [{auth_label}] -> HTTP {resp.status}")
                     break  # 当前端口无此接口，换下一个 base
                 return resp
 
         detail = last_resp.text[:300] if last_resp is not None else ""
+        joined = "；".join(attempts) if attempts else "未知错误"
         hint = ""
         if self.login_rejected:
             hint = ("；登录用户名或密码被拒绝，请检查 --username/--password"
                     "（或环境变量 GNS3_USERNAME/GNS3_PASSWORD）")
-        raise RestoreError(
-            f"无法访问接口 {method} {path}: {last_error or '未知错误'} {detail}{hint}".strip()
+        raise BackendUnavailableError(
+            f"无法访问接口 {method} {path}: {joined} {detail}{hint}".strip()
         )
+
+    # -- 后端探测与选择 ------------------------------------------------------
+    def probe(self) -> dict:
+        """只读探测服务器：端口连通性、v3 API、自定义 /emulation 后端（不创建任何资源）。"""
+        bases = [self.api_base]
+        if self.app_base not in bases:
+            bases.append(self.app_base)
+
+        ports = {}
+        for base in bases:
+            host_port = base.split("://", 1)[-1]
+            hostname, _, port_text = host_port.rpartition(":")
+            try:
+                port = int(port_text)
+                with socket.create_connection((hostname, port), timeout=3):
+                    ports[base] = "open"
+            except (OSError, ValueError) as exc:
+                state = "closed（连接被拒绝）" if _is_refused(exc) else f"不可达（{exc}）"
+                ports[base] = state
+
+        report = {"api_base": self.api_base, "app_base": self.app_base,
+                  "ports": ports, "v3_ok": False, "v3_info": "", "emulation": {}}
+
+        try:
+            resp = self.request_v3("GET", "/v3/projects", timeout=10)
+            report["v3_ok"] = 200 <= resp.status < 300
+            report["v3_info"] = f"HTTP {resp.status}"
+        except RestoreError as exc:
+            report["v3_info"] = str(exc)
+
+        for base in bases:
+            url = f"{base}/emulation/projects"
+            attempts = []
+            exists = False
+            for auth_label, authorization in self._auth_variants():
+                try:
+                    resp = self._send("GET", url, authorization=authorization, timeout=10)
+                except TransportError as exc:
+                    attempts.append(f"{auth_label}: {_transport_reason(exc)}")
+                    break
+                attempts.append(f"{auth_label}: HTTP {resp.status}")
+                if resp.status in (200, 405):
+                    # 200=支持列表查询；405=路由存在但只允许 POST（FastAPI 典型表现）
+                    exists = True
+                    break
+                if resp.status in (401, 403):
+                    continue
+                break
+            report["emulation"][base] = {"exists": exists, "attempts": attempts}
+        return report
+
+    def select_backend(self, mode: str) -> str:
+        """根据 --api-mode 与只读探测结果确定后端（emulation 或 v3）。"""
+        self.api_mode = mode
+        if mode == "v3":
+            self.backend = "v3"
+            info("部署接口: 标准 GNS3 v3 API（POST /v3/projects、/nodes、/links）")
+            return "v3"
+
+        report = self.probe()
+        self.probe_report = report
+        available = [b for b, item in report["emulation"].items() if item["exists"]]
+        detail = "；".join(f"{b}: {' | '.join(item['attempts'])}"
+                          for b, item in report["emulation"].items())
+        if available:
+            self.backend = "emulation"
+            info(f"部署接口: 平台自定义后端（/emulation、/application）@{', '.join(available)}")
+            return "emulation"
+        if mode == "emulation":
+            raise BackendUnavailableError(
+                "自定义部署后端不可用（/emulation/projects 不存在、端口不可达或认证被拒）: "
+                f"{detail}。可改用 --api-mode v3 走标准 GNS3 REST API 部署。"
+            )
+        self.backend = "v3"
+        warn("未检测到自定义部署后端 /emulation，自动改用标准 GNS3 v3 REST API 部署")
+        info(f"探测详情: {detail}")
+        return "v3"
+
+    def _use_v3_fallback(self, reason: str) -> None:
+        warn(f"{reason}，改用标准 GNS3 v3 REST API 部署")
+        self.backend = "v3"
+        info("部署接口: 标准 GNS3 v3 API（POST /v3/projects、/nodes、/links）")
+
+    def _resolve_compute_id(self) -> str:
+        try:
+            resp = self.request_v3("GET", "/v3/computes", timeout=20)
+            if 200 <= resp.status < 300:
+                data = resp.json()
+                if isinstance(data, list):
+                    ids = [c.get("compute_id") for c in data
+                           if isinstance(c, dict) and isinstance(c.get("compute_id"), str)]
+                    if "local" in ids:
+                        return "local"
+                    if ids:
+                        return ids[0]
+        except RestoreError as exc:
+            warn(f"查询 compute 列表失败，按 local 处理: {exc}")
+        return "local"
+
+    def delete_project(self, project_id: str) -> None:
+        base = f"/v3/projects/{project_id}"
+        try:
+            self.request_v3("POST", f"{base}/close", timeout=20)
+        except RestoreError:
+            pass
+        resp = self.request_v3("DELETE", base, timeout=30)
+        if not (200 <= resp.status < 300):
+            raise RestoreError(f"删除项目失败: HTTP {resp.status} {resp.text[:200]}")
 
     # -- 业务封装 -----------------------------------------------------------
     def list_projects(self):
@@ -511,11 +660,27 @@ class GNS3Client:
         return ""
 
     def create_project(self, name: str) -> str:
+        if self.backend == "v3":
+            return self._create_project_v3(name)
+
         payload_project_id = str(uuid.uuid4())
-        resp = self.request_auto("POST", "/emulation/projects", body={
-            "name": name,
-            "project_id": payload_project_id,
-        }, timeout=30)
+        try:
+            resp = self.request_auto("POST", "/emulation/projects", body={
+                "name": name,
+                "project_id": payload_project_id,
+            }, timeout=30)
+        except BackendUnavailableError as exc:
+            if self.api_mode == "auto":
+                self._use_v3_fallback(f"自定义创建项目接口不可用（{exc}）")
+                return self._create_project_v3(name)
+            raise
+        if resp.status in (404, 405):
+            if self.api_mode == "auto":
+                self._use_v3_fallback(f"自定义创建项目接口不存在（HTTP {resp.status}）")
+                return self._create_project_v3(name)
+            raise BackendUnavailableError(
+                f"自定义创建项目接口不存在: POST /emulation/projects HTTP {resp.status} {resp.text[:200]}"
+            )
         if resp.status == 422:
             raise RestoreError(f"创建项目校验失败(422): {resp.text[:500]}")
         if not (200 <= resp.status < 300):
@@ -527,7 +692,29 @@ class GNS3Client:
             warn("创建项目接口未返回 project_id，使用本次提交的 project_id")
         return project_id
 
+    def _create_project_v3(self, name: str) -> str:
+        """标准 GNS3 REST API：POST /v3/projects {"name": ...}。"""
+        resp = self.request_v3("POST", "/v3/projects", body={"name": name}, timeout=30)
+        if resp.status == 409:
+            existing = self.find_project_by_name(name)
+            if existing:
+                return existing
+        if resp.status == 422:
+            raise RestoreError(f"创建项目校验失败(422): {resp.text[:500]}")
+        if not (200 <= resp.status < 300):
+            raise RestoreError(f"创建项目失败(v3): HTTP {resp.status} {resp.text[:500]}")
+        data = resp.json_or_empty()
+        project_id = ""
+        if isinstance(data, dict):
+            project_id = data.get("project_id") or data.get("id") or ""
+        if not isinstance(project_id, str) or not project_id:
+            raise RestoreError(f"v3 创建项目成功但响应里没有 project_id: {resp.text[:300]}")
+        return project_id
+
     def check_images(self, project_id: str, required_images):
+        if self.backend == "v3":
+            info("v3 部署模式跳过镜像预检查（节点创建时由服务器直接校验镜像是否存在）")
+            return None
         path = f"/emulation/projects/{project_id}/images"
         try:
             resp = self.request_auto("GET", path, timeout=20)
@@ -549,8 +736,23 @@ class GNS3Client:
         return missing
 
     def deploy_topo(self, project_id: str, payload: dict) -> None:
+        if self.backend == "v3":
+            self._deploy_topo_v3(project_id, payload)
+            return
+
         path = f"/application/projects/{project_id}/topo"
-        resp = self.request_auto("POST", path, body=payload, timeout=180)
+        try:
+            resp = self.request_auto("POST", path, body=payload, timeout=180)
+        except BackendUnavailableError as exc:
+            if self.api_mode == "auto":
+                self._use_v3_fallback(f"自定义拓扑部署接口不可用（{exc}）")
+                self._deploy_topo_v3(project_id, payload)
+                return
+            raise
+        if resp.status in (404, 405) and self.api_mode == "auto":
+            self._use_v3_fallback(f"自定义拓扑部署接口不存在（HTTP {resp.status}）")
+            self._deploy_topo_v3(project_id, payload)
+            return
         if resp.status == 422:
             raise RestoreError(f"拓扑部署参数校验失败(422): {resp.text[:1000]}")
         if resp.status == 204:
@@ -560,6 +762,89 @@ class GNS3Client:
             ok(f"拓扑部署成功（HTTP {resp.status}）: {resp.text[:300] or '<empty>'}")
             return
         raise RestoreError(f"拓扑部署失败: HTTP {resp.status} {resp.text[:1000]}")
+
+    @staticmethod
+    def _v3_node_body(node: dict, compute_id: str) -> dict:
+        """把导出的节点描述转成标准 GNS3 POST /v3/projects/{id}/nodes 请求体。"""
+        node_type = node.get("node_type") or ""
+        image = node.get("image") or ""
+        body = {
+            "name": node["name"],
+            "node_type": node_type,
+            "compute_id": compute_id,
+            "x": node["x"],
+            "y": node["y"],
+        }
+        adapters = node.get("adapter_numbers")
+        if isinstance(adapters, int) and adapters > 0:
+            body["adapters"] = adapters
+        if node_type == "docker":
+            body["image"] = image
+        elif node_type == "qemu":
+            body["hda_disk_image"] = image
+        else:
+            body["image"] = image
+        return body
+
+    def _deploy_topo_v3(self, project_id: str, payload: dict) -> None:
+        """标准 GNS3 REST API 部署：逐个创建节点（得到服务器分配的 node_id），再逐条创建链路。"""
+        base = f"/v3/projects/{project_id}"
+        try:
+            resp = self.request_v3("POST", f"{base}/open", timeout=60)
+            if not (200 <= resp.status < 300) and resp.status not in (400, 404, 409):
+                warn(f"打开项目返回 HTTP {resp.status}: {resp.text[:200]}（继续尝试创建节点）")
+        except RestoreError as exc:
+            warn(f"打开项目失败，继续尝试创建节点: {exc}")
+
+        compute_id = self._resolve_compute_id()
+        info(f"v3 部署：compute_id={compute_id}")
+
+        node_map = {}
+        total_nodes = len(payload["nodes"])
+        for idx, node in enumerate(payload["nodes"], 1):
+            body = self._v3_node_body(node, compute_id)
+            resp = self.request_v3("POST", f"{base}/nodes", body=body, timeout=120)
+            if not (200 <= resp.status < 300):
+                raise RestoreError(
+                    f"v3 创建节点失败（{idx}/{total_nodes} {node['name']}）: "
+                    f"HTTP {resp.status} {resp.text[:500]}；请求体: "
+                    f"{json.dumps(body, ensure_ascii=False)}"
+                )
+            data = resp.json_or_empty()
+            new_id = data.get("node_id") if isinstance(data, dict) else None
+            if not isinstance(new_id, str) or not new_id:
+                raise RestoreError(
+                    f"v3 创建节点 {node['name']} 成功但响应缺少 node_id: {resp.text[:300]}"
+                )
+            node_map[node["node_id"]] = new_id
+            if idx == 1 or idx % 10 == 0 or idx == total_nodes:
+                info(f"  已创建节点 {idx}/{total_nodes}: {node['name']}")
+
+        total_links = len(payload["links"])
+        for idx, link in enumerate(payload["links"], 1):
+            endpoints = []
+            for ep in link["nodes"]:
+                mapped = node_map.get(ep["node_id"])
+                if not mapped:
+                    raise RestoreError(f"链路端点引用了未创建的节点: {ep.get('name')}")
+                endpoints.append({
+                    "node_id": mapped,
+                    "adapter_number": ep["adapter_number"],
+                    "port_number": ep["port_number"],
+                })
+            resp = self.request_v3(
+                "POST", f"{base}/links",
+                body={"nodes": endpoints, "filters": {}}, timeout=60,
+            )
+            if not (200 <= resp.status < 300):
+                names = " <-> ".join(str(ep.get("name")) for ep in link["nodes"])
+                raise RestoreError(
+                    f"v3 创建链路失败（{idx}/{total_links} {names}）: "
+                    f"HTTP {resp.status} {resp.text[:500]}"
+                )
+            if idx == 1 or idx % 20 == 0 or idx == total_links:
+                info(f"  已创建链路 {idx}/{total_links}")
+        ok(f"拓扑部署成功（v3 API），共 {total_nodes} 节点 / {total_links} 链路")
 
     def get_nodes(self, project_id: str):
         resp = self.request_v3("GET", f"/v3/projects/{project_id}/nodes", timeout=30)
@@ -707,6 +992,46 @@ def start_all_nodes(client: GNS3Client, project_id: str, timeout: int, poll_inte
 # 主流程
 # ---------------------------------------------------------------------------
 
+def run_probe(args) -> int:
+    """只读诊断：不创建项目、不改动服务器，打印各端口与接口的可用性。"""
+    client = GNS3Client(args.host, args.api_port, args.app_port, args.username, args.password)
+    info(f"目标服务器: {client.api_base}（备用 {client.app_base}），用户: {client.username}")
+    login_ok = client.login()
+    if not login_ok:
+        if client.login_error.startswith("登录请求失败"):
+            err(f"无法连接 GNS3 v3 API: {client.login_error}")
+            err("请检查 --host / --api-port 以及本机到服务器的网络/防火墙。")
+            return 1
+        warn(f"v3 登录未成功（{client.login_error}），仍继续只读探测")
+
+    report = client.probe()
+    print()
+    info("端口连通性:")
+    for base, state in report["ports"].items():
+        info(f"  {base}: {state}")
+    info(f"v3 API（GET /v3/projects）: {report['v3_info']}")
+    info("自定义部署后端（GET /emulation/projects）:")
+    for base, item in report["emulation"].items():
+        state = "存在" if item["exists"] else "不存在/不可用"
+        info(f"  {base}: {state}  [{' | '.join(item['attempts'])}]")
+    print()
+
+    available = [b for b, item in report["emulation"].items() if item["exists"]]
+    if available:
+        ok("结论: 服务器提供自定义 /emulation 后端，restore_topology.py 默认（auto）会直接使用它。")
+        info(f"  可用端口: {', '.join(available)}")
+        return 0
+    if report["v3_ok"]:
+        warn("结论: 服务器只有标准 v3 API，没有 /emulation 后端（8000 等应用端口未监听或路由不存在）。")
+        info("  restore_topology.py 在默认 --api-mode auto 下会自动回退为 v3 方式创建项目/节点/链路，")
+        info("  也可以显式加 --api-mode v3；不再依赖 8000 端口。")
+        info("  注意: restore_configs.py 的 /application/.../config/import 也依赖该自定义后端，")
+        info("        若 3080/8000 上都不存在该接口，配置导入需要另找该服务器支持的导入方式。")
+        return 0
+    err("结论: v3 API 也不可用，请检查 --host / --api-port / 账号密码。")
+    return 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="从导出的拓扑 JSON 还原 topology 到 GNS3",
@@ -718,11 +1043,16 @@ def main() -> int:
     parser.add_argument("--api-port", type=int, default=DEFAULT_API_PORT,
                         help="v3 API 端口（/v3/*）")
     parser.add_argument("--app-port", type=int, default=DEFAULT_APP_PORT,
-                        help="备用应用端口（/application/*、/emulation/* 在 api-port 返回 404 时尝试）")
+                        help="备用应用端口（/emulation/*、/application/* 在 api-port 返回 404 时尝试）")
     parser.add_argument("--username", default=DEFAULT_USERNAME,
                         help="GNS3 登录用户名（默认取环境变量 GNS3_USERNAME，未设置时为 admin）")
     parser.add_argument("--password", default=DEFAULT_PASSWORD,
                         help="GNS3 登录密码（默认取环境变量 GNS3_PASSWORD，未设置时为 admin）")
+    parser.add_argument("--api-mode", choices=("auto", "emulation", "v3"), default="auto",
+                        help="部署后端: auto=先探测自定义 /emulation 后端、不可用则回退标准 v3 REST API；"
+                             "emulation=只用自定义后端；v3=只用标准 GNS3 REST API")
+    parser.add_argument("--probe", action="store_true",
+                        help="只读诊断服务器：探测端口、v3 API、/emulation 后端是否可用，然后退出（不创建任何资源）")
     parser.add_argument("--project-name", default=None,
                         help="新项目名称，默认 restored_<JSON文件名>")
     parser.add_argument("--reuse-existing", action="store_true",
@@ -735,6 +1065,9 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true",
                         help="只校验 JSON 并展示将要提交的内容，不访问 GNS3")
     args = parser.parse_args()
+
+    if args.probe:
+        return run_probe(args)
 
     try:
         topo = load_and_validate(args.topo_json)
@@ -778,7 +1111,8 @@ def main() -> int:
         info("所有 node_id / link_id 将在正式运行时重新生成")
         return 0
 
-    client = GNS3Client(args.host, args.api_port, args.app_port, args.username, args.password)
+    client = GNS3Client(args.host, args.api_port, args.app_port, args.username, args.password,
+                        api_mode=args.api_mode)
     info(f"目标服务器: {client.api_base}（备用 {client.app_base}），用户: {client.username}")
 
     if not client.login():
@@ -792,6 +1126,14 @@ def main() -> int:
             return 1
         warn(f"GNS3 登录未成功（{client.login_error}），将使用 Basic 认证或匿名方式继续尝试")
 
+    # 0) 选择部署后端：平台自定义 /emulation 后端 或 标准 v3 REST API
+    try:
+        client.select_backend(args.api_mode)
+    except BackendUnavailableError as exc:
+        err(str(exc))
+        err("可先运行 --probe 查看服务器实际开放的端口与接口。")
+        return 1
+
     # 1) 项目检查 / 创建
     existing_id = ""
     try:
@@ -804,6 +1146,7 @@ def main() -> int:
         err("请更换 --project-name，或加 --reuse-existing 复用该项目。")
         return 1
 
+    created_now = False
     if existing_id:
         if not args.allow_nonempty:
             try:
@@ -818,10 +1161,15 @@ def main() -> int:
         project_id = existing_id
         ok(f"复用已有项目: {project_name} (project_id={project_id})")
     else:
-        project_id = client.create_project(project_name)
+        try:
+            project_id = client.create_project(project_name)
+        except RestoreError as exc:
+            err(str(exc))
+            return 1
+        created_now = True
         ok(f"创建项目成功: {project_name} (project_id={project_id})")
 
-    # 2) 镜像检查（非阻塞）
+    # 2) 镜像检查（非阻塞；v3 模式自动跳过）
     client.check_images(project_id, {n["image"] for n in topo["nodes"]})
 
     # 3) 构造 payload 并部署
@@ -830,6 +1178,13 @@ def main() -> int:
         client.deploy_topo(project_id, payload)
     except RestoreError as exc:
         err(str(exc))
+        if created_now and args.api_mode == "auto":
+            # 本次新建的项目部署失败（如服务器不支持某种节点类型）：清理掉，避免留下半成品
+            try:
+                client.delete_project(project_id)
+                info(f"已清理本次创建但部署失败的项目: {project_name} (project_id={project_id})")
+            except RestoreError as cleanup_exc:
+                warn(f"清理项目失败（请到 GNS3 界面手动删除 '{project_name}'）: {cleanup_exc}")
         return 1
 
     # 4) 校验

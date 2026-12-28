@@ -51,7 +51,7 @@
 | Python | 3.8 及以上（Windows / Linux / macOS 均可） |
 | 第三方依赖 | 无 |
 | 工作目录 | `restore_topology.py` 和 `restore_configs.py` 所在目录 |
-| 网络 | 本机能访问 GNS3 服务器的 `3080` 和 `8000` 端口 |
+| 网络 | 本机能访问 GNS3 服务器的 `3080` 端口；服务器若是纯 v3 版本（无自定义 `/emulation` 后端），只开 `3080` 即可，不再要求 `8000` |
 
 ### 2.2 GNS3 服务器默认连接参数
 
@@ -59,7 +59,7 @@
 |---|---|---|
 | `--host` | `10.139.194.175` | GNS3 服务器地址或域名 |
 | `--api-port` | `3080` | v3 API 端口（`/v3/*`） |
-| `--app-port` | `8000` | 配置/项目应用端口（`/application/*`、`/emulation/*`） |
+| `--app-port` | `8000` | 配置/项目应用端口（`/application/*`、`/emulation/*`）；仅在使用平台自定义后端时需要 |
 | `--username` | `admin`（或环境变量 `GNS3_USERNAME`） | 登录用户名 |
 | `--password` | `admin`（或环境变量 `GNS3_PASSWORD`） | 登录密码 |
 
@@ -69,6 +69,7 @@
 
 - **登录**：先调用 `POST /v3/access/users/authenticate` 用用户名/密码换取 Bearer token；如果服务器没有该登录接口或 token 失效，会自动回退使用 `Basic` 认证（用户名:密码）。
 - **拓扑接口**（`/emulation/*` 创建项目、`/application/*` 部署拓扑）：按 `Bearer → Basic → 匿名` 顺序自动尝试；GNS3 服务器开启认证时，只要账号密码正确即可还原拓扑。
+- **纯 v3 服务器自动回退**：如果服务器只提供标准 `/v3/*`（`/emulation/projects` 返回 404，或 `8000` 未监听），`restore_topology.py` 默认（`--api-mode auto`）会自动改用标准 GNS3 REST API：`POST /v3/projects` → `POST /v3/projects/{id}/nodes` → `POST /v3/projects/{id}/links`。可用 `--probe` 只读诊断服务器，或用 `--api-mode v3|emulation` 强制指定。
 - **配置接口**（`/application/*/config/import` 上传与进度查询）：按 `Basic → Bearer → 匿名` 顺序自动尝试。
 - **登录失败处理**：用户名或密码被服务器拒绝（HTTP 401/403）时脚本会立即停止并给出明确提示，不会继续执行无意义的部署。
 - **密码提供方式**（任选其一）：
@@ -159,12 +160,16 @@ python restore_configs.py --configs net_22nodes/config_files \
 ### 4.1 它做了什么
 
 1. 读取并校验 JSON：节点/链路字段是否齐全、`node_id` 是否唯一、节点名是否重名、链路是否引用了不存在的节点、端点是否缺 `adapter_number/port_number`。
-2. 为所有节点重新生成 `node_id`，为链路生成 `link_id`，并同步改写链路中的节点引用。
-3. 查找/创建项目：调用 `POST /emulation/projects`。
-4. 检查镜像：确认项目环境里是否有 JSON 中用到的镜像。缺失只告警，不阻止部署。
-5. 部署拓扑：调用 `POST /application/projects/{project_id}/topo`，提交节点和链路（节点的 `project_id` 自动改成新项目 ID）。
-6. 校验部署结果：通过 v3 API 核对节点名称集合、节点数、链路数，以及每条链路的 `(节点名, adapter_number, port_number)` 是否与 JSON 一致。
-7. 可选启动：加 `--start` 后逐个调用启动接口，并轮询到全部节点 `status == started`。
+2. 登录并选择部署后端（`--api-mode auto` 默认）：先用只读请求探测 `/emulation/projects`，存在则走**平台自定义后端**；不存在（404/405，或端口不可达）则自动改为**标准 GNS3 v3 REST API**。
+3. 为所有节点重新生成 `node_id`，为链路生成 `link_id`，并同步改写链路中的节点引用。
+4. 查找/创建项目：自定义后端调用 `POST /emulation/projects`；v3 模式调用 `POST /v3/projects`。
+5. 检查镜像（仅自定义后端）：确认项目环境里是否有 JSON 中用到的镜像，缺失只告警、不阻止部署；v3 模式跳过此步。
+6. 部署拓扑：
+   - 自定义后端：`POST /application/projects/{project_id}/topo`，一次性提交全部节点和链路；
+   - v3 模式：先 `POST /v3/projects/{id}/open`，再逐个 `POST /v3/projects/{id}/nodes`（docker 传 `image`、qemu 传 `hda_disk_image`，并带 `compute_id`、`adapters`、`x/y`），最后逐条 `POST /v3/projects/{id}/links`（端点只带 `node_id`、`adapter_number`、`port_number`，`node_id` 用服务器新分配的 ID）。
+7. 校验部署结果：通过 v3 API 核对节点名称集合、节点数、链路数，以及每条链路的 `(节点名, adapter_number, port_number)` 是否与 JSON 一致。
+8. 可选启动：加 `--start` 后逐个调用启动接口，并轮询到全部节点 `status == started`。
+9. v3 模式下若本次新建项目部署失败（如服务器不支持某个节点类型），脚本会自动 `DELETE /v3/projects/{id}` 清理半成品项目（不影响 `--reuse-existing` 的既有项目）。
 
 ### 4.2 默认项目名规则
 
@@ -193,6 +198,15 @@ python restore_topology.py topo_data_replaced1.json \
     --host 192.168.1.50 --api-port 3080 --app-port 8000 \
     --username admin --password admin --project-name my_bank22
 
+# 先只读诊断服务器：看 3080/8000 端口、v3 API、/emulation 后端哪些可用（不创建任何资源）
+python restore_topology.py --host 10.139.194.174 --probe
+
+# 服务器只有标准 v3 API（没有 /emulation、8000 未监听）时：默认 auto 会自动回退，也可强制 v3
+python restore_topology.py topo_data_64.json --host 10.139.194.174 --project-name test-hu-1 --api-mode v3
+
+# 强制只用平台自定义后端（服务器必须提供 /emulation/projects）
+python restore_topology.py topo_data_replaced1.json --api-mode emulation
+
 # 遇到同名项目时复用（项目里已有节点时还要加 --allow-nonempty）
 python restore_topology.py topo_data_replaced1.json \
     --project-name my_bank22 --reuse-existing
@@ -208,10 +222,12 @@ python restore_topology.py "CampusNetwork(Hub-spoke)-for-GSMA_topology.json" --s
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `topo_json` | `topo_data_replaced1.json` | 拓扑 JSON 路径（位置参数，可省略） |
-| `--host` | `10.139.194.175` | GNS3 服务器地址 |
+| `--host` | `10.139.194.175`（或环境变量 `GNS3_HOST`） | GNS3 服务器地址 |
 | `--api-port` | `3080` | v3 API 端口 |
 | `--app-port` | `8000` | `/application/*`、`/emulation/*` 在 `--api-port` 返回 404 时尝试的备用端口 |
 | `--username` / `--password` | `admin` / `admin`（可取自环境变量 `GNS3_USERNAME` / `GNS3_PASSWORD`） | GNS3 登录凭证，拓扑还原与建项目都会携带 |
+| `--api-mode` | `auto` | 部署后端：`auto`=先探测 `/emulation` 后端，不可用则自动回退标准 v3 REST API；`emulation`=只用平台自定义后端；`v3`=只用标准 GNS3 REST API |
+| `--probe` | 关 | 只读诊断：探测端口连通性、`/v3/projects`、`/emulation/projects` 是否可用后退出，不创建任何资源 |
 | `--project-name` | 见 4.2 | 指定新项目名 |
 | `--reuse-existing` | 关 | 项目已存在时复用；默认报错退出 |
 | `--allow-nonempty` | 关 | 配合 `--reuse-existing`，允许项目已有节点时继续叠加部署（慎用，可能造成重复节点） |
@@ -224,7 +240,21 @@ python restore_topology.py "CampusNetwork(Hub-spoke)-for-GSMA_topology.json" --s
 - `镜像缺失`：说明该项目的 GNS3 环境里没有对应镜像/模板。需要先在 GNS3 中导入镜像，再删除并重新还原项目。
 - `拓扑校验未通过或未执行`（退出码 2）：通常是部署后接口读不到节点（登录失败或权限问题），请登录 GNS3 界面人工核对。
 - `部分节点未成功启动`（退出码 3）：节点镜像/资源不足或启动慢，可在 GNS3 界面查看节点日志。
-- 脚本创建项目后会输出 `project_id`，配置还原时可以拿它配合 `--project-id` 使用。
+- `脚本创建项目后会输出 project_id`，配置还原时可以拿它配合 `--project-id` 使用。
+- `未检测到自定义部署后端 /emulation，自动改用标准 GNS3 v3 REST API 部署`：服务器只提供标准 v3 API，脚本已自动回退，无需处理。
+- `v3 部署模式跳过镜像预检查`：v3 方式没有 `/emulation/.../images` 列表接口，镜像是否存在改为在创建节点时由服务器直接报错。
+
+### 4.6 部署后端：`emulation` 与 `v3`
+
+| 后端 | 用到的接口 | 适用服务器 |
+|---|---|---|
+| `emulation`（平台自定义后端） | `POST /emulation/projects`、`GET /emulation/projects/{id}/images`、`POST /application/projects/{id}/topo` | 原实验平台服务器：`3080` 提供 v3 + emulation，`8000` 提供 application |
+| `v3`（标准 GNS3 REST API） | `POST /v3/projects`、`POST /v3/projects/{id}/open`、`GET /v3/computes`、`POST /v3/projects/{id}/nodes`、`POST /v3/projects/{id}/links` | 只开 `3080`、没有 `/emulation`/`/application` 自定义接口的 GNS3 服务器 |
+
+- 默认 `--api-mode auto`：登录成功后先用只读 `GET /emulation/projects` 探测各端口（`200`/`405` 视为存在，`404` 视为不存在，连接被拒视为不可达），有则走 `emulation`，没有则走 `v3`；即使在创建项目/部署阶段才发现接口不存在，也会就地切到 `v3`。
+- 典型场景：`10.139.194.174` 这类只有 `3080` 的服务器，`8000` 连接被拒（`WinError 10061`），`auto` 会自动改用 `v3`，不再需要 `8000`。
+- v3 节点映射：`docker` → `image`；`qemu` → `hda_disk_image`；`adapters` 取 JSON 的 `adapter_numbers`；`compute_id` 自动从 `GET /v3/computes` 选（优先 `local`）。v3 创建链路时端点只提交 `node_id / adapter_number / port_number`，节点 ID 用服务器新建后返回的 ID，JSON 里的 `port_name` 不参与 v3 创建。
+- v3 模式若节点类型不受服务器支持（例如 `dynamips`），会打印失败的节点名、HTTP 状态、响应体与请求体，并自动删除本次新建的半成品项目。
 
 ---
 
@@ -293,7 +323,7 @@ python restore_configs.py --configs net_22nodes/replay \
 | `--configs` | 必填 | 配置来源：目录（递归找 `.cfg`，没有 `.cfg` 时按回显解析）/ ZIP（`.cfg`）/ 单个 `.cfg` 或回显文件 |
 | `--project-name` | — | 目标项目名称（与 `--project-id` 二选一，必填其一） |
 | `--project-id` | — | 目标项目 UUID |
-| `--host` | `10.139.194.175` | GNS3 服务器地址 |
+| `--host` | `10.139.194.175`（或环境变量 `GNS3_HOST`） | GNS3 服务器地址 |
 | `--api-port` | `3080` | v3 API 端口 |
 | `--app-port` | `8000` | 配置导入接口优先使用该端口 |
 | `--username` / `--password` | `admin` / `admin`（可取自环境变量 `GNS3_USERNAME` / `GNS3_PASSWORD`） | v3 登录与配置接口认证凭证，上传配置与查询进度都会携带 |
@@ -526,7 +556,11 @@ python D:\program\program\restore_configs.py --configs D:\program\program\Campus
 | `请求失败: <urlopen error ...>` / 连接超时 | 地址不对、端口不通、服务器未启动 | 确认 `--host`/`--api-port`/`--app-port`；先用浏览器或 `curl` 测 `http://host:3080/v3/status` |
 | `GNS3 登录失败: 用户名或密码错误 (HTTP 401/403)` | 服务器开启了认证，但用户名/密码不对 | 用 `--username/--password` 传入正确账号，或设置环境变量 `GNS3_USERNAME` / `GNS3_PASSWORD`；脚本会立即退出（退出码 1） |
 | `v3 接口认证失败(401)` / `v3 接口无权限(403)` | 凭证无权限或被拒绝 | 确认账号可访问 GNS3 API；`403` 说明认证已通过但账号权限不足 |
-| `无法访问接口 ... 认证失败 HTTP 401（已尝试 ...）` | `/emulation` 或 `/application` 接口不接受当前认证方式或密码错误 | 确认 `--username/--password` 正确；脚本已自动尝试 Bearer、Basic、匿名三种方式 |
+| `无法访问接口 POST /emulation/projects: ... 8000 ... WinError 10061 由于目标计算机积极拒绝` | 服务器只有标准 `3080` v3 API，`8000` 上的自定义 `/emulation` 后端没有运行；旧版脚本只会走 `/emulation/projects`，所以失败 | 升级到当前脚本：默认 `--api-mode auto` 会自动回退到标准 v3 API（`/v3/projects` + `/nodes` + `/links`），不再依赖 `8000`；先用 `--probe` 确认服务器实际开放的接口，也可显式加 `--api-mode v3` |
+| 想看服务器到底有没有 `/emulation` 后端 | 无法从连接报错判断 | 运行 `python restore_topology.py --host <地址> --probe`：会打印 `3080`/`8000` 是否监听、`/v3/projects` 状态、每个端口上 `/emulation/projects` 的 HTTP 状态与结论 |
+| `v3 创建节点失败（i/N 节点名）: HTTP 4xx ... 请求体: {...}` | v3 服务器不认该节点类型/镜像/字段（如 qemu 需要的镜像或字段更多、镜像未导入） | 看报错里的请求体与响应体；先在 GNS3 界面确认镜像已导入，必要时按服务器实际要求调整 `--api-mode v3` 的节点字段（见 4.6）；失败时脚本已自动清理本次新建项目 |
+| `自定义部署后端不可用 ... 可改用 --api-mode v3` | 用了 `--api-mode emulation`，但服务器没有 `/emulation/projects` | 去掉 `--api-mode emulation` 改用默认 `auto` 或显式 `--api-mode v3`；必要时先 `--probe` 确认 |
+| `无法访问接口 ... 认证失败 HTTP 401（已尝试 ...）` | `/emulation` 或 `/application` 接口不接受当前认证方式或密码错误 | 确认 `--username/--password` 正确；脚本已自动尝试 Bearer、Basic、匿名三种方式；错误信息现在会列出每个端口/认证方式的尝试结果 |
 | `无法连接 GNS3 服务器: 登录请求失败` | 服务器地址/端口不可达或未启动 | 检查 `--host`、`--api-port` 与网络连通性 |
 | `已存在同名项目 'xxx'` | 之前还原过同名项目 | 换 `--project-name`，或加 `--reuse-existing`（项目中已有节点时再加 `--allow-nonempty`） |
 | 部署提示 `镜像缺失` | GNS3 环境没有该镜像/模板 | 先在 GNS3 导入镜像，再删除项目重新还原 |
@@ -539,7 +573,7 @@ python D:\program\program\restore_configs.py --configs D:\program\program\Campus
 | 配置导入失败 `progress=-1` | 设备尚未就绪、配置内容报错、节点状态异常 | 脚本会自动重试；看打印的失败设备 `error_msg`，适当增大 `--pre-import-wait`，或在界面确认设备是否已启动 |
 | `以下节点尚未启动`（退出码 3） | 配置还原时节点还是 stopped | 加 `--start` 让脚本自动启动并等待 |
 | ZIP 上传后设备名匹配不上 | 原 ZIP 带了 `config_files/` 子目录前缀 | 直接用本脚本，它会自动摊平；如需手动包 ZIP，确保 `.cfg` 在压缩包根目录 |
-| `配置接口请求失败 ... HTTP 404/405` | 端口或网关路径不对 | 确认 `--app-port`（常见为 8000），脚本也会自动尝试 `--api-port` |
+| `配置接口请求失败 ... HTTP 404/405` | 端口或网关路径不对，或服务器没有 `/application/*` 自定义后端 | 确认 `--app-port`（常见为 8000），脚本也会自动尝试 `--api-port`；若服务器只有标准 v3 API（`--probe` 结论为「只有标准 v3 API」），则 `/application/.../config/import` 不可用，需另找该服务器支持的配置导入方式 |
 | 默认服务器不是你的环境 | 默认 `10.139.194.175:3080/8000` | 显式传 `--host`、`--api-port`、`--app-port` |
 | `回显中未找到 return 结尾（可能被截断），已跳过` | 回显采集不完整（如终端缓冲截断、只抓了半截） | 重新采集完整 `display current-configuration` 回显；有完整 `.cfg` 时优先用 `.cfg`；`--allow-incomplete`/`--allow-truncated-echo` 仅用于排障验证 |
 | `配置中的设备名(X)与文件名/目录(Y)不一致` | 回显里的 `sysname/hostname` 与 GNS3 节点名不同 | 核对回显是否放到了正确的设备目录；脚本按目录/文件名匹配节点，必要时重命名文件或目录 |
@@ -559,8 +593,8 @@ python D:\program\program\restore_configs.py --configs D:\program\program\Campus
 
 | 退出码 | 含义 |
 |---|---|
-| `0` | 成功（校验通过、部署完成；如指定 `--start` 则节点全部启动） |
-| `1` | JSON 校验失败、项目重名（未加 `--reuse-existing`）、项目非空、部署失败等 |
+| `0` | 成功（校验通过、部署完成；如指定 `--start` 则节点全部启动）；`--probe` 时表示探测完成（含“只有标准 v3 API”的结论） |
+| `1` | JSON 校验失败、项目重名（未加 `--reuse-existing`）、项目非空、部署失败、`--api-mode emulation` 后端不可用；`--probe` 时表示 3080 连不上或 v3 也不可用 |
 | `2` | 拓扑部署后校验未通过或未能校验（需人工到 GNS3 确认） |
 | `3` | `--start` 后部分节点未成功启动 |
 | `130` | 用户 Ctrl+C 中断 |
