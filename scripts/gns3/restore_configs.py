@@ -236,7 +236,7 @@ def build_flat_zip(entries: dict) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# 配置文件上传 / 进度接口（应用端口，兼容 8000/3080）
+# 配置文件上传 / 进度接口（旧平台 /application 自定义后端；默认与 v3 同端口 3080）
 # ---------------------------------------------------------------------------
 
 def _config_api_bases(client: GNS3Client):
@@ -564,9 +564,9 @@ def main() -> int:
     group.add_argument("--project-id", help="目标 GNS3 项目 UUID")
     parser.add_argument("--host", default=DEFAULT_HOST, help="GNS3 服务器地址")
     parser.add_argument("--api-port", type=int, default=DEFAULT_API_PORT,
-                        help="v3 API 端口（/v3/*）")
+                        help="GNS3 API 端口（默认 3080）")
     parser.add_argument("--app-port", type=int, default=DEFAULT_APP_PORT,
-                        help="配置导入接口端口（/application/*）")
+                        help="旧平台自定义应用端口（默认不启用、不访问 8000；仅服务器另有 /application 配置后端时指定）")
     parser.add_argument("--username", default=DEFAULT_USERNAME,
                         help="GNS3 登录/配置接口用户名（默认取环境变量 GNS3_USERNAME，未设置时为 admin）")
     parser.add_argument("--password", default=DEFAULT_PASSWORD,
@@ -601,7 +601,10 @@ def main() -> int:
         return 1
 
     client = GNS3Client(args.host, args.api_port, args.app_port, args.username, args.password)
-    info(f"目标服务器: {client.api_base}（配置接口优先使用 {client.app_base}），用户: {client.username}")
+    cfg_desc = client.api_base
+    if client.app_base != client.api_base:
+        cfg_desc += f"（配置接口 {client.app_base}）"
+    info(f"目标服务器: {cfg_desc}，用户: {client.username}")
     if not client.login():
         if client.login_rejected:
             err(f"GNS3 登录失败: {client.login_error}。")

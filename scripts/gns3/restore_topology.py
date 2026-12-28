@@ -20,14 +20,22 @@ JSON 结构来源: gns3_tools.generate_topo_data() 导出的
     6. 可选: 启动全部节点（--start），并等待全部进入 started 状态
 
 两种部署后端:
-    * emulation: 平台自定义后端（/emulation/*、/application/*），原服务器 3080+8000 使用
-    * v3: 标准 GNS3 REST API（/v3/projects、/nodes、/links），适用于只有 3080 的纯 v3 服务器
+    * emulation: 平台自定义后端（/emulation/*、/application/*），旧服务器 3080+8000 使用
+    * v3: 标准 GNS3 REST API（/v3/projects、/nodes、/links），只有 3080 端口的纯 v3 服务器（默认）
     --api-mode auto（默认）会先用只读请求探测，再自动选择；--probe 可单独诊断服务器。
+    默认只访问 --api-port（3080），不会访问 8000；只有旧平台自定义后端才需要显式加 --app-port 8000。
+
+兼容两种 JSON 导出格式:
+    A. 精简格式（如 1-topo_data_64.json）: 节点只有 image / adapter_numbers，没有 properties。
+       qemu 节点会补默认 platform=x86_64、hda_disk_interface=ide；可用 --qemu-profile 指定一份
+       完整导出（如 2-CampusNetwork(Hub-spoke)-for-GSMA_topology.json），按镜像名补全 ram/cpus/adapter_type 等。
+    B. GNS3 原始项目导出（如 2-CampusNetwork...json）: 节点带完整 properties 与 ports 表。
 
 零第三方依赖，直接使用标准库 urllib（不读取系统代理，访问内网 GNS3）。
 
 用法:
-    python restore_topology.py topo_data_replaced1.json
+    python restore_topology.py 1-topo_data_64.json --host 10.139.194.174 --project-name my_project
+    python restore_topology.py 1-topo_data_64.json --qemu-profile 2-CampusNetwork(Hub-spoke)-for-GSMA_topology.json
     python restore_topology.py topo_data_replaced1.json --project-name my_restore --start
     python restore_topology.py topo_data_replaced1.json --host 10.139.194.174 --probe
     python restore_topology.py topo_data_replaced1.json --dry-run
@@ -45,9 +53,9 @@ import urllib.error
 import urllib.request
 from collections import Counter
 
-DEFAULT_HOST = os.environ.get("GNS3_HOST", "10.139.194.175")
+DEFAULT_HOST = os.environ.get("GNS3_HOST", "10.139.194.174")
 DEFAULT_API_PORT = 3080
-DEFAULT_APP_PORT = 8000
+DEFAULT_APP_PORT = None  # 默认只访问 3080；旧平台自定义后端需要时显式传 --app-port 8000
 DEFAULT_USERNAME = os.environ.get("GNS3_USERNAME", "admin")
 DEFAULT_PASSWORD = os.environ.get("GNS3_PASSWORD", "admin")
 
@@ -128,7 +136,7 @@ def _as_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def load_and_validate(json_path: str) -> dict:
+def load_and_validate(json_path: str, qemu_profile: dict = None) -> dict:
     try:
         with open(json_path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
@@ -152,6 +160,7 @@ def load_and_validate(json_path: str) -> dict:
     seen_ids = set()
     seen_names = set()
     port_maps = {}
+    profile_hits = set()
 
     for idx, node in enumerate(raw_nodes):
         tag = f"nodes[{idx}]"
@@ -185,6 +194,18 @@ def load_and_validate(json_path: str) -> dict:
             errors.append(f"{tag}({name}) 缺少 node_type")
         if not isinstance(image, str) or not image.strip():
             errors.append(f"{tag}({name}) 缺少 image")
+        elif isinstance(node_type, str) and node_type == "qemu" and isinstance(qemu_profile, dict):
+            # 精简格式 JSON 的 qemu 节点没有 properties（ram/cpus/adapter_type/platform 等），
+            # 按磁盘镜像名从完整导出（--qemu-profile）补全缺失字段。
+            template = qemu_profile.get(image)
+            if isinstance(template, dict):
+                props = dict(props)
+                for key, value in template.items():
+                    if key == "adapters":
+                        continue  # 适配器数量以本 JSON 的 adapter_numbers / 链路为准
+                    if props.get(key) in (None, "", [], {}):
+                        props[key] = value
+                profile_hits.add(image)
 
         adapter_numbers = node.get("adapter_numbers")
         if not _as_int(adapter_numbers) or adapter_numbers < 0:
@@ -340,6 +361,9 @@ def load_and_validate(json_path: str) -> dict:
     if duplicates:
         warn(f"检测到 {len(duplicates)} 组端点完全相同的重复链路，请确认 JSON 是否正确")
 
+    if profile_hits:
+        info(f"已从 QEMU 参考导出补全 {len(profile_hits)} 种镜像的节点属性: {', '.join(sorted(profile_hits))}")
+
     source_project_name = data.get("project_name")
     return {
         "nodes": nodes,
@@ -369,6 +393,55 @@ _QEMU_V3_PROP_KEYS = (
     "on_close", "cpu_throttling", "process_priority", "options", "linked_clone",
     "platform", "usage",
 )
+# GNS3 QemuPlatform 枚举（3.x schemas/compute/qemu_nodes.py）
+_QEMU_PLATFORMS = frozenset({
+    "aarch64", "alpha", "arm", "cris", "i386", "lm32", "m68k", "microblaze",
+    "microblazeel", "mips", "mips64", "mips64el", "mipsel", "moxie", "or32",
+    "ppc", "ppc64", "ppcemb", "s390x", "sh4", "sh4eb", "sparc", "sparc64",
+    "tricore", "unicore32", "x86_64", "xtensa", "xtensaeb",
+})
+DEFAULT_QEMU_PLATFORM = "x86_64"
+DEFAULT_QEMU_DISK_INTERFACE = "ide"
+
+
+def load_qemu_profile(json_path: str) -> dict:
+    """从一份完整的 GNS3 导出 JSON 中提取 QEMU 节点属性模板（按磁盘镜像名索引）。
+
+    精简格式导出的 qemu 节点只有 image，没有 ram/cpus/adapter_type/hda_disk_interface 等，
+    直接用 GNS3 默认值（256MB/1 vCPU/e1000）可能无法启动设备。
+    """
+    try:
+        with open(json_path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        raise RestoreError(f"找不到 QEMU 参考导出文件: {json_path}")
+    except ValueError as exc:
+        raise RestoreError(f"QEMU 参考导出不是合法 JSON: {exc}")
+
+    profile = {}
+    raw_nodes = data.get("nodes") if isinstance(data, dict) else None
+    if not isinstance(raw_nodes, list):
+        raise RestoreError(f"QEMU 参考导出缺少 nodes 列表: {json_path}")
+    for node in raw_nodes:
+        if not isinstance(node, dict) or node.get("node_type") != "qemu":
+            continue
+        props = node.get("properties")
+        if not isinstance(props, dict):
+            continue
+        image = props.get("hda_disk_image") or props.get("image") or node.get("image")
+        if not isinstance(image, str) or not image:
+            continue
+        template = profile.setdefault(image, {})
+        for key in _QEMU_V3_PROP_KEYS:
+            if key in template:
+                continue
+            value = props.get(key)
+            if value is None or value == "" or value == [] or value == {}:
+                continue
+            if key in ("ram", "cpus", "maxcpus") and isinstance(value, (int, float)) and value <= 0:
+                continue
+            template[key] = value
+    return profile
 
 
 def _build_v3_properties(node_type: str, image: str, adapters, props: dict) -> dict:
@@ -406,6 +479,19 @@ def _build_v3_properties(node_type: str, image: str, adapters, props: dict) -> d
         if key == "adapters":
             continue  # 统一由上面的 adapters 参数写入
         properties[key] = value
+
+    if node_type == "qemu":
+        # GNS3 3.x 建 qemu 节点时，platform/qemu_path 至少给一个：
+        # 缺失 platform 时 compute 会拼出 qemu-system-None 并报
+        # "QEMU binary 'qemu-system-None' cannot be found on the system"（HTTP 409）。
+        platform = properties.get("platform")
+        if platform not in _QEMU_PLATFORMS:
+            if platform not in (None, ""):
+                warn(f"qemu 镜像 {image} 的 platform={platform!r} 不在 GNS3 支持列表，改用默认 {DEFAULT_QEMU_PLATFORM}")
+            properties["platform"] = DEFAULT_QEMU_PLATFORM
+        # 未显式指定磁盘接口时 GNS3 默认 "none"，会导致 hda_disk_image 不挂载
+        if properties.get("hda_disk_interface") in (None, "", "none"):
+            properties["hda_disk_interface"] = DEFAULT_QEMU_DISK_INTERFACE
     return properties
 
 
@@ -482,10 +568,12 @@ def expected_link_signatures(payload: dict) -> Counter:
 # ---------------------------------------------------------------------------
 
 class GNS3Client:
-    def __init__(self, host: str, api_port: int, app_port: int, username: str, password: str,
+    def __init__(self, host: str, api_port: int, app_port=None, username: str = "", password: str = "",
                  api_mode: str = "auto"):
         self.api_base = f"http://{host}:{api_port}"
-        self.app_base = f"http://{host}:{app_port}" if app_port and app_port != api_port else self.api_base
+        self.app_port = app_port if app_port and app_port != api_port else None
+        # 默认只访问 api_port（3080）；仅显式指定 --app-port 时才启用第二个应用端口
+        self.app_base = f"http://{host}:{app_port}" if self.app_port else self.api_base
         self.username = username
         self.password = password
         self.api_mode = api_mode          # auto / emulation / v3
@@ -597,9 +685,9 @@ class GNS3Client:
             )
         return resp
 
-    # -- /emulation、/application 接口（兼容 3080/8000 两种部署） -----------
+    # -- /emulation、/application 接口（旧平台自定义后端；默认只访问 api_port） -----
     def request_auto(self, method: str, path: str, body=None, timeout=60) -> Resp:
-        """按 3080→8000 端口、Bearer→Basic→匿名 依次尝试。
+        """在已配置的端口（默认仅 api_port=3080）上按 Bearer→Basic→匿名 依次尝试。
 
         全部失败时抛出 BackendUnavailableError，并在消息里列出每一次尝试的结果。
         （旧版只保留最后一次失败：3080 的真实原因会被 8000 的“连接被拒绝”覆盖，
@@ -895,6 +983,8 @@ class GNS3Client:
                 properties["image"] = image
             elif node_type == "qemu":
                 properties["hda_disk_image"] = image
+                properties["hda_disk_interface"] = DEFAULT_QEMU_DISK_INTERFACE
+                properties["platform"] = DEFAULT_QEMU_PLATFORM
             elif image:
                 properties["image"] = image
             adapters = node.get("adapter_numbers")
@@ -1123,7 +1213,10 @@ def start_all_nodes(client: GNS3Client, project_id: str, timeout: int, poll_inte
 def run_probe(args) -> int:
     """只读诊断：不创建项目、不改动服务器，打印各端口与接口的可用性。"""
     client = GNS3Client(args.host, args.api_port, args.app_port, args.username, args.password)
-    info(f"目标服务器: {client.api_base}（备用 {client.app_base}），用户: {client.username}")
+    server_desc = client.api_base
+    if client.app_base != client.api_base:
+        server_desc += f"（应用端口 {client.app_base}）"
+    info(f"目标服务器: {server_desc}，用户: {client.username}")
     login_ok = client.login()
     if not login_ok:
         if client.login_error.startswith("登录请求失败"):
@@ -1150,11 +1243,11 @@ def run_probe(args) -> int:
         info(f"  可用端口: {', '.join(available)}")
         return 0
     if report["v3_ok"]:
-        warn("结论: 服务器只有标准 v3 API，没有 /emulation 后端（8000 等应用端口未监听或路由不存在）。")
-        info("  restore_topology.py 在默认 --api-mode auto 下会自动回退为 v3 方式创建项目/节点/链路，")
-        info("  也可以显式加 --api-mode v3；不再依赖 8000 端口。")
-        info("  注意: restore_configs.py 的 /application/.../config/import 也依赖该自定义后端，")
-        info("        若 3080/8000 上都不存在该接口，配置导入需要另找该服务器支持的导入方式。")
+        warn("结论: 服务器只有标准 v3 API，没有自定义 /emulation 后端。")
+        info("  restore_topology.py 默认（--api-mode auto）会自动改用标准 v3 方式创建项目/节点/链路，")
+        info("  只访问 --api-port（默认 3080），不再探测其它端口；也可以显式加 --api-mode v3。")
+        info("  注意: restore_configs.py 的 /application/.../config/import 依赖该自定义后端，")
+        info("        若服务器不存在该接口，配置导入需要另找该服务器支持的导入方式。")
         return 0
     err("结论: v3 API 也不可用，请检查 --host / --api-port / 账号密码。")
     return 1
@@ -1169,9 +1262,9 @@ def main() -> int:
                         help="拓扑 JSON 文件路径")
     parser.add_argument("--host", default=DEFAULT_HOST, help="GNS3 服务器地址")
     parser.add_argument("--api-port", type=int, default=DEFAULT_API_PORT,
-                        help="v3 API 端口（/v3/*）")
+                        help="GNS3 API 端口（默认 3080，所有 /v3 及自定义接口都走它）")
     parser.add_argument("--app-port", type=int, default=DEFAULT_APP_PORT,
-                        help="备用应用端口（/emulation/*、/application/* 在 api-port 返回 404 时尝试）")
+                        help="旧平台自定义应用端口（默认不启用、不访问 8000；仅服务器另有 /emulation、/application 后端时指定）")
     parser.add_argument("--username", default=DEFAULT_USERNAME,
                         help="GNS3 登录用户名（默认取环境变量 GNS3_USERNAME，未设置时为 admin）")
     parser.add_argument("--password", default=DEFAULT_PASSWORD,
@@ -1181,6 +1274,9 @@ def main() -> int:
                              "emulation=只用自定义后端；v3=只用标准 GNS3 REST API")
     parser.add_argument("--probe", action="store_true",
                         help="只读诊断服务器：探测端口、v3 API、/emulation 后端是否可用，然后退出（不创建任何资源）")
+    parser.add_argument("--qemu-profile", default=None,
+                        help="参考用的完整 GNS3 导出 JSON（如 2-CampusNetwork(Hub-spoke)-for-GSMA_topology.json）；"
+                             "精简格式 JSON 的 qemu 节点会按磁盘镜像名从它补全 ram/cpus/adapter_type 等属性")
     parser.add_argument("--project-name", default=None,
                         help="新项目名称，默认 restored_<JSON文件名>")
     parser.add_argument("--reuse-existing", action="store_true",
@@ -1198,7 +1294,8 @@ def main() -> int:
         return run_probe(args)
 
     try:
-        topo = load_and_validate(args.topo_json)
+        qemu_profile = load_qemu_profile(args.qemu_profile) if args.qemu_profile else None
+        topo = load_and_validate(args.topo_json, qemu_profile=qemu_profile)
     except RestoreError as exc:
         err(str(exc))
         return 1
@@ -1241,7 +1338,10 @@ def main() -> int:
 
     client = GNS3Client(args.host, args.api_port, args.app_port, args.username, args.password,
                         api_mode=args.api_mode)
-    info(f"目标服务器: {client.api_base}（备用 {client.app_base}），用户: {client.username}")
+    server_desc = client.api_base
+    if client.app_base != client.api_base:
+        server_desc += f"（应用端口 {client.app_base}）"
+    info(f"目标服务器: {server_desc}，用户: {client.username}")
 
     if not client.login():
         if client.login_rejected:
