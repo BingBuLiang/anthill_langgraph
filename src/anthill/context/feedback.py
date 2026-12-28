@@ -610,6 +610,18 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                 yield key, call, event, counts[key]
 
 
+_SAME_RESULT = "Same execution result. No distinct result recorded."
+
+
+def repetition_with_wink(notice):
+    """Keep counts and actionable corrections, omitting only the generic repeat message."""
+    if "actions" in notice:
+        return {**notice, "actions": [repetition_with_wink(row) for row in notice["actions"]]}
+    if notice.get("reason") == _SAME_RESULT:
+        return {k: v for k, v in notice.items() if k != "reason"}
+    return notice
+
+
 def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execution=None,
                         cognition_ids=None):
     """Count equivalent executions of the latest actions without inferring cognitive progress."""
@@ -694,7 +706,7 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
             elif detail.get("reason"):
                 notice["guidance"] = "See the admission reason and commands in the tool response."
         else:
-            notice.update(reason="Same execution result. No distinct result recorded.")
+            notice.update(reason=_SAME_RESULT)
         if result.get("cli_status"):
             notice["cli_status"] = result["cli_status"]
         if status == "REJECTED":

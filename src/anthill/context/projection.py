@@ -25,6 +25,7 @@ from anthill.context.feedback import (
     diagnostic_read_guidance,
     recovery_guidance,
     repetition_feedback,
+    repetition_with_wink,
     topology_discovery_feedback,
 )
 from anthill.context.history import (
@@ -113,12 +114,16 @@ def model_input(context, menu=()):
             visible["stall_feedback"] = {**context["stall_feedback"], "guidance": guidance}
     if menu and (guidance := recovery_guidance(visible, menu)):
         visible["stall_feedback"] = {**context["stall_feedback"], "guidance": guidance}
-    if context.get("pos_wink") and context.get("repetition_feedback"):
-        # Show one recommendation beside the existing receipt summary, not two notices.
-        visible["repetition_feedback"] = {
-            **visible["repetition_feedback"],
-            "investigation_guidance": visible.pop("pos_wink")["guidance"],
-        }
+    if context.get("pos_wink"):
+        # Keep receipt details, protocol repairs and correction budgets beside one Wink.
+        if repeat := context.get("repetition_feedback"):
+            visible["repetition_feedback"] = repetition_with_wink(repeat)
+        stall = visible.get("stall_feedback", {})
+        if stall.get("reason_code") in {"REPEATED_READ", "REPEATED_NO_PROGRESS"}:
+            tip = stall["guidance"].removeprefix(context["stall_feedback"]["guidance"]).strip()
+            visible["stall_feedback"] = {k: v for k, v in stall.items() if k != "guidance"}
+            if tip:
+                visible["stall_feedback"]["guidance"] = tip
     return public_refs(visible, context["projection"].get("_cognition_ids"))
 
 

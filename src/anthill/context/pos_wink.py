@@ -243,14 +243,6 @@ def stalled_guidance(*, report, low_budget, chinese):
     return tip
 
 
-def suppression(previous: tuple[int, ...], current: int) -> str | None:
-    if len(previous) >= 2:
-        return "REMINDER_LIMIT"
-    if previous and current - previous[-1] < 2:
-        return "COOLDOWN"
-    return None
-
-
 def task_guidance(*, scoping: bool, delegated: bool, denied: bool, chinese: bool) -> str:
     """Suggest a change of direction without selecting a cause or forcing a handoff."""
     if chinese:

@@ -11,6 +11,7 @@ from anthill.context.feedback import action_identity, rejection_signature
 from anthill.context.material_ranges import Ranges, Source, Span
 from anthill.context.pos_wink import (
     EARLY_STAGNATION,
+    HEALTH,
     INVESTIGATION_LOOKBACK,
     MIN_WINDOW,
     WINDOW,
@@ -25,7 +26,6 @@ from anthill.context.pos_wink import (
     short_repeat,
     stalled_guidance,
     stalled_investigation,
-    suppression,
     task_guidance,
 )
 from anthill.context.working_set_facts import feedback_material, read_event
@@ -439,25 +439,12 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
     scope = _scope(case_id, actor, task, rid or role, hypothesis, execution)
     outbound = outbound_signature(tx, case_id, actor) if role == GENERAL else None
     current_snapshot = _snapshot(context, hypothesis)
-    rounds = {}
-    responded = set()
-    delivered = set()
-    for _, event in tx.actor_events(case_id, actor, kinds=("invoked", "response")):
-        if event["kind"] == "invoked":
-            rounds[event["turn"]] = event
-        else:
-            responded.add(event["turn"])
-            if event.get("pos_wink_delivered"):
-                delivered.add(event["turn"])
+    rounds = [event for _, event in tx.actor_events(case_id, actor, kinds=("invoked",))]
     batches = {actions[0]["turn"]: (reply, actions) for reply, actions in history if actions}
-    # Reminder limits belong to the task, not to a run of adjacent reads or a
-    # particular configuration of outstanding requests.
-    cadence = [turn for turn, row in rounds.items()
-               if row.get("pos_wink", {}).get("scope") == scope and turn in responded]
-    nudged = tuple(i for i, turn in enumerate(cadence, 1) if turn in delivered)
     eligible = []
     scope_boundary = False
-    for turn, invocation in reversed(rounds.items()):
+    for invocation in reversed(rounds):
+        turn = invocation["turn"]
         mark = invocation.get("pos_wink", {})
         if (invocation.get("bindings", {}).get("report") != rid
                 or mark.get("scope") != scope
@@ -478,6 +465,10 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
     sample_status = deque(maxlen=WINDOW)
     investigations = deque(maxlen=INVESTIGATION_LOOKBACK)
     episode = []
+    # Keep only a reference to the committed trigger, never an old prompt or delivery count.
+    previous_mark = eligible[0][1]["pos_wink"] if eligible else {}
+    active = previous_mark.get("active")
+    active_rows = ()
     step = 0
     for index in reversed(range(len(eligible))):
         turn, invocation = eligible[index]
@@ -497,6 +488,9 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
         if not blocked and any(a["name"] in ACTIONS for a in actions):
             blocked = "COMMUNICATION_BATCH"
         if blocked:
+            if (not index and active and prior and actions
+                    and progress(tx, case_id, actions, prior)):
+                active = None
             sample_status.append(blocked)
             recent.clear()
             targets.clear()
@@ -546,6 +540,10 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
             sample, old, actions, fresh=fresh, supplement=prior.supplement, progressed=progressed,
         ))
         u = sample.progress if sample is not None else None
+        if active and active["turn"] == turn:
+            active_rows = old
+        if not index and (u == 1 or material or progressed):
+            active = None
         evidence = (tuple(r.identity for r in old)
                     if u == 0 and all(a["name"] == "record_evidence" for a in actions) else ())
         recent = [*recent[-1:], (old, material, u == 1, progressed, False, u, evidence)]
@@ -574,10 +572,63 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
     else:
         metadata["window_kind"] = "full" if result.valid == WINDOW else "early"
     if priority:
-        return {**metadata, "suppressed": "PRIORITY_INPUT"}, None
-    if len(recent) != 2:
-        return {**metadata, "suppressed": "INSUFFICIENT_ADJACENT_ROUNDS"}, None
+        reason = "PRIORITY_INPUT"
+    elif len(recent) != 2:
+        reason = "INSUFFICIENT_ADJACENT_ROUNDS"
+    else:
+        pattern, reason = _detect(recent, result, targets, episode, inputs, batches,
+                                  verifier, investigations, metadata)
+        if pattern:
+            metadata.update(candidate=True, trigger=pattern, boundary=_id(episode[-2:]))
+            active = {"trigger": pattern, "turn": episode[-1]}
+            active_rows = recent[-1][0]
+        elif (not reason and metadata["last_sample"] == "CONFIRMED_IDLE"
+              and result.h is not None and result.h > HEALTH):
+            # A healthy score must include this turn. Unknown receipts can leave an old
+            # score unchanged, and insufficient samples cannot establish recovery.
+            active = None
+    if not active:
+        return {**metadata, "suppressed": reason or "NO_REPEATED_OR_STALLED_BATCH"}, None
+    metadata["active"] = active
+    if priority or hard_guard:
+        return {**metadata, "suppressed": "PRIORITY_INPUT" if priority else "HARD_GUARD"}, None
+    if not active_rows:
+        return {**metadata, "suppressed": "MISSING_RECEIPT"}, None
+    if not metadata["candidate"]:
+        metadata["no_trigger"] = reason or "NO_REPEATED_OR_STALLED_BATCH"
+    pattern = active["trigger"]
+    current = tx.get(case_id)
+    instruction = tx.message(case_id, rid).get("instruction") if rid else None
+    chinese = bool(search(r"[\u3400-\u9fff]", instruction or current.task.question))
+    if pattern == "repeated_unchanged_evidence":
+        text = evidence_guidance(chinese=chinese)
+    elif pattern == "stalled_investigation":
+        remaining = context.get("remaining_budget", {}).get(BudgetResource.LLM_CALL)
+        text = stalled_guidance(report="report" in menu, low_budget=(
+            type(remaining) is int and 0 < remaining <= 5
+        ), chinese=chinese)
+    elif verifier:
+        text = guidance(pattern, active_rows, report="report" in menu, chinese=chinese)
+    else:
+        text = task_guidance(scoping=role == SCOPING, delegated=bool(rid), chinese=chinese,
+                             denied=any(r and r.denied for r in active_rows))
+    advisory = {"guidance": text}
+    if any(r and r.result[0] == "write" for r in active_rows):
+        write_turn = active["turn"]
+        # A carried Wink can rely on a previously confirmed receipt even after it
+        # leaves the current feedback list. A new write still needs visible proof.
+        advisory["_unchanged_feedback"] = tuple(
+            (write_turn, row["ordinal"])
+            for row, r in zip(batches[write_turn][1], active_rows, strict=True)
+            if r and r.result[0] == "write" and not any(
+                f"feedback:{write_turn}:{row['ordinal']}" in prior.confirmed_feedback
+                for prior in inputs.values()
+            )
+        )
+    return metadata, advisory
 
+
+def _detect(recent, result, targets, episode, inputs, batches, verifier, investigations, metadata):
     first, last = recent
     metadata.update(material_new=last[1], diagnosis_changed=last[2],
                     material_only=last[1] and not last[2])
@@ -609,41 +660,4 @@ def evaluate(tx, case_id, actor, task, context, menu, history, inputs, resolve, 
         pattern = "stalled_investigation"
         if len(investigations[-1][0]) == 3:
             metadata["trigger_detail"] = "mixed_empty_cli"
-    if not pattern:
-        return {**metadata, "suppressed": suppressed or "NO_REPEATED_OR_STALLED_BATCH"}, None
-    boundary = _id(episode[-2:])
-    metadata.update(candidate=True, trigger=pattern, boundary=boundary)
-    if any(
-        turn not in responded and invocation.get("pos_wink", {}).get("attempted")
-        and invocation["pos_wink"].get("boundary") == boundary for turn, invocation in eligible
-    ):
-        return {**metadata, "suppressed": "UNCONFIRMED_PRIOR_ATTEMPT"}, None
-    if prior := suppression(nudged, len(cadence)):
-        return {**metadata, "suppressed": prior}, None
-    if (hard_guard or context.get("report_opportunity") or context.get("stall_feedback")
-            or (not verifier and context.get("investigation_feedback"))):
-        return {**metadata, "suppressed": "EXISTING_GUIDANCE"}, None
-    current = tx.get(case_id)
-    instruction = tx.message(case_id, rid).get("instruction") if rid else None
-    chinese = bool(search(r"[\u3400-\u9fff]", instruction or current.task.question))
-    if pattern == "repeated_unchanged_evidence":
-        text = evidence_guidance(chinese=chinese)
-    elif pattern == "stalled_investigation":
-        remaining = context.get("remaining_budget", {}).get(BudgetResource.LLM_CALL)
-        text = stalled_guidance(report="report" in menu, low_budget=(
-            type(remaining) is int and 0 < remaining <= 5
-        ), chinese=chinese)
-    elif verifier:
-        text = guidance(pattern, last[0], report="report" in menu, chinese=chinese)
-    else:
-        text = task_guidance(scoping=role == SCOPING, delegated=bool(rid), chinese=chinese,
-                             denied=any(r and r.denied for r in last[0]))
-    advisory = {"guidance": text}
-    if writes:
-        write_turn = episode[-1]
-        advisory["_unchanged_feedback"] = tuple(
-            (write_turn, row["ordinal"])
-            for row, r in zip(batches[write_turn][1], last[0], strict=True)
-            if r and r.result[0] == "write"
-        )
-    return metadata, advisory
+    return pattern, suppressed

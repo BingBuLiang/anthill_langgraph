@@ -48,9 +48,7 @@ async def test_repeated_verifier_batch_and_valid_next_read(tmp_path, monkeypatch
         monkeypatch.setattr(loop, "_infer", priority_arrives)
 
     def count_input(messages, _tools):
-        if mode == "capacity" and "investigation_guidance" in json.dumps(messages):
-            return 8192
-        if mode == "capacity" and '"pos_wink"' in json.dumps(messages):
+        if mode == "capacity" and "pos_wink" in json.loads(messages[-1]["content"]):
             return 8192
         return 100
 
@@ -161,7 +159,8 @@ async def test_repeated_verifier_batch_and_valid_next_read(tmp_path, monkeypatch
     )
     assert result.status == "ABSTAINED"
     advised = [i for i, ctx in enumerate(contexts, 1) if _has_wink(ctx)]
-    assert advised == ([4] if mode in {"assist", "retry", "refute"} else [])
+    # Both lines were visible in the first CLI result. Changing lines adds no material.
+    assert advised == {"assist": [4, 5], "retry": [4, 6], "refute": [4, 5]}.get(mode, [])
     with store.transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
     reads = [e for e in events if e.get("name") == "read_observation" and e["kind"] == "action"]
@@ -169,7 +168,7 @@ async def test_repeated_verifier_batch_and_valid_next_read(tmp_path, monkeypatch
     marks = [e["pos_wink"] for e in events if e.get("pos_wink", {}).get("candidate")]
     assert len(marks) == (0 if mode == "off" else 1)
     delivered = [e for e in events if e.get("pos_wink_delivered")]
-    assert len(delivered) == (1 if mode in {"assist", "refute"} else 0)
+    assert len(delivered) == {"assist": 2, "refute": 2, "retry": 1}.get(mode, 0)
     if mode == "shadow":
         assert marks[0]["suppressed"] == "SHADOW_ONLY"
     if mode == "capacity":
@@ -327,9 +326,9 @@ async def test_hva_composite_stall_on_mock_sdk(tmp_path, monkeypatch, case):
     assert bool(marks) == (case in {"stall", "search", "existing_guidance"})
     if case == "existing_guidance":
         [mark] = marks
-        assert mark["pos_wink"]["suppressed"] == "EXISTING_GUIDANCE"
-        assert not any(_has_wink(ctx) for ctx in contexts)
-    if case in {"stall", "search"}:
+        assert mark["pos_wink"]["attempted"]
+        assert contexts[-1]["report_opportunity"]
+    if case in {"stall", "search", "existing_guidance"}:
         [mark] = marks
         assert [i for i, ctx in enumerate(contexts, 1) if _has_wink(ctx)] == [6]
         assert any(e.get("pos_wink_delivered") for e in log if e.get("turn") == mark["turn"])
@@ -353,8 +352,7 @@ async def test_hva_composite_stall_on_mock_sdk(tmp_path, monkeypatch, case):
 )
 async def test_hva_mixed_empty_cli_stall(tmp_path, monkeypatch, scenario):
     """Use the actual CLI/replay, committed SQLite actions, and metered SDK input."""
-    # The current generic guard preempts mixed CLI reminders after three idle rounds.
-    # Exercise that real precedence and separately test delivery with a later guard.
+    # Exercise ordinary stall feedback both alongside Wink and independently.
     if scenario not in {"default", "archive", "existing_priority", "off"}:
         monkeypatch.setattr(loop, "STALL_ROUNDS", 10)
     store = SQLiteDomainStore(tmp_path / "mixed.db")
@@ -537,10 +535,8 @@ async def test_hva_mixed_empty_cli_stall(tmp_path, monkeypatch, scenario):
     assert mark["trigger_detail"] == "mixed_empty_cli"
     # No fallback score from the empty result or from mixed batches.
     assert mark["h"] is None and mark["valid"] == 0
-    if scenario in {"archive", "default", "capacity"}:
-        assert mark["suppressed"] == (
-            "EXISTING_GUIDANCE" if scenario != "capacity" else "INPUT_CAPACITY"
-        )
+    if scenario == "capacity":
+        assert mark["suppressed"] == "INPUT_CAPACITY"
         assert not mark["attempted"] and not advised and not deliveries
     elif scenario == "pending":
         assert intercepted == [first_turn] and mark["attempted"]
@@ -561,9 +557,11 @@ async def test_hva_mixed_empty_cli_stall(tmp_path, monkeypatch, scenario):
             == 1
         )
     else:
-        assert mark["attempted"] and advised == [cutoff]
-        [delivery] = deliveries
-        assert delivery["turn"] == first_turn
+        assert mark["attempted"]
+        assert advised == ([cutoff, cutoff + 1] if scenario == "cooldown" else [cutoff])
+        assert [e["turn"] for e in deliveries] == [e["turn"] for _, e in candidates]
+        if scenario in {"archive", "default"}:
+            assert contexts[cutoff - 1]["report_opportunity"]
         ctx = contexts[cutoff - 1]
         guidance = (
             ctx.get("pos_wink", {}).get("guidance"),
@@ -574,7 +572,7 @@ async def test_hva_mixed_empty_cli_stall(tmp_path, monkeypatch, scenario):
         assert "undetermined is valid" in tip
         if scenario == "cooldown":
             cooled = candidates[1][1]["pos_wink"]
-            assert cooled["suppressed"] == "COOLDOWN" and not cooled["attempted"]
+            assert cooled["attempted"] and "suppressed" not in cooled
         if scenario == "cached":
             assert any(
                 e["kind"] == "action"

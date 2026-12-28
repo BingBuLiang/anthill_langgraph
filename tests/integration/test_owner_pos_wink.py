@@ -402,7 +402,7 @@ async def test_q37_ledger_replay(tmp_path, monkeypatch, confirmed):
         assert marks[5]["attempted"]
     else:
         assert marks[5]["suppressed"] == "MISSING_WRITE_FEEDBACK"
-    assert sum(bool(e.get("pos_wink_delivered")) for e in log) == int(confirmed)
+    assert sum(bool(e.get("pos_wink_delivered")) for e in log) == (13 if confirmed else 0)
     assert marks[17]["valid"] == 8
     assert marks[17]["pattern"] == "Static"
     assert marks[17]["s"] == 1 and marks[17]["h"] == 0
@@ -433,3 +433,94 @@ async def test_ledger_note_change_and_failed_write_are_not_idle(tmp_path, monkey
         "CONFIRMED_PROGRESS", "CONFIRMED_IDLE", "CONFIRMED_PROGRESS", "MIXED_BATCH",
     ]
     assert not any(m["candidate"] for m in marks)
+
+
+async def test_persistent_search_wink_until_new_material(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "persistent.db")
+    search = ("search_observations", {
+        "observation_ids": ["O1"], "query": "absent", "purpose": "Check client address.",
+    })
+    steps = iter([[read("ip addr")], *([[search]] * 102), [read("ip route")], [WAIT]])
+    submitted = []
+    _, contexts, _ = await run_captures(
+        store, monkeypatch, lambda _: next(steps, [WAIT]), CAPTURES, pos_wink="assist",
+        quotas={BudgetResource.NETWORK_READ: None, BudgetResource.LLM_CALL: 120},
+        submitted=submitted,
+    )
+    assert len(contexts) == 106
+    assert [i for i, ctx in enumerate(contexts, 1) if _has_wink(ctx)] == list(range(4, 105))
+    for body in submitted[3:104]:
+        assert sum(m["content"].count('"pos_wink"') for m in body["messages"]
+                   if m.get("content")) == 1
+    with store.transaction(write=False) as tx:
+        log = tx.diagnosis_events(CASE)
+    marks = [e["pos_wink"] for e in log if e["kind"] == "invoked"]
+    assert marks[3]["trigger"] == "short_repeat"
+    assert not marks[4]["candidate"] and marks[4]["active"] == marks[3]["active"]
+    assert marks[104]["last_sample"] == "NEW_MATERIAL" and "active" not in marks[104]
+    assert sum(bool(e.get("pos_wink_delivered")) for e in log) == 101
+
+
+async def test_wink_changes_pattern_and_survives_provider_retry(tmp_path, monkeypatch):
+    import httpx
+
+    store = SQLiteDomainStore(tmp_path / "switch.db")
+    same = ("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})
+    steps = iter([[read("ip addr")], [same], [window(1, 1)], [window(1, 1)],
+                  httpx.Response(503, json={"error": {"code": "unavailable"}}),
+                  [same], [same], [WAIT]])
+    _, contexts, _ = await run_captures(
+        store, monkeypatch, lambda _: next(steps, [WAIT]), CAPTURES, pos_wink="assist",
+    )
+    with store.transaction(write=False) as tx:
+        log = tx.diagnosis_events(CASE)
+    marks = [e["pos_wink"] for e in log if e["kind"] == "invoked"]
+    assert marks[4]["trigger"] == "short_repeat"
+    assert marks[6]["trigger"] == "repeated_unchanged_evidence"
+    assert contexts[4]["pos_wink"] == contexts[5]["pos_wink"]
+    assert marks[5]["h"] == 1 and not _has_wink(contexts[6])
+    assert contexts[7]["pos_wink"] != contexts[5]["pos_wink"]
+    assert sum(bool(e.get("pos_wink_delivered")) for e in log) == 2
+
+
+async def test_active_evidence_wink_replaced_by_search_wink(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "replace.db")
+    same = ("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 1]]})
+    search = ("search_observations", {
+        "observation_ids": ["O1"], "query": "absent", "purpose": "Check another route.",
+    })
+    steps = iter([[read("ip addr")], [same], [same], [same], [search], [search], [WAIT]])
+    _, contexts, _ = await run_captures(
+        store, monkeypatch, lambda _: next(steps, [WAIT]), CAPTURES, pos_wink="assist",
+    )
+    with store.transaction(write=False) as tx:
+        marks = [e["pos_wink"] for e in tx.diagnosis_events(CASE) if e["kind"] == "invoked"]
+    assert marks[4]["trigger"] == "repeated_unchanged_evidence"
+    assert marks[5]["active"] == marks[4]["active"]
+    assert marks[6]["trigger"] == "short_repeat"
+    assert contexts[4]["pos_wink"] == contexts[5]["pos_wink"] != contexts[6]["pos_wink"]
+
+
+async def test_hard_guard_preempts_active_wink(tmp_path, monkeypatch):
+    from anthill.host import loop
+
+    store = SQLiteDomainStore(tmp_path / "guard.db")
+    evaluate = loop.evaluate_pos_wink
+
+    def guarded(*args, **kwargs):
+        mark, tip = evaluate(*args, **kwargs)
+        if mark.get("round") == 3:
+            assert tip and mark["candidate"]
+            return evaluate(*args, **{**kwargs, "hard_guard": True})
+        return mark, tip
+
+    monkeypatch.setattr(loop, "evaluate_pos_wink", guarded)
+    steps = iter([[read("ip addr")], [window(1, 1)], [window(1, 1)], [window(1, 1)], [WAIT]])
+    _, contexts, _ = await run_captures(
+        store, monkeypatch, lambda _: next(steps, [WAIT]), CAPTURES, pos_wink="assist",
+    )
+    with store.transaction(write=False) as tx:
+        marks = [e["pos_wink"] for e in tx.diagnosis_events(CASE) if e["kind"] == "invoked"]
+    assert marks[3]["active"]["trigger"] == "short_repeat"
+    assert marks[3]["suppressed"] == "HARD_GUARD"
+    assert not _has_wink(contexts[3]) and _has_wink(contexts[4])

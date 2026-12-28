@@ -17,7 +17,6 @@ from anthill.context.pos_wink import (
     receipt,
     score,
     short_repeat,
-    suppression,
 )
 from anthill.host.pos_wink import _receipts
 
@@ -83,7 +82,7 @@ def test_early_window_does_not_infer_cycle_from_one_pair_or_bridge_replaced_gap(
     assert change.s == pytest.approx(2 / 3)
 
 
-def test_ordered_receipt_equivalence_and_suppression():
+def test_ordered_receipt_equivalence():
     x = Receipt("read:x", ("span", "O1", "stdout", 0, 24, "blob"), repeat=True)
     y = Receipt("read:y", ("denied", "COMMAND_FAMILY_DENIED"), denied=True)
     assert short_repeat((x, y), (x, y))
@@ -96,13 +95,6 @@ def test_ordered_receipt_equivalence_and_suppression():
     assert not short_repeat((), ())
     assert short_repeat((replace(x, repeat=False, blocked=True),), (x,))
     assert not short_repeat((x,), (replace(x, blocked=True),))
-
-
-def test_cooldown_and_cap_count_delivered_suggestions():
-    assert suppression((), 5) is None
-    assert suppression((5,), 6) == "COOLDOWN"
-    assert suppression((5,), 7) is None
-    assert suppression((5, 7), 67) == "REMINDER_LIMIT"
 
 
 def test_receipt_ignores_delivery_label_but_not_evidence_version():

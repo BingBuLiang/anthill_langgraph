@@ -878,7 +878,7 @@ def _provider_retry(store, case_id, prepared, failed):
 
 def _refresh_input(store, case_id, prepared, attempt, project):
     """Revalidate the original batch and selection under the existing reservation."""
-    context = {k: v for k, v in prepared.context.items() if k != "pos_wink"}
+    context = prepared.context
     actor = prepared.actor
     attempt.backoff = 0
     try:

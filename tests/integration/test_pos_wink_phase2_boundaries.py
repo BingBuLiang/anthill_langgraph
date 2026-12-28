@@ -104,7 +104,7 @@ async def test_hva_does_not_join_same_assessment_across_requests(tmp_path, monke
                for e in journal if e["kind"] == "action") == 2
 
 
-async def test_recovered_same_boundary_does_not_repeat_prepared_wink(tmp_path, monkeypatch):
+async def test_recovered_same_boundary_preserves_wink_without_redispatch(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "restart.db")
     seen = []
     cut = []
@@ -137,7 +137,8 @@ async def test_recovered_same_boundary_does_not_repeat_prepared_wink(tmp_path, m
                 [tool["function"]["name"] for tool in prepared.menu], history, inputs,
                 prepared.resolve, available=loop._available, progress=loop._batch_progress,
             )
-            assert advisory is None
+            assert advisory == prepared.context["pos_wink"]
+            assert mark["active"] == previous["active"]
             rechecked.append(mark)
         return await run_case(recovered, case, **{**options, "recover": True})
 
