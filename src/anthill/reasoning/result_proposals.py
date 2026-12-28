@@ -176,17 +176,31 @@ class Finish(StrictModel):
         "json_schema_extra": {
             "description": (
                 "End the Case by selecting saved Results. Select CONCLUDE IDs for confirmed faults, "
-                "include PARTIAL for unresolved findings, or select ABSTAIN alone. "
+                "for PARTIAL include reason and unresolved issues, or select ABSTAIN alone. "
                 "Call alone in a later turn; review all investigation responsibilities first."
             )
         }
     }
 
     results: list[ResultID] = Field(
-        min_length=1, description="Your saved Result IDs, e.g. R1. Repeated IDs are deduplicated."
+        description="All valid saved CONCLUDE IDs (one per cause), plus optional PARTIAL IDs. "
+        "Use [] only for PARTIAL without results. ABSTAIN must stand alone."
     )
+    reason: _OptionalText = Field(None, description="PARTIAL only. Explain why investigation and "
+                                  "waiting for any open requests cannot reasonably continue.")
+    unresolved: list[Text] = Field(default_factory=list, max_length=16,
+                                    description="PARTIAL only. Required unless a selected PARTIAL lists the gaps.")
+
+    @model_validator(mode="after")
+    def _partial_fields(self) -> Self:
+        if not self.results and not (self.reason and self.unresolved):
+            raise ValueError("An empty selection requires reason and unresolved issues.")
+        if self.unresolved and not self.reason:
+            raise ValueError("Explain why the unresolved issues cannot be investigated further.")
+        return self
+
     def internal(self) -> dict:
-        return {"references": self.results}
+        return {"references": self.results, **self.model_dump(exclude={"results"}, exclude_unset=True)}
 
 
 def result_field(field: str, proposal: SaveDiagnosis | TerminalAction | dict | None = None) -> str:

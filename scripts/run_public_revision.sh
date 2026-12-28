@@ -211,6 +211,16 @@ csv_path, num, run_dir, exit_code, start, end = sys.argv[1:7]
 run_path = Path(run_dir)
 result_path = run_path / f"{run_path.name}.json"
 
+status_code = int(exit_code)
+if (status_code == 124 or status_code >= 128) and (run_path / "state.sqlite3").is_file():
+    from scripts.run_ctbench import recover_interrupted_run
+
+    reason = "QUESTION_TIMEOUT" if status_code == 124 else f"PROCESS_EXIT_{status_code}"
+    try:
+        recover_interrupted_run(run_path, reason)
+    except Exception as error:
+        print(f"ctbench: interrupted run recovery failed: {error}", file=sys.stderr)
+
 answer = None
 presentation_error = None
 case_id = ""
@@ -229,9 +239,9 @@ else:
     decision = data.get("diagnostic_decision")
     answer = data.get("rendered_answer")
     presentation_error = data.get("presentation_error")
-    if decision == "complete" and answer:
+    if decision in {"complete", "partial"} and answer:
         result = flatten_answer(answer) or answer.strip()
-        summary = f"case_id={case_id} status={status} decision=complete（诊断答案已写入 CSV）"
+        summary = f"case_id={case_id} status={status} decision={decision}（诊断答案已写入 CSV）"
         ok = True
     else:
         note = f"status={status} decision={decision}"

@@ -30,7 +30,7 @@ class CaseStatus(StrEnum):
     """任务已正式主动弃权。"""
 
     STOPPED = "STOPPED"
-    """执行已停止，未提交正式诊断响应。"""
+    """执行已停止，Host 可交付已保存且有效的部分诊断。"""
 
     FAILED = "FAILED"
     """任务执行异常失败（非假设证伪；Case `FAILED` 不意味着任何假设为 FALSE）。"""

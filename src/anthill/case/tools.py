@@ -24,20 +24,24 @@ class DiagnosisCapability:
 
     def save(self, action):
         existing = {event["ref"] for event in self.tx.diagnosis_events(self.case_id)
-                    if event["kind"] == "result_proposed"}
+                    if event["kind"] == "result_proposed" and event["actor"] == self.actor}
         with self.tx.savepoint():
             ref = submit_result(
                 self.tx, self.case_id, self.actor, action, snapshot=self.snapshot,
                 check_output=self.check_output, propose_result=self.propose_result,
             )
-        return {"status": "UNCHANGED" if ref in existing else "SAVED", "result_ref": ref}
+        if ref in existing:
+            return {"status": "UNCHANGED", "result_ref": ref, "message": "Already saved. No need to resubmit."}
+        return {"status": "SAVED", "result_ref": ref,
+                "message": f"Saved Results: {len(existing) + 1}. Continue investigating open issues."}
 
 
 class SaveDiagnosisTool:
     name = "save_diagnosis"
     input_model = SaveDiagnosis
     description = (
-        "Save one diagnosis without ending the investigation. Use only fields for the chosen kind. "
+        "Save each verified cause promptly. Earlier saves remain intact. Continue investigating. "
+        "Use only fields for the chosen kind. "
         "Replace example IDs with actual references.\n"
         "CONCLUDE: requires full independent support, hypothesis, summary and at least one location. "
         "Cite sources inside each location. Omit reports only when support is unique.\n"

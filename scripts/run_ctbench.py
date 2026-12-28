@@ -9,7 +9,6 @@ from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal, DecimalException
 from functools import partial
-from ipaddress import ip_address
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from tempfile import mkdtemp
@@ -19,13 +18,12 @@ from uuid import uuid4
 from pydantic import JsonValue
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.records import CaseStatus, DiagnosisGoal, OutputSpec, TaskContract
-from anthill.case.result import DiagnosisResult
+from anthill.case.records import CaseStatus, DiagnosisGoal, TaskContract
 from anthill.contracts.errors import DomainError
 from anthill.ctbench import CTBenchCase, CTBenchClient
-from anthill.ctbench.output import benchmark_output, scoring_line, scoring_locators
+from anthill.ctbench.output import benchmark_output
 from anthill.ctbench.session import CTBenchEnvironment
-from anthill.entrypoints.application import VerificationCaseApplication
+from anthill.entrypoints.application import VerificationCaseApplication, finalize_diagnosis
 from anthill.entrypoints.input import StartDiagnosisCommand
 from anthill.entrypoints.pipeline import (
     config_enabled,
@@ -39,6 +37,7 @@ from anthill.evidence.observations import InMemoryObservationStore
 from anthill.evidence.raw_outputs import RawOutputStore
 from anthill.experiments.model_audit import archive_sdk_http
 from anthill.host.budget import CASE_MODEL_SECONDS, DEFAULT_QUOTAS, BudgetResource
+from anthill.host.loop import recover_terminal
 from anthill.host.policy import HostPolicy, ReadPermissionPolicy
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.agent_trajectory import export_agent_trajectory
@@ -267,33 +266,21 @@ def _export_trajectory(
     print(f"agent_trajectory={path.resolve()}", file=sys.stderr, flush=True)
 
 
-def _candidate_lines(diagnosis: DiagnosisResult, output: OutputSpec) -> list[str]:
-    # PARTIAL records retain explicit candidate rows only as prose.
-    labels = {label for group in output.adapter_options.values() for label in group}
-    reasons = "|".join(map(re.escape, sorted(labels, key=len, reverse=True)))
-    pattern = re.compile(
-        rf"(?<![\w.-])([\w.-]+);([\w.:/+-]+);({reasons})(?![\w-])", re.ASCII | re.IGNORECASE,
+def recover_interrupted_run(directory: Path, reason: str) -> CaseRunResult:
+    """Called by the surviving batch runner after the per-question process has exited."""
+    store = SQLiteDomainStore(directory / "state.sqlite3")
+    with store.transaction(write=False) as tx:
+        case_id, = tx.case_ids()
+    recover_terminal(store, case_id, external_reason=reason)
+    result = finalize_diagnosis(store, case_id, allow_model_raw_output=True)
+    _write_result(directory, result)
+    return result
+
+
+def _write_result(directory, result):
+    (directory / f"{directory.name}.json").write_text(
+        result.model_dump_json(indent=2) + "\n", encoding="utf-8",
     )
-    lines = []
-    for row in diagnosis.results:
-        if row.decision == "CONCLUDE":
-            for selection in row.output_selections:
-                lines.append(scoring_line(row.locations[selection.location_index], selection, output,
-                                          "output_selections"))
-        elif row.decision == "PARTIAL":
-            for text in (row.summary, row.follow_up or ""):
-                for device, value, reason in pattern.findall(text):
-                    try:
-                        ip_address(value)
-                        locator = "destination-IP"
-                    except ValueError:
-                        if not re.fullmatch(r"[A-Za-z0-9][\w.:/+-]*", value, re.ASCII):
-                            continue
-                        locator = "fault-port"
-                    label = scoring_locators(output, reason).get(locator)
-                    if label:
-                        lines.append(f"{device};{value};{label}")
-    return list(dict.fromkeys(lines))
 
 
 def _print_result(result: CaseRunResult, case: CTBenchCase) -> None:
@@ -301,13 +288,7 @@ def _print_result(result: CaseRunResult, case: CTBenchCase) -> None:
         f"case_id={result.case_id} status={result.status.value} decision={result.diagnostic_decision or 'none'}",
         flush=True,
     )
-    if result.rendered_answer is not None and result.diagnostic_decision in {"complete", "partial"}:
-        if result.diagnostic_decision == "partial" and result.diagnosis_result:
-            candidates = _candidate_lines(result.diagnosis_result, benchmark_output(case.question))
-            if candidates:
-                print("Candidate RCAs (partial):")
-                print("\n".join(candidates))
-            print("Partial diagnosis (unresolved):")
+    if result.rendered_answer and result.diagnostic_decision in {"complete", "partial"}:
         print(result.rendered_answer, flush=True)
 
 
@@ -327,13 +308,25 @@ async def run(
     db_path = directory / "state.sqlite3"
     quotas = dict(DEFAULT_QUOTAS)
     quotas[BudgetResource.LLM_CALL] = None if args.no_case_call_limit else args.case_call_limit
-    result = await _diagnose(
-        args, case, SQLiteDomainStore(db_path), config, environment, case_prefix,
-        roles=roles, quotas=quotas, case_timeout_seconds=args.case_timeout_seconds,
-    )
-    (directory / f"{directory.name}.json").write_text(
-        result.model_dump_json(indent=2) + "\n", encoding="utf-8",
-    )
+    store = SQLiteDomainStore(db_path)
+    try:
+        result = await _diagnose(
+            args, case, store, config, environment, case_prefix,
+            roles=roles, quotas=quotas, case_timeout_seconds=args.case_timeout_seconds,
+        )
+    except asyncio.CancelledError:
+        # The scheduler commits a stop before propagating cancellation. Never stop a live prefix here.
+        with store.transaction(write=False) as tx:
+            ids = tx.case_ids()
+            terminal = len(ids) == 1 and tx.get(ids[0]).status in {
+                CaseStatus.COMPLETED, CaseStatus.ABSTAINED, CaseStatus.STOPPED,
+            }
+        if terminal:
+            result = finalize_diagnosis(store, ids[0], allow_model_raw_output=True)
+            _write_result(directory, result)
+            _print_result(result, case)
+        raise
+    _write_result(directory, result)
     _print_result(result, case)
     diagnosis_events = result.diagnosis_trace
     _export_cost(directory, config, diagnosis_events)

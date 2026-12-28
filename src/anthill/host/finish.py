@@ -8,7 +8,9 @@ class FinishDiagnosisTool:
     input_model = Finish
     description = (
         "Finish the diagnosis using saved Results. Call alone in a later turn. "
-        "Select ABSTAIN alone; CONCLUDE and PARTIAL may be combined."
+        "Select all valid CONCLUDE IDs. Only when no useful investigation or waiting remains, "
+        "give reason and unresolved for PARTIAL. A saved PARTIAL may supply the gaps. "
+        "Select ABSTAIN alone."
     )
     foldable = True
     resident_fields = ()

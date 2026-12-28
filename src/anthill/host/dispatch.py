@@ -10,6 +10,8 @@ from pydantic import ValidationError
 
 from anthill.case.finish import finish_references, outstanding_work, readiness, reference_feedback
 from anthill.case.records import CaseStatus
+from anthill.case.results import recover_saved_results
+from anthill.context.topology import topology_snapshot
 from anthill.communication.tools import close_request, send
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.references import ReferenceIssue
@@ -197,12 +199,20 @@ def terminate(tx, case_id, actor, reason, *, roles=None, authorize=None, active=
     if row["status"] == "DONE":
         return
     tx.change_status(case_id, actor, row["status"], "DONE")
-    owner, _ = tx.execution(case_id)
+    owner, limits = tx.execution(case_id)
     if actor == owner:
         case = tx.get(case_id)
-        tx.replace(case.advance(CaseStatus.STOPPED), case.revision)
-        outcome = {"CANCELLED": "CANCELLED", "TIMEOUT": "TIMEOUT"}.get(reason, "FAILED")
-        tx.record(case_id, kind="stopped", actor=actor, outcome=outcome, reason_code=reason)
+        result, excluded = recover_saved_results(
+            tx, case, actor, reason, topology_basis=lambda tx: topology_snapshot(
+                tx, case_id, limits.get("allow_model_raw_output", False),
+            )[1].citation_basis(),
+        )
+        unresolved = [
+            {key: item[key] for key in ("device", "feature", "status")}
+            for item in tx.ledger_entries(case_id, row["task_id"])
+            if item["status"] in {"PENDING", "INVESTIGATING", "UNRESOLVED"}
+        ]
+        tx.stop(case_id, actor, reason, result, excluded, unresolved)
         return
     # One failed role can own zero, one or many requests. Its failure is not a REPORT.
     tx.record(case_id, kind="agent_failed", actor=actor, reason_code=reason)
@@ -242,7 +252,9 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
         return {"outcome": "REJECTED", "reason_code": "FINISH_SEPARATE_TURN_REQUIRED",
                 "guidance": "Review feedback, then call finish_diagnosis alone in a new turn."}
     basis = tx.changes
-    result = admit_finish(tx, case_id, actor, args)
+    excluded = {}
+    result = admit_finish(tx, case_id, actor, args.results, reason=args.reason,
+                          unresolved=args.unresolved, excluded=excluded)
     if tx.changes != basis or tx.execution(case_id)[0] != actor:
         raise ContractViolation("ADMISSION_CHANGED")
     if result is None:
@@ -252,15 +264,17 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
     instances = tx.instances(case_id)
     if instances[actor]["task_id"] != ROOT_TASK:
         raise ContractViolation("FINISH_ROOT_REQUIRED")
-    if rejection := readiness(
-        tx, case_id, actor, instances, journal,
-        authorize(tx, case_id, actor, "menu", "read_observation"),
-        complete_coverage=complete_coverage,
-    ):
-        return rejection
+    if result.decision != "PARTIAL":
+        rejection = readiness(
+            tx, case_id, actor, instances, journal,
+            authorize(tx, case_id, actor, "menu", "read_observation"),
+            complete_coverage=complete_coverage,
+        )
+        if rejection:
+            return rejection
     if time() >= limits["deadline"]:
         raise ContractViolation("DEADLINE_REACHED")
-    tx.complete(case_id, actor, result, identity)
+    tx.complete(case_id, actor, result, identity, excluded=excluded)
     if not tx.change_status(case_id, actor, "RUNNING", "DONE"):
         raise ContractViolation("INACTIVE_TURN")
     return {}

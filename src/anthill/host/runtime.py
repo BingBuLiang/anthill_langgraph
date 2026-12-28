@@ -59,6 +59,8 @@ async def run_diagnosis(
         store, case_id, wire, hooks["resolve"], hooks["authorize"], project=hooks["project"],
     )
     if initial is not None:
+        if allow_model_raw_output:
+            limits["allow_model_raw_output"] = True
         persist_initial(
             store, *initial, initialize=lambda tx: start(
                 tx, case_id, root, roles, hooks["authorize"], limits, quotas, budget=budget,

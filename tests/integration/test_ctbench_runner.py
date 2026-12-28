@@ -7,6 +7,8 @@ import httpx
 import pytest
 
 from anthill.case.result import DiagnosisDecision, DiagnosisResult, RCAResult
+from anthill.ctbench.output import benchmark_output
+from anthill.entrypoints.presentation import render_diagnosis_result
 from anthill.ctbench.client import CTBenchClient, HTTPReply
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from scripts import run_ctbench as runner
@@ -16,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.mark.parametrize(("decision", "expected"), [
-    (DiagnosisDecision.PARTIAL, "Partial diagnosis (unresolved):\nNAT mismatch\nUnresolved: verification pending\n"),
+    (DiagnosisDecision.PARTIAL, ""),
     (DiagnosisDecision.CONCLUDE, "GW;114.114.114.114;NAT mismatch\n"),
     (DiagnosisDecision.ABSTAIN, ""),
 ])
@@ -26,7 +28,7 @@ def test_console_diagnosis(decision, expected, capsys):
         results=(RCAResult(result_id="R1", decision=decision, summary="NAT mismatch"),),
     )
     answer = ("GW;114.114.114.114;NAT mismatch" if decision == DiagnosisDecision.CONCLUDE
-              else "NAT mismatch\nUnresolved: verification pending")
+              else "")
     runner._print_result(runner.CaseRunResult(
         case_id="q37", status=runner.CaseStatus.COMPLETED, diagnosis_result=diagnosis,
         rendered_answer=answer,
@@ -36,7 +38,7 @@ def test_console_diagnosis(decision, expected, capsys):
     )
 
 
-def test_partial_candidates_are_separate_ordered_lines_before_details(capsys):
+def test_partial_prose_never_becomes_benchmark_rows(capsys):
     case = runner.CTBenchCase.load(ROOT / "CTBench_question/q37_full_question_information.json")
     nat = "BJHQ_CSR1000V_GW_01;114.114.114.114;NAT external interface attribute misconfiguration or missing configuration"
     policy = "FW_02;114.114.114.114;security policy rule does not permit the corresponding user"
@@ -47,15 +49,14 @@ def test_partial_candidates_are_separate_ordered_lines_before_details(capsys):
         follow_up=f"Verify both lines: {nat} and {policy}. Check `{port}`.",
     )
     diagnosis = DiagnosisResult(case_id="q37", case_revision=2, results=(row,))
-    details = f"{row.summary}\nFollow-up: {row.follow_up}"
+    details = render_diagnosis_result(diagnosis, benchmark_output(case.question))
+    assert details == ""
     runner._print_result(runner.CaseRunResult(
         case_id="q37", status=runner.CaseStatus.COMPLETED, diagnosis_result=diagnosis,
         rendered_answer=details,
     ), case)
     assert capsys.readouterr().out.splitlines() == [
         "case_id=q37 status=COMPLETED decision=partial",
-        "Candidate RCAs (partial):", nat, policy, port,
-        "Partial diagnosis (unresolved):", *details.splitlines(),
     ]
 
 

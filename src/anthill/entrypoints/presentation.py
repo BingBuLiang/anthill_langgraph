@@ -31,10 +31,14 @@ class CaseRunResult(StrictModel):
 
 def render_diagnosis_result(result: DiagnosisResult, output: OutputSpec | None) -> str:
     """Project only what was committed; never infer or choose task output fields."""
-    return "\n".join(_render_saved(row, result, output) for row in result.results)
+    if output is not None and output.adapter_options:
+        lines = (line for row in result.results if row.decision == "CONCLUDE"
+                 for line in _render_saved(row, output).splitlines())
+        return "\n".join(dict.fromkeys(lines))
+    return "\n".join(_render_saved(row, output) for row in result.results)
 
 
-def _render_saved(proposal, result, output):
+def _render_saved(proposal, output):
 
     if proposal.decision != "CONCLUDE":
         return "\n".join((
@@ -43,8 +47,6 @@ def _render_saved(proposal, result, output):
             *(f"Limitation: {item}" for item in proposal.limitations),
             *((f"Follow-up: {proposal.follow_up}",) if proposal.follow_up else ()),
         ))
-    if result.diagnostic_decision != "complete":
-        output = None
     if output is not None and output.adapter_options:
         if not proposal.output_selections:
             raise ValueError("The committed Result has no CTBench output selections.")
@@ -104,5 +106,7 @@ def present_case(case, terminal):
         except (ValueError, TypeError, ContractViolation, IndexError) as error:
             return None, str(error)
     if terminal:
+        if case.task.output_spec and case.task.output_spec.adapter_options:
+            return "", None
         return render_diagnosis_stop(case.status, terminal["reason_code"]), None
     return None, None

@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from anthill.agents.models import AgentBlueprint
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.records import current_epochs
+from anthill.case.records import CaseStatus, current_epochs
 from anthill.communication.tools import close_request, correctable_report
 from anthill.context.checkpoint import prepare
 from anthill.host.legacy_contract import (
@@ -1532,10 +1532,12 @@ def _recover(tx, case_id, roles, recover_context):
     drain_cleanup(tx, case_id)
 
 
-def recover_terminal(store, case_id):
+def recover_terminal(store, case_id, *, external_reason=None):
     """Finish durable post-terminal cleanup without acquiring a model or network."""
     with store.exclusive_execution(case_id), store.transaction() as tx:
         owner, _ = tx.execution(case_id)
+        if owner and external_reason and tx.get(case_id).status == CaseStatus.RUNNING:
+            terminate(tx, case_id, owner, external_reason)
         if (not owner or tx.instances(case_id)[owner]["status"] != "DONE"
                 or not any(e["kind"] in {"stopped", "finished"}
                            for e in tx.diagnosis_events(case_id))):

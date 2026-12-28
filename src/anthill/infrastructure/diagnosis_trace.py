@@ -87,6 +87,12 @@ def terminal_sequence(tx, case, events) -> int | None:
                      if events[i - 1]["kind"] in {"finished", "stopped"}), None)
     terminal = events[sequence - 1] if sequence else None
     result = case.diagnosis_result
+    if terminal and terminal["kind"] == "stopped" and (result or "result_digest" in terminal):
+        if (case.status != CaseStatus.STOPPED or result is None or result.decision != "PARTIAL"
+                or terminal.get("finalized_by") != "HOST"
+                or tx.stop_digest(terminal["actor"], terminal["reason_code"], result) != terminal.get("result_digest")):
+            raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH")
+        return sequence
     if result is not None and (
         terminal is None or terminal["kind"] != "finished"
         or terminal["outcome"] != case.status.value

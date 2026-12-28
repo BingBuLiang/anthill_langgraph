@@ -299,10 +299,40 @@ class DomainTransaction:
             raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH") from error
         if not isinstance(selected, list) or unique != [row.result_id for row in result.results]:
             raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH")
-        data = [actor, identity, call, result.model_dump(mode="json")]
+        # Preserve the original audit digest for pre-M1 selections.
+        payload = result.model_dump(mode="json")
+        if result.partial_reason is None and not result.unresolved:
+            del payload["partial_reason"], payload["unresolved"]
+        data = [actor, identity, call, payload]
         return sha256(dumps(data, sort_keys=True).encode()).hexdigest()
 
-    def complete(self, case_id: str, actor: str, result, identity: tuple[str, str]) -> None:
+    @staticmethod
+    def stop_digest(actor, reason, result):
+        data = [actor, reason, result.model_dump(mode="json")]
+        return sha256(dumps(data, sort_keys=True).encode()).hexdigest()
+
+    def stop(self, case_id, actor, reason, result, excluded, unresolved_ledger):
+        """Bind Host delivery to the actual stop, without fabricating a native tool call."""
+        current = self.get(case_id)
+        if (current.status != CaseStatus.RUNNING or self.execution(case_id)[0] != actor
+                or self.instances(case_id)[actor]["status"] != "DONE"):
+            raise ContractViolation("INVALID_CASE_STOP")
+        audit = {}
+        if result is not None:
+            if (result.case_id != case_id or result.case_revision != current.revision + 1
+                    or result.partial_reason != reason or not result.results
+                    or any(item.decision != DiagnosisDecision.CONCLUDE
+                           or (self.saved_result(case_id, item.result_id) or {}).get("actor") != actor
+                           for item in result.results)):
+                raise ContractViolation("INVALID_FORMAL_CONCLUSION_COMMIT")
+            audit["result_digest"] = self.stop_digest(actor, reason, result)
+        self._replace_case(current.advance(CaseStatus.STOPPED, result=result), current.revision, current)
+        outcome = {"CANCELLED": "CANCELLED", "TIMEOUT": "TIMEOUT"}.get(reason, "FAILED")
+        self.record(case_id, kind="stopped", actor=actor, outcome=outcome, reason_code=reason,
+                    finalized_by="HOST", excluded=excluded, unresolved_ledger=unresolved_ledger,
+                    open_requests=list(self.relations(case_id)), **audit)
+
+    def complete(self, case_id: str, actor: str, result, identity: tuple[str, str], *, excluded=None) -> None:
         """Commit the single domain result with its execution audit, never an independent copy."""
         current = self.get(case_id)
         expected_status = {
@@ -325,7 +355,8 @@ class DomainTransaction:
         completed = current.advance(expected_status, result=result)
         self._replace_case(completed, current.revision, current)
         self.record(case_id, kind="finished", outcome=expected_status.value, actor=actor,
-                    turn=identity[0], tool_call_id=identity[1], action_digest=digest)
+                    turn=identity[0], tool_call_id=identity[1], action_digest=digest,
+                    finalized_by="GDA", excluded=excluded or {})
 
     def _replace_case(
         self, case: CaseRecord, expected_revision: int, current: CaseRecord

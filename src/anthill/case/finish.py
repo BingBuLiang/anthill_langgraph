@@ -4,6 +4,7 @@ from re import fullmatch
 
 from anthill.case.ledger import coverage_pending
 from anthill.case.result import DiagnosisResult, check_selection, merge_source
+from anthill.contracts.errors import DomainError
 from anthill.contracts.references import ReferenceIssue
 from anthill.host.history import SCOPING
 from anthill.host.instances import ROOT_TASK
@@ -11,7 +12,7 @@ from anthill.reasoning.result_proposals import Finish
 
 
 def finish_references(arguments):
-    return Finish.model_validate(arguments, strict=True).results
+    return Finish.model_validate(arguments, strict=True)
 
 
 def outstanding_work(tx, case_id, actor, instances):
@@ -40,8 +41,9 @@ def outstanding_work(tx, case_id, actor, instances):
             return "Investigation is still in progress. Await and review its findings."
 
 
-def select_results(tx, case, actor, result_ids, *, bind, revalidate, topology_basis):
-    """Select only this task's saved Results and combine their frozen sources."""
+def select_results(tx, case, actor, result_ids, *, bind, revalidate, topology_basis,
+                   reason=None, unresolved=(), recovery_exclusions=None):
+    """Explicit selections fail closed. Host recovery isolates invalid rows, newest first."""
     case_id = case.case_id
     task_id = tx.instances(case_id)[actor]["task_id"]
     results, sources, seen = [], {}, set()
@@ -56,18 +58,40 @@ def select_results(tx, case, actor, result_ids, *, bind, revalidate, topology_ba
                 "FINISH", "PROPOSAL_REQUIRED", f"references[{index}]", ref,
                 guidance="Use only your saved Result IDs in finish_diagnosis.results.",
             )
-        result, bindings = revalidate(
-            candidate, bind, index, tx=tx, case=case, actor=actor, topology_basis=topology_basis,
-        )
+        try:
+            result, bindings = revalidate(
+                candidate, bind, index, tx=tx, case=case, actor=actor, topology_basis=topology_basis,
+            )
+        except DomainError as error:
+            if recovery_exclusions is None:
+                raise
+            recovery_exclusions[ref] = str(error)
+            continue
+        if recovery_exclusions is not None and any(
+            result.mechanisms.keys() & row.mechanisms.keys() for row in results
+        ):
+            recovery_exclusions[ref] = "SUPERSEDED_BY_LATER_RESULT"
+            continue
         results.append(result)
         for key, source in bindings.items():
             sources[key] = merge_source(sources.get(key), source)
-    if not results:
+    if recovery_exclusions is not None:
+        if not results:
+            return None
+        results.reverse()  # Host considers the latest valid revision of each RCA first.
+    elif reason or unresolved or any(row.decision == "PARTIAL" for row in results):
+        if not reason or not (unresolved or any(row.unresolved for row in results)) or any(
+            row.decision == "ABSTAIN" for row in results
+        ):
+            raise ReferenceIssue("FINISH", "PARTIAL_JUSTIFICATION_REQUIRED", "reason", "",
+                                 guidance="Explain why work cannot continue and list unresolved issues. "
+                                          "Do not combine PARTIAL with ABSTAIN.")
+    elif not results:
         raise ReferenceIssue("FINISH", "PROPOSAL_REQUIRED", "references", "",
                              guidance="Select at least one Result saved by save_diagnosis.")
     check_selection(results, case.task)
     return DiagnosisResult(case_id=case_id, case_revision=case.revision + 1, results=tuple(results),
-                           source_bindings=sources)
+                           source_bindings=sources, partial_reason=reason, unresolved=tuple(unresolved))
 
 
 def readiness(tx, case_id, actor, instances, journal, allow_text, *, complete_coverage):

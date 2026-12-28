@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, Field
+from pydantic import AwareDatetime, Field, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.references import ReferenceIssue, canonical_ref
@@ -101,8 +101,16 @@ class DiagnosisResult(StrictModel):
 
     case_id: str
     case_revision: int = Field(ge=1)
-    results: tuple[RCAResult, ...] = Field(min_length=1)
+    results: tuple[RCAResult, ...]
+    partial_reason: Text | None = None
+    unresolved: tuple[Text, ...] = ()
     source_bindings: dict[str, SourceBinding] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def require_selection(self):
+        if not self.results and not (self.partial_reason and self.unresolved):
+            raise ValueError("An empty selection requires a reason and unresolved issues.")
+        return self
 
     @property
     def evidence_ids(self) -> tuple[str, ...]:
@@ -110,7 +118,7 @@ class DiagnosisResult(StrictModel):
 
     @property
     def decision(self) -> DiagnosisDecision:
-        if any(row.decision == DiagnosisDecision.PARTIAL for row in self.results):
+        if self.partial_reason or any(row.decision == DiagnosisDecision.PARTIAL for row in self.results):
             return DiagnosisDecision.PARTIAL
         return self.results[0].decision
 

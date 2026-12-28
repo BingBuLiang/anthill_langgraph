@@ -427,10 +427,14 @@ def _snapshot_check(tx, case, actor, candidate, index, topology_basis):
 
     current = current_reports(tx, case_id, actor, state, topology_version=structure_version)
     for target in result.mechanisms if result.decision == "CONCLUDE" else ():
+        subject = state.hypothesis(canonical_ref(target))
+        if not subject or target != f"{subject.ref}@{subject.version}":
+            raise ReferenceIssue("HYPOTHESIS", "VERSION_NOT_CURRENT_OR_DELIVERED",
+                                 f"references[{index}]", ref,
+                                 guidance="Select a Result for the current verified hypothesis version.")
+        require_selected_reports(target, result.reports.get(target, ()), "reports",
+                                 current=current, delivered=dict(delivered_messages(tx, case_id, actor)))
         if any(active_refutations(state, target, material, cognition)):
-            invalid("CONTESTED_MECHANISM")
-        if any(pin == target and review["coverage"] == "FULL_MECHANISM"
-               and review["verdict"] == "REFUTED" for (_, pin), review in current.items()):
             invalid("CONTESTED_MECHANISM")
     return result, bindings
 
@@ -494,9 +498,49 @@ def valid_saved_results(tx, case, actor, rows, *, topology_basis, check_output):
         yield result
 
 
-def admit_finish(tx, case_id, actor, result_ids, *, topology_basis=None, check_output=None):
+def _saved_causes(tx, case, actor):
+    task = tx.instances(case.case_id)[actor]["task_id"]
+    return [row for row in tx.diagnosis_events(case.case_id)
+            if row["kind"] == "result_proposed" and row["actor"] == actor
+            and row["task_id"] == task and row["proposal"]["kind"] == "CONCLUDE"]
+
+
+def recover_saved_results(tx, case, actor, reason, *, topology_basis, check_output=None):
+    """Only committed owner CONCLUDEs can contribute to a stopped Case."""
+    refs = [row["ref"] for row in _saved_causes(tx, case, actor)]
+    if not refs:
+        return None, {}
+    excluded = {}
+    bind = _result_binder(tx, case, actor, topology_basis, check_output)
+    result = select_results(tx, case, actor, reversed(refs), bind=bind, revalidate=_revalidate,
+                            topology_basis=topology_basis, reason=reason, recovery_exclusions=excluded)
+    return result, excluded
+
+
+def admit_finish(tx, case_id, actor, result_ids, *, topology_basis=None, check_output=None,
+                 reason=None, unresolved=(), excluded=None):
     """Revalidate each selected Result and its joint coverage on the terminal snapshot."""
     case = _active_case(tx, case_id, actor)
     bind = _result_binder(tx, case, actor, topology_basis, check_output)
-    return select_results(tx, case, actor, result_ids, bind=bind, revalidate=_revalidate,
-                          topology_basis=topology_basis)
+    result = select_results(tx, case, actor, result_ids, bind=bind, revalidate=_revalidate,
+                            topology_basis=topology_basis, reason=reason, unresolved=unresolved)
+    # Keep the native selection exact. Ask for omitted IDs rather than rewriting the signed call.
+    selected = {pin for row in result.results for pin in row.mechanisms}
+    missing = []
+    for row in reversed(_saved_causes(tx, case, actor)):
+        ref = row["ref"]
+        if ref in result_ids:
+            continue
+        try:
+            item, _ = _revalidate(row, bind, 0, tx=tx, case=case, actor=actor, topology_basis=topology_basis)
+        except DomainError as error:
+            if excluded is not None:
+                excluded[ref] = str(error)
+            continue
+        if not selected.intersection(item.mechanisms):
+            missing.append(ref)
+            selected.update(item.mechanisms)
+    if missing:
+        raise ReferenceIssue("FINISH", "MISSING_RESULTS", "references", "",
+                             guidance="Include all valid saved causes. Missing: " + ", ".join(missing))
+    return result

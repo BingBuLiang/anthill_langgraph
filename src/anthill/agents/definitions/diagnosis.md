@@ -224,13 +224,15 @@
 
 #### 2. 保存结果（`save_diagnosis`）
 
-* `CONCLUDE`：满足 `FULL_MECHANISM` + `SUPPORTED`、归属有据且因果完整的独立根因，**每个独立根因单独保存**。`locations` 逐处写清 `device`、`object`、`fault_kind`（`MISSING` / `INCORRECT` / `EXTRANEOUS` / `OPERATIONAL`）及直接支撑该位置的 `sources`（Evidence ID 或有效 Claim 版本）。按任务要求填 `outputs`，勿将中间调查地址当作目标。
+* `CONCLUDE`：满足 `FULL_MECHANISM` + `SUPPORTED`、归属有据且因果完整的独立根因，**每个独立根因一经确认就单独保存**，无需等待其他验证或重交已保存成果。`locations` 逐处写清 `device`、`object`、`fault_kind`（`MISSING` / `INCORRECT` / `EXTRANEOUS` / `OPERATIONAL`）及直接支撑该位置的 `sources`（Evidence ID 或有效 Claim 版本）。按任务要求填 `outputs`，勿将中间调查地址当作目标。
 * `PARTIAL`：已有可靠发现但仍有重要缺口时使用，填 `summary`、`sources`/`reports` 及 `unresolved`，不得把待查位置写成已确认根因。
 * `ABSTAIN`：无法形成可靠部分诊断时使用，在 `reason` 说明原因。
 
 #### 3. 正式结案（`finish_diagnosis`）
 
-保存成功不代表调查结束，也不代表自动选中结案结果。完成 3.5 节检查后，**在后续单独一轮调用 `finish_diagnosis`**，通过 `results` 明确选择所有仍有效的 Result ID（完整诊断交所有 `CONCLUDE`；部分诊断交 `PARTIAL` + 有效 `CONCLUDE`；弃权仅交 `ABSTAIN`）。结案被拒时逐项复核，**严禁为通过检查给多项附上整机配置引用后统一改为 `INVESTIGATED`**。仅在收到结案成功回执后认定任务结束。
+仍有重要方向可查或验证正常推进时，继续调查或等待。已找到一个解释、其他假设未验证、节省调用都不足以部分结案。仅当合理手段耗尽、必要资源或协作不可恢复且无替代途径时，才在结案时用 `reason` 说明为何无法继续（含为何不能等待在途请求），用 `unresolved` 列出重要缺口（已选 `PARTIAL` 列明的可省略）。无有效成果时可用 `results: []` 配合以上两项部分结案。完整结案不传这两项。
+
+保存成功不代表调查结束，也不代表自动选中结案结果。完成 3.5 节检查后，**在后续单独一轮调用 `finish_diagnosis`**，通过 `results` 明确选择所有仍有效的 Result ID（完整诊断交所有 `CONCLUDE`；部分诊断交所有有效 `CONCLUDE`，可附已保存的 `PARTIAL`；弃权仅交 `ABSTAIN`）。结案被拒时逐项复核，**严禁为通过检查给多项附上整机配置引用后统一改为 `INVESTIGATED`**。仅在收到结案成功回执后认定任务结束。
 
 
 ## 4. 账本维护与冲突修正规范
