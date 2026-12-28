@@ -11,6 +11,8 @@ named migration stage moves that tool to ToolFeedback + registration metadata;
 no parallel new/legacy progress framework is introduced.
 """
 
+from hashlib import sha256
+from json import dumps
 from re import fullmatch
 
 from anthill.communication.tools import (
@@ -273,19 +275,49 @@ def scoping_progress(event, *, by_id, seen, archive_intervals):
     return reset
 
 
+def lookup_key(call, event):
+    """Stable information on a successful lookup, independent of delivery labels."""
+    if event["outcome"] != "EXECUTED":
+        return None
+    name = event["name"]
+    result = action_result(event)
+    if not isinstance(result, dict):
+        return None
+    facts = event.get("runtime_facts") or {}
+    status = result.get("status")
+    if name == "search_observations" and status in {"SUCCEEDED", "UNCHANGED"}:
+        sources = facts.get("search_sources")
+        matches = result.get("matches")
+        if (not isinstance(sources, list) or not sources or not isinstance(matches, list)
+                or not all(source.get("archive_revision") and source.get("blob_digest")
+                           for source in sources)):
+            return None
+        hits = [{k: v for k, v in hit.items() if k != "text"} for hit in matches]
+        value = (action_identity(call)[0], sources, hits, result.get("next_page"),
+                 result.get("truncated"))
+    elif (name == "search_evidence" and status in {"SUCCEEDED", "UNCHANGED"}
+          and facts.get("search_key") and isinstance(result.get("matches"), list)):
+        value = (facts["search_key"], result.get("matches"), result.get("next_after"))
+    elif name == "query_topology" and status == "SUCCEEDED":
+        value = (action_identity(call)[0], result["nodes"], result["edges"], result["truncated"])
+    elif name == "list_commands" and "commands" in result:
+        value = (result["device"], result["commands"])
+    elif name == "load_skill" and status == "LOADED":
+        value = result
+    else:
+        return None
+    return name, sha256(dumps(value, sort_keys=True).encode()).digest()
+
+
 def verifier_action_fact(event, calls):
     """Return (accepted, key) for one action during repeated-verifier stall detection."""
     result = action_result(event)
-    facts = event.get("runtime_facts") or {}
     if (event["name"] == "search_observations" and event["outcome"] == "EXECUTED"
             and isinstance(result, dict) and "feedback" in event
-            and result.get("status") == "SUCCEEDED"):
+            and result.get("status") in {"SUCCEEDED", "UNCHANGED"}):
         call = calls().get((event["turn"], event["ordinal"]))
-        if not call or not isinstance(facts.get("search_sources"), list):
-            return False, None
-        return True, ("REPEATED_SEARCH", action_identity(call)[0],
-                      repr(facts["search_sources"]), repr(result.get("matches")),
-                      result.get("next_page"), result.get("truncated"))
+        key = lookup_key(call, event) if call else None
+        return (True, ("REPEATED_SEARCH", key)) if key else (False, None)
     if (event["name"] in OBSERVATION_SEARCH_ACTIONS and event["outcome"] == "EXECUTED"
             and isinstance(result, dict) and result.get("status") == "REUSED_QUERY"):
         return True, ("REPEATED_SEARCH", result["observation_id"], result["archive_revision"],
@@ -298,9 +330,26 @@ def verifier_action_fact(event, calls):
 
 
 def read_guard_item(call, event, count):
-    """Build one complete repeated-read guard fact from legacy read_observation output."""
+    """Admit only complete reads with proof of previously visible material."""
+    if count < 3 or event["outcome"] != "EXECUTED":
+        return None
+    if "feedback" in event:
+        feedback = event["feedback"]
+        ranges = event.get("runtime_facts", {}).get("reuse_ranges")
+        lines = feedback.get("line_ranges")
+        oid = feedback.get("observation_id")
+        if (feedback.get("status") != "UNCHANGED" or not oid or not lines or not ranges
+                or action_identity(call)[1].get("observation_id") != oid
+                or len(lines) != len(ranges) or any(
+                    row.get("observation_id") != oid or not row.get("_archive_digest")
+                    or row.get("stream") != "stdout"
+                    or not 0 <= row.get("start_byte", -1) < row.get("end_byte", -1)
+                    for row in ranges
+                )):
+            return None
+        return {"turn": event["turn"], "ordinal": event["ordinal"], "rounds": count}
     result = event.get("result") or {}
-    if (count < 3 or event["outcome"] != "EXECUTED" or result.get("status") != "OK"
+    if (result.get("status") != "OK"
             or not result.get("_redelivered") or result.get("window_truncated")
             or not result.get("_archive_digest")):
         return None

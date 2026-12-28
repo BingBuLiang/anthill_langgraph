@@ -9,6 +9,7 @@ from anthill.contracts.base import strict_json
 from anthill.tools.feedback import action_result
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
+from anthill.evidence.search import SearchObservationsInput
 from anthill.evidence.tools import (
     ReadObservationInput,
     SearchObservations,
@@ -358,7 +359,8 @@ def action_identity(call):
                 pass  # Preserve the rejected payload's identity without treating it as executable.
         elif name in OBSERVATION_SEARCH_ACTIONS:
             try:
-                internal = SearchObservations.model_validate(args)
+                model = SearchObservationsInput if "observation_ids" in args else SearchObservations
+                internal = model.model_validate(args)
                 args = internal.model_dump(mode="json", exclude_none=True)
             except ValidationError:
                 pass
@@ -567,6 +569,9 @@ def repeated_actions(history, *, journal, actor, task_id, execution, read_rounds
                 continue
             if read_rounds:
                 result = action_result(event) or {}
+                if "feedback" in event and result.get("status") == "UNCHANGED":
+                    signature = (event["outcome"], result.get("line_ranges"),
+                                 event.get("runtime_facts", {}).get("reuse_ranges"))
                 signature = (signature, result.get("status"), result.get("_archive_digest"),
                              result.get("_source_digest"), result.get("_archive_stamp"),
                              result.get("_redelivered"), result.get("window_truncated"),

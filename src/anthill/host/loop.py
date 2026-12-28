@@ -18,6 +18,7 @@ from anthill.context.checkpoint import prepare
 from anthill.host.legacy_contract import (
     canonical_material,
     has_guarded_read,
+    lookup_key,
     material_action,
     material_meaningful,
     material_progress,
@@ -206,12 +207,17 @@ class _ReadBasis:
     pending: Ranges
     supplement: bool
     confirmed_feedback: frozenset[str] = frozenset()
+    known_lookups: frozenset[tuple[str, bytes]] = frozenset()
 
 
 def _read_inputs(tx, case_id, actor, history, *, failed_turn=None):
     """Freeze each action's own input prefix, including the successful retry only."""
-    actions = {batch[0]["turn"]: batch for _, batch in history if batch}
+    batches = {batch[0]["turn"]: (reply, batch) for reply, batch in history if batch}
+    invocations = {e["turn"]: e for _, e in tx.actor_events(case_id, actor, kinds=("invoked",))}
     inputs = {}
+    scope = None
+    known = frozenset()
+    pending_keys = {}
     seen = pending = requested = Ranges()
     observations = {row.observation_id: row for row in tx.observations(case_id)}
     for attempt in read_attempts(tx, case_id, actor):
@@ -226,11 +232,25 @@ def _read_inputs(tx, case_id, actor, history, *, failed_turn=None):
                           & canonical_material(pending, observations))
         pending = (pending | requested) - actual
         seen |= actual
-        prior = _ReadBasis(actual, seen, pending, supplement, attempt.included)
+        invocation = invocations[attempt.turn]
+        current = ((invocation.get("basis") or {}).get("execution"), invocation.get("bindings"))
+        if current != scope:
+            scope, known = current, frozenset()
+            pending_keys.clear()
+        # Count only prior results proven delivered to this assignment. Siblings
+        # in a single batch cannot establish one another's information gain.
+        confirmed = [pending_keys.pop(pin) for pin in attempt.included if pin in pending_keys]
+        if any(key not in known for key in confirmed):
+            known = known.union(confirmed)
+        prior = _ReadBasis(actual, seen, pending, supplement, attempt.included, known)
         inputs[attempt.turn] = prior
         requested = Ranges()
-        for action in actions.get(attempt.turn, ()):
+        reply, actions = batches.get(attempt.turn, ({}, ()))
+        for action in actions:
             requested |= _available(tx, case_id, action, prior)
+            ordinal = action["ordinal"]
+            if key := lookup_key(reply["tool_calls"][ordinal], action):
+                pending_keys[f"feedback:{attempt.turn}:{ordinal}"] = key
     return inputs
 
 
@@ -335,10 +355,13 @@ def _no_progress_rounds(tx, case_id, actor, task_id, history, basis, menu, input
     rounds = invocation.get("no_progress_rounds", 0)
     if _batch_progress(tx, case_id, actions, inputs[turn]):
         return 0
-    if rounds < NO_PROGRESS_LIMIT and not invocation.get("read_guard"):
+    if rounds < NO_PROGRESS_LIMIT:
         journal = tx.diagnosis_events(case_id)
-        if _new_batch_result(history, journal, actor, task_id, basis["execution"],
-                             include_rejections=True):
+        gain = _new_batch_result(history, journal, actor, task_id, basis["execution"],
+                                 include_rejections=True, known=inputs[turn].known_lookups)
+        if gain is None:
+            return rounds
+        if gain and not invocation.get("read_guard"):
             return 0
     return min(NO_PROGRESS_LIMIT, rounds + 1)
 
@@ -1242,16 +1265,36 @@ def _denial_guard(history, journal, actor, task_id, execution):
     return denials
 
 
-def _new_batch_result(history, journal, actor, task_id, execution, *, include_rejections=False):
-    """Allow a new outcome to be consumed. Existing denial guards count only successes."""
-    actions = history[-1][1]
+def _new_batch_result(history, journal, actor, task_id, execution, *, include_rejections=False,
+                      known=None):
+    """A new result resets the counter. Unproven effects leave it unchanged."""
+    reply, actions = history[-1]
+    unknown = False
     unseen = {e["ordinal"] for e in actions if e["name"] != "wait" and (
         e["outcome"] in {"EXECUTED", "ACCEPTED"}
         or (include_rejections and e.get("reason_code") not in {REPEATED_READ, REPEATED_DENIAL})
     )}
-    # Rejections and unchanged receipts are not investigative progress, even
-    # when this is the first such result in the current interval.
+    if known is not None:
+        for call, event in zip(reply["tool_calls"], actions, strict=True):
+            if event["outcome"] != "EXECUTED":
+                continue
+            feedback = event.get("feedback", {})
+            status = feedback.get("status")
+            if status in {"FAILED", "UNCHANGED"}:
+                continue
+            if key := lookup_key(call, event):
+                if key not in known:
+                    return True
+                unseen.discard(event["ordinal"])
+            elif "feedback" in event and (
+                status in {None, "UNKNOWN"} or event["name"] in {
+                    "search_observations", "search_evidence",
+                } and status == "SUCCEEDED"
+            ):
+                unknown = True
+                unseen.discard(event["ordinal"])
     if include_rejections:
+        # Rejections and unchanged receipts are not investigative progress.
         def receipt_only(e):
             feedback = action_result(e)
             if e["outcome"] == "REJECTED":
@@ -1265,7 +1308,7 @@ def _new_batch_result(history, journal, actor, task_id, execution, *, include_re
 
         unseen.difference_update(e["ordinal"] for e in actions if receipt_only(e))
     if not unseen:
-        return False
+        return None if unknown else False
     occurrences = {}
     for key, _, _, _ in repeated_actions(
         history, journal=journal, actor=actor, task_id=task_id, execution=execution,
@@ -1274,7 +1317,9 @@ def _new_batch_result(history, journal, actor, task_id, execution, *, include_re
         matches = occurrences[key]
         if any(t != actions[0]["turn"] for t, _ in matches):
             unseen.difference_update(i for t, i in matches if t == actions[0]["turn"])
-    return bool(unseen)
+    if unseen:
+        return True
+    return None if unknown else False
 
 
 async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, resolve, available,

@@ -146,7 +146,7 @@ class ObservationVisibility:
                     or action.get("outcome") != "EXECUTED"):
                 continue
             feedback = action.get("feedback") or {}
-            if (feedback.get("status") != "SUCCEEDED"
+            if (feedback.get("status") not in {"SUCCEEDED", "UNCHANGED"}
                     or action.get("runtime_facts", {}).get("search_sources") != sources
                     or not isinstance(feedback.get("matches"), list)):
                 continue
@@ -161,13 +161,20 @@ class ObservationVisibility:
             if key != identity:
                 continue
             matches = feedback["matches"]
-            items = list(feedback_material(action))
-            if len(items) != len(matches):
-                continue
+            if feedback["status"] == "UNCHANGED":
+                # The preceding confirmed page may itself be a reuse receipt. Recheck
+                # its original source versions above and its live bytes on every hop.
+                ranges = action["runtime_facts"].get("reuse_ranges")
+                if not isinstance(ranges, list) or bool(ranges) != bool(matches):
+                    continue
+            else:
+                ranges = [row for row, _ in feedback_material(action)]
+                if len(ranges) != len(matches):
+                    continue
             required = Ranges(Span(Source(self.case_id, row["observation_id"],
                                           row["_archive_digest"], row["stream"]),
                                    row["start_byte"], row["end_byte"])
-                              for row, _ in items)
+                              for row in ranges)
             if live.covers(required):
                 return feedback, [{"observation_id": span.source.observation_id,
                                    "_archive_digest": span.source.blob_digest,

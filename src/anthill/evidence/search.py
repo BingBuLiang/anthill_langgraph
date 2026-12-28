@@ -176,7 +176,7 @@ class SearchAccess:
                          for hit in feedback["matches"]],
                 next_page=feedback.get("next_page"), truncated=feedback.get("truncated"),
                 note=feedback.get("note"), message="This search page remains visible; no new content was read."),
-                {"reuse_ranges": ranges})
+                {"reuse_ranges": ranges, "search_sources": sources})
         lease = f"archive:{actor}:{uuid4().hex}"
         total = sum(ref.captured_bytes for _, _, ref in captures)
         try:

@@ -436,6 +436,11 @@ async def test_ledger_note_change_and_failed_write_are_not_idle(tmp_path, monkey
 
 
 async def test_persistent_search_wink_until_new_material(tmp_path, monkeypatch):
+    from anthill.host import loop
+
+    # Exercise 101 Wink deliveries under a finite test budget. The production
+    # cutoff is tested separately with both assist and off in test_lookup_progress.
+    monkeypatch.setattr(loop, "NO_PROGRESS_LIMIT", 102)
     store = SQLiteDomainStore(tmp_path / "persistent.db")
     search = ("search_observations", {
         "observation_ids": ["O1"], "query": "absent", "purpose": "Check client address.",
@@ -456,7 +461,10 @@ async def test_persistent_search_wink_until_new_material(tmp_path, monkeypatch):
         log = tx.diagnosis_events(CASE)
     marks = [e["pos_wink"] for e in log if e["kind"] == "invoked"]
     assert marks[3]["trigger"] == "short_repeat"
-    assert not marks[4]["candidate"] and marks[4]["active"] == marks[3]["active"]
+    assert all(m["trigger"] == "short_repeat" for m in marks[3:104])
+    assert [e["no_progress_rounds"] for e in log if e.get("no_progress_rounds")] == list(
+        range(1, 102)
+    )
     assert marks[104]["last_sample"] == "NEW_MATERIAL" and "active" not in marks[104]
     assert sum(bool(e.get("pos_wink_delivered")) for e in log) == 101
 

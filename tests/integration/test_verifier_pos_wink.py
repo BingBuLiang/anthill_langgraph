@@ -322,7 +322,12 @@ async def test_hva_composite_stall_on_mock_sdk(tmp_path, monkeypatch, case):
     )
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
-    marks = [e for e in log if e.get("pos_wink", {}).get("trigger") == "stalled_investigation"]
+    # Reused searches now supply three valid idle samples, so scoring fires
+    # before the four-assessment fallback.
+    trigger = "Static" if case == "search" else "stalled_investigation"
+    marks = [e for e in log if e.get("pos_wink", {}).get("trigger") == trigger]
+    if case == "search":
+        assert marks[0]["pos_wink"]["valid"] == 3
     assert bool(marks) == (case in {"stall", "search", "existing_guidance"})
     if case == "existing_guidance":
         [mark] = marks

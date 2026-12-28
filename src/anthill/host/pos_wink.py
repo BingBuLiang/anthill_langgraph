@@ -32,7 +32,7 @@ from anthill.context.working_set_facts import feedback_material, read_event
 from anthill.evidence.sources import evidence_coordinates
 from anthill.host.budget import BudgetResource
 from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivered_messages, formal_request
-from anthill.host.legacy_contract import canonical_material, diagnostic_progress
+from anthill.host.legacy_contract import canonical_material, diagnostic_progress, lookup_key
 from anthill.host.tools import ACTIONS
 from anthill.tools.feedback import action_result
 
@@ -119,6 +119,10 @@ def _receipts(tx, case_id, calls, actions, basis, available, by_id):
                 )
                 origin = load.spans[0].source.observation_id
                 row = replace(row, result=("span", origin, *row.result[2:]))
+            if row.result[0] == "search" and not row.repeat and "feedback" in action:
+                key = lookup_key(call, action)
+                if key and key in basis.known_lookups:
+                    row = replace(row, repeat=True)
             repeated_span = bool(load and visible.covers(load))
             old_span = bool(load and seen.covers(load))
             restored = bool(delta & pending) or old_span and not repeated_span
