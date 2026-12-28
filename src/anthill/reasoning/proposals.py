@@ -72,12 +72,18 @@ _EditText = Annotated[Text | None, WithJsonSchema(TypeAdapter(Text).json_schema(
 
 
 class ClaimRelation(StrictModel):
-    target: Ref = Field(description="Exact delivered Claim or assigned Hypothesis version.")
+    target: Ref = Field(description="Exact delivered Claim, local:name in this call, or assigned Hypothesis version.")
     relation: Literal["SUPPORTS", "REFUTES"] = Field(description="Whether this Claim supports or contradicts the target.")
     reason: Text = Field(description="Explain how this finding supports or contradicts the target.")
 
 
 class ClaimUpdate(StrictModel):
+    name: Annotated[str | None, WithJsonSchema({
+        "type": "string", "pattern": r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,57}$",
+    })] = Field(
+        default=None, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,57}$",
+        description="Optional unique name for a new finding. Use local:name only in this call. Omit on edits.",
+    )
     ref: Annotated[Ref | None, WithJsonSchema({"type": "string", "pattern": r"^C[1-9][0-9]*@[1-9][0-9]*$"})] = Field(
         default=None, pattern=r"^claim:[^@]+@[1-9][0-9]*$",
         description="Omit to create. To revise, copy the exact current Claim version returned by update_claim (e.g. C1@1).",
@@ -87,13 +93,13 @@ class ClaimUpdate(StrictModel):
     )
     sources: tuple[Ref, ...] = Field(
         default=(), max_length=12,
-        description="Cite the factual sources for this finding (e.g. E1). At least one is required to create a Claim.",
+        description="Cite relevant Evidence (E1), delivered Claims (C1@1), topology IDs or local:name. Required for new or changed findings.",
     )
     relations: tuple[ClaimRelation, ...] = Field(
         default=(), max_length=16, description="Claims or assigned hypotheses this finding supports or refutes.",
     )
 
-    @field_validator("ref", "statement", mode="before")
+    @field_validator("name", "ref", "statement", mode="before")
     @classmethod
     def reject_null(cls, value):
         if value is None:
@@ -102,6 +108,10 @@ class ClaimUpdate(StrictModel):
 
     @model_validator(mode="after")
     def check_create(self) -> Self:
+        if self.name and self.ref:
+            raise ValueError("Use name only for new Claims. Omit it when editing ref.")
+        if self.name and fullmatch(r"[CEHO][0-9]+", self.name):
+            raise ValueError("Choose a name distinct from formal IDs.")
         if self.ref is None and (self.statement is None or not self.sources):
             raise ValueError("A new claim requires a statement and factual sources.")
         if self.ref is not None and not (self.statement or self.sources or self.relations):
@@ -117,10 +127,10 @@ class DirectEvidenceRelation(StrictModel):
 
 
 class UpdateClaim(StrictModel):
-    """Record grounded findings or direct Evidence relationships atomically."""
+    """Record independent findings and links. Retry only failed or blocked items."""
 
     claims: tuple[ClaimUpdate, ...] = Field(
-        default=(), max_length=1, description="One finding to create or revise. Omit for direct Evidence relations only.",
+        default=(), max_length=8, description="Up to eight new or revised findings. Forward local:name references are allowed.",
     )
     relations: tuple[DirectEvidenceRelation, ...] = Field(
         default=(), max_length=16, description="Links from Evidence itself, not from the Claim. Limit: 16 links across both levels.",

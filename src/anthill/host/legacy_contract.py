@@ -118,6 +118,8 @@ def diagnostic_progress(event) -> bool | None:
     if name in COGNITION_WRITE_TOOLS:
         changed = facts.get("cognition_changed", False)
         assert type(changed) is bool
+        if name == "update_claim" and status == "PARTIAL_SUCCESS":
+            return changed
     elif name in TOPOLOGY_WRITE_EVENTS:
         changed = topology_changed(event)
     elif name == "record_evidence":

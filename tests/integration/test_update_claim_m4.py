@@ -7,7 +7,7 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from test_runtime_evaluation import CASE, FACT, GDA, HVA, RECORD_SAMPLE, WAIT, append_observation, diagnose
 
 
-async def test_update_claim_runtime_versions_and_atomic_failure(tmp_path, monkeypatch):
+async def test_update_claim_runtime_versions_and_partial_failure(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "claims.db")
     turns = Counter()
     menus = []
@@ -24,6 +24,9 @@ async def test_update_claim_runtime_versions_and_atomic_failure(tmp_path, monkey
                 return [("request", {"receiver": HVA, "hypothesis": "H1", "references": [FACT]}), WAIT]
             return [WAIT]
         if n == 1:
+            return [("read_evidence", {"evidence_id": FACT})]
+        n -= 1
+        if n == 1:
             return [("update_claim", {"claims": [{"statement": "observed state", "sources": ["E1"]}]})]
         if n == 2:
             return [("update_claim", {"claims": [{"ref": "C1@1", "sources": ["E1"]}]})]
@@ -37,9 +40,10 @@ async def test_update_claim_runtime_versions_and_atomic_failure(tmp_path, monkey
     await diagnose(store, monkeypatch, respond, menus=menus)
     with store.transaction(write=False) as tx:
         actions = [e for e in tx.diagnosis_events(CASE) if e.get("name") == "update_claim"]
-        assert [a["feedback"]["status"] for a in actions] == ["RECORDED", "UNCHANGED", "FAILED", "RECORDED"]
-        assert [actions[i]["feedback"]["claims"] for i in (0, 1, 3)] == [["C1@1"], ["C1@1"], ["C1@2"]]
+        assert [a["feedback"]["status"] for a in actions] == ["RECORDED", "UNCHANGED", "PARTIAL_SUCCESS", "FAILED"]
+        assert [actions[i]["feedback"]["claims"] for i in (0, 1, 2)] == [["C1@1"], ["C1@1"], ["C1@2"]]
         assert actions[2]["feedback"]["errors"][0]["path"] == "claims[1].sources[0]"
+        assert actions[3]["feedback"]["errors"][0]["current_ref"] == "C1@2"
 
 
 async def test_retracted_basis_cannot_support_or_be_reactivated(tmp_path, monkeypatch):
@@ -57,6 +61,9 @@ async def test_retracted_basis_cannot_support_or_be_reactivated(tmp_path, monkey
             if n == 2:
                 return [("request", {"receiver": HVA, "hypothesis": "H1", "references": [FACT]}), WAIT]
             return [WAIT]
+        if n == 1:
+            return [("read_evidence", {"evidence_id": FACT})]
+        n -= 1
         if n == 1:
             return [("update_claim", {"claims": [{"statement": "observed state", "sources": ["E1"]}]})]
         if n == 2:
@@ -98,6 +105,9 @@ async def test_direction_relation_does_not_replace_claim_ground(tmp_path, monkey
                 return [("request", {"receiver": HVA, "hypothesis": "H1", "references": [FACT]}), WAIT]
             return [WAIT]
         if n == 1:
+            return [("read_evidence", {"evidence_id": FACT})]
+        n -= 1
+        if n == 1:
             return [("update_claim", {"claims": [
                 {"statement": "first", "sources": ["E1"]},
                 {"statement": "second", "sources": ["E1"]}]})]
@@ -121,7 +131,7 @@ async def test_direction_relation_does_not_replace_claim_ground(tmp_path, monkey
 
 
 @pytest.mark.parametrize("kind", ["SUPPORTS", "REFUTES"])
-async def test_direct_evidence_relations_are_atomic_and_native(tmp_path, monkeypatch, kind):
+async def test_direct_evidence_relations_are_independent_and_native(tmp_path, monkeypatch, kind):
     store = SQLiteDomainStore(tmp_path / "direct.db")
     turns = Counter()
     menus = []
@@ -138,6 +148,9 @@ async def test_direct_evidence_relations_are_atomic_and_native(tmp_path, monkeyp
             if n == 2:
                 return [("request", {"receiver": HVA, "hypothesis": "H1", "references": [FACT]}), WAIT]
             return [WAIT]
+        if n == 1:
+            return [("read_evidence", {"evidence_id": FACT})]
+        n -= 1
         if n == 1:
             return [("update_claim", {"claims": [{"statement": "fact", "sources": ["E1"]}],
                                       "relations": [relation, {**relation, "source": "E999"}]})]
@@ -162,20 +175,24 @@ async def test_direct_evidence_relations_are_atomic_and_native(tmp_path, monkeyp
     with store.transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
         actions = [e for e in events if e.get("name") == "update_claim"]
-        assert [a["feedback"]["status"] for a in actions] == ["FAILED", "RECORDED", "UNCHANGED", "FAILED", "FAILED", "FAILED", "FAILED", "FAILED"]
+        assert [a["feedback"]["status"] for a in actions] == ["PARTIAL_SUCCESS", "UNCHANGED", "UNCHANGED", "FAILED", "FAILED", "FAILED", "FAILED", "FAILED"]
         assert actions[0]["feedback"]["errors"][0]["path"] == "relations[1].source"
         assert "observation_id" not in actions[0]["feedback"]["errors"][0]
         assert "line_ranges" not in actions[0]["feedback"]["errors"][0]
-        assert actions[1]["feedback"]["relations_added"] == 1
+        assert actions[0]["feedback"]["relations_added"] == 2
+        assert actions[1]["feedback"]["relations_added"] == 0
         assert actions[2]["feedback"]["relations_added"] == 0
         assert actions[3]["feedback"]["errors"][0]["path"] == "relations[0].target"
         assert actions[4]["feedback"]["errors"][0]["path"] == "relations[0].source"
+        assert actions[4]["feedback"]["errors"][0]["reference"] == "C1@1"
+        assert "nested relations" in actions[4]["feedback"]["errors"][0]["message"]
         assert all(action["feedback"]["errors"][0]["path"] == "relations[0].target" for action in actions[5:7])
         assert actions[7]["feedback"]["errors"][0]["path"] == "relations[0].relation"
         commits = [e for e in events if e["kind"] == "cognition_committed" and e["payload"]["producer"]["role"] == HVA]
-        assert len(commits) == 2
-        assert all(not e["payload"]["claims"] for e in commits)
-        [edge] = commits[0]["payload"]["relations"]
+        assert len(commits) == 3
+        assert len(commits[0]["payload"]["claims"]) == 1
+        assert all(not e["payload"]["claims"] for e in commits[1:])
+        [edge] = commits[1]["payload"]["relations"]
         assert edge["source"]["ref"] == "E1" and edge["relation"] == kind
         assert edge["citation_receipt_ids"]
         from anthill.host import loop
@@ -237,8 +254,94 @@ async def test_direct_evidence_requires_full_content(tmp_path, monkeypatch):
         action = actions[0]
         assert action["feedback"]["status"] == "FAILED"
         assert action["feedback"]["errors"][0]["path"] == "relations[0].source"
-        assert "inspect_evidence" in action["feedback"]["errors"][0]["message"]
+        assert "read_evidence" in action["feedback"]["errors"][0]["message"]
         assert action["feedback"]["errors"][0]["observation_id"] == "O1"
         assert action["feedback"]["errors"][0]["line_ranges"] == [[2, 3]]
         assert not any(e["kind"] == "cognition_committed" and e["payload"]["producer"]["role"] == HVA
                        for e in tx.diagnosis_events(CASE))
+
+
+async def test_partial_claim_graph_on_wire_and_replay(tmp_path, monkeypatch):
+    from anthill.host import loop
+    from anthill.host.legacy_contract import diagnostic_progress
+    from anthill.reasoning.tools import recover_cognition
+
+    store = SQLiteDomainStore(tmp_path / "partial.db")
+    turns = Counter()
+    wires = []
+
+    def link(target, kind="SUPPORTS"):
+        return {"target": target, "relation": kind, "reason": "observed"}
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        if role == GDA:
+            if n == 1:
+                append_observation(store)
+                return [RECORD_SAMPLE,
+                        ("update_hypothesis", {"hypotheses": [{"mechanism": "fault"}]}),
+                        ("update_hypothesis", {"hypotheses": [{"mechanism": "outside assignment"}]})]
+            if n == 2:
+                return [("request", {"receiver": HVA, "hypothesis": "H1@1", "references": [FACT]}), WAIT]
+            return [WAIT]
+        if n == 1:
+            tool = next(t["function"] for t in wires[-1]["tools"] if t["function"]["name"] == "update_claim")
+            assert tool["parameters"]["properties"]["claims"]["maxItems"] == 8
+            assert "local:name" in tool["description"]
+            return [("read_evidence", {"evidence_id": FACT})]
+        if n == 2:
+            return [("update_claim", {"claims": [
+                {"name": "combined", "statement": "combined", "sources": ["local:a", "local:b"],
+                 "relations": [link("H1@1"), link("H2@1"), link("local:a", "REFUTES")]},
+                {"name": "a", "statement": "a", "sources": ["E1"], "relations": [link("local:b")]},
+                {"name": "b", "statement": "b", "sources": ["local:a", "E1"]},
+                {"name": "bad", "statement": "bad", "sources": ["E1", "E999"]},
+                {"name": "later", "statement": "later", "sources": ["local:bad", "local:a"]},
+                {"statement": "blocked", "sources": ["local:later"]},
+                {"statement": None, "sources": ["E1"]},
+            ]})]
+        view = ctx["projection"]
+        result = view["feedback"][0]
+        graph = view["cognition"]
+        if n == 3:
+            assert result["status"] == "PARTIAL_SUCCESS"
+            assert result["claims"] == ["C1@1", "C2@1", "C3@1"]
+            assert [x["status"] for x in result["items"]] == [
+                "SUCCESS", "SUCCESS", "SUCCESS", "FAILED", "BLOCKED", "BLOCKED", "FAILED"]
+            assert result["items"][0]["ref"] == "C1@1" and result["items"][0]["name"] == "combined"
+            assert [r["status"] for r in result["items"][0]["relations"]] == ["SUCCESS", "FAILED", "SUCCESS"]
+            assert any("authorized scope" in e["message"] for e in result["errors"])
+            assert {e["path"] for e in result["errors"]} == {
+                "claims[0].relations[1].target", "claims[3].sources[1]", "claims[4].sources[0]",
+                "claims[5].sources[0]", "claims[6].statement"}
+            assert {x["ref"] for x in graph["nodes"]} == {"H1", "H2", "C1", "C2", "C3"}
+            assert {(x["source"]["ref"], x["target"]["ref"], x["relation"]) for x in graph["relations"]} == {
+                ("E1", "C2", "GROUNDS"), ("E1", "C3", "GROUNDS"), ("C2", "C3", "GROUNDS"),
+                ("C2", "C1", "GROUNDS"), ("C3", "C1", "GROUNDS"), ("C1", "H1", "SUPPORTS"),
+                ("C1", "C2", "REFUTES"), ("C2", "C3", "SUPPORTS")}
+            return [("update_claim", {"claims": [
+                {"ref": "C2@1", "sources": ["C1@1"]},
+                {"ref": "C3@1", "statement": "invalid edit", "sources": ["E999"]},
+                {"statement": "fixed", "sources": ["C1@1", "E1"]},
+            ]})]
+        if n == 4:
+            assert result["claims"] == ["C4@1"]
+            assert {x["version_ref"] for x in graph["nodes"]} == {"H1@1", "H2@1", "C1@1", "C2@1", "C3@1", "C4@1"}
+            assert any("circular" in e["message"] for e in result["errors"])
+            return [("update_claim", {"claims": [
+                {"ref": "C1@1", "relations": [link("H1@1"), link("H1@2")]},
+                {"statement": "invalid", "sources": ["local:a"]},
+            ]})]
+        assert result["status"] == "PARTIAL_SUCCESS" and result["items"][0]["status"] == "UNCHANGED"
+        return [WAIT]
+
+    await diagnose(store, monkeypatch, respond, submitted=wires)
+    with store.transaction(write=False) as tx:
+        actions = [e for e in tx.diagnosis_events(CASE) if e.get("name") == "update_claim"]
+        assert [diagnostic_progress(e) for e in actions] == [True, True, False]
+        first = actions[0]
+        assert loop.dispatch(tx, CASE, first["turn"], first["ordinal"],
+                             roles=None, authorize=None, resolve=None) == first
+        assert len(recover_cognition(tx, CASE)["T0"].claims) == 4

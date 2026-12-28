@@ -17,6 +17,7 @@ from anthill.host.history import (
 )
 from anthill.host.policy import bind_topology, require_current_basis
 from anthill.host.report_authority import current_reports
+from anthill.reasoning.claim_batch import ClaimBatch
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.graph import load_task_graph
 from anthill.reasoning.proposals import Proposal, RecordClaims, RetractRelation, ReviseHypothesis, UpdateClaim, UpdateHypothesis, compile_cognition, inline_sources, proposal_field
@@ -31,18 +32,23 @@ class UpdateClaimTool:
     name = "update_claim"
     input_model = UpdateClaim
     description = (
-        "Create or update at most one Claim per call, or link Evidence directly. Check that the sources "
-        "justify the finding. Omit unused fields instead of passing null.\n"
-        "Create: omit ref and provide a non-empty statement and at least one factual source.\n"
-        '{"claims":[{"statement":"The firewall dropped a DNS reply.","sources":["E1"]}]}\n'
-        "Update: copy the exact current Claim ref and provide at least one non-empty field: statement, "
-        "sources or relations. Use claims[0].relations when the Claim supports or refutes a target.\n"
-        '{"claims":[{"ref":"C1@1","relations":[{"target":"H1@1","relation":"SUPPORTS",'
-        '"reason":"The dropped reply explains the DNS timeout."}]}]}\n'
-        "Direct Evidence: use top-level relations when the evidence itself supports or refutes a target. "
-        "You can omit claims in this case.\n"
-        '{"relations":[{"source":"E1","target":"H1@1","relation":"SUPPORTS",'
-        '"reason":"The firewall log shows a denied DNS reply to the affected client."}]}'
+        "Create or update up to 8 Claims. Check that every source justifies the finding. Omit unused fields. "
+        "Reuse prior findings by exact version. Split only independently useful judgments. "
+        "Use local:name within this call only. Retry only failed or blocked items, replacing successful "
+        "local references with returned versions. For a failed link alone use the returned ref.\n"
+        'Evidence: {"claims":[{"statement":"Port is down.","sources":["E1"]}]}\n'
+        'Claim: {"claims":[{"statement":"Port cannot forward.","sources":["C1@1"]}]}\n'
+        'Combined: {"claims":[{"statement":"Neither uplink forwards.","sources":["C1@1","C2@1"]},'
+        '{"statement":"Backup is also down.","sources":["C1@1","E2"]}]}\n'
+        'Chain: {"claims":[{"name":"a","statement":"Port disabled.","sources":["E1"]},'
+        '{"name":"b","statement":"Link unavailable.","sources":["local:a"]},'
+        '{"statement":"Only path unavailable.","sources":["local:b","E2"],"relations":['
+        '{"target":"H1@1","relation":"SUPPORTS","reason":"No alternate path."}]}]}\n'
+        'Revise: {"claims":[{"ref":"C1@1","statement":"Port is up.","sources":["E3"]}]}\n'
+        'Link only: {"claims":[{"ref":"C1@1","relations":[{"target":"H1@1","relation":"REFUTES",'
+        '"reason":"Port is up."}]}]}\n'
+        'Direct Evidence: {"relations":[{"source":"E1","target":"H1@1","relation":"SUPPORTS",'
+        '"reason":"Port disabled."}]}'
     )
     foldable = True
     resident_fields = ()
@@ -52,23 +58,13 @@ class UpdateClaimTool:
 
     def _validate_and_execute(self, arguments, context):
         try:
-            proposal = self.input_model.model_validate(arguments)
-        except ValidationError as error:
-            return {"status": "FAILED", "errors": [
-                {"path": _input_path(issue["loc"]), "message": issue["msg"]}
-                for issue in error.errors()
-            ]}
-        return self._execute(proposal, context)
-
-    def _execute(self, proposal, context):
-        try:
-            return context.public(context.update(proposal))
-        except ReferenceIssue as error:
-            return context.public({"status": "FAILED", "errors": [{
-                "path": error.field, "message": error.guidance,
-                **{key: error.details[key] for key in ("current_ref", "observation_id", "line_ranges")
-                   if key in error.details},
-            }]})
+            batch = ClaimBatch(arguments)
+        except ValueError as error:
+            return {"status": "FAILED", "errors": [{"path": "$", "message": str(error)}]}
+        if not batch.rows and not batch.links:
+            feedback = batch.feedback()
+            return context.public(feedback) if any("reference" in e for e in batch.errors) else feedback
+        return context.public(context.update(batch))
 
 
 class UpdateHypothesisTool:
@@ -319,7 +315,7 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
             state, commit, fields, evidence, structure_version,
             partial(require_content, received_content(tx, case_id, actor)),
         )
-        if not isinstance(proposal, UpdateClaim):
+        if not isinstance(proposal, ClaimBatch):
             return
         claims = {**state.claims, **{row.ref: row for row in commit.claims}}
         relations = (*state.active_relations, *(edge for edge in commit.relations
@@ -360,6 +356,35 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
         raise ContractViolation("INACTIVE_COGNITION_CALL")
     index = len(tx.actions(case_id, turn))
     call_identity = reply["tool_calls"][index]["id"]
+    if isinstance(proposal, UpdateClaim):
+        proposal = ClaimBatch(proposal.model_dump(mode="json", exclude_unset=True))
+    if isinstance(proposal, ClaimBatch):
+        call = (turn, call_identity)
+        if state.committed(call):
+            event = next(e for e in tx.cognition_events(case_id, state.task_id)
+                         if e["kind"] == "cognition_committed" and e["payload"]["invocation"] == turn
+                         and e["payload"]["tool_call_id"] == call_identity)
+            if event.get("batch_digest") != proposal.digest:
+                raise ContractViolation("COGNITION_CALL_CONFLICT")
+            return event["batch_feedback"]
+
+        def content_details(ref):
+            _, span = evidence_source(tx, case_id, ref)
+            return dict(observation_id=span.observation_id, line_ranges=[[span.start_line, span.end_line]])
+
+        stage = partial(stage_cognition, state, producer=producer, tool_call=call,
+                        allowed_targets=(), resolve_material=bound,
+                        citation_receipts=receipts, assigned_hypotheses=assigned_hypotheses(tx, case_id, actor))
+        prior, edges = dict(state.claims), state.relations
+        commit = proposal.stage(state, stage, validate_relations, content_details, bind_version)
+        result = proposal.feedback(commit, prior, edges, state.retracted)
+        if commit:
+            changed = bool(result["relations_added"] or any(prior.get(c.ref) != c for c in commit.claims))
+            tx.record(case_id, kind="cognition_committed", task_id=state.task_id, changed=changed,
+                      relations_added=result["relations_added"], payload=commit.model_dump(mode="json"),
+                      batch_digest=proposal.digest, batch_feedback=result)
+        return result
+
     if isinstance(proposal, UpdateHypothesis):
         data = {"hypotheses": []}
         for row in proposal.hypotheses:
@@ -367,43 +392,12 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
             if "sources" in item:
                 item["basis_refs"] = item.pop("sources")
             data["hypotheses"].append(item)
-    elif isinstance(proposal, UpdateClaim):
-        data = {"claims": [], "relations": []}
-        inline = {}
-        relation_paths = []
-        for index, relation in enumerate(proposal.relations):
-            if not fullmatch(r"(?:claim|hyp):[^@]+@[1-9][0-9]*", relation.target):
-                raise ReferenceIssue("COGNITION_REF", "WRONG_TYPE", f"relations[{index}].target", relation.target,
-                                     guidance="Use an exact delivered Claim or assigned Hypothesis version.")
-            data["relations"].append({"source_ref": relation.source, "target_ref": relation.target,
-                                      "relation": relation.relation, "reason": relation.reason})
-            relation_paths.append(None)
-        for index, row in enumerate(proposal.claims):
-            for j, source in enumerate(row.sources):
-                if source.startswith(("claim:", "hyp:")) and not fullmatch(r"claim:[^@]+@[1-9][0-9]*", source):
-                    raise ReferenceIssue("CLAIM", "WRONG_TYPE", f"claims[{index}].sources[{j}]", source,
-                                         guidance="Use an exact Claim version or factual evidence, not a hypothesis.")
-            for j, relation in enumerate(row.relations):
-                if not fullmatch(r"(?:claim|hyp):[^@]+@[1-9][0-9]*", relation.target):
-                    raise ReferenceIssue("COGNITION_REF", "WRONG_TYPE", f"claims[{index}].relations[{j}].target", relation.target,
-                                         guidance="Use an exact delivered Claim or assigned Hypothesis version.")
-            item = row.model_dump(mode="json", exclude_unset=True, exclude={"relations"})
-            if "sources" in item:
-                item["basis_refs"] = item.pop("sources")
-            if row.relations and "ref" not in item:
-                item["ref"] = f"local:_update_claim_{index}"
-            data["claims"].append(item)
-            for j, relation in enumerate(row.relations):
-                inline[len(data["relations"])] = index
-                relation_paths.append((index, j))
-                data["relations"].append({"source_ref": item["ref"], "target_ref": relation.target,
-                                          "relation": relation.relation, "reason": relation.reason})
     else:
         data = compile_cognition(proposal)
     task = tx.get(case_id).task
     call = (turn, call_identity)
     previous = state.committed(call)
-    if previous is not None and isinstance(proposal, (UpdateHypothesis, UpdateClaim)):
+    if previous is not None and isinstance(proposal, UpdateHypothesis):
         events = tx.cognition_events(case_id, state.task_id)
         position = next(i for i, event in enumerate(events)
                         if event["kind"] == "cognition_committed"
@@ -422,35 +416,19 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
             allowed_targets=task.allowed_fault_targets, resolve_material=bound,
             bind_version=bind_version, citation_receipts=receipts,
             assigned_hypotheses=assigned_hypotheses(tx, case_id, actor),
-            inline_claim_sources=inline if isinstance(proposal, UpdateClaim) else inline_sources(proposal),
+            inline_claim_sources=inline_sources(proposal),
             validate_relations=validate_relations,
             strict_hypothesis_batch=isinstance(proposal, UpdateHypothesis),
-            strict_claim_batch=isinstance(proposal, UpdateClaim),
         )
     except ReferenceIssue as error:
-        if isinstance(proposal, UpdateClaim):
-            if error.code == "EVIDENCE_CONTENT_REQUIRED":
-                _, span = evidence_source(tx, case_id, error.ref)
-                error.details.update(observation_id=span.observation_id,
-                                     line_ranges=[[span.start_line, span.end_line]])
+        if isinstance(proposal, UpdateHypothesis):
             error.field = error.field.replace(".basis_refs", ".sources")
-            if error.field.startswith("relations["):
-                number = int(error.field.partition("[")[2].partition("]")[0])
-                suffix = error.field.split("].", 1)[1].removesuffix("_ref")
-                if relation_paths[number] is None:
-                    error.field = f"relations[{number}].{suffix}"
-                else:
-                    i, j = relation_paths[number]
-                    error.field = f"claims[{i}].relations[{j}]" + (f".{suffix}" if suffix != "source" else "")
+            if match := fullmatch(r"hypotheses\[(\d+)\]\.fault_targets\[\d+\]", error.field):
+                targets = proposal.hypotheses[int(match[1])].fault_targets
+                if targets and error.ref in targets:
+                    error.field = f"hypotheses[{match[1]}].fault_targets[{targets.index(error.ref)}]"
         else:
-            if isinstance(proposal, UpdateHypothesis):
-                error.field = error.field.replace(".basis_refs", ".sources")
-                if match := fullmatch(r"hypotheses\[(\d+)\]\.fault_targets\[\d+\]", error.field):
-                    targets = proposal.hypotheses[int(match[1])].fault_targets
-                    if targets and error.ref in targets:
-                        error.field = f"hypotheses[{match[1]}].fault_targets[{targets.index(error.ref)}]"
-            else:
-                error.field = proposal_field(proposal, error.field, error.ref)
+            error.field = proposal_field(proposal, error.field, error.ref)
         if (isinstance(proposal, RecordClaims) and error.field.startswith("relations[")
                 and error.field.endswith((".source", ".target"))
                 and sum(c.name == error.ref for c in proposal.claims) == 1):
@@ -475,14 +453,6 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
                      if e["kind"] == "cognition_committed"
                      and (e["payload"]["invocation"], e["payload"]["tool_call_id"]) == call)
         changed, relations_added = event["changed"], event.get("relations_added", 0)
-    if isinstance(proposal, UpdateClaim):
-        result = {"status": "RECORDED" if changed else "UNCHANGED",
-                  "claims": [f"{row.ref}@{row.version}" for row in commit.claims],
-                  "relations_added": relations_added}
-        if any(edge.ref in before.retracted for edge in commit.relations):
-            result["message"] = ("Previously retracted sources or links remain inactive. "
-                                 "Add a different valid source or create a revised Claim if needed.")
-        return result
     if isinstance(proposal, UpdateHypothesis):
         results = []
         for item, row in zip(proposal.hypotheses, commit.hypotheses):

@@ -15,14 +15,15 @@ from anthill.tools.registry import is_feedback_entry, register_feedback_tool
 PRODUCER = Producer(role="diagnosis.verifier", instance_handle="one")
 
 
-def test_single_claim_or_direct_evidence_contract():
+def test_batch_claim_or_direct_evidence_contract():
     _, entry = register_feedback_tool(UpdateClaimTool(), Mock())
     schema = entry[0]["function"]["parameters"]
-    assert schema["properties"]["claims"]["maxItems"] == 1
+    assert schema["properties"]["claims"]["maxItems"] == 8
     claim = {"statement": "DNS replies are blocked.", "sources": ["E1", "E2"]}
     UpdateClaim(claims=[claim])
+    UpdateClaim(claims=[claim] * 8)
     with pytest.raises(ValidationError):
-        UpdateClaim(claims=[claim, {"statement": "No route.", "sources": ["E3"]}])
+        UpdateClaim(claims=[claim] * 9)
     with pytest.raises(ValidationError):
         UpdateClaim()
     UpdateClaim(relations=[{"source": "E1", "target": "H1@1", "relation": "SUPPORTS",
@@ -90,3 +91,100 @@ def test_claim_update_versions_and_atomic_batch():
     with pytest.raises(ReferenceIssue):
         stage([{"ref": ref + "@2", "basis_refs": ["E1"]}], "6",
               Producer(role="diagnosis.verifier", instance_handle="another"))
+
+
+def stage_batch(claims, state=None, call="1", actor=PRODUCER):
+    from functools import partial
+    from anthill.reasoning.claim_batch import ClaimBatch
+
+    state = state or EpistemicState(case_id="case", task_id="task")
+    prior, edges = dict(state.claims), state.relations
+    batch = ClaimBatch({"claims": claims})
+    stage = partial(stage_cognition, state, producer=actor, tool_call=("turn", call),
+                    allowed_targets=set(), resolve_material=lambda ref, field: BoundRef(ref=ref, version=ref),
+                    strict_claim_batch=True)
+
+    def bind(ref, field, version, kind):
+        if ref.partition("@")[2] != str(version):
+            raise ReferenceIssue(kind, "STALE", field, ref)
+
+    commit = batch.stage(state, stage, lambda *_: None, None, bind)
+    return state, batch.feedback(commit, prior, edges)
+
+
+def finding(name, *sources):
+    return {"name": name, "statement": name, "sources": sources or ("E1",)}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cycles_and_blocked_descendants_are_order_independent(reverse):
+    claims = [finding("a", "E1", "local:b"), finding("b", "local:c"), finding("c", "local:a"),
+              finding("other", "local:b"), finding("self", "local:self"),
+              finding("valid"), finding("derived", "local:valid"), finding("tail", "local:other")]
+    state, result = stage_batch(claims[::-1] if reverse else claims)
+    assert {i["name"]: i["status"] for i in result["items"]} == {
+        "a": "FAILED", "b": "FAILED", "c": "FAILED", "other": "BLOCKED", "self": "FAILED",
+        "valid": "SUCCESS", "derived": "SUCCESS", "tail": "BLOCKED"}
+    assert len(state.claims) == 2 and len(state.relations) == 2
+
+
+def test_duplicate_identities_and_wrong_owner():
+    state, first = stage_batch([finding("a"), finding("a"), finding("b", "local:a"), finding("good"),
+                                finding("C1"), finding("missing", "local:none")])
+    assert [i["status"] for i in first["items"]] == ["FAILED", "FAILED", "BLOCKED", "SUCCESS", "FAILED", "FAILED"]
+    ref = first["claims"][0]
+    edit = {"ref": ref, "sources": ["E2"]}
+    _, result = stage_batch([edit, edit, {**finding("new"), "ref": ref}], state, "2")
+    assert result["status"] == "FAILED" and len(result["errors"]) == 3
+    _, result = stage_batch([edit, finding("independent")], state, "3",
+                            PRODUCER.model_copy(update={"instance_handle": "other"}))
+    assert result["status"] == "PARTIAL_SUCCESS"
+    assert "you produced" in result["errors"][0]["message"]
+    assert len(state.claims) == len(state.relations) == 2
+
+
+def test_malformed_link_does_not_discard_finding_or_sibling_link():
+    row = {**finding("a"), "relations": [
+        {"target": "local:b", "relation": "SUPPORTS"},
+        {"target": "local:b", "relation": "REFUTES", "reason": "observed"},
+        {"target": "local:bad", "relation": "REFUTES", "reason": "observed"}]}
+    state, result = stage_batch([row, finding("b"), {**finding("bad"), "extra": True}])
+    assert result["status"] == "PARTIAL_SUCCESS"
+    assert [i["status"] for i in result["items"][0]["relations"]] == ["FAILED", "SUCCESS", "BLOCKED"]
+    assert result["errors"][0]["path"] == "claims[0].relations[0].reason"
+    assert len(state.claims) == 2 and len(state.relations) == 3
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("valid", [False, True])
+def test_mixed_revision_does_not_rebind_or_lose_prior_sources(reverse, valid):
+    state, first = stage_batch([finding("original")])
+    ref = first["claims"][0]
+    revision = {"ref": ref, "statement": "changed", "sources": ["E1" if valid else "claim:missing@1"]}
+    rows = [finding("derived", ref), revision]
+    _, result = stage_batch(rows[::-1] if reverse else rows, state, "2")
+    assert result["status"] == "PARTIAL_SUCCESS"
+    assert {row.statement for row in state.claims.values()} == (
+        {"changed"} if valid else {"original", "derived"})
+    assert all(e.source.version == 1 for e in state.relations if e.source.ref.startswith("claim:"))
+
+
+def test_limits_and_unrecognized_fields_fail_closed():
+    from anthill.reasoning.claim_batch import ClaimBatch
+
+    for raw in ({"claims": [finding("x")] * 9}, {"claims": "oops"}, {"claims": [finding("x")], "extra": 1},
+                {"claims": [dict(finding("x"), relations=[{}] * 16)], "relations": [{}]}):
+        with pytest.raises(ValueError):
+            ClaimBatch(raw)
+    bad = [{**finding(k), k: []} for k in ("supports", "refutes", "revise")]
+    state, result = stage_batch(bad + [finding("legit")])
+    assert [row["status"] for row in result["items"]] == ["FAILED"] * 3 + ["SUCCESS"]
+    assert len(state.claims) == 1
+
+
+def test_two_node_cycle_does_not_reject_directional_cycles():
+    a = dict(finding("a"), relations=[{"relation": "SUPPORTS", "target": "local:b", "reason": "a"}])
+    b = dict(finding("b"), relations=[{"relation": "REFUTES", "target": "local:a", "reason": "b"}])
+    state, result = stage_batch([a, b, finding("c", "local:d"), finding("d", "local:c")])
+    assert [item["status"] for item in result["items"]] == ["SUCCESS"] * 2 + ["FAILED"] * 2
+    assert len(state.claims) == 2 and len(state.relations) == 4
