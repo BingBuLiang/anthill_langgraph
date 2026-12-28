@@ -832,6 +832,12 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         active = tx.active_request(case_id, actor)
         if active in requests and formal_request(tx, case_id, active) in assigned:
             request = tx.message(case_id, active)
+        # The first confirmed REQUEST may still be in this input's inbox.
+        target = request["hypothesis"] if request else None
+        if target is None and len(assigned) == 1:
+            (target,) = assigned
+        if target in graph_pins:
+            graph["focus"] = public_refs({"ref": target}, aliases)["ref"]
     if request or (role == GENERAL and owns_diagnostic_task(tx, case_id, actor)):
         entries = tx.ledger_entries(case_id, instance["task_id"])
         if handoff and role == GENERAL:

@@ -16,6 +16,7 @@ from pydantic import BaseModel, ValidationError
 from anthill.agents.models import AgentBlueprint
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.context.capacity import MAX_INPUT_BYTES, check_wire_size, measure_request
+from anthill.context.cognition_projection import cognition_tree
 from anthill.context.decision_source import decision_manifest
 from anthill.context.feedback import user_message_context
 from anthill.contracts.base import strict_json
@@ -261,6 +262,9 @@ class OpenAIStructuredModel:
                 current.pop("native_history")
             context = {**context, "projection": current}
         if not intake:
+            if "cognition" in projection:
+                tree = cognition_tree(context)
+                context = {**context, "projection": {**context["projection"], "cognition": tree}}
             context = user_message_context(context)
         messages = [
             {"role": "system", "content": instructions},
@@ -363,6 +367,11 @@ class OpenAIStructuredModel:
                         # Restore private receipt identities only after exact SDK wire comparison.
                         refs = context["projection"]["material_refs"]
                         wire_context["projection"]["material_refs"] = refs
+                    if not intake and "cognition" in context["projection"]:
+                        # Bind the verified wire tree to the same flat view the Host revalidates.
+                        if wire_context["projection"]["cognition"] != cognition_tree(context):
+                            raise _unsent("SDK_WIRE_CONTENT_CHANGED")
+                        wire_context["projection"]["cognition"] = context["projection"]["cognition"]
                     self.validate_input(wire_context)
                     if getattr(revision, "decisions", None) is not None:
                         decision = decision_manifest(revision, wire_context, actual["tools"])

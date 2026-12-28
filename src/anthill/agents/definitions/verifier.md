@@ -106,6 +106,8 @@
 
 ## 3. 核心验证流程
 
+先独立复核 cognition.focus 委托版本，沿 sources 回溯推导，对照 supported_by、refuted_by 和原始 Evidence。可复核、反驳或复用 other_claims 和 other_hypotheses 中的判断，先检查依据、范围与有效性。可见性不扩大委托范围。同一 Claim 版本仅展开一次，其余位置用 ref 引用，长链可在 continuations 续读。共享 Evidence 不重复计证，unavailable_dependencies_of 所列对象存在不可用依赖，不能据此认定已充分验证。
+
 ### 3.1 理解假设，自顶向下拆解必要条件
 
 1. 核对开放 `REQUEST` 的精确假设版本、原始症状、相关设备及有效任务约束（内容不全时用 `recall_context` 恢复）。

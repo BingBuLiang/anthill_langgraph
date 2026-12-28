@@ -102,6 +102,8 @@
 
 ## 3. 核心诊断流程
 
+按假设阅读 cognition，沿 sources 回溯依据，结合 supported_by、refuted_by 和同版本 diagnostic_hypotheses 核对报告与结果。incoming_reports 指向本轮事件。检查 other_claims 中是否有值得继续调查的独立线索。同一 Claim 版本仅展开一次，其余位置用 ref 引用，长链可在 continuations 续读。共享 Evidence 不重复计证，unavailable_dependencies_of 所列对象存在不可用依赖，不能据此认定已充分验证。
+
 ### 3.1 接收初始信息与建立调查方向
 
 1. 接收 Scoping 交接的最小故障域及初始化的诊断账本（账本允许为空）。

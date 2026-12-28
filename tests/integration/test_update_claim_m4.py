@@ -67,8 +67,14 @@ async def test_retracted_basis_cannot_support_or_be_reactivated(tmp_path, monkey
         if n == 1:
             return [("update_claim", {"claims": [{"statement": "observed state", "sources": ["E1"]}]})]
         if n == 2:
-            return [("retract_relation", {"relation_ref": "rel:1", "reason": "incorrect basis"})]
+            [claim] = ctx["projection"]["cognition"]["other_claims"]
+            [source] = claim["sources"]
+            assert source["ref"] == "E1" and source["relation_ref"] == "rel:1"
+            return [("retract_relation", {"relation_ref": source["relation_ref"],
+                                          "reason": "incorrect basis"})]
         if n == 3:
+            [claim] = ctx["projection"]["cognition"]["other_claims"]
+            assert claim["ref"] == "C1@1" and not claim.get("sources")
             return [("update_claim", {"claims": [{"ref": "C1@1", "relations": [
                 {"target": "H1@1", "relation": "SUPPORTS", "reason": "observed"}]}]})]
         if n == 4:
@@ -305,6 +311,23 @@ async def test_partial_claim_graph_on_wire_and_replay(tmp_path, monkeypatch):
         view = ctx["projection"]
         result = view["feedback"][0]
         graph = view["cognition"]
+        assert graph["focus"] == graph["hypotheses"][0]["ref"] == "H1@1"
+        assert graph["other_hypotheses"][0]["ref"] == "H2@1"
+        assert "nodes" not in graph and "relations" not in graph
+        pins, edges = [], []
+
+        def visit(node):
+            if "statement" in node or "mechanism" in node:
+                pins.append(node["ref"])
+            fields = {"sources": "GROUNDS", "supported_by": "SUPPORTS", "refuted_by": "REFUTES"}
+            for field, kind in fields.items():
+                for child in node.get(field, ()):
+                    edges.append((child["ref"], node["ref"], kind))
+                    visit(child)
+
+        for root in graph["hypotheses"] + graph["other_hypotheses"] + graph["other_claims"]:
+            visit(root)
+        assert len(pins) == len(set(pins))
         if n == 3:
             assert result["status"] == "PARTIAL_SUCCESS"
             assert result["claims"] == ["C1@1", "C2@1", "C3@1"]
@@ -316,11 +339,12 @@ async def test_partial_claim_graph_on_wire_and_replay(tmp_path, monkeypatch):
             assert {e["path"] for e in result["errors"]} == {
                 "claims[0].relations[1].target", "claims[3].sources[1]", "claims[4].sources[0]",
                 "claims[5].sources[0]", "claims[6].statement"}
-            assert {x["ref"] for x in graph["nodes"]} == {"H1", "H2", "C1", "C2", "C3"}
-            assert {(x["source"]["ref"], x["target"]["ref"], x["relation"]) for x in graph["relations"]} == {
-                ("E1", "C2", "GROUNDS"), ("E1", "C3", "GROUNDS"), ("C2", "C3", "GROUNDS"),
-                ("C2", "C1", "GROUNDS"), ("C3", "C1", "GROUNDS"), ("C1", "H1", "SUPPORTS"),
-                ("C1", "C2", "REFUTES"), ("C2", "C3", "SUPPORTS")}
+            assert set(pins) == {"H1@1", "H2@1", "C1@1", "C2@1", "C3@1"}
+            assert len(edges) == 8
+            assert set(edges) == {
+                ("E1", "C2@1", "GROUNDS"), ("E1", "C3@1", "GROUNDS"), ("C2@1", "C3@1", "GROUNDS"),
+                ("C2@1", "C1@1", "GROUNDS"), ("C3@1", "C1@1", "GROUNDS"), ("C1@1", "H1@1", "SUPPORTS"),
+                ("C1@1", "C2@1", "REFUTES"), ("C2@1", "C3@1", "SUPPORTS")}
             return [("update_claim", {"claims": [
                 {"ref": "C2@1", "sources": ["C1@1"]},
                 {"ref": "C3@1", "statement": "invalid edit", "sources": ["E999"]},
@@ -328,7 +352,7 @@ async def test_partial_claim_graph_on_wire_and_replay(tmp_path, monkeypatch):
             ]})]
         if n == 4:
             assert result["claims"] == ["C4@1"]
-            assert {x["version_ref"] for x in graph["nodes"]} == {"H1@1", "H2@1", "C1@1", "C2@1", "C3@1", "C4@1"}
+            assert set(pins) == {"H1@1", "H2@1", "C1@1", "C2@1", "C3@1", "C4@1"}
             assert any("circular" in e["message"] for e in result["errors"])
             return [("update_claim", {"claims": [
                 {"ref": "C1@1", "relations": [link("H1@1"), link("H1@2")]},
