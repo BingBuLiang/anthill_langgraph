@@ -159,11 +159,11 @@ class OpenAIStructuredModel:
         self, trace: ModelTrace, *, api_key: str | None, base_url: str | None,
         model: str | None, roles: AgentRoleRegistry, deepseek_thinking: bool = True,
         context_limit_tokens: int | None = None, provider_context_tokens: int | None = None,
-        max_input_bytes: int | None = None,
+        max_input_bytes: int | None = None, max_output_tokens: int | None = None,
         provider_input_token_count: Callable[[list[dict], list[dict]], int] | None = None,
         validate_input: Callable[[dict], None] | None = None,
     ) -> None:
-        for value in (context_limit_tokens, provider_context_tokens, max_input_bytes):
+        for value in (context_limit_tokens, provider_context_tokens, max_input_bytes, max_output_tokens):
             if value is not None and (type(value) is not int or value < 1):
                 raise ValueError("provider limits must be positive integers")
         self._trace = trace
@@ -172,7 +172,8 @@ class OpenAIStructuredModel:
         self._model = model
         self._roles = roles
         self._thinking = deepseek_thinking if is_deepseek_endpoint(base_url) else None
-        self._max_output = THINKING_MAX_OUTPUT_TOKENS if self._thinking else MAX_OUTPUT_TOKENS
+        default_output = THINKING_MAX_OUTPUT_TOKENS if self._thinking else MAX_OUTPUT_TOKENS
+        self._max_output = max_output_tokens if max_output_tokens is not None else default_output
         self._input_limit = max_input_bytes or MAX_INPUT_BYTES
         self._context_limit = min((v for v in (context_limit_tokens, provider_context_tokens)
                                    if v is not None), default=None)
