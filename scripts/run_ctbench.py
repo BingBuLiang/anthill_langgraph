@@ -175,6 +175,7 @@ async def _diagnose(
     context_limit = _positive_int(config, "ANTHILL_MODEL_CONTEXT_TOKENS", 0)
     if context_limit < 1:
         raise ValueError("ANTHILL_MODEL_CONTEXT_TOKENS is required for model execution.")
+    max_output_tokens = _positive_int(config, "ANTHILL_MAX_OUTPUT_TOKENS", 0) or None
     app_input_limit = config.get("ANTHILL_MAX_INPUT_BYTES")
     if provider_input_token_count is None and (directory := config.get("ANTHILL_TOKENIZER_DIR")):
         if not args.model:
@@ -184,7 +185,8 @@ async def _diagnose(
     def backend(trace: DiagnosisTrace, roles: AgentRoleRegistry) -> OpenAIStructuredModel:
         return OpenAIStructuredModel(
             trace, api_key=api_key, base_url=base_url, model=args.model, deepseek_thinking=thinking,
-            roles=roles, context_limit_tokens=context_limit,
+            roles=roles, context_limit_tokens=context_limit, max_output_tokens=max_output_tokens,
+            reasoning_effort=config.get("ANTHILL_REASONING_EFFORT", "").strip() or None,
             provider_context_tokens=_positive_int(config, "ANTHILL_PROVIDER_CONTEXT_TOKENS", 0) or None,
             provider_input_token_count=provider_input_token_count,
             max_input_bytes=int(app_input_limit) if app_input_limit is not None else None,

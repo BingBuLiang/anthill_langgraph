@@ -47,10 +47,33 @@ async def test_structured_model_thinking_request(monkeypatch, role, base_url, th
     [wire] = requests
     assert body["tool_calls"][0]["function"]["name"] == "wait"
     assert finish == "tool_calls" and "response_format" not in wire
+    assert "reasoning_effort" not in wire
     assert wire["max_tokens"] == (16000 if on_wire == "enabled" else 6000)
     assert wire["tool_choice"] == "auto"  # A role may suspend without issuing a tool call.
     assert wire.get("thinking") == ({"type": on_wire} if on_wire else None)
     assert wire.get("temperature") == (None if on_wire == "enabled" else 0)
+
+
+@pytest.mark.parametrize(("input_tokens", "expected"), [(100, 32000), (2000, 30768)])
+async def test_output_budget_respects_context(monkeypatch, input_tokens, expected):
+    roles = AgentRoleRegistry.from_package()
+    model = OpenAIStructuredModel(
+        Trace(), api_key=KEY, base_url="https://offline.invalid/v1", model="mock", roles=roles,
+        context_limit_tokens=32768, max_output_tokens=32000, reasoning_effort="none",
+        provider_input_token_count=lambda *_: input_tokens,
+    )
+    requests = []
+
+    async def mock(request):
+        requests.append(json.loads(request.content))
+        return completion(request)
+
+    install_transport(monkeypatch, mock)
+    await model.invoke(roles.get("diagnosis.scoping"), {"instance_handle": "i:fixture"}, WAIT, 32768)
+    [wire] = requests
+    assert wire["max_tokens"] == expected
+    assert wire["reasoning_effort"] == "none"
+    assert "thinking" not in wire and wire["temperature"] == 0
 
 
 async def test_transport_retry_is_metered_and_bounded(monkeypatch):
