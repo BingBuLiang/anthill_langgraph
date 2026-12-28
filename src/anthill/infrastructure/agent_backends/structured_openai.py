@@ -160,6 +160,7 @@ class OpenAIStructuredModel:
         model: str | None, roles: AgentRoleRegistry, deepseek_thinking: bool = True,
         context_limit_tokens: int | None = None, provider_context_tokens: int | None = None,
         max_input_bytes: int | None = None, max_output_tokens: int | None = None,
+        reasoning_effort: str | None = None,
         provider_input_token_count: Callable[[list[dict], list[dict]], int] | None = None,
         validate_input: Callable[[dict], None] | None = None,
     ) -> None:
@@ -171,6 +172,7 @@ class OpenAIStructuredModel:
         self._base_url = base_url
         self._model = model
         self._roles = roles
+        self._reasoning_effort = reasoning_effort
         self._thinking = deepseek_thinking if is_deepseek_endpoint(base_url) else None
         default_output = THINKING_MAX_OUTPUT_TOKENS if self._thinking else MAX_OUTPUT_TOKENS
         self._max_output = max_output_tokens if max_output_tokens is not None else default_output
@@ -272,6 +274,8 @@ class OpenAIStructuredModel:
             "model": model, "tool_choice": "required" if intake and not self._thinking else "auto",
         }
         settings = {}
+        if self._reasoning_effort is not None:
+            settings["reasoning_effort"] = expected["reasoning_effort"] = self._reasoning_effort
         if self._thinking is not None:
             expected["thinking"] = {"type": "enabled" if self._thinking else "disabled"}
             settings["extra_body"] = {"thinking": expected["thinking"]}
