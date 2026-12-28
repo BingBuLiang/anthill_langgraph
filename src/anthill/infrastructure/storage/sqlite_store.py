@@ -616,6 +616,13 @@ class DomainTransaction:
         row = self._one("SELECT owner, limits FROM cases WHERE case_id=?", case_id)
         return row["owner"], loads(row["limits"]) if row["limits"] else None
 
+    def enter_finalization(self, case_id):
+        self._db.execute(
+            "UPDATE cases SET limits=json_set(limits, '$.phase', 'FINALIZING') WHERE case_id=?",
+            (case_id,),
+        )
+        self.record(case_id, kind="phase_changed", phase="FINALIZING")
+
     def initialize_execution(self, case_id: str, owner: str, limits: dict) -> None:
         result = self._db.execute(
             "UPDATE cases SET owner=?, limits=? WHERE case_id=? AND owner IS NULL",

@@ -4,7 +4,6 @@ import logging
 from contextlib import nullcontext
 from re import fullmatch
 from sqlite3 import DatabaseError
-from time import time
 
 from pydantic import ValidationError
 
@@ -32,6 +31,7 @@ from anthill.host.legacy_contract import (
     savepointless_action,
     validation_rejection,
 )
+from anthill.host.time_budget import finalizing, now as time
 from anthill.host.tools import ACTIONS, enabled_actions, tool_arguments, validate_action
 from anthill.tools import FeedbackError, ToolFeedback
 from anthill.tools.registry import feedback_metadata, is_external_entry, is_feedback_entry
@@ -246,6 +246,9 @@ def _finish(tx, case_id, actor, args, identity, admit_finish, authorize):
     owner, limits = tx.execution(case_id)
     if owner != actor or admit_finish is None or not authorize(tx, case_id, actor, "finish", actor):
         raise ValueError("POLICY_DENIED")
+    if args.reason == "TIME_BUDGET" and not finalizing(limits, time()):
+        return {"outcome": "REJECTED", "reason_code": "NOT_FINALIZING",
+                "guidance": "TIME_BUDGET is available only in FINALIZING. Continue investigating."}
     journal = tx.diagnosis_events(case_id)
     _, reply, _ = tx.turn(case_id, identity[0])
     if len(reply["tool_calls"]) != 1:
@@ -331,6 +334,14 @@ def dispatch(
             call, exposed, resolve_material=lambda data: bind_refs(tx, case_id, actor, name, data),
         )
         args = validate_action(name, args)
+        if finalizing(limits, time()):
+            if name == "request":
+                raise ContractViolation("FINALIZATION_NO_REQUEST")
+            items = args.get("hypotheses")
+            if name == "update_hypothesis" and isinstance(items, list) and any(
+                isinstance(item, dict) and not item.get("ref") for item in items
+            ):
+                raise ContractViolation("FINALIZATION_NO_HYPOTHESIS")
         if "menu" in invocation and name not in invocation["menu"]:
             # No inbound request was offered. Do not disclose other agents' requests.
             if name == "report":

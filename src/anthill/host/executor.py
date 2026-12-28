@@ -1,7 +1,6 @@
 """Bind authorised domain operations to the Case runtime."""
 
 from functools import partial
-from time import time
 
 from anthill.case.ledger import LedgerCapability, LedgerTool, UpdateLedger
 from anthill.case.tools import DiagnosisCapability, SaveDiagnosisTool
@@ -21,6 +20,7 @@ from anthill.host.coverage import orphan_devices
 from anthill.host.finish import FinishDiagnosisTool
 from anthill.host.inference import current_attempt
 from anthill.host.report_authority import admit_report
+from anthill.host.time_budget import now as time, time_view
 from anthill.case.results import propose_result
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillService
 from anthill.knowledge.tools import LoadSkillTool
@@ -191,6 +191,13 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
             if project and orphan_devices(tx, case_id, rows[actor]["task_id"]):
                 raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
             validate_projection(tx, case_id, actor, owner, context, resolve, authorize, project)
+            if limits.get("finalization_reserve_seconds"):
+                expected = time_view(limits, time())
+                if not expected["remaining_seconds"]:
+                    raise PermissionDenied("MODEL_INPUT_INACTIVE")
+                view = context.get("time_budget", {})
+                if any(view.get(k) != expected[k] for k in ("phase", "finalization_reserve_seconds")):
+                    raise PermissionDenied("MODEL_INPUT_STALE")
         except Exception as exc:
             error = exc
     if error is not None:

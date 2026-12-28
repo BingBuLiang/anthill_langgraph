@@ -1,9 +1,9 @@
 """Host-side synchronization of confirmed configuration discoveries."""
 
 import logging
-from time import time
 
 from anthill.case.ledger import ensure_visible_features, staged_features, visible_features
+from anthill.host.time_budget import now as time
 from anthill.host import history
 from anthill.host.instances import ROOT_TASK
 from anthill.host.policy import owns_diagnostic_task

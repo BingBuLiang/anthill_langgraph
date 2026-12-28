@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from hashlib import sha256
 from json import dumps
 from sqlite3 import DatabaseError
-from time import time
 from uuid import uuid4
 
 from anthill.agents.models import AgentBlueprint
@@ -78,6 +77,9 @@ from anthill.host.inference import Attempt
 from anthill.host.instances import Agent
 from anthill.host.pos_wink import evaluate as evaluate_pos_wink
 from anthill.host.pos_wink import outbound_signature
+from anthill.host.time_budget import (
+    NOTICES, DiagnosisPhase, allowance, finalizing, now as time, running_clock, time_view,
+)
 from anthill.host.tools import (
     ACTIONS,
     TOOL_CALL_IN_CONTENT,
@@ -348,7 +350,7 @@ def _no_progress_rounds(tx, case_id, actor, task_id, history, basis, menu, input
     turn = actions[0]["turn"]
     invocation = tx.invocation(case_id, turn)
     previous = invocation.get("basis") or {}
-    if (invocation["selected"] or set(invocation["menu"]) != set(menu)
+    if (invocation["selected"] or set(invocation.get("progress_menu", invocation["menu"])) != set(menu)
             or any(previous.get(k) != basis.get(k)
                    for k in ("case", "execution", "dependencies", "topology"))):
         return 0
@@ -388,6 +390,8 @@ def _handoff_offer(tx, case_id, owner, *, notice=None):
     pending = scoping_handoff(journal, actor=owner, observations=tx.observations(case_id), notice=notice)
     if pending:
         reason, attempt = pending
+    elif tx.execution(case_id)[1].get("phase") == DiagnosisPhase.FINALIZING:
+        reason, attempt = "FINALIZING", 1
     else:
         _, ledger = tx.budget(case_id)
         regular = BudgetResource.LLM_REGULAR_CALL
@@ -467,6 +471,12 @@ class PreparedTurn:
     retry_offset: int = 0
     wink_current: Callable | None = None
 
+    def investigating(self):
+        return self.context.get("time_budget", {}).get("phase") == DiagnosisPhase.INVESTIGATING
+
+    def remaining(self):
+        return allowance(self.limits, time(), closing=not self.investigating())
+
 
 def _prepare_turn(
     store, case_id, actor, roles, authorize, resolve, project, tools, measure, *,
@@ -516,6 +526,14 @@ def _prepare_turn(
                           attempts_left=HANDOFF_ATTEMPTS + 1 - handoff["attempt"])
             terminate(tx, case_id, owner, reason)
             return
+        closing = False
+        if limits.get("finalization_reserve_seconds"):
+            context["time_budget"] = time_view(limits, time())
+            closing = context["time_budget"]["phase"] == DiagnosisPhase.FINALIZING
+            if closing and row["capability"] in NOTICES and not next(
+                tx.actor_events(case_id, actor, kinds=("finalization_notified",)), None
+            ):
+                context["finalization_notice"] = NOTICES[row["capability"]]
         tx.claim_turn(case_id, actor, turn)
         selected = {item["sequence"] for item in context["events"]}
         # Track the sole assignment for stall feedback only, never fill in tool arguments.
@@ -590,6 +608,10 @@ def _prepare_turn(
         else:
             menu = [item for item in menu if item["function"]["name"] not in hidden]
             menu.extend(t[0] for name, t in tools.items() if name not in hidden)
+        progress_menu = [item["function"]["name"] for item in menu]
+        # The phase restriction alone must not reset the existing menu-based stall count.
+        if closing:
+            menu = [item for item in menu if item["function"]["name"] != "request"]
         names = [item["function"]["name"] for item in menu]
         # A correction is part of the next natural input, never a wakeup or a decision.
         latest = None
@@ -610,13 +632,13 @@ def _prepare_turn(
             rounds = 0
             if prior.get("bindings", {}) == bindings:
                 context["protocol_feedback"] = protocol_feedback(latest["tool_name"])
-                if (not selected and not handoff and set(prior["menu"]) == set(names)
+                if (not selected and not handoff and set(prior.get("progress_menu", prior["menu"])) == set(progress_menu)
                         and all(previous.get(k) == basis.get(k)
                                 for k in ("case", "execution", "dependencies", "topology"))):
                     rounds = min(NO_PROGRESS_LIMIT, prior.get("no_progress_rounds", 0) + 1)
         else:
             rounds = _no_progress_rounds(
-                tx, case_id, actor, row.get("task_id"), history, basis, names, inputs,
+                tx, case_id, actor, row.get("task_id"), history, basis, progress_menu, inputs,
             )
         # Sustained no-progress is not evidence that a report is ready. Keep this
         # separate from the narrower repeated-search/denial opportunity above.
@@ -759,6 +781,8 @@ def _prepare_turn(
         tx.record(
             case_id, kind="invoked", actor=actor, turn=turn, selected=sorted(selected),
             menu=names,
+            **({"progress_menu": progress_menu} if names != progress_menu else {}),
+            **({"time_budget": context["time_budget"]} if "time_budget" in context else {}),
             **({"no_progress_rounds": rounds} if rounds else {}),
             **({"read_guard": guarded, "blocked_rounds": blocked} if guarded else {}),
             **({"handoff": handoff} if handoff else {}),
@@ -778,7 +802,14 @@ async def _infer(prepared, attempt, invoke):
     """Only the synchronous SDK launch hook may access shared state here."""
     try:
         with attempt.activate():
-            async with asyncio.timeout(prepared.limits["deadline"] - time()):
+            if prepared.remaining() <= 0:
+                attempt.authorized = False
+                raise TimeoutError
+            async with asyncio.timeout(prepared.remaining()):
+                if "time_budget" in prepared.context:
+                    prepared.context["time_budget"]["remaining_seconds"] = time_view(
+                        prepared.limits, time(),
+                    )["remaining_seconds"]
                 if "pos_wink" in prepared.context and prepared.wink_current is not None:
                     check = prepared.wink_current()
                     if check is not True:
@@ -867,7 +898,7 @@ def _abandon_turn(tx, case_id, prepared, attempt, reason):
     sent = attempt.authorized is True
     consumed = attempt.number if sent else attempt.number - 1
     if sent:
-        _audit(tx, case_id, attempt, "PROVIDER_ERROR")
+        _audit(tx, case_id, attempt, reason if reason == "FINALIZING" else "PROVIDER_ERROR")
     settle(tx, case_id, attempt.reservation, None, dispatched=sent)
     tx.record(case_id, kind="turn_abandoned", actor=prepared.actor, turn=prepared.turn,
               reason_code=reason, inbound=prepared.context["inbound"],
@@ -880,10 +911,15 @@ def _provider_retry(store, case_id, prepared, failed):
     number = failed.number + 1
     index = prepared.retry_offset + failed.number - 1
     delay = max(PROVIDER_BACKOFF[index], failed.error.retry_after)
+    if prepared.investigating():
+        delay = min(delay, prepared.remaining())
     key = f"{turn}:provider:{number}"
     with store.transaction() as tx:
         if time() >= prepared.limits["deadline"]:
             return None
+        if prepared.investigating() and finalizing(prepared.limits, time()):
+            _abandon_turn(tx, case_id, prepared, failed, "FINALIZING")
+            return False
         context = prepared.context
         if assignment_changed(tx, case_id, actor, context):
             _abandon_turn(tx, case_id, prepared, failed, "MODEL_ASSIGNMENT_CHANGED")
@@ -907,6 +943,9 @@ def _refresh_input(store, case_id, prepared, attempt, project):
     attempt.backoff = 0
     try:
         with store.transaction() as tx, attempt.activate():
+            if prepared.investigating() and finalizing(prepared.limits, time()):
+                _abandon_turn(tx, case_id, prepared, attempt, "FINALIZING")
+                return False
             if not project and assignment_changed(tx, case_id, actor, context):
                 _abandon_turn(tx, case_id, prepared, attempt, "MODEL_ASSIGNMENT_CHANGED")
                 return False
@@ -1042,6 +1081,10 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
             tx.record(case_id, kind="late_return", turn=turn, actor=actor)
             tx.end_turn(case_id, turn)
             return
+        if not error and time() >= limits["deadline"]:
+            tx.end_turn(case_id, turn)
+            terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
+            return
         # Ordinary truncation retries and handoff corrections have separate bounds.
         truncated = finish == "length"
         correcting = truncated and any(
@@ -1054,6 +1097,8 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
         ):
             error = "INVALID_INPUT_CONFIRMATION"
             leaked = None
+        if not error and "finalization_notice" in context:
+            tx.record(case_id, kind="finalization_notified", actor=actor, turn=turn)
         if error:
             detail = {"finish_reason": "length"} if truncated else {}
             if leaked:
@@ -1150,6 +1195,10 @@ def _stale_input(attempt):
 def _handle_outcome(store, case_id, prepared, first, retry, project, measure):
     """Return the saved turn, a reserved retry in the same slot, or no action batch."""
     exc = first.error
+    if isinstance(exc, TimeoutError) and prepared.investigating() and finalizing(prepared.limits, time()):
+        with store.transaction() as tx:
+            _abandon_turn(tx, case_id, prepared, first, "FINALIZING")
+        return None
     if (first.authorized is False and first.tokens is None and first.response is None
             and isinstance(exc, ModelCallFailed) and exc.stage == "BEFORE_DISPATCH"
             and exc.code == "MODEL_WIRE_AUTHORITY_CHANGED"
@@ -1395,13 +1444,20 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
             perform, commit = event
             value = error = None
             try:
-                async with asyncio.timeout(limits["deadline"] - time()):
+                closing = invocation.get("time_budget", {}).get("phase") == DiagnosisPhase.FINALIZING
+                remaining = allowance(limits, time(), closing=closing)
+                if remaining <= 0:
+                    raise TimeoutError
+                async with asyncio.timeout(remaining):
                     value = await perform()
             except asyncio.CancelledError:
                 error = "CANCELLED"
             except TimeoutError:
-                logging.exception("External timeout in %s/%s", turn, ordinal)
-                error = "TIMEOUT"
+                if not closing and finalizing(limits, time()):
+                    error = "FINALIZING"
+                else:
+                    logging.exception("External timeout in %s/%s", turn, ordinal)
+                    error = "TIMEOUT"
             except DatabaseError:
                 logging.exception("External storage failure in %s/%s", turn, ordinal)
                 error = "STORAGE_ERROR"
@@ -1477,7 +1533,7 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
             if last_correction and not stalled:
                 basis = invocation["basis"] | source_revision(tx, case_id)
                 stalled = _no_progress_rounds(
-                    tx, case_id, actor, task_id, batch, basis, invocation["menu"], inputs,
+                    tx, case_id, actor, task_id, batch, basis, invocation.get("progress_menu", invocation["menu"]), inputs,
                 ) >= NO_PROGRESS_LIMIT
             if final and complete:
                 stalled = not progressed
@@ -1626,11 +1682,14 @@ async def run_case(
     for role in roles.ids():
         if missing := set(roles.get(role).tool_tags) - ACTIONS.keys() - set(tools or {}):
             raise ContractViolation(f"MISSING_REQUIRED_TOOLS {role}: {', '.join(sorted(missing))}")
-    with store.exclusive_execution(case_id):
+    with store.exclusive_execution(case_id), running_clock(limits):
         with store.transaction() as tx:
             if recover:
-                if not tx.execution(case_id)[0]:
+                owner, persisted = tx.execution(case_id)
+                if not owner:
                     raise ContractViolation("EXECUTION_NOT_STARTED")
+                if time() >= persisted["deadline"]:
+                    terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
                 _recover(tx, case_id, roles, recover_context)
                 retry_features(tx, case_id, authorize)
             else:
@@ -1643,8 +1702,13 @@ async def run_case(
             while True:
                 with store.transaction() as tx:
                     owner, bounds = tx.execution(case_id)
-                    if time() >= bounds["deadline"]:
+                    current = time()
+                    closing = finalizing(bounds, current)
+                    if current >= bounds["deadline"]:
                         terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
+                    elif closing and not bounds.get("phase") and tx.instances(case_id)[owner]["status"] != "DONE":
+                        tx.enter_finalization(case_id)
+                        tx.change_status(case_id, owner, "SUSPENDED", "RUNNING")
                     if not inflight:
                         drain_cleanup(tx, case_id)
                     rows = tx.instances(case_id)
@@ -1652,6 +1716,14 @@ async def run_case(
                         break
                     ready = [key for key, row in rows.items()
                              if row["status"] == "RUNNING" and key not in inflight]
+                    if closing and not bounds.get("phase") and owner in ready:
+                        ready.remove(owner)
+                        ready.insert(0, owner)
+                    if closing and (ready or inflight) and rows[owner]["status"] == "SUSPENDED":
+                        # A final wait yields one scheduling opportunity, never an indefinite sleep.
+                        tx.change_status(case_id, owner, "SUSPENDED", "RUNNING")
+                        rows = tx.instances(case_id)
+                        ready.append(owner)
                     active = next((key for key in ready if rows[key]["turn"]), None)
                     if not ready and not inflight:
                         _quiescence(tx, case_id, owner, bounds)
@@ -1721,7 +1793,7 @@ async def run_case(
 
                 await asyncio.wait(
                     [entry.task for entry in inflight.values()],
-                    timeout=max(0, bounds["deadline"] - time()),
+                    timeout=allowance(bounds, time(), closing=closing),
                     return_when=asyncio.FIRST_COMPLETED,
                 )
         except asyncio.CancelledError:

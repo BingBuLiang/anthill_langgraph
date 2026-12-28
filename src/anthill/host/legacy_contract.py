@@ -61,6 +61,8 @@ REJECTION_GUIDANCE = {
                                 "affected nodes and edges with query_topology before retrying.",
     "ARCHIVE_INVALID_UTF8_RANGE": "The range splits a UTF-8 character. Use complete lines.",
     "ARCHIVE_SOURCE_CHANGED": "The captured output changed. Obtain a current observation.",
+    "FINALIZATION_NO_REQUEST": "FINALIZING: use existing reports and evidence. Do not start a new request.",
+    "FINALIZATION_NO_HYPOTHESIS": "FINALIZING: only revise an existing hypothesis with its exact ref.",
     "FINISH_ROOT_REQUIRED": "Only the main investigation can finish. Report your findings "
                             "to the requesting agent.",
     "POLICY_DENIED": "This action is unavailable in your current scope. Choose a tool from "

@@ -106,9 +106,10 @@ def recovery_state(store, case_id, execute):
         if owner is None:
             raise ContractViolation("CASE_EXECUTION_NOT_INITIALIZED")
         case = tx.get(case_id)
-        if case.status == CaseStatus.RUNNING:
+        deadline = limits.get("deadline")
+        if case.status == CaseStatus.RUNNING and (deadline is None or time() < deadline):
             return case.task, tuple(tx.inventories(case_id)), limits
-    recover_terminal(store, case_id)
+    recover_terminal(store, case_id, external_reason="CASE_DEADLINE_REACHED")
     return None
 
 

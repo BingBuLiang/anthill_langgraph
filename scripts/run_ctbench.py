@@ -78,6 +78,11 @@ def _configure_case(args: argparse.Namespace, config: dict[str, str | None]) -> 
     if args.pos_wink not in {"off", "shadow", "assist"}:
         raise ValueError("ANTHILL_POS_WINK must be off, shadow, or assist.")
     args.case_timeout_seconds = _positive_int(config, "CTBENCH_CASE_TIMEOUT_SECONDS", CASE_MODEL_SECONDS)
+    key = "CTBENCH_CASE_FINALIZATION_RESERVE_SECONDS"
+    value = (config.get(key, "0") or "").strip()
+    if not re.fullmatch(r"[0-9]+", value) or int(value) >= args.case_timeout_seconds:
+        raise ValueError(f"{key} must be a non-negative integer below CTBENCH_CASE_TIMEOUT_SECONDS.")
+    args.finalization_reserve_seconds = int(value)
     args.no_case_call_limit = args.no_case_call_limit or not config_enabled(
         config, "CTBENCH_CASE_CALL_LIMIT_ENABLED", True,
     )
@@ -201,6 +206,7 @@ async def _diagnose(
         allow_model_raw_output=True, model_factory=backend, roles=roles,
         quotas=quotas,
         case_timeout_seconds=case_timeout_seconds,
+        finalization_reserve_seconds=getattr(args, "finalization_reserve_seconds", 0),
         max_concurrent_model_calls=args.max_concurrent_model_calls,
         pos_wink=getattr(args, "pos_wink", "off"),
     )

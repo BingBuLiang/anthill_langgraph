@@ -10,6 +10,7 @@ class FinishDiagnosisTool:
         "Finish the diagnosis using saved Results. Call alone in a later turn. "
         "Select all valid CONCLUDE IDs. Only when no useful investigation or waiting remains, "
         "give reason and unresolved for PARTIAL. A saved PARTIAL may supply the gaps. "
+        "Only in FINALIZING may time alone justify PARTIAL (reason=TIME_BUDGET). "
         "Select ABSTAIN alone."
     )
     foldable = True

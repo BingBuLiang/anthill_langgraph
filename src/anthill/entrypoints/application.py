@@ -19,6 +19,7 @@ from anthill.evidence.observations import ContextEpochs
 from anthill.host import budget as resources
 from anthill.host.budget import CASE_MODEL_SECONDS
 from anthill.case.results import valid_saved_results
+from anthill.host.loop import recover_terminal
 from anthill.host.runtime import check_recovery, execution_limits, recovery_state, run_diagnosis
 from anthill.infrastructure.diagnosis_trace import (
     DiagnosisTrace,
@@ -40,7 +41,7 @@ def _deployment(network, inventory=None):
 class VerificationCaseApplication:
     def __init__(
         self, *, environment, host_policy=None, quotas=resources.DEFAULT_QUOTAS,
-        wall_time_seconds=600, case_timeout_seconds=None, domain_store=None,
+        wall_time_seconds=600, case_timeout_seconds=None, finalization_reserve_seconds=0, domain_store=None,
         allow_model_raw_output=False, model_factory=None, roles=None,
         root="diagnosis.scoping", inbox_capacity=None, max_concurrent_model_calls: int = 1,
         pos_wink: str = "off",
@@ -73,6 +74,9 @@ class VerificationCaseApplication:
         )
         if type(self._case_seconds) is not int or self._case_seconds <= 0:
             raise ContractViolation("case_timeout_seconds must be a positive integer")
+        if type(finalization_reserve_seconds) is not int or not 0 <= finalization_reserve_seconds < self._case_seconds:
+            raise ContractViolation("finalization_reserve_seconds must be in [0, case_timeout_seconds)")
+        self._reserve_seconds = finalization_reserve_seconds
         if model_factory is not None and (domain_store is None or domain_store.read_only):
             raise ContractViolation("model-backed diagnosis requires a SQLite domain store")
 
@@ -88,6 +92,8 @@ class VerificationCaseApplication:
             raise ContractViolation("ACTIVE_DIAGNOSIS_REQUIRES_PROVIDER")
         model = self._model_factory(trace, self._roles)
         limits, budget = execution_limits(model, self._case_seconds, self._inbox_capacity, self._quotas)
+        if self._reserve_seconds:
+            limits["finalization_reserve_seconds"] = self._reserve_seconds
         if self._pos_wink != "off":
             # The case retains its original mode on recovery.
             limits["pos_wink"] = self._pos_wink
@@ -97,7 +103,7 @@ class VerificationCaseApplication:
         policy, interpretation, _, seed_hints = await task_admission.interpret_request(
             command, draft=draft, session=network,
             model=model, trace=trace, host_policy=self._host_policy, budget=budget,
-            deadline=deadline,
+            deadline=deadline - self._reserve_seconds,
         )
         task = freeze_task(
             command=command, interpretation=interpretation, policy=policy, seed_hints=seed_hints,
@@ -132,8 +138,16 @@ class VerificationCaseApplication:
 
         trace = DiagnosisTrace(case_id, store)
         model = self._model_factory(trace, self._roles)
-        async with timeout(self._case_seconds):
-            connected = await self._environment.connect()
+        deadline = limits.get("deadline")
+        remaining = self._case_seconds if deadline is None else max(0, deadline - time())
+        try:
+            async with timeout(remaining):
+                connected = await self._environment.connect()
+        except TimeoutError:
+            if deadline is None or time() < deadline:
+                raise
+            await to_thread(recover_terminal, store, case_id, external_reason="CASE_DEADLINE_REACHED")
+            return await to_thread(recover_diagnosis_trace, store, case_id, allow_model_raw_output=self._allow_raw)
         network = connected.with_raw_outputs(store.raw_outputs(case_id))
         epochs, _ = _deployment(network, inventory)
         check_recovery(task, self._host_policy, model, limits, network.directory.devices)
