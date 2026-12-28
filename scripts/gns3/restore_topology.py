@@ -12,6 +12,10 @@ JSON 结构来源: gns3_tools.generate_topo_data() 导出的
     3. 在 GNS3 创建项目（默认 POST /emulation/projects；无该后端时自动改用标准 v3 API POST /v3/projects）
     4. 部署拓扑（默认 POST /application/projects/{project_id}/topo；
        自动回退时走标准 v3 API：逐个 POST /v3/projects/{id}/nodes、POST /v3/projects/{id}/links）
+       * v3 模式下 GNS3 3.x 的 NodeCreate 只认通用顶层字段 + properties：
+         docker 的 image/adapters、qemu 的 hda_disk_image/adapters/ram 等必须放进 properties，
+         否则会被 controller 静默丢弃、compute 报 422 "Field required: image"
+         （emulation 后端仍按原格式在顶层提交 image/adapter_numbers）
     5. 通过 v3 API 校验节点数、链路数、名称与端口对应关系
     6. 可选: 启动全部节点（--start），并等待全部进入 started 状态
 
@@ -214,6 +218,24 @@ def load_and_validate(json_path: str) -> dict:
             errors.append(f"{tag}({name}) 的 x/y 不是数字")
             continue
 
+        console_type = node.get("console_type")
+        if not isinstance(console_type, str) or not console_type.strip():
+            console_type = props.get("console_type") if isinstance(props.get("console_type"), str) else ""
+        console_type = console_type.strip() if isinstance(console_type, str) else ""
+        if not console_type and node_type in ("docker", "qemu"):
+            console_type = "telnet"  # 这些网络设备镜像默认通过 telnet 控制台操作
+
+        symbol = node.get("symbol")
+        if not isinstance(symbol, str) or not symbol.strip():
+            symbol = ""
+
+        v3_properties = _build_v3_properties(
+            node_type if isinstance(node_type, str) else "",
+            image if isinstance(image, str) else "",
+            adapter_numbers,
+            props,
+        )
+
         nodes.append({
             "node_id": node_id,
             "name": name,
@@ -222,6 +244,11 @@ def load_and_validate(json_path: str) -> dict:
             "adapter_numbers": adapter_numbers,
             "x": x,
             "y": y,
+            # 以下字段供标准 v3 API 部署使用（emulation 后端 payload 不提交）
+            "console_type": console_type,
+            "symbol": symbol,
+            "custom_adapters": _clean_custom_adapters(node.get("custom_adapters")),
+            "v3_properties": v3_properties,
         })
 
     node_by_id = {n["node_id"]: n for n in nodes}
@@ -319,6 +346,86 @@ def load_and_validate(json_path: str) -> dict:
         "links": links,
         "source_project_name": source_project_name if isinstance(source_project_name, str) else "",
     }
+
+
+# ---------------------------------------------------------------------------
+# 标准 GNS3 v3 API 的节点属性（GNS3 3.x 起，docker/qemu 专属字段必须放进 properties）
+# ---------------------------------------------------------------------------
+
+_DOCKER_V3_PROP_KEYS = (
+    "environment", "start_command", "console_http_port", "console_http_path",
+    "console_resolution", "extra_hosts", "extra_volumes", "memory", "cpus",
+    "privileged", "usage", "mac_address",
+)
+_QEMU_V3_PROP_KEYS = (
+    "hda_disk_interface",
+    "hdb_disk_image", "hdb_disk_interface",
+    "hdc_disk_image", "hdc_disk_interface",
+    "hdd_disk_image", "hdd_disk_interface",
+    "cdrom_image", "cdrom_interface", "cdrom2_image", "cdrom2_interface",
+    "bios_image", "initrd", "kernel_image", "kernel_command_line",
+    "boot_priority", "ram", "cpus", "maxcpus", "adapter_type", "mac_address",
+    "replicate_network_connection_state", "create_config_disk", "tpm", "uefi",
+    "on_close", "cpu_throttling", "process_priority", "options", "linked_clone",
+    "platform", "usage",
+)
+
+
+def _build_v3_properties(node_type: str, image: str, adapters, props: dict) -> dict:
+    """按 GNS3 v3 NodeCreate 的 schema 组装 properties 字典。
+
+    GNS3 3.x 的 POST /v3/projects/{id}/nodes 只接受通用顶层字段
+    (name/node_type/compute_id/x/y/console_type/...) 和 ``properties``；
+    顶层多余的 image/adapters 会被忽略。docker/qemu 的专属字段必须放进
+    properties，controller 才会在调用 compute 时展平转发。
+    """
+    props = props if isinstance(props, dict) else {}
+    properties = {}
+    if node_type == "docker":
+        properties["image"] = image
+        whitelist = _DOCKER_V3_PROP_KEYS
+    elif node_type == "qemu":
+        properties["hda_disk_image"] = image
+        whitelist = _QEMU_V3_PROP_KEYS
+    else:
+        if image:
+            properties["image"] = image
+        whitelist = ()
+
+    if isinstance(adapters, int) and adapters >= 0:
+        properties["adapters"] = adapters
+
+    for key in whitelist:
+        if key not in props:
+            continue
+        value = props[key]
+        if value is None or value == "" or value == [] or value == {}:
+            continue
+        if key in ("ram", "cpus", "maxcpus") and isinstance(value, (int, float)) and value <= 0:
+            continue
+        if key == "adapters":
+            continue  # 统一由上面的 adapters 参数写入
+        properties[key] = value
+    return properties
+
+
+def _clean_custom_adapters(raw) -> list:
+    if not isinstance(raw, list):
+        return []
+    cleaned = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        number = item.get("adapter_number")
+        if not _as_int(number):
+            continue
+        entry = {"adapter_number": int(number)}
+        for key in ("port_name", "adapter_type", "mac_address"):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                entry[key] = value
+        cleaned.append(entry)
+    return cleaned
 
 
 # ---------------------------------------------------------------------------
@@ -735,9 +842,9 @@ class GNS3Client:
             info(f"镜像检查通过: {', '.join(sorted(set(required_images)))}")
         return missing
 
-    def deploy_topo(self, project_id: str, payload: dict) -> None:
+    def deploy_topo(self, project_id: str, payload: dict, topo_nodes=None) -> None:
         if self.backend == "v3":
-            self._deploy_topo_v3(project_id, payload)
+            self._deploy_topo_v3(project_id, payload, topo_nodes)
             return
 
         path = f"/application/projects/{project_id}/topo"
@@ -746,12 +853,12 @@ class GNS3Client:
         except BackendUnavailableError as exc:
             if self.api_mode == "auto":
                 self._use_v3_fallback(f"自定义拓扑部署接口不可用（{exc}）")
-                self._deploy_topo_v3(project_id, payload)
+                self._deploy_topo_v3(project_id, payload, topo_nodes)
                 return
             raise
         if resp.status in (404, 405) and self.api_mode == "auto":
             self._use_v3_fallback(f"自定义拓扑部署接口不存在（HTTP {resp.status}）")
-            self._deploy_topo_v3(project_id, payload)
+            self._deploy_topo_v3(project_id, payload, topo_nodes)
             return
         if resp.status == 422:
             raise RestoreError(f"拓扑部署参数校验失败(422): {resp.text[:1000]}")
@@ -764,29 +871,49 @@ class GNS3Client:
         raise RestoreError(f"拓扑部署失败: HTTP {resp.status} {resp.text[:1000]}")
 
     @staticmethod
-    def _v3_node_body(node: dict, compute_id: str) -> dict:
-        """把导出的节点描述转成标准 GNS3 POST /v3/projects/{id}/nodes 请求体。"""
+    def _v3_node_body(node: dict, topo_node: dict, compute_id: str) -> dict:
+        """把导出的节点描述转成标准 GNS3 POST /v3/projects/{id}/nodes 请求体。
+
+        GNS3 3.x 的 NodeCreate 只接受通用顶层字段 + properties 字典；
+        docker 的 image/adapters、qemu 的 hda_disk_image/adapters 等
+        必须放在 properties 里，否则会被 controller 丢弃（compute 报 422）。
+        """
         node_type = node.get("node_type") or ""
-        image = node.get("image") or ""
+        topo_node = topo_node if isinstance(topo_node, dict) else {}
         body = {
             "name": node["name"],
             "node_type": node_type,
             "compute_id": compute_id,
-            "x": node["x"],
-            "y": node["y"],
+            "x": node.get("x", 0),
+            "y": node.get("y", 0),
         }
-        adapters = node.get("adapter_numbers")
-        if isinstance(adapters, int) and adapters > 0:
-            body["adapters"] = adapters
-        if node_type == "docker":
-            body["image"] = image
-        elif node_type == "qemu":
-            body["hda_disk_image"] = image
-        else:
-            body["image"] = image
+        properties = dict(topo_node.get("v3_properties") or {})
+        if not properties:
+            # 兜底：没有经过 load_and_validate 的节点，重建最小可用 properties
+            image = node.get("image") or ""
+            if node_type == "docker":
+                properties["image"] = image
+            elif node_type == "qemu":
+                properties["hda_disk_image"] = image
+            elif image:
+                properties["image"] = image
+            adapters = node.get("adapter_numbers")
+            if isinstance(adapters, int) and adapters >= 0:
+                properties["adapters"] = adapters
+        body["properties"] = properties
+
+        console_type = topo_node.get("console_type")
+        if isinstance(console_type, str) and console_type:
+            body["console_type"] = console_type
+        symbol = topo_node.get("symbol")
+        if isinstance(symbol, str) and symbol:
+            body["symbol"] = symbol
+        custom_adapters = topo_node.get("custom_adapters")
+        if isinstance(custom_adapters, list) and custom_adapters:
+            body["custom_adapters"] = custom_adapters
         return body
 
-    def _deploy_topo_v3(self, project_id: str, payload: dict) -> None:
+    def _deploy_topo_v3(self, project_id: str, payload: dict, topo_nodes=None) -> None:
         """标准 GNS3 REST API 部署：逐个创建节点（得到服务器分配的 node_id），再逐条创建链路。"""
         base = f"/v3/projects/{project_id}"
         try:
@@ -798,11 +925,12 @@ class GNS3Client:
 
         compute_id = self._resolve_compute_id()
         info(f"v3 部署：compute_id={compute_id}")
+        topo_by_name = {n.get("name"): n for n in (topo_nodes or []) if isinstance(n, dict)}
 
         node_map = {}
         total_nodes = len(payload["nodes"])
         for idx, node in enumerate(payload["nodes"], 1):
-            body = self._v3_node_body(node, compute_id)
+            body = self._v3_node_body(node, topo_by_name.get(node["name"], {}), compute_id)
             resp = self.request_v3("POST", f"{base}/nodes", body=body, timeout=120)
             if not (200 <= resp.status < 300):
                 raise RestoreError(
@@ -1175,7 +1303,7 @@ def main() -> int:
     # 3) 构造 payload 并部署
     payload = build_deploy_payload(topo, project_id)
     try:
-        client.deploy_topo(project_id, payload)
+        client.deploy_topo(project_id, payload, topo["nodes"])
     except RestoreError as exc:
         err(str(exc))
         if created_now and args.api_mode == "auto":

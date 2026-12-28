@@ -166,7 +166,7 @@ python restore_configs.py --configs net_22nodes/config_files \
 5. 检查镜像（仅自定义后端）：确认项目环境里是否有 JSON 中用到的镜像，缺失只告警、不阻止部署；v3 模式跳过此步。
 6. 部署拓扑：
    - 自定义后端：`POST /application/projects/{project_id}/topo`，一次性提交全部节点和链路；
-   - v3 模式：先 `POST /v3/projects/{id}/open`，再逐个 `POST /v3/projects/{id}/nodes`（docker 传 `image`、qemu 传 `hda_disk_image`，并带 `compute_id`、`adapters`、`x/y`），最后逐条 `POST /v3/projects/{id}/links`（端点只带 `node_id`、`adapter_number`、`port_number`，`node_id` 用服务器新分配的 ID）。
+   - v3 模式：先 `POST /v3/projects/{id}/open`，再逐个 `POST /v3/projects/{id}/nodes`。**GNS3 3.x 的 `NodeCreate` 只认通用顶层字段（`name/node_type/compute_id/x/y/console_type/symbol/custom_adapters`）和 `properties` 字典**——docker 的 `properties.image`、`properties.adapters`，qemu 的 `properties.hda_disk_image`、`properties.adapters`、`properties.ram` 等必须放在 `properties` 里（放顶层会被静默丢弃，compute 报 `422 Field required: image`）。脚本会自动从 JSON 还原这些属性并放入 `properties`，同时透传 `console_type`（默认 `telnet`）、`custom_adapters`、`symbol`；最后逐条 `POST /v3/projects/{id}/links`（端点只带 `node_id`、`adapter_number`、`port_number`，`node_id` 用服务器新分配的 ID）。
 7. 校验部署结果：通过 v3 API 核对节点名称集合、节点数、链路数，以及每条链路的 `(节点名, adapter_number, port_number)` 是否与 JSON 一致。
 8. 可选启动：加 `--start` 后逐个调用启动接口，并轮询到全部节点 `status == started`。
 9. v3 模式下若本次新建项目部署失败（如服务器不支持某个节点类型），脚本会自动 `DELETE /v3/projects/{id}` 清理半成品项目（不影响 `--reuse-existing` 的既有项目）。
@@ -253,7 +253,8 @@ python restore_topology.py "CampusNetwork(Hub-spoke)-for-GSMA_topology.json" --s
 
 - 默认 `--api-mode auto`：登录成功后先用只读 `GET /emulation/projects` 探测各端口（`200`/`405` 视为存在，`404` 视为不存在，连接被拒视为不可达），有则走 `emulation`，没有则走 `v3`；即使在创建项目/部署阶段才发现接口不存在，也会就地切到 `v3`。
 - 典型场景：`10.139.194.174` 这类只有 `3080` 的服务器，`8000` 连接被拒（`WinError 10061`），`auto` 会自动改用 `v3`，不再需要 `8000`。
-- v3 节点映射：`docker` → `image`；`qemu` → `hda_disk_image`；`adapters` 取 JSON 的 `adapter_numbers`；`compute_id` 自动从 `GET /v3/computes` 选（优先 `local`）。v3 创建链路时端点只提交 `node_id / adapter_number / port_number`，节点 ID 用服务器新建后返回的 ID，JSON 里的 `port_name` 不参与 v3 创建。
+- v3 节点映射：`docker` → `properties.image` + `properties.adapters`；`qemu` → `properties.hda_disk_image` + `properties.adapters`（原始导出里的 `environment/start_command/ram/cpus/boot_priority/...` 会按白名单带入 `properties`，`container_id`、`qemu_path` 等只读/环境相关字段不带）；`adapters` 取 JSON 的 `adapter_numbers`（docker 上限 99、qemu 上限 275）；`compute_id` 自动从 `GET /v3/computes` 选（优先 `local`）；`console_type` 取 JSON 中的值，缺省为 `telnet`。v3 创建链路时端点只提交 `node_id / adapter_number / port_number`，节点 ID 用服务器新建后返回的 ID，JSON 里的 `port_name` 不参与 v3 创建。
+- **为什么必须放 `properties`**：GNS3 3.1 的 controller 用 Pydantic `NodeCreate` 接收请求，未声明的顶层字段（`image`、`adapters`、`hda_disk_image` 等）会被忽略；controller 调 compute 时才把 `properties` 展平转发，因此顶层提交会看到 compute 返回 `422 {"loc":["body","image"],"msg":"Field required"}`。
 - v3 模式若节点类型不受服务器支持（例如 `dynamips`），会打印失败的节点名、HTTP 状态、响应体与请求体，并自动删除本次新建的半成品项目。
 
 ---
@@ -558,7 +559,7 @@ python D:\program\program\restore_configs.py --configs D:\program\program\Campus
 | `v3 接口认证失败(401)` / `v3 接口无权限(403)` | 凭证无权限或被拒绝 | 确认账号可访问 GNS3 API；`403` 说明认证已通过但账号权限不足 |
 | `无法访问接口 POST /emulation/projects: ... 8000 ... WinError 10061 由于目标计算机积极拒绝` | 服务器只有标准 `3080` v3 API，`8000` 上的自定义 `/emulation` 后端没有运行；旧版脚本只会走 `/emulation/projects`，所以失败 | 升级到当前脚本：默认 `--api-mode auto` 会自动回退到标准 v3 API（`/v3/projects` + `/nodes` + `/links`），不再依赖 `8000`；先用 `--probe` 确认服务器实际开放的接口，也可显式加 `--api-mode v3` |
 | 想看服务器到底有没有 `/emulation` 后端 | 无法从连接报错判断 | 运行 `python restore_topology.py --host <地址> --probe`：会打印 `3080`/`8000` 是否监听、`/v3/projects` 状态、每个端口上 `/emulation/projects` 的 HTTP 状态与结论 |
-| `v3 创建节点失败（i/N 节点名）: HTTP 4xx ... 请求体: {...}` | v3 服务器不认该节点类型/镜像/字段（如 qemu 需要的镜像或字段更多、镜像未导入） | 看报错里的请求体与响应体；先在 GNS3 界面确认镜像已导入，必要时按服务器实际要求调整 `--api-mode v3` 的节点字段（见 4.6）；失败时脚本已自动清理本次新建项目 |
+| `v3 创建节点失败（i/N 节点名）: HTTP 4xx ... 请求体: {...}` | v3 服务器不认该节点类型/镜像/字段（如 qemu 需要的镜像或字段更多、镜像未导入） | 看报错里的请求体与响应体；先在 GNS3 界面确认镜像已导入。`HTTP 422 ... Field required ... image` 已修复：脚本现在把 docker/qemu 专属字段放进 `properties`（见 4.6）；失败时脚本会自动清理本次新建项目 |
 | `自定义部署后端不可用 ... 可改用 --api-mode v3` | 用了 `--api-mode emulation`，但服务器没有 `/emulation/projects` | 去掉 `--api-mode emulation` 改用默认 `auto` 或显式 `--api-mode v3`；必要时先 `--probe` 确认 |
 | `无法访问接口 ... 认证失败 HTTP 401（已尝试 ...）` | `/emulation` 或 `/application` 接口不接受当前认证方式或密码错误 | 确认 `--username/--password` 正确；脚本已自动尝试 Bearer、Basic、匿名三种方式；错误信息现在会列出每个端口/认证方式的尝试结果 |
 | `无法连接 GNS3 服务器: 登录请求失败` | 服务器地址/端口不可达或未启动 | 检查 `--host`、`--api-port` 与网络连通性 |
