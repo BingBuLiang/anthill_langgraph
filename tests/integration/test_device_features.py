@@ -36,6 +36,19 @@ def window(first, last):
     return "read_observation", {"purpose": "Verify output.", "observation": "O1", "lines": [first, last]}
 
 
+def members(topology):
+    return [m for c in topology["components"] for m in c["members"]]
+
+
+def edge_ids(topology):
+    return [n["edge"] for m in members(topology) for group in m["neighbors"].values()
+            for n in group if n["at"] != "target"]
+
+
+def features(properties):
+    return [v for group in properties.get("observed_features", []) for v in group["values"]]
+
+
 def nodes(*names, relations=None):
     return record_nodes(["task:question"], *(dict(id=n, type="device") for n in names),
                         basis="unresolved", note="Check connectivity.", relations=relations or [])
@@ -82,8 +95,8 @@ async def test_feature_handoff_and_verification(tmp_path, monkeypatch):
             return [handoff("B", "C")]
         if role == GDA:
             if n == 1:
-                b = next(r for r in view["topology"]["nodes"] if r["id"] == "B")
-                assert [r["value"] for r in b["properties"]["observed_features"]] == ["ACL", "OSPF"]
+                b = next(r for r in members(view["topology"]) if r["id"] == "B")
+                assert features(b["properties"]) == ["ACL", "OSPF"]
                 assert rows(store) == [
                     item(d, f, refs=[], note="") for d, f in
                     [("B", None), ("B", "ACL"), ("B", "OSPF"), ("C", None)]
@@ -284,7 +297,8 @@ async def test_changed_pin_between_handoff_and_first_projection(tmp_path, monkey
                        if e.get("system", {}).get("kind") == "feature_discovered")
         if n == 1:
             topology = ctx["projection"]["topology"]
-            assert topology["observed_features"]["B"] == ["ACL", "OSPF", "NAT"]
+            props = next(m["properties"] for m in members(topology) if m["id"] == "B")
+            assert features(props) == ["ACL", "OSPF", "NAT"]
             return [window(4, 6)]
         if n == 2:
             return [("update_hypothesis", {"hypotheses": [
@@ -344,7 +358,7 @@ async def test_scoping_complete_cli_without_restore(tmp_path, monkeypatch, node_
         if ctx["capability"] == SCOPING:
             return [steps.pop(0)]
         if not initial:
-            initial.extend(ctx["projection"]["topology"]["nodes"])
+            initial.extend(members(ctx["projection"]["topology"]))
         return [WAIT]
 
     _, _, reads = await run_captures(store, monkeypatch, respond, {"B": {COMMAND: INITIAL}},
@@ -353,7 +367,7 @@ async def test_scoping_complete_cli_without_restore(tmp_path, monkeypatch, node_
     assert not actions(store, "read_observation")
     assert rows(store) == [item("B", f, refs=[], note="") for f in (None, "ACL", "OSPF")]
     assert actions(store, "read_cli")[0]["result"]["text"] == INITIAL
-    assert [v["value"] for v in initial[0]["properties"]["observed_features"]] == ["ACL", "OSPF"]
+    assert features(initial[0]["properties"]) == ["ACL", "OSPF"]
     with store.transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
         staged = [e["features"] for e in events if e["kind"] == "pending_features"]
@@ -411,16 +425,16 @@ async def test_interface_handoff_device_scope(tmp_path, monkeypatch, include_dev
     initial = await first_handoff_topology(
         store, monkeypatch, configs, steps, "SZ_AR cannot reach PE3.",
     )
-    shown = {n["id"]: n["properties"] for n in initial["nodes"]}
+    shown = {n["id"]: n["properties"] for n in members(initial)}
     assert set(shown) == set(ports) | set(ports.values())
-    assert [e["id"] for e in initial["edges"]] == ["e1"]
+    assert edge_ids(initial) == ["e1"]
     for port, owner in ports.items():
         assert shown[port]["device"][0]["value"] == owner
     # Projection adds context, but only explicit handoff references seed the ledger.
     features = {"PE3": "MPLS", "SZ_AR": "BGP"}
     assert rows(store) == [item(d, f, refs=[], note="") for d in owners for f in (None, features[d])]
-    assert shown["PE3"]["observed_features"][0]["value"] == "MPLS"
-    assert shown["SZ_AR"]["observed_features"][0]["value"] == "BGP"
+    assert shown["PE3"]["observed_features"][0]["values"] == ["MPLS"]
+    assert shown["SZ_AR"]["observed_features"][0]["values"] == ["BGP"]
     with store.transaction(write=False) as tx:
         assert tx.topology(CASE).nodes["AGG_SW_01"].properties["observed_features"][0].value == "STP"
 
@@ -470,17 +484,19 @@ async def test_request_topology_focus(tmp_path, monkeypatch, targets, fault_targ
     message = next(e["message"] for e in first["events"] if "message" in e)
     assert message.get("targets", []) == targets
     top = first["projection"]["topology"]
-    shown = {n["id"]: n for n in top["nodes"]}
-    assert len(shown) == len(top["nodes"])
+    shown = {n["id"]: n for n in members(top)}
+    assert len(shown) == len(members(top))
     if expected is None:
         assert top["scope"] == "assignment_authorized"
-        assert "B" in shown and all("properties" not in n for n in shown.values())
+        assert not shown and not edge_ids(top)
         return
-    assert top["scope"] == "message_focus" and set(shown) == expected
-    assert {e["id"] for e in top["edges"]} == set(targets) & {"e1", "e2"}
+    assert top["scope"] == "assignment_authorized" and set(shown) == expected
+    assert set(edge_ids(top)) == {e for e, ends in [
+        ("e1", {"B", "C"}), ("e2", {"p1", "p2"}), ("e3", {"C", "D"}),
+    ] if ends <= expected}
     for device in expected & set(captures):
         properties = shown[device].get("properties", {})
-        actual = {v["value"] for v in properties.get("observed_features", [])}
+        actual = set(features(properties))
         assert actual == {"B": {"ACL", "OSPF"}, "C": {"STP"}, "D": set()}[device]
 
 
@@ -493,10 +509,10 @@ async def test_handoff_review_adds_related_device_without_inventing_link(tmp_pat
     initial = await first_handoff_topology(
         store, monkeypatch, configs, steps, "SITE1-SERVERLEAF-02 reports an address conflict and packet loss.",
     )
-    shown = {n["id"]: n for n in initial["nodes"]}
+    shown = {n["id"]: n for n in members(initial)}
     assert set(shown) == {first, peer}
-    assert {v["value"] for v in shown[peer]["properties"]["observed_features"]} == {"VXLAN", "EVPN"}
-    assert not initial["edges"]
+    assert set(features(shown[peer]["properties"])) == {"VXLAN", "EVPN"}
+    assert not edge_ids(initial)
     assert rows(store) == [
         item(d, f, refs=[], note="") for d, f in
         [(peer, None), (peer, "EVPN"), (peer, "VXLAN"), (first, None)]
@@ -520,8 +536,8 @@ async def test_cli_then_explicit_next_window(tmp_path, monkeypatch):
         if ctx["capability"] == SCOPING:
             for entry in ctx["projection"]["feedback"]:
                 if entry["name"] == "query_topology":
-                    props = entry["nodes"][0]["properties"]
-                    snapshots.append([r["value"] for r in props["observed_features"]])
+                    props = members(entry)[0]["properties"]
+                    snapshots.append(features(props))
             return [steps.pop(0)]
         return [WAIT]
 
@@ -550,8 +566,8 @@ async def test_cli_delta_and_repeat_during_diagnosis(tmp_path, monkeypatch, read
             return {1: [read(scoped, "B")], 2: [nodes("B")], 3: [query()], 4: [handoff("B")]}[n]
         if role == GDA:
             if n == 1:
-                props = ctx["projection"]["topology"]["nodes"][0]["properties"]
-                assert [v["value"] for v in props["observed_features"]] == ["OSPF"]
+                props = members(ctx["projection"]["topology"])[0]["properties"]
+                assert features(props) == ["OSPF"]
             for event in ctx["events"]:
                 if event.get("system", {}).get("kind") == "feature_discovered":
                     notices.append(event["system"])

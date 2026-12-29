@@ -96,8 +96,10 @@ async def test_selected_handoff_and_independent_verification_outside_focus(tmp_p
             return [("report", {"request_id": "Q2", "references": ["C"]}), WAIT]
         assert ctx["owner"] == "A2"
         if n == 1:
-            assert [row["id"] for row in view["topology"]["nodes"]] == ["A", "B"]
-            assert [row["id"] for row in view["topology"]["edges"]] == ["e1"]
+            members = [m for c in view["topology"]["components"] for m in c["members"]]
+            assert [row["id"] for row in members] == ["A", "B"]
+            edges = [n["edge"] for m in members for n in m["neighbors"]["connected_to"]]
+            assert edges == ["e1", "e1"]
         if actor == GDA:
             if n == 1:
                 return [

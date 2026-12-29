@@ -30,13 +30,13 @@ async def test_topology_tool_feedback_correction_and_handoff(tmp_path, monkeypat
         if actor == GDA:
             if n == 1:
                 assert ctx["events"][0]["message"]["primitive"] == "HANDOFF"
-                assert not projection["topology"]["nodes"]  # Forced empty selection.
+                assert not projection["topology"]["components"]  # Forced empty selection.
                 return [("query_topology", {"purpose": "Check links.", "node": left})]
             if n == 2:
                 delivered = [json.loads(row["content"]) for row in bodies[-1]["messages"]
                              if row["role"] == "tool"]
-                assert any(any(node["id"] == left for node in row.get("result", {}).get("nodes", ()))
-                           for row in delivered), delivered
+                assert any(m["id"] == left for row in delivered
+                           for c in row.get("components", ()) for m in c["members"]), delivered
             return [WAIT]
         if n == 1:
             return [restore(archive_raw(store, text="A test capture shows two connected interfaces.\n"))]

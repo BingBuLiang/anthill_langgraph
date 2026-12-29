@@ -41,6 +41,8 @@ from anthill.context.observation import (
     observation_index, observation_ranges, recoverable_observations, visible_observations,
 )
 from anthill.context.topology import focused_devices
+from anthill.context.topology_projection import project_query, project_topology
+from anthill.context.topology_selection import select_topology
 from anthill.context.working_set_projection import (
     RequestRevision, checked_omissions, evidence_locator, freeze, remaining, validate_candidate,
 )
@@ -106,7 +108,9 @@ def model_input(context, menu=()):
     """Expose IDs from the authorized selection. Leave its receipt order and pins with Host."""
     events = [{**item, "message": message_view(item["message"])} if "message" in item else item
               for item in context["events"]]
-    projection = _model_projection(context["projection"], context.get("capability"))
+    projection = _model_projection(
+        context["projection"], context.get("capability"), context.get("task", ""),
+    )
     visible = {**context, "events": events, "projection": projection}
     if (context.get("capability") == GENERAL and context.get("owner")
             and context["owner"] == context.get("instance_handle")):
@@ -143,18 +147,28 @@ def _visible_cli(action):
     return {**action, "result": {k: v for k, v in result.items() if k not in hidden}}
 
 
-def _visible_tool_message(message):
-    if message["role"] != "tool" or '"read_cli"' not in message["content"]:
-        return message
-    action = loads(message["content"])
-    visible = _visible_cli(action)
-    if visible is action:
-        return message
-    return {**message, "content": to_json(visible).decode()}
+def _visible_history(messages, question):
+    # IDs are scoped to a single assistant batch and can recur in later turns.
+    queries = {}
+    for message in messages:
+        if message["role"] == "assistant":
+            queries = {c["id"]: c["function"]["arguments"] for c in message.get("tool_calls", ())
+                       if c["function"]["name"] == "query_topology"}
+        elif message["role"] == "tool":
+            call = message["tool_call_id"]
+            if call in queries or '"read_cli"' in message["content"]:
+                action = loads(message["content"])
+                visible = (project_query(action, queries[call], question) if call in queries
+                           else _visible_cli(action))
+                if visible is not action:
+                    message = {**message, "content": to_json(visible).decode()}
+        yield message
 
 
-def _visible_history_action(action):
+def _visible_history_action(action, question):
     """Expose a feedback-contract tool's public ToolFeedback without host wrappers."""
+    if action.get("name") == "query_topology":
+        action = project_query(action, action.get("arguments", {}), question)
     if "outcome" not in action and "status" in action:
         value = dict(action)
     else:
@@ -163,16 +177,27 @@ def _visible_history_action(action):
     return value
 
 
-def _model_projection(original, capability):
+def _model_projection(original, capability, question):
     projection = original.copy()
     projection.pop("_cognition_ids", None)
+    if "topology" in original and capability in {SCOPING, GENERAL, VERIFIER}:
+        graph, options = projection.pop(
+            "_topology_display", (original["topology"], {"question": question}),
+        )
+        try:
+            projection["topology"] = project_topology(graph, **options)
+        except (KeyError, ValueError) as exc:
+            raise ContractViolation("MODEL_INPUT_VIEW_CHANGED") from exc
     if original.get("native_history"):
-        projection["native_history"] = [
-            _visible_tool_message(message) for message in original["native_history"]
+        projection["native_history"] = list(_visible_history(original["native_history"], question))
+    if original.get("feedback"):
+        projection["feedback"] = [
+            project_query(a, a.get("arguments", {}), question)
+            if a.get("name") == "query_topology" else a for a in original["feedback"]
         ]
     if original.get("history_index"):
         projection["history_index"] = [
-            {**record, "actions": [_visible_history_action(a) for a in record["actions"]]}
+            {**record, "actions": [_visible_history_action(a, question) for a in record["actions"]]}
             for record in original["history_index"]
         ]
     if any(
@@ -196,7 +221,7 @@ def _model_projection(original, capability):
                         body = bodies[i].copy()
                         del body["material_ref"]
                         bodies[i] = {**body, "action": [record["sequence"], ordinal]}
-                actions.append(_visible_cli(_visible_history_action(action)))
+                actions.append(_visible_cli(_visible_history_action(action, question)))
             projection["history_index"].append({**record, "actions": actions})
         if bodies:
             projection["resident_material"] = bodies
@@ -843,21 +868,9 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             (target,) = assigned
         if target in graph_pins:
             graph["focus"] = public_refs({"ref": target}, aliases)["ref"]
+    entries = ()
     if request or (role == GENERAL and owns_diagnostic_task(tx, case_id, actor)):
         entries = tx.ledger_entries(case_id, instance["task_id"])
-        if handoff and role == GENERAL:
-            # A concurrent property update can invalidate a HANDOFF pin before first input.
-            # Show only current authorized hints, without granting the replacement pin.
-            shown = {r["id"] for r in output["topology"]["nodes"]}
-            devices = {entry["device"] for entry in entries}
-            missing = {
-                key: [v.value for v in node.properties["observed_features"]]
-                for key, node in selection.nodes.items()
-                if key not in shown and key.upper() in devices
-                and "observed_features" in node.properties
-            }
-            if missing:
-                output["topology"]["observed_features"] = missing
         ledger = investigation_view(
             entries,
             delivered=delivered,
@@ -868,6 +881,26 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         )
         if ledger or not request:
             output["diagnostic_ledger"] = ledger
+    # The flat receipt rows above alone can bind versions and grant references.
+    # Extra display rows must never enter refs, source_refs or the delivery archive.
+    display_focus = focus
+    fault_targets = ()
+    if verification:
+        display_focus = set()
+        if request:
+            fault_targets = assigned[request["hypothesis"]].fault_targets
+            display_focus = {pin for msg in (*messages, *received)
+                             if msg["message_id"] == request["message_id"]
+                             for pin in (*msg.get("references", ()), *msg.get("targets", ()))}
+    # Standalone GDA tasks without a Scoping handoff retain their case overview.
+    if role != GENERAL or selected or entries or any(
+        msg["primitive"] == "HANDOFF" for msg in (*messages, *received)
+    ):
+        output["_topology_display"] = select_topology(
+            selection, topology_pins, role, focus=display_focus, question=case.task.question,
+            readable=case.task.readable_devices, devices={entry["device"] for entry in entries},
+            targets=fault_targets,
+        )
     output["material_refs"] = sorted(refs)
     return presentation()
 
@@ -1007,7 +1040,9 @@ def validate_projection(
         elif pin.startswith(("hyp:", "claim:")) and resolve_target(tx, case_id, actor, pin) != pin:
             raise PermissionDenied("MODEL_INPUT_TARGET_UNAVAILABLE")
     if project:
-        visible = public_refs(_model_projection(current, context["capability"]), aliases)
+        visible = public_refs(
+            _model_projection(current, context["capability"], context["task"]), aliases,
+        )
         if visible != projection:
             if visible | {"diagnostic_ledger": None} != projection | {"diagnostic_ledger": None}:
                 if _shared_change(context, visible):

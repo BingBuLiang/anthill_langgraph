@@ -219,11 +219,13 @@ async def test_handoff_source_locators_survive_restore(tmp_path, monkeypatch, ta
             return steps[n - 1]
         view = ctx["projection"]
         top = view["topology"]
+        members = [m for c in top["components"] for m in c["members"]]
         if target == "e1":
-            assert [e["id"] for e in top["edges"]] == ["e1"]
-            assert {node["id"] for node in top["nodes"]} == {"left", "right"}
+            assert [n["edge"] for m in members for group in m["neighbors"].values()
+                    for n in group] == ["e1", "e1"]
+            assert {node["id"] for node in members} == {"left", "right"}
         else:
-            [node] = top["nodes"]
+            [node] = members
             assert node["properties"]["x"][0]["sources"] == ["E3"]
             assert node["supports"][0]["sources"] == ["E1", "E2"]
         index = view["evidence_index"]

@@ -380,7 +380,7 @@ async def test_message_focus_survives_followup_with_scoped_receipts(tmp_path, mo
         assert "topology:node:" not in wire
         assert "N" in view["material_refs"]
         assert "private-stdout" not in wire
-        [node] = view["topology"]["nodes"]
+        [node] = [m for c in view["topology"]["components"] for m in c["members"]]
         assert node["supports"][0]["sources"] == ["E1"]
         [locator] = view["evidence_index"]
         assert locator["version_ref"] == "E1" and locator["observation_id"] == "O1"

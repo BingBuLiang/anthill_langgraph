@@ -224,7 +224,7 @@ async def test_ordinary_query_filters_unaffordable_source(tmp_path, monkeypatch)
     await diagnose(store, monkeypatch, respond, root=SCOPING, submitted=wires,
                    quotas={BudgetResource.ARCHIVE_SCAN_BYTES: 38})
     row = json.loads([m["content"] for m in wires[3]["messages"] if m["role"] == "tool"][-1])
-    assert row["status"] == "SUCCEEDED" and not row["nodes"]
+    assert row["status"] == "SUCCEEDED" and not row["components"]
     with store.transaction(write=False) as tx:
         assert "port" in tx.topology(CASE).nodes
         assert tx.budget(CASE)[1].used[BudgetResource.ARCHIVE_SCAN_BYTES] == 38

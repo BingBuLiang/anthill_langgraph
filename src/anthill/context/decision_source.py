@@ -8,6 +8,7 @@ from anthill.context.decision_history import Delivery, Receipt
 from anthill.context.decision_projection import DecisionInputs
 from anthill.context.material_ranges import Ranges
 from anthill.context.recall import turn_refs
+from anthill.context.topology_projection import project_query
 from anthill.context.working_set_facts import Indeterminate, feedback_material, read_attempts, read_event
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
@@ -54,6 +55,9 @@ def decision_manifest(revision, context, tools):
 
                 if action["name"] in _MATERIAL_FEEDBACK:
                     feedback = _without_unselected_material(action["name"], feedback)
+                if action["name"] == "query_topology":
+                    arguments = reply["tool_calls"][i]["function"]["arguments"]
+                    feedback = project_query(feedback, arguments, context["task"])
                 if tool.get("tool_call_id") != call_id or value != feedback:
                     raise ContractViolation("DECISION_RECEIPT_MISMATCH")
             elif (

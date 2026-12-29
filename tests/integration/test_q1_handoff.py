@@ -52,7 +52,10 @@ async def test_archived_overview_handoff(tmp_path, monkeypatch, last):
         n = len(menus) - int(len(menus) > 4)
         if n == 5:
             graph = ctx["projection"]["topology"]
-            assert len(graph["nodes"]) == len(graph["edges"]) == 8
+            members = [m for c in graph["components"] for m in c["members"]]
+            edges = [n["edge"] for m in members for entries in m["neighbors"].values()
+                     for n in entries if n["at"] != "target"]
+            assert len(members) == len(edges) == len(set(edges)) == 8
         if 14 <= n <= 18:
             feedback = ctx["projection"]["feedback"]
             assert len(feedback) == 2
@@ -83,8 +86,11 @@ async def test_archived_overview_handoff(tmp_path, monkeypatch, last):
     assert set(expected) <= set(wires[20]["projection"]["material_refs"])
     assert "topology:edge:" not in str(wires[20])
     graph = wires[20]["projection"]["topology"]
-    assert len(graph["nodes"]) == (8 if last == 19 else 2)
-    assert [row["id"] for row in graph["edges"]] == expected
+    members = [m for c in graph["components"] for m in c["members"]]
+    assert len(members) == (8 if last == 19 else 2)
+    edges = [n["edge"] for m in members for group in m["neighbors"].values()
+             for n in group if n["at"] != "target"]
+    assert sorted(edges) == sorted(expected)
     with store.transaction(write=False) as tx:
         assert not any(p.startswith("topology:") for p in material_delivered(tx, CASE, "A1"))
 

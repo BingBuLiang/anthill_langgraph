@@ -616,7 +616,7 @@ async def test_shared_projection_retry(store, monkeypatch, change):
                 return [hypotheses(1)]
             if n == 2:
                 if change == "topology":
-                    return [explore("Find R1")]
+                    return [explore("Find EXAMPLE")]
                 return [request("H1", "Check")] + ([WAIT] if change == "verifier_topology" else [])
             if change == "hypothesis" and n == 3:
                 return [("update_hypothesis", {"hypotheses": [
@@ -631,7 +631,7 @@ async def test_shared_projection_retry(store, monkeypatch, change):
             if n == 1:
                 return [("record_topology", {
                     "sources": ["task:question"], "basis": "unresolved", "note": "unknown",
-                    "nodes": [{"id": "R1", "type": "router"}],
+                    "nodes": [{"id": "EXAMPLE", "type": "device"}],
                 })]
             return [("report", {"request_id": ctx["inbound"][0], "reason": "No links."}), WAIT]
         if change == "claim":
@@ -643,7 +643,7 @@ async def test_shared_projection_retry(store, monkeypatch, change):
                 claim = {"statement": "New finding", "sources": ["E1"]}
                 return [("update_claim", {"claims": [claim]})]
         elif change == "verifier_topology" and n == 1:
-            return [explore("Find R1")]
+            return [explore("Find EXAMPLE")]
         elif n == (2 if change == "verifier_topology" else 1):
             return httpx.Response(503)
         return [inconclusive("Q1", "Need more"), WAIT]
@@ -797,7 +797,8 @@ async def test_retry_projection_boundaries(store, monkeypatch, limit, race):
         assert not any(e["kind"] == "turn_abandoned" for e in events)
         return
     assert result.termination["reason_code"] == "PROVIDER_ERROR"
-    assert [len(w["projection"]["topology"]["nodes"]) for w in wires] == [0, 1, 2]
+    graphs = [w["projection"]["topology"] for w in wires]
+    assert [sum(len(c["members"]) for c in g["components"]) for g in graphs] == [0, 1, 2]
     delays = [e["delay_seconds"] for e in events if e["kind"] == "retry"]
     assert delays == list(loop.PROVIDER_BACKOFF)
     assert sum(e["kind"] == "usage_uncertain" for e in events) == 3

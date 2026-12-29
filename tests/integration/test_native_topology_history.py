@@ -24,8 +24,14 @@ def record(nodes, links=()):
 
 
 def queries(wire):
-    tools = [m for m in wire["messages"] if m["role"] == "tool"]
-    return [m for m in tools if json.loads(m["content"])["name"] == "query_topology"]
+    found = []
+    for m in wire["messages"]:
+        if m["role"] == "assistant":
+            ids = {c["id"] for c in m.get("tool_calls", ())
+                   if c["function"]["name"] == "query_topology"}
+        elif m["role"] == "tool" and m["tool_call_id"] in ids:
+            found.append(m)
+    return found
 
 
 async def test_successive_edits_preserve_selected_queries(tmp_path, monkeypatch):
@@ -34,11 +40,14 @@ async def test_successive_edits_preserve_selected_queries(tmp_path, monkeypatch)
     steps = [
         query(), record(["A", "B"], [("A", "B")]), query(), record(["C"]),
         query(limit=2),
-        ("correct_topology", {**SOURCE, "replace_properties": [
-            {"node_id": "A", "property": "role", "value": "router"},
+        ("correct_topology", {"corrections": [
+            {**SOURCE, "action": "replace_property", "node_id": "A", "property": "role",
+             "value": "router"},
         ]}),
-        ("correct_topology", {"retract_relations": ["e1"], "retract_nodes": ["B"],
-                              "reason": "Attachment withdrawn."}),
+        ("correct_topology", {"corrections": [
+            {"action": "retract", "relation_id": "e1", "reason": "Attachment withdrawn."},
+            {"action": "retract", "node_id": "B", "reason": "Attachment withdrawn."},
+        ]}),
     ]
 
     def respond(ctx):
@@ -47,12 +56,14 @@ async def test_successive_edits_preserve_selected_queries(tmp_path, monkeypatch)
     await structural_case(store, monkeypatch, respond, submitted=wires)
     assert len(wires) >= 8
     first, = queries(wires[1])
-    assert json.loads(first["content"])["result"]["nodes"] == []
+    assert json.loads(first["content"])["components"] == []
     third = queries(wires[3])[-1]
     fifth = queries(wires[5])[-1]
-    assert json.loads(fifth["content"])["result"]["truncated"] is True
-    assert queries(wires[6]) == [first, third, fifth]
-    assert queries(wires[7]) == [third, fifth]  # T1 left the five-unit H window.
+    assert json.loads(fifth["content"])["truncated"] is True
+    # H retains four completed turns. Check both sides of each window boundary.
+    assert queries(wires[4]) == [first, third]
+    assert queries(wires[5]) == queries(wires[6]) == [third, fifth]
+    assert queries(wires[7]) == [fifth]
     with store.transaction(write=False) as tx:
         graph = tx.topology(CASE)
         assert graph.nodes["A"].properties["role"][0].value == "router"
@@ -65,7 +76,9 @@ async def test_sdk_history_does_not_regrant_replaced_link(tmp_path, monkeypatch)
     steps = [
         [record(["R1", "R2"], [("R1", "R2")])],
         [query()],
-        [("correct_topology", {"retract_relations": ["e1"], "reason": "Indirect link."}),
+        [("correct_topology", {"corrections": [
+            {"action": "retract", "relation_id": "e1", "reason": "Indirect link."},
+        ]}),
          record(["S1"], [("R1", "S1"), ("S1", "R2")])],
     ]
 
@@ -75,11 +88,15 @@ async def test_sdk_history_does_not_regrant_replaced_link(tmp_path, monkeypatch)
     await structural_case(store, monkeypatch, respond, submitted=wires)
     old, = queries(wires[2])
     assert queries(wires[3]) == [old]
-    assert json.loads(old["content"])["result"]["edges"][0]["id"] == "e1"
+    first = json.loads(old["content"])["components"][0]["members"][0]
+    assert first["neighbors"]["connected_to"][0]["edge"] == "e1"
     view = json.loads(wires[3]["messages"][-1]["content"])["projection"]
-    assert {(e["source"], e["target"]) for e in view["topology"]["edges"]} == {
-        ("R1", "S1"), ("S1", "R2"),
-    }
+    members = [m for c in view["topology"]["components"] for m in c["members"]]
+    assert sorted((m["id"], n["peer"], n["at"]) for m in members
+                  for n in m["neighbors"]["connected_to"]) == [
+        ("R1", "S1", "source"), ("R2", "S1", "target"),
+        ("S1", "R1", "target"), ("S1", "R2", "source"),
+    ]
     assert [row["name"] for row in view["feedback"]] == ["correct_topology", "record_topology"]
     with store.transaction(write=False) as tx:
         journal = tx.diagnosis_events(CASE)
@@ -112,7 +129,7 @@ def test_reject_unproven_rows_and_duplicate_entities():
     node = {**endpoint, "supports": [SOURCE]}
     edge = {"id": "e1", "source": "A", "target": "B", "relation": "link", "supports": [SOURCE]}
     result = {"nodes": [node, {**node, "id": "B"}], "edges": [edge],
-              "truncated": True, "_selection_version": "b" * 64}
+              "truncated": True, "status": "SUCCEEDED"}
     assert history._historical_topology(CASE, result) is not None
     for change in [
         {"nodes": [endpoint, result["nodes"][1]]},
