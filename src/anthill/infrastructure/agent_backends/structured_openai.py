@@ -273,22 +273,29 @@ class OpenAIStructuredModel:
             {"role": "user", "content": dumps(context, ensure_ascii=False, allow_nan=False)},
         ]
         model = self._model or definition.model
+        astra = model.removeprefix("openai/").split(":", 1)[0] == "gpt-6.3-astra"
+        routed = astra and urlsplit(self._base_url or "").hostname == "openrouter.ai"
+        limit_key = "max_completion_tokens" if astra and not routed else "max_tokens"
         expected = {
-            "messages": messages, "tools": tools, "max_tokens": self._max_output,
+            "messages": messages, "tools": tools, limit_key: self._max_output,
             "model": model, "tool_choice": "required" if intake and not self._thinking else "auto",
         }
         settings = {}
-        if self._reasoning_effort is not None:
+        if routed and self._reasoning_effort is not None:
+            expected["reasoning"] = {"effort": self._reasoning_effort}
+            settings["extra_body"] = {"reasoning": expected["reasoning"]}
+        elif self._reasoning_effort is not None:
             settings["reasoning_effort"] = expected["reasoning_effort"] = self._reasoning_effort
         if self._thinking is not None:
             expected["thinking"] = {"type": "enabled" if self._thinking else "disabled"}
             settings["extra_body"] = {"thinking": expected["thinking"]}
-        if not self._thinking:
+        if not self._thinking and not astra:
             settings["temperature"] = expected["temperature"] = 0
         cost = measure_request(
             expected, min(bound, self.token_bound or bound), self._max_output,
             self._input_limit, self._count_input, planning=bool(revision) and not intake,
         )
+        settings[limit_key] = expected[limit_key]
         return cost, loads(dumps(expected, allow_nan=False)), settings, history, omitted, revision
 
     async def _call(self, definition, instructions, context, tools, bound, *, intake=False):
@@ -317,7 +324,7 @@ class OpenAIStructuredModel:
         if cost.blocked:
             raise _unsent("LLM_INPUT_LIMIT")
         messages, model = expected["messages"], expected["model"]
-        max_tokens, tool_choice = expected["max_tokens"], expected["tool_choice"]
+        max_tokens = expected.get("max_completion_tokens") or expected.get("max_tokens")
         submitted = None
 
         async def check_wire(request):
@@ -425,8 +432,8 @@ class OpenAIStructuredModel:
                 ),
             ) as client:
                 response = await client.chat.completions.create(
-                    model=model, messages=messages, tools=tools, max_tokens=max_tokens,
-                    tool_choice=tool_choice, **settings,
+                    model=model, messages=messages, tools=tools,
+                    tool_choice=expected["tool_choice"], **settings,
                 )
                 tokens = response.usage.total_tokens if response.usage is not None else None
                 if attempt is not None:

@@ -266,3 +266,63 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
         ).encode())
         assert sample["messages_bytes_by_role"]["user"] > 0
     assert "offline-only-key" not in json.dumps(audit)
+
+
+@pytest.mark.parametrize(("env_model", "cli", "expected"), [
+    ("openai/gpt-4.1-mini", ["--model", "deepseek-flash"], "deepseek-flash"),
+    ("  ", [], None),
+    (" openai/gpt-4.1-mini ", [], "openai/gpt-4.1-mini"),
+])
+def test_ctbench_model_override(tmp_path, monkeypatch, env_model, cli, expected):
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    env = tmp_path / ".env"
+    env.write_text(f'OPENAI_MODEL="{env_model}"\n')
+
+    def capture(args, root, config, *, case):
+        assert args.model == expected
+        return 0
+
+    monkeypatch.setattr(runner, "_run_in_directory", capture)
+    assert runner.main(["--dotenv", str(env), "--question", "37", "--archive-sdk", *cli]) == 0
+
+
+@pytest.mark.parametrize("model", ["gpt-4.1-mini", "openai/gpt-4.1-mini:online"])
+def test_gpt_estimate_includes_tools_and_reserves_capacity(monkeypatch, model):
+    import tiktoken
+
+    from anthill.context.capacity import measure_request
+
+    body = {"model": model, "messages": [{"role": "user", "content": "路由<|endoftext|>"}],
+            "tools": [{"type": "function", "function": {"name": "read"}}]}
+
+    class OfflineEncoding:
+        def encode_ordinary(self, text):
+            assert json.loads(text) == {"messages": body["messages"], "tools": body["tools"]}
+            return [1] * 950
+
+    def encoding(name):
+        assert name == "o200k_base"
+        return OfflineEncoding()
+
+    monkeypatch.setattr(tiktoken.model, "get_encoding", encoding)
+    cost = measure_request(body, 1000, 100, 9999, runner._gpt_counter(model), planning=True)
+    assert cost.method == "tiktoken_estimate" and cost.tokens == 950
+    assert cost.safety > 0 and cost.blocked
+
+
+def test_astra_fallback_is_model_specific(monkeypatch):
+    import tiktoken
+
+    def unmapped(name):
+        assert name in {"gpt-6.3-astra", "gpt-unknown"}
+        raise KeyError(name)
+
+    def encoding(name):
+        assert name == "o200k_base"
+        return object()
+
+    monkeypatch.setattr(tiktoken, "encoding_for_model", unmapped)
+    monkeypatch.setattr(tiktoken, "get_encoding", encoding)
+    assert runner._gpt_counter("openai/gpt-6.3-astra:nitro").method == "tiktoken_estimate"
+    with pytest.raises(ValueError, match="No tiktoken encoding"):
+        runner._gpt_counter("gpt-unknown")

@@ -18,7 +18,7 @@ authors = [
 anthill = "anthill.entrypoints.cli:main"
 
 [project.optional-dependencies]
-agents = ["openai>=2,<4", "httpx>=0.28,<1"]
+agents = ["openai>=2,<4", "httpx>=0.28,<1", "tiktoken>=0.12,<1"]
 dev = [
     "pytest>=8,<10",
     "pytest-asyncio>=0.24,<2",

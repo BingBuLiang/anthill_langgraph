@@ -56,8 +56,10 @@ def measure_request(body, capacity, maximum, byte_limit, count_input, *, plannin
             raise ModelCallFailed(
                 "INPUT_COUNT_UNAVAILABLE", stage="BEFORE_DISPATCH", code="CONTEXT_BLOCKED"
             ) from exc
-        local = getattr(count_input, "method", None) == "local_chat_template"
-        method = "local_chat_template" if local else "provider_counter"
+        method = getattr(count_input, "method", None)
+        local = method in ("local_chat_template", "tiktoken_estimate")
+        if not local:
+            method = "provider_counter"
         safety = min(2000, ceil(capacity / 16)) if local else 0
     else:
         # 150 archived Flash requests: max prompt_tokens / wire bytes = 0.317.
@@ -76,7 +78,8 @@ def measure_request(body, capacity, maximum, byte_limit, count_input, *, plannin
     output = min(maximum, max(1, capacity // 4)) if capacity <= maximum else maximum
     if not planning:
         output = min(maximum, max(1, capacity - safety - tokens))
-    body["max_tokens"] = output
+    limit_key = "max_completion_tokens" if "max_completion_tokens" in body else "max_tokens"
+    body[limit_key] = output
     hard = capacity - safety - output
     if hard <= 0:
         raise ModelCallFailed("NO_INPUT_CAPACITY", stage="BEFORE_DISPATCH", code="CONTEXT_BLOCKED")

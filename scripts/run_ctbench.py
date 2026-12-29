@@ -69,6 +69,7 @@ def _configure_case(args: argparse.Namespace, config: dict[str, str | None]) -> 
             setattr(args, name, config_enabled(config, f"CTBENCH_{name.upper()}", False))
     if args.probe:
         return
+    args.model = getattr(args, "model", None) or (config.get("OPENAI_MODEL") or "").strip() or None
     if (config.get("CTBENCH_CASE_CALL_LIMIT") or "").strip() == "0":
         args.case_call_limit = 0
     else:
@@ -160,6 +161,32 @@ def _local_counter(directory, *, thinking):
     return count
 
 
+def _gpt_counter(model: str):
+    """Estimate chat input including tool schemas, keeping the routed model ID on the wire."""
+    import tiktoken
+
+    name = model.removeprefix("openai/").split(":", 1)[0]
+    try:
+        try:
+            encoding = tiktoken.encoding_for_model(name)
+        except KeyError as exc:
+            if name != "gpt-6.3-astra":
+                raise ValueError(
+                    f"No tiktoken encoding for {model}. Set ANTHILL_TOKENIZER_DIR."
+                ) from exc
+            # Approximate only while tiktoken lacks a native Astra mapping.
+            encoding = tiktoken.get_encoding("o200k_base")
+    except OSError as exc:
+        raise ValueError(f"Cannot load {name} vocabulary. Check network/cache.") from exc
+
+    def count(messages, tools):
+        payload = json.dumps({"messages": messages, "tools": tools}, ensure_ascii=False)
+        return len(encoding.encode_ordinary(payload))
+
+    count.method = "tiktoken_estimate"
+    return count
+
+
 async def _diagnose(
     args: argparse.Namespace, case: CTBenchCase, store: SQLiteDomainStore,
     config: dict[str, str | None], environment: CTBenchEnvironment, case_prefix: str,
@@ -183,8 +210,12 @@ async def _diagnose(
     app_input_limit = config.get("ANTHILL_MAX_INPUT_BYTES")
     if provider_input_token_count is None and (directory := config.get("ANTHILL_TOKENIZER_DIR")):
         if not args.model:
-            raise ValueError("Specify --model for the deployment matching ANTHILL_TOKENIZER_DIR")
+            raise ValueError("Set --model or OPENAI_MODEL to match ANTHILL_TOKENIZER_DIR")
         provider_input_token_count = _local_counter(directory, thinking=thinking)
+    if provider_input_token_count is None and (args.model or "").startswith(
+        ("gpt-", "openai/gpt-")
+    ):
+        provider_input_token_count = _gpt_counter(args.model)
 
     def backend(trace: DiagnosisTrace, roles: AgentRoleRegistry) -> OpenAIStructuredModel:
         return OpenAIStructuredModel(
