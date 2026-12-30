@@ -33,6 +33,7 @@ class RequestSelection:
 class RequestRevision(dict):
     """Non-serialized selection shared by the candidates of one logical input."""
 
+    capture_ids: frozenset[str] | None = None
     coverage: "Coverage"
     decisions: "Decisions | None" = None
 

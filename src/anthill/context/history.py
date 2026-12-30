@@ -309,9 +309,9 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 return target["ref"]
         return None
 
-    def can_replay(tx, case_id, actor, event, structure, lookup=material, *, stale_query=None):
+    def can_replay(tx, case_id, actor, event, structure, lookup=material, *, stale_query=None, late=()):
         safe = _feedback_current(event, lookup, tx, case_id, structure, actor, allow_text,
-                                 stale_query=stale_query)
+                                 stale_query=stale_query, late=late)
         if event["name"] == "list_commands" and "result" in event:
             row = event["result"]
             try:
@@ -702,6 +702,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                         safe = can_replay(
                             tx, case_id, actor, event, structure, lookup,
                             stale_query=historical_visible if native is not None else None,
+                            late=state.get("_late_captures", ()),
                         )
                         if event["name"] in _MATERIAL_FEEDBACK:
                             if safe:
@@ -818,7 +819,8 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
                 row = bounded.get(key, row)
                 if cli_denial(row) and (row["turn"], row["ordinal"]) not in replayed:
                     continue  # Its historical command catalog is no longer authorized.
-                if limited or _feedback_current(row, lookup, tx, case_id, structure, actor, allow_text):
+                if limited or _feedback_current(row, lookup, tx, case_id, structure, actor, allow_text,
+                                                late=state.get("_late_captures", ())):
                     projected = _project_feedback(row)
                     if row["name"] == "read_cli" and "result" in projected:
                         _cli_output(projected["result"], row["result"])
@@ -910,7 +912,7 @@ def history_hooks(*, authorize, resolve, material, catalog, allow_text, decision
     return project_history, recalled_message, interaction
 
 
-def _feedback_current(event, material, tx, case_id, structure, actor, allow_text, *, stale_query=None):
+def _feedback_current(event, material, tx, case_id, structure, actor, allow_text, *, stale_query=None, late=()):
     facts = event.get("runtime_facts") or {}
     if (feedback := action_feedback(event)) is not None:
         if event.get("outcome") != "EXECUTED":
@@ -918,7 +920,7 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
         if feedback.get("derived") is not None:
             from anthill.host.topology_view import current_version
             return (allow_text and event["actor"] == actor
-                    and facts.get("logical_version") == current_version(tx, case_id))
+                    and facts.get("logical_version") == current_version(tx, case_id, late))
         if event["name"] in {"record_evidence", "search_evidence", "read_evidence"}:
             if feedback["status"] == "FAILED":
                 return True

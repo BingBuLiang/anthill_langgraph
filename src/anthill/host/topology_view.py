@@ -12,7 +12,7 @@ from anthill.topology.derived import LogicalTopology, input_version
 from anthill.topology.expansion import CliOutput
 
 
-def selected_inputs(tx, case_id):
+def selected_inputs(tx, case_id, late=()):
     case = tx.get(case_id)
     epochs = current_epochs(tx, case_id).model_dump()
     if not all(epochs.values()):
@@ -22,6 +22,8 @@ def selected_inputs(tx, case_id):
     gaps = 0
 
     for event in tx.diagnosis_events(case_id):
+        if event.get("observation_id") in late:
+            continue
         facts = static_facts(event, epochs)
         if not facts:
             if event["kind"] == "topology_capture" and event.get("epochs") == epochs:
@@ -47,13 +49,13 @@ def selected_inputs(tx, case_id):
     return inputs, gaps
 
 
-def current_version(tx, case_id):
-    inputs, _ = selected_inputs(tx, case_id)
+def current_version(tx, case_id, late=()):
+    inputs, _ = selected_inputs(tx, case_id, late)
     return input_version(o for o, _ in inputs.values())
 
 
-def handoff_summary(tx, case_id):
-    inputs, gaps = selected_inputs(tx, case_id)
+def handoff_summary(tx, case_id, late=()):
+    inputs, gaps = selected_inputs(tx, case_id, late)
     if inputs:
         return dict(
             devices=len({o.device for o, _ in inputs.values()}),

@@ -17,7 +17,7 @@ from anthill.evidence.tools import (
 )
 from anthill.host import policy
 from anthill.host.budget import BudgetResource, charge
-from anthill.host.topology_collection import collect_device
+from anthill.host.topology_collection import TopologyCollector
 from anthill.host.topology_view import TopologyView, handoff_summary
 from anthill.topology.trace import TraceFeedback, TracePathTool
 from anthill.host.coverage import orphan_devices
@@ -75,6 +75,8 @@ def runtime_hooks(
         and command_catalog
     )
     view = TopologyView()
+    collect = (TopologyCollector(store, read_gateway, read_seconds)
+               if logical_enabled and topology_mode == "adaptive" else None)
 
     def select_tools(tx, case_id, actor, available):
         if not logical_enabled:
@@ -99,7 +101,7 @@ def runtime_hooks(
             cli=ReadCliCapability(tx, case_id, actor, read_gateway=read_gateway,
                 read_access=read_access, read_seconds=read_seconds, associate=associate_read,
                 store=store, material=material, allow_model_raw_output=allow_model_raw_output,
-                visible=visible),
+                visible=visible, coordinator=collect.reads if collect else None),
             evidence=EvidenceAccess(tx, case_id, actor, visible=visible,
                                     enabled=allow_model_raw_output and store is not None),
             observation=ObservationReadCapability(tx, case_id, actor, store=store,
@@ -197,9 +199,7 @@ def runtime_hooks(
         "validate_report": partial(admit_report, snapshot=snapshot),
         "tools": tools, "authorize": authorize, "resolve": resolve,
         "project": project, "select_tools": select_tools,
-        "collect": (partial(collect_device, store=store, read_gateway=read_gateway,
-                            read_seconds=read_seconds)
-                    if logical_enabled and topology_mode == "adaptive" else None),
+        "collect": collect,
     }
 
 

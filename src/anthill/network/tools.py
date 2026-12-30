@@ -172,7 +172,9 @@ class ReadCliCapability:
     """Case-scoped execution and archive publication, without exposing Host to the tool."""
 
     def __init__(self, tx, case_id, actor, *, read_gateway, read_access, read_seconds,
-                 associate, store, material, allow_model_raw_output, visible=None):
+                 associate, store, material, allow_model_raw_output, visible=None,
+                 coordinator=None):
+        self.coordinator = coordinator
         self.visible = visible
         self.tx, self.case_id, self.actor = tx, case_id, actor
         self.read_gateway, self.read_access, self.read_seconds = read_gateway, read_access, read_seconds
@@ -209,20 +211,37 @@ class ReadCliCapability:
             epochs = current_epochs(tx, case_id)
             if epochs.config_epoch and epochs.state_epoch:
                 snapshot = epochs.model_dump()
-                reused = self._reuse(request, case, snapshot, instance["turn"])
+                reused = self._reuse(tx, request, case, snapshot, instance["turn"])
                 if reused is not None:
                     feedback, facts = reused
                     if not attribution(tx, feedback.observation_id):
                         raise ContractViolation("MODEL_CASE_CONTEXT_CHANGED")
                     return feedback, facts
+                if self.coordinator:
+                    join = self.coordinator.shared(request, snapshot)
+                    if join:
+                        def publish_shared(fresh, completed, error):
+                            if (completed and not error and fresh.get(case_id) == case
+                                    and current_epochs(fresh, case_id).model_dump() == snapshot):
+                                reused = self._reuse(fresh, request, case, snapshot, instance["turn"])
+                                if reused and attribution(fresh, reused[0].observation_id):
+                                    return reused
+                            return ReadCliFeedback(status="FAILED", errors=[CliFeedbackError(
+                                message="共享读取未获得可复用的完整回显，请核对采集状态。")])
+                        return join, publish_shared
         seconds = max(0, tx.execution(case_id)[1]["deadline"] - time())
         if self.read_seconds is not None:
             seconds = min(seconds, self.read_seconds)
         reservation = reservation_key(case_id, request_id)
         reserve_tool(tx, case_id, {BudgetResource.NETWORK_READ: 1}, reservation)
 
-        async def run():
+        async def read():
             return await gateway.read(request, timeout_seconds=seconds)
+
+        async def run():
+            if snapshot and self.coordinator:
+                return await self.coordinator.foreground(request.device, read)
+            return await read()
 
         def commit(fresh, value, error):
             if value is None and gateway.was_dispatched(request_id):
@@ -260,9 +279,9 @@ class ReadCliCapability:
 
         return run, commit
 
-    def _reuse(self, request, case, snapshot, turn):
+    def _reuse(self, tx, request, case, snapshot, turn):
         """Only reuse an authorized, successful acquisition from this exact static snapshot."""
-        tx, case_id = self.tx, self.case_id
+        case_id = self.case_id
         candidates = {o.observation_id: o for o in tx.observations(case_id)
                       if o.device == request.device and o.command == request.command}
         if not candidates:

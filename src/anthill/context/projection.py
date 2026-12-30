@@ -566,6 +566,15 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     case, selection, observations = snapshot(tx, case_id)
     observations = [row for row in observations
                     if row.case_id == case_id and authorize_observation(case.task, row)]
+    # Keep the prepared input stable across background commits. Revalidate all
+    # original sources normally, excluding only Host captures added since preparation.
+    late = frozenset()
+    frozen = state.get("_capture_ids")
+    if frozen is not None:
+        late = frozenset(e["observation_id"] for e in tx.diagnosis_events(case_id)
+                         if e["kind"] == "topology_capture" and e["observation_id"] not in frozen)
+        observations = [o for o in observations if o.observation_id not in late]
+        state = {**state, "_late_captures": late}
     instance = tx.instances(case_id)[actor]
     role = instance["capability"]
     structure = selection.citation_basis()
@@ -577,6 +586,8 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         material = evidence_locator
     locators = set()
     revision = RequestRevision(source_revision(tx, case_id), request, reductions)
+    revision.capture_ids = (frozenset(o.observation_id for o in observations)
+                            if logical_summary else None)
     revision.decisions = decisions
     revision["origins"] = output.pop("_origins")
     execution = (tx.execution(case_id)[0], case.task.revision, current_epochs(tx, case_id).model_dump())
@@ -835,7 +846,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     )
     output.update(view)
     if handoff and role == GENERAL and logical_summary:
-        if summary := logical_summary(tx, case_id):
+        if summary := logical_summary(tx, case_id, late):
             output["logical_topology"] = summary
     if selected or handoff:
         output["topology"] = {
@@ -1031,7 +1042,8 @@ def validate_projection(
         decisions = revision.decisions
         state = checkpoint(tx, case_id, actor, decision_mode=decisions is not None)
         options = {"state": {**state, "_request": revision.request, "_decisions": decisions,
-                             "_reductions": revision.reductions, "_revalidate": True}}
+                             "_reductions": revision.reductions, "_revalidate": True,
+                             "_capture_ids": revision.capture_ids}}
         current = project(
             tx, case_id, actor, tx.history(case_id, actor), events=events, **options,
         )

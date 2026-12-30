@@ -1704,6 +1704,8 @@ async def run_case(
         inflight: dict[str, InflightTurn] = {}
         cancelled = False
         try:
+            if recover and collect:
+                collect.resume(case_id)
             while True:
                 with store.transaction() as tx:
                     owner, bounds = tx.execution(case_id)
@@ -1807,6 +1809,8 @@ async def run_case(
                 terminate(tx, case_id, tx.execution(case_id)[0], "CANCELLED")
         finally:
             # Unexpected exits only join in-memory work. Never finalize a recoverable prefix.
+            if collect:
+                cancelled |= await collect.reads.close()
             cancelled |= await _reap(inflight)
         result = _finish_terminal(store, case_id, inflight)
         if cancelled:
