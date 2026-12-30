@@ -186,18 +186,36 @@ class Finish(StrictModel):
         description="All valid saved CONCLUDE IDs (one per cause), plus optional PARTIAL IDs. "
         "Use [] only for PARTIAL without results. ABSTAIN must stand alone."
     )
-    reason: _OptionalText = Field(None, description="PARTIAL only. Explain why investigation and "
-                                  "waiting for any open requests cannot reasonably continue.")
-    unresolved: list[Text] = Field(default_factory=list, max_length=16,
-                                    description="PARTIAL only. Required unless a selected PARTIAL lists the gaps.")
+    # Validate the gaps before reason so both missing fields can be reported together.
+    unresolved: list[Text] = Field(
+        default_factory=list, max_length=16, validate_default=True,
+        description="PARTIAL only. Supply at least one gap unless a selected PARTIAL lists them.",
+    )
+    reason: _OptionalText = Field(
+        None, validate_default=True, description="PARTIAL only. Explain why investigation and "
+        "waiting for any open requests cannot reasonably continue.",
+    )
 
-    @model_validator(mode="after")
-    def _partial_fields(self) -> Self:
-        if not self.results and not (self.reason and self.unresolved):
-            raise ValueError("An empty selection requires reason and unresolved issues.")
-        if self.unresolved and not self.reason:
-            raise ValueError("Explain why the unresolved issues cannot be investigated further.")
-        return self
+    @field_validator("unresolved")
+    @classmethod
+    def _check_gaps(cls, gaps: list[Text], info: ValidationInfo) -> list[Text]:
+        if info.data.get("results") == [] and not gaps:
+            raise PydanticCustomError(
+                "finish_unresolved_required",
+                "Empty results are only for PARTIAL. List at least one actual unresolved issue. "
+                "For complete diagnosis, select valid Result IDs returned by save_diagnosis.",
+            )
+        return gaps
+
+    @field_validator("reason")
+    @classmethod
+    def _check_reason(cls, reason: str | None, info: ValidationInfo) -> str | None:
+        if not reason and (info.data.get("results") == [] or info.data.get("unresolved")):
+            raise PydanticCustomError(
+                "finish_reason_required",
+                "Explain why investigation and waiting for outstanding work cannot continue.",
+            )
+        return reason
 
     def internal(self) -> dict:
         return {"references": self.results, **self.model_dump(exclude={"results"}, exclude_unset=True)}

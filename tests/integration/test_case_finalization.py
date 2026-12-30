@@ -112,6 +112,13 @@ async def test_verified_at_boundary(tmp_path, monkeypatch, clock, mode):
             return [request(1), WAIT]
         if n == 4:
             assert any(e.get("message", {}).get("verdict") == "SUPPORTED" for e in ctx["events"])
+            review = next(
+                e["message"] for e in ctx["events"] if e.get("type") == "DIAGNOSTIC_REVIEW"
+            )
+            if ctx.get("time_budget", {}).get("phase") == "FINALIZING":
+                assert "收尾" in review and "建立独立假设" not in review
+            else:
+                assert "建立独立假设" in review
             return [save(1)]
         assert ctx["projection"]["current_result_ref"] == "R1"
         if mode == "deadline":
@@ -338,3 +345,78 @@ async def test_live_recovery_keeps_deadline_and_phase(tmp_path, monkeypatch, clo
     result, _ = await diagnose(store, monkeypatch, respond, **OPTIONS)
     assert result.diagnostic_decision == "partial"
     assert sum(e["kind"] == "phase_changed" for e in result.diagnosis_trace) == 1
+
+
+@pytest.mark.parametrize(("args", "paths"), [
+    ({"results": [], "reason": "Complete", "unresolved": []}, {"unresolved"}),
+    ({"results": []}, {"reason", "unresolved"}),
+    ({"results": [], "unresolved": ["Unknown path"]}, {"reason"}),
+    ({"results": ["R1"], "unresolved": ["Unknown path"]}, {"reason"}),
+    ({"results": [], "reason": 42}, {"reason", "unresolved"}),
+    ({"results": "invalid"}, {"results"}),
+])
+async def test_finish_feedback_on_wire(tmp_path, monkeypatch, clock, args, paths):
+    store = SQLiteDomainStore(tmp_path / "finish.db")
+    turns = 0
+
+    def respond(ctx):
+        nonlocal turns
+        turns += 1
+        if turns == 1:
+            clock.seconds = 3300
+            return [("finish_diagnosis", args)]
+        assert turns == 2
+        assert ctx["projection"]["current_result_ref"] is None
+        receipt = ctx["projection"]["feedback"][0]
+        assert receipt["status"] == "FAILED"
+        messages = {item["path"]: item["message"] for item in receipt["errors"]}
+        assert messages.keys() == paths
+        if "unresolved" in paths:
+            assert "PARTIAL" in messages["unresolved"]
+            assert "save_diagnosis" in messages["unresolved"]
+        if "reason" in paths and "reason" not in args:
+            assert "cannot continue" in messages["reason"]
+        return [PARTIAL]
+
+    result, _ = await diagnose(store, monkeypatch, respond, **OPTIONS)
+    assert result.diagnostic_decision == "partial"
+    assert [e.get("reason_code") for e in result.diagnosis_trace if e["kind"] == "action"] == [
+        "INVALID_ACTION", None,
+    ]
+
+
+@pytest.mark.parametrize("mode", ["off", "assist"])
+@pytest.mark.parametrize(("action", "reason"), [
+    (READ, "REPEATED_READ"),
+    (RECORD_SAMPLE, "REPEATED_NO_PROGRESS"),
+])
+async def test_finalizing_recovery_on_wire(tmp_path, monkeypatch, clock, mode, action, reason):
+    store = SQLiteDomainStore(tmp_path / "closing.db")
+    submitted = []
+
+    def respond(ctx):
+        if len(submitted) == 1:
+            append_observation(store)
+            clock.seconds = 3300
+        assert len(submitted) <= 10
+        return [PARTIAL] if len(submitted) == 10 else [action]
+
+    result, wires = await diagnose(
+        store, monkeypatch, respond, submitted=submitted, pos_wink=mode, **OPTIONS
+    )
+    assert result.diagnostic_decision == "partial"
+    assert sum("finalization_notice" in ctx for ctx in wires) == 1
+    reasons = {ctx["stall_feedback"]["reason_code"] for ctx in wires if "stall_feedback" in ctx}
+    assert reason in reasons
+    if mode == "assist":
+        assert any("pos_wink" in ctx for ctx in wires)
+    for ctx in wires[1:]:
+        assert ctx["time_budget"]["phase"] == "FINALIZING"
+        hints = [ctx[key].get("guidance", "") for key in
+                 ("stall_feedback", "pos_wink", "investigation_feedback") if key in ctx]
+        if hints:
+            guidance = " ".join(hints)
+            assert guidance.count("TIME_BUDGET") == 1
+            assert "finish_diagnosis" in guidance
+            assert "search_observations" not in guidance
+            assert "different investigation strategy" not in guidance

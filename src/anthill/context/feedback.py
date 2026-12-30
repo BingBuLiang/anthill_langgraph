@@ -26,7 +26,7 @@ _DIAGNOSTIC_REVIEW = """当前假设已获得支持，请复核剩余调查方�
 3. 假设当前故障已修复，是否仍存在其他业务阻断？
 4. 此前的重要未知是否均已获得有依据的回答？
 
-对仍然合理的调查方向继续取证或建立独立假设。"""
+"""
 
 
 def user_message_context(context):
@@ -39,7 +39,12 @@ def user_message_context(context):
         message = event.get("message", {})
         # Only verifier reports carry a verdict in the communication contract.
         if message.get("primitive") == "REPORT" and message.get("verdict") == "SUPPORTED":
-            events.append({"type": "DIAGNOSTIC_REVIEW", "message": _DIAGNOSTIC_REVIEW})
+            action = (
+                "按收尾规则复核反证，及时保存满足确认标准的根因，保留未解决的缺口。"
+                if context.get("time_budget", {}).get("phase") == "FINALIZING"
+                else "对仍然合理的调查方向继续取证或建立独立假设。"
+            )
+            events.append({"type": "DIAGNOSTIC_REVIEW", "message": _DIAGNOSTIC_REVIEW + action})
     return {**context, "events": events}
 
 
@@ -167,6 +172,37 @@ def _recent_read_facts(view):
         if len(facts) == 3:
             break
     return facts
+
+
+def finalization_guidance(visible, menu):
+    """Keep one delivery hint alongside the original progress facts and correction counts."""
+    if (visible.get("time_budget", {}).get("phase") != "FINALIZING"
+            or not visible.get("owner") or visible["owner"] != visible.get("instance_handle")):
+        return
+    available = {item["function"]["name"] for item in menu}
+    if "finish_diagnosis" not in available:
+        return
+    hint = "收尾阶段请复核已有 REPORT 和反证，停止扩大调查范围。"
+    if "save_diagnosis" in available:
+        hint += "用 save_diagnosis 保存符合独立验证和证据要求的根因。"
+    hint += ("单独调用 finish_diagnosis 结案。时间不足时用 TIME_BUDGET 部分结案，"
+             "选齐有效成果。无有效成果时用空 results 并在 unresolved 列明实际缺口。")
+    for key in ("pos_wink", "stall_feedback", "investigation_feedback"):
+        notice = visible.get(key)
+        if not notice:
+            continue
+        if key == "stall_feedback" and notice.get("reason_code") not in {
+            "REPEATED_READ", "REPEATED_NO_PROGRESS",
+        }:
+            continue
+        if key == "investigation_feedback" and notice.get("kind") != "MATERIAL_ALREADY_VISIBLE":
+            continue
+        visible[key] = {k: v for k, v in notice.items() if k != "guidance"}
+        if key == "stall_feedback" and (reads := _recent_read_facts(visible["projection"])):
+            hint = "上轮读取请求：" + "、".join(reads) + "。" + hint
+        if hint:
+            visible[key]["guidance"] = hint
+            hint = ""
 
 
 def recovery_guidance(visible, menu):

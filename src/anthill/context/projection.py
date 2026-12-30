@@ -23,6 +23,7 @@ from anthill.context.decision_selection import after_fold
 from anthill.context.feedback import (
     diagnostic_read_feedback,
     diagnostic_read_guidance,
+    finalization_guidance,
     recovery_guidance,
     repetition_feedback,
     repetition_with_wink,
@@ -128,6 +129,7 @@ def model_input(context, menu=()):
             visible["stall_feedback"] = {k: v for k, v in stall.items() if k != "guidance"}
             if tip:
                 visible["stall_feedback"]["guidance"] = tip
+    finalization_guidance(visible, menu)
     return public_refs(visible, context["projection"].get("_cognition_ids"))
 
 

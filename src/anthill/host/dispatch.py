@@ -75,6 +75,11 @@ def _feedback_rejection(error, name, args, schema=None):
         errors = []
         for issue in error.errors(include_url=False):
             path = ".".join(str(part) for part in issue["loc"]) or "$"
+            if name == "finish_diagnosis" and issue["type"] in {
+                "finish_unresolved_required", "finish_reason_required",
+            }:
+                errors.append(FeedbackError(path=path, message=issue["msg"]))
+                continue
             errors.append(FeedbackError(
                 path=path,
                 message=f"Invalid value for '{path}'. Use the type and constraints declared by the tool schema.",
