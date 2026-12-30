@@ -1,0 +1,120 @@
+"""IPv4 installed routes. Keep all best-prefix rows, including continuation lines."""
+
+import re
+from dataclasses import dataclass
+from ipaddress import IPv4Address, IPv4Network
+
+from .inputs import CliOutput, Ref, port
+
+
+@dataclass(frozen=True)
+class Route:
+    prefix: IPv4Network
+    protocol: str
+    via: IPv4Address | None
+    interface: str
+    refs: tuple[Ref, ...]
+
+
+def longest_match(routes: list[Route], target: IPv4Address) -> list[Route]:
+    matches = [route for route in routes if target in route.prefix]
+    best = max((r.prefix.prefixlen for r in matches), default=-1)
+    return [r for r in matches if r.prefix.prefixlen == best]
+
+
+_IP = r"(?:\d{1,3}\.){3}\d{1,3}"
+_VRP = re.compile(rf"(?:(?P<prefix>{_IP}/\d+)\s+)?(\S+)\s+\d+\s+\d+\s+([A-Z-]*)\s+({_IP})\s+(\S+)")
+_IOS = re.compile(
+    rf"(?:(.+?)\s+({_IP}/\d+)\s+)?(?:is directly connected, (\S+)"
+    rf"|\[[\d/]+\] via ({_IP})(?:, (?:[^,]+, )?(\S+))?)"
+)
+
+
+def parse_routes(output: CliOutput, vrf: str) -> list[Route]:
+    """Reject malformed route rows instead of silently substituting a default."""
+    if output.command not in {"display ip routing-table", "show ip route", "ip route"}:
+        return []
+    result = []
+    table = output.vrf
+    prefix = protocol = None
+    count = None
+    first = None
+    for line, ref in output.lines():
+        if header := re.fullmatch(r"Routing Tables?\s*:\s*(\S+)", line):
+            table = header[1]
+            if table.lower() in {"public", "_public_"}:
+                table = "default"
+            prefix = None
+            continue
+        if header := re.fullmatch(r'IP Route Table for VRF "([^"]+)"', line):
+            table = header[1]
+            prefix = None
+            continue
+        if table != vrf or not line:
+            continue
+        if output.command == "display ip routing-table":
+            if total := re.search(r"Routes\s*:\s*(\d+)", line):
+                count = int(total[1])
+            match = _VRP.fullmatch(line)
+            if not match:
+                if re.match(_IP + "/", line):
+                    raise ValueError(f"Unsupported route at {ref}")
+                continue
+            dest, protocol, flags, via, iface = match.groups()
+            if protocol.lower() == "direct":
+                via = None
+            if "B" in flags:
+                iface = "Null0"
+        elif output.command == "show ip route":
+            if header := re.match(rf"({_IP}/\d+), ubest/mbest:", line):
+                prefix, first = IPv4Network(header[1]), ref
+                continue
+            if line.startswith("*via "):
+                hop, out, *rest = line[5:].split(", ")
+                if len(rest) < 2:
+                    raise ValueError(f"Unsupported next hop at {ref}")
+                protocol = rest[-1]
+                iface = "" if out.startswith("[") else port(out)
+                gateway = None if protocol in {"direct", "local"} else IPv4Address(hop)
+                if prefix is None or first is None:
+                    raise ValueError(f"Missing route prefix at {ref}")
+                result.append(Route(prefix, protocol, gateway, iface, (first, ref)))
+                continue
+            match = _IOS.fullmatch(line)
+            if not match:
+                if line.startswith("Gateway of last resort "):
+                    continue
+                if (
+                    re.search(_IP + r"/\d+", line) or re.search(" via " + _IP, line)
+                ) and "subnetted" not in line:
+                    raise ValueError(f"Unsupported route at {ref}")
+                prefix = None
+                continue
+            code, dest, direct, via, out = match.groups()
+            if code:
+                protocol = code
+            # IOS omits the outgoing interface on recursive BGP routes.
+            if out and re.fullmatch(r"(?:[0-9]+[ywdhms])+|[0-9]+:[0-9]+:[0-9]+", out):
+                out = None
+            iface = direct or out or ""
+            if iface and not iface[0].isalpha():
+                raise ValueError(f"Invalid route interface at {ref}")
+        elif output.command == "ip route":
+            match = re.match(rf"(default|{_IP}(?:/\d+)?)(?: via ({_IP}))? dev (\S+)", line)
+            if not match:
+                raise ValueError(f"Unsupported route at {ref}")
+            dest, via, iface = match.groups()
+            if dest == "default":
+                dest = "0.0.0.0/0"
+            protocol = "via" if via else "Direct"
+        else:
+            continue
+        if dest:
+            prefix, first = IPv4Network(dest), ref
+        if prefix is None or first is None or not protocol:
+            raise ValueError(f"Missing route prefix at {ref}")
+        refs = (ref,) if dest else (first, ref)
+        result.append(Route(prefix, protocol, IPv4Address(via) if via else None, port(iface), refs))
+    if count is not None and count != len(result):
+        raise ValueError(f"Incomplete route table {output.observation_id}")
+    return result
