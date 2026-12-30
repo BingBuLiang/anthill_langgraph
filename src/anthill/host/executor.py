@@ -16,6 +16,10 @@ from anthill.evidence.tools import (
     RecordEvidenceTool, ReadEvidenceTool, SearchEvidenceTool,
 )
 from anthill.host import policy
+from anthill.host.budget import BudgetResource, charge
+from anthill.host.topology_collection import collect_device
+from anthill.host.topology_view import TopologyView, handoff_summary
+from anthill.topology.trace import TraceFeedback, TracePathTool
 from anthill.host.coverage import orphan_devices
 from anthill.host.finish import FinishDiagnosisTool
 from anthill.host.inference import current_attempt
@@ -49,7 +53,7 @@ from anthill.topology.tools import (
 def runtime_hooks(
     *, roles, read_gateway, allow_model_raw_output=False,
     skill_registry=None, store=None, read_seconds=None, command_catalog=None, check_output=None,
-    decision_source=None,
+    decision_source=None, topology_mode="disabled",
 ):
     """Bind one Case's frozen policy and real read gateway; SQLite owns all mutable state."""
     registered = frozenset(roles.ids())
@@ -66,7 +70,15 @@ def runtime_hooks(
     )
     catalog = partial(command_catalog_for, read_gateway=read_gateway)
 
+    logical_enabled = bool(
+        topology_mode != "disabled" and allow_model_raw_output and store is not None
+        and command_catalog
+    )
+    view = TopologyView()
+
     def select_tools(tx, case_id, actor, available):
+        if not logical_enabled:
+            available = {k: v for k, v in available.items() if k != "trace_path"}
         return available
 
     project_history, recalled_message, interaction = history_hooks(
@@ -77,6 +89,7 @@ def runtime_hooks(
         project_context, snapshot=snapshot, project_history=project_history, authorize=authorize,
         material=material, skills=skills, roles=roles,
         decision_source=decision_source,
+        logical_summary=handoff_summary if logical_enabled else None,
     )
 
     def observation_context(tx, case_id, actor):
@@ -85,7 +98,8 @@ def runtime_hooks(
             case_id=case_id, agent_id=actor, role=tx.instances(case_id)[actor]["capability"],
             cli=ReadCliCapability(tx, case_id, actor, read_gateway=read_gateway,
                 read_access=read_access, read_seconds=read_seconds, associate=associate_read,
-                store=store, material=material, allow_model_raw_output=allow_model_raw_output),
+                store=store, material=material, allow_model_raw_output=allow_model_raw_output,
+                visible=visible),
             evidence=EvidenceAccess(tx, case_id, actor, visible=visible,
                                     enabled=allow_model_raw_output and store is not None),
             observation=ObservationReadCapability(tx, case_id, actor, store=store,
@@ -127,6 +141,22 @@ def runtime_hooks(
         def __init__(self, tx, case_id, actor):
             self.tx, self.case_id, self.actor = tx, case_id, actor
 
+        def logical(self, request):
+            tx, case_id = self.tx, self.case_id
+            if not logical_enabled or tx.instances(case_id)[self.actor]["hypothesis_id"] is not None:
+                return TraceFeedback(status="FAILED", message="当前任务无逻辑快照访问权限，请查物理拓扑。")
+            charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
+            selection = view.select(tx, case_id)
+            if not selection.outputs:
+                return TraceFeedback(status="FAILED", message="暂无完整静态回显，请核对设备和采集状态。")
+            try:
+                page = selection.page(request)
+            except ValueError:
+                return TraceFeedback(status="FAILED", message="当前回显冲突或无法解析，请回查原始观测。")
+            return TraceFeedback(status="CANDIDATES", derived=page), {
+                "logical_version": selection.version,
+            }
+
         def query(self, query):
             return query_structure(self.tx, self.case_id, self.actor, query, snapshot=snapshot)
 
@@ -144,6 +174,7 @@ def runtime_hooks(
         register_feedback_tool(ReadEvidenceTool(), observation_context),
         register_feedback_tool(SearchEvidenceTool(), observation_context),
         _tool("list_commands", ListCommands, partial(commands, catalog=catalog), foldable=True),
+        register_feedback_tool(TracePathTool(), query_context),
         register_feedback_tool(QueryTopologyTool(), query_context),
         register_feedback_tool(LedgerTool(), ledger_context),
         register_feedback_tool(FinishDiagnosisTool(), lambda tx, case_id, actor: None),
@@ -166,6 +197,9 @@ def runtime_hooks(
         "validate_report": partial(admit_report, snapshot=snapshot),
         "tools": tools, "authorize": authorize, "resolve": resolve,
         "project": project, "select_tools": select_tools,
+        "collect": (partial(collect_device, store=store, read_gateway=read_gateway,
+                            read_seconds=read_seconds)
+                    if logical_enabled and topology_mode == "adaptive" else None),
     }
 
 

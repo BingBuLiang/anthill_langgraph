@@ -517,7 +517,7 @@ def _project_evidence(tx, case_id, actor, output, refs, material, delivered, sou
 
 def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, project_history,
                     material, skills, roles, authorize, state=None,
-                    decision_source=None) -> dict:
+                    decision_source=None, logical_summary=None) -> dict:
     """Read existing stores and return only references eligible for wire confirmation."""
     if state is None:
         state = checkpoint(tx, case_id, actor, decision_mode=decision_source is not None)
@@ -834,6 +834,9 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         evidence_index=evidence_index, incoming=incoming,
     )
     output.update(view)
+    if handoff and role == GENERAL and logical_summary:
+        if summary := logical_summary(tx, case_id):
+            output["logical_topology"] = summary
     if selected or handoff:
         output["topology"] = {
             "scope": "message_focus",

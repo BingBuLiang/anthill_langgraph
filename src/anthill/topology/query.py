@@ -1,9 +1,10 @@
 """Current authorized graph and deterministic one-hop queries."""
 
+from typing import Literal
 from ipaddress import ip_address, ip_interface
 from urllib.parse import unquote
 
-from pydantic import ValidationError
+from pydantic import Field, StrictInt, ValidationError
 
 from anthill.tools.feedback import FeedbackError, ToolFeedback
 
@@ -17,6 +18,9 @@ from anthill.topology.versions import entity_ref, topology_version
 class QueryTopologyInput(Query):
     """Agent-facing input for an authorized topology query."""
 
+    layer: Literal["physical", "l2", "l3", "functional"] = "physical"
+    vlan: StrictInt | None = Field(default=None, ge=1, le=4094)
+
 
 class QueryTopologyFeedback(ToolFeedback):
     nodes: list[dict] | None = None
@@ -27,7 +31,8 @@ class QueryTopologyFeedback(ToolFeedback):
 class QueryTopologyTool:
     name = "query_topology"
     description = ("按精确节点 ID、关系名或 IP 属性查询当前可见拓扑。"
-                   "结果可能截断，未命中不代表不存在。")
+                   "默认 physical。逻辑候选按设备 ID 过滤，l2 需 vlan，l3 需目的 IPv4 address，"
+                   "functional 查功能绑定。refs 是观测和行号，需回查取证。结果可能截断，未命中不代表不存在。")
     input_model = QueryTopologyInput
     foldable = True
     resident_fields = ()
@@ -39,7 +44,9 @@ class QueryTopologyTool:
             issues = []
             for issue in error.errors(include_url=False):
                 path = ".".join(str(part) for part in issue["loc"])
-                if path == "address":
+                if path in {"layer", "vlan"}:
+                    message = issue["msg"]
+                elif path == "address":
                     message = "address 必须是合法 IP 地址，请提交 IPv4 或 IPv6 地址，或省略该字段。"
                 elif path == "purpose":
                     message = "purpose 必须是 1～1600 字符且不能全为空白，请填写查询目的。"
@@ -51,6 +58,17 @@ class QueryTopologyTool:
                     message = f"不支持字段 {path}，请仅提供查询所需字段。"
                 issues.append(FeedbackError(path=path or None, message=message))
             return QueryTopologyFeedback(status="FAILED", errors=issues)
+        issues = []
+        if (query.layer == "l2") != (query.vlan is not None):
+            issues.append(FeedbackError(path="vlan", message="仅 l2 查询必须指定 vlan 1～4094。"))
+        if query.layer == "l3" and (not query.address or ip_address(query.address).version != 4):
+            issues.append(FeedbackError(path="address", message="l3 查询需指定目的 IPv4 地址。"))
+        if query.address and query.layer in {"functional", "l2"}:
+            issues.append(FeedbackError(path="address", message="该层请按设备 node 过滤，省略 address。"))
+        if issues:
+            return QueryTopologyFeedback(status="FAILED", errors=issues)
+        if query.layer != "physical":
+            return context.topology.logical(query)
         result = context.topology.query(query)
         return (QueryTopologyFeedback(status="SUCCEEDED", nodes=result["nodes"],
                                       edges=result["edges"], truncated=result["truncated"]),

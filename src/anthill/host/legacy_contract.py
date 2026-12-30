@@ -150,7 +150,7 @@ def recovery_progress(event):
     if event["name"] in DIAGNOSTIC_WRITES:
         return diagnostic_progress(event) is True
     if event["name"] in {
-        "read_cli", "load_skill", "list_commands", "query_topology", "recall_context",
+        "read_cli", "load_skill", "list_commands", "query_topology", "trace_path", "recall_context",
         "search_evidence", "wait", "finish_diagnosis",
     }:
         return False
@@ -300,6 +300,8 @@ def lookup_key(call, event):
     elif (name == "search_evidence" and status in {"SUCCEEDED", "UNCHANGED"}
           and facts.get("search_key") and isinstance(result.get("matches"), list)):
         value = (facts["search_key"], result.get("matches"), result.get("next_after"))
+    elif name in {"query_topology", "trace_path"} and status == "CANDIDATES":
+        value = (action_identity(call)[0], result["derived"])
     elif name == "query_topology" and status == "SUCCEEDED":
         value = (action_identity(call)[0], result["nodes"], result["edges"], result["truncated"])
     elif name == "list_commands" and "commands" in result:

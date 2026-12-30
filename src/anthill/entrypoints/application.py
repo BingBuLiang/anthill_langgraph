@@ -44,8 +44,11 @@ class VerificationCaseApplication:
         wall_time_seconds=600, case_timeout_seconds=None, finalization_reserve_seconds=0, domain_store=None,
         allow_model_raw_output=False, model_factory=None, roles=None,
         root="diagnosis.scoping", inbox_capacity=None, max_concurrent_model_calls: int = 1,
-        pos_wink: str = "off",
+        pos_wink: str = "off", topology_mode: str = "adaptive",
     ):
+        if topology_mode not in ("disabled", "passive", "adaptive"):
+            raise ContractViolation("Invalid topology_mode")
+        self._topology_mode = topology_mode
         self._environment = environment
         self._host_policy = host_policy
         self._quotas = dict(quotas)
@@ -92,6 +95,7 @@ class VerificationCaseApplication:
             raise ContractViolation("ACTIVE_DIAGNOSIS_REQUIRES_PROVIDER")
         model = self._model_factory(trace, self._roles)
         limits, budget = execution_limits(model, self._case_seconds, self._inbox_capacity, self._quotas)
+        limits["topology_mode"] = self._topology_mode
         if self._reserve_seconds:
             limits["finalization_reserve_seconds"] = self._reserve_seconds
         if self._pos_wink != "off":

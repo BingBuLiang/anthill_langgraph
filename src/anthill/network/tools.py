@@ -10,16 +10,18 @@ from uuid import uuid4
 
 from pydantic import Field, JsonValue, ValidationError
 
+from anthill.case.records import current_epochs
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES
+from anthill.evidence.raw_outputs import MAX_WINDOW_BYTES, RawOutputError
 from anthill.host.budget import BudgetResource, charge, reservation_key, reserve_tool, settle_tool
 from anthill.host.history import delivered_requests
-from anthill.host.policy import require_current_basis
+from anthill.host.policy import authorize_observation, require_current_basis
 from anthill.network.acquisition import AcquisitionResult
 from anthill.network.errors import CliCommandDenied
 from anthill.network.reads import ReadRequest
+from anthill.network.static_reads import static_facts
 from anthill.reasoning.records import Text as HypothesisRef
 from anthill.tools import ToolContext
 from anthill.tools.feedback import FeedbackError, ToolFeedback
@@ -170,7 +172,8 @@ class ReadCliCapability:
     """Case-scoped execution and archive publication, without exposing Host to the tool."""
 
     def __init__(self, tx, case_id, actor, *, read_gateway, read_access, read_seconds,
-                 associate, store, material, allow_model_raw_output):
+                 associate, store, material, allow_model_raw_output, visible=None):
+        self.visible = visible
         self.tx, self.case_id, self.actor = tx, case_id, actor
         self.read_gateway, self.read_access, self.read_seconds = read_gateway, read_access, read_seconds
         self.associate, self.store, self.material = associate, store, material
@@ -201,6 +204,17 @@ class ReadCliCapability:
         attribution = self.associate(tx, case_id, actor, AttributedRead(
             device=proposal.device, command=proposal.command, purpose=proposal.purpose,
         ), instance["capability"], binding)
+        snapshot = None
+        if refresh is False and self.store is not None:
+            epochs = current_epochs(tx, case_id)
+            if epochs.config_epoch and epochs.state_epoch:
+                snapshot = epochs.model_dump()
+                reused = self._reuse(request, case, snapshot, instance["turn"])
+                if reused is not None:
+                    feedback, facts = reused
+                    if not attribution(tx, feedback.observation_id):
+                        raise ContractViolation("MODEL_CASE_CONTEXT_CHANGED")
+                    return feedback, facts
         seconds = max(0, tx.execution(case_id)[1]["deadline"] - time())
         if self.read_seconds is not None:
             seconds = min(seconds, self.read_seconds)
@@ -238,7 +252,7 @@ class ReadCliCapability:
                     if not attribution(fresh, observation.observation_id):
                         return ReadCliFeedback(status="FAILED", errors=[CliFeedbackError(
                             message="读取上下文已变更；请重新检查当前诊断任务。")])
-                    return self._feedback(fresh, observation, value)
+                    return self._feedback(fresh, observation, value, snapshot)
             except DatabaseError:
                 logging.exception("Storage failure publishing read %s", request_id)
                 return ReadCliFeedback(status="FAILED", errors=[CliFeedbackError(
@@ -246,7 +260,58 @@ class ReadCliCapability:
 
         return run, commit
 
-    def _feedback(self, tx, observation, acquisition):
+    def _reuse(self, request, case, snapshot, turn):
+        """Only reuse an authorized, successful acquisition from this exact static snapshot."""
+        tx, case_id = self.tx, self.case_id
+        candidates = {o.observation_id: o for o in tx.observations(case_id)
+                      if o.device == request.device and o.command == request.command}
+        if not candidates:
+            return None
+        archive = self.store.raw_outputs(case_id)
+        for event in reversed(tx.diagnosis_events(case_id)):
+            facts = static_facts(event, snapshot)
+            if not facts:
+                continue
+            oid = facts["observation_id"]
+            observation = candidates.get(oid)
+            if not observation or not authorize_observation(case.task, observation):
+                continue
+            raw = next(ref for ref in observation.outputs if ref.stream == "stdout")
+            try:
+                stamp = archive.archive_stamp(raw.digest, raw.captured_bytes)
+                if list(stamp) != facts["_archive_stamp"]:
+                    return None
+                end = facts.get("end_byte")
+                same_batch = event.get("turn") == turn and event.get("actor") == self.actor
+                if end and (same_batch or self.visible and self.visible.covers(
+                        oid, raw, [(0, end)], stamp)):
+                    if archive.archive_stamp(raw.digest, raw.captured_bytes) != stamp:
+                        return None
+                    location = "本批次已有该回显" if same_batch else "首屏原文仍在当前上下文"
+                    feedback = ReadCliFeedback(**{
+                        **event["feedback"], "text": None, "status": "UNCHANGED",
+                        "message": (f"静态快照已采集，复用 {oid}。{location}。"
+                                    "可用 read_observation 查看其他行。"),
+                    })
+                    reuse = {"observation_id": oid, "_archive_digest": raw.digest,
+                             "stream": "stdout", "start_byte": 0, "end_byte": end,
+                             "_slice_digest": facts["_slice_digest"]}
+                    # A prepared sibling is not proof of delivery to this model input.
+                    proof = {"same_batch": True} if same_batch else {"reuse_ranges": [reuse]}
+                    return feedback, dict(observation_id=oid, physical_reads=False,
+                                          adapter_calls=0, reused=True, **proof)
+                acquisition = tx.acquisition(case_id, oid)
+                if acquisition is None:
+                    return None
+                feedback, restored = self._feedback(tx, observation, acquisition, snapshot)
+            except RawOutputError:
+                return None
+            restored.update(adapter_calls=0, physical_reads=False, reused=True)
+            message = f"复用静态观测 {oid}，未重新采集。"
+            return feedback.model_copy(update={"message": message}), restored
+        return None
+
+    def _feedback(self, tx, observation, acquisition, snapshot):
         from anthill.evidence.windows import first_window
 
         raw = next((ref for ref in observation.outputs if ref.stream == "stdout"), None)
@@ -290,6 +355,15 @@ class ReadCliCapability:
         facts = {key: value for key, value in window.items() if key != "text"}
         facts.update(observation_id=observation.observation_id, command_status=status,
                      adapter_calls=int(acquisition.executor is not None), physical_reads=acquisition.dispatched)
+        if snapshot and status == "SUCCEEDED" and raw and raw.total_lines:
+            if "_archive_stamp" not in facts:
+                try:
+                    archive = self.store.raw_outputs(self.case_id)
+                    stamp = archive.archive_stamp(raw.digest, raw.captured_bytes)
+                    facts["_archive_stamp"] = list(stamp)
+                except RawOutputError:
+                    return feedback, facts
+            facts["static_epochs"] = snapshot
         return feedback, facts
 
 

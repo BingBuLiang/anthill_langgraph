@@ -44,7 +44,7 @@ async def run_diagnosis(
     hooks = runtime_hooks(check_output=check_output,
         command_catalog=getattr(network, "command_catalog", None),
         store=store, roles=roles,
-        read_seconds=read_seconds,
+        read_seconds=read_seconds, topology_mode=limits.get("topology_mode", "disabled"),
         decision_source=partial(
             decision_inputs, allow_absent_content=getattr(model, "allows_absent_content", False),
         ),

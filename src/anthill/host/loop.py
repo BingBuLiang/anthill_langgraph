@@ -1272,7 +1272,7 @@ def _available_tools(store, case_id, actor, row, roles, tools, authorize, select
 
 async def _turn(
     store, case_id, actor, row, roles, invoke, authorize, resolve, project, tools, retry,
-    validate_report, admit_finish, select_tools=None, measure=None,
+    validate_report, admit_finish, select_tools=None, measure=None, collect=None,
 ):
     """Resume from the committed action prefix, never by issuing a second model request."""
     available = _available_tools(store, case_id, actor, row, roles, tools, authorize, select_tools)
@@ -1282,7 +1282,7 @@ async def _turn(
     if not turn:
         return
     await _commit_actions(store, case_id, actor, row, turn, roles, authorize, resolve, available,
-                          validate_report, admit_finish, registry=tools)
+                          validate_report, admit_finish, registry=tools, collect=collect)
 
 
 def _denial_guard(history, journal, actor, task_id, execution):
@@ -1373,7 +1373,7 @@ def _new_batch_result(history, journal, actor, task_id, execution, *, include_re
 
 
 async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, resolve, available,
-                          validate_report, admit_finish, *, registry=None):
+                          validate_report, admit_finish, *, registry=None, collect=None):
     with store.transaction(write=False) as tx:
         _, message, _ = tx.turn(case_id, turn)
         _, limits = tx.execution(case_id)
@@ -1478,6 +1478,11 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
                 raise asyncio.CancelledError
             if event is None:
                 break
+        # Execution is exclusive per case, including with concurrent model inference.
+        # Collect only after the Agent action has committed, outside its transaction.
+        if (collect and row["capability"] == SCOPING and event["name"] == "read_cli"
+                and event["outcome"] == "EXECUTED"):
+            await collect(case_id, event)
         # After five original denials and one intervention, this is the correction turn.
         if candidates and event["outcome"] == "REJECTED":
             original = previous if event.get("reason_code") == REPEATED_DENIAL else event
@@ -1674,7 +1679,7 @@ async def run_case(
     store, case_id, *, root, roles, invoke, authorize, resolve, project, limits, quotas,
     tools=None, retry=None, validate_report=None, admit_finish=None, budget=None,
     recover=False, recover_context=None, select_tools=None, measure=None,
-    max_concurrent_model_calls: int = 1,
+    max_concurrent_model_calls: int = 1, collect=None,
 ):
     """Run one Case; an explicit restart safely continues its durable execution."""
     if type(max_concurrent_model_calls) is not int or max_concurrent_model_calls < 1:
@@ -1734,7 +1739,7 @@ async def run_case(
                     actor = active or ready[0]
                     await _turn(
                         store, case_id, actor, rows[actor], roles, invoke, authorize, resolve, project,
-                        tools or {}, retry, validate_report, admit_finish, select_tools, measure,
+                        tools or {}, retry, validate_report, admit_finish, select_tools, measure, collect,
                     )
                     continue
 
@@ -1763,7 +1768,7 @@ async def run_case(
                         elif result:
                             await _commit_actions(
                                 store, case_id, actor, rows[actor], result, roles, authorize, resolve,
-                                completed.tools, validate_report, admit_finish, registry=tools or {},
+                                completed.tools, validate_report, admit_finish, registry=tools or {}, collect=collect,
                             )
                     finally:
                         # The model is accounted for. A storage failure must leave the prefix live.

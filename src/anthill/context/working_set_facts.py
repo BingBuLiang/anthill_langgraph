@@ -499,7 +499,8 @@ def action_events(tx, case, actor, attempts):
         result = action.get("result") or {}
         key = f"feedback:{action['turn']}:{action['ordinal']}"
         feedback = action.get("feedback") or {}
-        if (name in {"read_observation", "read_evidence", "search_observations"}
+        if (name in {"read_cli", "read_observation", "read_evidence", "search_observations"}
+                and not (action.get("runtime_facts") or {}).get("same_batch")
                 and action.get("outcome") == "EXECUTED"
                 and feedback.get("status") == "UNCHANGED"):
             facts = action.get("runtime_facts") or {}

@@ -384,7 +384,8 @@ def dispatch(
             else:
                 tool = tools[name]
                 value = tool[1](tx, case_id, actor, args)
-                if is_external_entry(tool):
+                # Static replay can resolve locally before an external operation exists.
+                if is_external_entry(tool) and callable(value[0]):
                     tx.record(case_id, kind="external_started", actor=actor, turn=turn,
                               ordinal=ordinal, name=name)
                     return value

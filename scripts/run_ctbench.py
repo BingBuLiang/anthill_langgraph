@@ -240,6 +240,7 @@ async def _diagnose(
         finalization_reserve_seconds=getattr(args, "finalization_reserve_seconds", 0),
         max_concurrent_model_calls=args.max_concurrent_model_calls,
         pos_wink=getattr(args, "pos_wink", "off"),
+        topology_mode=getattr(args, "topology_mode", "adaptive"),
     )
     return await app.start(StartDiagnosisCommand(
         case_id=case_prefix + uuid4().hex, question=case.question,
@@ -388,6 +389,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--server", default="http://127.0.0.1:8030")
     parser.add_argument("--dotenv", type=Path, default=root / ".env")
     parser.add_argument("--run-dir", type=Path)
+    parser.add_argument("--topology-mode", choices=("disabled", "passive", "adaptive"),
+                        default="adaptive", help="Static logical topology collection mode")
     parser.add_argument("--topology-show", action=argparse.BooleanOptionalAction,
                         help="Export the committed Topology Pool as JSON in the run directory")
     parser.add_argument("--archive-sdk", action=argparse.BooleanOptionalAction,

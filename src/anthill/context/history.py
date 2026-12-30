@@ -915,6 +915,10 @@ def _feedback_current(event, material, tx, case_id, structure, actor, allow_text
     if (feedback := action_feedback(event)) is not None:
         if event.get("outcome") != "EXECUTED":
             return True
+        if feedback.get("derived") is not None:
+            from anthill.host.topology_view import current_version
+            return (allow_text and event["actor"] == actor
+                    and facts.get("logical_version") == current_version(tx, case_id))
         if event["name"] in {"record_evidence", "search_evidence", "read_evidence"}:
             if feedback["status"] == "FAILED":
                 return True
