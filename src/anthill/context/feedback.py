@@ -114,7 +114,10 @@ def diagnostic_read_guidance(visible):
     if "evidence_index" in view:
         resident = {row["evidence_id"] for row in view["evidence_index"]
                     if row.get("consumption") == "RESIDENT"}
-        phase += f"当前可见 {len(resident)} 条证据正文。"
+        count = len(view.get("observation_bodies", ()))
+        phase += (f"observation_bodies 中有 {count} 个原始观测片段，"
+                  f"当前上下文完整覆盖 {len(resident)} 条已登记的 Evidence。"
+                  "请复用已有证据，保留尚未登记的关键事实和反证。")
     return (phase + "当前未见已登记假设。请核对已有材料是否回答了调查问题，并考虑反证。"
             "若已有可检验的因果解释，可先登记假设。若仍有缺口，可针对影响判断的条件继续调查。")
 

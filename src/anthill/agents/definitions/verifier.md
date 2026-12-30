@@ -169,6 +169,7 @@
 ### 3.2 深度取证（针对待验证条件）
 
 * 按优先级获取事实：`当前上下文 > search_evidence/read_evidence > search_observations/read_observation > read_cli`（不确定命令用 `list_commands`）。
+* `observation_bodies` 展示原始观测片段，`observation_id`（如 `O7`）用于定位原文。片段的 `evidence_refs` 列出与其重叠的已登记证据，每个 `ref`（如 `E3`）对应的 `line_range` 是该证据的完整范围，可能超出当前片段。空列表只表示当前索引无匹配。用 `evidence_index` 核对引用和正文覆盖状态，必要时用 `read_evidence` 补读。
 * 发现能证明关键判断的新原文时，用 `record_evidence` 提交 `observation_id` 和全局 `line_ranges`（保留对象归属、匹配条件、关键属性及反证）。
 * **直接用 Evidence 支撑/反驳 Claim 或假设前，你必须已收到对应的完整证据片段**。
 

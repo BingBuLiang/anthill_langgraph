@@ -51,7 +51,7 @@ from anthill.evidence.anchors import window_ref
 from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.sources import (
-    evidence_coordinates, evidence_metadata, evidence_source, outstanding_ranges, public_window,
+    evidence_coordinates, evidence_metadata, evidence_source, outstanding_ranges,
 )
 from anthill.evidence.windows import metered_ranges
 from anthill.host.budget import BudgetResource, reserve_tool
@@ -177,6 +177,22 @@ def _visible_history_action(action, question):
     return value
 
 
+def _observation_body(body, index):
+    """Keep the selected text intact. Links describe whole spans, not delivery receipts."""
+    first, last = body["line_range"]
+    visible = {key: body[key] for key in (
+        "observation_id", "device", "command", "stream", "line_range", "partial", "read_evidence",
+    ) if key in body}
+    visible["evidence_refs"] = [
+        {"ref": row["evidence_id"], "line_range": row["line_range"]}
+        for row in index
+        if row["observation_id"] == body["observation_id"] and row["stream"] == body["stream"]
+        and row["line_range"][0] <= last and first <= row["line_range"][1]
+    ]
+    visible["text"] = body["text"]
+    return visible
+
+
 def _model_projection(original, capability, question):
     projection = original.copy()
     projection.pop("_cognition_ids", None)
@@ -233,15 +249,10 @@ def _model_projection(original, capability, question):
             dict(row, consumption=state)
             for row, state in zip(original["evidence_index"], states, strict=True)
         ]
-    if original.get("evidence_bodies"):
-        projection["evidence_bodies"] = [
-            part for body in original["evidence_bodies"]
-            for part in public_window(
-                {k: v for k, v in body.items() if k not in {
-                    "start_byte", "end_byte", "byte_range", "material_ref", "partial_for",
-                }},
-                original.get("evidence_index", ()),
-            )
+    if "evidence_bodies" in projection:
+        bodies = projection.pop("evidence_bodies")
+        projection["observation_bodies"] = [
+            _observation_body(body, projection.get("evidence_index", ())) for body in bodies
         ]
     if original.get("undelivered"):
         projection["undelivered"] = [

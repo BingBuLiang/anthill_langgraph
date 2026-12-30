@@ -458,7 +458,7 @@ def check_wire(messages, decisions):
                 assert not {"text", "stdout", "body"}.intersection(result)
     assert not list(history)
     seen = set()
-    for body in view["evidence_bodies"]:
+    for body in view["observation_bodies"]:
         start, end = body["line_range"]
         lines = {(body["observation_id"], body["stream"], n) for n in range(start, end + 1)}
         assert lines and seen.isdisjoint(lines)

@@ -163,8 +163,9 @@ async def test_observation_survives_exit_without_turn_or_index(tmp_path, monkeyp
         detached = candidate(h=1, verify=True)
         assert detached == candidate(h=1)
         assert "history_index" not in detached["projection"]
-        assert control["projection"]["evidence_bodies"] == detached["projection"]["evidence_bodies"]
-        assert detached["projection"]["evidence_bodies"][0]["text"] == TEXT
+        assert (control["projection"]["observation_bodies"]
+                == detached["projection"]["observation_bodies"])
+        assert detached["projection"]["observation_bodies"][0]["text"] == TEXT
         full, = request.choice.selected_ranges.spans
         raw, = tx.observation(CASE, "O1").outputs
         assert full.source.blob_digest == raw.digest
@@ -186,7 +187,7 @@ async def test_observation_survives_exit_without_turn_or_index(tmp_path, monkeyp
         private = context["projection"]
         pins = set(private["material_refs"])
         assert not any(pin.startswith("window:") for pin in projection["material_refs"])
-        [body] = projection["evidence_bodies"]
+        [body] = projection["observation_bodies"]
         assert body["line_range"] == [1, 3] and body["text"] == TEXT
         assert pins == {f"window:O1:0:{len(TEXT)}"}
         assert private["source_revision"]["presentation"]["resident"] == [
@@ -251,7 +252,7 @@ async def test_material_four_combinations_and_disjoint_slices(tmp_path, monkeypa
                     assert result["observation_id"] == "O1" and result["line_ranges"] == [[1, 3]]
                     assert "text" not in result and "segments" not in result
                 if ranges == pieces:
-                    assert [b["line_range"] for b in projection["evidence_bodies"]] == [
+                    assert [b["line_range"] for b in projection["observation_bodies"]] == [
                         [1, 1], [3, 3],
                     ]
                 outputs.append(shown)
@@ -361,3 +362,72 @@ async def test_protected_and_native_cover_only_the_same_run(tmp_path, monkeypatc
         return [projection]
 
     await snapshot(tmp_path, monkeypatch, inspect, [G + FULL * 15, FULL, FULL])
+
+
+async def test_observation_and_overlapping_evidence_on_wire(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "overlap.db")
+    steps = iter([
+        [read("ip addr")],
+        [("record_evidence", {"observation_id": "O1", "line_ranges": [[1, 2], [2, 3]]})],
+        [WAIT],
+    ])
+    submitted = []
+    await run_captures(store, monkeypatch, lambda _: next(steps, [WAIT]),
+                       {"EXAMPLE": {"ip addr": TEXT}}, submitted=submitted)
+    for i in (1, 2):
+        messages = submitted[i]["messages"]
+        view = json.loads(messages[-1]["content"])["projection"]
+        assert "evidence_bodies" not in view
+        [body] = view["observation_bodies"]
+        assert body["observation_id"] == "O1" and body["line_range"] == [1, 3]
+        assert body["text"] == TEXT and json.dumps(messages).count("center-mark") == 1
+        hidden = {"material_ref", "byte_range", "start_byte", "end_byte", "evidence_id"}
+        assert hidden.isdisjoint(body)
+        if i == 1:
+            assert body["evidence_refs"] == []
+        else:
+            assert body["evidence_refs"] == [
+                {"ref": "E1", "line_range": [1, 2]}, {"ref": "E2", "line_range": [2, 3]},
+            ]
+            assert {e["evidence_id"]: e["consumption"] for e in view["evidence_index"]} == {
+                "E1": "RESIDENT", "E2": "RESIDENT",
+            }
+
+
+def test_partial_shared_body_links_only_matching_index_ranges():
+    body = {
+        "observation_id": "O1", "stream": "stdout", "line_range": [3, 4], "text": "c\nd\n",
+        "material_ref": "window:O1:4:8", "partial_for": "E1", "partial": True,
+        "evidence_id": "E1", "read_evidence": {"evidence_id": "E1"},
+    }
+    rows = [
+        {"observation_id": oid, "stream": stream, "line_range": lines, "evidence_id": f"E{i}",
+         "referenceable": False}
+        for i, (oid, stream, lines) in enumerate([
+            ("O1", "stdout", [3, 8]), ("O1", "stdout", [1, 3]), ("O2", "stdout", [3, 4]),
+            ("O1", "stderr", [3, 4]), ("O1", "stdout", [5, 6]),
+        ], 1)
+    ]
+    ctx = {
+        "events": [], "capability": "diagnosis.general", "owner": "A2", "instance_handle": "A2",
+        "outbound": [], "stall_feedback": {"reason_code": "REPEATED_READ", "guidance": "retry"},
+        "projection": {
+            "feedback": [], "diagnostic_hypotheses": [], "evidence_bodies": [body],
+            "evidence_index": rows,
+            "source_revision": {"presentation": {"evidence_states": ["INDEX_ONLY"] * len(rows)}},
+        },
+    }
+    original = deepcopy(ctx)
+    visible = model_input(ctx)
+    assert ctx == original
+    view = visible["projection"]
+    [part] = view["observation_bodies"]
+    assert part["partial"] and part["text"] == body["text"]
+    assert "partial_for" not in part and "evidence_id" not in part
+    assert part["evidence_refs"] == [
+        {"ref": "E1", "line_range": [3, 8]}, {"ref": "E2", "line_range": [1, 3]},
+    ]
+    assert all(e["consumption"] == "INDEX_ONLY" and not e["referenceable"]
+               for e in view["evidence_index"])
+    guidance = visible["stall_feedback"]["guidance"]
+    assert "1 个原始观测片段" in guidance and "完整覆盖 0 条" in guidance

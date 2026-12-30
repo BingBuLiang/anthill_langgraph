@@ -189,6 +189,7 @@
 ### 3.3 广度调查与证据驱动发现（自底向上）
 
 * 按优先级获取事实：`当前上下文 > search_evidence/read_evidence > search_observations/read_observation > read_cli`（不确定命令用 `list_commands`）；按需用 `load_skill` 查协议机制，用 `recall_context` 恢复历史上下文。
+* **区分观测与证据**：`observation_bodies` 展示原始观测片段，`observation_id`（如 `O7`）用于定位原文。片段的 `evidence_refs` 列出与其重叠的已登记证据，每个 `ref`（如 `E3`）对应的 `line_range` 是该证据的完整范围，可能超出当前片段。空列表只表示当前索引无匹配。用 `evidence_index` 核对引用和正文覆盖状态，必要时用 `read_evidence` 补读。禁止把观测 ID 填入假设的 `sources` 或委托的 `references`。
 * 原文能证明关键论断且现有 Evidence 未覆盖时，用 `record_evidence` 记录 `observation_id` 和全局 `line_ranges`。
 * **漏配证明红线**：判断漏配须分别证明“必要性”和“缺失事实”（覆盖全部相关配置范围或专项查询确认）；单页未命中、命令失败、空回显或未识别到功能均不足以单独证明漏配。
 * **基于新 Evidence 的决策**：发现新独立机制 → 建新假设并委托；与已有假设相关 → 复用或修订（仅机制或设备集合变化才升版）；与在途假设冲突 → 保留反证；暂无法形成假设 → 用 `update_ledger` 登记。

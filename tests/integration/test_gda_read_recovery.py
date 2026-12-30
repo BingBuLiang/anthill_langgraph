@@ -25,7 +25,7 @@ def context():
         "projection": {
             "diagnostic_hypotheses": [], "feedback": [],
             "evidence_index": [
-                {"version_ref": f"E{i}", "observation_id": "O1",
+                {"evidence_id": f"E{i}", "observation_id": "O1",
                  "device": "EXAMPLE", "command": "ip addr", "referenceable": True}
                 for i in range(1, 11)
             ],
@@ -51,7 +51,7 @@ def test_resident_count_is_only_a_fact():
     text = guidance(ctx)
     assert "10 条" in text and "可检验" in text
     view = ctx["projection"]
-    view["evidence_index"][1]["version_ref"] = "E1"
+    view["evidence_index"][1]["evidence_id"] = "E1"
     assert guidance(ctx) == text.replace("10 条", "9 条")
     states = view["source_revision"]["presentation"]["evidence_states"]
     states[:] = ["INDEX_ONLY", "PREVIOUSLY_DELIVERED"] * 5

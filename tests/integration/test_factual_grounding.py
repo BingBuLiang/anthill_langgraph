@@ -42,7 +42,7 @@ def report(rid="Q1", verdict="SUPPORTED", coverage="FULL_MECHANISM", refs=("C1@1
 def pressure(*roles):
     def count(messages, tools):
         ctx = json.loads(messages[-1]["content"])
-        if ctx.get("capability") in roles and ctx["projection"].get("evidence_bodies"):
+        if ctx.get("capability") in roles and ctx["projection"].get("observation_bodies"):
             return 8192
         return 100
 
