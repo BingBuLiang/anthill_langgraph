@@ -1,25 +1,86 @@
 """Rebuildable per-run projection over committed, authorized archive references."""
 
+from collections import Counter
 from uuid import uuid4
 
 from anthill.case.records import current_epochs
+from anthill.context.topology import interface_owner
 from anthill.evidence.raw_outputs import RawOutputError
 from anthill.host.budget import BudgetResource, reserve_tool
+from anthill.host.history import formal_request, request_execution
 from anthill.host.policy import authorized_stdout
 from anthill.network.static_reads import complete_stdout, static_facts
+from anthill.reasoning.graph import load_task_graph
 from anthill.topology.collection import COMMANDS
 from anthill.topology.derived import LogicalTopology, input_version
 from anthill.topology.expansion import CliOutput
+from anthill.topology.query import source_lookup
+from anthill.topology.versions import topology_version
+
+
+def assignment_devices(tx, case_id, actor):
+    """Select default display devices for a pinned assignment, without restricting queries."""
+    if tx.instances(case_id)[actor]["hypothesis_id"] is None:
+        return None
+    rid = tx.active_request(case_id, actor)
+    pin = formal_request(tx, case_id, rid)
+    if not pin or request_execution(tx, case_id, rid).executor() != actor:
+        return set()
+    graph = load_task_graph(tx, case_id, actor)
+    hypothesis = graph.pinned_hypothesis(pin) if graph else None
+    if not hypothesis:
+        return set()
+    case = tx.get(case_id)
+    devices = {d.upper() for d in hypothesis.fault_targets}
+    # Evidence references do not select additional devices for the default view.
+    targets = tx.message(case_id, rid).get("targets", ())
+    if targets:
+        _, visible = source_lookup(tx, case, True)
+        pool = visible(tx.topology(case_id))
+        basis = pool.citation_basis()
+        for target in targets:
+            key, _, version = target.rpartition("@")
+            if key not in basis or topology_version(basis[key]) != version:
+                continue
+            row = basis[key]
+            ids = [row["id"]] if "source" not in row else [row["source"], row["target"]]
+            for node_id in ids:
+                node = pool.nodes[node_id]
+                if node.type.lower() == "device":
+                    devices.add(node_id.upper())
+                elif owner := interface_owner(node):
+                    devices.add(owner)
+    return devices & case.task.readable_devices
+
+
+def query_hints(tx, case_id, actor):
+    """Use successful queries as investigation parameters, never as route facts."""
+    vlans, addresses, flow = [], [], None
+    rid = tx.active_request(case_id, actor)
+    for event in reversed(tx.diagnosis_events(case_id)):
+        name = event.get("name")
+        if (name not in {"trace_path", "query_topology"} or event.get("actor") != actor
+                or not (event.get("feedback") or {}).get("derived")
+                or event["runtime_facts"].get("logical_request") != rid):
+            continue
+        args = event["runtime_facts"].get("logical_parameters", {})
+        if "source" in args and flow is None:
+            flow = args["source"], args["destination"]
+        elif "vlan" in args:
+            vlans.append(args["vlan"])
+        elif "address" in args:
+            addresses.append(args["address"])
+    return dict(vlans=vlans, addresses=addresses, flow=flow)
 
 
 def selected_inputs(tx, case_id, late=()):
     case = tx.get(case_id)
     epochs = current_epochs(tx, case_id).model_dump()
     if not all(epochs.values()):
-        return {}, 0
+        return {}, Counter()
     archive = tx.raw_outputs(case_id)
     inputs = {}
-    gaps = 0
+    gaps = Counter()
 
     for event in tx.diagnosis_events(case_id):
         if event.get("observation_id") in late:
@@ -27,7 +88,9 @@ def selected_inputs(tx, case_id, late=()):
         facts = static_facts(event, epochs)
         if not facts:
             if event["kind"] == "topology_capture" and event.get("epochs") == epochs:
-                gaps += 1
+                capture = tx.observation(case_id, event["observation_id"])
+                if capture and capture.device in case.task.readable_devices:
+                    gaps[capture.device] += 1
             continue
         oid = facts["observation_id"]
         row = tx.observation(case_id, oid)
@@ -35,17 +98,17 @@ def selected_inputs(tx, case_id, late=()):
             continue
         raw = complete_stdout(row, tx.acquisition(case_id, oid))
         if not raw:
-            gaps += 1
+            gaps[row.device] += 1
             continue
         try:
             stamp = archive.archive_stamp(raw.digest, raw.captured_bytes)
             if list(stamp) != facts["_archive_stamp"]:
-                gaps += 1
+                gaps[row.device] += 1
                 continue
             key = (case_id, oid, raw.digest, stamp)
             inputs[key] = (row, raw)
         except RawOutputError:
-            gaps += 1
+            gaps[row.device] += 1
     return inputs, gaps
 
 
@@ -54,25 +117,14 @@ def current_version(tx, case_id, late=()):
     return input_version(o for o, _ in inputs.values())
 
 
-def handoff_summary(tx, case_id, late=()):
-    inputs, gaps = selected_inputs(tx, case_id, late)
-    if inputs:
-        return dict(
-            devices=len({o.device for o, _ in inputs.values()}),
-            captures=len(inputs),
-            excluded=gaps,
-            guidance="query_topology 可查 l2、l3、functional。候选关系须回查原文。",
-        )
-    return None
-
-
 class TopologyView:
     def __init__(self):
         self._inputs = {}
         self._snapshot = None
+        self._key = None
 
-    def select(self, tx, case_id):
-        selected, gaps = selected_inputs(tx, case_id)
+    def select(self, tx, case_id, *, late=(), devices=None):
+        selected, gaps = selected_inputs(tx, case_id, late)
         archive = tx.raw_outputs(case_id)
         inputs = {}
 
@@ -88,17 +140,19 @@ class TopologyView:
                 if output is None:
                     data = archive.read_capture(raw.digest, raw.captured_bytes, account=account)
                     if archive.archive_stamp(raw.digest, raw.captured_bytes) != stamp:
-                        gaps += 1
+                        gaps[row.device] += 1
                         continue
                     output = CliOutput(row.device, row.command, data.decode(), oid)
+                    self._inputs[key] = output
                 inputs[key] = output
             except (RawOutputError, UnicodeError):
-                gaps += 1
-        if (
-            self._snapshot is None
-            or inputs.keys() != self._inputs.keys()
-            or self._snapshot.gaps != gaps
-        ):
-            self._inputs = inputs
-            self._snapshot = LogicalTopology(inputs.values(), gaps)
-        return self._snapshot
+                gaps[row.device] += 1
+        # An owner or ECMP peer can change outside the assignment. Freeze the whole
+        # authorized input first, then limit which relationships may be displayed.
+        key = tuple(inputs), gaps
+        if self._snapshot is None or self._key != key:
+            self._snapshot = LogicalTopology(
+                inputs.values(), sum(gaps.values()), gaps_by_device=gaps
+            )
+            self._key = key
+        return self._snapshot if devices is None else self._snapshot.for_devices(devices)

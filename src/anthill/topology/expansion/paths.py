@@ -22,32 +22,39 @@ class PathExplorer:
                 owners = self._owners.setdefault(str(ip), {})
                 owners.setdefault((output.device, interface), set()).update(refs)
 
-    def _graph(self, ip):
+    def routes(self, ip):
+        """Shared read-only candidate graph for one IPv4 destination."""
         if ip not in self._graphs:
             self._graphs[ip] = route_graph(self._outputs, ip, self._vrf)
         return self._graphs[ip]
 
-    def trace(self, source: str, destination: str) -> Iterator[dict]:
+    def trace(self, source: str, destination: str, *, expand=None) -> Iterator[dict]:
         """Yield every branch including loops and unresolved terminals. Swap IPs for return paths.
 
         'target' describes address ownership only. Reverse lookup checks the original
         source prefix at each hop, not end-to-end reachability or a translated flow.
+        expand bounds traversal only. Owners and routes use the full snapshot.
+        An absent or out-of-scope source is undisclosed to scoped callers.
         """
         source, destination = str(IPv4Address(source)), str(IPv4Address(destination))
         starts = self._owners.get(source, {})
+        if expand is not None and not any(d in expand for d, _ in starts):
+            yield dict(devices=[], hops=[], status="unknown_source", candidates=[], refs=[])
+            return
         if len(starts) != 1:
+            visible = {k: v for k, v in starts.items() if expand is None or k[0] in expand}
             yield dict(
                 devices=[],
                 hops=[],
                 status="ambiguous_source" if starts else "unknown_source",
-                candidates=sorted(starts),
-                refs=sorted(set().union(*starts.values())),
+                candidates=sorted(visible),
+                refs=sorted(set().union(*visible.values())),
             )
             return
         start = next(iter(starts))[0]
         targets = self._owners.get(destination, {})
         end = next(iter(targets))[0] if len(targets) == 1 else None
-        forward, reverse = self._graph(destination), self._graph(source)
+        forward, reverse = self.routes(destination), self.routes(source)
         stack = [([start], [])]
         while stack:
             devices, hops = stack.pop()
@@ -61,6 +68,9 @@ class PathExplorer:
                 ],
                 return_gaps=[h["device"] for h in hops if "no_match" in h["reverse"]["statuses"]],
             )
+            if expand is not None and node not in expand:
+                yield dict(branch, status="outside_scope")
+                continue
             if node == end:
                 yield dict(
                     branch, status="target", target_refs=sorted(next(iter(targets.values())))
@@ -88,7 +98,7 @@ class PathExplorer:
                     evidence=evidence,
                     reverse=self._return_lookup(reverse, node),
                 )
-                if not hops:
+                if not hops and (expand is None or peer in expand):
                     hop["source_neighbor"] = self.evidence.lookup(
                         peer, self._vrf, source, edge["peer_interface"]
                     )

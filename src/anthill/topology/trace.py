@@ -28,7 +28,7 @@ class TracePathTool:
     name = "trace_path"
     description = (
         "按源和目的 IPv4 查询默认路由域的候选路径、未决分支和反向路由缺口。"
-        "不模拟 NAT 或策略，target 仅表示地址归属。refs 为观测与行号，需回查取证。"
+        "不模拟 NAT 或策略，target 仅表示地址归属。observation_refs 中每项可直接用于 read_observation 回查取证。"
     )
     input_model = TraceInput
     foldable = True

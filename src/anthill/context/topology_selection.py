@@ -5,7 +5,8 @@ from anthill.context.topology_projection import DISTANCE_RELATIONS
 from anthill.host.history import GENERAL, SCOPING, VERIFIER
 
 
-def select_topology(pool, pins, role, *, focus, readable, question, devices=(), targets=()):
+def select_topology(pool, pins, role, *, focus, readable, question, devices=(), targets=(),
+                    handoff_domain=False):
     """Pins are exact versions. Only the passed authorized snapshot supplies details."""
     nodes = {row["id"]: row for pin, row in pins.items() if pin.startswith("topology:node:")}
     edges = {pin: row for pin, row in pins.items() if pin.startswith("topology:edge:")}
@@ -20,8 +21,10 @@ def select_topology(pool, pins, role, *, focus, readable, question, devices=(), 
     if role == SCOPING:
         selected = set(nodes)
     elif role == GENERAL:
-        scope = "message_focus"
+        scope = "handoff_domain" if handoff_domain else "message_focus"
         selected.update(focused_devices(pool, (), devices, readable))
+        domain = {k.upper() for k in selected if nodes[k]["type"].lower() == "device"} & readable
+        selected.update(k for k, node in pool.nodes.items() if interface_owner(node) in domain)
     elif role == VERIFIER:
         scope = "assignment_authorized"
         hypothesis = focused_devices(pool, (), targets, readable)

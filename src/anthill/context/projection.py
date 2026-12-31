@@ -37,6 +37,7 @@ from anthill.context.history import (
     system_view,
 )
 from anthill.context.ledger import compact_ledger, investigation_view
+from anthill.context.logical_topology_projection import compact_logical, project_logical
 from anthill.context.material_ranges import Source
 from anthill.context.observation import (
     observation_index, observation_ranges, recoverable_observations, visible_observations,
@@ -57,6 +58,7 @@ from anthill.evidence.sources import (
 from anthill.evidence.windows import metered_ranges
 from anthill.host.budget import BudgetResource, reserve_tool
 from anthill.host.cognition_refs import disclosed_ids, public_refs
+from anthill.host.exceptions import BudgetExceeded
 from anthill.host.history import (
     GENERAL,
     SCOPING,
@@ -77,6 +79,7 @@ from anthill.host.history import (
 from anthill.host.inference import current_attempt
 from anthill.host.instances import Workspace
 from anthill.host.policy import authorize_observation, owns_diagnostic_task
+from anthill.host.topology_view import assignment_devices, query_hints
 from anthill.reasoning.graph import load_task_graph, resolve_target, statement_at
 from anthill.topology.versions import entity_ref, topology_id, topology_version
 
@@ -517,7 +520,7 @@ def _project_evidence(tx, case_id, actor, output, refs, material, delivered, sou
 
 def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, project_history,
                     material, skills, roles, authorize, state=None,
-                    decision_source=None, logical_summary=None) -> dict:
+                    decision_source=None, logical_select=None) -> dict:
     """Read existing stores and return only references eligible for wire confirmation."""
     if state is None:
         state = checkpoint(tx, case_id, actor, decision_mode=decision_source is not None)
@@ -587,7 +590,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     locators = set()
     revision = RequestRevision(source_revision(tx, case_id), request, reductions)
     revision.capture_ids = (frozenset(o.observation_id for o in observations)
-                            if logical_summary else None)
+                            if logical_select else None)
     revision.decisions = decisions
     revision["origins"] = output.pop("_origins")
     execution = (tx.execution(case_id)[0], case.task.revision, current_epochs(tx, case_id).model_dump())
@@ -845,9 +848,6 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
         evidence_index=evidence_index, incoming=incoming,
     )
     output.update(view)
-    if handoff and role == GENERAL and logical_summary:
-        if summary := logical_summary(tx, case_id, late):
-            output["logical_topology"] = summary
     if selected or handoff:
         output["topology"] = {
             "scope": "message_focus",
@@ -920,14 +920,34 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                              if msg["message_id"] == request["message_id"]
                              for pin in (*msg.get("references", ()), *msg.get("targets", ()))}
     # Standalone GDA tasks without a Scoping handoff retain their case overview.
-    if role != GENERAL or selected or entries or any(
-        msg["primitive"] == "HANDOFF" for msg in (*messages, *received)
-    ):
+    transferred = any(msg["primitive"] == "HANDOFF" for msg in (*messages, *received))
+    if role != GENERAL or selected or entries or transferred:
         output["_topology_display"] = select_topology(
             selection, topology_pins, role, focus=display_focus, question=case.task.question,
             readable=case.task.readable_devices, devices={entry["device"] for entry in entries},
-            targets=fault_targets,
+            targets=fault_targets, handoff_domain=transferred,
         )
+    if logical_select and (request or (role == GENERAL and (transferred or entries))):
+        if request:
+            domain = assignment_devices(tx, case_id, actor)
+        else:
+            graph, _ = output["_topology_display"]
+            domain = {n["id"].upper() for n in graph["nodes"] if n["type"].lower() == "device"}
+            domain.update(entry["device"] for entry in entries)
+            domain.intersection_update(case.task.readable_devices)
+        if domain:
+            try:
+                logical = logical_select(tx, case_id, late=late)
+                candidates = project_logical(
+                    logical, domain, "\n".join(s.description for s in case.task.goal.symptoms),
+                    **query_hints(tx, case_id, actor),
+                )
+                # Normalize tuple endpoints and line refs before sealing the SDK view.
+                output["logical_topology"] = loads(to_json(candidates))
+            except BudgetExceeded:
+                output["logical_topology"] = {"status": "archive_scan_budget_exhausted"}
+        else:
+            output["logical_topology"] = {"status": "scope_unresolved"}
     output["material_refs"] = sorted(refs)
     return presentation()
 
@@ -1049,6 +1069,10 @@ def validate_projection(
         )
         if current.pop("skill_catalog", None) != context.get("skill_catalog"):
             raise PermissionDenied("MODEL_INPUT_SKILLS_CHANGED")
+        if revision["presentation"].get("compact_logical"):
+            if "functional" not in current.get("logical_topology", {}):
+                raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
+            current = compact_logical(current)
         level = projection.get("source_revision", {}).get("presentation", {}).get("ledger_level")
         if level is not None:
             if level not in (1, 2) or not current.get("diagnostic_ledger"):

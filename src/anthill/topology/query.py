@@ -32,7 +32,7 @@ class QueryTopologyTool:
     name = "query_topology"
     description = ("按精确节点 ID、关系名或 IP 属性查询当前可见拓扑。"
                    "默认 physical。逻辑候选按设备 ID 过滤，l2 需 vlan，l3 需目的 IPv4 address，"
-                   "functional 查功能绑定。refs 是观测和行号，需回查取证。结果可能截断，未命中不代表不存在。")
+                   "functional 查功能绑定。observation_refs 中每项可直接用于 read_observation 回查取证。结果可能截断，未命中不代表不存在。")
     input_model = QueryTopologyInput
     foldable = True
     resident_fields = ()

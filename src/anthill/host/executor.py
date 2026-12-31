@@ -18,7 +18,7 @@ from anthill.evidence.tools import (
 from anthill.host import policy
 from anthill.host.budget import BudgetResource, charge
 from anthill.host.topology_collection import TopologyCollector
-from anthill.host.topology_view import TopologyView, handoff_summary
+from anthill.host.topology_view import TopologyView
 from anthill.topology.trace import TraceFeedback, TracePathTool
 from anthill.host.coverage import orphan_devices
 from anthill.host.finish import FinishDiagnosisTool
@@ -91,7 +91,7 @@ def runtime_hooks(
         project_context, snapshot=snapshot, project_history=project_history, authorize=authorize,
         material=material, skills=skills, roles=roles,
         decision_source=decision_source,
-        logical_summary=handoff_summary if logical_enabled else None,
+        logical_select=view.select if logical_enabled else None,
     )
 
     def observation_context(tx, case_id, actor):
@@ -145,7 +145,7 @@ def runtime_hooks(
 
         def logical(self, request):
             tx, case_id = self.tx, self.case_id
-            if not logical_enabled or tx.instances(case_id)[self.actor]["hypothesis_id"] is not None:
+            if not logical_enabled:
                 return TraceFeedback(status="FAILED", message="当前任务无逻辑快照访问权限，请查物理拓扑。")
             charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
             selection = view.select(tx, case_id)
@@ -157,6 +157,10 @@ def runtime_hooks(
                 return TraceFeedback(status="FAILED", message="当前回显冲突或无法解析，请回查原始观测。")
             return TraceFeedback(status="CANDIDATES", derived=page), {
                 "logical_version": selection.version,
+                "logical_request": tx.active_request(case_id, self.actor),
+                "logical_parameters": request.model_dump(
+                    include={"vlan", "address", "source", "destination"}, exclude_none=True,
+                ),
             }
 
         def query(self, query):

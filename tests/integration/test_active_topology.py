@@ -1,0 +1,461 @@
+"""Exercise actual model inputs over local Q37 CLI captures and scripted SDK decisions."""
+
+import json
+from collections import Counter
+from pathlib import Path
+
+from test_ca_a_structural_discovery import query, read, run_captures
+from test_diagnostic_ledger import handoff
+from test_runtime_evaluation import GDA, HVA, WAIT
+from test_structural_assertions_k4 import SCOPING, record_nodes
+
+from anthill.evidence.tools import ReadObservationInput
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+
+ROOT = Path(__file__).resolve().parents[2] / "CTBench_question/37"
+GW = "BJHQ_CSR1000V_GW_01"
+CORE = "CORE_SW_01"
+AGG = "AGG_SW_01"
+CONFIG = "display current-configuration"
+ROUTE = "display ip routing-table"
+STP = "display stp brief"
+LLDP = "display lldp neighbor brief"
+
+
+def check_locators(value):
+    if isinstance(value, list):
+        for item in value:
+            check_locators(item)
+    elif isinstance(value, dict):
+        assert not {"refs", "target_refs", "mention_refs"} & value.keys()
+        for key, item in value.items():
+            if key.endswith("observation_refs"):
+                for locator in item:
+                    ReadObservationInput.model_validate_json(json.dumps(locator))
+            else:
+                check_locators(item)
+
+
+async def test_active_q37(tmp_path, monkeypatch):
+    commands = {
+        "Core_SW_01": [LLDP, CONFIG, STP, ROUTE, "display vrrp verbose"],
+        AGG: [STP, CONFIG],
+        GW: ["show lldp neighbors", "show running-config", "show ip route"],
+        "FW_02": [ROUTE, CONFIG],
+        "EMPLOYEE_WIFI_CLIENT02": ["ip addr", "ip route"],
+        "ChinaUnicom_SW": [ROUTE, CONFIG],
+        "GoogleWebServer01": ["ip addr", "ip route"],
+        "FW_01": [ROUTE, CONFIG],
+    }
+    captures = {
+        name.upper(): {
+            cmd: (ROOT / name / (cmd.replace(" ", "_") + ".txt")).read_text() for cmd in cmds
+        }
+        for name, cmds in commands.items()
+    }
+    domain = sorted(captures.keys() - {"FW_01"})
+    record = record_nodes(
+        ["task:question"],
+        *(dict(id=d, type="device") for d in captures),
+        basis="unresolved",
+        note="Check LLDP candidates.",
+    )
+    links = [
+        (CORE, AGG, "GE1/0/3", "HGE1/0/1"),
+        (CORE, "FW_02", "GE1/0/9", "GE1/0/1"),
+        (GW, "FW_02", "Gi3", "GE1/0/3"),
+        (GW, "CHINAUNICOM_SW", "Gi1", "GE1/0/1"),
+    ]
+    turns = Counter()
+    submitted = []
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        if role == SCOPING:
+            if ctx["inbound"]:
+                if n == len(captures) + 4:
+                    rows = ctx["projection"]["observation_summary"]
+                    oid = next(
+                        r["observation_id"]
+                        for r in rows
+                        if r["device"] == GW and "lldp" in r["command"]
+                    )
+                    return [("record_evidence", dict(observation_id=oid, line_ranges=[[9, 9]]))]
+                if n == len(captures) + 5:
+                    return [
+                        record_nodes(
+                            ["E3"],
+                            relations=[
+                                dict(
+                                    source=GW,
+                                    relation="physical_link",
+                                    target="FW_01",
+                                    properties=dict(source_port="Gi2", target_port="GE1/0/3"),
+                                )
+                            ],
+                        )
+                    ]
+                return [
+                    (
+                        "report",
+                        dict(request_id=ctx["inbound"][0], reason="LLDP shows FW_01 on Gi2."),
+                    ),
+                    WAIT,
+                ]
+            if n <= len(captures):
+                device = list(captures)[n - 1]
+                return [read(next(iter(captures[device])), device)]
+            if n == len(captures) + 1:
+                rows = ctx["projection"]["observation_summary"]
+                ids = {r["device"]: r["observation_id"] for r in rows if "lldp" in r["command"]}
+                return [
+                    record,
+                    *[
+                        (
+                            "record_evidence",
+                            dict(observation_id=ids[device], line_ranges=[[a, a], [b, b]]),
+                        )
+                        for device, a, b in [(CORE, 5, 10), (GW, 6, 10)]
+                    ],
+                ]
+            if n == len(captures) + 2:
+                return [
+                    record_nodes(
+                        [eid],
+                        relations=[
+                            dict(
+                                source=a,
+                                relation="physical_link",
+                                target=b,
+                                properties=dict(source_port=local, target_port=remote),
+                            )
+                            for a, b, local, remote in pair
+                        ],
+                    )
+                    for eid, pair in [("E1", links[:2]), ("E2", links[2:])]
+                ]
+            return [handoff(*domain)]
+        if role == GDA:
+            if n == 1:
+                return [
+                    (
+                        "update_hypothesis",
+                        {
+                            "hypotheses": [
+                                dict(
+                                    mechanism="NAT interface role affects Internet access.",
+                                    rationale="Check the gateway binding.",
+                                    fault_targets=[GW],
+                                )
+                            ]
+                        },
+                    )
+                ]
+            if n == 2:
+                return [
+                    (
+                        "request",
+                        dict(receiver=HVA, hypothesis="H1", instruction="Check NAT and routes."),
+                    ),
+                    WAIT,
+                ]
+        if role == HVA and n == 1:
+            return [
+                query(layer="functional", node=GW),
+                query(layer="functional", node=CORE, relation="vrrp_state"),
+            ]
+        if role == HVA and n == 2:
+            return [
+                query(layer="l3", address="114.114.114.114"),
+                query(layer="l3", address="114.114.114.114", node="CHINAUNICOM_SW"),
+                (
+                    "trace_path",
+                    dict(
+                        source="100.100.100.253",
+                        destination="114.114.114.114",
+                        purpose="Check the delegated gateway's egress.",
+                    ),
+                ),
+            ]
+        if role == HVA and n == 3:
+            return [query(node="FW_01")]
+        if role == HVA and n == 4:
+            return [
+                (
+                    "request",
+                    dict(
+                        receiver=SCOPING,
+                        instruction="Check the physical link between FW_01 and the gateway.",
+                    ),
+                ),
+                WAIT,
+            ]
+        return [WAIT]
+
+    await run_captures(
+        SQLiteDomainStore(tmp_path / "case.db"),
+        monkeypatch,
+        respond,
+        captures,
+        root=SCOPING,
+        question="Access from EMPLOYEE_WIFI_CLIENT02 to GoogleWebServer01(114.114.114.114) fails.",
+        submitted=submitted,
+    )
+    routes = {}
+    for role in [GDA, HVA]:
+        bodies = [
+            w for w in submitted if json.loads(w["messages"][-1]["content"])["capability"] == role
+        ]
+        assert len(bodies) >= 2, turns
+        views = [json.loads(w["messages"][-1]["content"])["projection"] for w in bodies]
+        first = {k: views[0][k] for k in ("topology", "logical_topology")}
+        (tmp_path / f"{role}.json").write_text(json.dumps(first, indent=2, ensure_ascii=False))
+        assert "physical_link" in json.dumps(first["topology"])
+        logical = first["logical_topology"]
+        forwarding = logical["l3"]["views"][0]["forwarding"]
+        routes[role] = next(r for r in forwarding if r["device"] == GW)
+        check_locators(logical)
+        assert views[1]["logical_topology"] == logical
+        assert "FW_01" not in json.dumps(logical)
+        assert "nat_source" in json.dumps(logical["functional"])
+        if role == GDA:
+            assert first["topology"]["scope"] == "handoff_domain"
+            assert {
+                node["id"] for c in first["topology"]["components"] for node in c["members"]
+            } == set(domain)
+            assert logical["devices"] == len(domain)
+            vlan = next(v for v in logical["l2"]["views"] if v["vlan"] == 110)
+            assert "forwarding" in json.dumps(vlan)
+            refs = vlan["nodes"][0]["neighbors"][0]["observation_refs"]
+            assert len(refs) == 5
+            assert {"observation_id": "O6", "line_range": [15, 15]} in refs
+            assert {
+                "observation_id": "O2",
+                "line_range": [[35, 35], [144, 144], [148, 148]],
+            } in refs
+            assert "vrrp_state" in json.dumps(logical["functional"])
+            assert any(p["status"] == "target" for p in logical["l3"]["paths"])
+            assert logical["l3"]["reverse_paths"][0]["status"] == "no_match"
+            assert logical["l3"]["candidate_flow"]["source"] == "10.1.110.245"
+        else:
+            assert len(bodies) >= 5, turns
+            report = json.loads(bodies[4]["messages"][-1]["content"])["events"]
+            assert report[0]["message"]["primitive"] == "REPORT"
+            assert report[0]["message"]["reason"] == "LLDP shows FW_01 on Gi2."
+            before = [
+                json.loads(m["content"]) for m in bodies[3]["messages"] if m["role"] == "tool"
+            ][-1]
+            assert not before["truncated"]
+            assert before["components"][0]["members"][0]["neighbors"] == {}
+            assert "FW_01" not in json.dumps(first["topology"])
+            after = views[4]["topology"]
+            gateway = after["components"][0]["members"][0]
+            assert gateway["id"] == GW
+            assert any(
+                link["peer"] == "FW_01" and link["local_port"] == "Gi2"
+                for link in gateway["neighbors"]["physical_link"]
+            )
+            (tmp_path / "hva-scoping.json").write_text(
+                json.dumps(
+                    dict(query=before, events=report, refreshed_topology=after),
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+
+            assert logical["devices"] == 1 and CORE not in json.dumps(logical)
+            replies = [
+                json.loads(m["content"]) for m in bodies[1]["messages"] if m["role"] == "tool"
+            ]
+            check_locators(replies[0]["derived"])
+            assert replies[0]["derived"]["devices"] == len(captures)
+            assert all(r["source"][0] == GW for r in replies[0]["derived"]["rows"])
+            assert any(
+                r["source"][0] == CORE and r["relation"] == "vrrp_state"
+                for r in replies[1]["derived"]["rows"]
+            )
+            assert views[2]["logical_topology"]["devices"] == 1
+            assert [row["device"] for row in forwarding] == [GW]
+            assert routes[HVA] == routes[GDA]
+            [hop] = routes[HVA]["next_hops"]
+            assert (hop["peer"], hop["peer_interface"]) == ("CHINAUNICOM_SW", "Vlanif100")
+            assert (hop["interface"], hop["via"]) == ("GE1", "100.100.100.254")
+            results = [
+                json.loads(m["content"]) for m in bodies[2]["messages"] if m["role"] == "tool"
+            ]
+            page = results[-3]["derived"]
+            assert page["devices"] == len(captures)
+            assert page["captures"] == sum(map(len, captures.values()))
+            assert any(
+                r["source"] == "CHINAUNICOM_SW" and r.get("target") == "GOOGLEWEBSERVER01"
+                for r in results[-2]["derived"]["rows"]
+            )
+            [branch] = results[-1]["derived"]["rows"]
+            assert branch["devices"] == [GW, "CHINAUNICOM_SW", "GOOGLEWEBSERVER01"]
+            assert branch["status"] == "target"
+            gateway_hop = branch["hops"][0]
+            assert "source_neighbor" in gateway_hop
+            assert all(gateway_hop[k] == v for k, v in hop.items())
+            [row] = [r for r in page["rows"] if r["source"] == GW]
+            assert row == dict(
+                source=GW, target=hop["peer"], **{k: v for k, v in hop.items() if k != "peer"}
+            )
+            (tmp_path / "hva-query.json").write_text(
+                json.dumps(results[-3:], indent=2, ensure_ascii=False)
+            )
+
+
+async def test_assignment_and_pressure(tmp_path, monkeypatch):
+    captures = {
+        d: {
+            LLDP: f"GE1 120 GE2 {peer}\n",
+            CONFIG: (
+                f"interface {port}\n port default vlan 110\n"
+                f" ip address 192.0.2.{i} 255.255.255.0\n#\n"
+            ),
+        }
+        for i, (d, peer, port) in enumerate(
+            [("LEFT", "RIGHT", "GE1"), ("RIGHT", "LEFT", "GE2"), ("OTHER", "LEFT", "GE1")], 1
+        )
+    }
+    graph = record_nodes(
+        ["task:question"],
+        *(dict(id=d, type="device") for d in captures),
+        basis="unresolved",
+        note="Inspect devices",
+    )
+    steps = iter(
+        [
+            [read(LLDP, d) for d in captures],
+            [graph],
+            [handoff(*captures)],
+            [
+                (
+                    "update_hypothesis",
+                    {
+                        "hypotheses": [
+                            dict(
+                                mechanism="VLAN mismatch prevents delivery.",
+                                rationale="Check both ports.",
+                                fault_targets=["LEFT"],
+                            )
+                        ]
+                    },
+                )
+            ],
+            [("request", dict(receiver=HVA, hypothesis="H1", targets=["RIGHT"])), WAIT],
+        ]
+    )
+    readable = set(captures)
+    captures["DENIED"] = {CONFIG: "interface GE9\n ip address 192.0.2.4 255.255.255.0\n#\n"}
+    actions = iter(
+        [
+            [
+                query(layer="l2", vlan=110),
+                query(layer="functional", node="OTHER"),
+                query(layer="functional", node="DENIED"),
+            ],
+            [
+                (
+                    "trace_path",
+                    dict(source="192.0.2.3", destination="192.0.2.1", purpose="Check source"),
+                ),
+                (
+                    "trace_path",
+                    dict(source="192.0.2.4", destination="192.0.2.1", purpose="Check visibility"),
+                ),
+            ],
+        ]
+    )
+
+    def count(messages, tools):
+        # Force the measured reduction path, including wire revalidation.
+        return (
+            8192
+            if '"dependencies"' in messages[-1]["content"]
+            and "logical_topology" in messages[-1]["content"]
+            else 100
+        )
+
+    def respond(ctx):
+        if ctx["capability"] == HVA:
+            return next(actions, [WAIT])
+        return next(steps, [WAIT])
+
+    submitted = []
+    _, wires, reads = await run_captures(
+        SQLiteDomainStore(tmp_path / "scope.db"),
+        monkeypatch,
+        respond,
+        captures,
+        root=SCOPING,
+        question="Access from LEFT to RIGHT fails.",
+        readable=readable,
+        submitted=submitted,
+        provider_options={"provider_input_token_count": count},
+    )
+    hva = [w["projection"] for w in wires if w["capability"] == HVA]
+    local = hva[0]["logical_topology"]
+    assert local["details_omitted"]
+    assert local["devices"] == 2 and "OTHER" not in json.dumps(local)
+    assert "vlan_overlap" in json.dumps(local["l2"])
+    assert local["functional"][0]["relations"]["has_interface"] == 1
+    assert not any(p.startswith("O") for p in hva[0]["material_refs"])
+    replies = [
+        json.loads(m["content"])
+        for w in submitted
+        if json.loads(w["messages"][-1]["content"])["capability"] == HVA
+        for m in w["messages"]
+        if m["role"] == "tool"
+    ]
+    assert replies[0]["derived"]["rows"][0]["relation"] == "vlan_overlap"
+    assert replies[1]["derived"]["rows"][0]["source"][0] == "OTHER"
+    assert replies[2]["derived"]["rows"] == []
+    assert all(device != "DENIED" for device, _ in reads)
+    traces = [row for r in replies for row in r["derived"]["rows"] if "devices" in row]
+    assert traces[-2]["devices"] == ["OTHER"]
+    assert traces[-1]["status"] == "unknown_source"
+
+
+async def test_passive_refresh_and_query_hints(tmp_path, monkeypatch):
+    captures = {
+        "EXAMPLE": {LLDP: "GE1 120 GE2 Other\n", CONFIG: "interface GE1\n ip nat inside\n#\n"}
+    }
+    steps = iter(
+        [
+            [
+                read(LLDP),
+                record_nodes(
+                    ["task:question"],
+                    dict(id="EXAMPLE", type="device"),
+                    basis="unresolved",
+                    note="Inspect gateway",
+                ),
+            ],
+            [handoff("EXAMPLE")],
+            [read(CONFIG)],
+            [query(layer="l2", vlan=212)],
+            [
+                (
+                    "trace_path",
+                    dict(source="192.0.2.1", destination="192.0.2.2", purpose="Check route"),
+                )
+            ],
+        ]
+    )
+    _, wires, reads = await run_captures(
+        SQLiteDomainStore(tmp_path / "refresh.db"),
+        monkeypatch,
+        lambda _: next(steps, [WAIT]),
+        captures,
+        root=SCOPING,
+        topology_mode="passive",
+    )
+    gda = [w["projection"]["logical_topology"] for w in wires if w["capability"] == GDA]
+    assert gda[0]["missing_configs"] == ["EXAMPLE"]
+    assert gda[1]["functional"][0]["dependencies"][-1]["relation"] == "nat_role"
+    assert gda[2]["l2"]["views"][0]["vlan"] == 212
+    assert gda[3]["l3"]["candidate_flow"]["basis"] == "trace_path"
+    assert reads == [("EXAMPLE", LLDP), ("EXAMPLE", CONFIG)]

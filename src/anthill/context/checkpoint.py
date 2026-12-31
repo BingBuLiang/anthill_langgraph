@@ -10,6 +10,7 @@ from anthill.context.decision_projection import prepare as native_messages
 from anthill.context.decision_selection import classify
 from anthill.context.history import material_sources, trial_history
 from anthill.context.ledger import compact_ledger
+from anthill.context.logical_topology_projection import compact_logical
 from anthill.context.working_set_projection import RequestRevision
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
@@ -768,6 +769,7 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False, fo
     ):
         return context
 
+    compact_graph = source["presentation"].get("compact_logical", False)
     ledger_level = source.get("presentation", {}).get("ledger_level", 0)
     request, cuts = source.request, source.reductions
 
@@ -806,6 +808,8 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False, fo
             raise ModelCallFailed(
                 "CONTEXT_BLOCKED", code="CONTEXT_BLOCKED", stage="BEFORE_DISPATCH"
             )
+        if compact_graph:
+            view = compact_logical(view)
         view = compact_ledger(view, ledger_level)
         # A candidate may change delivery charges, never the task or source snapshot.
         if any(
@@ -951,6 +955,14 @@ def prepare(tx, case_id, actor, context, project, measure, *, rejected=False, fo
                     break
                 trial(folded=[*state["folded"], turn])
             compact_history()
+
+    if (not target_met() and not compact_graph
+            and "functional" in context["projection"].get("logical_topology", {})):
+        candidate = {**context, "projection": compact_logical(context["projection"])}
+        measured = measure(candidate)
+        attempts += 1
+        if measured.improves(cost, rejected=rejected):
+            compact_graph, context, cost = True, candidate, measured
 
     # Prefer dropping ledger detail to evicting resident material. Retry the full
     # authoritative view next turn, even if this turn also folds native history.

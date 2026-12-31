@@ -51,6 +51,13 @@ def _addresses(output, vrf):
                     yield IPv4Interface(fields[1]).ip, port(fields[0]), (ref,)
 
 
+def address_rows(outputs, vrf="default"):
+    """Address ownership candidates, including observed VRRP masters."""
+    for output in snapshot(outputs):
+        for ip, interface, refs in _addresses(output, vrf):
+            yield dict(device=output.device, interface=interface, address=str(ip), refs=refs)
+
+
 def _resolve(routes, target):
     """Resolve recursive gateways locally, keeping each branch and stopping cycles."""
     stack: list[tuple[Route, IPv4Address, tuple[Route, ...]]] = [

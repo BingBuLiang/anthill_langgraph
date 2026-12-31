@@ -50,13 +50,43 @@ def lldp_links(outputs: Iterable[CliOutput]) -> tuple[Link, ...]:
     return tuple(links)
 
 
-def _includes(spec, vlan):
+_MEMBERSHIP = re.compile(
+    r"(undo )?(port (?:trunk (?:allow-pass|permit)|default|access)"
+    r"|switchport (?:access|trunk allowed)) vlan (.+)"
+)
+_PVID = re.compile(r"(?:port trunk pvid vlan|switchport trunk native vlan) (\d+)")
+
+
+def _ranges(spec):
     for part in re.sub(r"\s+to\s+", "-", spec).replace(",", " ").split():
         first, _, last = part.partition("-")
         if first.isdecimal() and (last or first).isdecimal():
-            if int(first) <= vlan <= int(last or first):
-                return True
-    return False
+            yield int(first), int(last or first)
+
+
+def _includes(spec, vlan):
+    return any(first <= vlan <= last for first, last in _ranges(spec))
+
+
+def vlan_hints(outputs):
+    """Explicit mentions only. A range is not a list of active VLANs."""
+    for output in snapshot(outputs):
+        if output.command not in CONFIGS:
+            continue
+        for line, ref in output.lines():
+            if match := _MEMBERSHIP.fullmatch(line):
+                if match[1]:
+                    continue
+                spec = match[3]
+            elif match := _PVID.fullmatch(line) or re.fullmatch(
+                r"(?:vlan (?:batch )?|interface Vlan(?:if|-interface)?)([0-9, to-]+)", line
+            ):
+                spec = match[1]
+            else:
+                continue
+            for first, last in _ranges(spec):
+                if 1 <= first <= last <= 4094:
+                    yield first, last, ref
 
 
 def vlan_graph(
@@ -139,15 +169,9 @@ def _parse(outputs, vlan, links):
                 elif line in ("!", "#"):
                     endpoint = None
                 elif endpoint:
-                    if match := re.fullmatch(
-                        r"(?:port trunk pvid vlan|switchport trunk native vlan) (\d+)", line
-                    ):
+                    if match := _PVID.fullmatch(line):
                         pvid[endpoint] = int(match[1]), ref
-                    elif match := re.fullmatch(
-                        r"(undo )?(port (?:trunk (?:allow-pass|permit)|default|access)"
-                        r"|switchport (?:access|trunk allowed)) vlan (.+)",
-                        line,
-                    ):
+                    elif match := _MEMBERSHIP.fullmatch(line):
                         if _includes(match[3], vlan):
                             if match[1]:
                                 ports.pop(endpoint, None)
