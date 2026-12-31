@@ -406,6 +406,7 @@ async def test_finalizing_recovery_on_wire(tmp_path, monkeypatch, clock, mode, a
     )
     assert result.diagnostic_decision == "partial"
     assert sum("finalization_notice" in ctx for ctx in wires) == 1
+    assert "TIME_BUDGET" in submitted[-1]["messages"][0]["content"]
     reasons = {ctx["stall_feedback"]["reason_code"] for ctx in wires if "stall_feedback" in ctx}
     assert reason in reasons
     if mode == "assist":

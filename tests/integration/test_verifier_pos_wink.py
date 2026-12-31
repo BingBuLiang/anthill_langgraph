@@ -500,7 +500,7 @@ async def test_hva_mixed_empty_cli_stall(tmp_path, monkeypatch, scenario):
 
         ids = []
         for action in batch[:2]:
-            if action["name"] == "read_observation":
+            if action["feedback"]["status"] == "UNCHANGED":
                 [row] = action["runtime_facts"]["reuse_ranges"]
                 load = Ranges(
                     [

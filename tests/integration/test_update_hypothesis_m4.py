@@ -334,3 +334,79 @@ async def test_mixed_batch_order_and_same_version_rationale(tmp_path, monkeypatc
             {"ref": "H3@1", "outcome": "CREATED"},
         ]
         assert actions[2]["feedback"]["status"] == "UNCHANGED"
+
+
+async def test_all_observation_sources_rejected_together_then_corrected(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "observations.db")
+    refs = ["O68", "O82", "O85", "O86", "O76", "O80"]
+    rows = iter([
+        {"mechanism": "OSPF mismatch", "sources": refs},
+        {"mechanism": "OSPF mismatch"},
+        {"mechanism": "OSPF mismatch", "sources": ["O68"]},
+        {"ref": "H1@1", "mechanism": "OSPF mismatch on uplink"},
+        {"ref": "H1@1", "fault_targets": ["ZZZ", "EXAMPLE", "AAA"],
+         "sources": ["E999", "H1@2", "O82"]},
+        {"ref": "H99@1", "rationale": None, "fault_targets": ["ZZZ"],
+         "sources": ["O68", None, "O82"]},
+    ])
+
+    def respond(ctx):
+        row = next(rows, None)
+        return [("update_hypothesis", {"hypotheses": [row]})] if row else [WAIT]
+
+    await diagnose(store, monkeypatch, respond)
+    with store.transaction(write=False) as tx:
+        events = tx.diagnosis_events(CASE)
+        actions = [e for e in events if e.get("name") == "update_hypothesis"]
+        first, created, repeated, revised, stale, malformed = [a["feedback"] for a in actions]
+        assert len(first["errors"]) == len(refs)
+        for i, (ref, issue) in enumerate(zip(refs, first["errors"], strict=True)):
+            assert issue["path"] == f"hypotheses[0].sources[{i}]"
+            for term in (ref, "Observation ID", "record_evidence", "line_ranges", "omit"):
+                assert term in issue["message"]
+        assert created["hypotheses"][0]["ref"] == "H1@1"
+        assert repeated["errors"] == first["errors"][:1]
+        assert revised["hypotheses"][0]["ref"] == "H1@2"
+        assert stale["errors"][0]["current_ref"] == "H1@2"
+        assert [e["path"] for e in stale["errors"]] == [
+            "hypotheses[0]." + field for field in (
+                "ref", "fault_targets[0]", "fault_targets[2]",
+                "sources[0]", "sources[1]", "sources[2]",
+            )
+        ]
+        assert {e["path"] for e in malformed["errors"]} == {
+            "hypotheses[0]." + field for field in (
+                "ref", "rationale", "fault_targets[0]", "sources[0]", "sources[1]", "sources[2]",
+            )
+        }
+        by_path = {e["path"]: e["message"] for e in malformed["errors"]}
+        assert "H1@1" in by_path["hypotheses[0].ref"]
+        assert sum(e["kind"] == "cognition_committed" for e in events) == 2
+        for action in actions:
+            if action["feedback"]["status"] == "FAILED":
+                assert action["runtime_facts"]["cognition_changed"] is False
+
+
+async def test_duplicate_revision_and_invalid_sources_reported_together(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "duplicate-sources.db")
+    rows = iter([
+        {"mechanism": "A"},
+        {"mechanism": "B"},
+        {"ref": "H2@1", "mechanism": "A", "sources": ["O1", "E999"]},
+    ])
+
+    def respond(ctx):
+        row = next(rows, None)
+        return [("update_hypothesis", {"hypotheses": [row]})] if row else [WAIT]
+
+    await diagnose(store, monkeypatch, respond)
+    with store.transaction(write=False) as tx:
+        events = tx.diagnosis_events(CASE)
+        last = [e for e in events if e.get("name") == "update_hypothesis"][-1]
+        errors = last["feedback"]["errors"]
+        assert [e["path"] for e in errors] == [
+            "hypotheses[0]", "hypotheses[0].sources[0]", "hypotheses[0].sources[1]",
+        ]
+        assert "duplicates" in errors[0]["message"]
+        assert "search_evidence" in errors[2]["message"]
+        assert sum(e["kind"] == "cognition_committed" for e in events) == 2

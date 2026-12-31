@@ -112,7 +112,7 @@ def _receipts(tx, case_id, calls, actions, basis, available, by_id):
                     continue
             visible, seen, pending = basis.visible, basis.seen, basis.pending
             if load and action["name"] == "read_cli" and "feedback" in action:
-                # Re-executing a CLI now allocates a new observation even for identical output.
+                # Compare identical output across independent acquisitions as well as reuse.
                 load, visible, seen, delta, pending = (
                     canonical_material(ranges, by_id)
                     for ranges in (load, visible, seen, delta, pending)
@@ -240,13 +240,14 @@ def _mixed_investigation(reply, actions, old, scope, observations=None):
         ids.add(call_id)
         if action["name"] == "read_cli":
             if "feedback" in action:
-                # Current CLI receipts bind to the committed capture in this invocation.
+                # A static repeat can reference the original committed capture.
                 obs = observations.get(result.get("observation_id")) if observations else None
                 if (not obs or obs.case_id != scope[0] or obs.device != args.get("device")
                         or obs.command != args.get("command")
-                        or result.get("status") != "SUCCEEDED"):
+                        or result.get("status") not in {"SUCCEEDED", "UNCHANGED"}):
                     return None
-                no_output = (obs.error == "EMPTY_OUTPUT" and not result.get("text")
+                no_output = (result["status"] == "SUCCEEDED" and obs.error == "EMPTY_OUTPUT"
+                             and not result.get("text")
                              and result.get("truncated") is False
                              and all(not raw.captured_bytes for raw in obs.outputs))
             else:

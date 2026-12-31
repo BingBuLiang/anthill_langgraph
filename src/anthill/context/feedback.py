@@ -16,7 +16,7 @@ from anthill.evidence.tools import (
 )
 from anthill.host.history import COGNITION_WRITE_EVENTS, GENERAL
 from anthill.host.tools import ACTIONS
-from anthill.network.tools import new_observation
+from anthill.network.tools import ReadCliInput, new_observation
 from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS
 
 _DIAGNOSTIC_REVIEW = """当前假设已获得支持，请复核剩余调查方向：
@@ -139,7 +139,7 @@ def _recent_read_facts(view):
     tools = {m["tool_call_id"]: m for m in history[start + 1:] if m["role"] == "tool"}
     facts = []
     for row in view.get("feedback", ()):
-        if row["name"] != "read_observation":
+        if row["name"] not in {"read_cli", "read_observation"}:
             continue
         slot = row.get("ordinal")
         key = row.get("native_tool_call_id")
@@ -149,17 +149,26 @@ def _recent_read_facts(view):
         if call["id"] != key or call["function"]["name"] != row["name"]:
             continue
         try:
-            request = ReadObservationInput.model_validate(strict_json(call["function"]["arguments"]))
+            model = ReadCliInput if row["name"] == "read_cli" else ReadObservationInput
+            request = model.model_validate(strict_json(call["function"]["arguments"]))
             receipt = strict_json(tools[key]["content"])
         except (TypeError, ValueError, RecursionError):
             continue
-        if not isinstance(receipt, dict) or receipt.get("name") != row["name"]:
+        if not isinstance(receipt, dict) or receipt.get("name", row["name"]) != row["name"]:
             continue
-        result = receipt.get("result")
+        result = receipt.get("result", receipt)
+        if isinstance(request, ReadCliInput):
+            if (receipt.get("status") == "UNCHANGED" and receipt.get("observation_id")
+                    and receipt.get("lines_read")):
+                oid = receipt["observation_id"]
+                facts.append(f"{request.device} {request.command}（复用 {oid}）")
+                if len(facts) == 3:
+                    break
+            continue
         if (receipt.get("outcome") == "REJECTED"
                 and receipt.get("reason_code") == "REPEATED_READ_NO_NEW_MATERIAL"):
             state = "重复读取被拒，未返回新材料"
-        elif (receipt.get("outcome") == "EXECUTED" and isinstance(result, dict)
+        elif (receipt.get("outcome", "EXECUTED") == "EXECUTED" and isinstance(result, dict)
               and result.get("observation_id") == request.observation_id
               and result.get("status") == "UNCHANGED"):
             state = "请求范围仍完整可见"
@@ -218,7 +227,8 @@ def recovery_guidance(visible, menu):
     lines = [notice["guidance"]]
     reads = []
     if (visible.get("capability") == GENERAL and visible.get("owner")
-            and visible["owner"] == visible.get("instance_handle") and "read_observation" in names):
+            and visible["owner"] == visible.get("instance_handle")
+            and names & {"read_cli", "read_observation"}):
         reads = _recent_read_facts(view)
         if reads:
             lines.append("上轮读取请求：" + "、".join(reads) + "。")
@@ -692,7 +702,7 @@ def repetition_feedback(history, *, journal=(), actor=None, task_id=None, execut
                 and not isinstance(event.get("result"), dict)):
             # Some legacy receipts carry the operation status on the event itself.
             notice["status"] = event["status"]
-        if name in OBSERVATION_READ_ACTIONS and result.get("status") == "UNCHANGED":
+        if name in OBSERVATION_READ_ACTIONS | {"read_cli"} and result.get("status") == "UNCHANGED":
             notice.update(new_material=False, reason="The requested lines remain fully visible.")
         elif result.get("status") == "ALL_OBSERVATION_TEXT_DELIVERED":
             notice.update(new_material=False, reason="No unseen capture text remains.",

@@ -259,6 +259,8 @@ async def test_active_q37(tmp_path, monkeypatch):
             assert logical["l3"]["reverse_paths"][0]["status"] == "no_match"
             assert logical["l3"]["candidate_flow"]["source"] == "10.1.110.245"
         else:
+            assert "无需 GDA 追加委托" in bodies[0]["messages"][0]["content"]
+            assert "委托 diagnosis.scoping" in bodies[0]["messages"][0]["content"]
             assert len(bodies) >= 5, turns
             report = json.loads(bodies[4]["messages"][-1]["content"])["events"]
             assert report[0]["message"]["primitive"] == "REPORT"

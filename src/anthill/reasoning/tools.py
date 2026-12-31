@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from functools import cache, partial
 from re import fullmatch
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.references import ReferenceIssue, bind_delivered_version
 from anthill.evidence.sources import evidence_source
@@ -20,7 +20,10 @@ from anthill.host.report_authority import current_reports
 from anthill.reasoning.claim_batch import ClaimBatch
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.graph import load_task_graph
-from anthill.reasoning.proposals import Proposal, RecordClaims, RetractRelation, ReviseHypothesis, UpdateClaim, UpdateHypothesis, compile_cognition, inline_sources, proposal_field
+from anthill.reasoning.proposals import (
+    HypothesisUpdate, Proposal, RecordClaims, RetractRelation, ReviseHypothesis,
+    UpdateClaim, UpdateHypothesis, compile_cognition, inline_sources, proposal_field,
+)
 from anthill.tools.feedback import ToolFeedback
 from anthill.reasoning.provenance import check_directions
 from anthill.reasoning.records import BoundRef, Producer
@@ -90,10 +93,15 @@ class UpdateHypothesisTool:
         try:
             proposal = self.input_model.model_validate(arguments)
         except ValidationError as error:
-            return {"status": "FAILED", "errors": [
-                {"path": _input_path(issue["loc"]), "message": issue["msg"]}
-                for issue in error.errors()
-            ]}
+            rows = arguments.get("hypotheses") if isinstance(arguments, dict) else None
+            errors = _hypothesis_input_errors(rows, error)
+            if not isinstance(rows, (list, tuple)) or not any(
+                isinstance(row, dict) and row.keys() & {"ref", "fault_targets", "sources"}
+                for row in rows
+            ):
+                return {"status": "FAILED", "errors": errors}
+            # Check independent references even when another field failed schema validation.
+            proposal = _InvalidHypothesis(rows, errors)
         return self._execute(proposal, context)
 
     def _execute(self, proposal, context):
@@ -106,6 +114,127 @@ class UpdateHypothesisTool:
             return context.public({"status": "FAILED", "errors": [{"path": error.field, "message": message, **(
                 {"current_ref": error.details["current_ref"]} if "current_ref" in error.details else {}
             )}]})
+
+
+@dataclass(frozen=True)
+class _InvalidHypothesis:
+    rows: list | tuple
+    errors: list
+
+
+def _hypothesis_input_errors(rows, error):
+    issues = error.errors()
+    errors = []
+    if isinstance(rows, (list, tuple)):
+        # Tuple length checks count successfully parsed rows and may hide later errors.
+        issues = [issue for issue in issues if issue["loc"][:1] != ("hypotheses",)]
+        if len(rows) != 1:
+            errors.append({"path": "hypotheses", "message": "Submit one hypothesis per call."})
+        try:
+            TypeAdapter(tuple[HypothesisUpdate, ...]).validate_python(rows)
+        except ValidationError as item_error:
+            for issue in item_error.errors():
+                issues.append(dict(issue, loc=("hypotheses", *issue["loc"])))
+        for i, row in enumerate(rows):
+            if not isinstance(row, dict) or any(e["loc"] == ("hypotheses", i) for e in issues):
+                continue
+            if "ref" not in row and "mechanism" not in row:
+                errors.append({"path": f"hypotheses[{i}]",
+                               "message": "Supply a mechanism to create a hypothesis."})
+            elif not row.keys() & {"mechanism", "rationale", "fault_targets", "sources"}:
+                errors.append({"path": f"hypotheses[{i}]",
+                               "message": "Include at least one edit with the hypothesis ref."})
+    for issue in issues:
+        loc = issue["loc"]
+        message = issue["msg"]
+        if loc[-1:] == ("ref",) and issue["type"] != "extra_forbidden":
+            message = "Copy the current ref (H1@1) from the result or omit ref to create."
+        elif issue["type"] == "extra_forbidden":
+            message = "Remove this unsupported field."
+        errors.append({"path": _input_path(loc), "message": message})
+    return errors
+
+
+def _hypothesis_errors(rows, state, producer, allowed, bind_version, bound):
+    errors = []
+
+    def report(path, message, **details):
+        errors.append({"path": path, "message": message, **details})
+
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        path = f"hypotheses[{i}]"
+        ref = row.get("ref")
+        old = None
+        if isinstance(ref, str) and fullmatch(r"hyp:[^@]+@[1-9][0-9]*", ref):
+            old = state.hypothesis(ref.partition("@")[0])
+            if not old or old.producer != producer:
+                old = None
+                report(path + ".ref", "Copy a current ref (H1@1) you created in this task.")
+            else:
+                try:
+                    bind_version(ref, path + ".ref", old.version, "HYPOTHESIS")
+                except ReferenceIssue as error:
+                    current = error.details.get("current_ref")
+                    report(error.field, "Copy the current delivered hypothesis version.",
+                           **({"current_ref": current} if current else {}))
+                    old = None
+
+        targets = row.get("fault_targets")
+        if isinstance(targets, (list, tuple)):
+            for j, target in enumerate(targets):
+                if isinstance(target, str) and target and target not in allowed:
+                    report(f"{path}.fault_targets[{j}]",
+                           f"{target} is outside the fault scope. Remove it."
+                           + (" Allowed devices: " + ", ".join(sorted(allowed)) if allowed else ""))
+
+        if old:
+            mechanism = row.get("mechanism", old.mechanism)
+            devices = row.get("fault_targets", old.fault_targets)
+            if (isinstance(mechanism, str) and isinstance(devices, (list, tuple))
+                    and all(isinstance(d, str) and d in allowed for d in devices)):
+                desired = (mechanism.strip(), tuple(sorted(set(devices))))
+                for key in state.hypothesis_refs:
+                    other = state.hypothesis(key)
+                    if key != old.ref and (other.mechanism, other.fault_targets) == desired:
+                        report(path, "This edit duplicates an existing hypothesis. Reuse that "
+                               "hypothesis or distinguish the mechanism or fault targets.")
+                        break
+
+        sources = row.get("sources")
+        if not isinstance(sources, (list, tuple)):
+            continue
+        for j, source in enumerate(sources):
+            if not isinstance(source, str) or not source or len(source) > 400:
+                continue
+            field = f"{path}.sources[{j}]"
+            if fullmatch(r"O[0-9]+", source):
+                report(field, f"{source} is an Observation ID. Use record_evidence with "
+                       "observation_id and global line_ranges, then cite the returned Evidence ID. "
+                       "You can omit sources when creating a hypothesis.")
+                continue
+            if source.startswith(("hyp:", "local:")) or fullmatch(r"H[0-9]+(@[0-9]+)?", source):
+                report(field, "Invalid hypothesis source. Cite an Evidence ID (E1), "
+                       "a delivered Claim version (C1@1), or a delivered topology ID.")
+                continue
+            try:
+                if source.startswith("claim:"):
+                    claim = state.claims.get(source.partition("@")[0])
+                    if not claim:
+                        report(field, "Copy an exact delivered Claim version (C1@1).")
+                        continue
+                    bind_version(source, field, claim.version, "CLAIM")
+                else:
+                    bound(source, f"{path}.basis_refs[{j}]")
+            except ReferenceIssue as error:
+                message = error.guidance
+                if error.code == "COGNITION_MATERIAL_NOT_DELIVERED":
+                    message = (f"{source} is unavailable. Use search_evidence to find an "
+                               "Evidence ID, or copy a delivered Claim version or topology ID.")
+                current = error.details.get("current_ref")
+                report(field, message, **({"current_ref": current} if current else {}))
+    return errors
 
 
 def _input_path(location):
@@ -385,18 +514,26 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
                       batch_digest=proposal.digest, batch_feedback=result)
         return result
 
-    if isinstance(proposal, UpdateHypothesis):
-        data = {"hypotheses": []}
-        for row in proposal.hypotheses:
-            item = row.model_dump(mode="json", exclude_unset=True)
-            if "sources" in item:
-                item["basis_refs"] = item.pop("sources")
-            data["hypotheses"].append(item)
-    else:
-        data = compile_cognition(proposal)
     task = tx.get(case_id).task
     call = (turn, call_identity)
     previous = state.committed(call)
+    if isinstance(proposal, _InvalidHypothesis):
+        errors = _hypothesis_errors(proposal.rows, state, producer, task.allowed_fault_targets,
+                                    bind_version, bound)
+        return {"status": "FAILED", "errors": errors + proposal.errors}
+    if isinstance(proposal, UpdateHypothesis):
+        data = proposal.model_dump(mode="json", exclude_unset=True)
+        if previous is None:
+            bound = cache(bound)
+            errors = _hypothesis_errors(data["hypotheses"], state, producer,
+                                        task.allowed_fault_targets, bind_version, bound)
+            if errors:
+                return {"status": "FAILED", "errors": errors}
+        for item in data["hypotheses"]:
+            if "sources" in item:
+                item["basis_refs"] = item.pop("sources")
+    else:
+        data = compile_cognition(proposal)
     if previous is not None and isinstance(proposal, UpdateHypothesis):
         events = tx.cognition_events(case_id, state.task_id)
         position = next(i for i, event in enumerate(events)

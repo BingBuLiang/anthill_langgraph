@@ -333,25 +333,31 @@ def verifier_action_fact(event, calls):
     return False, None
 
 
-def read_guard_item(call, event, count):
-    """Admit only complete reads with proof of previously visible material."""
-    if count < 3 or event["outcome"] != "EXECUTED":
-        return None
-    if "feedback" in event:
-        feedback = event["feedback"]
-        ranges = event.get("runtime_facts", {}).get("reuse_ranges")
+def visible_repeat(call, feedback, facts):
+    """Both tools certify full coverage before returning a no-content receipt."""
+    name = call["function"]["name"]
+    if name not in {"read_cli", "read_observation"} or feedback.get("status") != "UNCHANGED":
+        return False
+    oid = feedback.get("observation_id")
+    ranges = (facts or {}).get("reuse_ranges")
+    if name == "read_cli":
+        lines = [feedback["lines_read"]] if feedback.get("lines_read") else None
+    else:
         lines = feedback.get("line_ranges")
-        oid = feedback.get("observation_id")
-        if (feedback.get("status") != "UNCHANGED" or not oid or not lines or not ranges
-                or action_identity(call)[1].get("observation_id") != oid
-                or len(lines) != len(ranges) or any(
-                    row.get("observation_id") != oid or not row.get("_archive_digest")
-                    or row.get("stream") != "stdout"
-                    or not 0 <= row.get("start_byte", -1) < row.get("end_byte", -1)
-                    for row in ranges
-                )):
-            return None
-        return {"turn": event["turn"], "ordinal": event["ordinal"], "rounds": count}
+        if action_identity(call)[1].get("observation_id") != oid:
+            return False
+    return bool(oid and lines and ranges and len(lines) == len(ranges) and all(
+        row.get("observation_id") == oid and row.get("_archive_digest")
+        and row.get("stream") == "stdout"
+        and 0 <= row.get("start_byte", -1) < row.get("end_byte", -1)
+        for row in ranges
+    ))
+
+
+def read_guard_item(call, event, count):
+    """Legacy receipts require a complete, previously delivered window."""
+    if count < 3 or event["outcome"] != "EXECUTED" or "feedback" in event:
+        return None
     result = event.get("result") or {}
     if (result.get("status") != "OK"
             or not result.get("_redelivered") or result.get("window_truncated")
@@ -383,8 +389,7 @@ def legacy_executed_feedback(name, value):
 
 
 def has_guarded_read(tools):
-    """The repeated-read guard is triggered by the legacy read_observation menu."""
-    return "read_observation" in tools
+    return "read_observation" in tools or "read_cli" in tools
 
 
 def validation_rejection(tx, case_id, name, args, error, schema):

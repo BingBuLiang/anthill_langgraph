@@ -27,6 +27,7 @@ from anthill.host.legacy_contract import (
     scoping_progress,
     uses_paged_material,
     verifier_action_fact,
+    visible_repeat,
 )
 from anthill.context.feedback import (
     REPEATED_DENIAL,
@@ -288,6 +289,7 @@ def _read_guard(tx, case_id, actor, task_id, basis, *, history=None, inputs=None
         inputs = _read_inputs(tx, case_id, actor, history)
     invocations = {}
     interval = []
+    repeats = []
     blocked = 0
     # Charge failed corrections in their original interval, without adding read receipts.
     failed_after = {}
@@ -319,6 +321,11 @@ def _read_guard(tx, case_id, actor, task_id, basis, *, history=None, inputs=None
         # Host denials extend the same episode but are never successful reads.
         pairs = [(c, a) for c, a in zip(calls, actions, strict=True)
                  if a.get("reason_code") != REPEATED_READ]
+        for call, action in pairs:
+            if action["outcome"] == "EXECUTED" and visible_repeat(
+                    call, action.get("feedback") or {}, action.get("runtime_facts")):
+                repeats.append(action)
+                break
         if pairs:
             interval.append(({"tool_calls": [c for c, _ in pairs]}, [a for _, a in pairs]))
         # Charge one unsuccessful correction per guarded turn, even when it
@@ -329,7 +336,12 @@ def _read_guard(tx, case_id, actor, task_id, basis, *, history=None, inputs=None
         if invocation.get("selected"):
             break
 
+    # Count confirmed no-content rounds, even across commands, selectors and tools.
+    # A mixed batch gets one vote. Denials only consume correction opportunities.
     guards = []
+    if len(repeats) >= STALL_ROUNDS:
+        guards.append(dict(turn=repeats[0]["turn"], ordinal=repeats[0]["ordinal"],
+                           rounds=len(repeats)))
     for _, call, event, count in repeated_actions(
         interval[::-1], journal=journal, actor=actor, task_id=task_id,
         execution=basis["execution"], read_rounds=True,

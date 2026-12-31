@@ -30,6 +30,7 @@ from anthill.host.legacy_contract import (
     permission_rejection,
     savepointless_action,
     validation_rejection,
+    visible_repeat,
 )
 from anthill.host.time_budget import finalizing, now as time
 from anthill.host.tools import ACTIONS, enabled_actions, tool_arguments, validate_action
@@ -44,6 +45,10 @@ _TOOL_FAILURE = {
     "guidance": "The tool failed internally. No input correction is known. Check existing results "
                 "or try another source. This failure provides no evidence about network state.",
 }
+
+
+class _RepeatedRead(Exception):
+    """Roll back the local preparation, including any tentative attribution."""
 
 
 def _public_failure(message, *, path=None, errors=None):
@@ -399,9 +404,17 @@ def dispatch(
                         runtime_facts = None
                     if hasattr(value, "wire"):
                         value = value.wire()
+                    if invocation.get("read_guard") and visible_repeat(call, value, runtime_facts):
+                        raise _RepeatedRead(value["observation_id"])
                     outcome, tool_feedback = "EXECUTED", value
                 else:
                     feedback = {"outcome": "EXECUTED", **legacy_executed_feedback(name, value)}
+    except _RepeatedRead as error:
+        outcome, reason_code = "REJECTED", REPEATED_READ
+        tool_feedback = _public_failure(
+            f"重复读取已拒绝。请直接复核 {error} 的已有原文，或检查尚未覆盖的范围或其他设备状态。",
+            path="command" if name == "read_cli" else "line_range",
+        )
     except DatabaseError:
         logging.exception("Storage failure executing %s in turn %s", name, turn)
         terminate(tx, case_id, owner, "STORAGE_ERROR")

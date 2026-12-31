@@ -144,7 +144,7 @@ async def test_same_cli_and_registered_evidence_do_not_reset_progress(tmp_path, 
     steps = [[read("ip addr")], [record], [evidence], [read("ip addr")], [record], [WAIT]]
     log, turns, _ = await run_steps(tmp_path, monkeypatch, steps)
     statuses = [e["feedback"]["status"] for e in log if e["kind"] == "action" and "feedback" in e]
-    assert statuses[:5] == ["SUCCEEDED", "RECORDED", "UNCHANGED", "SUCCEEDED", "UNCHANGED"]
+    assert statuses[:5] == ["SUCCEEDED", "RECORDED", "UNCHANGED", "UNCHANGED", "UNCHANGED"]
     assert [t.get("no_progress_rounds", 0) for t in turns[2:6]] == [0, 1, 2, 3]
 
 
