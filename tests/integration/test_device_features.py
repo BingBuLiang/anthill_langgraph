@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 from test_ca_a_structural_discovery import query, read, run_captures
-from test_diagnostic_ledger import actions, handoff, item, rows, update
+from test_diagnostic_ledger import actions, checked_progress, handoff, item, rows, update
 from test_q1_context_retention import bodies
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, inconclusive
 from test_structural_assertions_k4 import SCOPING, record_nodes
@@ -391,7 +391,7 @@ async def test_feature_seed_preserves_progress_and_visibility(tmp_path, monkeypa
         pins = tx.tasks(CASE)["T0"]
         tx.add_task(CASE, "T1", pins)
         initialize_ledger(tx, CASE, "T1", pins, allow_text=False)
-        assert tx.ledger_entries(CASE, "T1") == initial[:1]
+        assert checked_progress(tx.ledger_entries(CASE, "T1")) == initial[:1]
         closed = item("B", "OSPF", "INVESTIGATED", refs=["E1"], note="Route verified.")
         tx.upsert_ledger(CASE, "T0", [LedgerEntry(**closed)])
         initialize_ledger(tx, CASE, "T0", pins, allow_text=True)
@@ -683,7 +683,10 @@ async def test_explicit_enrollment_fills_known_features(tmp_path, monkeypatch, f
             return [steps.pop(0)]
         if not actions(store):
             assert rows(store) == [item("C", refs=[], note="")]
-            return [update(chosen, item("UNKNOWN")), update(chosen), update(chosen)]
+            return [update(chosen, item("UNKNOWN")), update(chosen)]
+        if len(actions(store)) == 2:
+            key = actions(store)[1]["feedback"]["created"][0]["item_id"]
+            return [update(dict(item_id=key, status=chosen["status"], note=chosen["note"]))]
         return [WAIT]
 
     captures = {"B": {COMMAND: INITIAL}, "C": {COMMAND: "return"}}

@@ -341,7 +341,7 @@ def _snapshot(context, hypothesis):
         # Scoping has no diagnostic task graph. GDA can have several active hypotheses.
         # Only use facts from the authorized projection, never notes or raw CLI text.
         ledger = projection.get("diagnostic_ledger", ())
-        pending = {_id((group["device"], entry.get("feature")))
+        pending = {_id(entry.get("item_id") or (group["device"], entry.get("feature")))
                    for group in ledger
                    for entry in (group, *group.get("features", ()))
                    if entry["status"] == "PENDING"}

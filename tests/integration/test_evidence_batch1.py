@@ -82,7 +82,7 @@ async def test_selective_evidence_delivery(tmp_path, monkeypatch, pressure):
                     assert item["version"]["observed_at"]
             if actor == GDA:
                 expected = {"E1"}
-                [summary] = view["observation_summary"]
+                [summary] = view["observation_summary"]["A"]
                 if pressure:
                     assert "visible_ranges" not in summary
                 else:

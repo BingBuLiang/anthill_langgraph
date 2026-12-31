@@ -93,7 +93,7 @@ async def test_background_exit_allows_restore_without_reset(tmp_path, monkeypatc
     steps = iter([[read("ip addr")], *([[A]] * 7), [A, B], [B]])
     _, wires, reads = await run_captures(store, monkeypatch, lambda _: next(steps), CAPTURE)
     assert reads == [("EXAMPLE", "ip addr")]
-    ranges = [ctx["projection"]["observation_summary"][0]["visible_ranges"] for ctx in wires[1:]]
+    ranges = [ctx["projection"]["observation_summary"]["EXAMPLE"][0]["visible_ranges"] for ctx in wires[1:]]
     assert ranges == [[[0, 34]]] * 5 + [[[0, 8]]] * 3 + [[[0, 16]]]
     assert wires[8]["stall_feedback"]["remaining_corrections"] == 1
     turns = [e for e in journal(store) if e["kind"] == "invoked"]

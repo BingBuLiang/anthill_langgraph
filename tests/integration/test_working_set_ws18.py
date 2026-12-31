@@ -88,7 +88,7 @@ async def test_alternating_windows_and_search_share_one_budget(tmp_path, monkeyp
 
     def count(messages, tools):
         if len(submitted) in (2, 4, 6, 8):
-            rows = json.loads(messages[-1]["content"])["projection"]["observation_summary"]
+            rows = json.loads(messages[-1]["content"])["projection"]["observation_summary"]["EXAMPLE"]
             if rows[0].get("visible_ranges"):
                 return 8192
         return 100
@@ -240,7 +240,7 @@ async def test_remainder_after_capacity_cut(tmp_path, monkeypatch, mode):
 
     def count(messages, tools):
         if len(submitted) in ({10} if deferred else {1, 2, 3}):
-            rows = json.loads(messages[-1]["content"])["projection"]["observation_summary"]
+            rows = json.loads(messages[-1]["content"])["projection"]["observation_summary"]["EXAMPLE"]
             if any(end > end_limit for _, end in rows[0].get("visible_ranges", [])):
                 return 8192
         return 100

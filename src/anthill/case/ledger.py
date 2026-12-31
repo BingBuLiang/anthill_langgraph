@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from functools import cache
+from json import dumps
 from typing import Literal
 
 from pydantic import Field
@@ -23,12 +24,12 @@ _JUDGMENTS = {"INVESTIGATED", "IRRELEVANT", "UNRESOLVED"}
 
 
 class LedgerEntry(StrictModel):
-    device: str = Field(description="Device ID from readable_devices, including devices absent from topology.")
-    feature: str | SkipJsonSchema[None] = Field(
-        default=None,
-        description="Reuse the exact feature name or name a newly discovered issue needing separate review. "
-        "Omit for device-level progress. Do not send blank names or null.",
-    )
+    item_id: str | SkipJsonSchema[None] = Field(default=None, description="Required for updates.")
+    device: str | SkipJsonSchema[None] = Field(default=None, description="Creation only.")
+    feature: str | SkipJsonSchema[None] = Field(default=None, description="Creation only.")
+    scope: dict[str, str | int] | SkipJsonSchema[None] = None
+    context: str | SkipJsonSchema[None] = None
+    question: str | SkipJsonSchema[None] = None
     status: LedgerStatus = Field(
         description="PENDING: not started. INVESTIGATING: further checks needed. "
         "INVESTIGATED: facts answer the question, not necessarily a repaired fault. "
@@ -49,15 +50,9 @@ class LedgerEntry(StrictModel):
 
 
 class UpdateLedger(StrictModel):
-    """Update current device- and feature-level investigation responsibility atomically.
+    """Update by item_id or register a new responsibility. The batch is atomic."""
 
-    ``device`` and ``feature`` identify the business object; the database primary key
-    remains an internal storage concern and is never part of this contract.
-    """
-
-    updates: list[LedgerEntry] = Field(
-        min_length=1, description="Atomic batch. Include each device and feature pair only once.",
-    )
+    updates: list[LedgerEntry] = Field(min_length=1)
 
 
 class LedgerFeedback(StrictModel):
@@ -66,6 +61,7 @@ class LedgerFeedback(StrictModel):
     status: Literal["UPDATED", "UNCHANGED", "FAILED"]
     message: str | None = None
     errors: list[dict] | None = None
+    created: list[dict] | None = None
 
     def wire(self):
         return self.model_dump(mode="json", exclude_none=True)
@@ -77,32 +73,19 @@ class LedgerTool:
     name = "update_ledger"
     input_model = UpdateLedger
     description = (
-        "Maintain device and feature investigation progress throughout diagnosis. Immediately register "
-        "new issues requiring investigation or exclusion alongside predefined items. Reuse existing "
-        "entries where appropriate. A new feature requires a nonblank note or at least one valid reference.\n"
-        "Before changing statuses, review each item independently: does the evidence answer its question, "
-        "and what still needs checking? Examining a device does not settle every feature. Never mark "
-        "items reviewed just because a likely root cause was found or to satisfy coverage requirements. "
-        "Reopen items when new evidence challenges their findings or invalidates their basis.\n"
-        "Submit individually reviewed items together if useful. If any item fails, correct it and "
-        "resubmit the entire batch; nothing was saved.\n"
-        'Device progress:\n{"updates":[{"device":"R1","status":"INVESTIGATING"}]}\n'
-        'New issue:\n{"updates":[{"device":"R1","feature":"ACL 3000","status":"PENDING",'
-        '"note":"Check whether ACL 3000 blocks the affected traffic."}]}\n'
-        'Independent reviews:\n{"updates":[{"device":"R1","feature":"ACL 3000","status":"INVESTIGATED",'
-        '"refs":["E1"],"note":"Rule 5 denies the affected traffic."},'
-        '{"device":"R2","feature":"Return route","status":"UNRESOLVED",'
-        '"note":"The routing table is unavailable; a missing return route cannot be ruled out."}]}'
+        "Use item_id for any existing row. Only status, note and refs are mutable. "
+        "Register a device with device. For a new feature include a reason or reference. "
+        "Independent questions require device, feature, context and question. "
+        "Observation locators are investigation hints, not Evidence. Review each item separately. "
+        "Correct and resubmit the entire batch on failure.\n"
+        '{"updates":[{"item_id":"L008","status":"INVESTIGATING"},'
+        '{"device":"R1","feature":"ACL","context":"Rule 5 matches the source.",'
+        '"question":"Does the policy permit this flow?","status":"PENDING"}]}'
     )
     foldable = True
     resident_fields = ()
 
     def execute(self, arguments, context):
-        for index, update in enumerate(arguments.get("updates", ())):
-            if "feature" in update and update["feature"] is None:
-                raise ValueError(f"updates[{index}].feature must be omitted for device progress")
-            if "note" in update and update["note"] is None:
-                raise ValueError(f"updates[{index}].note must be omitted when retaining the note")
         request = self.input_model.model_validate(arguments)
         result = context.ledger.update(request)
         return LedgerFeedback(**result)
@@ -274,7 +257,7 @@ def coverage_pending(entries):
     intentionally excluded from the admission gap.
     """
     return [
-        {key: row[key] for key in ("device", "feature", "status")}
+        {key: row[key] for key in ("item_id", "device", "feature", "status")}
         for row in entries
         if row["status"] in {"PENDING", "INVESTIGATING"}
     ]
@@ -334,52 +317,81 @@ def update_ledger(tx, case_id, actor, request, *, snapshot, material, allow_text
     task_id = tx.instances(case_id)[actor]["task_id"]
     case, pool, _ = snapshot(tx, case_id)
     allowed = case.task.readable_devices
-    previous = {(row["device"], row["feature"]): row for row in tx.ledger_entries(case_id, task_id)}
-    entries = []
-    seen = set()
-    issues = []
+    previous = {row["item_id"]: row for row in tx.ledger_entries(case_id, task_id)}
+    entries, issues, seen = [], [], set()
     for i, item in enumerate(request.updates):
-        device = item.device.strip().upper()
-        feature = item.feature.strip() if item.feature is not None else None
-        key = device, feature
-        old = previous.get(key, {}) if device in allowed else {}
-        inherited = {k: old[k] for k in ("note", "refs")
-                     if k in old and k not in item.model_fields_set}
-        if item.status in _JUDGMENTS and item.status != old.get("status"):
-            inherited.pop("note", None)
-        item = item.model_copy(update={"device": device, "feature": feature, **inherited})
-        entries.append(item)
-        if device not in allowed:
+        def reject(field, message, item=item, i=i):
             issues.append((item, ReferenceIssue(
-                "DEVICE", "OUTSIDE_SCOPE", f"updates[{i}].device", device,
-                guidance="Choose a device ID from readable_devices.",
+                "LEDGER", "INVALID_ITEM", f"updates[{i}].{field}", "", guidance=message,
             )))
-        if feature == "":
-            issues.append((item, ReferenceIssue(
-                "FEATURE", "EMPTY", f"updates[{i}].feature", "",
-                guidance="Use a nonblank name or omit feature for device progress.",
-            )))
-        elif (feature and device in allowed and key not in previous and item.status not in _JUDGMENTS
-              and not item.refs and not (item.note or "").strip()):
-            issues.append((item, ReferenceIssue(
-                "LEDGER", "NEW_FEATURE_CONTEXT_REQUIRED", f"updates[{i}].note", "",
-                guidance="Provide a nonblank note or at least one valid reference in refs for a new feature.",
-            )))
+
+        for field in sorted(item.model_fields_set):
+            if getattr(item, field) is None:
+                reject(field, "Omit optional fields instead of sending null.")
+        if "item_id" in item.model_fields_set:
+            old = previous.get(item.item_id)
+            for field in sorted(item.model_fields_set - {"item_id", "status", "note", "refs"}):
+                reject(field, "Creation fields are immutable. Send only item_id, status, note and refs.")
+            if not old or old["device"] not in allowed:
+                reject("item_id", "Use an existing item_id from this task's diagnostic_ledger.")
+            else:
+                inherited = {k: old[k] for k in ("device", "feature", "note", "refs")
+                             if k not in item.model_fields_set}
+                if item.status in _JUDGMENTS and item.status != old["status"]:
+                    inherited.pop("note", None)
+                item = item.model_copy(update=inherited)
+            key = item.item_id
+        else:
+            device = (item.device or "").strip().upper()
+            feature = item.feature.strip() if item.feature is not None else None
+            item = item.model_copy(update={"device": device, "feature": feature})
+            if device not in allowed:
+                reject("device", "Choose a device from readable_devices.")
+            specific = bool(item.model_fields_set & {"context", "question", "scope"})
+            if specific:
+                for field in ("feature", "context", "question"):
+                    if not (getattr(item, field) or "").strip():
+                        reject(field, "Provide a nonblank value for a new question.")
+            elif feature == "":
+                reject("feature", "Use a nonblank feature or omit it.")
+            elif feature and not item.refs and not (item.note or "").strip():
+                reject("note", "Provide a reason or a reference for a new feature.")
+            key = (device, feature, (item.question or "").strip(), dumps(item.scope, sort_keys=True))
+            for row in previous.values():
+                if (row["device"], row["feature"], row.get("question", "").strip(),
+                        dumps(row.get("scope"), sort_keys=True)) == key:
+                    reject("device", f"Already registered. Update {row['item_id']} by item_id.")
+                    break
         if key in seen:
-            issues.append((item, ReferenceIssue(
-                "LEDGER", "DUPLICATE", f"updates[{i}].feature", "",
-                guidance="Submit each device and feature pair only once.",
-            )))
+            reject("item_id" if item.item_id else "device", "Submit each item only once.")
         seen.add(key)
+        entries.append(item)
 
     issues.extend(_ledger_issues(tx, case_id, actor, entries, pool, material))
     if issues:
         raise LedgerRejected(issues)
     before = tx.changes
-    missing = {device for device, _ in seen if (device, None) not in seen}
-    tx.ensure_ledger_devices(case_id, task_id, missing)
+    devices = {item.device for item in entries}
+    created = []
+    for i, item in enumerate(entries):
+        if item.item_id:
+            continue
+        definition = item.model_dump(include={"context", "scope", "question"}, exclude_none=True)
+        if item.question:
+            definition["observation_refs"] = [
+                dict(observation_id=span.observation_id, line_range=[span.start_line, span.end_line])
+                for ref in item.refs if ref.startswith("E") and (span := tx.span(case_id, ref))
+                and span.stream == "stdout"
+            ]
+        item_id = tx.create_ledger_item(
+            case_id, task_id, item.device, item.feature, source="GDA", definition=definition,
+            question_key=dumps(["GDA", item.device, item.feature, item.scope, item.question.strip()],
+                               sort_keys=True) if item.question else None,
+        )
+        entries[i] = item.model_copy(update={"item_id": item_id})
+        created.append(dict(index=i, item_id=item_id, device=item.device, feature=item.feature))
+    tx.ensure_ledger_devices(case_id, task_id, devices)
     tx.upsert_ledger(case_id, task_id, entries)
-    devices = {device for device, _ in seen}
     ensure_visible_features(tx, case_id, task_id, devices, pool)
     if allow_text:
         _, staged = tx.feature_backlog(case_id)
@@ -392,4 +404,4 @@ def update_ledger(tx, case_id, actor, request, *, snapshot, material, allow_text
                 features = staged_features(tx, case, device, pending)
                 tx.ensure_ledger_features(case_id, task_id, features)
     changed = tx.changes - before
-    return {"status": "UPDATED" if changed else "UNCHANGED"}
+    return {"status": "UPDATED" if changed else "UNCHANGED", **({"created": created} if created else {})}

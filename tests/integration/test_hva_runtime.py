@@ -481,7 +481,8 @@ async def test_stalled_verifier_reuses_investigation_and_finishes(tmp_path, monk
             assert "Repeat the original" not in str(ctx)
             assert "prior_investigation" not in view and "investigation_memory" not in view
             assert "The state was closed." not in str(ctx) and "Check impact." not in str(ctx)
-            assert [row["observation_id"] for row in view["observation_summary"]] == ["O1"]
+            assert [row["observation_id"] for group in view["observation_summary"].values()
+                    for row in group] == ["O1"]
             assert "C1@1" in view["material_refs"]
             assert view["evidence_index"][0]["consumption"] == "INDEX_ONLY"
             return [report]

@@ -5,11 +5,13 @@ from collections import Counter
 from pathlib import Path
 
 from test_ca_a_structural_discovery import query, read, run_captures
-from test_diagnostic_ledger import handoff
-from test_runtime_evaluation import GDA, HVA, WAIT
+from test_diagnostic_ledger import actions, handoff, update
+from test_runtime_evaluation import CASE, GDA, HVA, WAIT
 from test_structural_assertions_k4 import SCOPING, record_nodes
 
+from anthill.case.finish import readiness
 from anthill.evidence.tools import ReadObservationInput
+from anthill.host.coverage import complete_coverage
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 ROOT = Path(__file__).resolve().parents[2] / "CTBench_question/37"
@@ -79,8 +81,8 @@ async def test_active_q37(tmp_path, monkeypatch):
                     rows = ctx["projection"]["observation_summary"]
                     oid = next(
                         r["observation_id"]
-                        for r in rows
-                        if r["device"] == GW and "lldp" in r["command"]
+                        for r in rows[GW]
+                        if "lldp" in r["command"]
                     )
                     return [("record_evidence", dict(observation_id=oid, line_ranges=[[9, 9]]))]
                 if n == len(captures) + 5:
@@ -109,7 +111,10 @@ async def test_active_q37(tmp_path, monkeypatch):
                 return [read(next(iter(captures[device])), device)]
             if n == len(captures) + 1:
                 rows = ctx["projection"]["observation_summary"]
-                ids = {r["device"]: r["observation_id"] for r in rows if "lldp" in r["command"]}
+                ids = {
+                    device: r["observation_id"]
+                    for device, group in rows.items() for r in group if "lldp" in r["command"]
+                }
                 return [
                     record,
                     *[
@@ -248,7 +253,9 @@ async def test_active_q37(tmp_path, monkeypatch):
         check_locators(logical)
         summary = views[0]["observation_summary"]
         sources = {
-            row["observation_id"]: (row["device"], row["command"]) for row in summary
+            row["observation_id"]: (dev, row["command"])
+            for dev, observations in summary.items()
+            for row in observations
         }
         for entry in logical["observation_index"]:
             assert sources[entry["id"]] == (entry["device"], entry["command"])
@@ -262,6 +269,16 @@ async def test_active_q37(tmp_path, monkeypatch):
                 line for line in branch["forwarding"].splitlines() if line.startswith(f"|{GW}|")
             )
             assert all(r["device"] != GW for r in forwarding)
+            ledger = views[0]["diagnostic_ledger"]
+            assert views[1]["diagnostic_ledger"] == ledger
+            items = [f for row in ledger for f in row.get("features", []) if "question" in f]
+            assert len({i["item_id"] for i in items}) == len(items)
+            assert all(i["status"] == "PENDING" and "refs" not in i for i in items)
+            assert any("to_internet" in i["context"] for i in items)
+            assert any("GE1 inside" in i["context"] for i in items)
+            assert any("no_match" in i["context"] for i in items)
+            assert any(i["feature"] == "ARP" for i in items)
+            check_locators(items)
             (tmp_path / "query_topology.json").write_text(
                 json.dumps(menu["query_topology"], indent=2, ensure_ascii=False)
             )
@@ -555,10 +572,31 @@ async def test_passive_refresh_and_query_hints(tmp_path, monkeypatch):
             ],
         ]
     )
+    before = []
+
+    def respond(ctx):
+        if step := next(steps, None):
+            return step
+        if not before:
+            [group] = ctx["projection"]["diagnostic_ledger"]
+            before.extend(r for r in group["features"] if "question" in r)
+            assert len(before) == 2
+            assert all("unknown_source" in r["context"] for r in before)
+            return [
+                update(
+                    dict(
+                        item_id=before[0]["item_id"],
+                        status="UNRESOLVED",
+                        note="No address inventory available.",
+                    )
+                )
+            ]
+        return [WAIT]
+
     _, wires, reads = await run_captures(
         SQLiteDomainStore(tmp_path / "refresh.db"),
         monkeypatch,
-        lambda _: next(steps, [WAIT]),
+        respond,
         captures,
         root=SCOPING,
         topology_mode="passive",
@@ -569,3 +607,104 @@ async def test_passive_refresh_and_query_hints(tmp_path, monkeypatch):
     assert 212 in gda[2]["l2"]["unresolved"][0]["vlans"]
     assert gda[3]["candidate_flow"]["basis"] == "query_topology"
     assert reads == [("EXAMPLE", LLDP), ("EXAMPLE", CONFIG)]
+    [group] = wires[-1]["projection"]["diagnostic_ledger"]
+    after = [r for r in group["features"] if "question" in r]
+    assert after == [
+        dict(before[0], status="UNRESOLVED", note="No address inventory available."),
+        before[1],
+    ]
+
+
+async def test_independent_ledger_questions(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "questions.db")
+    steps = iter(
+        [
+            [
+                read(CONFIG),
+                record_nodes(
+                    ["task:question"],
+                    dict(id="EXAMPLE", type="device"),
+                    basis="unresolved",
+                    note="Check the gateway",
+                ),
+            ],
+            [query()],
+            [handoff("EXAMPLE")],
+        ]
+    )
+    definition = dict(
+        device="EXAMPLE",
+        feature="OSPF",
+        scope={"area": 0},
+        context="OSPF configured",
+        status="PENDING",
+    )
+    snapshots = []
+
+    def respond(ctx):
+        if ctx["capability"] == SCOPING:
+            return next(steps)
+        [group] = ctx["projection"]["diagnostic_ledger"]
+        rows = {r.get("question"): r for r in group["features"] if r["feature"] == "OSPF"}
+        snapshots.append(rows)
+        if len(snapshots) == 1:
+            assert set(rows) == {None}
+            return [
+                update(
+                    *(dict(definition, question=q) for q in ("Peer state?", "Route advertised?"))
+                )
+            ]
+        left, right = (rows[q]["item_id"] for q in ("Peer state?", "Route advertised?"))
+        if len(snapshots) == 2:
+            return [update(dict(item_id=left, status="INVESTIGATING", note="Check neighbors"))]
+        if len(snapshots) == 3:
+            edit = dict(item_id=right, status="INVESTIGATING")
+            return [
+                update(
+                    edit, dict(edit, item_id=left, context="overwrite"), dict(edit, item_id="L000")
+                ),
+                update(edit, edit),
+                update(dict(edit, status="INVESTIGATED", note="No evidence")),
+                update(dict(definition, question="Peer state?")),
+            ]
+        return [WAIT]
+
+    await run_captures(
+        store,
+        monkeypatch,
+        respond,
+        {"EXAMPLE": {CONFIG: "ospf 1\n"}},
+        root=SCOPING,
+        topology_mode="passive",
+    )
+    created, changed, *failures = [event["feedback"] for event in actions(store)]
+    final = snapshots[-1]
+    assert len({r["item_id"] for r in final.values()}) == 3
+    assert [r["item_id"] for r in created["created"]] == [
+        final[q]["item_id"] for q in ("Peer state?", "Route advertised?")
+    ]
+    assert changed["status"] == "UPDATED"
+    assert [r["status"] for r in failures] == ["FAILED"] * 4
+    assert {e["path"] for e in failures[0]["errors"]} == {
+        "updates[1].context",
+        "updates[2].item_id",
+    }
+    assert final == snapshots[2]
+    assert final["Peer state?"]["context"] == definition["context"]
+    assert final["Peer state?"]["status"] == "INVESTIGATING"
+    assert final["Route advertised?"]["status"] == final[None]["status"] == "PENDING"
+    with store.transaction() as tx:
+        actor, _ = tx.execution(CASE)
+        rejection = readiness(
+            tx,
+            CASE,
+            actor,
+            tx.instances(CASE),
+            tx.diagnosis_events(CASE),
+            True,
+            complete_coverage=complete_coverage,
+        )
+        assert rejection["reason_code"] == "COVERAGE_INCOMPLETE"
+        assert {r["item_id"] for r in rejection["pending"] if r["feature"] == "OSPF"} == {
+            row["item_id"] for row in final.values()
+        }

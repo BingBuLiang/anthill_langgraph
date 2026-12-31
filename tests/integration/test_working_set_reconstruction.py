@@ -34,7 +34,7 @@ async def test_capacity_retry_wire(tmp_path, monkeypatch):
             if view["feedback"][0]["name"] == "read_cli":
                 return [select([1, 1])]
             return [("handoff", {"receiver": GDA, "references": ["E1"]})]
-        captured.append(view["observation_summary"][0].get("visible_ranges", []))
+        captured.append(view["observation_summary"]["EXAMPLE"][0].get("visible_ranges", []))
         if len(captured) == 1:
             return httpx.Response(400, json={"error": LIMIT})
         return [WAIT]

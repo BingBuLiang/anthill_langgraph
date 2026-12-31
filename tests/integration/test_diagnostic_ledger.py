@@ -32,9 +32,16 @@ def update(*items):
     return "update_ledger", {"updates": entries}
 
 
+def checked_progress(entries):
+    ids = [row["item_id"] for row in entries]
+    assert len(set(ids)) == len(ids)
+    assert all(key.startswith("L") and key[1:].isdigit() for key in ids)
+    return [{k: v for k, v in row.items() if k != "item_id"} for row in entries]
+
+
 def rows(store, task="T0"):
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-        return tx.ledger_entries(CASE, task)
+        return checked_progress(tx.ledger_entries(CASE, task))
 
 
 def device_view(ctx, device):
@@ -72,7 +79,7 @@ async def scenario(store, monkeypatch, respond, **options):
 async def test_handoff_batch_and_replay(tmp_path, monkeypatch, refs):
     store = SQLiteDomainStore(tmp_path / "scope.db")
     turns = Counter()
-    batch = update(*(item("B", f) for f in ("NAT", "Routing", "PBR")))
+    batch = update(*(item("B", f, note="Check forwarding") for f in ("NAT", "Routing", "PBR")))
     initial = [item(d, refs=[], note="") for d in "ABC"]
     bodies = []
 
@@ -84,12 +91,15 @@ async def test_handoff_batch_and_replay(tmp_path, monkeypatch, refs):
             return {1: [topology()], 2: [query()], 3: [handoff(*refs)]}[n]
         if n == 1:
             assert rows(store) == initial
-            return [batch, batch, read(COMMAND, "B")]
+            return [batch, read(COMMAND, "B")]
         if n == 2:
             assert len(rows(store)) == 6
-            return [RECORD_SAMPLE]
+            existing = device_view(ctx, "B")["features"]
+            return [update(*(dict(item_id=r["item_id"], status="PENDING") for r in existing)),
+                    RECORD_SAMPLE]
         if n == 3:
-            return [update(item(status="INVESTIGATED", note="B interface down", refs=["E1"]))]
+            return [update(dict(item_id=device_view(ctx, "B")["item_id"], status="INVESTIGATED",
+                                note="B interface down", refs=["E1"]))]
         return [WAIT]
 
     await scenario(store, monkeypatch, respond, submitted=bodies)
@@ -106,7 +116,7 @@ async def test_handoff_batch_and_replay(tmp_path, monkeypatch, refs):
                              roles=None, authorize=None, resolve=None) == event
     assert rows(store) == [
         initial[0], item(status="INVESTIGATED", note="B interface down", refs=["E1"]),
-        *(item("B", f, refs=[], note="") for f in ("NAT", "PBR", "Routing")), initial[2],
+        *(item("B", f, refs=[], note="Check forwarding") for f in ("NAT", "PBR", "Routing")), initial[2],
     ], actions(store)
     with sqlite3.connect(store.path) as db:
         for feature in (None, "NAT"):
@@ -116,8 +126,10 @@ async def test_handoff_batch_and_replay(tmp_path, monkeypatch, refs):
     schema = next(t["function"] for t in bodies[-1]["tools"]
                   if t["function"]["name"] == "update_ledger")["parameters"]
     entry = schema["$defs"]["LedgerEntry"]
-    assert set(entry["properties"]) == {"device", "feature", "status", "refs", "note"}
-    assert entry["required"] == ["device", "status"]
+    assert set(entry["properties"]) == {
+        "item_id", "device", "feature", "scope", "context", "question", "status", "refs", "note",
+    }
+    assert entry["required"] == ["status"]
     assert schema["properties"]["updates"]["minItems"] == 1
 
 
@@ -513,7 +525,7 @@ async def test_handoff_enqueue_failure_rolls_back_task_and_ledger(tmp_path, monk
 
     def interrupt(tx, case, *args):
         original(tx, case, *args)
-        assert tx.ledger_entries(case, "T0") == expected
+        assert checked_progress(tx.ledger_entries(case, "T0")) == expected
         raise RuntimeError("interrupt transfer")
 
     async def restart(store, case, **kwargs):

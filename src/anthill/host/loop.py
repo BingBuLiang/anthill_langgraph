@@ -492,7 +492,7 @@ class PreparedTurn:
 
 def _prepare_turn(
     store, case_id, actor, roles, authorize, resolve, project, tools, measure, *,
-    defer_budget=False,
+    defer_budget=False, sync_ledger=None,
 ):
     turn = uuid4().hex
     with store.transaction() as tx:
@@ -514,6 +514,8 @@ def _prepare_turn(
         try:
             if project:
                 restore_ledger_devices(tx, case_id, row["task_id"])
+            if sync_ledger and actor == owner:
+                sync_ledger(tx, case_id, actor)
             context = load_context(tx, case_id, actor, roles, authorize, resolve, project)
         except (ContractViolation, PermissionDenied) as exc:
             if str(exc) in {"CONTEXT_CHECKPOINT_INVALID", "LEDGER_SCOPE_UNVERIFIED"}:
@@ -1175,10 +1177,11 @@ def _commit_model(store, case_id, prepared, outcome, retry, *, audited=False):
 
 
 async def _invoke(
-    store, case_id, actor, roles, invoke, authorize, resolve, project, tools, retry, measure,
+    store, case_id, actor, roles, invoke, authorize, resolve, project, tools, retry, measure, sync_ledger=None,
 ):
     """Serial Host orchestration for one fresh turn, including at most one capacity retry."""
-    prepared = _prepare_turn(store, case_id, actor, roles, authorize, resolve, project, tools, measure)
+    prepared = _prepare_turn(store, case_id, actor, roles, authorize, resolve, project, tools, measure,
+                             sync_ledger=sync_ledger)
     if not prepared:
         return
     result = Attempt(prepared.turn, 1, prepared.turn)
@@ -1284,17 +1287,17 @@ def _available_tools(store, case_id, actor, row, roles, tools, authorize, select
 
 async def _turn(
     store, case_id, actor, row, roles, invoke, authorize, resolve, project, tools, retry,
-    validate_report, admit_finish, select_tools=None, measure=None, collect=None,
+    validate_report, admit_finish, select_tools=None, measure=None, collect=None, sync_ledger=None,
 ):
     """Resume from the committed action prefix, never by issuing a second model request."""
     available = _available_tools(store, case_id, actor, row, roles, tools, authorize, select_tools)
     turn = row["turn"] or await _invoke(
-        store, case_id, actor, roles, invoke, authorize, resolve, project, available, retry, measure,
+        store, case_id, actor, roles, invoke, authorize, resolve, project, available, retry, measure, sync_ledger,
     )
     if not turn:
         return
     await _commit_actions(store, case_id, actor, row, turn, roles, authorize, resolve, available,
-                          validate_report, admit_finish, registry=tools, collect=collect)
+                          validate_report, admit_finish, registry=tools, collect=collect, sync_ledger=sync_ledger)
 
 
 def _denial_guard(history, journal, actor, task_id, execution):
@@ -1385,7 +1388,7 @@ def _new_batch_result(history, journal, actor, task_id, execution, *, include_re
 
 
 async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, resolve, available,
-                          validate_report, admit_finish, *, registry=None, collect=None):
+                          validate_report, admit_finish, *, registry=None, collect=None, sync_ledger=None):
     with store.transaction(write=False) as tx:
         _, message, _ = tx.turn(case_id, turn)
         _, limits = tx.execution(case_id)
@@ -1441,6 +1444,8 @@ async def _commit_actions(store, case_id, actor, row, turn, roles, authorize, re
         with store.transaction() as tx:
             if tx.instances(case_id)[actor]["status"] == "DONE":
                 break
+            if sync_ledger and call.get("function", {}).get("name") == "finish_diagnosis":
+                sync_ledger(tx, case_id, actor)
             event = dispatch(
                 tx, case_id, turn, ordinal, roles=roles, authorize=authorize, resolve=resolve,
                 tools=available, registry=registry,
@@ -1691,7 +1696,7 @@ async def run_case(
     store, case_id, *, root, roles, invoke, authorize, resolve, project, limits, quotas,
     tools=None, retry=None, validate_report=None, admit_finish=None, budget=None,
     recover=False, recover_context=None, select_tools=None, measure=None,
-    max_concurrent_model_calls: int = 1, collect=None,
+    max_concurrent_model_calls: int = 1, collect=None, sync_ledger=None,
 ):
     """Run one Case; an explicit restart safely continues its durable execution."""
     if type(max_concurrent_model_calls) is not int or max_concurrent_model_calls < 1:
@@ -1753,7 +1758,7 @@ async def run_case(
                     actor = active or ready[0]
                     await _turn(
                         store, case_id, actor, rows[actor], roles, invoke, authorize, resolve, project,
-                        tools or {}, retry, validate_report, admit_finish, select_tools, measure, collect,
+                        tools or {}, retry, validate_report, admit_finish, select_tools, measure, collect, sync_ledger,
                     )
                     continue
 
@@ -1782,7 +1787,7 @@ async def run_case(
                         elif result:
                             await _commit_actions(
                                 store, case_id, actor, rows[actor], result, roles, authorize, resolve,
-                                completed.tools, validate_report, admit_finish, registry=tools or {}, collect=collect,
+                                completed.tools, validate_report, admit_finish, registry=tools or {}, collect=collect, sync_ledger=sync_ledger,
                             )
                     finally:
                         # The model is accounted for. A storage failure must leave the prefix live.
@@ -1798,7 +1803,7 @@ async def run_case(
                     try:
                         prepared = _prepare_turn(
                             store, case_id, actor, roles, authorize, resolve, project, available,
-                            measure, defer_budget=bool(inflight),
+                            measure, defer_budget=bool(inflight), sync_ledger=sync_ledger,
                         )
                     except BudgetExceeded:
                         # The speculative transaction rolled back. Retry after an occupied slot moves.

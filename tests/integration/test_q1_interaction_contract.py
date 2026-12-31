@@ -36,8 +36,9 @@ async def test_shared_budget_and_direct_inspection(tmp_path, monkeypatch):
             return [("handoff", {"receiver": GDA, "references": ["N"]})]
         if n == 5:
             assert ctx["capability"] == GDA
-            [row] = view["observation_summary"]
-            assert row == {"observation_id": "O1", "device": "EXAMPLE", "command": "ip addr"}
+            assert view["observation_summary"] == {
+                "EXAMPLE": [{"observation_id": "O1", "command": "ip addr", "total_lines": 1}]
+            }
             [locator] = view["evidence_index"]
             assert locator["version_ref"] == "E1" and locator["consumption"] == "INDEX_ONLY"
             assert locator["referenceable"] and "N up" not in json.dumps(wires[-1])
@@ -106,8 +107,8 @@ async def test_q1_handoff_select_by_command_and_diagnose(tmp_path, monkeypatch):
                     if (fn := call["function"])]
         view = ctx["projection"]
         if n == 22:
-            index = {r["observation_id"]: (r["device"], r["command"])
-                     for r in view["observation_summary"]}
+            index = {r["observation_id"]: (device, r["command"])
+                     for device, group in view["observation_summary"].items() for r in group}
             assert index == {r["observation_id"]: (r["device"], r["request"]["command"])
                              for r in rows}
             assert "Vlanif120" in view["feedback"][1]["result"]["text"]

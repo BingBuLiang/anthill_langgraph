@@ -218,7 +218,7 @@ def terminate(tx, case_id, actor, reason, *, roles=None, authorize=None, active=
             )[1].citation_basis(),
         )
         unresolved = [
-            {key: item[key] for key in ("device", "feature", "status")}
+            {key: item[key] for key in ("item_id", "device", "feature", "status")}
             for item in tx.ledger_entries(case_id, row["task_id"])
             if item["status"] in {"PENDING", "INVESTIGATING", "UNRESOLVED"}
         ]

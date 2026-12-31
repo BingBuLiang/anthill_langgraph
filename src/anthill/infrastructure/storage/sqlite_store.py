@@ -648,37 +648,64 @@ class DomainTransaction:
             "SELECT task_id, scope FROM diagnostic_tasks WHERE case_id=?", (case_id,),
         )}
 
-    def ensure_ledger_devices(self, case_id, task_id, devices):
-        self._db.executemany(
-            """INSERT INTO diagnostic_ledger(case_id, task_id, device, status)
-               VALUES (?, ?, ?, 'PENDING') ON CONFLICT DO NOTHING""",
-            ((case_id, task_id, device) for device in devices),
+    def create_ledger_item(self, case_id, task_id, device, feature=None, *, source,
+                           question_key=None, definition=None):
+        params = (case_id, task_id, device, feature, question_key)
+        row = self._db.execute(
+            """SELECT item_id FROM diagnostic_ledger WHERE case_id=? AND task_id=?
+               AND device=? AND feature IS ? AND question_key IS ?""", params,
+        ).fetchone()
+        if row:
+            return row["item_id"]
+        # The case journal sequence is stable across replay and never recycled on deletion.
+        seq = self._next_sequence(case_id)
+        item_id = f"L{seq:03d}"
+        self.append_diagnosis_event(case_id, seq, dict(
+            kind="ledger_created", item_id=item_id, task_id=task_id, device=device,
+            feature=feature, source=source, question_key=question_key, definition=definition or {},
+        ))
+        self._db.execute(
+            """INSERT INTO diagnostic_ledger
+               (case_id, task_id, device, feature, question_key, definition, item_id, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING')""",
+            (*params, dumps(definition or {}), item_id),
         )
+        return item_id
+
+    def ensure_ledger_devices(self, case_id, task_id, devices):
+        for device in sorted(set(devices)):
+            self.create_ledger_item(case_id, task_id, device, source="DEVICE")
 
     def ensure_ledger_features(self, case_id, task_id, features):
-        self._db.executemany(
-            """INSERT INTO diagnostic_ledger(case_id, task_id, device, feature, status)
-               VALUES (?, ?, ?, ?, 'PENDING') ON CONFLICT DO NOTHING""",
-            ((case_id, task_id, device, feature) for device, feature in features),
-        )
+        for device, feature in sorted(set(features)):
+            self.create_ledger_item(case_id, task_id, device, feature, source="FEATURE")
 
     def upsert_ledger(self, case_id, task_id, items):
-        self._db.executemany(
-            """INSERT INTO diagnostic_ledger(case_id, task_id, device, feature, status, refs, note)
-               VALUES (?1, ?2, ?3, ?4, ?5, coalesce(?6, '[]'), coalesce(?7, ''))
-               ON CONFLICT DO UPDATE SET
-                   status=excluded.status, refs=coalesce(?6, refs), note=coalesce(?7, note)
-               WHERE status<>excluded.status OR refs<>?6 OR note<>?7""",
-            ((case_id, task_id, item.device, item.feature, item.status,
-              dumps(item.refs) if "refs" in item.model_fields_set else None,
-              item.note if "note" in item.model_fields_set else None) for item in items),
-        )
+        for item in items:
+            item_id = item.item_id or self.create_ledger_item(
+                case_id, task_id, item.device, item.feature, source="GDA",
+            )
+            self._db.execute(
+                """UPDATE diagnostic_ledger SET status=?1, refs=coalesce(?2,refs),
+                   note=coalesce(?3,note) WHERE case_id=?4 AND task_id=?5 AND item_id=?6
+                   AND (status<>?1 OR refs<>?2 OR note<>?3)""",
+                (item.status, dumps(item.refs) if "refs" in item.model_fields_set else None,
+                 item.note if "note" in item.model_fields_set else None, case_id, task_id, item_id),
+            )
 
     def ledger_entries(self, case_id, task_id):
-        return [dict(row) | {"refs": loads(row["refs"])} for row in self._db.execute(
-            """SELECT device, feature, status, refs, note FROM diagnostic_ledger
-               WHERE case_id=? AND task_id=? ORDER BY device, feature""", (case_id, task_id),
-        )]
+        rows = self._db.execute(
+            """SELECT item_id, device, feature, status, refs, note, definition
+               FROM diagnostic_ledger WHERE case_id=? AND task_id=?
+               ORDER BY device, feature, question_key IS NOT NULL, rowid""", (case_id, task_id),
+        )
+        result = []
+        for row in rows:
+            entry = dict(row)
+            entry.update(loads(entry.pop("definition")))
+            entry["refs"] = loads(entry["refs"])
+            result.append(entry)
+        return result
 
     def add_instance(
         self, case_id: str, role: str, *, fingerprint: str,
@@ -786,11 +813,14 @@ class DomainTransaction:
             row["claim_basis"] = loads(basis)
         return row
 
-    def record(self, case_id: str, **event) -> int:
-        seq = self._one(
+    def _next_sequence(self, case_id: str) -> int:
+        return self._one(
             "SELECT COALESCE(MAX(sequence),0)+1 AS next FROM diagnosis_events WHERE case_id=?",
             case_id,
         )["next"]
+
+    def record(self, case_id: str, **event) -> int:
+        seq = self._next_sequence(case_id)
         self.append_diagnosis_event(case_id, seq, event)
         return seq
 

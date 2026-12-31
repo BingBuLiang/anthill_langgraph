@@ -149,7 +149,7 @@ async def test_stalled_cli_restores_shortened_or_evicted_window(tmp_path, monkey
         if n == cut:
             wire = json.dumps(submitted[-1])
             assert "tail-marker" not in wire and "head-marker" in wire
-            [row] = ctx["projection"]["observation_summary"]
+            [row] = ctx["projection"]["observation_summary"]["EXAMPLE"]
             assert row["visible_ranges"] == [[0, data.index("tail-marker") + len("tail-marker") - 1]]
             assert ctx["stall_feedback"]["reason_code"] == "REPEATED_NO_PROGRESS"
             if explicit:
@@ -290,7 +290,7 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
     def count(messages, tools):
         # Force pressure only on the request containing both observations.
         rows = json.loads(messages[-1]["content"])["projection"]["observation_summary"]
-        return 8192 if sum("visible_ranges" in row for row in rows) == 2 else 100
+        return 8192 if sum("visible_ranges" in r for group in rows.values() for r in group) == 2 else 100
 
     def respond(ctx):
         n = len(wires)
@@ -308,7 +308,7 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
             return [read("ip addr", "OTHER")]
         if n == 4:
             assert "sample-EXAMPLE" not in wire and wire.count("sample-OTHER") == 1
-            rows = {r["device"]: r for r in view["observation_summary"]}
+            rows = {d: r for d, group in view["observation_summary"].items() for r in group}
             assert "visible_ranges" not in rows["EXAMPLE"]
             assert rows["OTHER"]["visible_ranges"] == [[0, len("sample-OTHER\n")]]
             past = json.loads(wires[-1]["messages"][2]["content"])["result"]
@@ -318,7 +318,7 @@ async def test_fold_repeat_restore_and_finish_multiple_results(tmp_path, monkeyp
             assert result["text"] == "sample-EXAMPLE\n" and result["reused"]
             assert not {"request", "physical_reads", "raw_delivery"} & result.keys()
             assert wire.count("sample-EXAMPLE") == 1 and "sample-OTHER" not in wire
-            rows = {r["device"]: r for r in view["observation_summary"]}
+            rows = {d: r for d, group in view["observation_summary"].items() for r in group}
             assert rows["EXAMPLE"]["visible_ranges"] == [[0, len("sample-EXAMPLE\n")]]
             assert "visible_ranges" not in rows["OTHER"]
             return [RECORD_SAMPLE]
@@ -387,7 +387,7 @@ async def test_message_focus_survives_followup_with_scoped_receipts(tmp_path, mo
         assert "E1" not in view["material_refs"]
         assert locator["consumption"] == "INDEX_ONLY" and not locator["referenceable"]
         if role == GDA:
-            [summary] = view["observation_summary"]
+            [summary] = view["observation_summary"]["EXAMPLE"]
             assert "visible_ranges" not in summary
         if role == HVA:
             assert view["cognition"]["nodes"][0]["communication_id"] == "H1"
@@ -609,7 +609,7 @@ async def test_native_windows_and_evidence_stay_independent(tmp_path, monkeypatc
         assert [m["tool_call_id"] for m in wire["messages"] if m["role"] == "tool"] == [
             c["id"] for m in wire["messages"] for c in m.get("tool_calls", ())
         ]
-        assert [r["visible_ranges"] for r in projection["observation_summary"]] == [
+        assert [r["visible_ranges"] for group in projection["observation_summary"].values() for r in group] == [
             [[0, len(raw)]], [[0, len(raw)]],
         ]
         for word in raw.splitlines():

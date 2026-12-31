@@ -1,6 +1,7 @@
 from anthill.context.logical_topology_projection import project_logical
 from anthill.topology.derived import LogicalTopology
 from anthill.topology.expansion import CliOutput
+from anthill.topology.investigation import questions
 
 
 def test_vlan_hints_ranges_parallel_links_and_unresolved():
@@ -27,6 +28,13 @@ def test_vlan_hints_ranges_parallel_links_and_unresolved():
     ]
     result = project_logical(LogicalTopology(outputs, 0), {"A", "B"}, "VLAN 110")
     l2 = result["l2"]
+    selection = LogicalTopology(outputs, 0).for_devices({"A", "B"})
+    pending = questions(selection, "VLAN 110")
+    assert len(pending) == 3
+    assert {key[1] for key in pending} == {"STP", "VLAN"}
+    assert all(row["observation_refs"] for row in pending.values())
+    assert pending == questions(selection, "", vlans=[110])
+    assert not questions(selection.snapshot.for_devices({"A"}), "VLAN 110")
     assert list(l2["mentions"]) == ["110"]
     assert l2["ranges"] == [
         dict(first=1, last=4094, observation_refs=[dict(observation_id="O1", line_range=[1, 1])])
@@ -52,6 +60,17 @@ def test_ambiguous_flow_unresolved_ecmp_and_truncation():
     assert "forward_paths" not in initial["l3"]
     assert len(initial["l3"]["other_forwarding"][0]["terminals"]) == 10
     l3 = project_logical(view, {"A"}, "", flow=("10.0.0.1", "192.0.2.1"))["l3"]
+    selection = view.for_devices({"A"})
+    [gap] = questions(selection, "from A to 192.0.2.1").values()
+    assert gap["scope"] == {"source": "A", "destination": "192.0.2.1"}
+    pending = questions(selection, "", ("10.0.0.1", "192.0.2.1"))
+    paths = [row["context"] for key, row in pending.items() if key[1] == "L3"]
+    assert sum("unknown_owner" in context for context in paths) == 8
+    assert any("超出" in context for context in paths)
+    assert any("unknown_source" in context for context in paths)
+    lookups = questions(selection, "", addresses=["192.0.2.1"])
+    assert len(lookups) == 10
+    assert all("unknown_owner" in r["context"] for r in lookups.values())
     assert l3["forward_paths_truncated"] and len(l3["forward_paths"]) == 8
     assert len(l3["other_forwarding"][0]["terminals"]) == 2
     assert {p["status"] for p in l3["forward_paths"]} == {"unknown_owner"}
@@ -134,3 +153,14 @@ def test_shared_ecmp_and_ambiguous_owner_do_not_expand_peer_tables():
     assert now["rows"] == [r for r in changed.page(query)["rows"] if r["source"] == "A"]
     assert [r["target"] for r in now["rows"] if "target" in r] == ["C"]
     assert now["rows"][-1]["status"] == "ambiguous_owner"
+
+
+def test_ledger_retains_unparseable_route_gap():
+    outputs = [
+        CliOutput("R1", "ip addr", "1: eth0: UP\n inet 10.0.0.1/24", "O1"),
+        CliOutput("R1", "ip route", "unparseable", "O2"),
+    ]
+    view = LogicalTopology(outputs, 0).for_devices({"R1"})
+    [gap] = questions(view, "from R1 to 192.0.2.1").values()
+    assert "解析未完成" in gap["context"]
+    assert gap["scope"]["src_ip"] == "10.0.0.1"

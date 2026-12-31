@@ -80,6 +80,7 @@ from anthill.host.inference import current_attempt
 from anthill.host.instances import Workspace
 from anthill.host.policy import authorize_observation, owns_diagnostic_task
 from anthill.host.topology_view import assignment_devices, query_hints
+from anthill.network.static_reads import static_facts
 from anthill.reasoning.graph import load_task_graph, resolve_target, statement_at
 from anthill.topology.versions import entity_ref, topology_id, topology_version
 
@@ -246,7 +247,7 @@ def _model_projection(original, capability, question):
             projection["history_index"].append({**record, "actions": actions})
         if bodies:
             projection["resident_material"] = bodies
-    if original.get("observation_summary"):
+    if "observation_summary" in original:
         projection["observation_summary"] = visible_observations(original["observation_summary"])
     if original.get("evidence_index"):
         states = original["source_revision"]["presentation"]["evidence_states"]
@@ -573,8 +574,12 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     # original sources normally, excluding only Host captures added since preparation.
     late = frozenset()
     frozen = state.get("_capture_ids")
+    epochs = current_epochs(tx, case_id).model_dump()
+    journal = tx.diagnosis_events(case_id) if frozen is not None or (
+        observations and all(epochs.values())
+    ) else ()
     if frozen is not None:
-        late = frozenset(e["observation_id"] for e in tx.diagnosis_events(case_id)
+        late = frozenset(e["observation_id"] for e in journal
                          if e["kind"] == "topology_capture" and e["observation_id"] not in frozen)
         observations = [o for o in observations if o.observation_id not in late]
         state = {**state, "_late_captures": late}
@@ -593,7 +598,7 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                             if logical_select else None)
     revision.decisions = decisions
     revision["origins"] = output.pop("_origins")
-    execution = (tx.execution(case_id)[0], case.task.revision, current_epochs(tx, case_id).model_dump())
+    execution = (tx.execution(case_id)[0], case.task.revision, epochs)
     revision["execution"] = sha256(dumps(execution).encode()).hexdigest()
     output["source_revision"] = revision
     output["skill_catalog"] = skills.catalog()
@@ -653,6 +658,12 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
             )
             view.update(fields)
         _omit_arguments(view, revision)
+        if view.get("observation_summary") and all(epochs.values()):
+            static_ids = {facts["observation_id"] for event in journal
+                          if (facts := static_facts(event, epochs))}
+            for row in view["observation_summary"]:
+                if row["observation_id"] in static_ids:
+                    row["_static"] = True
         observation_ranges(tx, case_id, actor, observations, view)
         manifest = revision["presentation"]
         manifest["ws_protected_before"] = protection_rows(choice.protected_before)

@@ -156,3 +156,37 @@ class TopologyView:
             )
             self._key = key
         return self._snapshot if devices is None else self._snapshot.for_devices(devices)
+
+
+def sync_topology_ledger(tx, case_id, actor, *, view, adaptive):
+    """Only the task owner receives new responsibilities, before freezing a fresh request."""
+    from json import dumps
+
+    from anthill.host.exceptions import BudgetExceeded
+    from anthill.host.features import sync_static_features
+    from anthill.host.policy import owns_diagnostic_task
+    from anthill.topology.investigation import questions
+
+    if not owns_diagnostic_task(tx, case_id, actor):
+        return
+    task = tx.instances(case_id)[actor]["task_id"]
+    case = tx.get(case_id)
+    # Collection and query visibility never enroll a device in the investigation.
+    devices = {
+        row["device"] for row in tx.ledger_entries(case_id, task)
+        if row["feature"] is None and row["device"] in case.task.readable_devices
+    }
+    if not devices:
+        return
+    try:
+        selection = view.select(tx, case_id, devices=devices)
+    except BudgetExceeded:
+        return
+    if adaptive:
+        sync_static_features(tx, case, task, selection.outputs)
+    symptom = "\n".join(s.description for s in case.task.goal.symptoms)
+    hints = query_hints(tx, case_id, actor)
+    for key, definition in questions(selection, symptom, **hints).items():
+        device, feature, *_ = key
+        tx.create_ledger_item(case_id, task, device, feature, source="TOPOLOGY",
+                              question_key=dumps(key), definition=definition)

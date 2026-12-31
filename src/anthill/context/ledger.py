@@ -43,6 +43,11 @@ def investigation_view(entries, *, delivered, assigned, request, graph, evidence
         if request and (device not in devices or feature and not related.intersection(row["refs"])):
             continue
         entry = {"status": row["status"]}
+        if "item_id" in row:
+            entry["item_id"] = row["item_id"]
+        if not request:
+            entry.update({k: row[k] for k in ("scope", "context", "question", "observation_refs")
+                          if k in row})
         if feature is None:
             groups[device] = entry
         else:
@@ -70,7 +75,7 @@ def compact_ledger(view: dict, level: int) -> dict:
         return view
     groups = []
     for row in view["diagnostic_ledger"]:
-        group = {"device": row["device"], "status": row["status"]}
+        group = {k: row[k] for k in ("item_id", "device", "status") if k in row}
         omitted = Counter()
         for feature in row.get("features", ()):
             status = feature["status"]
@@ -78,7 +83,7 @@ def compact_ledger(view: dict, level: int) -> dict:
                 omitted[status] += 1
             else:
                 group.setdefault("features", []).append(
-                    {"feature": feature["feature"], "status": status}
+                    {k: feature[k] for k in ("item_id", "feature", "question", "scope", "status") if k in feature}
                 )
         if omitted:
             group["omitted_features"] = dict(omitted)

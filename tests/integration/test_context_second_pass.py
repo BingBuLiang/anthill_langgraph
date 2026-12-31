@@ -86,7 +86,7 @@ async def test_visible_ranges_follow_live_stdout_per_observation(tmp_path):
         original = context()
         rows = model_input(original)["projection"]["observation_summary"]
         assert all("visible_ranges" not in r for r in original["projection"]["observation_summary"])
-        return {r["observation_id"]: r.get("visible_ranges") for r in rows}
+        return {r["observation_id"]: r.get("visible_ranges") for group in rows.values() for r in group}
 
     assert ranges() == {"O1": None, "O2": None}
     await call(byte_range=[13, len(raw)])
@@ -137,8 +137,8 @@ async def test_retry_reserves_only_its_own_delivery(tmp_path, monkeypatch):
     assert not gda[1].get("evidence_bodies")
     assert gda[1]["evidence_index"][0]["consumption"] == "INDEX_ONLY"
     assert gda[1]["evidence_index"][0]["referenceable"] is False
-    assert gda[0]["observation_summary"][0]["visible_ranges"] == [[0, len(raw)]]
-    assert "visible_ranges" not in gda[1]["observation_summary"][0]
+    assert gda[0]["observation_summary"]["EXAMPLE"][0]["visible_ranges"] == [[0, len(raw)]]
+    assert "visible_ranges" not in gda[1]["observation_summary"]["EXAMPLE"][0]
     with store.transaction(write=False) as tx:
         requests = [
             e["payload"]
@@ -302,7 +302,7 @@ async def test_fold_keeps_resident_original_and_later_evicts_only_body(tmp_path)
     view = folded["projection"]
     assert view["history_index"][0]["actions"][0]["name"] == "read_observation"
     assert view["resident_material"][0]["text"] == "original " * 500
-    assert model_input(folded)["projection"]["observation_summary"][0]["visible_ranges"] == [
+    assert model_input(folded)["projection"]["observation_summary"]["CE"][0]["visible_ranges"] == [
         [0, 4500]
     ]
     assert json.dumps(view).count("original " * 500) == 1
@@ -317,7 +317,7 @@ async def test_fold_keeps_resident_original_and_later_evicts_only_body(tmp_path)
     a, b = result["byte_range"]
     assert a == 0 and 0 < b < 4500 and body["text"] == ("original " * 500)[:b]
     assert body["material_ref"] == result["material_ref"] == f"window:O1:0:{b}"
-    assert model_input(smaller)["projection"]["observation_summary"][0]["visible_ranges"] == [[a, b]]
+    assert model_input(smaller)["projection"]["observation_summary"]["CE"][0]["visible_ranges"] == [[a, b]]
     assert result["partial_for"] == "window:O1:0:4500"
     assert result["continuation"] == {"observation": "O1", "byte_range": [b, 4500]}
     assert "original " * 500 in str(context())

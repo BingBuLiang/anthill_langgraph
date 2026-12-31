@@ -176,7 +176,7 @@ async def test_q1_sdk_replay_retains_observations_and_allows_correction(
             assert expected.items() <= current.items()
         elif n > 12:
             ranges = {item["observation_id"]: item.get("visible_ranges", [])
-                      for item in ctx["projection"]["observation_summary"]}
+                      for group in ctx["projection"]["observation_summary"].values() for item in group}
             assert {oid: ranges[oid] for oid in expected} == {
                 "O1": [[0, 2634]], "O2": [[43 if n == 13 else 0, 2588]],
                 "O3": [[0, 1754]], "O4": [],

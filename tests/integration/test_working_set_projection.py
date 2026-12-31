@@ -521,7 +521,7 @@ async def test_hard_pressure_keeps_unrelated_protected_window(tmp_path, monkeypa
         provider_options={"provider_input_token_count": count},
     )
     rows = contexts[2]["projection"]["observation_summary"]
-    assert [row["visible_ranges"] for row in rows] == [[[0, 6]], [[0, 5]]]
+    assert [row["visible_ranges"] for group in rows.values() for row in group] == [[[0, 6]], [[0, 5]]]
     with store.transaction(write=False) as tx:
         actor = tx.execution(CASE)[0]
         attempts = read_attempts(tx, CASE, actor)

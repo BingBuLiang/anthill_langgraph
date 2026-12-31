@@ -91,7 +91,7 @@ async def test_selection_allows_capacity_exit_and_restore(
         if n == 3:
             view = ctx["projection"]
             [entry] = view["evidence_index"]
-            [summary] = view["observation_summary"]
+            [summary] = view["observation_summary"]["EXAMPLE"]
             [start, end] = summary["visible_ranges"][0]
             assert start == 0 and 0 < end < len(raw)
             # The smallest budget on the longer capture misses E1's final newline.

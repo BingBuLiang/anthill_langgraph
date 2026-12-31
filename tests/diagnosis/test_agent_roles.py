@@ -81,6 +81,8 @@ def test_role_resources_must_stay_in_their_directory(tmp_path: Path) -> None:
 def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
     registry = AgentRoleRegistry.from_package()
     instructions = registry.blueprint(role_id).instructions
+    for field in ("observation_summary", "observation_id", "visible_ranges", "delivered_ranges"):
+        assert field in instructions
     for leaked_detail in HOST_LEAKS:
         assert leaked_detail not in instructions
     tools = {tag for role in registry.ids() for tag in registry.get(role).tool_tags}
@@ -92,9 +94,12 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
         assert "新观测推翻旧认识时及时修正" in instructions
     if role_id == "diagnosis.general":
         assert "update_ledger" in mentioned and "record_claims" not in instructions
-        assert "不能替它创建或修订 Claim" in instructions
+        assert "update_claim" not in mentioned
+        assert all(field in instructions for field in ("item_id", "context", "question", "observation_refs"))
+        assert "每个 `device + feature` 仅出现一次" not in instructions
+        assert "不能代 HVA 创建或修订 Claim" in instructions
     if role_id == "diagnosis.verifier":
-        assert "record_claims" in mentioned and "update_ledger" not in instructions
+        assert "update_claim" in mentioned and "update_ledger" not in instructions
         assert "不代替 GDA 修改假设、账本或结果" in instructions
     scoring = "For a task with explicit scoring categories,"
     for paragraph in instructions.split("\n\n"):

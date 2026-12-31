@@ -12,8 +12,7 @@ from anthill.topology.expansion import functional_graph
 from anthill.topology.expansion.inputs import CONFIGS
 from anthill.topology.expansion.layer2 import vlan_hints
 from anthill.topology.expansion.layer3 import address_rows
-
-_IP = r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d|\.\d)"
+from anthill.topology.flow import _IP, symptom_flow, symptom_vlans
 
 
 def _l2(view, question, hints, ports):
@@ -29,12 +28,7 @@ def _l2(view, question, hints, ports):
         for _, name in ports
         if (m := re.fullmatch(r"Vlan(?:if)?(\d{1,4})", name, re.I)) and 1 <= int(m[1]) <= 4094
     ]
-    explicit = [int(v) for v in re.findall(r"(?i)\bvlan\s*(\d{1,4})\b", question)]
-    order = list(
-        dict.fromkeys(
-            [*path_vlans, *hints, *(v for v in explicit if 1 <= v <= 4094), *sorted(mentions)]
-        )
-    )
+    order = list(dict.fromkeys([*path_vlans, *hints, *symptom_vlans(question), *sorted(mentions)]))
     links = defaultdict(list)
     unresolved = defaultdict(list)
     mentioned_only = []
@@ -103,25 +97,6 @@ def _capture_gap(output, reason):
     )
 
 
-def _flow(question, addresses):
-    """Bind only an explicit direction and unambiguous local address hints."""
-    endpoint = rf"(?:[\w.-]+\s*\(({_IP})\)|({_IP}|[\w.-]+))"
-    pairs = re.findall(rf"(?i)(?:\bfrom\s+|从\s*){endpoint}\s*(?:to\s+|到\s*){endpoint}", question)
-    if len(pairs) != 1:
-        return None
-    left_ip, left, right_ip, right = pairs[0]
-    resolved = []
-    for token in (left_ip or left, right_ip or right):
-        try:
-            resolved.append(str(IPv4Address(token)))
-        except ValueError:
-            owners = {row["address"] for row in addresses if row["device"].upper() == token.upper()}
-            if len(owners) != 1:
-                return None
-            resolved.append(owners.pop())
-    return tuple(resolved)
-
-
 def _l3(view, question, hints, flow, interfaces, gaps):
     ips = list(hints)
     for ip in re.findall(_IP, question):
@@ -143,7 +118,7 @@ def _l3(view, question, hints, flow, interfaces, gaps):
             gaps.append(_capture_gap(output, "address_parse_failed"))
     basis = "query_topology" if flow else "symptom"
     if not flow and not gaps:
-        flow = _flow(question, candidates)
+        flow = symptom_flow(question, candidates)
     result: dict = dict(description="按路由和接口信息推演候选三层转发路径。")
     if flow:
         source, destination = flow

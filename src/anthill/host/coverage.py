@@ -152,7 +152,7 @@ def _scope(tx, case_id, actor, journal, graph, readable, *, before_input=False):
         call = replies[turn][event["ordinal"]]
         _, args = tool_arguments(call, {"update_ledger"})
         batch = UpdateLedger.model_validate(args)
-        devices.update(item.device.strip().upper() for item in batch.updates)
+        devices.update(item.device.strip().upper() for item in batch.updates if item.device)
     if not devices <= readable:
         raise ValueError("UNVERIFIED_DEVICE")
     return devices
@@ -234,7 +234,7 @@ def complete_coverage(tx, case_id, actor, instances, journal, allow_text):
         _, select = source_lookup(tx, case, allow_text)
         visible = select(graph)
         rows = tx.ledger_entries(case_id, ROOT_TASK)
-        actual = {(row["device"], row["feature"]) for row in rows}
+        actual = {(row["device"], row["feature"]) for row in rows if not row.get("question")}
         expected = set(visible_features(devices, visible))
         gap = _sync_gap(tx, case, instances, devices, graph,
                         visible if allow_text else None, expected, actual)
@@ -258,12 +258,18 @@ def complete_coverage(tx, case_id, actor, instances, journal, allow_text):
         return rows, gap
     pending = coverage_pending(rows)
     if pending:
-        name = pending[0]["device"] + (f" / {pending[0]['feature']}" if pending[0]["feature"] else "")
+        first = pending[0]
+        name = f"{first['item_id']} {first['device']}"
+        if first["feature"]:
+            name += f" / {first['feature']}"
         return rows, f"{name} is {pending[0]['status']}. Investigate or justify exclusion."
     resolve = partial(material, allow_model_raw_output=allow_text)
-    entries = (LedgerEntry.model_validate(row) for row in rows)
+    entries = (
+        LedgerEntry.model_validate({k: v for k, v in row.items() if k != "observation_refs"})
+        for row in rows
+    )
     if issue := ledger_issue(tx, case_id, actor, entries, visible, resolve):
         item, error = issue
-        name = item.device + (f" / {item.feature}" if item.feature else "")
+        name = f"{item.item_id} {item.device}" + (f" / {item.feature}" if item.feature else "")
         return rows, " ".join(filter(None, (name, error.ref, error.guidance)))
     return rows, None

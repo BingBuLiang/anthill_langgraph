@@ -18,7 +18,7 @@ from anthill.evidence.tools import (
 from anthill.host import policy
 from anthill.host.budget import BudgetResource, charge
 from anthill.host.topology_collection import TopologyCollector
-from anthill.host.topology_view import TopologyView
+from anthill.host.topology_view import TopologyView, sync_topology_ledger
 from anthill.topology.trace import TraceFeedback
 from anthill.host.coverage import orphan_devices
 from anthill.host.finish import FinishDiagnosisTool
@@ -198,6 +198,8 @@ def runtime_hooks(
         "tools": tools, "authorize": authorize, "resolve": resolve,
         "project": project,
         "collect": collect,
+        "sync_ledger": (partial(sync_topology_ledger, view=view, adaptive=collect is not None)
+                        if logical_enabled else None),
     }
 
 

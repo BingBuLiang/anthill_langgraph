@@ -1,4 +1,4 @@
-"""Host-side synchronization of confirmed configuration discoveries."""
+"""Synchronize delivered configuration windows and verified static captures separately."""
 
 import logging
 
@@ -8,7 +8,36 @@ from anthill.host import history
 from anthill.host.instances import ROOT_TASK
 from anthill.host.policy import owns_diagnostic_task
 from anthill.topology.feature_enrichment import merge_features
-from anthill.topology.query import source_lookup
+from anthill.topology.query import authorized_feature_source, source_lookup
+
+
+def sync_static_features(tx, case, task_id, outputs):
+    """Use only the enrolled, epoch-checked selection. Never publish a physical
+    property or a delivery receipt on behalf of a background reader.
+    """
+    from anthill.network.feature_detector import detect_features
+    from anthill.topology.expansion.inputs import CONFIGS
+
+    case_id = case.case_id
+    configs = [o for o in outputs if o.command in CONFIGS]
+    if not configs:
+        return
+    # Immutable observations survive restart. Re-check selection and permissions
+    # before reusing even an empty scan. Never replay stale events on their own.
+    scans = {e["observation_id"]: e["features"] for e in tx.diagnosis_events(case_id)
+             if e["kind"] == "static_features_scanned"}
+    expected = set()
+    for output in configs:
+        oid = output.observation_id
+        source = tx.observation(case_id, oid)
+        if not authorized_feature_source(case, source, output.device):
+            continue
+        if oid not in scans:
+            scans[oid] = sorted(detect_features(output.text))
+            tx.record(case_id, kind="static_features_scanned", observation_id=oid,
+                      device=output.device, features=scans[oid])
+        expected.update((output.device, name) for name in scans[oid])
+    tx.ensure_ledger_features(case_id, task_id, expected)
 
 
 def sync_staged_features(tx, case_id, device, pending):
@@ -45,7 +74,7 @@ def publish_features(tx, graph, device, added):
             # A pre-closed expected feature gets no new PENDING row. Notify its
             # owner on the same visible delta without forwarding another task's OID.
             closed = {e["feature"] for e in entries
-                      if e["status"] in {"INVESTIGATED", "IRRELEVANT"}}
+                      if not e.get("question") and e["status"] in {"INVESTIGATED", "IRRELEVANT"}}
             if closed.intersection(added):
                 for _, name in visible_features({device}, visible):
                     if name in closed and name in added:

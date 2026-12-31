@@ -4,7 +4,7 @@ from collections import Counter
 
 import pytest
 from test_ca_a_structural_discovery import query, read
-from test_diagnostic_ledger import COMMAND, actions, handoff, item, rows, scenario, topology, update
+from test_diagnostic_ledger import COMMAND, actions, checked_progress, handoff, item, rows, scenario, topology, update
 from test_ledger_w2 import claim, hypothesis, record, request
 from test_runtime_evaluation import CASE, GDA, HVA, RECORD_SAMPLE, WAIT, inconclusive, stored_pin
 from test_structural_assertions_k4 import SCOPING
@@ -15,10 +15,27 @@ from anthill.host.history import delivery_receipt, material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
+def by_id(step, ctx):
+    for name, args in step:
+        if name != "update_ledger":
+            continue
+        for edit in args["updates"]:
+            for group in ctx["projection"]["diagnostic_ledger"]:
+                if group["device"] != edit.get("device"):
+                    continue
+                for row in [group, *group.get("features", [])]:
+                    if row.get("feature") == edit.get("feature") and not row.get("question"):
+                        edit["item_id"] = row["item_id"]
+                        edit.pop("device")
+                        edit.pop("feature", None)
+                        break
+    return step
+
+
 def script(*steps):
     scope = iter([[topology()], [query()], [handoff("B")]])
     general = iter(steps)
-    return lambda ctx: next(scope) if ctx["capability"] == SCOPING else next(general, [WAIT])
+    return lambda ctx: next(scope) if ctx["capability"] == SCOPING else by_id(next(general, [WAIT]), ctx)
 
 
 def check_rejected(event, path):
@@ -71,7 +88,7 @@ async def test_close_both_ways_and_reuse_one_observation(tmp_path, monkeypatch):
     def capture(tool, arguments, context):
         before = context.ledger.tx.ledger_entries(CASE, "T0")
         result = execute(tool, arguments, context)
-        snapshots.append((before, context.ledger.tx.ledger_entries(CASE, "T0")))
+        snapshots.append((checked_progress(before), checked_progress(context.ledger.tx.ledger_entries(CASE, "T0"))))
         return result
 
     monkeypatch.setattr(LedgerTool, "execute", capture)

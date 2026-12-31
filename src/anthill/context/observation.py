@@ -1,6 +1,8 @@
 """Authorized observation and span locators. Metadata is not a delivery receipt."""
 
 
+from collections import Counter
+
 from anthill.context.feedback import STALL_ROUNDS
 from anthill.context.material_ranges import Ranges, Source, Span
 from anthill.context.working_set_facts import read_attempts
@@ -84,8 +86,34 @@ def observation_ranges(tx, case_id, actor, observations, view):
 
 
 def visible_observations(summary):
-    """Expose authorized summary metadata and independently established coverage."""
-    return [dict(item) for item in summary]
+    """Group authorized locators only at the model boundary. Keep each capture's ranges."""
+    sources = {}
+    for row in summary:
+        # A light checkpoint shares identity only, never status or reading history.
+        sources[row["observation_id"]] = (
+            sources[row["source_in"]] if "source_in" in row else (row["device"], row["command"])
+        )
+    counts = Counter(sources.values())
+    groups = {}
+    for row in summary:
+        oid = row["observation_id"]
+        device, command = sources[oid]
+        item = {"observation_id": oid, "command": command}
+        if "total_lines" in row:
+            item["total_lines"] = row["total_lines"]
+        if row.get("status") != "SUCCEEDED" and "status" in row:
+            item["status"] = row["status"]
+        for key in ("truncated", "error", "visible_ranges", "delivered_ranges"):
+            if row.get(key):
+                item[key] = row[key]
+        # Retain chronology for live reads, repeated commands and exceptional captures.
+        if (not row.get("_static") or counts[device, command] > 1 or "status" in item
+                or "error" in item or "truncated" in item or not item.get("total_lines")):
+            for key in ("origin", "collected_at"):
+                if key in row:
+                    item[key] = row[key]
+        groups.setdefault(device, []).append(item)
+    return groups
 
 
 def deliver_stdout(

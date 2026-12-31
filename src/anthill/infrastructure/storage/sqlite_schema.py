@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 38
+SCHEMA_VERSION = 39
 """Pre-cutover stores require their original Anthill version."""
 
 SCHEMA = """
@@ -22,17 +22,22 @@ SCHEMA = """
         case_id TEXT NOT NULL,
         task_id TEXT NOT NULL,
         device TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        question_key TEXT,
+        definition TEXT NOT NULL DEFAULT '{}',
         feature TEXT CHECK(feature IS NULL OR length(trim(feature)) > 0),
         status TEXT NOT NULL CHECK(status IN
             ('PENDING','INVESTIGATING','INVESTIGATED','UNRESOLVED','IRRELEVANT')),
         refs TEXT NOT NULL DEFAULT '[]',
         note TEXT NOT NULL DEFAULT '',
+        UNIQUE(case_id, task_id, item_id),
+        UNIQUE(case_id, task_id, question_key),
         FOREIGN KEY(case_id, task_id) REFERENCES diagnostic_tasks(case_id, task_id)
     );
     CREATE UNIQUE INDEX ledger_device ON diagnostic_ledger(case_id, task_id, device)
         WHERE feature IS NULL;
     CREATE UNIQUE INDEX ledger_feature ON diagnostic_ledger(case_id, task_id, device, feature)
-        WHERE feature IS NOT NULL;
+        WHERE feature IS NOT NULL AND question_key IS NULL;
     CREATE TABLE instances (
         case_id TEXT NOT NULL REFERENCES cases(case_id),
         agent_id TEXT NOT NULL,
