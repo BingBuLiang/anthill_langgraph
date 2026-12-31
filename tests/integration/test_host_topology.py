@@ -5,6 +5,7 @@ from test_ca_a_structural_discovery import query, read, run_captures
 from test_runtime_evaluation import CASE, GDA, WAIT
 from test_scoping_handoff import SCOPE
 
+from anthill.context.history import _feedback_current
 from anthill.host.budget import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
@@ -39,7 +40,12 @@ async def test_shared_topology(tmp_path, monkeypatch):
             [read(LLDP), record],
             [handoff],
             [query(layer="functional"), read(ROUTE)],
-            [("trace_path", dict(source="192.0.2.1", destination="192.0.2.2", purpose="route"))],
+            [
+                (
+                    "query_topology",
+                    dict(layer="l3", src_ip="192.0.2.1", dst_ip="192.0.2.2", purpose="route"),
+                )
+            ],
         ]
     )
     submitted = []
@@ -64,12 +70,22 @@ async def test_shared_topology(tmp_path, monkeypatch):
         assert actions[4]["feedback"]["text"] == CAPTURES["EXAMPLE"][ROUTE]
         assert actions[5]["feedback"]["derived"]["rows"][0]["status"] == "connected"
         assert "has_interface" in str(submitted[3]["messages"])
+        # Old path receipts retain their snapshot and actor checks after the menu change.
+        legacy = dict(actions[5], name="trace_path")
+        assert _feedback_current(legacy, None, tx, CASE, {}, legacy["actor"], True)
+        assert not _feedback_current(legacy, None, tx, CASE, {}, "another-actor", True)
 
 
 @pytest.mark.parametrize("mode", ["disabled", "passive", "adaptive"])
 async def test_scope_and_modes(tmp_path, monkeypatch, mode):
     store = SQLiteDomainStore(tmp_path / "mode.db")
-    steps = iter([[read(LLDP)], [query(layer="functional")], [read(LLDP)]])
+    steps = iter(
+        [
+            [read(LLDP)],
+            [query(layer="functional"), query(layer="l3", src_ip="192.0.2.1", dst_ip="192.0.2.2")],
+            [read(LLDP)],
+        ]
+    )
     _, _, reads = await run_captures(
         store,
         monkeypatch,
@@ -84,10 +100,12 @@ async def test_scope_and_modes(tmp_path, monkeypatch, mode):
     with store.transaction(write=False) as tx:
         actions: list[dict] = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "action"]
         result = actions[1]["feedback"]
+        path = actions[2]["feedback"]
         if mode == "disabled":
-            assert result["status"] == "FAILED"
+            assert result["status"] == path["status"] == "FAILED"
+            assert "derived" not in path
         else:
-            assert result["derived"]["captures"] == len(reads)
+            assert result["derived"]["captures"] == path["derived"]["captures"] == len(reads)
             assert bool(result["derived"]["rows"]) == (mode == "adaptive")
 
 

@@ -19,7 +19,7 @@ from anthill.host import policy
 from anthill.host.budget import BudgetResource, charge
 from anthill.host.topology_collection import TopologyCollector
 from anthill.host.topology_view import TopologyView
-from anthill.topology.trace import TraceFeedback, TracePathTool
+from anthill.topology.trace import TraceFeedback
 from anthill.host.coverage import orphan_devices
 from anthill.host.finish import FinishDiagnosisTool
 from anthill.host.inference import current_attempt
@@ -77,11 +77,6 @@ def runtime_hooks(
     view = TopologyView()
     collect = (TopologyCollector(store, read_gateway, read_seconds)
                if logical_enabled and topology_mode == "adaptive" else None)
-
-    def select_tools(tx, case_id, actor, available):
-        if not logical_enabled:
-            available = {k: v for k, v in available.items() if k != "trace_path"}
-        return available
 
     project_history, recalled_message, interaction = history_hooks(
         authorize=authorize, resolve=resolve, material=material, catalog=catalog,
@@ -180,7 +175,6 @@ def runtime_hooks(
         register_feedback_tool(ReadEvidenceTool(), observation_context),
         register_feedback_tool(SearchEvidenceTool(), observation_context),
         _tool("list_commands", ListCommands, partial(commands, catalog=catalog), foldable=True),
-        register_feedback_tool(TracePathTool(), query_context),
         register_feedback_tool(QueryTopologyTool(), query_context),
         register_feedback_tool(LedgerTool(), ledger_context),
         register_feedback_tool(FinishDiagnosisTool(), lambda tx, case_id, actor: None),
@@ -202,7 +196,7 @@ def runtime_hooks(
     return {
         "validate_report": partial(admit_report, snapshot=snapshot),
         "tools": tools, "authorize": authorize, "resolve": resolve,
-        "project": project, "select_tools": select_tools,
+        "project": project,
         "collect": collect,
     }
 

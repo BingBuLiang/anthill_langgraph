@@ -98,7 +98,7 @@ def _l3(view, question, hints, flow):
             continue
     ips = list(dict.fromkeys(ips))
     addresses = list(address_rows(view.outputs))
-    basis = "trace_path" if flow else "symptom"
+    basis = "query_topology" if flow else "symptom"
     flow = flow or _flow(question, addresses)
     tables = {
         o.device: o.observation_id
@@ -182,7 +182,7 @@ def project_logical(view, devices, question, *, vlans=(), addresses=(), flow=Non
         missing_configs=sorted(devices - {o.device for o in view.outputs if o.command in CONFIGS}),
         guidance="仅限当前范围的候选关系，缺失为未知。"
         "observation_refs 中每项可直接用于 read_observation 回查原文。"
-        "query_topology 可查 l2、l3、functional，trace_path 不模拟 NAT 或策略。",
+        "query_topology 可查 l2、l3、functional。l3 同时提供 src_ip 和 dst_ip 推演路径，不模拟 NAT 或策略。",
     )
     for layer, build, args in [
         ("l2", _l2, (question, vlans)),

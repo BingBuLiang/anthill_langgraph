@@ -60,3 +60,59 @@ def test_query_history_replays_only_content_free_failure_without_version():
     assert not current(success)
     assert not current(success, {"selection_version": "old"})
     assert current(success, {"selection_version": topology_version({})})
+
+
+def test_physical_query_device_preserves_exact_node_and_ip_filters():
+    selection = Selection()
+    context = ToolContext("case", "agent", "role", topology=selection)
+    for filters in (
+        dict(device="port", ip="2001:db8::1"),
+        dict(node="port", address="2001:db8::1"),
+    ):
+        QueryTopologyTool().execute(dict(purpose="inspect", **filters), context)
+    assert len(selection.calls) == 2
+    assert all(q.node == "port" and q.address == "2001:db8::1" for q in selection.calls)
+
+
+@pytest.mark.parametrize(
+    "args,fields",
+    [
+        (
+            dict(layer="l2", vlan=5000, src_ip="10.0.0.1", dst_ip="10.0.0.2"),
+            {"vlan", "src_ip", "dst_ip"},
+        ),
+        (
+            dict(layer="l3", src_ip="bad", dst_ip="::1", device="A", relation="x", limit=33),
+            {"src_ip", "dst_ip", "device", "relation", "limit"},
+        ),
+        (dict(layer="l3", src_ip="10.0.0.1"), {"dst_ip"}),
+        (dict(layer="l3", ip="10.0.0.1"), {"ip", "dst_ip"}),
+        (dict(device="A", node="B"), {"node"}),
+        (dict(ip="192.0.2.1", address="192.0.2.2"), {"address"}),
+    ],
+)
+def test_invalid_filters_report_all_fields_without_querying(args, fields):
+    selection = Selection()
+    context = ToolContext("case", "agent", "role", topology=selection)
+    result = QueryTopologyTool().execute(dict(purpose="check", **args), context).wire()
+    assert result["status"] == "FAILED"
+    assert {e["path"] for e in result["errors"]} == fields
+    assert not selection.calls
+
+
+def test_path_and_route_dispatch_preserve_limits_and_legacy_address():
+    from types import SimpleNamespace
+
+    from anthill.topology.trace import TraceInput
+
+    context = ToolContext("case", "agent", "role", topology=SimpleNamespace(logical=lambda q: q))
+    tool = QueryTopologyTool()
+    args = dict(layer="l3", purpose="check", dst_ip="192.0.2.2")
+    route = tool.execute(args, context)
+    assert route.limit == 50
+    assert route == tool.execute(dict(layer="l3", purpose="check", address="192.0.2.2"), context)
+    for options, limit in [({}, 8), ({"limit": 32}, 32)]:
+        result = tool.execute(dict(args, src_ip="192.0.2.1", **options), context)
+        assert result == TraceInput(
+            source="192.0.2.1", destination="192.0.2.2", purpose="check", limit=limit
+        )

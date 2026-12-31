@@ -163,24 +163,25 @@ async def test_active_q37(tmp_path, monkeypatch):
                 ]
         if role == HVA and n == 1:
             return [
-                query(layer="functional", node=GW),
-                query(layer="functional", node=CORE, relation="vrrp_state"),
+                query(layer="functional", device=GW),
+                query(layer="functional", device=CORE, relation="vrrp_state"),
             ]
         if role == HVA and n == 2:
             return [
-                query(layer="l3", address="114.114.114.114"),
-                query(layer="l3", address="114.114.114.114", node="CHINAUNICOM_SW"),
+                query(layer="l3", dst_ip="114.114.114.114"),
+                query(layer="l3", dst_ip="114.114.114.114", device="CHINAUNICOM_SW"),
                 (
-                    "trace_path",
+                    "query_topology",
                     dict(
-                        source="100.100.100.253",
-                        destination="114.114.114.114",
+                        layer="l3",
+                        src_ip="100.100.100.253",
+                        dst_ip="114.114.114.114",
                         purpose="Check the delegated gateway's egress.",
                     ),
                 ),
             ]
         if role == HVA and n == 3:
-            return [query(node="FW_01")]
+            return [query(device="FW_01")]
         if role == HVA and n == 4:
             return [
                 (
@@ -209,6 +210,21 @@ async def test_active_q37(tmp_path, monkeypatch):
             w for w in submitted if json.loads(w["messages"][-1]["content"])["capability"] == role
         ]
         assert len(bodies) >= 2, turns
+        menu = {t["function"]["name"]: t["function"] for t in bodies[0]["tools"]}
+        assert "trace_path" not in menu
+        fields = menu["query_topology"]["parameters"]["properties"]
+        assert (fields["vlan"]["minimum"], fields["vlan"]["maximum"]) == (1, 4094)
+        assert set(fields) == {
+            "purpose",
+            "layer",
+            "device",
+            "ip",
+            "src_ip",
+            "dst_ip",
+            "vlan",
+            "relation",
+            "limit",
+        }
         views = [json.loads(w["messages"][-1]["content"])["projection"] for w in bodies]
         first = {k: views[0][k] for k in ("topology", "logical_topology")}
         (tmp_path / f"{role}.json").write_text(json.dumps(first, indent=2, ensure_ascii=False))
@@ -221,6 +237,9 @@ async def test_active_q37(tmp_path, monkeypatch):
         assert "FW_01" not in json.dumps(logical)
         assert "nat_source" in json.dumps(logical["functional"])
         if role == GDA:
+            (tmp_path / "query_topology.json").write_text(
+                json.dumps(menu["query_topology"], indent=2, ensure_ascii=False)
+            )
             assert first["topology"]["scope"] == "handoff_domain"
             assert {
                 node["id"] for c in first["topology"]["components"] for node in c["members"]
@@ -247,6 +266,7 @@ async def test_active_q37(tmp_path, monkeypatch):
             before = [
                 json.loads(m["content"]) for m in bodies[3]["messages"] if m["role"] == "tool"
             ][-1]
+            assert before["components"][0]["root"] == "FW_01"
             assert not before["truncated"]
             assert before["components"][0]["members"][0]["neighbors"] == {}
             assert "FW_01" not in json.dumps(first["topology"])
@@ -354,17 +374,24 @@ async def test_assignment_and_pressure(tmp_path, monkeypatch):
         [
             [
                 query(layer="l2", vlan=110),
-                query(layer="functional", node="OTHER"),
-                query(layer="functional", node="DENIED"),
+                query(layer="functional", device="OTHER"),
+                query(layer="functional", device="DENIED"),
             ],
             [
                 (
-                    "trace_path",
-                    dict(source="192.0.2.3", destination="192.0.2.1", purpose="Check source"),
+                    "query_topology",
+                    dict(
+                        layer="l3", src_ip="192.0.2.3", dst_ip="192.0.2.1", purpose="Check source"
+                    ),
                 ),
                 (
-                    "trace_path",
-                    dict(source="192.0.2.4", destination="192.0.2.1", purpose="Check visibility"),
+                    "query_topology",
+                    dict(
+                        layer="l3",
+                        src_ip="192.0.2.4",
+                        dst_ip="192.0.2.1",
+                        purpose="Check visibility",
+                    ),
                 ),
             ],
         ]
@@ -439,8 +466,8 @@ async def test_passive_refresh_and_query_hints(tmp_path, monkeypatch):
             [query(layer="l2", vlan=212)],
             [
                 (
-                    "trace_path",
-                    dict(source="192.0.2.1", destination="192.0.2.2", purpose="Check route"),
+                    "query_topology",
+                    dict(layer="l3", src_ip="192.0.2.1", dst_ip="192.0.2.2", purpose="Check route"),
                 )
             ],
         ]
@@ -457,5 +484,5 @@ async def test_passive_refresh_and_query_hints(tmp_path, monkeypatch):
     assert gda[0]["missing_configs"] == ["EXAMPLE"]
     assert gda[1]["functional"][0]["dependencies"][-1]["relation"] == "nat_role"
     assert gda[2]["l2"]["views"][0]["vlan"] == 212
-    assert gda[3]["l3"]["candidate_flow"]["basis"] == "trace_path"
+    assert gda[3]["l3"]["candidate_flow"]["basis"] == "query_topology"
     assert reads == [("EXAMPLE", LLDP), ("EXAMPLE", CONFIG)]

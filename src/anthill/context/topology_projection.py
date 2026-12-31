@@ -167,7 +167,7 @@ def project_query(action, arguments, question):
     else:
         if isinstance(arguments, str):
             arguments = json.loads(arguments)
-        node = arguments.get("node")
+        node = arguments.get("device", arguments.get("node"))
         rest.update(project_topology(dict(result, scope="query"), question=question,
                                      focus=[node] if node else [], basis="query_target"))
     return rest if result is action else {**action, "result": rest}

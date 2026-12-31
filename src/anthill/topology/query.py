@@ -1,25 +1,67 @@
-"""Current authorized graph and deterministic one-hop queries."""
+"""Read-only topology relations and candidate paths from authorized observations."""
 
-from typing import Literal
-from ipaddress import ip_address, ip_interface
+from ipaddress import IPv4Address, ip_address, ip_interface
+from typing import Annotated, Literal
 from urllib.parse import unquote
 
-from pydantic import Field, StrictInt, ValidationError
+from pydantic import Field, StrictInt, ValidationError, field_validator
+from pydantic.json_schema import SkipJsonSchema
 
-from anthill.tools.feedback import FeedbackError, ToolFeedback
-
+from anthill.contracts.base import ProposalText, StrictModel
 from anthill.evidence.capture import is_configuration_source
 from anthill.evidence.sources import bounded_lookup
 from anthill.host.policy import authorized_stdout
+from anthill.tools.feedback import FeedbackError, ToolFeedback
 from anthill.topology.pool import Query, TopologyPool, content
+from anthill.topology.trace import TraceInput
 from anthill.topology.versions import entity_ref, topology_version
 
 
 class QueryTopologyInput(Query):
-    """Agent-facing input for an authorized topology query."""
+    """Normalized relation filters for the physical and logical graph readers."""
 
     layer: Literal["physical", "l2", "l3", "functional"] = "physical"
     vlan: StrictInt | None = Field(default=None, ge=1, le=4094)
+
+
+class TopologyQueryArguments(StrictModel):
+    purpose: ProposalText = Field(max_length=1600, description="说明本次调查目的。")
+    layer: Literal["physical", "l2", "l3", "functional"] = "physical"
+    device: ProposalText | SkipJsonSchema[None] = Field(
+        None, serialization_alias="node", description="设备 ID，物理层也可用精确节点 ID。"
+    )
+    ip: ProposalText | SkipJsonSchema[None] = Field(
+        None, serialization_alias="address", description="仅 physical，匹配 IPv4 或 IPv6 属性。"
+    )
+    vlan: Annotated[StrictInt, Field(ge=1, le=4094)] | SkipJsonSchema[None] = Field(
+        None, description="仅 l2，必填。"
+    )
+    dst_ip: ProposalText | SkipJsonSchema[None] = Field(
+        None, serialization_alias="address", description="仅 l3，必填目的 IPv4。"
+    )
+    src_ip: ProposalText | SkipJsonSchema[None] = Field(
+        None, description="仅 l3，源 IPv4。提供时推演路径，省略 device 和 relation。"
+    )
+    relation: ProposalText | SkipJsonSchema[None] = Field(None, description="精确关系名。")
+    limit: StrictInt = Field(
+        default=50,
+        ge=1,
+        le=200,
+        description="路径默认 8 条、最多 32 条分支，其他查询默认 50、最多 200。",
+    )
+
+    @field_validator("device", "ip", "vlan", "src_ip", "dst_ip", "relation", mode="before")
+    @classmethod
+    def omit_unused(cls, value):
+        if value is None:
+            raise ValueError("未使用的字段请省略，不要传 null。")
+        return value
+
+    @field_validator("ip", "src_ip", "dst_ip")
+    @classmethod
+    def validate_ip(cls, value, info):
+        (ip_address if info.field_name == "ip" else IPv4Address)(value)
+        return value
 
 
 class QueryTopologyFeedback(ToolFeedback):
@@ -30,43 +72,89 @@ class QueryTopologyFeedback(ToolFeedback):
 
 class QueryTopologyTool:
     name = "query_topology"
-    description = ("按精确节点 ID、关系名或 IP 属性查询当前可见拓扑。"
-                   "默认 physical。逻辑候选按设备 ID 过滤，l2 需 vlan，l3 需目的 IPv4 address，"
-                   "functional 查功能绑定。observation_refs 中每项可直接用于 read_observation 回查取证。结果可能截断，未命中不代表不存在。")
-    input_model = QueryTopologyInput
+    description = (
+        "默认 physical 查物理连接或 IP 属性，l2 查 VLAN，functional 查功能依赖。"
+        "l3 提供 dst_ip 查路由，同时提供 src_ip 则推演默认路由域候选路径、未决分支和反向路由缺口。"
+        "不模拟 NAT 或策略，target 仅表示地址归属。用 observation_refs 回查原文，注意 truncated。"
+        "No match does not establish absence."
+    )
+    input_model = TopologyQueryArguments
     foldable = True
     resident_fields = ()
 
     def execute(self, arguments, context):
-        try:
-            query = self.input_model.model_validate(arguments)
-        except ValidationError as error:
-            issues = []
-            for issue in error.errors(include_url=False):
-                path = ".".join(str(part) for part in issue["loc"])
-                if path in {"layer", "vlan"}:
-                    message = issue["msg"]
-                elif path == "address":
-                    message = "address 必须是合法 IP 地址，请提交 IPv4 或 IPv6 地址，或省略该字段。"
-                elif path == "purpose":
-                    message = "purpose 必须是 1～1600 字符且不能全为空白，请填写查询目的。"
-                elif path == "limit":
-                    message = "limit 必须是 1～200 的整数，或省略以使用默认值 50。"
-                elif path in {"node", "relation"}:
-                    message = f"{path} 必须是非空字符串，不使用时请省略，不要传 null。"
-                else:
-                    message = f"不支持字段 {path}，请仅提供查询所需字段。"
-                issues.append(FeedbackError(path=path or None, message=message))
-            return QueryTopologyFeedback(status="FAILED", errors=issues)
+        args = dict(arguments)
+        layer = args.get("layer", "physical")
         issues = []
-        if (query.layer == "l2") != (query.vlan is not None):
-            issues.append(FeedbackError(path="vlan", message="仅 l2 查询必须指定 vlan 1～4094。"))
-        if query.layer == "l3" and (not query.address or ip_address(query.address).version != 4):
-            issues.append(FeedbackError(path="address", message="l3 查询需指定目的 IPv4 地址。"))
-        if query.address and query.layer in {"functional", "l2"}:
-            issues.append(FeedbackError(path="address", message="该层请按设备 node 过滤，省略 address。"))
-        if issues:
+        original = {}
+
+        def reject(field, message):
+            issues.append(FeedbackError(path=original.get(field, field), message=message))
+
+        # Accept historical filters without advertising duplicate fields to agents.
+        for old, new in (("node", "device"), ("address", "dst_ip" if layer == "l3" else "ip")):
+            if old in args:
+                if new in args:
+                    reject(old, f"与 {new} 重复，请仅保留 {new}。")
+                    del args[old]
+                else:
+                    args[new] = args.pop(old)
+                    original[new] = old
+
+        path_query = layer == "l3" and "src_ip" in args
+        if path_query:
+            args.setdefault("limit", 8)
+        try:
+            params = self.input_model.model_validate(args)
+        except ValidationError as error:
+            params = None
+            for issue in error.errors(include_url=False):
+                field = str(issue["loc"][0])
+                message = {
+                    "ip": "请输入合法 IPv4 或 IPv6 地址。",
+                    "src_ip": "请输入源 IPv4 地址。",
+                    "dst_ip": "请输入目的 IPv4 地址。",
+                    "purpose": "请填写 1～1600 字符的非空查询目的。",
+                    "limit": "请填写 1～32 的整数。" if path_query else "请填写 1～200 的整数。",
+                    "device": "请填写非空设备或节点 ID，或省略此字段。",
+                    "relation": "请填写非空关系名，或省略此字段。",
+                    "vlan": "请填写 1～4094 的整数。",
+                    "layer": "请选择 physical、l2、l3 或 functional。",
+                }.get(field, "不支持此字段，请省略。")
+                reject(field, message)
+
+        # Cross-field checks also run when an independent field failed parsing.
+        if layer in ("physical", "l2", "l3", "functional"):
+            for field, expected in (
+                ("vlan", "l2"),
+                ("ip", "physical"),
+                ("src_ip", "l3"),
+                ("dst_ip", "l3"),
+            ):
+                if field in args and layer != expected:
+                    reject(field, f"仅 {expected} 支持 {field}，请省略。")
+                if field not in args and layer == expected and field in ("vlan", "dst_ip"):
+                    reject(field, f"{layer} 查询必须提供 {field}。")
+        if path_query:
+            for field in ("device", "relation"):
+                if field in args:
+                    reject(field, f"路径查询请省略 {field}，查询路由关系请省略 src_ip。")
+            if type(args["limit"]) is int and 32 < args["limit"] <= 200:
+                reject("limit", "路径查询最多返回 32 条分支。")
+        if issues or params is None:
             return QueryTopologyFeedback(status="FAILED", errors=issues)
+        if params.src_ip and params.dst_ip:
+            return context.topology.logical(
+                TraceInput(
+                    source=params.src_ip,
+                    destination=params.dst_ip,
+                    purpose=params.purpose,
+                    limit=params.limit,
+                )
+            )
+        query = QueryTopologyInput.model_validate(
+            params.model_dump(by_alias=True, exclude_none=True)
+        )
         if query.layer != "physical":
             return context.topology.logical(query)
         result = context.topology.query(query)
