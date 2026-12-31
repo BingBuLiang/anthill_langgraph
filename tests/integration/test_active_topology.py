@@ -205,11 +205,25 @@ async def test_active_q37(tmp_path, monkeypatch):
         submitted=submitted,
     )
     routes = {}
+    legends = {}
     for role in [GDA, HVA]:
         bodies = [
             w for w in submitted if json.loads(w["messages"][-1]["content"])["capability"] == role
         ]
         assert len(bodies) >= 2, turns
+        system = bodies[0]["messages"][0]
+        assert system["role"] == "system"
+        legends[role] = system["content"].split("**逻辑拓扑图例**")[1].split("\n\n")[0]
+        for term in (
+            "O3 L73-75",
+            "observation_id",
+            "observation_refs",
+            "read_observation",
+            "未采集",
+        ):
+            assert term in legends[role]
+        if role == HVA:
+            assert legends[HVA] == legends[GDA]
         menu = {t["function"]["name"]: t["function"] for t in bodies[0]["tools"]}
         assert "trace_path" not in menu
         fields = menu["query_topology"]["parameters"]["properties"]
@@ -230,13 +244,24 @@ async def test_active_q37(tmp_path, monkeypatch):
         (tmp_path / f"{role}.json").write_text(json.dumps(first, indent=2, ensure_ascii=False))
         assert "physical_link" in json.dumps(first["topology"])
         logical = first["logical_topology"]
-        forwarding = logical["l3"]["views"][0]["forwarding"]
-        routes[role] = next(r for r in forwarding if r["device"] == GW)
+        forwarding = logical["l3"]["other_forwarding"]
         check_locators(logical)
+        summary = views[0]["observation_summary"]
+        sources = {
+            row["observation_id"]: (row["device"], row["command"]) for row in summary
+        }
+        for entry in logical["observation_index"]:
+            assert sources[entry["id"]] == (entry["device"], entry["command"])
+        assert "O3 L73-75" not in str(logical["guidance"])
         assert views[1]["logical_topology"] == logical
         assert "FW_01" not in json.dumps(logical)
         assert "nat_source" in json.dumps(logical["functional"])
         if role == GDA:
+            [branch] = logical["l3"]["forward_paths"]
+            routes[role] = next(
+                line for line in branch["forwarding"].splitlines() if line.startswith(f"|{GW}|")
+            )
+            assert all(r["device"] != GW for r in forwarding)
             (tmp_path / "query_topology.json").write_text(
                 json.dumps(menu["query_topology"], indent=2, ensure_ascii=False)
             )
@@ -245,20 +270,57 @@ async def test_active_q37(tmp_path, monkeypatch):
                 node["id"] for c in first["topology"]["components"] for node in c["members"]
             } == set(domain)
             assert logical["devices"] == len(domain)
-            vlan = next(v for v in logical["l2"]["views"] if v["vlan"] == 110)
-            assert "forwarding" in json.dumps(vlan)
-            refs = vlan["nodes"][0]["neighbors"][0]["observation_refs"]
+            [adjacency] = logical["l2"]["adjacencies"]
+            assert adjacency["stp"] == "forwarding" and adjacency["tagged"]
+            assert {v["vlan"] for v in adjacency["vlans"]} == {10, 100, 110}
+            assert {114, 202} <= set(logical["l2"]["mentioned_only"])
+            assert not {114, 202} & set(logical["l2"]["omitted_vlans"])
+            refs = next(v for v in adjacency["vlans"] if v["vlan"] == 110)["observation_refs"]
             assert len(refs) == 5
             assert {"observation_id": "O6", "line_range": [15, 15]} in refs
             assert {
                 "observation_id": "O2",
                 "line_range": [[35, 35], [144, 144], [148, 148]],
             } in refs
-            assert "vrrp_state" in json.dumps(logical["functional"])
-            assert any(p["status"] == "target" for p in logical["l3"]["paths"])
-            assert logical["l3"]["reverse_paths"][0]["status"] == "no_match"
-            assert logical["l3"]["candidate_flow"]["source"] == "10.1.110.245"
+            assert branch["status"] == "target"
+            assert "no_match" in logical["l3"]["status_notes"]
+            assert "unverified" in logical["l3"]["status_notes"]
+            evidence = branch["hop_evidence"][0]["next_hop"]
+            assert evidence["neighbor"] == "not_collected"
+            assert evidence["vrrp"]["owner_mac_check"] == "unverified"
+            [state] = evidence["vrrp"]["observed_states"]
+            assert state == dict(
+                vrid=5,
+                state="Master",
+                observation_refs=[dict(observation_id="O8", line_range=[73, 75])],
+            )
+            reverse = logical["l3"]["reverse_paths"][0]
+            assert reverse["status"] == "no_match" and reverse["nat_simulated"] is False
+            assert (
+                reverse["lookup_destination"]
+                == logical["candidate_flow"]["source"]
+                == "10.1.110.245"
+            )
+            assert "不能据此判定" in reverse["limitation"]
+            assert logical["candidate_flow"]["destination_device"] == "GOOGLEWEBSERVER01"
+            assert logical["candidate_flow"]["source_device"] == "EMPLOYEE_WIFI_CLIENT02"
+            assert (
+                list(logical).index("candidate_flow")
+                < list(logical).index("l3")
+                < list(logical).index("l2")
+            )
+            fw = next(d for d in logical["functional"]["devices"] if d["device"] == "FW_02")
+            assert [
+                (z["interface"], z["zones"][0]["name"], z["path_use"]) for z in fw["path_zones"]
+            ] == [("Eth-Trunk3", "trust", ["去程1入"]), ("Eth-Trunk5", "untrust", ["去程1出"])]
+            assert "OSPF" not in logical["interface_comparison"].splitlines()[0]
+            assert "无可展示数据：OSPF" in logical["interface_comparison"]
+            assert not any(
+                "relations" in d or "interface_declarations" in d
+                for d in logical["functional"]["devices"]
+            )
         else:
+            routes[role] = next(r for r in forwarding if r["device"] == GW)
             assert "无需 GDA 追加委托" in bodies[0]["messages"][0]["content"]
             assert "委托 diagnosis.scoping" in bodies[0]["messages"][0]["content"]
             assert len(bodies) >= 5, turns
@@ -300,8 +362,25 @@ async def test_active_q37(tmp_path, monkeypatch):
             )
             assert views[2]["logical_topology"]["devices"] == 1
             assert [row["device"] for row in forwarding] == [GW]
-            assert routes[HVA] == routes[GDA]
             [hop] = routes[HVA]["next_hops"]
+            # The same edge appears in the GDA path and HVA's scoped route lookup.
+            assert routes[HVA]["observation"] == "O10"
+            assert hop["relation"] == "candidate_next_hop"
+            assert routes[GDA].split("|")[1:9] == [
+                GW,
+                "Port-channel2",
+                hop["interface"],
+                hop["via"],
+                hop["peer"],
+                hop["peer_interface"],
+                hop["protocol"],
+                hop["prefix"],
+            ]
+            assert routes[GDA].split("|")[9] == "O10 L15, O10 L53, O16 L40, O16 L41"
+            assert hop["observation_refs"] == [
+                dict(observation_id="O10", line_range=[[15, 15], [53, 53]]),
+                dict(observation_id="O16", line_range=[40, 41]),
+            ]
             assert (hop["peer"], hop["peer_interface"]) == ("CHINAUNICOM_SW", "Vlanif100")
             assert (hop["interface"], hop["via"]) == ("GE1", "100.100.100.254")
             results = [
@@ -403,7 +482,7 @@ async def test_assignment_and_pressure(tmp_path, monkeypatch):
         # Force the measured reduction path, including wire revalidation.
         return (
             8192
-            if '"dependencies"' in messages[-1]["content"]
+            if "|IPv4|" in messages[-1]["content"]
             and "logical_topology" in messages[-1]["content"]
             else 100
         )
@@ -429,8 +508,10 @@ async def test_assignment_and_pressure(tmp_path, monkeypatch):
     local = hva[0]["logical_topology"]
     assert local["details_omitted"]
     assert local["devices"] == 2 and "OTHER" not in json.dumps(local)
-    assert "vlan_overlap" in json.dumps(local["l2"])
-    assert local["functional"][0]["relations"]["has_interface"] == 1
+    [link] = local["l2"]["adjacencies"]
+    assert [v["vlan"] for v in link["vlans"]] == [110]
+    assert link["ports"] == [["LEFT", "GE1"], ["RIGHT", "GE2"]]
+    assert local["interface_comparison"] == "OMITTED"
     assert not any(p.startswith("O") for p in hva[0]["material_refs"])
     replies = [
         json.loads(m["content"])
@@ -484,7 +565,7 @@ async def test_passive_refresh_and_query_hints(tmp_path, monkeypatch):
     )
     gda = [w["projection"]["logical_topology"] for w in wires if w["capability"] == GDA]
     assert gda[0]["missing_configs"] == ["EXAMPLE"]
-    assert gda[1]["functional"][0]["dependencies"][-1]["relation"] == "nat_role"
-    assert gda[2]["l2"]["views"][0]["vlan"] == 212
-    assert gda[3]["l3"]["candidate_flow"]["basis"] == "query_topology"
+    assert "|GE1|inside|" in gda[1]["functional"]["devices"][0]["dependencies"]["nat"]["interfaces"]
+    assert 212 in gda[2]["l2"]["unresolved"][0]["vlans"]
+    assert gda[3]["candidate_flow"]["basis"] == "query_topology"
     assert reads == [("EXAMPLE", LLDP), ("EXAMPLE", CONFIG)]

@@ -945,9 +945,15 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
                 # Normalize tuple endpoints and line refs before sealing the SDK view.
                 output["logical_topology"] = loads(to_json(candidates))
             except BudgetExceeded:
-                output["logical_topology"] = {"status": "archive_scan_budget_exhausted"}
+                output["logical_topology"] = {
+                    "status": "archive_scan_budget_exhausted",
+                    "reason": "读取观测归档的预算已用尽，本次未能生成逻辑拓扑。",
+                }
         else:
-            output["logical_topology"] = {"status": "scope_unresolved"}
+            output["logical_topology"] = {
+                "status": "scope_unresolved",
+                "reason": "尚未确定默认展示的设备范围，本次未生成逻辑拓扑。",
+            }
     output["material_refs"] = sorted(refs)
     return presentation()
 

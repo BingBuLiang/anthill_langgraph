@@ -27,13 +27,12 @@ def test_vlan_hints_ranges_parallel_links_and_unresolved():
     ]
     result = project_logical(LogicalTopology(outputs, 0), {"A", "B"}, "VLAN 110")
     l2 = result["l2"]
-    assert l2["observed_vlans"] == [110]
+    assert list(l2["mentions"]) == ["110"]
     assert l2["ranges"] == [
         dict(first=1, last=4094, observation_refs=[dict(observation_id="O1", line_range=[1, 1])])
     ]
-    [vlan] = l2["views"]
-    assert [e["stp"] for n in vlan["nodes"] for e in n["neighbors"]] == ["blocked", "unknown"]
-    assert vlan["unresolved"][0]["reason"] == "tag_mismatch"
+    assert [e["stp"] for e in l2["adjacencies"]] == ["blocked", "unknown"]
+    assert l2["unresolved"][0]["reason"] == "tag_mismatch"
     assert result["l3"]["path_gap"] == "source_and_destination_not_bound"
 
 
@@ -50,11 +49,12 @@ def test_ambiguous_flow_unresolved_ecmp_and_truncation():
     view = LogicalTopology(outputs, 0)
     initial = project_logical(view, {"A", "B"}, "from A to 192.0.2.1")
     assert initial["missing_devices"] == ["B"]
-    assert "paths" not in initial["l3"]
-    assert len(initial["l3"]["views"][0]["forwarding"][0]["terminals"]) == 10
+    assert "forward_paths" not in initial["l3"]
+    assert len(initial["l3"]["other_forwarding"][0]["terminals"]) == 10
     l3 = project_logical(view, {"A"}, "", flow=("10.0.0.1", "192.0.2.1"))["l3"]
-    assert l3["paths_truncated"] and len(l3["paths"]) == 8
-    assert {p["status"] for p in l3["paths"]} == {"unknown_owner"}
+    assert l3["forward_paths_truncated"] and len(l3["forward_paths"]) == 8
+    assert len(l3["other_forwarding"][0]["terminals"]) == 2
+    assert {p["status"] for p in l3["forward_paths"]} == {"unknown_owner"}
     assert l3["reverse_paths"][0]["status"] == "unknown_source"
 
 
@@ -68,8 +68,10 @@ def test_invalid_routes_do_not_suppress_other_layers():
     )
     result = project_logical(view, {"A"}, "192.0.2.1 unreachable")
     assert result["l3"]["status"] == "conflicting_or_unparseable_inputs"
-    assert result["functional"][0]["dependencies"][0]["relation"] == "hrp_setting"
-    assert result["l2"]["observed_vlans"] == [20]
+    assert (
+        result["functional"]["devices"][0]["dependencies"]["hrp"]["setting"][0]["value"] == "enable"
+    )
+    assert result["l2"]["mentioned_only"] == [20]
 
 
 def test_path_tool_groups_lines_without_mutating_route_cache():
