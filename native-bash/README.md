@@ -72,7 +72,24 @@ B 组在 D 基础上将 scope 改为 collected 并开启两类投影。C 组仅�
 
 执行链沿用 T1 的 Cordis 插件装配、shell.resolve / execute / result 和未改动的 render.ts。上游为 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 0.4.0-rc.2，MIT 见 LICENSE.dsh。Linux 嵌套沙箱报告部分执行并拒绝临时写入，因此使用 dsh-bash-local 和 dsh-subprocess-local，由 Docker 隔离。依赖与完整性摘要见 package-lock.json。
 
-## 完整 DSH Runtime 离线实验（优先）
+## 正式 Case 入口运行 Q81 离线模拟
+
+按上文初始化虚拟环境、环境变量、Docker 镜像及 Flask。保持上文的本地 CTBench 服务器运行，在已激活相同环境的另一终端执行以下命令。需要 Node 24.21.0 和 @deepseek-ai/dsh 0.4.0-rc.2。
+
+```bash
+uv pip install --no-deps 'deepseek-harness-sdk==0.3.0rc2'
+export DSH_BIN="$T1/node_modules/.bin/dsh"
+python scripts/run_ctbench.py "$Q81/../q81.json" --question 81 \
+  --server http://127.0.0.1:18081 --runtime dsh-mock --dotenv /dev/null --archive-sdk
+```
+
+请保留 `--runtime dsh-mock`。默认的 anthill 入口可能调用付费模型。模拟模式仅支持新建 Q81 Case，使用空的模拟 intake 提案和本地脚本化模型。三个角色通过官方 SDK 创建和恢复独立 Session。DSH 负责模型循环、工具消息、历史和自动压缩。Host 在 SDK 返回 idle 时调度，复用角色授权、消息交付、证据原文和版本核验、认知写入、停滞保护、预算与结案检查。请求和压缩用量为模拟估算。每轮单工具串行，交接后模拟模型主动结束当前轮。尚未支持真实模型、并行工具批次或 Case 崩溃续跑。
+
+检查输出目录中的 q81.json 与 trace_replay.html。预期 Case COMPLETED，诊断 partial。固定搜索来自题面的目的地址，HVA 独立核验后保留未知，无法据此评价根因准确率或自主调查能力。可选的 --archive-sdk 在本机写入 dsh.jsonl，含请求、模拟响应和 SDK 通知，可能包含设备正文，请勿提交或外发。
+
+旧入口和历史回放仍通过 anthill.context 原导入名访问 legacy/context 的投影与历史模块。DSH 路径不运行 SCP、H/M 或旧压缩。诊断消息筛选和证据送达分别保留在 context/messages.py 和 evidence/delivery.py。PoS、Wink 的旧实现仍保留，本次未在 SDK 模式启用。
+
+## 合成数据的 Session 恢复与自动压缩探针
 
 独立入口，不启动原有 Anthill Loop。先按上文完成 uv 和 Docker 初始化。使用 Node 24.21.0、T1 已装的 @deepseek-ai/dsh 0.4.0-rc.2 及 [官方 Python SDK](https://github.com/deepseek-ai/deepseek-harness/tree/master/python/sdk) 0.3.0rc2（MIT）。Python 包与本次下载的 master 对应 Python 源码相同，Node 与 SDK 版本独立。SDK 显式指定 dsh_bin，跳过绑定的另一版 runtime-bin。若重做 uv sync，需要重装 SDK。
 
@@ -88,4 +105,4 @@ wc -l "$TRACE"/*.jsonl
 
 [SDK 协议](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/sdk)没有直接注册 Python 工具的 RPC。isolated.yml 关闭 Host Shell、文件工具、会话日志贡献和插件清单上传。bridge.mjs 通过 Cordis tools.register 注册选定的 Anthill 工具，借用本地模拟服务的随机回调路径，接收当前脚本待执行的动作。Host 依据有效菜单、角色配置、授权和当前状态执行 dispatch。Bash 与文件操作沿用独立 Docker Worker。运行时本身是受信进程，不允许改用未审计插件或默认 profile。没有将 Host 文件工具暴露给模型。
 
-固定流程依次驱动真实独立 Session，在 HANDOFF、REQUEST、REPORT 成功后挂起，模拟模型以一次结束回复让 SDK 返回 idle。恢复时主动关闭旧进程并调用 resume_session。请求内逐字核对 read_evidence 原文及已交付版本，沿用 Host 的送达凭据与正式认知校验。仅测试单工具串行调用。未接入真实模型代理、并行批次、通用任务调度和原生模式的 Host 停滞保护。不要把此入口替换成付费端点。上面的 Q81 A、D 两组仍走原 Anthill Loop。
+固定流程依次驱动真实独立 Session，在 HANDOFF、REQUEST、REPORT 成功后挂起，模拟模型以一次结束回复让 SDK 返回 idle。恢复时主动关闭旧进程并调用 resume_session。请求内逐字核对 read_evidence 原文及已交付版本，沿用 Host 的送达凭据与正式认知校验。仅测试单工具串行调用。探针与正式 Case 复用同一套 SDK 和领域工具适配。不要把此入口替换成付费端点。上面的 Q81 A、D 两组仍走原 Anthill Loop。

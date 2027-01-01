@@ -4,8 +4,6 @@ from functools import partial
 
 from anthill.case.ledger import LedgerCapability, LedgerTool, UpdateLedger
 from anthill.case.tools import DiagnosisCapability, SaveDiagnosisTool
-from anthill.context.history import history_hooks
-from anthill.context.projection import project_context, validate_projection
 from anthill.context.tools import RecallContext, recall
 from anthill.context.topology import topology_snapshot
 from anthill.contracts.errors import PermissionDenied
@@ -53,7 +51,7 @@ from anthill.topology.tools import (
 def runtime_hooks(
     *, roles, read_gateway, allow_model_raw_output=False,
     skill_registry=None, store=None, read_seconds=None, command_catalog=None, check_output=None,
-    decision_source=None, topology_mode="disabled", workspace=None, options=None,
+    decision_source=None, topology_mode="disabled", workspace=None, options=None, native=False,
 ):
     """Bind one Case's frozen policy and real read gateway; SQLite owns all mutable state."""
     registered = frozenset(roles.ids())
@@ -78,16 +76,27 @@ def runtime_hooks(
     collect = (TopologyCollector(store, read_gateway, read_seconds)
                if logical_enabled and topology_mode == "adaptive" else None)
 
-    project_history, recalled_message, interaction = history_hooks(
-        authorize=authorize, resolve=resolve, material=material, catalog=catalog,
-        allow_text=allow_model_raw_output, decision_source=decision_source,
-    )
-    project = partial(
-        project_context, snapshot=snapshot, project_history=project_history, authorize=authorize,
-        material=material, skills=skills, roles=roles,
-        decision_source=decision_source,
-        logical_select=view.select if logical_enabled else None,
-    )
+    recall_tools = []
+    project = None
+    if not native:
+        from anthill.context.history import history_hooks
+        from anthill.context.projection import project_context
+
+        project_history, recalled_message, interaction = history_hooks(
+            authorize=authorize, resolve=resolve, material=material, catalog=catalog,
+            allow_text=allow_model_raw_output, decision_source=decision_source,
+        )
+        project = partial(
+            project_context, snapshot=snapshot, project_history=project_history, authorize=authorize,
+            material=material, skills=skills, roles=roles,
+            decision_source=decision_source,
+            logical_select=view.select if logical_enabled else None,
+        )
+
+        recall_tools.append(_tool("recall_context", RecallContext, partial(
+            recall, snapshot=snapshot, recalled_message=recalled_message,
+            interaction=interaction,
+        ), foldable=True))
 
     def observation_context(tx, case_id, actor):
         visible = ObservationVisibility(tx, case_id, actor)
@@ -186,10 +195,7 @@ def runtime_hooks(
         register_feedback_tool(RecordTopologyTool(), query_context),
         register_feedback_tool(CorrectTopologyTool(), query_context),
         register_feedback_tool(LoadSkillTool(), skill_context),
-        _tool("recall_context", RecallContext, partial(
-            recall, snapshot=snapshot, recalled_message=recalled_message,
-            interaction=interaction,
-        ), foldable=True),
+        *recall_tools,
         register_feedback_tool(SearchObservationsTool(), observation_context),
         register_feedback_tool(ReadObservationTool(), observation_context),
         register_feedback_tool(ReadCliTool(), observation_context, external=True),
@@ -231,6 +237,7 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
                 raise PermissionDenied("MODEL_INPUT_INACTIVE")
             if project and orphan_devices(tx, case_id, rows[actor]["task_id"]):
                 raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
+            from anthill.context.projection import validate_projection
             validate_projection(tx, case_id, actor, owner, context, resolve, authorize, project)
             if limits.get("finalization_reserve_seconds"):
                 expected = time_view(limits, time())

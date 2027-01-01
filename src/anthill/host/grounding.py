@@ -13,8 +13,7 @@ def content_receipt(tx, case_id, actor):
 
     @cache
     def inputs():
-        # working_set_facts imports dispatch, which also loads tool admission.
-        from anthill.context.working_set_facts import Indeterminate, read_attempts
+        from anthill.evidence.delivery import Indeterminate, read_attempts
 
         try:
             attempts = read_attempts(tx, case_id, actor)

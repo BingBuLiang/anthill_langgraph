@@ -15,6 +15,7 @@ from anthill.case.records import CaseStatus, current_epochs
 from anthill.communication.tools import close_request, correctable_report
 from anthill.context.checkpoint import prepare
 from anthill.host.legacy_contract import (
+    READ_BLOCK_ROUNDS, READ_RECOVERY_ROUNDS, NO_PROGRESS_LIMIT,
     canonical_material,
     has_guarded_read,
     lookup_key,
@@ -86,7 +87,7 @@ from anthill.host.tools import (
     TOOL_CALL_IN_CONTENT,
     action_tools,
     detect_tool_call_in_content,
-    enabled_actions,
+    hidden_actions,
     native_actions,
     protocol_feedback,
     tool_arguments,
@@ -97,9 +98,6 @@ from anthill.tools.feedback import action_result
 PROVIDER_BACKOFF = (1, 2)
 HANDOFF_ATTEMPTS = 3
 SCOPING_CORRECTIONS = 12
-READ_BLOCK_ROUNDS = 5
-READ_RECOVERY_ROUNDS = 10
-NO_PROGRESS_LIMIT = READ_BLOCK_ROUNDS + READ_RECOVERY_ROUNDS
 
 
 def _decision_events(journal, actor):
@@ -488,24 +486,6 @@ class PreparedTurn:
 
     def remaining(self):
         return allowance(self.limits, time(), closing=not self.investigating())
-
-
-def hidden_actions(tool_tags, capability, *, owner, inbound, outbound):
-    """Shared Host menu constraints for an active assignment."""
-    hidden = ACTIONS.keys() - enabled_actions(tool_tags)
-    if capability == SCOPING:
-        hidden.add("request")
-    if capability in {SCOPING, GENERAL}:
-        hidden.add("inform")
-    if capability in {GENERAL, VERIFIER}:
-        hidden.add("handoff")
-    if not inbound:
-        hidden.add("report")
-    if not outbound:
-        hidden.add("cancel_request")
-    if not owner:
-        hidden.update(("handoff", "save_diagnosis", "finish_diagnosis"))
-    return hidden
 
 
 def _prepare_turn(

@@ -40,7 +40,7 @@ def runtime_source_identity() -> dict[str, JsonValue]:
         pass
     digests = {}
     for name, directory, extensions in (
-        ("package", package, {".py", ".md", ".yaml", ".json"}),
+        ("package", package, {".py", ".md", ".yaml", ".yml", ".mjs", ".json"}),
     ):
         digest = sha256()
         try:

@@ -134,7 +134,7 @@ def outstanding_ranges(tx, case_id, actor, span, visible):
 def delivered_archive_ranges(tx, case_id, actor, observation_id, stream, blob_digest, *,
                              visible_only=False):
     """Use only complete, confirmed model attempts, including pre-registration reads."""
-    from anthill.context.working_set_facts import Indeterminate, read_attempts
+    from anthill.evidence.delivery import Indeterminate, read_attempts
 
     try:
         attempts = read_attempts(tx, case_id, actor)

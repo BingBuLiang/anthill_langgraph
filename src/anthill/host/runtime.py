@@ -4,13 +4,11 @@ from functools import partial
 from time import time
 
 from anthill.case.records import CaseRecord, CaseStatus, UserTaskConstraints
-from anthill.context.decision_source import decision_inputs
 from anthill.context.topology import topology_snapshot
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.budget import CASE_MODEL_CALL_LIMIT, BudgetResource, diagnosis_budget
 from anthill.host.dispatch import start
 from anthill.host.executor import runtime_hooks, validate_runtime_input
-from anthill.host.loop import recover_terminal, run_case
 from anthill.host.policy import ReadPermissionPolicy, default_read_policy, resolve_policy
 from anthill.case.results import admit_finish
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -39,8 +37,20 @@ async def run_diagnosis(
     trace, read_seconds, budget=None, recover=False, allow_model_raw_output=False, initial=None,
     max_concurrent_model_calls: int = 1,
 ):
-    if not callable(getattr(model, "measure", None)):
+    native = getattr(model, "runtime_id", None) == "dsh-mock"
+    if native:
+        if recover or not limits.get("workspace", {}).get("bash_enabled"):
+            raise ContractViolation("DSH_REQUIRES_FRESH_WORKSPACE")
+        limits["runtime"] = model.runtime_id
+    elif not callable(getattr(model, "measure", None)):
         raise ContractViolation("INPUT_COUNT_UNAVAILABLE")
+    decision_source = None
+    if not native:
+        from anthill.context.decision_source import decision_inputs
+        from anthill.host.loop import run_case
+        decision_source = partial(
+            decision_inputs, allow_absent_content=getattr(model, "allows_absent_content", False),
+        )
     from anthill.host.workspace import case_workspace
     async with case_workspace(store, case_id, network, limits, initial) as workspace:
         hooks = runtime_hooks(check_output=check_output, workspace=workspace,
@@ -48,9 +58,7 @@ async def run_diagnosis(
             command_catalog=getattr(network, "command_catalog", None),
             store=store, roles=roles,
             read_seconds=read_seconds, topology_mode=limits.get("topology_mode", "disabled"),
-            decision_source=partial(
-                decision_inputs, allow_absent_content=getattr(model, "allows_absent_content", False),
-            ),
+            decision_source=decision_source, native=native,
             allow_model_raw_output=allow_model_raw_output,
             read_gateway=lambda active_case, observations, initiator: network.gateway(
                 case_id=active_case.case_id, observations=observations,
@@ -68,7 +76,8 @@ async def run_diagnosis(
                 topology = wire["projection"].get("topology", {})
                 (agent.topology / "current.json").write_text(dumps(topology, ensure_ascii=False))
 
-        model.validate_input = validate
+        if not native:
+            model.validate_input = validate
         if initial is not None:
             if allow_model_raw_output:
                 limits["allow_model_raw_output"] = True
@@ -79,13 +88,17 @@ async def run_diagnosis(
             )
             trace.store = store
             trace.events.clear()
+        finish = partial(admit_finish, check_output=check_output, topology_basis=lambda tx: topology_snapshot(
+                tx, case_id, allow_model_raw_output,
+            )[1].citation_basis())
+        if native:
+            from anthill.host.harness import run_harness_case
+            return await run_harness_case(store, case_id, roles, hooks, model, limits, finish)
         return await run_case(
             store, case_id, root=root, roles=roles, invoke=model.invoke,
             measure=model.measure, limits=limits, quotas=quotas,
             budget=budget, recover=recover, max_concurrent_model_calls=max_concurrent_model_calls,
-            admit_finish=partial(admit_finish, check_output=check_output, topology_basis=lambda tx: topology_snapshot(
-                tx, case_id, allow_model_raw_output,
-            )[1].citation_basis()),
+            admit_finish=finish,
             recover_context=(
                 (lambda tx, case: tx.record(case, kind="runtime_epochs", **epochs.model_dump()))
                 if recover else None
@@ -120,11 +133,14 @@ def recovery_state(store, case_id, execute):
         deadline = limits.get("deadline")
         if case.status == CaseStatus.RUNNING and (deadline is None or time() < deadline):
             return case.task, tuple(tx.inventories(case_id)), limits
+    from anthill.host.loop import recover_terminal
     recover_terminal(store, case_id, external_reason="CASE_DEADLINE_REACHED")
     return None
 
 
 def check_recovery(task, policy, model, limits, devices):
+    if limits.get("runtime") == "dsh-mock":
+        raise ContractViolation("DSH_REQUIRES_FRESH_WORKSPACE")
 
     try:
         current = resolve_policy(

@@ -91,7 +91,7 @@ def publish_features(tx, graph, device, added):
 
 def confirmed_material_features(tx, case_id, actor, origins, *, retry=False):
     """Detect only confirmed window slices bound to this actor's original feedback."""
-    from anthill.context.working_set_facts import feedback_material
+    from anthill.evidence.delivery import feedback_material
     from anthill.evidence.capture import is_configuration_source
     from anthill.network.feature_detector import detect_features
     from anthill.topology.feature_enrichment import confirmed_features

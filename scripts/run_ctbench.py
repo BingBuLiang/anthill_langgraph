@@ -37,9 +37,7 @@ from anthill.evidence.observations import InMemoryObservationStore
 from anthill.evidence.raw_outputs import RawOutputStore
 from anthill.experiments.model_audit import archive_sdk_http
 from anthill.host.budget import CASE_MODEL_SECONDS, DEFAULT_QUOTAS, BudgetResource
-from anthill.host.loop import recover_terminal
 from anthill.host.policy import HostPolicy, ReadPermissionPolicy
-from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.agent_trajectory import export_agent_trajectory
 from anthill.infrastructure.diagnosis_graph_export import export_graphs
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
@@ -193,33 +191,45 @@ async def _diagnose(
     *, quotas=DEFAULT_QUOTAS, case_timeout_seconds=None, roles=None, provider_input_token_count=None,
 ) -> CaseRunResult:
     api_key = config.get("OPENAI_API_KEY")
-    if not api_key:
+    native = getattr(args, "runtime", "anthill") == "dsh-mock"
+    if not native and not api_key:
         raise ValueError("OPENAI_API_KEY is required for model diagnosis")
     base_url = config.get("OPENAI_BASE_URL")
     thinking = deepseek_thinking_enabled(config)
     readable_devices = frozenset(environment.command_catalog)
     from anthill.agents.workspace import WorkspaceConfig
     workspace = WorkspaceConfig.load(config)
+    if native:
+        if case.question_number != 81:
+            raise ValueError("The offline model fixture covers Q81 only")
+        workspace = WorkspaceConfig(workspace_enabled=True, bash_enabled=True,
+            observation_body_projection=False, observation_summary_projection=False)
     registered = roles or AgentRoleRegistry.from_package(workspace=workspace)
     roles = AgentRoleRegistry(
         replace(registered.get(name), instructions=registered.get(name).instructions + _replay_guidance())
         for name in registered.ids()
     )
-    context_limit = _positive_int(config, "ANTHILL_MODEL_CONTEXT_TOKENS", 0)
+    context_limit = 1000000 if native else _positive_int(config, "ANTHILL_MODEL_CONTEXT_TOKENS", 0)
     if context_limit < 1:
         raise ValueError("ANTHILL_MODEL_CONTEXT_TOKENS is required for model execution.")
     max_output_tokens = _positive_int(config, "ANTHILL_MAX_OUTPUT_TOKENS", 0) or None
     app_input_limit = config.get("ANTHILL_MAX_INPUT_BYTES")
-    if provider_input_token_count is None and (directory := config.get("ANTHILL_TOKENIZER_DIR")):
+    if not native and provider_input_token_count is None and (directory := config.get("ANTHILL_TOKENIZER_DIR")):
         if not args.model:
             raise ValueError("Set --model or OPENAI_MODEL to match ANTHILL_TOKENIZER_DIR")
         provider_input_token_count = _local_counter(directory, thinking=thinking)
-    if provider_input_token_count is None and (args.model or "").startswith(
+    if not native and provider_input_token_count is None and (args.model or "").startswith(
         ("gpt-", "openai/gpt-")
     ):
         provider_input_token_count = _gpt_counter(args.model)
 
-    def backend(trace: DiagnosisTrace, roles: AgentRoleRegistry) -> OpenAIStructuredModel:
+    def backend(trace: DiagnosisTrace, roles: AgentRoleRegistry):
+        if native:
+            from anthill.infrastructure.agent_backends.harness import HarnessBackend
+            from anthill.ctbench.mock_q81 import Q81Model
+            return HarnessBackend(config.get("DSH_BIN") or "", Q81Model(),
+                                  args.run_dir / "dsh.jsonl" if args.archive_sdk else None)
+        from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
         return OpenAIStructuredModel(
             trace, api_key=api_key, base_url=base_url, model=args.model, deepseek_thinking=thinking,
             roles=roles, context_limit_tokens=context_limit, max_output_tokens=max_output_tokens,
@@ -311,6 +321,7 @@ def recover_interrupted_run(directory: Path, reason: str) -> CaseRunResult:
     store = SQLiteDomainStore(directory / "state.sqlite3")
     with store.transaction(write=False) as tx:
         case_id, = tx.case_ids()
+    from anthill.host.loop import recover_terminal
     recover_terminal(store, case_id, external_reason=reason)
     result = finalize_diagnosis(store, case_id, allow_model_raw_output=True)
     _write_result(directory, result)
@@ -380,6 +391,8 @@ async def run(
         except (DomainError, OSError, SQLiteError, ValueError) as exc:
             print(f"ctbench: topology export: {exc}", file=sys.stderr)
             return 2
+    if getattr(args, "runtime", "anthill") == "dsh-mock" and result.status != CaseStatus.COMPLETED:
+        return 2
     return 2 if result.status is CaseStatus.FAILED or result.presentation_error else 0
 
 
@@ -399,6 +412,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Keep private, redacted SDK HTTP samples in the fresh run directory")
     parser.add_argument("--no-case-call-limit", action="store_true",
                         help="Disable the call-count cap with verification_research=True.")
+    parser.add_argument("--runtime", choices=("anthill", "dsh-mock"), default="anthill")
     parser.add_argument("--model")
     parser.add_argument("--timeout", type=float, default=10)
     parser.add_argument("--probe", nargs=2, metavar=("DEVICE", "COMMAND"))
@@ -445,8 +459,9 @@ def _run_in_directory(
             prefix=f"{run_id}-", suffix=f"-Q{case.question_number}", dir=directory.parent,
         ))
     print(f"ctbench_run_dir={directory.resolve()}", flush=True)
+    args.run_dir = directory
     archive = (archive_sdk_http(directory, config.get("OPENAI_API_KEY"))
-               if args.archive_sdk and not args.probe else nullcontext())
+               if args.archive_sdk and not args.probe and args.runtime == "anthill" else nullcontext())
     with archive:
         return asyncio.run(run(args, case, directory, config, roles=None))
 

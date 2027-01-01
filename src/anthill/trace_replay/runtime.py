@@ -3,7 +3,7 @@
 import json
 from collections import Counter
 
-from anthill.context.history import message_view
+from anthill.context.messages import message_view
 from anthill.entrypoints.presentation import present_case
 from anthill.evidence.raw_outputs import RawOutputError
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore

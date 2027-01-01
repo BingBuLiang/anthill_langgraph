@@ -57,7 +57,7 @@ class ObservationVisibility:
         self.tx, self.case_id, self.actor = tx, case_id, actor
 
     def _current(self):
-        from anthill.context.working_set_facts import Indeterminate, read_attempts
+        from anthill.evidence.delivery import Indeterminate, read_attempts
 
         try:
             turn = self.tx.instances(self.case_id)[self.actor]["turn"]
@@ -70,7 +70,7 @@ class ObservationVisibility:
         from hashlib import sha256
         from json import dumps
         from anthill.context.material_ranges import Ranges, Source, Span
-        from anthill.context.working_set_facts import (
+        from anthill.evidence.delivery import (
             Indeterminate, current_material, delivered_actions, feedback_material,
         )
 
@@ -105,7 +105,7 @@ class ObservationVisibility:
             return False
 
     def evidence_search(self, key):
-        from anthill.context.working_set_facts import Indeterminate, delivered_actions
+        from anthill.evidence.delivery import Indeterminate, delivered_actions
 
         current = self._current()
         if current is None:
@@ -124,7 +124,7 @@ class ObservationVisibility:
 
     def search(self, request, sources):
         from anthill.context.material_ranges import Ranges, Source, Span
-        from anthill.context.working_set_facts import (
+        from anthill.evidence.delivery import (
             Indeterminate, current_material, delivered_actions, feedback_material,
         )
         from anthill.contracts.base import strict_json

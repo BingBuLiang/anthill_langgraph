@@ -7,6 +7,10 @@ from re import fullmatch
 from pydantic import ValidationError
 
 from anthill.case.tools import public_result_issue
+from anthill.context.messages import (
+    message_view as message_view, project_message as project_message,
+    system_view as system_view, visible_message as visible_message,
+)
 from anthill.context.feedback import protocol_rejection
 from anthill.context.material_ranges import Ranges, Source, Span
 from anthill.context.recall import interaction_page, observation_card, turn_refs
@@ -22,7 +26,6 @@ from anthill.evidence.sources import (
 )
 from anthill.host.history import (
     COGNITION_WRITE_EVENTS,
-    VERIFIER,
     material_delivered,
     recipient_message,
     source_only_refs,
@@ -33,7 +36,7 @@ from anthill.host.policy import (
 from anthill.reasoning.graph import load_task_graph
 from anthill.topology.pool import Edge, Node, TopologyPool, content as topology_content
 from anthill.topology.query import source_lookup
-from anthill.topology.versions import topology_id, topology_rows, topology_version
+from anthill.topology.versions import topology_rows, topology_version
 from anthill.tools.feedback import action_feedback, action_result
 
 _RAW_ACTIONS = OBSERVATION_READ_ACTIONS | {"read_cli"}
@@ -1150,83 +1153,6 @@ def _project_feedback(event):
                 "Same page. No next page in this search. Use existing matches or change the query."
             )
     return {**event, "result": value}
-
-
-def visible_message(message, resolve):
-    """Filter exact pins and withhold associated text when its disclosure cannot be proven."""
-    def allowed(ref):
-        try:
-            return resolve(ref) == ref
-        except PermissionDenied:
-            return False
-
-    visible = dict(message)
-    for field in ("references", "targets"):
-        if field in message:
-            visible[field] = [pin for pin in message[field] if allowed(pin)]
-            if len(visible[field]) != len(message[field]):
-                visible[field + "_withheld"] = True
-                visible["body_withheld"] = True
-    if message.get("hypothesis") and not allowed(message["hypothesis"]):
-        visible.pop("hypothesis")
-        visible["body_withheld"] = True
-    if visible.get("body_withheld"):
-        for field in ("reason", "instruction", "note", "coverage", "verdict"):
-            visible.pop(field, None)
-    return visible
-
-
-def system_view(tx, case_id, event, *, authorize=None):
-    """Keep execution failures in the audit. Only live notices offer a new delegation."""
-    if event.get("kind") != "closed" or event.get("outcome") != "FAILED":
-        return event
-    target = tx.instances(case_id)[event["actor"]]
-    if target["capability"] != VERIFIER:
-        return event
-    notice = {
-        "kind": "closed", "request_id": event["request_id"], "outcome": "FAILED",
-        "reason_code": "VERIFICATION_UNAVAILABLE",
-        "guidance": "Independent verification did not complete. No REPORT was produced. "
-                    "The hypothesis remains unverified by this request.",
-    }
-    if authorize is not None:
-        # A fresh request may create a verifier after the previous one terminated.
-        caller = tx.message(case_id, event["request_id"])["sender"]
-        notice["can_request_again"] = (
-            tx.instances(case_id)[caller]["status"] != "DONE"
-            and authorize(tx, case_id, caller, "request", VERIFIER)
-        )
-    return notice
-
-
-def message_view(message):
-    """Only message reference fields contain Host topology pins."""
-    return {**message, **{
-        field: [topology_id(ref) for ref in message[field]]
-        for field in ("references", "targets") if field in message
-    }}
-
-
-def project_message(tx, case_id, message, pin, resolve):
-    if not message.get("verdict"):
-        return visible_message(message, pin)
-    basis = tx.message(case_id, message["message_id"], include_basis=True)["claim_basis"]
-
-    def citation(ref):
-        if ref.startswith("claim:"):
-            proof = basis.get(ref)
-            if not proof:
-                return None
-            try:
-                for source in proof["evidence"]:
-                    evidence_source(tx, case_id, source)
-            except DomainError:
-                return None
-            if resolve(tx, case_id, message["sender"], ref) != ref:
-                return None
-        return pin(ref)
-
-    return visible_message(message, citation)
 
 
 def read(tx, case_id, actor, *, kinds=None):

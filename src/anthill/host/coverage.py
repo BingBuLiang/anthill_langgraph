@@ -25,7 +25,7 @@ from anthill.topology.query import source_lookup
 
 
 def _pending_source(tx, case, event, devices, delivered):
-    from anthill.context.working_set_facts import feedback_material
+    from anthill.evidence.delivery import feedback_material
 
     legacy = "feedback" not in event
     if legacy:

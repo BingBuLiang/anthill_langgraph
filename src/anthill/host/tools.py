@@ -12,7 +12,7 @@ from pydantic_core import to_json
 from anthill.communication.tools import MESSAGE_TOOLS
 from anthill.contracts.base import DuplicateJSONKey, StrictModel, strict_json
 from anthill.host.exceptions import ModelCallFailed
-from anthill.host.history import VERIFIER
+from anthill.host.history import GENERAL, SCOPING, VERIFIER
 from anthill.host.validation import compact_schema, schema_issue, validation_detail
 
 
@@ -247,6 +247,24 @@ _declare_action_metadata()
 
 def enabled_actions(tool_tags):
     return MESSAGE_TOOLS.keys() | (ACTIONS.keys() & set(tool_tags))
+
+
+def hidden_actions(tool_tags, capability, *, owner, inbound, outbound):
+    """Shared Host menu constraints for an active assignment."""
+    hidden = ACTIONS.keys() - enabled_actions(tool_tags)
+    if capability == SCOPING:
+        hidden.add("request")
+    if capability in {SCOPING, GENERAL}:
+        hidden.add("inform")
+    if capability in {GENERAL, VERIFIER}:
+        hidden.add("handoff")
+    if not inbound:
+        hidden.add("report")
+    if not outbound:
+        hidden.add("cancel_request")
+    if not owner:
+        hidden.update(("handoff", "save_diagnosis", "finish_diagnosis"))
+    return hidden
 
 
 def action_tools(capability=None):

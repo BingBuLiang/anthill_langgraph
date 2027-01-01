@@ -1,23 +1,3 @@
-- id: session-log-deepseek
-  config:
-    enabled: false
-- id: tool-fs
-  disabled: true
-- id: persistent-bash
-  disabled: true
-- id: persistent-pwsh
-  disabled: true
-- id: terminal-bash
-  disabled: true
-- id: terminal-pwsh
-  disabled: true
-- id: working-directory-context
-  disabled: true
-- insert:
-    - id: anthill-domain
-      name: PLUGIN_PATH
-- id: plugin-package-inventory-deepseek
-  disabled: true
 # Exercise pressure compaction on synthetic input in a short offline run.
 - id: compaction-basic
   config:

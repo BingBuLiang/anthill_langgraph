@@ -5,7 +5,7 @@ from collections import Counter
 
 from anthill.context.feedback import STALL_ROUNDS
 from anthill.context.material_ranges import Ranges, Source, Span
-from anthill.context.working_set_facts import read_attempts
+from anthill.evidence.delivery import read_attempts
 from anthill.evidence.raw_outputs import RawOutputError
 from anthill.evidence.sources import verified_restore
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, ObservationRecord

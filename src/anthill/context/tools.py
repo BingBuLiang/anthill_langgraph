@@ -2,7 +2,6 @@ from typing import Annotated
 
 from pydantic import Field, StringConstraints
 
-from anthill.context.recall import actor_recall
 from anthill.contracts.base import ProposalText, StrictModel
 from anthill.host.budget import BudgetResource, charge
 from anthill.host.history import material_delivered
@@ -32,6 +31,7 @@ class RecallContext(StrictModel):
 
 
 def recall(tx, case_id, actor, selection: RecallContext, *, snapshot, recalled_message, interaction):
+    from anthill.context.recall import actor_recall
     charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
     pin = bind_topology(tx, case_id, actor, selection.ref, material_delivered(tx, case_id, actor), field="ref")
     graph = snapshot(tx, case_id)[1] if pin else None

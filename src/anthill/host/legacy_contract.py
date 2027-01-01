@@ -40,6 +40,11 @@ from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS
 from anthill.tools.feedback import action_result
 
 
+READ_BLOCK_ROUNDS = 5
+READ_RECOVERY_ROUNDS = 10
+NO_PROGRESS_LIMIT = READ_BLOCK_ROUNDS + READ_RECOVERY_ROUNDS
+
+
 def topology_changed(event):
     return (event.get("runtime_facts") or {}).get("topology_changed") is True
 
@@ -74,7 +79,7 @@ PUBLIC_PERMISSION_GUIDANCE = EVIDENCE_GUIDANCE | NETWORK_GUIDANCE | CONTEXT_GUID
 def material_action(action):
     """Legacy read that can supply new raw material to the current context."""
     if action["outcome"] == "EXECUTED" and "feedback" in action:
-        from anthill.context.working_set_facts import feedback_material
+        from anthill.evidence.delivery import feedback_material
 
         return any(feedback_material(action))
     if action["outcome"] == "EXECUTED" and (action.get("runtime_facts") or {}).get("material_ref"):
@@ -218,7 +223,7 @@ def scoping_progress(event, *, by_id, seen, archive_intervals):
         seen.add(key)
         return True
     if "feedback" in event:
-        from anthill.context.working_set_facts import feedback_material
+        from anthill.evidence.delivery import feedback_material
 
         for row, _ in feedback_material(event):
             observation = by_id.get(row["observation_id"])

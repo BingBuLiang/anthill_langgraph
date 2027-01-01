@@ -20,7 +20,6 @@ from anthill.evidence.observations import ContextEpochs
 from anthill.host import budget as resources
 from anthill.host.budget import CASE_MODEL_SECONDS
 from anthill.case.results import valid_saved_results
-from anthill.host.loop import recover_terminal
 from anthill.host.runtime import check_recovery, execution_limits, recovery_state, run_diagnosis
 from anthill.infrastructure.diagnosis_trace import (
     DiagnosisTrace,
@@ -157,6 +156,7 @@ class VerificationCaseApplication:
         except TimeoutError:
             if deadline is None or time() < deadline:
                 raise
+            from anthill.host.loop import recover_terminal
             await to_thread(recover_terminal, store, case_id, external_reason="CASE_DEADLINE_REACHED")
             return await to_thread(recover_diagnosis_trace, store, case_id, allow_model_raw_output=self._allow_raw)
         network = connected.with_raw_outputs(store.raw_outputs(case_id))
