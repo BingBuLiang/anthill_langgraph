@@ -73,7 +73,7 @@ def attach_request(event, sample, digest):
         event["request_gap"] = "没有对应请求归档" if not sample else "归档与请求摘要不匹配"
         return
     event["audit"] = {
-        key: sample[key] for key in ("body_bytes", "body_sha256", "components") if key in sample
+        key: sample[key] for key in ("body_bytes", "body_sha256", "components", "wire_verified") if key in sample
     }
     body = sample.get("body")
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
@@ -82,3 +82,20 @@ def attach_request(event, sample, digest):
     compact = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
     event["audit"]["compact_matches_wire"] = hashlib.sha256(compact).hexdigest() == digest
     event["request"] = body
+
+
+def dsh_request(root, index, actor, digest):
+    """Only decode the original request after matching the recorded wire bytes."""
+    if not actor or not actor.isalnum():
+        return None
+    path = root / "sdk" / f"{index:04}-{actor}.request.json"
+    if not path.is_file():
+        return None
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        return None
+    try:
+        body = json.loads(data)
+    except ValueError:
+        return None
+    return dict(body=body, body_sha256=digest, body_bytes=len(data), wire_verified=True)

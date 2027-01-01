@@ -25,7 +25,7 @@ function composition(data){
 }
 function inputView(request,data){
   return '<h3>可用工具 · '+(data.tools?.length||0)+'</h3><div class="row">'+
-    (data.tools||[]).map(t=>'<span class="tag">'+esc(t.function?.name||t.type)+'</span>').join('')+'</div>'+
+    (data.tools||[]).map(t=>'<span class="tag">'+esc(t.function?.name||t.name||t.type)+'</span>').join('')+'</div>'+
     empty('列出本次声明的工具。tool_choice 等约束见调用参数，工具的实际准入由 Host 决定。')+
     fold('调用参数',data.settings)+fold('Tool Schema',data.tools)+
     '<h3>结构化输入与空间分布</h3>'+composition(data)+
@@ -56,7 +56,7 @@ function difference(ctx,data){
 function rawView(request,data){
   const meta=request.audit||{}
   return '<h3>SDK Request · '+jump(request.step)+'</h3>'+
-    empty(meta.compact_matches_wire?'归档 JSON 紧凑编码与请求 SHA-256 一致。':
+    empty(meta.wire_verified?'DSH 请求文件原始字节与请求 SHA-256 一致。':meta.compact_matches_wire?'归档 JSON 紧凑编码与请求 SHA-256 一致。':
       '归档元数据与请求摘要匹配。归档可能已脱敏或重排，无法还原原始字节流。')+
     fold('归档元数据与字节数',meta)+fold('完整 SDK Request · 归档 JSON',request.request)+
     data.messages.map((m,i)=>fold('['+i+'] '+m.role, m.content)).join('')
@@ -134,6 +134,14 @@ function outcomeView(ctx){
 }
 function presentationView(request){
   const p=request.raw.payload?.presentation
+  if(workspaceRun){
+    const results=profile(request)?.sections.get('工具回执')||[]
+    const receipts=past.filter(e=>e.agent===request.agent&&e.kind==='material_delivered'&&e.step<request.step)
+    return '<h3>DSH · 本次输入中的工具回执</h3>'+
+      empty('SDK 记录显示发送内容。下方按实例单列请求之前的 Host 交付记录，不能据此推断原文仍在本次输入中。')+
+      results.map(r=>fold(r.path+' · '+r.value.tool_use_id,r.value)).join('')+
+      '<h3>此前的原文交付</h3>'+receipts.map(e=>'<div>'+jump(e.step)+esc(e.raw.raw_spans?.join(' · '))+'</div>').join('')
+  }
   if(!p)return ''
   const checkpoint=past.findLast(e=>e.kind==='context_checkpoint'&&e.step<request.step&&
     e.raw.state?.checkpoint_ref===p.checkpoint_ref&&e.raw.input_digest===p.input_digest)?.raw
@@ -184,9 +192,9 @@ function contextPanel(){
     empty('不从终态知识或历史输出拼装请求。后续采集可启用 CTBench SDK 归档，按请求摘要关联脱敏正文。')+
     presentationView(request)
   else if(contextTab==='同角色差分')body=difference(ctx,data)
-  else if(contextTab==='上下文')body=presentationView(request)+projectionDetails(ctx,data)
+  else if(contextTab==='上下文')body=presentationView(request)+(workspaceRun?'':projectionDetails(ctx,data))
   else if(contextTab==='SDK 原文')body=rawView(request,data)
-  else body=(request.audit?.compact_matches_wire?'':empty('当前显示脱敏归档。紧凑编码与原始字节摘要不同，字节级原文不可还原。'))+inputView(request,data)
+  else body=(request.audit?.wire_verified||request.audit?.compact_matches_wire?'':empty('当前显示脱敏归档。紧凑编码与原始字节摘要不同，字节级原文不可还原。'))+inputView(request,data)
   pane.innerHTML=top+steps+summary+header+'<nav>'+tabs.map(t=>rowButton('context',t,contextTab)).join('')+'</nav>'+
     '<div id="contextBody">'+body+'</div>'
 }
@@ -233,7 +241,7 @@ function choiceEvidence(ctx){
     else if(value&&typeof value==='object')for(const [k,v] of Object.entries(value))collect(v,k,items)
   }
   return '<h3>工具选择与请求内可核对的引用</h3>'+reply.attempts.map(t=>{
-    const schema=data.tools?.find(s=>s.function?.name===t.name)
+    const schema=data.tools?.find(s=>(s.function?.name||s.name)===t.name)
     const refs=new Set()
     collect(t.args,'',refs)
     const matches=[...refs].map(ref=>{

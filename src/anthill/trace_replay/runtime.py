@@ -9,7 +9,7 @@ from anthill.evidence.raw_outputs import RawOutputError
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 from .events import ROLES
-from .parser import attach_request, sdk
+from .parser import attach_request, dsh_request, sdk
 from .runtime_changes import project
 
 
@@ -72,10 +72,36 @@ def normalize(tx, case_id, trace, sdk_root):
         if kind == "provider_request":
             requests += 1
             req = sdk(sdk_root, requests, "request") if sdk_root else None
+            if sdk_root and not req:
+                req = dsh_request(sdk_root, requests, actor, p.get("wire_sha256"))
             attach_request(e, req, p.get("wire_sha256"))
             if "audit" in e:
                 sdk_indices[turn, p.get("attempt"), p["wire_sha256"]] = requests
         if kind == "provider_response":
+            # DSH journals accounting just before the corresponding invocation.
+            if step >= 4 and p.get("usage_tokens") is None:
+                invocation, request = trace[step - 3 : step - 1]
+                meter_step = step - 3
+                while meter_step > 1 and trace[meter_step - 1]["kind"] == "topology_archived":
+                    meter_step -= 1
+                meter = trace[meter_step - 1]
+                if (
+                    meter["kind"] == "harness_request"
+                    and meter.get("actor") == actor
+                    and meter.get("simulated") is False
+                    and not meter.get("compact")
+                    and invocation["kind"] == "invoked"
+                    and invocation.get("actor") == actor
+                    and invocation.get("turn") == turn
+                    and request["kind"] == "provider_request"
+                    and request["payload"].get("turn") == turn
+                    and p.get("wire_sha256")
+                    and request["payload"].get("wire_sha256") == p["wire_sha256"]
+                ):
+                    incoming, outgoing = meter["input_tokens"], meter["output_tokens"]
+                    e["usage"] = dict(prompt_tokens=incoming, completion_tokens=outgoing,
+                                      total_tokens=incoming + outgoing)
+                    e["meter_step"] = meter_step
             sequence = sdk_indices.get((turn, p.get("attempt"), p.get("wire_sha256")))
             if sequence is not None:
                 sample = sdk(sdk_root, sequence, "response") or {}
@@ -149,6 +175,12 @@ def build_runtime(db_path, case_id, *, sdk_root=None):
         observations = {}
         for obs in tx.observations(case_id):
             row = obs.model_dump(mode="json")
+            acquisition = tx.acquisition(case_id, obs.observation_id)
+            if acquisition and acquisition.executor == "ctbench-workspace":
+                prefix, _, tail = acquisition.acquisition_id.partition(":")
+                snapshot, _, path = tail.partition(":")
+                if prefix == "ctbench-workspace" and snapshot and path:
+                    row.update(snapshot_id=snapshot, workspace_path=path)
             row["streams"] = {}
             for ref in obs.outputs:
                 if ref.stream not in ("stdout", "stderr"):

@@ -48,7 +48,7 @@ function subject(row){
 function profile(e){
   if(!e?.request)return null
   if(profiles.has(e))return profiles.get(e)
-  const {messages,tools,...settings}=e.request
+  const {messages,tools,system,...settings}=e.request
   const parts=[],windows=[],sections=new Map(),occurrence=new Map()
   function add(name,path,value,identity=path){
     const key=name+' / '+identity
@@ -115,8 +115,15 @@ function profile(e){
     })
   }
   let user={}
+  if(system!=null)add('System Prompt','system',system)
   messages.forEach((message,i)=>{
     const path='messages['+i+']', content=parsed(message.content)
+    if(Array.isArray(content)){
+      content.forEach((block,j)=>add(block?.type==='tool_result'?'工具回执':'交互历史',
+        path+'.content['+j+']',block,block?.tool_use_id||block?.id||path+'/'+j))
+      if(message.role==='user'&&i===messages.length-1)user=content
+      return
+    }
     if(message.role==='system'||message.role==='developer'){
       add('System Prompt',path,message,message.role)
     }else if(message.role==='user'&&i===messages.length-1&&content&&typeof content==='object'&&!Array.isArray(content)){

@@ -20,8 +20,8 @@ def analyze(events):
             a["calls"].append(i)
             quiet.append(i)
         if e["kind"] in ("llm_finished", "provider_response"):
-            usage = p.get("usage") or {}
-            if e["kind"] == "provider_response":
+            usage = e.get("usage") or p.get("usage") or {}
+            if e["kind"] == "provider_response" and not usage:
                 total, prompt = p.get("usage_tokens"), p.get("prompt_tokens")
                 usage = dict(
                     total_tokens=total,

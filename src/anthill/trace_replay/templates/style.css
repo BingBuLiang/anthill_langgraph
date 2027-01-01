@@ -115,3 +115,10 @@ dialog .json-tree{max-height:68vh;font-size:14px}
 .active-observation,.read-window{background:#ffe3e5;color:#68242c}
 .evidence-selection{background:#ffe36b;color:#493700}
 #summary .read-window,#summary .evidence-selection{padding:2px 6px;border-radius:4px;font-size:12px}
+#tabs{flex-wrap:wrap}
+.file{padding:7px;border-bottom:1px solid var(--line);font:13px/1.6 monospace}
+.file b{color:var(--teal);display:inline-block;min-width:48px}
+.file[open]{background:#f2f9f8}
+#fileFilter{width:100%;margin:10px 0}
+#registrations{max-height:32vh;overflow:auto;border-bottom:1px solid var(--line);margin-bottom:12px}
+.registration{padding:5px 0;border-top:1px solid var(--line);font-size:13px}

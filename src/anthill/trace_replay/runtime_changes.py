@@ -320,6 +320,10 @@ def project(case_id, events, observations, spans, notes):
             for key, obj in objects.items():
                 put(group, entity_ref(group, key), obj.model_dump(mode="json"))
 
+    files = {
+        (obs["snapshot_id"], obs["workspace_path"]): oid
+        for oid, obs in observations.items() if obs.get("workspace_path")
+    }
     archives = _archives(events)
     for index, event in enumerate(events):
         raw = event["raw"]
@@ -329,6 +333,16 @@ def project(case_id, events, observations, spans, notes):
         oid = event.get("observation_id") or (
             result.get("observation_id") if isinstance(result, dict) else None
         ) or facts.get("observation_id")
+        if raw["kind"] == "topology_capture" and raw.get("observation_id") in observations:
+            captured = raw["observation_id"]
+            put("obs", captured, observations[captured])
+        if raw["kind"] == "action" and name == "bash" and isinstance(result, dict):
+            event["files"] = {}
+            for path in facts.get("accessed") or ():
+                source = files.get((result.get("snapshot_id"), path))
+                event["files"][path] = source
+                if source:
+                    put("obs", source, observations[source])
         if raw["kind"] == "action" and oid in observations:
             obs = observations[oid]
             if name == "read_cli":
