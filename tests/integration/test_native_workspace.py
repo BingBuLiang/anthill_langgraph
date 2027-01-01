@@ -435,6 +435,23 @@ def test_settings_and_role_menu():
         assert not {"search_observations", "search_evidence"} & set(roles.get(key).tool_tags)
 
 
+def test_workspace_evidence_examples_use_original_paths():
+    from anthill.evidence.tools import RecordEvidenceTool, WorkspaceEvidenceTool
+
+    examples = [
+        json.loads(line.split(": ", 1)[1])
+        for line in WorkspaceEvidenceTool.description.splitlines()
+        if "excerpt" in line and ": {" in line
+    ]
+    assert [len(example["line_ranges"]) for example in examples] == [1, 2]
+    for example in examples:
+        assert set(example) == {"path", "line_ranges"}
+        assert WorkspaceEvidenceTool.input_model.model_validate(example).path.startswith("DEVICE/")
+    assert "observation_id" in WorkspaceEvidenceTool.description
+    assert "snapshot_id" in WorkspaceEvidenceTool.description
+    assert '"observation_id":"O7"' in RecordEvidenceTool.description
+
+
 def test_dynamic_evidence(tmp_path):
     from types import SimpleNamespace
 
