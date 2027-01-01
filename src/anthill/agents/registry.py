@@ -9,7 +9,7 @@ from importlib.resources.abc import Traversable
 from types import MappingProxyType
 from typing import Self
 
-from anthill.agents.workspace import GUIDANCE, WorkspaceConfig
+from anthill.agents.workspace import BODY_GUIDANCE, GUIDANCE, SUMMARY_GUIDANCE, WorkspaceConfig
 from anthill.agents.models import AgentBlueprint, InvalidRoleConfiguration
 
 _REQUIRED_KEYS = {
@@ -48,9 +48,19 @@ class AgentRoleRegistry:
         disabled = set() if workspace.bash_enabled else {"bash"}
         if not workspace.legacy_search_tools_enabled:
             disabled.update(("search_observations", "search_evidence"))
+
         def configure(role):
             tags = tuple(tag for tag in role.tool_tags if tag not in disabled)
-            return replace(role, tool_tags=tags, instructions=role.instructions + (GUIDANCE if "bash" in tags else ""))
+            instructions = role.instructions
+            if "bash" in tags:
+                instructions += GUIDANCE
+            elif "read_observation" in tags:
+                if workspace.observation_summary_projection:
+                    instructions += SUMMARY_GUIDANCE
+                if workspace.observation_body_projection:
+                    instructions += BODY_GUIDANCE
+            return replace(role, tool_tags=tags, instructions=instructions)
+
         return cls(configure(registered.get(key)) for key in registered.ids())
 
     @classmethod

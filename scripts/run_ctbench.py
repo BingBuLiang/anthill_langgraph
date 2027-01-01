@@ -209,17 +209,6 @@ async def _diagnose(
     def configure(role):
         instructions = role.instructions
         if native:
-            # The SDK owns history. Its menu has no legacy projection checkpoint.
-            instructions = "\n".join(
-                line for line in instructions.split("\n") if not line.startswith("**观测索引**")
-            ).replace("，用 `recall_context` 恢复历史上下文", "").replace(
-                "（内容不全时用 `recall_context` 恢复）", "（缺少必要信息时向委托方确认）"
-            )
-            instructions = re.sub(
-                r"`observation_bodies` 展示原始观测片段，.*?用 `read_evidence` 补读。",
-                "在工作区按原始文件和行号定位观测。若缺少原文，用 `read_evidence` 补读。",
-                instructions,
-            )
             instructions += (
                 "\nIndependent calls may share a turn. Put any control transfer last. "
                 "Check Bash exit codes and output. A grep miss alone does not prove absence. "

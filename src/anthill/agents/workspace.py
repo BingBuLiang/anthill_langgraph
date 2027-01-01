@@ -36,6 +36,15 @@ class WorkspaceConfig(BaseModel):
         return cls.model_validate(data)
 
 
+SUMMARY_GUIDANCE = """
+按 `observation_summary` 中的设备和命令定位 `observation_id`，用 `read_observation` 回查原文。
+`visible_ranges` 和 `delivered_ranges` 分别表示当前可见和此前已交付的完整行范围，省略表示空。索引不能证明已阅读或已验证。
+"""
+
+BODY_GUIDANCE = """
+`observation_bodies` 只展示观测片段，重叠的 `evidence_refs` 可能覆盖片段之外的行，缺少完整原文时用 `read_evidence` 补读。
+"""
+
 GUIDANCE = """
 ## Diagnostic Workspace
 You have an independent filesystem workspace.
@@ -43,14 +52,16 @@ Bash starts in /workspace/observations, the authorized read-only DEVICE/FILE.txt
 Inventory, selected topology and skills are read-only sibling directories.
 Search across devices as leads warrant.
 Use grep, rg, find, diff, awk, sed or Python.
+In Bash purpose, explain what this check could change and what remains unclear on a repeat read.
 For targeted excerpts, use `cat -n DEVICE/FILE.txt | sed -n '10,20p'` to keep original line numbers.
 Numbering after slicing restarts at 1 and can misidentify the source lines.
-Use read_cli for missing or fresh state.
+Use read_cli for missing or fresh state and list_commands when unsure of the command.
 Availability, successful commands and empty searches alone prove neither coverage nor absence.
 Filtered and derived output is not evidence.
-Use record_evidence with observation_id or path relative to observations and original line_ranges.
-For changing materials supply the snapshot_id from bash.
-If coverage is missing, use read_evidence for the listed IDs and retry after receiving the text.
+Use record_evidence with observation_id or a path relative to observations, without ./, and original 1-based inclusive line_ranges.
+For example, {"path":"DEVICE/FILE.txt","line_ranges":[[10,20],[35,40]]} registers two separate excerpts.
+For changing captures, supply the snapshot_id from Bash and reread the source after a snapshot conflict.
+To check a missing span, call read_evidence with {"evidence_id":"E3"} for the relevant ID and inspect the full text before citing it.
 Recheck truncated results.
 Use your private writable /workspace/work for optional notes, scripts and intermediate results.
 Files persist across turns, requests and suspension of this instance.

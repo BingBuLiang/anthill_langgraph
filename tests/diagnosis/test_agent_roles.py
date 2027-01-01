@@ -5,7 +5,7 @@ import pytest
 
 from anthill.agents.models import InvalidRoleConfiguration
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.agents.workspace import WorkspaceConfig
+from anthill.agents.workspace import BODY_GUIDANCE, GUIDANCE, SUMMARY_GUIDANCE, WorkspaceConfig
 from anthill.case.result import FaultLocation
 
 PROMPT_FILES = {
@@ -54,7 +54,9 @@ def test_packaged_role_uses_full_prompt(role_id: str) -> None:
     definition = registry.blueprint(role_id)
     prompts = Path(__file__).resolve().parents[2] / "src/anthill/agents/definitions"
     assert definition.description == ROLE_DUTIES[role_id]
-    assert definition.instructions == (prompts / PROMPT_FILES[role_id]).read_text("utf-8")
+    source = (prompts / PROMPT_FILES[role_id]).read_text("utf-8")
+    assert AgentRoleRegistry.from_directory(prompts).get(role_id).instructions == source
+    assert definition.instructions == source + SUMMARY_GUIDANCE + BODY_GUIDANCE
     override = registry.blueprint(role_id, model="custom-model")
     assert override.model == "custom-model"
     assert override.configuration_fingerprint != definition.configuration_fingerprint
@@ -262,3 +264,65 @@ def test_obsolete_role_resource_fields_are_rejected(tmp_path, key, declaration):
     (tmp_path / "scoping.toml").write_text(f"{config}\n{declaration}\n", encoding="utf-8")
     with pytest.raises(InvalidRoleConfiguration, match=rf"unknown fields.*{key}"):
         AgentRoleRegistry.from_directory(tmp_path)
+
+
+@pytest.mark.parametrize("role_id", PROMPT_FILES)
+def test_workspace_keeps_demo_and_decisions_without_legacy_projection(role_id):
+    config = WorkspaceConfig.load({
+        "ANTHILL_WORKSPACE_ENABLED": "true",
+        "ANTHILL_BASH_ENABLED": "true",
+        "ANTHILL_LEGACY_SEARCH_TOOLS_ENABLED": "false",
+    })
+    packaged = AgentRoleRegistry.from_package().get(role_id).instructions
+    system = AgentRoleRegistry.from_package(workspace=config).get(role_id).instructions
+    prompts = Path(__file__).resolve().parents[2] / "src/anthill/agents/definitions"
+    source = (prompts / PROMPT_FILES[role_id]).read_text("utf-8")
+    demo = source.split("### 1.4 ", 1)[1].split("## 2. ", 1)[0]
+    assert "仅示意，不作本案证据或固定顺序" in demo
+    flow = source.split("### 2.1 ", 1)[1].split("##", 1)[0]
+    assert re.findall(r"^(\d+)\. \[", flow, re.MULTILINE) == list("1234567")
+    assert system == source + GUIDANCE
+    assert "observation_summary" in packaged
+    for field in (
+        "cognition.focus", "other_claims", "other_hypotheses", "continuations",
+        "unavailable_dependencies_of", "repetition_feedback", "search_evidence",
+        "projection-only", "observation_summary", "observation_bodies", "visible_ranges",
+        "delivered_ranges", "last_assessment_and_gap", "search_observations", "recall_context",
+    ):
+        assert field not in system
+    for field in ("observation_index.json", "/workspace/evidence/evidence.json", "read_evidence"):
+        assert field in system
+    assert system.count("## Diagnostic Workspace") == 1
+    for field in ("observations[ID].path", "cat -n", "line_ranges", "snapshot_id", "list_commands"):
+        assert field in system
+    if role_id == "diagnosis.verifier":
+        for field in ("graph.json", "history", "relations", "source", "target", "REQUEST"):
+            assert field in system
+        assert "直接用 Evidence 支撑/反驳 Claim 或假设前，你必须已收到对应的完整证据片段" in system
+
+
+def test_gda_traces_dependencies_and_tests_independent_failures():
+    config = WorkspaceConfig(workspace_enabled=True, bash_enabled=True)
+    system = AgentRoleRegistry.from_package(workspace=config).get("diagnosis.general").instructions
+    for field in (
+        "/workspace/cognition/graph.md", "graph.json", "hypotheses", "claims", "relations",
+        "history", "pending", "reports", "applicable", "/workspace/ledger/ledger.json",
+    ):
+        assert field in system
+    assert "逐层追溯 Claim" in system and "只算一份依据" in system
+    assert "配置存在或部分条件匹配不足以证明功能正常" in system
+    assert "其他故障修复后该偏差仍会独立妨碍业务" in system
+    assert "分别证明必要性和缺失事实" in system
+    assert "与在途假设冲突时保留反证" in system
+    assert "从原阻断点继续推演" in system and "下一步的输入" in system
+    assert "重新核对报告适用性" in system
+
+
+def test_scoping_preserves_port_context_and_selects_only_needed_references():
+    config = WorkspaceConfig(workspace_enabled=True, bash_enabled=True)
+    system = AgentRoleRegistry.from_package(workspace=config).get("diagnosis.scoping").instructions
+    assert "本端接口标题、邻居条目边界" in system
+    assert "不凭同名接口或邻接关系猜测" in system
+    assert "未知连接留空" in system and "不同端口的并行链路分别保留" in system
+    assert "若省略某设备或连接" in system and "不改变读取权限" in system
+    assert "直接交接已有拓扑 ID 无需重复取证" in system
