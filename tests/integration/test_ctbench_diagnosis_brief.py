@@ -87,3 +87,23 @@ def test_gda_prioritizes_delegation_without_prescribing_a_case():
         for line in system.split("## Diagnostic Workspace")[1].splitlines()
         if line
     )
+
+
+def test_gda_keeps_path_example_and_incremental_decision_flow():
+    config = WorkspaceConfig(workspace_enabled=True, bash_enabled=True)
+    system = AgentRoleRegistry.from_package(workspace=config).get(GENERAL).instructions
+    demo = system.split("### 1.4 ", 1)[1].split("## 2. ", 1)[0]
+    assert "仅示意，不作本案证据或固定顺序" in demo
+    assert "证伪条件" in demo and "立刻委托" in demo
+    assert "在 HVA 验证 H1 期间" in demo and "回程路由" in demo and "新建 **H2**" in demo
+    flow = system.split("### 2.1 ", 1)[1].split("### 2.2 ", 1)[0]
+    assert re.findall(r"^(\d\. \[.+?\])", flow, re.MULTILINE) == [
+        "1. [接收消息与工具反馈]",
+        "2. [业务推演与故障域定界]",
+        "3. [检查全局调查进展]",
+        "4. [认知更新]",
+        "5. [核对并保留依据]",
+        "6. [行动路由]",
+        "7. [反事实推理与全局覆盖检查]",
+    ]
+    assert "只执行受影响的步骤" in flow and "结案前" in flow

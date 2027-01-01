@@ -5,6 +5,7 @@ import pytest
 
 from anthill.agents.models import InvalidRoleConfiguration
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.agents.workspace import WorkspaceConfig
 from anthill.case.result import FaultLocation
 
 PROMPT_FILES = {
@@ -116,6 +117,27 @@ def test_diagnosis_prompt_separates_grounded_locations_from_task_output() -> Non
     assert "搜索一页未命中、命令失败、回显为空或未识别到功能，都不足以单独证明漏配" in instructions
     assert "报告的故障位置和因果过程不得超出证据及当前版本独立验证支持的范围" in instructions
     assert "READ_DEVICE_CONFIG" not in instructions
+
+
+def test_scoping_preserves_minimal_subgraph_demo_and_incremental_decisions():
+    config = WorkspaceConfig(workspace_enabled=True, bash_enabled=True)
+    system = AgentRoleRegistry.from_package(workspace=config).get("diagnosis.scoping").instructions
+    demo, flow = system.split("### 1.4 ", 1)[1].split("### 2.1 ", 1)
+    assert "仅示意，不作本案证据或固定顺序" in demo
+    assert "同一台 C 的两个不同接口" in demo and "不沿 C–D 支路继续扩查" in demo
+    assert "A–B–C–E–F" in demo and "不断言业务请求/响应实际经过这些节点" in demo
+    assert "physical_scope" in demo and "无需等整条路径查明" in demo
+    assert "已有信息足以交付时直接进入第 7 步" in flow
+    assert re.findall(r"^(\d\. \[.+?\])", flow, re.MULTILINE) == [
+        "1. [消息优先]",
+        "2. [确定物理范围]",
+        "3. [认知更新]",
+        "4. [判断交付条件]",
+        "5. [针对缺口补查]",
+        "6. [记录与修正]",
+        "7. [交接或回复]",
+    ]
+    assert "初始探索用 handoff" in flow and "用 report 回复原请求" in flow
 
 
 def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:
