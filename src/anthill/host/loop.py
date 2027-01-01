@@ -490,6 +490,24 @@ class PreparedTurn:
         return allowance(self.limits, time(), closing=not self.investigating())
 
 
+def hidden_actions(tool_tags, capability, *, owner, inbound, outbound):
+    """Shared Host menu constraints for an active assignment."""
+    hidden = ACTIONS.keys() - enabled_actions(tool_tags)
+    if capability == SCOPING:
+        hidden.add("request")
+    if capability in {SCOPING, GENERAL}:
+        hidden.add("inform")
+    if capability in {GENERAL, VERIFIER}:
+        hidden.add("handoff")
+    if not inbound:
+        hidden.add("report")
+    if not outbound:
+        hidden.add("cancel_request")
+    if not owner:
+        hidden.update(("handoff", "save_diagnosis", "finish_diagnosis"))
+    return hidden
+
+
 def _prepare_turn(
     store, case_id, actor, roles, authorize, resolve, project, tools, measure, *,
     defer_budget=False, sync_ledger=None,
@@ -575,19 +593,8 @@ def _prepare_turn(
                         "Do not infer absence or assume SUPPORTED."
                     ),
                 }
-        hidden = ACTIONS.keys() - enabled_actions(definition.tool_tags)
-        if row["capability"] == SCOPING:
-            hidden.add("request")
-        if row["capability"] in {SCOPING, GENERAL}:
-            hidden.add("inform")
-        if row["capability"] in {GENERAL, VERIFIER}:
-            hidden.add("handoff")
-        if not context["inbound"]:
-            hidden.add("report")
-        if not context["outbound"]:
-            hidden.add("cancel_request")
-        if actor != owner:
-            hidden.update(("handoff", "save_diagnosis", "finish_diagnosis"))
+        hidden = hidden_actions(definition.tool_tags, row["capability"], owner=actor == owner,
+                                inbound=context["inbound"], outbound=context["outbound"])
         guarded, blocked = [], 0
         basis = context["projection"].get("source_revision", {})
         history = tx.history(case_id, actor) if not handoff and not selected and basis else []

@@ -1,0 +1,91 @@
+# Anthill 独立调查工作区
+
+从仓库根目录运行。需要 Python 3.13、uv、zstd 和 Linux Docker daemon。macOS 上本次使用 Colima，用户主目录须允许 Docker 绑定挂载。镜像仅构建一次，运行时不拉取。未启动 Docker 或缺少镜像时，调查返回失败，不会在 Host 执行命令。
+
+## 初始化和离线验收
+
+```bash
+uv sync --python 3.13 --frozen --extra agents --extra dev
+source .venv/bin/activate
+export PYTHONPATH="$PWD/src:$PWD"
+export Q81="$PWD/../anthill_context_organization/.anthill/public_run/81"
+export BASE="$PWD/../anthill_delivery_contract"
+export ARCHIVE="$BASE/.anthill_runs_server4/Q81-native-1798774138497"
+export T1="$HOME/.codex/visualizations/2027/01/01/01a2cf55-30fd-71d2-a8ac-98a9b1b20daa/T1-Q81-THd7KA"
+docker build -t anthill-bash-worker native-bash
+python native-bash/replay.py "$Q81"
+python native-bash/isolation.py
+python native-bash/replay.py "$Q81" "$ARCHIVE" "$T1/results.csv"
+export SDK_SAMPLES="$(mktemp -d)"
+TEST_NATIVE_BASH=1 python -m pytest -qs tests/integration/test_native_workspace.py
+python -m pytest -q --continue-on-collection-errors
+```
+
+首个 replay 命令创建临时视图并核对 T1 全部文件摘要，退出即清理。第二个以原始会话为准，结果为逐次指标，不输出设备正文。SDK 样例只使用合成设备。矩阵输出依次为题号、组别、轮次、请求字节、总 Token 估算、摘要、正文、Bash、认知图、拓扑、历史、正文数及重复数。历史与工具结果存在包含关系。
+
+本机 Colima 的 Docker CLI 若不能直接拉取镜像，已缓存基础镜像时可在 Colima 中使用已有的构建代理。以下网络选项只用于镜像构建。
+
+```bash
+colima ssh -- bash -c 'cd native-bash && docker build --network host --build-arg HTTPS_PROXY --build-arg HTTP_PROXY --build-arg https_proxy -t anthill-bash-worker .'
+```
+
+## 运行 Q81
+
+使用同一份公开问题和经过授权的静态回显目录，目录名须为题号。仅在命令目录与 Case 授权完整表达访问限制时使用全量模式。外部服务器另有命令级禁读规则时，须先移除未获授权的材料或改用 collected。不要挂载 Benchmark 根目录。模拟服务器另开终端运行，需安装 CTBench_question/requirements.txt 中的 Flask。
+
+```bash
+uv pip install -r CTBench_question/requirements.txt
+python scripts/run_ctbench_server.py --port 18081 --data-root "$Q81/.."
+```
+
+无模型探针可在完成初始化的终端运行。
+
+```bash
+python scripts/run_ctbench.py "$Q81/../q81.json" --question 81 --server http://127.0.0.1:18081 --probe Site2-Leaf-S-01-B 'display ip interface brief'
+```
+
+以下两条命令会调用真实模型，仅在获准后使用。沿用外部 .env 的凭证、Case 时间和 Token 预算。两组固定 deepseek-flash，禁用 thinking 使现有后端提交 temperature=0，输出上限 6000。每次自动分配新的本地归档。选 A 或清除实验环境变量即可恢复原行为。
+
+```bash
+(set -a; source native-bash/A.env; python scripts/run_ctbench.py "$Q81/../q81.json" --question 81 --server http://127.0.0.1:18081 --dotenv "$BASE/.env" --archive-sdk)
+(set -a; source native-bash/D.env; python scripts/run_ctbench.py "$Q81/../q81.json" --question 81 --server http://127.0.0.1:18081 --dotenv "$BASE/.env" --archive-sdk)
+```
+
+## 配置和边界
+
+所有键均加 ANTHILL_ 前缀。运行配置由 Case execution limits 保存，完全默认的配置以缺省值表示。恢复时校验配置和静态快照摘要。
+
+| 键 | 默认值 | 含义 |
+|---|---|---|
+| WORKSPACE_ENABLED | false | 需要 Host 允许原始回显，开启路径证据 |
+| BASH_ENABLED | false | 依赖 Workspace 和角色 tool_tags |
+| WORKSPACE_SCOPE | authorized_snapshot | CTBench 全授权材料或 collected 已采集成功材料。动态环境按已采集处理 |
+| OBSERVATION_BODY_PROJECTION | 未开启工作区时 true，开启时 false | 关闭普通正文常驻，保留新请求交付及必要证据 |
+| OBSERVATION_SUMMARY_PROJECTION | 同上 | 控制全量观测摘要 |
+| BASH_EXECUTOR / BASH_ISOLATION | dsh / docker | 仅支持此组合 |
+| BASH_TIMEOUT_SECONDS | 30 | 1 至 120 秒，单次 timeout_ms 可为 100 至 120000 |
+| LEGACY_SEARCH_TOOLS_ENABLED | true | 控制 search_observations 和 search_evidence |
+
+B 组在 D 基础上将 scope 改为 collected 并开启两类投影。C 组仅开启两类投影。模型可在 /workspace/observations 直接搜索，路径登记示例为 `{"path":"DEVICE/ip_addr.txt","line_ranges":[[1,3]]}`。动态视图须同时提供 Bash 返回的 snapshot_id。完整版本变化后重新读取，旧 Evidence 保持原始归档引用。CLI 原始内容和调查结果经不同通道传递，Bash 不产生阅读回执。stdout 和带标记的 stderr 由上游合并显示，超过每流 64 KiB 时检查截断通知和临时文件。
+
+每个实例首次 Bash 启动 Docker Worker。另一个只运行 sleep 的隔离容器只读挂载该实例的 128 MiB tmpfs 卷，以便 Worker 崩溃后保留文件。私有目录跨轮和挂起有效，环境变量与 Shell 当前目录不跨命令。每个实例另有 128 MiB /tmp。DONE 和 Case 退出销毁容器及卷，不归档私有笔记。Host 被强杀或 Docker daemon 重启后的恢复不在保证范围内。技能目录只提供目录索引，正文仍用 load_skill。拓扑文件反映该实例最近通过校验的输入。
+
+执行链沿用 T1 的 Cordis 插件装配、shell.resolve / execute / result 和未改动的 render.ts。上游为 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 0.4.0-rc.2，MIT 见 LICENSE.dsh。Linux 嵌套沙箱报告部分执行并拒绝临时写入，因此使用 dsh-bash-local 和 dsh-subprocess-local，由 Docker 隔离。依赖与完整性摘要见 package-lock.json。
+
+## 完整 DSH Runtime 离线实验（优先）
+
+独立入口，不启动原有 Anthill Loop。先按上文完成 uv 和 Docker 初始化。使用 Node 24.21.0、T1 已装的 @deepseek-ai/dsh 0.4.0-rc.2 及 [官方 Python SDK](https://github.com/deepseek-ai/deepseek-harness/tree/master/python/sdk) 0.3.0rc2（MIT）。Python 包与本次下载的 master 对应 Python 源码相同，Node 与 SDK 版本独立。SDK 显式指定 dsh_bin，跳过绑定的另一版 runtime-bin。若重做 uv sync，需要重装 SDK。
+
+```bash
+uv pip install --no-deps 'deepseek-harness-sdk==0.3.0rc2'
+export DSH_BIN="$T1/node_modules/.bin/dsh"
+export TRACE="$(mktemp -d)/trace"
+python native-bash/runtime/probe.py "$TRACE"
+wc -l "$TRACE"/*.jsonl
+```
+
+不依赖 T1 路径，也可把 DSH_BIN 指向另一个同版本 npm 安装的 node_modules/.bin/dsh。脚本检查包名与版本。只用合成 LEFT/RIGHT 数据、固定动作的本地 Messages API 和假密钥，不能用于生产。输出目录须为新路径，可省略。requests、responses 和 notifications 分别记录模型请求体、SSE 响应、SDK 通知。测试模拟用量按请求字节除三向上取整，输出固定 20，最多 32 次，含压缩合计 120 万模拟 Token，保留每次声明的输出上限。总超时 100 秒，单次 SDK run 25 秒。压力试验专用 thresholdRatio 为 0.05。
+
+[SDK 协议](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/sdk)没有直接注册 Python 工具的 RPC。isolated.yml 关闭 Host Shell、文件工具、会话日志贡献和插件清单上传。bridge.mjs 通过 Cordis tools.register 注册选定的 Anthill 工具，借用本地模拟服务的随机回调路径，接收当前脚本待执行的动作。Host 依据有效菜单、角色配置、授权和当前状态执行 dispatch。Bash 与文件操作沿用独立 Docker Worker。运行时本身是受信进程，不允许改用未审计插件或默认 profile。没有将 Host 文件工具暴露给模型。
+
+固定流程依次驱动真实独立 Session，在 HANDOFF、REQUEST、REPORT 成功后挂起，模拟模型以一次结束回复让 SDK 返回 idle。恢复时主动关闭旧进程并调用 resume_session。请求内逐字核对 read_evidence 原文及已交付版本，沿用 Host 的送达凭据与正式认知校验。仅测试单工具串行调用。未接入真实模型代理、并行批次、通用任务调度和原生模式的 Host 停滞保护。不要把此入口替换成付费端点。上面的 Q81 A、D 两组仍走原 Anthill Loop。
