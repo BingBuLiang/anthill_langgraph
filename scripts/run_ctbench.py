@@ -200,7 +200,7 @@ async def _diagnose(
     from anthill.agents.workspace import WorkspaceConfig
     workspace = WorkspaceConfig.load(config)
     if native:
-        if case.question_number != 81:
+        if args.runtime == "dsh-mock" and case.question_number != 81:
             raise ValueError("The offline model fixture covers Q81 only")
         workspace = WorkspaceConfig(workspace_enabled=True, bash_enabled=True,
             observation_body_projection=False, observation_summary_projection=False)
@@ -474,7 +474,8 @@ def _run_in_directory(
 ) -> int:
     directory = args.run_dir
     if args.runtime == "dsh" and not directory:
-        directory = root / ".workspace" / (datetime.now().strftime("%Y%m%d-%H%M%S") + "-Q81")
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        directory = root / ".workspace" / f"{stamp}-Q{case.question_number}"
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
     if directory is None:
         directory = root / ".anthill/ctbench" / f"{run_id}-Q{case.question_number}"

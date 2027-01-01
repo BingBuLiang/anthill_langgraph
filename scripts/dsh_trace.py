@@ -21,13 +21,17 @@ def export(directory):
     def pretty(value):
         return escape(json.dumps(value, ensure_ascii=False, indent=2))
 
+    question = directory / "public_question.json"
+    label = "Q81"
+    if question.exists():
+        label = "Q" + str(int(json.loads(question.read_text())["question_number"]))
     parts = [
-        """<!doctype html><meta charset="utf-8"><title>Anthill · Q81</title>
+        """<!doctype html><meta charset="utf-8"><title>Anthill · __CASE__</title>
     <style>body{max-width:1050px;margin:42px auto;background:#f3f6fa;color:#17344a;font:16px system-ui}
     details{background:white;padding:15px;margin:6px;border-radius:8px}summary{cursor:pointer}
     pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;max-height:65vh;overflow:auto}
     a{color:#12627a} small{float:right;color:#526981}h1{font-size:28px}</style>
-    <h1>Q81　·　DeepSeek Flash　/　SDK 请求轨迹</h1>"""
+    <h1>__CASE__　·　DeepSeek Flash　/　SDK 请求轨迹</h1>""".replace("__CASE__", label)
     ]
     parts.append(
         f"<p>{len(usage)} 次已计量请求　输入 {sum(u['input'] for u in usage.values()):,}　"
