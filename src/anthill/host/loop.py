@@ -25,7 +25,6 @@ from anthill.host.legacy_contract import (
     paged_material,
     read_guard_item,
     recovery_progress,
-    scoping_progress,
     uses_paged_material,
     verifier_action_fact,
     visible_repeat,
@@ -79,6 +78,10 @@ from anthill.host.inference import Attempt
 from anthill.host.instances import Agent
 from anthill.host.pos_wink import evaluate as evaluate_pos_wink
 from anthill.host.pos_wink import outbound_signature
+from anthill.host.scoping import (
+    HANDOFF_ATTEMPTS, SCOPING_CORRECTIONS as SCOPING_CORRECTIONS,
+    _decision_events, handoff_offer as _handoff_offer, scoping_handoff as scoping_handoff,
+)
 from anthill.host.time_budget import (
     NOTICES, DiagnosisPhase, allowance, finalizing, now as time, running_clock, time_view,
 )
@@ -96,63 +99,6 @@ from anthill.infrastructure.diagnosis_trace import trace_event
 from anthill.tools.feedback import action_result
 
 PROVIDER_BACKOFF = (1, 2)
-HANDOFF_ATTEMPTS = 3
-SCOPING_CORRECTIONS = 12
-
-
-def _decision_events(journal, actor):
-    """An abandoned input cannot consume a forced handoff or report opportunity."""
-    events = [e for e in journal if e.get("actor") == actor]
-    abandoned = {e["turn"] for e in events if e["kind"] == "turn_abandoned"}
-    if not abandoned:
-        return events
-    return [e for e in events if e["kind"] != "invoked" or e.get("turn") not in abandoned]
-
-
-def scoping_handoff(journal, *, actor, observations=(), notice=None):
-    """Derive the next initial handoff attempt from committed exchanges, including on restart."""
-    by_id = {obs.observation_id: obs for obs in observations}
-    seen = set()
-    archive_intervals = {}
-    pending = None
-    idle = 0
-    for event in _decision_events(journal, actor):
-        kind = event["kind"]
-        if kind == "invoked" and (offer := event.get("handoff")):
-            # The caller has checked the owner. Only unsuccessful attempts can still be active.
-            pending = offer["reason_code"], offer["attempt"] + 1
-        elif kind == "model_failure" and event.get("cause_code") == TOOL_CALL_IN_CONTENT:
-            idle += 1
-            if event["tool_name"] == "handoff" and not pending:
-                pending = TOOL_CALL_IN_CONTENT, 1
-        elif kind == "response":
-            idle += 1
-            if event["outcome"] == "NO_ACTION" and not pending:
-                pending = "NO_ACTION", 1
-        elif kind == "action":
-            name = event["name"]
-            if (name == "handoff" and event["outcome"] == "REJECTED"
-                    and pending in (None, ("WAIT", 1))):
-                pending = "HANDOFF_REJECTED", 2
-            if name == "wait" and event["outcome"] == "ACCEPTED" and not pending:
-                pending = "WAIT", 1
-            if scoping_progress(event, by_id=by_id, seen=seen,
-                                 archive_intervals=archive_intervals):
-                idle = 0
-    if pending:
-        return pending
-    if idle >= STALL_ROUNDS + SCOPING_CORRECTIONS:
-        return "SCOPING_STALLED", 1
-    if idle >= STALL_ROUNDS and notice is not None:
-        notice.update(
-            reason_code="SCOPING_STALLED", idle_rounds=idle,
-            remaining_corrections=STALL_ROUNDS + SCOPING_CORRECTIONS - idle,
-            guidance="No new observations or topology changes in recent turns. "
-                     "Continue authorized exploration, record supported structure, "
-                     "or hand off with relevant topology references. Do not invent links. "
-                     "An empty list is allowed only during a required handoff.",
-        )
-    return None
 
 
 def repeated_verifier_stall(journal, actor, request_id, history, *, execution):
@@ -391,34 +337,6 @@ def _voluntary_handoff(calls):
         if args.get("receiver") not in {GENERAL, "GDA"}:
             return False
     return True
-
-
-def _handoff_offer(tx, case_id, owner, *, notice=None):
-    if tx.instances(case_id)[owner]["capability"] != SCOPING or tx.handoff_count(case_id):
-        return None
-    journal = tx.diagnosis_events(case_id)
-    pending = scoping_handoff(journal, actor=owner, observations=tx.observations(case_id), notice=notice)
-    if pending:
-        reason, attempt = pending
-    elif tx.execution(case_id)[1].get("phase") == DiagnosisPhase.FINALIZING:
-        reason, attempt = "FINALIZING", 1
-    else:
-        _, ledger = tx.budget(case_id)
-        regular = BudgetResource.LLM_REGULAR_CALL
-        if ledger.limits.get(regular) is not None:
-            if ledger.available(regular) > 0:
-                return None
-            reason, attempt = "REGULAR_CALLS_EXHAUSTED", 1
-        else:
-            # With only a hard Case cap, fund the first ordinary turn before setting
-            # aside up to three remaining calls. Never raise the actual ceiling.
-            if (ledger.available(BudgetResource.LLM_CALL) > HANDOFF_ATTEMPTS
-                    or not any(e.get("actor") == owner and (
-                        e["kind"] == "response" or e.get("cause_code") == TOOL_CALL_IN_CONTENT
-                    ) for e in journal)):
-                return None
-            reason, attempt = "CASE_CALL_RESERVE", 1
-    return {"reason_code": reason, "attempt": attempt}
 
 
 def _quiescence(tx, case_id, owner, limits):

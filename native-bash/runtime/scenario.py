@@ -7,7 +7,7 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.agents.workspace import WorkspaceConfig
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.evidence.observations import ContextEpochs
-from anthill.host.budget import ACCESS_LIMITS
+from anthill.host.budget import ACCESS_LIMITS, BudgetResource
 from anthill.host.dispatch import start
 from anthill.host.executor import runtime_hooks
 from anthill.host.harness import HarnessTools
@@ -82,7 +82,7 @@ class Scenario(HarnessTools):
                 self.roles,
                 self.hooks["authorize"],
                 dict(deadline=time() + 120, token_bound=1200000),
-                dict(ACCESS_LIMITS),
+                {**ACCESS_LIMITS, BudgetResource.LLM_CALL: 32},
             )
 
         super().__init__(self.store, CASE, self.roles, self.hooks, None, TOOLS)

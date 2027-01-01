@@ -2,8 +2,9 @@
 export const name = 'anthill-domain'
 export const inject = ['tools']
 export function apply(ctx) {
+  const optional = []
   for (const tool of JSON.parse(process.env.ANTHILL_MENU)) {
-    ctx.tools.register({
+    const unregister = ctx.tools.register({
       ...tool,
       output: {
         schema: { type: 'string' },
@@ -15,8 +16,12 @@ export function apply(ctx) {
           redirect: 'error',
         })
         if (!response.ok) throw new Error('Anthill tool unavailable')
+        if (response.headers.get('Anthill-Handoff') === 'required') {
+          for (const dispose of optional.splice(0)) dispose()
+        }
         return response.text()
       },
     })
+    if (tool.name !== 'handoff') optional.push(unregister)
   }
 }

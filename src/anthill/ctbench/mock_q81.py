@@ -47,11 +47,20 @@ class Q81Model:
 
     def diagnose(self):
         task = yield
-        ref = task["messages"][0]["references"][0]
+        refs = task["messages"][0].get("references", [])
         scan = yield (
             "bash",
             dict(command="find . -type f | wc -l; " + SEARCH + " | tee /workspace/work/hits"),
         )
+        if refs:
+            ref = refs[0]
+        else:
+            path, line, _ = scan["output"].splitlines()[1].split(":", 2)
+            saved = yield (
+                "record_evidence",
+                dict(path=path.removeprefix("./"), line_ranges=[[int(line), int(line)]]),
+            )
+            ref = saved["evidence_refs"][0]["ref"]
         yield "read_evidence", dict(evidence_id=ref)
         update = yield (
             "update_hypothesis",

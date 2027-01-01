@@ -51,6 +51,7 @@ class HarnessBackend:
         role = tools.roles.get(tools.role)
         loop = asyncio.get_running_loop()
         key = "/" + secrets.token_hex(32)
+        self.idle_request = None
         pending = None
         failure = None
         running = set()
@@ -94,6 +95,8 @@ class HarnessBackend:
                     if name not in tools.menu:
                         raise ContractViolation("UNAVAILABLE_TOOL")
                     pending = (name, args, wire, call_id)
+                elif not compact and tools.initial:
+                    self.idle_request = wire
                 return "text/event-stream", data
             charge(actor, tokens, body["max_tokens"], compact)
             self.sequence += 1
@@ -108,6 +111,8 @@ class HarnessBackend:
                 if name not in tools.menu:
                     raise ContractViolation("UNAVAILABLE_TOOL")
                 pending = (name, args, wire)
+            elif not compact and tools.initial and not tools.yielded:
+                self.idle_request = wire
             data = "".join(completion(self.sequence, action, tokens))
             self.log(actor, "response", data)
             return "text/event-stream", data
@@ -141,6 +146,8 @@ class HarnessBackend:
                     running.discard(future)
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
+                if tools.handoff and mime == "application/json":
+                    self.send_header("Anthill-Handoff", "required")
                 self.end_headers()
                 self.wfile.write(data.encode())
 

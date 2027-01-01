@@ -127,3 +127,18 @@ QUESTION_TIMEOUT=3600 bash scripts/run_dsh_mac.sh 81
 ```bash
 .venv/bin/python scripts/dsh_trace.py .workspace/<运行目录名>
 ```
+
+## 离线复现 Q81 Scoping 停滞与强制交接
+
+先按上文启动本地公开题服务，仅使用 --serve。以下命令使用官方 SDK 和本地模拟模型，不需 API Key。需要原 87 次调用的运行目录、公开题视图和 Docker 镜像。
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD"
+export DSH_BIN="${DSH_BIN:-$PWD/.workspace/bin/dsh}"
+.venv/bin/python native-bash/runtime/replay_stall.py \
+  .workspace/20270101-175126-Q81 ../anthill_delivery_contract/.anthill/public_run/q81.json
+```
+
+回放从原 SSE 读取 Scoping 工具参数，从 Case 日志取执行事实和回显，不重新执行归档命令。前 87 步按历史动作继续，即使收到提醒也不改变动作，以验证最坏情况下的交接。第 76 至 87 份请求应收到纠偏反馈，第 88 份只提供 handoff。后续交接、GDA、HVA 使用脚本化模型和真实领域工具，GDA 和 HVA 的新 Bash 在各自容器内执行。新记录位于 .workspace/offline-*/，sdk/ 保存关键请求，dsh.jsonl 含完整事件。该实验不能测量真实模型对纠偏的响应。
+
+初始 Scoping 与旧入口共用 host/scoping.py 的判定。提醒随工具结果送达。强制交接时 Cordis 注销其他工具，Host 同步限制菜单并继续校验引用。只有强制交接允许空引用，交接不代表已确认任何拓扑。Scoping 和 HVA 收到症状及授权消息，GDA 保留完整题面和输出要求。Case 原始任务和读取权限不变。

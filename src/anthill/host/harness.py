@@ -4,12 +4,16 @@ import json
 from hashlib import sha256
 from uuid import uuid4
 
+from anthill.context.feedback import STALL_ROUNDS
 from anthill.context.messages import message_view, project_message, system_view
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.sources import evidence_coordinates
 from anthill.host.cognition_refs import public_refs
 from anthill.host.dispatch import complete_external, dispatch
 from anthill.host.history import (
+    GENERAL,
+    SCOPING,
+    VERIFIER,
     confirm_delivery,
     recipient_message,
     record_reply,
@@ -17,8 +21,46 @@ from anthill.host.history import (
 )
 from anthill.host.instances import Agent
 from anthill.host.legacy_contract import NO_PROGRESS_LIMIT, lookup_key, recovery_progress
+from anthill.host.scoping import HANDOFF_ATTEMPTS, handoff_offer
 from anthill.host.tools import action_tools, enabled_actions, hidden_actions
 from anthill.reasoning.graph import load_task_graph
+
+
+def assignment(task, role, messages, initial):
+    """Keep the full output contract with GDA. Other roles get the reported symptoms."""
+    if role == GENERAL:
+        return dict(
+            question=task.question,
+            assignment=(
+                "Diagnose the full problem. Check the handoff for gaps, investigate alternatives, "
+                "request independent verification and assess remaining coverage before finishing."
+            ),
+            messages=messages,
+        )
+    # The CTBench symptom sentence can end with the benchmark reporting instruction.
+    symptoms = [
+        s.description.removesuffix(
+            ", based on the current configuration framework, provide a minimal set of fault root causes."
+        )
+        for s in task.goal.symptoms
+    ]
+    if role == SCOPING:
+        goal = (
+            "Identify both endpoints and the minimal relevant physical connections. "
+            "Record supported evidence and topology as you go. Hand off to GDA once sufficient, "
+            "leaving protocol behavior and root causes for GDA."
+            if initial
+            else "Resolve the requested physical topology gaps only. Report supported facts and unknowns."
+        )
+    elif role == VERIFIER:
+        goal = (
+            "Independently test only the hypothesis version in the active REQUEST. "
+            "Seek supporting and contradicting evidence, REPORT the verdict and gaps. "
+            "Use INFORM for unrelated anomalies."
+        )
+    else:
+        raise ContractViolation("UNKNOWN_ASSIGNMENT")
+    return dict(symptoms=symptoms, assignment=goal, messages=messages)
 
 
 class HarnessTools:
@@ -102,15 +144,45 @@ class HarnessTools:
                     key, version = pin.split("@")
                     msg["mechanism"] = graph.hypothesis_at(key, int(version)).mechanism
                 messages.append(public_refs(msg, aliases))
-            self.prompt = json.dumps(
-                dict(question=tx.get(self.case).task.question, messages=messages)
+            self.initial = (
+                role == SCOPING
+                and self.actor == tx.execution(self.case)[0]
+                and not tx.handoff_count(self.case)
             )
+            self.handoff = None
+            contract = tx.get(self.case).task
+            task = assignment(contract, role, messages, self.initial)
+            if contract.excluded_fault_targets:
+                task["excluded_fault_targets"] = sorted(contract.excluded_fault_targets)
+            if self.initial:
+                task.update(self.scoping_feedback(tx))
+            self.prompt = json.dumps(task, ensure_ascii=False)
             return self.prompt
 
-    async def invoke(self, name, args, call_id, wire):
-        turn = uuid4().hex
+    def scoping_feedback(self, tx):
+        notice = {}
+        self.handoff = handoff_offer(tx, self.case, self.actor, notice=notice)
+        if not self.handoff:
+            return {"stall_feedback": notice} if notice else {}
+        if self.handoff["attempt"] > HANDOFF_ATTEMPTS:
+            raise ContractViolation("HANDOFF_ATTEMPTS_EXHAUSTED")
+        if "handoff" not in self.menu:
+            raise ContractViolation("POLICY_DENIED")
+        self.menu = {"handoff": self.menu["handoff"]}
+        return dict(
+            handoff=dict(
+                **self.handoff,
+                receiver="GDA",
+                remaining_corrections=HANDOFF_ATTEMPTS - self.handoff["attempt"],
+                guidance="Use handoff now with supported physical topology references. "
+                "Use references: [] if none. Do not invent links.",
+            )
+        )
+
+    def record_decision(self, turn, wire, reply, name=None):
+        """Check delivery before committing either a tool call or an idle Scoping reply."""
         with self.store.transaction() as tx:
-            if name not in self.menu:
+            if name is not None and name not in self.menu:
                 raise ContractViolation("POLICY_DENIED")
             tx.claim_turn(self.case, self.actor, turn)
             selected = [e["sequence"] for e in self.events]
@@ -160,6 +232,7 @@ class HarnessTools:
                 visible=[],
                 basis=basis,
                 menu=list(self.menu),
+                **({"handoff": self.handoff} if self.handoff else {}),
             )
             attempt = dict(
                 actor=self.actor, turn=turn, attempt=1, wire_sha256=sha256(wire).hexdigest()
@@ -186,22 +259,10 @@ class HarnessTools:
             ):
                 raise ContractViolation("DELIVERY_NOT_CONFIRMED")
             self.events = []
-            record_reply(
-                tx,
-                self.case,
-                self.actor,
-                turn,
-                dict(
-                    role="assistant",
-                    tool_calls=[
-                        dict(
-                            type="function",
-                            id=call_id,
-                            function=dict(name=name, arguments=json.dumps(args)),
-                        )
-                    ],
-                ),
-            )
+            record_reply(tx, self.case, self.actor, turn, reply)
+            if name is None:
+                tx.end_turn(self.case, turn)
+                return
             event = dispatch(
                 tx,
                 self.case,
@@ -211,6 +272,21 @@ class HarnessTools:
                 admit_finish=self.finish,
                 **{k: self.hooks[k] for k in ("authorize", "resolve", "tools", "validate_report")},
             )
+            return event, selected, refs
+
+    async def invoke(self, name, args, call_id, wire):
+        turn = uuid4().hex
+        reply = dict(
+            role="assistant",
+            tool_calls=[
+                dict(
+                    type="function",
+                    id=call_id,
+                    function=dict(name=name, arguments=json.dumps(args)),
+                )
+            ],
+        )
+        event, selected, refs = self.record_decision(turn, wire, reply, name)
         if isinstance(event, tuple):
             run, commit = event
             value = await run()
@@ -252,6 +328,28 @@ class HarnessTools:
                 and event["outcome"] == "ACCEPTED"
             )
 
+        if self.initial and not self.yielded:
+            with self.store.transaction(write=False) as tx:
+                correction = self.scoping_feedback(tx)
+        else:
+            correction = self.progress_feedback(name, args, event, selected, refs)
+
+        if event["outcome"] == "REJECTED" and not feedback:
+            feedback = {
+                k: v
+                for k, v in event.items()
+                if k in ("outcome", "reason_code", "detail", "guidance")
+            }
+        output = feedback or {
+            k: v
+            for k, v in event.items()
+            if k in ("outcome", "request_id", "delivery_status", "transferred")
+        }
+        output = {**output, **correction}
+        self.previous = (turn, call_id, output)
+        return output
+
+    def progress_feedback(self, name, args, event, selected, refs):
         key = lookup_key({"function": {"name": name, "arguments": json.dumps(args)}}, event)
         fresh = key and (self.actor, key) not in self.seen
         if key:
@@ -264,19 +362,17 @@ class HarnessTools:
         self.stalled[self.actor] = 0 if progressed else self.stalled.get(self.actor, 0) + 1
         if self.stalled[self.actor] >= NO_PROGRESS_LIMIT:
             raise ContractViolation("EXECUTION_LOOP_STALLED")
-        if event["outcome"] == "REJECTED" and not feedback:
-            feedback = {
-                k: v
-                for k, v in event.items()
-                if k in ("outcome", "reason_code", "detail", "guidance")
-            }
-        output = feedback or {
-            k: v
-            for k, v in event.items()
-            if k in ("outcome", "request_id", "delivery_status", "transferred")
-        }
-        self.previous = (turn, call_id, output)
-        return output
+        rounds = self.stalled[self.actor]
+        if rounds >= STALL_ROUNDS:
+            return dict(
+                stall_feedback=dict(
+                    reason_code="REPEATED_NO_PROGRESS",
+                    repeated_rounds=rounds,
+                    remaining_corrections=NO_PROGRESS_LIMIT - rounds,
+                    guidance="No new results. Use existing evidence or change the investigation step.",
+                )
+            )
+        return {}
 
 
 async def run_harness_case(store, case_id, roles, hooks, model, limits, finish):
@@ -292,10 +388,10 @@ async def run_harness_case(store, case_id, roles, hooks, model, limits, finish):
     def charge(actor, tokens, cap, compact):
         with store.transaction() as tx:
             key = uuid4().hex
-            reserve(tx, case_id, key, tokens + cap)
+            reserve(tx, case_id, key, tokens + cap, handoff=bool(tools.handoff))
             if model.runtime_id == "dsh":
                 return key
-            settle(tx, case_id, key, tokens + 20)
+            settle(tx, case_id, key, tokens + 20, handoff=bool(tools.handoff))
             tx.record(
                 case_id,
                 kind="harness_request",
@@ -308,7 +404,7 @@ async def run_harness_case(store, case_id, roles, hooks, model, limits, finish):
 
     def account(key, actor, incoming, outgoing, compact):
         with store.transaction() as tx:
-            settle(tx, case_id, key, incoming + outgoing)
+            settle(tx, case_id, key, incoming + outgoing, handoff=bool(tools.handoff))
             tx.record(
                 case_id,
                 kind="harness_request",
@@ -337,10 +433,17 @@ async def run_harness_case(store, case_id, roles, hooks, model, limits, finish):
                         if len(active) != 1:
                             raise ContractViolation("SDK_EXPECTED_SINGLE_ACTIVE_ASSIGNMENT")
                     prompt = tools.prepare(active[0]["capability"])
-                    await model.run_session(tools, prompt, charge)
+                    result = await model.run_session(tools, prompt, charge)
                     with store.transaction(write=False) as tx:
-                        if tx.instances(case_id)[tools.actor]["status"] == "RUNNING":
+                        running = tx.instances(case_id)[tools.actor]["status"] == "RUNNING"
+                    if running:
+                        if not tools.initial or not model.idle_request:
                             raise ContractViolation("SDK_IDLE_WITHOUT_TRANSFER")
+                        tools.record_decision(
+                            uuid4().hex,
+                            model.idle_request,
+                            dict(role="assistant", content=result.final_response),
+                        )
         except ContractViolation as exc:
             if str(exc) in {
                 "TOOL_RESULT_NOT_DELIVERED",
@@ -350,9 +453,9 @@ async def run_harness_case(store, case_id, roles, hooks, model, limits, finish):
                 "VERSION_MISMATCH",
             }:
                 reason = str(exc)
-            if str(exc) != "EXECUTION_LOOP_STALLED":
+            if str(exc) not in {"EXECUTION_LOOP_STALLED", "HANDOFF_ATTEMPTS_EXHAUSTED"}:
                 raise
-            reason = "EXECUTION_LOOP_STALLED"
+            reason = str(exc)
         except BudgetExceeded:
             reason = "BUDGET_EXHAUSTED"
         except TimeoutError:
