@@ -14,6 +14,19 @@
 - id: working-directory-context
   disabled: true
 - insert:
+    - id: repeat-tool-reminder
+      name: '@deepseek-ai/dsh-repeat-tool-reminder'
+      config:
+        thresholds: [3, 5, 8]
+        exclude: [todo_write, team_task_update, update_goal]
+        restartCountAfter: [wait_agent, job_output, ask_user_question]
+        argumentsPreviewChars: 500
+    - id: tool-result-pruner
+      name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+      config:
+        thresholdChars: 8192
+        headChars: 4096
+        tailChars: 1024
     - id: anthill-domain
       name: PLUGIN_PATH
 - id: plugin-package-inventory-deepseek

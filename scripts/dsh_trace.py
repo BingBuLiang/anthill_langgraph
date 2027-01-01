@@ -49,16 +49,16 @@ def export(directory):
         stem = req.name.split(".")[0]
         response = req.with_name(stem + ".response.sse")
         stats = usage.get(int(stem.split("-")[0]), {})
-        texts, ids, fragments = [], [], []
+        texts, ids, fragments = [], {}, {}
         if response.exists():
             for line in response.read_text().splitlines():
                 if not line.startswith("data:"):
                     continue
                 e = json.loads(line[5:])
                 if e.get("content_block", {}).get("type") == "tool_use":
-                    ids.append(e["content_block"]["id"])
+                    ids[e["index"]] = e["content_block"]["id"]
                 if "partial_json" in e.get("delta", {}):
-                    fragments.append(e["delta"]["partial_json"])
+                    fragments.setdefault(e["index"], []).append(e["delta"]["partial_json"])
                 if "text" in e.get("delta", {}):
                     texts.append(e["delta"]["text"])
         title = ", ".join(stats.get("tools", [])) or (
@@ -71,12 +71,13 @@ def export(directory):
             f'<a href="sdk/{escape(response.name)}">原始响应 SSE</a></p>'
             f"<pre>{escape(''.join(texts))}</pre>"
         )
-        for cid in ids:
+        for index, cid in ids.items():
             tool = calls.get(cid, {})
             if not tool and last_action and stats.get("index") == max(usage):
                 parts.append("<p>Host 停止调查，本次执行结果未送回模型。</p>")
                 tool = dict(
-                    args=json.loads("".join(fragments) or "{}"), result=last_action["feedback"]
+                    args=json.loads("".join(fragments.get(index, [])) or "{}"),
+                    result=last_action["feedback"],
                 )
             result = tool.get("result", {})
             if (

@@ -38,7 +38,18 @@ def replay(trace, question):
 
     class Replay(Q81Model):
         def __call__(self, role, request):
-            block = request["messages"][-1]["content"][0]
+            assert (
+                request["model"] == "deepseek-flash" and request["thinking"]["type"] == "disabled"
+            )
+            assert "tool_choice" not in request and "temperature" not in request
+            assert "Use exactly one tool" not in request["system"]
+            assert (
+                "observation_summary" not in request["system"]
+                and "recall_context" not in request["system"]
+            )
+            assert "observation_bodies" not in request["system"]
+            blocks = request["messages"][-1]["content"]
+            block = blocks[0]
             if block["type"] == "text":
                 task = json.loads(block["text"])
                 if role == GENERAL:
@@ -53,6 +64,10 @@ def replay(trace, question):
                 return super().__call__(role, request)
             if not index:
                 return "bash", commands[0]
+            if index == 75:
+                assert "repeating the exact same tool call" in blocks[1]["text"]
+            elif index in (77, 80):
+                assert f"consecutive_calls: {index - 72}" in blocks[1]["text"]
             feedback = json.loads(block["content"][0]["text"])
             if "output" not in feedback:
                 return "Yield"
@@ -111,7 +126,7 @@ def replay(trace, question):
         requests = (r for r in map(json.loads, stream) if r["kind"] == "request")
         for number, row in enumerate(requests, 1):
             if (
-                number in (1, 75, 76, 87, 88)
+                number in (1, 75, 76, 78, 81, 87, 88)
                 or row["data"]["messages"][-1]["content"][0]["type"] == "text"
             ):
                 (samples / f"{number:04d}-{row['actor']}.request.json").write_text(

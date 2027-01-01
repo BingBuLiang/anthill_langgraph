@@ -83,7 +83,7 @@ python scripts/run_ctbench.py "$Q81/../q81.json" --question 81 \
   --server http://127.0.0.1:18081 --runtime dsh-mock --dotenv /dev/null --archive-sdk
 ```
 
-请保留 `--runtime dsh-mock`。默认的 anthill 入口可能调用付费模型。模拟模式仅支持新建 Q81 Case，使用空的模拟 intake 提案和本地脚本化模型。三个角色通过官方 SDK 创建和恢复独立 Session。DSH 负责模型循环、工具消息、历史和自动压缩。Host 在 SDK 返回 idle 时调度，复用角色授权、消息交付、证据原文和版本核验、认知写入、停滞保护、预算与结案检查。请求和压缩用量为模拟估算。每轮单工具串行，交接后模拟模型主动结束当前轮。尚未支持真实模型、并行工具批次或 Case 崩溃续跑。
+请保留 `--runtime dsh-mock`。默认的 anthill 入口可能调用付费模型。模拟模式仅支持新建 Q81 Case，使用空的模拟 intake 提案和本地脚本化模型。三个角色通过官方 SDK 创建和恢复独立 Session。DSH 负责模型循环、工具消息、历史和自动压缩。Host 在 SDK 返回 idle 时调度，复用角色授权、消息交付、证据原文和版本核验、认知写入、停滞保护、预算与结案检查。请求和压缩用量为模拟估算。支持同轮多工具，按顺序执行。交接后模拟模型主动结束当前轮。暂不支持 Case 崩溃续跑。
 
 检查输出目录中的 q81.json 与 trace_replay.html。预期 Case COMPLETED，诊断 partial。固定搜索来自题面的目的地址，HVA 独立核验后保留未知，无法据此评价根因准确率或自主调查能力。可选的 --archive-sdk 在本机写入 dsh.jsonl，含请求、模拟响应和 SDK 通知，可能包含设备正文，请勿提交或外发。
 
@@ -105,7 +105,7 @@ wc -l "$TRACE"/*.jsonl
 
 [SDK 协议](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/sdk)没有直接注册 Python 工具的 RPC。isolated.yml 关闭 Host Shell、文件工具、会话日志贡献和插件清单上传。bridge.mjs 通过 Cordis tools.register 注册选定的 Anthill 工具，借用本地模拟服务的随机回调路径，接收当前脚本待执行的动作。Host 依据有效菜单、角色配置、授权和当前状态执行 dispatch。Bash 与文件操作沿用独立 Docker Worker。运行时本身是受信进程，不允许改用未审计插件或默认 profile。没有将 Host 文件工具暴露给模型。
 
-固定流程依次驱动真实独立 Session，在 HANDOFF、REQUEST、REPORT 成功后挂起，模拟模型以一次结束回复让 SDK 返回 idle。恢复时主动关闭旧进程并调用 resume_session。请求内逐字核对 read_evidence 原文及已交付版本，沿用 Host 的送达凭据与正式认知校验。仅测试单工具串行调用。探针与正式 Case 复用同一套 SDK 和领域工具适配。不要把此入口替换成付费端点。上面的 Q81 A、D 两组仍走原 Anthill Loop。
+固定流程依次驱动真实独立 Session，在 HANDOFF、REQUEST、REPORT 成功后挂起，模拟模型以一次结束回复让 SDK 返回 idle。恢复时主动关闭旧进程并调用 resume_session。请求内逐字核对 read_evidence 原文及已交付版本，沿用 Host 的送达凭据与正式认知校验。探针覆盖双 Bash、拓扑写入与 Bash 混合调用、双证据登记与回读，以及原文尚未送达时拒绝 Claim。探针与正式 Case 复用同一套 SDK 和领域工具适配。不要把此入口替换成付费端点。上面的 Q81 A、D 两组仍走原 Anthill Loop。
 
 ## 真实 DeepSeek Flash 运行 Q81（会产生 API 费用）
 
@@ -118,7 +118,7 @@ bash scripts/run_dsh_mac.sh --serve
 QUESTION_TIMEOUT=3600 bash scripts/run_dsh_mac.sh 81
 ```
 
-入口采用 --runtime dsh。Host 通过本地回调将官方 SDK 的 Messages 请求转发到 DeepSeek，固定 deepseek-flash、temperature 0、关闭 thinking、max_tokens 6000。仅支持单个工具串行执行。Host 使用题面与已授权设备初始化任务，intake 沿用空提案。各角色的调查决策由模型产生。成功交接后 Host 向 DSH 返回本地 Yield 结束当前轮，不额外请求模型。默认沿用原 .env 的 Case 调用次数设置，0 表示不设上限，按需使用 CTBENCH_CASE_CALL_LIMIT 设置正整数。真实请求包含模型可见的网络材料，服务端返回的缓存读取计入输入。
+入口采用 --runtime dsh。Host 通过本地回调将官方 SDK 的 Messages 请求转发到 DeepSeek，固定 deepseek-flash、关闭 thinking、max_tokens 6000，沿用原生请求的默认采样行为。同轮多工具按顺序执行。Host 使用题面与已授权设备初始化任务，intake 沿用空提案。各角色的调查决策由模型产生。成功交接后 Host 向 DSH 返回本地 Yield 结束当前轮，不额外请求模型。默认沿用原 .env 的 Case 调用次数设置，0 表示不设上限，按需使用 CTBENCH_CASE_CALL_LIMIT 设置正整数。真实请求包含模型可见的网络材料，服务端返回的缓存读取计入输入。
 
 每次运行保存在 .workspace/时间-Q81/。index.html 可按请求查看工具参数、回显与原始报文。sdk/ 中为实际发往 DeepSeek 的 JSON 请求体和收到的 SSE，不保存鉴权头。dsh.jsonl 保存事件、工具结果和用量，sessions/ 保存各实例的 DSH 会话。workspace/observations 是只读共享回显，inventory 与 skills 分别包含设备清单和技能索引。运行中 /workspace/work 在每实例独立限额卷内，正常退出时复制普通文件至 workspace/实例ID/work，跳过链接。未写入时目录为空。topology 目录在此模式下不主动投影，拓扑事实由领域工具维护。归档含网络正文，勿提交或外发。
 
@@ -142,3 +142,23 @@ export DSH_BIN="${DSH_BIN:-$PWD/.workspace/bin/dsh}"
 回放从原 SSE 读取 Scoping 工具参数，从 Case 日志取执行事实和回显，不重新执行归档命令。前 87 步按历史动作继续，即使收到提醒也不改变动作，以验证最坏情况下的交接。第 76 至 87 份请求应收到纠偏反馈，第 88 份只提供 handoff。后续交接、GDA、HVA 使用脚本化模型和真实领域工具，GDA 和 HVA 的新 Bash 在各自容器内执行。新记录位于 .workspace/offline-*/，sdk/ 保存关键请求，dsh.jsonl 含完整事件。该实验不能测量真实模型对纠偏的响应。
 
 初始 Scoping 与旧入口共用 host/scoping.py 的判定。提醒随工具结果送达。强制交接时 Cordis 注销其他工具，Host 同步限制菜单并继续校验引用。只有强制交接允许空引用，交接不代表已确认任何拓扑。Scoping 和 HVA 收到症状及授权消息，GDA 保留完整题面和输出要求。Case 原始任务和读取权限不变。
+
+
+## 原生 Q81 与 SDK 接入差异（0.4.0-rc.2）
+
+对照本地同版本的 dsh-base、dsh-sdk-minimal 的 cordis.patch.yml、原生 Q81 的 native-99.json 和 session.v4.jsonl.zstd、接入后的实际 Messages 请求。sdk-minimal 独立装配，不继承 dsh-base 的全部插件。Python SDK 版本为 0.3.0rc2。
+
+| 能力 | dsh-base 与原生 Q81 | sdk-minimal | Anthill SDK 入口 |
+|---|---|---|---|
+| Loop 和历史 | agent-loop、session-projection、compaction-basic | 相同核心组件 | 保留，Host 按角色调度 |
+| 连续重复工具提醒 | repeat-tool-reminder，3、5、8 次 | 缺少 | 通过 isolated.yml 补回原生插件。Host 独立检查材料变化、停滞和交接 |
+| 超长结果恢复 | tool-result-pruner，阈值 8192 字符，保留头 4096、尾 1024 | 缺少 | 加载相同插件。常规请求不按此阈值截断。未验证真实上游超限重试，Host 仍执行预算和完整回执校验 |
+| Bash 与工具 | Q81 提供 23 个工具，Bash 每次新建 Shell | 默认可持久化 Shell，danger-full-access | 禁用宿主机 Shell 和文件工具。只开放角色菜单，Bash 走独立 Docker，私有文件跨轮保留 |
+| 一轮多调用 | Q81 有 26 轮双 Bash | 原生 Loop 支持 | 移除单工具指令、disable_parallel_tool_use 及单回调限制。按响应顺序执行，不并发修改工作目录 |
+| 采样 | Q81 使用 deepseek-flash，thinking 关闭，无显式 temperature 和 tool_choice，输出上限 256000 | 由调用方配置 | 模拟与正式转发统一，不再强制 temperature=0。保留 6000 输出上限和 Case 预算 |
+
+原生 Q81 是单 Agent RCA。99 轮共 125 次 Bash，因预算停止，未完成最终诊断。工具可用不表示实际调用。原生请求未启用 latest-reminder，它不提供重复调用检测。代码助手提示、宿主目录上下文、联网、子代理、会话日志上传和插件清单上传均未引入。保留角色任务，移除对已关闭的观测投影和 recall_context 的指引。
+
+旧 Q37 的 Scoping 在 35 轮发出 167 个工具调用。第 3 轮批量登记证据，第 4 轮批量记录拓扑，第 9 轮将拓扑记录与补查放在同轮，第 35 轮交接。接入修复前的 Q81 复跑有 129 个完成响应，全是单 Bash。题目和角色配置不同，无法据此判定单一原因。
+
+同轮工具共享一次模型决策。工具 ID、参数、菜单及回执顺序均须匹配，按调用分别提交和校验。调度权转移放在最后。下一轮按原始材料逐段确认送达，同轮读取不能为同轮 Claim 生成送达凭据。假设允许先提出，继续沿用既有证据要求。离线停滞回放额外核对第 76、78、81 份请求中的原生提醒。回放强制沿用原动作序列，不能预测模型是否会提前改变调查方向。

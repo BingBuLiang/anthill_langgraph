@@ -64,7 +64,7 @@ def assignment(task, role, messages, initial):
 
 
 class HarnessTools:
-    """Bind SDK callbacks to an existing active Case. One outstanding call per session."""
+    """Bind SDK callbacks to an existing active Case. One ordered batch per decision."""
 
     def __init__(self, store, case_id, roles, hooks, admit_finish, subset=None):
         self.store = store
@@ -91,8 +91,7 @@ class HarnessTools:
                 raise ContractViolation("POLICY_DENIED")
             self.events = []
             self.yielded = False
-            self.receipt = None
-            self.previous = None
+            self.previous = []
             for seq, e in tx.pending(self.case, self.actor):
                 if "message_id" not in e:
                     self.events.append(
@@ -179,35 +178,43 @@ class HarnessTools:
             )
         )
 
-    def record_decision(self, turn, wire, reply, name=None):
+    def record_decision(self, turn, wire, reply):
         """Check delivery before committing either a tool call or an idle Scoping reply."""
         with self.store.transaction() as tx:
-            if name is not None and name not in self.menu:
+            if any(c["function"]["name"] not in self.menu for c in reply.get("tool_calls", [])):
                 raise ContractViolation("POLICY_DENIED")
             tx.claim_turn(self.case, self.actor, turn)
             selected = [e["sequence"] for e in self.events]
             basis = source_revision(tx, self.case) | dict(
                 presentation=dict(resident=[], ws_protected_before=[])
             )
-            content = json.loads(wire)["messages"][-1]["content"][0]
+            messages = json.loads(wire)["messages"]
             acknowledged = []
-            if not self.previous:
-                if self.prompt != content.get("text"):
-                    raise ContractViolation("MESSAGE_NOT_DELIVERED")
-            else:
-                previous_turn, previous_call, expected = self.previous
-                if (
-                    content.get("type") != "tool_result"
-                    or content.get("is_error")
-                    or content.get("tool_use_id") != previous_call
-                    or json.loads(content["content"][0]["text"]) != expected
-                ):
-                    raise ContractViolation("TOOL_RESULT_NOT_DELIVERED")
-                acknowledged.append([previous_turn, 0])
             refs = []
             bodies = []
-            if self.receipt:
-                pin = self.receipt
+            results = []
+            if not self.previous:
+                if self.prompt != messages[-1]["content"][0].get("text"):
+                    raise ContractViolation("MESSAGE_NOT_DELIVERED")
+            else:
+                for message in reversed(messages):
+                    if message["role"] != "user":
+                        break
+                    results[:0] = [b for b in message["content"] if b["type"] == "tool_result"]
+                if len(results) != len(self.previous):
+                    raise ContractViolation("TOOL_RESULT_NOT_DELIVERED")
+            for i, (previous_call, expected, pin) in enumerate(self.previous):
+                content = results[i]
+                if (
+                    content.get("is_error")
+                    or content.get("tool_use_id") != previous_call
+                    or content["content"]
+                    != [dict(type="text", text=json.dumps(expected, ensure_ascii=False))]
+                ):
+                    raise ContractViolation("TOOL_RESULT_NOT_DELIVERED")
+                acknowledged.append([self.turn, i])
+                if not pin or pin in refs:
+                    continue
                 refs.append(pin)
                 if pin.startswith("E"):
                     source, span, raw, left, right = evidence_coordinates(tx, self.case, pin)
@@ -222,7 +229,6 @@ class HarnessTools:
                     basis["presentation"]["resident"].append(
                         [source.observation_id, span.stream, left, right, pin]
                     )
-                self.receipt = None
             tx.record(
                 self.case,
                 kind="invoked",
@@ -260,45 +266,73 @@ class HarnessTools:
                 raise ContractViolation("DELIVERY_NOT_CONFIRMED")
             self.events = []
             record_reply(tx, self.case, self.actor, turn, reply)
-            if name is None:
+            if not reply.get("tool_calls"):
                 tx.end_turn(self.case, turn)
-                return
-            event = dispatch(
-                tx,
-                self.case,
-                turn,
-                0,
-                roles=self.roles,
-                admit_finish=self.finish,
-                **{k: self.hooks[k] for k in ("authorize", "resolve", "tools", "validate_report")},
-            )
-            return event, selected, refs
+            return selected, refs
 
-    async def invoke(self, name, args, call_id, wire):
-        turn = uuid4().hex
-        reply = dict(
-            role="assistant",
-            tool_calls=[
-                dict(
-                    type="function",
-                    id=call_id,
-                    function=dict(name=name, arguments=json.dumps(args)),
+    async def invoke(self, calls, ordinal, wire):
+        name, args, call_id = calls[ordinal]
+        last = ordinal == len(calls) - 1
+        if ordinal == 0:
+            turn = uuid4().hex
+            reply = dict(
+                role="assistant",
+                tool_calls=[
+                    dict(
+                        type="function",
+                        id=uid,
+                        function=dict(name=tool, arguments=json.dumps(params)),
+                    )
+                    for tool, params, uid in calls
+                ],
+            )
+            selected, refs = self.record_decision(turn, wire, reply)
+            self.turn = turn
+            self.previous = []
+            new_refs = {(self.actor, "ref", pin) for pin in refs} - self.seen
+            self.seen.update(new_refs)
+            self.progressed = bool(selected or new_refs)
+        turn = self.turn
+        with self.store.transaction() as tx:
+            if not last and name in ("handoff", "request", "report", "wait", "finish_diagnosis"):
+                event = dict(
+                    kind="action",
+                    actor=self.actor,
+                    turn=turn,
+                    ordinal=ordinal,
+                    name=name,
+                    outcome="REJECTED",
+                    reason_code="TRANSFER_MUST_BE_LAST",
+                    guidance="Put the control transfer last or in a separate turn.",
                 )
-            ],
-        )
-        event, selected, refs = self.record_decision(turn, wire, reply, name)
+                tx.record(self.case, **event)
+            else:
+                event = dispatch(
+                    tx,
+                    self.case,
+                    turn,
+                    ordinal,
+                    roles=self.roles,
+                    admit_finish=self.finish,
+                    **{
+                        k: self.hooks[k]
+                        for k in ("authorize", "resolve", "tools", "validate_report")
+                    },
+                )
         if isinstance(event, tuple):
             run, commit = event
             value = await run()
             with self.store.transaction() as tx:
                 event = complete_external(
-                    tx, self.case, turn, 0, commit, value, None, registry=self.hooks["tools"]
+                    tx, self.case, turn, ordinal, commit, value, None, registry=self.hooks["tools"]
                 )
         with self.store.transaction() as tx:
-            tx.end_turn(self.case, turn)
+            if last:
+                tx.end_turn(self.case, turn)
+            receipt = None
             feedback = event.get("feedback", {})
             if name == "read_evidence" and "text" in feedback:
-                self.receipt = feedback["evidence_id"]
+                receipt = feedback["evidence_id"]
             if name in ("update_hypothesis", "update_claim") and feedback.get("status") in (
                 "UPDATED",
                 "RECORDED",
@@ -314,7 +348,7 @@ class HarnessTools:
                 feedback = dict(
                     feedback, statement=getattr(row, "statement", None) or row.mechanism
                 )
-                self.receipt = key + "@" + version
+                receipt = key + "@" + version
             if (
                 name in ("request", "report", "handoff")
                 and event["outcome"] == "ACCEPTED"
@@ -328,11 +362,13 @@ class HarnessTools:
                 and event["outcome"] == "ACCEPTED"
             )
 
+        correction = {}
         if self.initial and not self.yielded:
-            with self.store.transaction(write=False) as tx:
-                correction = self.scoping_feedback(tx)
+            if last:
+                with self.store.transaction(write=False) as tx:
+                    correction = self.scoping_feedback(tx)
         else:
-            correction = self.progress_feedback(name, args, event, selected, refs)
+            correction = self.progress_feedback(name, args, event, last)
 
         if event["outcome"] == "REJECTED" and not feedback:
             feedback = {
@@ -346,20 +382,20 @@ class HarnessTools:
             if k in ("outcome", "request_id", "delivery_status", "transferred")
         }
         output = {**output, **correction}
-        self.previous = (turn, call_id, output)
+        self.previous.append((call_id, output, receipt))
         return output
 
-    def progress_feedback(self, name, args, event, selected, refs):
+    def progress_feedback(self, name, args, event, last):
         key = lookup_key({"function": {"name": name, "arguments": json.dumps(args)}}, event)
         fresh = key and (self.actor, key) not in self.seen
         if key:
             self.seen.add((self.actor, key))
         if name == "bash" and not event.get("runtime_facts", {}).get("nonempty"):
             fresh = False
-        new_refs = {(self.actor, "ref", pin) for pin in refs} - self.seen
-        self.seen.update(new_refs)
-        progressed = selected or new_refs or fresh or recovery_progress(event)
-        self.stalled[self.actor] = 0 if progressed else self.stalled.get(self.actor, 0) + 1
+        self.progressed |= bool(fresh or recovery_progress(event))
+        if not last:
+            return {}
+        self.stalled[self.actor] = 0 if self.progressed else self.stalled.get(self.actor, 0) + 1
         if self.stalled[self.actor] >= NO_PROGRESS_LIMIT:
             raise ContractViolation("EXECUTION_LOOP_STALLED")
         rounds = self.stalled[self.actor]

@@ -20,18 +20,19 @@ def completion(n, action, tokens):
             usage=dict(input_tokens=tokens, output_tokens=0),
         ),
     )
-    if isinstance(action, str):
-        block = dict(type="text", text="")
-        delta = dict(type="text_delta", text=action)
-        reason = "end_turn"
-    else:
-        name, args = action
-        block = dict(type="tool_use", name=name, id=f"tool_{n}", input={})
-        delta = dict(type="input_json_delta", partial_json=json.dumps(args))
-        reason = "tool_use"
-    yield event("content_block_start", index=0, content_block=block)
-    yield event("content_block_delta", index=0, delta=delta)
-    yield event("content_block_stop", index=0)
+    reason = "end_turn"
+    for i, item in enumerate(action if isinstance(action, list) else [action]):
+        if isinstance(item, str):
+            block = dict(type="text", text="")
+            delta = dict(type="text_delta", text=item)
+        else:
+            name, args = item
+            block = dict(type="tool_use", name=name, id=f"tool_{n}_{i}", input={})
+            delta = dict(type="input_json_delta", partial_json=json.dumps(args))
+            reason = "tool_use"
+        yield event("content_block_start", index=i, content_block=block)
+        yield event("content_block_delta", index=i, delta=delta)
+        yield event("content_block_stop", index=i)
     yield event(
         "message_delta",
         delta=dict(stop_reason=reason, stop_sequence=None),

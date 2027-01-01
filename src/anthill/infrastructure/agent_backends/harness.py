@@ -15,6 +15,47 @@ from anthill.infrastructure.agent_backends.messages_mock import completion
 HERE = Path(__file__).resolve().parent
 
 
+def tool_batch(data, menu):
+    """Bind ordered SDK callbacks to the complete provider response before any writes."""
+    blocks = {}
+    fragments = {}
+    stop = None
+    finished = False
+    for line in data.splitlines():
+        if not line.startswith("data:"):
+            continue
+        event = json.loads(line[5:])
+        kind = event["type"]
+        if kind == "content_block_start" and event["content_block"]["type"] == "tool_use":
+            index = event["index"]
+            if index in blocks:
+                raise ContractViolation("DUPLICATE_TOOL_INDEX")
+            blocks[index] = event["content_block"]
+            fragments[index] = []
+        elif kind == "content_block_delta" and event["delta"]["type"] == "input_json_delta":
+            fragments[event["index"]].append(event["delta"]["partial_json"])
+        elif kind == "message_delta":
+            stop = event["delta"]["stop_reason"]
+        elif kind == "message_stop":
+            finished = True
+    if not finished or bool(blocks) != (stop == "tool_use"):
+        raise ContractViolation("INCOMPLETE_MODEL_RESPONSE")
+    calls = []
+    ids = set()
+    for index, block in blocks.items():
+        name, uid = block["name"], block["id"]
+        if name not in menu:
+            raise ContractViolation("UNAVAILABLE_TOOL")
+        if not isinstance(uid, str) or not uid or uid in ids:
+            raise ContractViolation("INVALID_TOOL_ID")
+        ids.add(uid)
+        args = json.loads("".join(fragments[index])) if fragments[index] else block["input"]
+        if not isinstance(args, dict):
+            raise ContractViolation("INVALID_TOOL_ARGUMENTS")
+        calls.append((name, args, uid))
+    return calls
+
+
 class HarnessBackend:
     runtime_id = "dsh-mock"
     token_bound = 1_000_000
@@ -62,13 +103,15 @@ class HarnessBackend:
                 raise failure
             body = json.loads(wire)
             if path == key:
-                if not pending or pending[:2] != (body.get("name"), body.get("args")):
+                if not pending:
                     raise ContractViolation("UNEXPECTED_TOOL_CALLBACK")
-                if len(pending) == 4 and pending[3] != body["call_id"]:
-                    raise ContractViolation("UNEXPECTED_TOOL_ID")
-                prior = pending[2]
-                pending = None
-                output = await tools.invoke(**body, wire=prior)
+                calls, prior, ordinal = pending
+                name, args, uid = calls[ordinal]
+                expected = dict(name=name, args=args, call_id=uid)
+                if json.dumps(body, sort_keys=True) != json.dumps(expected, sort_keys=True):
+                    raise ContractViolation("UNEXPECTED_TOOL_CALLBACK")
+                output = await tools.invoke(calls, ordinal, prior)
+                pending = (calls, prior, ordinal + 1) if ordinal + 1 < len(calls) else None
                 if self.runtime_id == "dsh":
                     self.log(actor, "tool", dict(**body, result=output))
                 return "application/json", json.dumps(output, ensure_ascii=False)
@@ -82,6 +125,9 @@ class HarnessBackend:
                 or role.instructions.strip() not in body["system"]
             ):
                 raise ContractViolation("SDK_MENU_OR_PROMPT_CHANGED")
+            body.update(model="deepseek-flash", thinking={"type": "disabled"})
+            body.pop("output_config", None)
+            wire = json.dumps(body, ensure_ascii=False).encode()
             tokens = (len(wire) + 2) // 3
             if tokens + body["max_tokens"] > self.token_bound:
                 raise ContractViolation("DSH_REQUEST_TOO_LARGE")
@@ -89,32 +135,23 @@ class HarnessBackend:
                 if tools.yielded:
                     self.log(actor, "host_yield", {})
                     return "text/event-stream", "".join(completion(self.sequence, "Yield", 0))
-                data, action = await self.forward(actor, body, compact, charge)
-                if action:
-                    name, args, call_id = action
-                    if name not in tools.menu:
-                        raise ContractViolation("UNAVAILABLE_TOOL")
-                    pending = (name, args, wire, call_id)
-                elif not compact and tools.initial:
-                    self.idle_request = wire
-                return "text/event-stream", data
-            charge(actor, tokens, body["max_tokens"], compact)
-            self.sequence += 1
-            self.log(actor, "request", body)
-            action = (
-                "Mock checkpoint. Recheck original evidence."
-                if compact
-                else self.provider(tools.role, body)
-            )
-            if not isinstance(action, str):
-                name, args = action
-                if name not in tools.menu:
-                    raise ContractViolation("UNAVAILABLE_TOOL")
-                pending = (name, args, wire)
+                data = await self.forward(actor, body, compact, charge)
+            else:
+                charge(actor, tokens, body["max_tokens"], compact)
+                self.sequence += 1
+                self.log(actor, "request", body)
+                action = (
+                    "Mock checkpoint. Recheck original evidence."
+                    if compact
+                    else self.provider(tools.role, body)
+                )
+                data = "".join(completion(self.sequence, action, tokens))
+                self.log(actor, "response", data)
+            calls = tool_batch(data, {} if compact or tools.yielded else tools.menu)
+            if calls:
+                pending = (calls, wire, 0)
             elif not compact and tools.initial and not tools.yielded:
                 self.idle_request = wire
-            data = "".join(completion(self.sequence, action, tokens))
-            self.log(actor, "response", data)
             return "text/event-stream", data
 
         class Handler(BaseHTTPRequestHandler):

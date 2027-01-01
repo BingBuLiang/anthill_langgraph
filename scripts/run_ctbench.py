@@ -205,15 +205,31 @@ async def _diagnose(
         workspace = WorkspaceConfig(workspace_enabled=True, bash_enabled=True,
             observation_body_projection=False, observation_summary_projection=False)
     registered = roles or AgentRoleRegistry.from_package(workspace=workspace)
-    roles = AgentRoleRegistry(
-        replace(registered.get(name), instructions=registered.get(name).instructions + _replay_guidance() + (
-            "\nUse exactly one tool per response. Keep investigating through tools. "
-            "Only yield via an accepted handoff, request, report or finish_diagnosis. "
-            "Use read_evidence before citing an evidence ID in a claim or hypothesis. "
-            "Use the original relative path without ./ for record_evidence."
-            if getattr(args, "runtime", None) == "dsh" else ""))
-        for name in registered.ids()
-    )
+
+    def configure(role):
+        instructions = role.instructions
+        if native:
+            # The SDK owns history. Its menu has no legacy projection checkpoint.
+            instructions = "\n".join(
+                line for line in instructions.split("\n") if not line.startswith("**观测索引**")
+            ).replace("，用 `recall_context` 恢复历史上下文", "").replace(
+                "（内容不全时用 `recall_context` 恢复）", "（缺少必要信息时向委托方确认）"
+            )
+            instructions = re.sub(
+                r"`observation_bodies` 展示原始观测片段，.*?用 `read_evidence` 补读。",
+                "在工作区按原始文件和行号定位观测。用 `read_evidence` 核对已登记证据的原文。",
+                instructions,
+            )
+            instructions += (
+                "\nIndependent calls may share a turn. Put any control transfer last. "
+                "Check Bash exit codes and output. A grep miss alone does not prove absence. "
+                "Only yield via an accepted handoff, request, report or finish_diagnosis. "
+                "Use read_evidence in a prior turn before citing it in a claim or hypothesis. "
+                "Use the original relative path without ./ for record_evidence."
+            )
+        return replace(role, instructions=instructions + _replay_guidance())
+
+    roles = AgentRoleRegistry(configure(registered.get(name)) for name in registered.ids())
     context_limit = 1000000 if native else _positive_int(config, "ANTHILL_MODEL_CONTEXT_TOKENS", 0)
     if context_limit < 1:
         raise ValueError("ANTHILL_MODEL_CONTEXT_TOKENS is required for model execution.")

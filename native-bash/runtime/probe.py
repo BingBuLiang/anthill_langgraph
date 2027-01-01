@@ -9,7 +9,7 @@ from pathlib import Path
 
 from scenario import CASE, Scenario
 
-from anthill.host.history import GENERAL, SCOPING, VERIFIER
+from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivery_receipt
 from anthill.host.workspace import Workspace
 from anthill.infrastructure.agent_backends.harness import HarnessBackend
 
@@ -24,18 +24,27 @@ def steps():
     yield (
         SCOPING,
         [
-            bash("cat LEFT/ip_addr.txt; echo private-s >/workspace/work/check"),
-            (
-                "record_topology",
-                dict(
-                    sources=["task:question"],
-                    basis="unresolved",
-                    note="Check adjacency.",
-                    nodes=[dict(id=n, type="device") for n in ("LEFT", "RIGHT")],
-                    relations=[dict(source="LEFT", relation="connected_to", target="RIGHT")],
+            [
+                bash("cat LEFT/ip_addr.txt; echo private-s >/workspace/work/check"),
+                bash("cat RIGHT/ip_addr.txt"),
+            ],
+            [
+                (
+                    "record_topology",
+                    dict(
+                        sources=["task:question"],
+                        basis="unresolved",
+                        note="Check adjacency.",
+                        nodes=[dict(id=n, type="device") for n in ("LEFT", "RIGHT")],
+                        relations=[dict(source="LEFT", relation="connected_to", target="RIGHT")],
+                    ),
                 ),
-            ),
-            ("record_evidence", dict(path="LEFT/ip_addr.txt", line_ranges=[[1, 1]])),
+                bash("cat /workspace/work/check"),
+            ],
+            [
+                ("record_evidence", dict(path=f"{device}/ip_addr.txt", line_ranges=[[1, 1]]))
+                for device in ("LEFT", "RIGHT")
+            ],
             ("handoff", dict(receiver="GDA", references=["E1"])),
         ],
     )
@@ -47,10 +56,12 @@ def steps():
                 "echo private-g >/workspace/work/check && grep -rn DOWN ."
             ),
             ("record_evidence", dict(path="LEFT/ip_addr.txt", line_ranges=[[1, 1]])),
-            ("read_evidence", dict(evidence_id="E1")),
+            [("read_evidence", dict(evidence_id=ref)) for ref in ("E1", "E2")],
             (
                 "update_hypothesis",
-                dict(hypotheses=[dict(mechanism="Link state blocks delivery.", sources=["E1"])]),
+                dict(
+                    hypotheses=[dict(mechanism="Link state blocks delivery.", sources=["E1", "E2"])]
+                ),
             ),
             ("request", dict(receiver=VERIFIER, hypothesis="H1")),
         ],
@@ -62,7 +73,10 @@ def steps():
                 "test ! -f /workspace/work/check && "
                 "echo private-v >/workspace/work/check && cat LEFT/ip_addr.txt"
             ),
-            ("read_evidence", dict(evidence_id="E1")),
+            [
+                ("read_evidence", dict(evidence_id="E1")),
+                ("update_claim", dict(claims=[dict(statement="Premature claim.", sources=["E1"])])),
+            ],
             (
                 "update_claim",
                 dict(claims=[dict(statement="The link is reported down.", sources=["E1"])]),
@@ -156,12 +170,28 @@ async def probe(root, trace):
                 if role == VERIFIER:
                     script[-1][1]["request_id"] = scenario.events[0]["message"]["message_id"]
                 before = len(requests)
-                calls = len(script)
+                calls = sum(len(x) if isinstance(x, list) else 1 for x in script)
                 script.append("Yield")
                 result = await asyncio.wait_for(runtime.run_session(scenario, prompt, charge), 25)
                 assert not script and result.final_response == "Yield"
                 assert sum(e["type"] == "tool/call" for e in result.events) == calls
                 assert requests[before]["messages"][-1]["content"][0]["text"] == prompt
+                if role == SCOPING:
+                    for offset in (1, 2, 3):
+                        assistant, user = requests[before + offset]["messages"][-2:]
+                        ids = [b["id"] for b in assistant["content"] if b["type"] == "tool_use"]
+                        assert len(set(ids)) == 2
+                        assert [b["tool_use_id"] for b in user["content"]] == ids
+                if role == GENERAL and actor not in sessions:
+                    with scenario.store.transaction(write=False) as tx:
+                        for ref in ("E1", "E2"):
+                            assert delivery_receipt(tx, CASE, actor, ref)
+                if role == VERIFIER and actor not in sessions:
+                    premature = requests[before + 2]["messages"][-1]["content"][1]
+                    feedback = json.loads(premature["content"][0]["text"])
+                    assert feedback["status"] == "FAILED" and "read_evidence" in str(feedback)
+                    retry = requests[before + 3]["messages"][-1]["content"][0]
+                    assert json.loads(retry["content"][0]["text"])["status"] == "RECORDED"
                 if actor in sessions:
                     text = requests[before + 1]["messages"][-1]["content"][0]["content"][0]["text"]
                     assert json.loads(text)["output"] == (
