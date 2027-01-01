@@ -1,5 +1,7 @@
 """Case-wide read-only topology files. Only domain tools grant evidence and pins."""
 
+import json
+
 from anthill.host.exceptions import BudgetExceeded
 from anthill.host.functional_markdown import functional_markdown
 from anthill.host.logical_updates import annotate, contributions, supplement
@@ -125,6 +127,21 @@ def _index(tx, case, workspace):
     return dict(snapshot_id=workspace.version, observations=entries)
 
 
+def topology_json(data):
+    """Keep each topology record and its references on one grep-friendly line."""
+    compact = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+
+    def render(value):
+        if isinstance(value, list) and value:
+            return "[\n" + ",\n".join(map(compact, value)) + "\n]"
+        if isinstance(value, dict) and any(isinstance(v, (dict, list)) for v in value.values()):
+            fields = (compact(key) + ":" + render(item) for key, item in value.items())
+            return "{\n" + ",\n".join(fields) + "\n}"
+        return compact(value)
+
+    return render(data).encode()
+
+
 class TopologyFiles:
     """Publish between serialized DSH actions. Ledger files stay in private mounts."""
 
@@ -149,7 +166,7 @@ class TopologyFiles:
         )
 
     def _write(self, name, data):
-        self.files.write_json(name, data)
+        self.files.publish(f"{name}.json", topology_json(data))
         if name == "functional":
             self.files.publish("functional.md", functional_markdown(data).encode())
 
