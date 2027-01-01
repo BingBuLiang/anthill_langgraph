@@ -217,14 +217,15 @@ async def _diagnose(
             )
             instructions = re.sub(
                 r"`observation_bodies` 展示原始观测片段，.*?用 `read_evidence` 补读。",
-                "在工作区按原始文件和行号定位观测。用 `read_evidence` 核对已登记证据的原文。",
+                "在工作区按原始文件和行号定位观测。若缺少原文，用 `read_evidence` 补读。",
                 instructions,
             )
             instructions += (
                 "\nIndependent calls may share a turn. Put any control transfer last. "
                 "Check Bash exit codes and output. A grep miss alone does not prove absence. "
                 "Only yield via an accepted handoff, request, report or finish_diagnosis. "
-                "Use read_evidence in a prior turn before citing it in a claim or hypothesis. "
+                "Exact original lines shown by cat or cat -n can satisfy evidence checks. "
+                "Use read_evidence only for missing spans or to recheck. "
                 "Use the original relative path without ./ for record_evidence."
             )
         return replace(role, instructions=instructions + _replay_guidance())

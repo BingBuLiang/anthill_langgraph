@@ -206,7 +206,7 @@ def runtime_hooks(
             BashTool(store, workspace, options["bash_timeout_seconds"] * 1000),
             lambda tx, case_id, actor: actor, external=True,
         ))
-    return {
+    hooks = {
         "validate_report": partial(admit_report, snapshot=snapshot),
         "tools": tools, "authorize": authorize, "resolve": resolve,
         "project": project,
@@ -214,6 +214,11 @@ def runtime_hooks(
         "sync_ledger": (partial(sync_topology_ledger, view=view, adaptive=collect is not None)
                         if logical_enabled else None),
     }
+    if native and allow_model_raw_output and workspace:
+        from anthill.host.bash_receipts import bash_windows
+
+        hooks["bash_windows"] = partial(bash_windows, workspace)
+    return hooks
 
 
 def validate_runtime_input(store, case_id, context, resolve, authorize, *, project=None):

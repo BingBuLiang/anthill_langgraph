@@ -254,6 +254,18 @@ class HarnessTools:
                 ):
                     raise ContractViolation("TOOL_RESULT_NOT_DELIVERED")
                 acknowledged.append([self.turn, i])
+                if name == "bash" and pin:
+                    command, facts = pin
+                    for body in self.hooks["bash_windows"](tx, command, expected, facts):
+                        ref = body["material_ref"]
+                        if ref not in refs:
+                            refs.append(ref)
+                            bodies.append(body)
+                            basis["presentation"]["resident"].append([
+                                body["observation_id"], "stdout", body["start_byte"],
+                                body["end_byte"], ref,
+                            ])
+                    continue
                 if name == "query_topology" and expected.get("status") == "SUCCEEDED":
                     # Only exact delivered rows have a version. A write acknowledgement
                     # or an endpoint stub in a truncated query does not establish one.
@@ -400,6 +412,8 @@ class HarnessTools:
                 tx.end_turn(self.case, turn)
             receipt = None
             feedback = event.get("feedback", {})
+            if name == "bash" and "bash_windows" in self.hooks and event.get("runtime_facts"):
+                receipt = (args["command"], event["runtime_facts"])
             if name == "read_evidence" and "text" in feedback:
                 receipt = feedback["evidence_id"]
             if name in ("update_hypothesis", "update_claim") and feedback.get("status") in (

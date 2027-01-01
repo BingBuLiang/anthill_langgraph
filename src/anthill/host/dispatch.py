@@ -109,6 +109,9 @@ def _feedback_rejection(error, name, args, schema=None):
         return "REJECTED", "COMMAND_DENIED", _public_failure(
             "The requested command is denied by the current read policy. Choose an authorized command for this device."
         )
+    if (name in {"record_topology", "correct_topology"} and isinstance(error, ReferenceIssue)
+            and error.code == "EVIDENCE_CONTENT_REQUIRED"):
+        return "REJECTED", error.code, _public_failure(error.guidance, path=error.field)
     if name == "finish_diagnosis" and isinstance(error, ReferenceIssue):
         path, message = reference_feedback(error)
         return "REJECTED", error.code, _public_failure(message, path=path)

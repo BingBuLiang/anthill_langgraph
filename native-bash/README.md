@@ -195,3 +195,21 @@ done
 ```
 
 默认与 `--exhaust` 回放前 28 轮响应，之后分别模拟改正和连续违规。`--record` 从第 5 轮改用脚本登记证据、记录并查询拓扑，验证交接及 GDA 读取。回放在预算或交接尝试耗尽时停止，不评估真实模型响应提醒的能力。每次生成独立的 `.workspace/offline-scoping-*-Q1/index.html` 和 sdk 目录。
+
+## Bash 原文送达与动态快照
+
+DSH 在下一次请求中确认工具 ID、顺序、成功状态及完整结果后，Host 才核对 Bash 的 stdout 摘要、工作区版本、授权文件及原始归档。只有可逐字节还原的行会进入当前 Agent 的原文送达记录。静态文件按需关联原始 Observation，不保存 Bash 输出为设备回显，不自动创建 Evidence，也不向模型重复投影正文。引用时仍检查当前权限、Observation ID、流、摘要和完整字节范围。
+
+支持明确路径的 cat、cat -n、简单行区间 sed、单文件带行号 grep，以及 Q1 使用的带标签的简单循环。仅核对已显示的原文，grep 不证明检索完整性。识别范围只影响能否免补读，不限制 Bash 执行。单次最多确认 64 个片段。派生计算、复杂管道、截断、混有 stderr 或无法确定来源的输出不提供回执。缺少原文时，拓扑工具返回字段、缺失的证据 ID 和补读方法。
+
+动态采集时使用 Bash 的 snapshot_id 登记路径证据。若已刷新，先重新读取；旧证据仍绑定原始采集。即使两次采集的正文相同，送达记录也不跨 Observation 复用。工作区版本覆盖全部材料，其他文件刷新也可能触发保守补读。动态验证使用模拟采集，尚未连接 GNS3。
+
+沿用上节本地 Q1 服务、PYTHONPATH 和 DSH_BIN，运行以下离线回放。original 复用全部 30 轮归档响应，no-read 将第 20 轮的两次补读替换为拓扑查询，truncated 为首个 VRRP 输出设置截断标记。均复用归档 Bash 输出，不执行历史命令或发送真实模型请求。
+
+```bash
+for mode in original no-read truncated; do
+  .venv/bin/python native-bash/runtime/replay_receipts.py \
+    .workspace/20270101-193520-Q1 .workspace/q1-public-1798801892/q1.json --mode "$mode" || break
+done
+.venv/bin/python -m pytest -q tests/integration/test_bash_receipts.py
+```

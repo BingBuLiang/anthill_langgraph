@@ -45,8 +45,9 @@ Use grep, rg, find, diff, awk, sed or Python. Prefer targeted excerpts. Use read
 for missing or fresh state. Availability, successful commands and empty searches
 alone prove neither coverage nor absence. Filtered and derived output is not evidence.
 Use record_evidence with observation_id or path relative to observations and original
-line_ranges. For changing materials supply the snapshot_id from bash. Read original
-evidence with read_evidence before citing. Recheck truncated results.
+line_ranges. For changing materials supply the snapshot_id from bash. If coverage is
+missing, use read_evidence for the listed IDs and retry after receiving the text.
+Recheck truncated results.
 /workspace/work is your private writable directory for optional notes, scripts and
 intermediate results. Files persist across turns, requests and suspension of this
 instance. No prescribed structure or note-taking is required. Private files cannot

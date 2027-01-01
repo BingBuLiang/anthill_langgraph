@@ -64,6 +64,43 @@ def record_links(i, body):
     return "read_evidence", dict(evidence_id=f"E{i - 10}")
 
 
+def run_offline(question, directory, limit, recorded, model):
+    # Only the local CTBench server uses a real socket. Replace the entire HTTP
+    # client in the model adapter and supply a dummy key, never a real dotenv.
+    offline = SimpleNamespace(
+        AsyncClient=lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(model))
+    )
+    with (
+        patch.object(Worker, "run", recorded),
+        patch.object(deepseek_live, "httpx", offline),
+        patch.dict(
+            os.environ,
+            OPENAI_API_KEY="offline-only",
+            OPENAI_BASE_URL="https://api.deepseek.com",
+            CTBENCH_CASE_CALL_LIMIT_ENABLED="true",
+            CTBENCH_CASE_CALL_LIMIT=str(limit),
+            CTBENCH_CASE_TIMEOUT_SECONDS="480",
+            CTBENCH_CASE_FINALIZATION_RESERVE_SECONDS="0",
+        ),
+    ):
+        main(
+            [
+                str(question),
+                "--server",
+                "http://127.0.0.1:" + os.environ.get("CTBENCH_PORT", "18082"),
+                "--question",
+                "1",
+                "--runtime",
+                "dsh",
+                "--dotenv",
+                os.devnull,
+                "--archive-sdk",
+                "--run-dir",
+                str(directory),
+            ]
+        )
+
+
 def replay(trace, question, *, exhaust=False, record=False):
     history = [json.loads(line) for line in (trace / "dsh.jsonl").read_text().splitlines()]
     commands = [row["data"]["args"]["command"] for row in history if row["kind"] == "tool"]
@@ -105,40 +142,7 @@ def replay(trace, question, *, exhaust=False, record=False):
             action = ("query_topology", dict(purpose="Review the scope passed by Scoping."))
         return httpx.Response(200, text="".join(completion(i, action, 10)))
 
-    # Only the local CTBench server uses a real socket. Replace the entire HTTP
-    # client in the model adapter and supply a dummy key, never a real dotenv.
-    offline = SimpleNamespace(
-        AsyncClient=lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(model))
-    )
-    with (
-        patch.object(Worker, "run", recorded),
-        patch.object(deepseek_live, "httpx", offline),
-        patch.dict(
-            os.environ,
-            OPENAI_API_KEY="offline-only",
-            OPENAI_BASE_URL="https://api.deepseek.com",
-            CTBENCH_CASE_CALL_LIMIT_ENABLED="true",
-            CTBENCH_CASE_CALL_LIMIT=str(limit),
-            CTBENCH_CASE_TIMEOUT_SECONDS="480",
-            CTBENCH_CASE_FINALIZATION_RESERVE_SECONDS="0",
-        ),
-    ):
-        main(
-            [
-                str(question),
-                "--server",
-                "http://127.0.0.1:" + os.environ.get("CTBENCH_PORT", "18082"),
-                "--question",
-                "1",
-                "--runtime",
-                "dsh",
-                "--dotenv",
-                os.devnull,
-                "--archive-sdk",
-                "--run-dir",
-                str(directory),
-            ]
-        )
+    run_offline(question, directory, limit, recorded, model)
     assert executed == (8 if record else 48)
     assert len(requests) == limit
     events = json.loads((directory / (directory.name + ".json")).read_text())["diagnosis_trace"]
