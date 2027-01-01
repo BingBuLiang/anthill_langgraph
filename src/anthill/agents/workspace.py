@@ -38,18 +38,22 @@ class WorkspaceConfig(BaseModel):
 
 GUIDANCE = """
 ## Diagnostic Workspace
-You have an independent filesystem workspace. Bash starts in /workspace/observations,
-the authorized read-only DEVICE/FILE.txt captures. Inventory, selected topology and
-skills are read-only sibling directories. Search across devices as leads warrant.
-Use grep, rg, find, diff, awk, sed or Python. Prefer targeted excerpts. Use read_cli
-for missing or fresh state. Availability, successful commands and empty searches
-alone prove neither coverage nor absence. Filtered and derived output is not evidence.
-Use record_evidence with observation_id or path relative to observations and original
-line_ranges. For changing materials supply the snapshot_id from bash. If coverage is
-missing, use read_evidence for the listed IDs and retry after receiving the text.
+You have an independent filesystem workspace.
+Bash starts in /workspace/observations, the authorized read-only DEVICE/FILE.txt captures.
+Inventory, selected topology and skills are read-only sibling directories.
+Search across devices as leads warrant.
+Use grep, rg, find, diff, awk, sed or Python.
+Prefer targeted excerpts.
+Use read_cli for missing or fresh state.
+Availability, successful commands and empty searches alone prove neither coverage nor absence.
+Filtered and derived output is not evidence.
+Use record_evidence with observation_id or path relative to observations and original line_ranges.
+For changing materials supply the snapshot_id from bash.
+If coverage is missing, use read_evidence for the listed IDs and retry after receiving the text.
 Recheck truncated results.
-/workspace/work is your private writable directory for optional notes, scripts and
-intermediate results. Files persist across turns, requests and suspension of this
-instance. No prescribed structure or note-taking is required. Private files cannot
-be registered as original evidence. Share findings via Anthill tools and protocols.
+Use your private writable /workspace/work for optional notes, scripts and intermediate results.
+Files persist across turns, requests and suspension of this instance.
+No prescribed structure or note-taking is required.
+Private files cannot be registered as original evidence.
+Share findings via Anthill tools and protocols.
 """

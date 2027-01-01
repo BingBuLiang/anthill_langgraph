@@ -8,6 +8,7 @@ from anthill.agents.workspace import WorkspaceConfig
 from anthill.case.records import CaseRecord
 from anthill.context.topology import topology_snapshot
 from anthill.contracts.errors import ContractViolation
+from anthill.ctbench.case import diagnosis_brief
 from anthill.ctbench.output import validate_outputs
 from anthill.entrypoints import task_admission
 from anthill.entrypoints.input import StartDiagnosisCommand, freeze_task
@@ -130,6 +131,10 @@ class VerificationCaseApplication:
             epochs=epochs, roles=self._roles, model=model, root=self._root,
             limits=limits, quotas=self._quotas, budget=budget,
             initial=(case, inventory, trace.events),
+            diagnosis_brief=(
+                diagnosis_brief(task.question)
+                if task.output_spec and task.output_spec.adapter_options else None
+            ),
             trace=trace, allow_model_raw_output=self._allow_raw,
             read_seconds=self._read_seconds,
         )

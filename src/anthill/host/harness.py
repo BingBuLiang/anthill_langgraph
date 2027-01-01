@@ -28,14 +28,18 @@ from anthill.reasoning.graph import load_task_graph
 from anthill.topology.versions import entity_ref, topology_version
 
 
-def assignment(task, role, messages, initial):
+def assignment(task, role, messages, initial, brief=None):
     """Keep the full output contract with GDA. Other roles get the reported symptoms."""
     if role == GENERAL:
         return dict(
-            question=task.question,
+            **(brief or {"question": task.question}),
             assignment=(
-                "Diagnose the full problem. Check the handoff for gaps, investigate alternatives, "
-                "request independent verification and assess remaining coverage before finishing."
+                "Explain the reported symptoms and identify their configuration-level causes. "
+                "Use the handoff as a starting point. "
+                "Once a mechanism is testable, create a hypothesis and request HVA verification. "
+                "Do this before widening the search. "
+                "Meanwhile investigate relevant alternatives, dependencies and masked faults. "
+                "Check coverage against the reported problem before finishing."
             ),
             messages=messages,
         )
@@ -199,7 +203,9 @@ class HarnessTools:
             self.reminder = None
             self.handoff = None
             contract = tx.get(self.case).task
-            task = assignment(contract, role, messages, self.initial)
+            task = assignment(
+                contract, role, messages, self.initial, self.hooks.get("diagnosis_brief")
+            )
             knowledge = self.hooks.get("knowledge_files")
             if knowledge and {"bash", "read_evidence"} <= self.menu.keys():
                 knowledge.attach(tx, self.actor)
