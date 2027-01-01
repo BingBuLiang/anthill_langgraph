@@ -1,5 +1,7 @@
 """Read-only evidence locators and task-scoped E-C-H views, never delivery receipts."""
 
+import json
+
 from anthill.contracts.errors import DomainError
 from anthill.evidence.anchors import capture_for
 from anthill.evidence.sources import evidence_metadata, evidence_source
@@ -35,6 +37,17 @@ def evidence_index(tx, workspace):
             registered_by=authors.get(ref),
         )
     return dict(revision=len(entries), snapshot_id=workspace.version, evidence=entries)
+
+
+def evidence_json(data):
+    """Keep the JSON mapping and make each locator independently searchable with grep."""
+
+    def compact(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    header = compact({k: v for k, v in data.items() if k != "evidence"})
+    rows = (f"{compact(ref)}:{compact(row)}" for ref, row in data["evidence"].items())
+    return (header[:-1] + ',"evidence":{\n' + ",\n".join(rows) + "\n}}").encode()
 
 
 def graph_view(tx, case, actor, evidence):
@@ -191,7 +204,7 @@ class KnowledgeFiles:
         self.workspace.sync(tx)
         data = evidence_index(tx, self.workspace)
         self.entries = data["evidence"]
-        self.evidence.write_json("evidence", data)
+        self.evidence.publish("evidence.json", evidence_json(data))
 
     def refresh_graph(self, tx, actor):
         case = self.workspace.case_id

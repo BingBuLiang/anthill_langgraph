@@ -44,7 +44,12 @@ class Offline(HarnessBackend):
         actions = self.actions[tools.role] if isinstance(self.actions, dict) else self.actions
         task = json.loads(prompt)
         assert "/workspace/evidence/evidence.json" in task["evidence_index"]
+        assert "one evidence locator per line" in task["evidence_index"]
         assert ("cognition_files" in task) == (tools.role != SCOPING)
+        if tools.role == SCOPING:
+            assert "Hand off confirmed IDs immediately" in task["assignment"]
+            assert "specific physical gap" in task["assignment"]
+            assert "as soon as GDA can start" in tools.menu["handoff"]["description"]
         if "topology_files" in tools.hooks:
             assert "functional.md" in task["topology_files"]
             assert ("update_logical_topology" in tools.menu) == (tools.role in {GDA, HVA})

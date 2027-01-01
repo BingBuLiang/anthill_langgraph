@@ -137,14 +137,15 @@ class Inform(StrictModel):
 
 
 class Handoff(StrictModel):
-    """Transfer ownership from Scoping to GDA when physical context suffices.
-    Check excluded references even on success. A required handoff may proceed
-    with an empty selection."""
+    """Hand off as soon as GDA can start investigating with the supported physical scope.
+    Leave optional branches and logical behavior to GDA, who can request more physical details.
+    Check excluded references even on success.
+    A required handoff may proceed with an empty selection."""
 
     receiver: Text = Field(description="Use diagnosis.general (GDA).")
     references: list[Text] = Field(
-        description="Select the smallest relevant physical subgraph using current node or "
-        "edge IDs. Include at least one valid reference unless handoff is required. "
+        description="Use current node or edge IDs for the smallest relevant physical subgraph. "
+        "Include at least one valid reference unless handoff is required. "
         "Other recorded topology remains available for later queries."
     )
 

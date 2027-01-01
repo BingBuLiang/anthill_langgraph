@@ -6,6 +6,7 @@ from anthill.host.history import SCOPING
 from anthill.host.legacy_contract import diagnostic_progress, scoping_progress
 from anthill.host.time_budget import DiagnosisPhase
 from anthill.host.tools import TOOL_CALL_IN_CONTENT
+from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS
 
 HANDOFF_ATTEMPTS = 3
 SCOPING_CORRECTIONS = 12
@@ -27,8 +28,8 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None, progress=No
     archive_intervals = {}
     pending = None
     idle = 0
-    material_rounds = 0
-    new_material = changed = False
+    material_rounds = topology_rounds = 0
+    new_material = changed = evidence_changed = topology_changed = False
     for event in _decision_events(journal, actor):
         kind = event["kind"]
         if kind == "invoked" and (offer := event.get("handoff")):
@@ -39,7 +40,8 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None, progress=No
             if event["tool_name"] == "handoff" and not pending:
                 pending = TOOL_CALL_IN_CONTENT, 1
         elif kind == "response":
-            new_material = changed = False
+            new_material = changed = evidence_changed = topology_changed = False
+            topology_rounds += 1
             idle += 1
             if event["outcome"] == "NO_ACTION" and not pending:
                 pending = "NO_ACTION", 1
@@ -58,6 +60,11 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None, progress=No
                 # One response can contain multiple reads and writes in either order.
                 if diagnostic_progress(event):
                     changed = True
+                    if name in TOPOLOGY_WRITE_EVENTS:
+                        topology_rounds = 0
+                        topology_changed = True
+                    elif name == "record_evidence":
+                        evidence_changed = True
                     material_rounds = 0
                     idle = 0
                 elif fresh and not new_material:
@@ -65,8 +72,14 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None, progress=No
                     if not changed:
                         material_rounds += 1
     if progress is not None:
-        progress.update(new_material=new_material, knowledge_changed=changed,
-                        material_rounds_without_write=material_rounds)
+        progress.update(
+            new_material=new_material,
+            knowledge_changed=changed,
+            evidence_changed=evidence_changed,
+            topology_changed=topology_changed,
+            material_rounds_without_write=material_rounds,
+            rounds_without_topology_change=topology_rounds,
+        )
     if pending:
         return pending
     if idle >= STALL_ROUNDS + SCOPING_CORRECTIONS:
@@ -112,3 +125,60 @@ def handoff_offer(tx, case_id, owner, *, notice=None, progress=None):
                 return None
             reason, attempt = "CASE_CALL_RESERVE", 1
     return {"reason_code": reason, "attempt": attempt}
+
+
+def scoping_reminder(tx, case_id, progress):
+    """Advise initial Scoping without changing the menu or reserving calls."""
+    _, ledger = tx.budget(case_id)
+    limit = ledger.limits.get(BudgetResource.LLM_CALL)
+    used = ledger.used.get(BudgetResource.LLM_CALL, 0)
+    # Round each soft threshold up to a whole Case call.
+    milestone = limit and any(10 * (used - 1) < n * limit <= 10 * used for n in (3, 4, 5))
+
+    def due(rounds):
+        return rounds in (3, 5) or (rounds > 0 and rounds % 8 == 0)
+
+    rounds = progress["rounds_without_topology_change"]
+    material_due = (
+        progress["new_material"]
+        and not progress["knowledge_changed"]
+        and due(progress["material_rounds_without_write"])
+    )
+    if not (milestone or due(rounds) or material_due):
+        return None
+
+    topology = tx.topology(case_id)
+    nodes, links = len(topology.nodes), len(topology.edges)
+    budget = ""
+    if milestone and (nodes or 10 * used >= 4 * limit):
+        budget = f"Case calls used: {used}/{limit}. "
+        if 10 * used >= 4 * limit:
+            budget += "Save calls for diagnosis and independent verification. "
+
+    if not nodes:
+        if not (budget or material_due):
+            return None
+        return (
+            f"{budget}No physical nodes recorded. Review existing observations. "
+            "Use record_evidence and record_topology for confirmed physical structure. "
+            "Never invent links."
+        )
+
+    if not (budget or due(rounds)):
+        return None
+    summary = f"Physical topology: {nodes} nodes, {links} links. "
+    if rounds:
+        summary += f"No physical change in {rounds} rounds. "
+    if rounds >= 8 or (limit and used * 2 >= limit and rounds >= 3):
+        instruction = (
+            "Prioritize handoff now unless a specific physical gap blocks GDA. "
+            "Leave optional evidence and logical checks for diagnosis."
+        )
+    elif rounds >= 5:
+        instruction = (
+            "Check only blocking gaps in device identity, port ownership or physical links. "
+            "Otherwise hand off now."
+        )
+    else:
+        instruction = "Hand off now if GDA can begin. Additional details can be requested later."
+    return budget + summary + instruction

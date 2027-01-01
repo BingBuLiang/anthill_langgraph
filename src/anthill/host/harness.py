@@ -22,7 +22,7 @@ from anthill.host.history import (
 )
 from anthill.host.instances import Agent
 from anthill.host.legacy_contract import NO_PROGRESS_LIMIT, lookup_key, recovery_progress
-from anthill.host.scoping import HANDOFF_ATTEMPTS, handoff_offer
+from anthill.host.scoping import HANDOFF_ATTEMPTS, handoff_offer, scoping_reminder
 from anthill.host.tools import action_tools, enabled_actions, hidden_actions
 from anthill.reasoning.graph import load_task_graph
 from anthill.topology.versions import entity_ref, topology_version
@@ -54,13 +54,10 @@ def assignment(task, role, messages, initial, brief=None):
         # Strip the trailing benchmark task label only, preserving the original Case for GDA.
         symptoms = [re.sub(r"(?i)(?<=\S)\s+root causes?[.?!]?$", ".", s.rstrip()) for s in symptoms]
         goal = (
-            "Deliver the smallest supported physical topology for the reported symptoms. "
-            "When device identities, ports or links are confirmed, use record_evidence with "
-            "original line ranges, then record_topology before expanding to another segment. "
-            "Hand off IDs confirmed by your topology writes directly. Use query_topology "
-            "only to review details or refresh stale IDs. "
-            "Hand off to GDA as soon as this physical scope suffices. Leave protocol behavior, "
-            "configuration comparisons for fault diagnosis and causal analysis to GDA."
+            "Build the smallest supported physical topology needed to start diagnosis. "
+            "Hand off confirmed IDs immediately once GDA can begin. "
+            "Continue only to resolve a specific physical gap blocking handoff. "
+            "GDA investigates logical behavior and can request more physical details later."
             if initial
             else "Resolve the requested physical topology gaps only. Report supported facts and unknowns."
         )
@@ -210,9 +207,10 @@ class HarnessTools:
             if knowledge and {"bash", "read_evidence"} <= self.menu.keys():
                 knowledge.attach(tx, self.actor)
                 task["evidence_index"] = (
-                    "/workspace/evidence/evidence.json lists authorized excerpts. "
-                    "Paths are relative to observations. Use read_evidence for exact lines. "
-                    "Seeing a locator does not establish delivery of its text."
+                    "/workspace/evidence/evidence.json lists one evidence locator per line. "
+                    "Use grep to find a device, command or evidence ID. "
+                    "Paths are relative to observations. "
+                    "A locator is not evidence of the contents. Use read_evidence for exact lines."
                 )
                 if graph is not None:
                     task["cognition_files"] = (
@@ -250,24 +248,8 @@ class HarnessTools:
         progress = {}
         self.handoff = handoff_offer(tx, self.case, self.actor, notice=notice, progress=progress)
         if turn:
-            rounds = progress["material_rounds_without_write"]
-            if (
-                not self.handoff
-                and not notice
-                and progress["new_material"]
-                and not progress["knowledge_changed"]
-                and (rounds in (3, 5) or rounds % 8 == 0)
-            ):
-                topology = tx.topology(self.case)
-                self.reminder = (
-                    f"Scoping progress: {rounds} rounds of new material without an evidence or "
-                    f"topology update. Registered evidence: {len(tx.spans(self.case, limit=-1))}, "
-                    f"nodes: {len(topology.nodes)}, links: {len(topology.edges)}. "
-                    "Review existing observations. For confirmed devices or physical links, "
-                    "use record_evidence with path and line_ranges, then record_topology. "
-                    "If sufficient, hand off to GDA. Otherwise investigate only a specific "
-                    "physical gap. Never invent links."
-                )
+            if not self.handoff and not notice:
+                self.reminder = scoping_reminder(tx, self.case, progress)
             tx.record(
                 self.case,
                 kind="scoping_progress",
