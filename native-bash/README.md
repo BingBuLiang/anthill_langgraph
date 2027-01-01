@@ -170,3 +170,28 @@ export DSH_BIN="${DSH_BIN:-$PWD/.workspace/bin/dsh}"
 在 trace_replay.html 选择工具操作可查看目的、命令和实际返回结果。正式 DSH 运行的 index.html 按请求列出调用。multi_agent_trace.json 的对应事件增加 investigation，按同轮调用序号关联原始参数与反馈。这些本地文件可能包含设备原文，请按原始调查材料保护。
 
 原生重复提醒仍由 dsh-repeat-tool-reminder 产生。repeat.mjs 只在该插件比较 Bash 参数时去掉 purpose，保留命令和超时参数。Host 继续独立检查快照和结果。旧 Q81 回放为每条历史命令补充不同的模拟目的，以检查更换措辞不会重置计数。
+
+## Q1 初始 Scoping 离线回放
+
+初始 Scoping 按模型轮次记录 `scoping_progress`。同轮多个新回显只算一次材料进展。新增证据或正式拓扑变化才重置累计轮数，重复登记不重置。累计 3、5、8 轮及此后每 8 轮有新材料但无正式更新时，通过 DSH 的 `deferContext` 提醒下一轮。停滞纠偏和强制交接优先。进入仅允许 handoff 的阶段后，整批非法调用均拒绝执行，每批消耗一次交接机会，最多三次，仍受 Case 总预算限制。
+
+使用本地已归档的 Q1 和授权数据视图。第一终端启动本地服务。
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD"
+.venv/bin/python scripts/run_ctbench_server.py --port 18082 \
+  --source ../anthill_delivery_contract/public_revision/server_clean_c.py \
+  --data-root .workspace/q1-public-1798801892
+```
+
+第二终端运行 SDK 回放。模型请求由内存模拟服务处理，Bash 复用归档结果，不执行历史命令。
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD" DSH_BIN="$PWD/.workspace/bin/dsh"
+for mode in '' --exhaust --record; do
+  .venv/bin/python native-bash/runtime/replay_scoping.py \
+    .workspace/20270101-191146-Q1 .workspace/q1-public-1798801892/q1.json $mode || break
+done
+```
+
+默认与 `--exhaust` 回放前 28 轮响应，之后分别模拟改正和连续违规。`--record` 从第 5 轮改用脚本登记证据、记录并查询拓扑，验证交接及 GDA 读取。回放在预算或交接尝试耗尽时停止，不评估真实模型响应提醒的能力。每次生成独立的 `.workspace/offline-scoping-*-Q1/index.html` 和 sdk 目录。

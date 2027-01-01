@@ -3,7 +3,7 @@
 from anthill.context.feedback import STALL_ROUNDS
 from anthill.host.budget import BudgetResource
 from anthill.host.history import SCOPING
-from anthill.host.legacy_contract import scoping_progress
+from anthill.host.legacy_contract import diagnostic_progress, scoping_progress
 from anthill.host.time_budget import DiagnosisPhase
 from anthill.host.tools import TOOL_CALL_IN_CONTENT
 
@@ -20,13 +20,15 @@ def _decision_events(journal, actor):
     return [e for e in events if e["kind"] != "invoked" or e.get("turn") not in abandoned]
 
 
-def scoping_handoff(journal, *, actor, observations=(), notice=None):
+def scoping_handoff(journal, *, actor, observations=(), notice=None, progress=None):
     """Derive the next initial handoff attempt from committed exchanges, including on restart."""
     by_id = {obs.observation_id: obs for obs in observations}
     seen = set()
     archive_intervals = {}
     pending = None
     idle = 0
+    material_rounds = 0
+    new_material = changed = False
     for event in _decision_events(journal, actor):
         kind = event["kind"]
         if kind == "invoked" and (offer := event.get("handoff")):
@@ -37,6 +39,7 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None):
             if event["tool_name"] == "handoff" and not pending:
                 pending = TOOL_CALL_IN_CONTENT, 1
         elif kind == "response":
+            new_material = changed = False
             idle += 1
             if event["outcome"] == "NO_ACTION" and not pending:
                 pending = "NO_ACTION", 1
@@ -47,9 +50,23 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None):
                 pending = "HANDOFF_REJECTED", 2
             if name == "wait" and event["outcome"] == "ACCEPTED" and not pending:
                 pending = "WAIT", 1
-            if scoping_progress(event, by_id=by_id, seen=seen,
-                                 archive_intervals=archive_intervals):
+            fresh = scoping_progress(event, by_id=by_id, seen=seen,
+                                     archive_intervals=archive_intervals)
+            if fresh:
                 idle = 0
+            if progress is not None:
+                # One response can contain multiple reads and writes in either order.
+                if diagnostic_progress(event):
+                    changed = True
+                    material_rounds = 0
+                    idle = 0
+                elif fresh and not new_material:
+                    new_material = True
+                    if not changed:
+                        material_rounds += 1
+    if progress is not None:
+        progress.update(new_material=new_material, knowledge_changed=changed,
+                        material_rounds_without_write=material_rounds)
     if pending:
         return pending
     if idle >= STALL_ROUNDS + SCOPING_CORRECTIONS:
@@ -66,11 +83,14 @@ def scoping_handoff(journal, *, actor, observations=(), notice=None):
     return None
 
 
-def handoff_offer(tx, case_id, owner, *, notice=None):
+def handoff_offer(tx, case_id, owner, *, notice=None, progress=None):
     if tx.instances(case_id)[owner]["capability"] != SCOPING or tx.handoff_count(case_id):
         return None
     journal = tx.diagnosis_events(case_id)
-    pending = scoping_handoff(journal, actor=owner, observations=tx.observations(case_id), notice=notice)
+    pending = scoping_handoff(
+        journal, actor=owner, observations=tx.observations(case_id), notice=notice,
+        progress=progress,
+    )
     if pending:
         reason, attempt = pending
     elif tx.execution(case_id)[1].get("phase") == DiagnosisPhase.FINALIZING:

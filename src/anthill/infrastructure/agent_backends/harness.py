@@ -15,7 +15,7 @@ from anthill.infrastructure.agent_backends.messages_mock import completion
 HERE = Path(__file__).resolve().parent
 
 
-def tool_batch(data, menu):
+def tool_batch(data, menu, *, forced_handoff=False):
     """Bind ordered SDK callbacks to the complete provider response before any writes."""
     blocks = {}
     fragments = {}
@@ -44,7 +44,7 @@ def tool_batch(data, menu):
     ids = set()
     for index, block in blocks.items():
         name, uid = block["name"], block["id"]
-        if name not in menu:
+        if name not in menu and not (forced_handoff and set(menu) == {"handoff"}):
             raise ContractViolation("UNAVAILABLE_TOOL")
         if not isinstance(uid, str) or not uid or uid in ids:
             raise ContractViolation("INVALID_TOOL_ID")
@@ -147,7 +147,11 @@ class HarnessBackend:
                 )
                 data = "".join(completion(self.sequence, action, tokens))
                 self.log(actor, "response", data)
-            calls = tool_batch(data, {} if compact or tools.yielded else tools.menu)
+            calls = tool_batch(
+                data,
+                {} if compact or tools.yielded else tools.menu,
+                forced_handoff=bool(tools.handoff and not compact and not tools.yielded),
+            )
             if calls:
                 pending = (calls, wire, 0)
             elif not compact and tools.initial and not tools.yielded:
@@ -183,6 +187,8 @@ class HarnessBackend:
                     running.discard(future)
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
+                if tools.reminder and mime == "application/json":
+                    self.send_header("Anthill-Notice", tools.reminder)
                 if tools.handoff and mime == "application/json":
                     self.send_header("Anthill-Handoff", "required")
                 self.end_headers()

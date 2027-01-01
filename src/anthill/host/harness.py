@@ -1,6 +1,7 @@
 """Case-bound SDK domain tool adapter and checked delivery receipts."""
 
 import json
+import re
 from hashlib import sha256
 from uuid import uuid4
 
@@ -24,6 +25,7 @@ from anthill.host.legacy_contract import NO_PROGRESS_LIMIT, lookup_key, recovery
 from anthill.host.scoping import HANDOFF_ATTEMPTS, handoff_offer
 from anthill.host.tools import action_tools, enabled_actions, hidden_actions
 from anthill.reasoning.graph import load_task_graph
+from anthill.topology.versions import entity_ref, topology_version
 
 
 def assignment(task, role, messages, initial):
@@ -45,10 +47,15 @@ def assignment(task, role, messages, initial):
         for s in task.goal.symptoms
     ]
     if role == SCOPING:
+        # Strip the trailing benchmark task label only, preserving the original Case for GDA.
+        symptoms = [re.sub(r"(?i)(?<=\S)\s+root causes?[.?!]?$", ".", s.rstrip()) for s in symptoms]
         goal = (
-            "Identify both endpoints and the minimal relevant physical connections. "
-            "Record supported evidence and topology as you go. Hand off to GDA once sufficient, "
-            "leaving protocol behavior and root causes for GDA."
+            "Deliver the smallest supported physical topology for the reported symptoms. "
+            "When device identities, ports or links are confirmed, use record_evidence with "
+            "original line ranges, then record_topology before expanding to another segment. "
+            "Use query_topology to review the recorded nodes and links before citing their IDs. "
+            "Hand off to GDA as soon as this physical scope suffices. Leave protocol behavior, "
+            "configuration comparisons for fault diagnosis and causal analysis to GDA."
             if initial
             else "Resolve the requested physical topology gaps only. Report supported facts and unknowns."
         )
@@ -148,6 +155,7 @@ class HarnessTools:
                 and self.actor == tx.execution(self.case)[0]
                 and not tx.handoff_count(self.case)
             )
+            self.reminder = None
             self.handoff = None
             contract = tx.get(self.case).task
             task = assignment(contract, role, messages, self.initial)
@@ -158,9 +166,37 @@ class HarnessTools:
             self.prompt = json.dumps(task, ensure_ascii=False)
             return self.prompt
 
-    def scoping_feedback(self, tx):
+    def scoping_feedback(self, tx, turn=None):
         notice = {}
-        self.handoff = handoff_offer(tx, self.case, self.actor, notice=notice)
+        progress = {}
+        self.handoff = handoff_offer(tx, self.case, self.actor, notice=notice, progress=progress)
+        if turn:
+            rounds = progress["material_rounds_without_write"]
+            if (
+                not self.handoff
+                and not notice
+                and progress["new_material"]
+                and not progress["knowledge_changed"]
+                and (rounds in (3, 5) or rounds % 8 == 0)
+            ):
+                topology = tx.topology(self.case)
+                self.reminder = (
+                    f"Scoping progress: {rounds} rounds of new material without an evidence or "
+                    f"topology update. Registered evidence: {len(tx.spans(self.case, limit=-1))}, "
+                    f"nodes: {len(topology.nodes)}, links: {len(topology.edges)}. "
+                    "Review existing observations. For confirmed devices or physical links, "
+                    "use record_evidence with path and line_ranges, then record_topology. "
+                    "If sufficient, hand off to GDA. Otherwise investigate only a specific "
+                    "physical gap. Never invent links."
+                )
+            tx.record(
+                self.case,
+                kind="scoping_progress",
+                turn=turn,
+                actor=self.actor,
+                **progress,
+                reminder=self.reminder,
+            )
         if not self.handoff:
             return {"stall_feedback": notice} if notice else {}
         if self.handoff["attempt"] > HANDOFF_ATTEMPTS:
@@ -181,7 +217,9 @@ class HarnessTools:
     def record_decision(self, turn, wire, reply):
         """Check delivery before committing either a tool call or an idle Scoping reply."""
         with self.store.transaction() as tx:
-            if any(c["function"]["name"] not in self.menu for c in reply.get("tool_calls", [])):
+            if not (self.handoff and set(self.menu) == {"handoff"}) and any(
+                c["function"]["name"] not in self.menu for c in reply.get("tool_calls", [])
+            ):
                 raise ContractViolation("POLICY_DENIED")
             tx.claim_turn(self.case, self.actor, turn)
             selected = [e["sequence"] for e in self.events]
@@ -192,6 +230,7 @@ class HarnessTools:
             acknowledged = []
             refs = []
             bodies = []
+            topology = {"nodes": [], "edges": []}
             results = []
             if not self.previous:
                 if self.prompt != messages[-1]["content"][0].get("text"):
@@ -203,16 +242,29 @@ class HarnessTools:
                     results[:0] = [b for b in message["content"] if b["type"] == "tool_result"]
                 if len(results) != len(self.previous):
                     raise ContractViolation("TOOL_RESULT_NOT_DELIVERED")
-            for i, (previous_call, expected, pin) in enumerate(self.previous):
+            for i, (previous_call, name, expected, pin, denied) in enumerate(self.previous):
                 content = results[i]
+                text = json.dumps(expected, ensure_ascii=False)
+                if denied:
+                    text = "Error: " + text
                 if (
-                    content.get("is_error")
+                    bool(content.get("is_error")) != denied
                     or content.get("tool_use_id") != previous_call
-                    or content["content"]
-                    != [dict(type="text", text=json.dumps(expected, ensure_ascii=False))]
+                    or content["content"] != [dict(type="text", text=text)]
                 ):
                     raise ContractViolation("TOOL_RESULT_NOT_DELIVERED")
                 acknowledged.append([self.turn, i])
+                if name == "query_topology" and expected.get("status") == "SUCCEEDED":
+                    # Only exact delivered rows have a version. A write acknowledgement
+                    # or an endpoint stub in a truncated query does not establish one.
+                    for kind in ("node", "edge"):
+                        for row in expected.get(kind + "s") or []:
+                            if not row.get("supports"):
+                                continue
+                            ref = f"{entity_ref(kind, row['id'])}@{topology_version(row)}"
+                            if ref not in refs:
+                                refs.append(ref)
+                                topology[kind + "s"].append(row)
                 if not pin or pin in refs:
                     continue
                 refs.append(pin)
@@ -253,7 +305,7 @@ class HarnessTools:
                 kind="provider_response",
                 payload=dict(attempt, acknowledged_feedback=acknowledged),
             )
-            projection = dict(material_refs=refs, evidence_bodies=bodies)
+            projection = dict(material_refs=refs, evidence_bodies=bodies, topology=topology)
             if not confirm_delivery(
                 tx,
                 self.case,
@@ -271,7 +323,9 @@ class HarnessTools:
             return selected, refs
 
     async def invoke(self, calls, ordinal, wire):
+        self.reminder = None
         name, args, call_id = calls[ordinal]
+        denied = name not in self.menu
         last = ordinal == len(calls) - 1
         if ordinal == 0:
             turn = uuid4().hex
@@ -294,7 +348,22 @@ class HarnessTools:
             self.progressed = bool(selected or new_refs)
         turn = self.turn
         with self.store.transaction() as tx:
-            if not last and name in ("handoff", "request", "report", "wait", "finish_diagnosis"):
+            if self.handoff and (denied or len(calls) != 1):
+                # Never dispatch any part of an invalid forced batch. One model response
+                # consumes one handoff attempt, regardless of the number of calls.
+                event = dict(
+                    kind="action",
+                    actor=self.actor,
+                    turn=turn,
+                    ordinal=ordinal,
+                    name=name,
+                    outcome="REJECTED",
+                    reason_code="HANDOFF_REQUIRED",
+                    guidance="No calls in this batch ran. Call only handoff once with "
+                    'receiver "GDA" and references: [] if no topology is recorded.',
+                )
+                tx.record(self.case, **event)
+            elif not last and name in ("handoff", "request", "report", "wait", "finish_diagnosis"):
                 event = dict(
                     kind="action",
                     actor=self.actor,
@@ -365,8 +434,8 @@ class HarnessTools:
         correction = {}
         if self.initial and not self.yielded:
             if last:
-                with self.store.transaction(write=False) as tx:
-                    correction = self.scoping_feedback(tx)
+                with self.store.transaction() as tx:
+                    correction = self.scoping_feedback(tx, turn)
         else:
             correction = self.progress_feedback(name, args, event, last)
 
@@ -382,7 +451,7 @@ class HarnessTools:
             if k in ("outcome", "request_id", "delivery_status", "transferred")
         }
         output = {**output, **correction}
-        self.previous.append((call_id, output, receipt))
+        self.previous.append((call_id, name, output, receipt, denied))
         return output
 
     def progress_feedback(self, name, args, event, last):
