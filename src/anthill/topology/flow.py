@@ -8,7 +8,9 @@ _IP = r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d|\.\d)"
 
 def symptom_vlans(question):
     return [
-        int(v) for v in re.findall(r"(?i)\bvlan\s*(\d{1,4})\b", question) if 1 <= int(v) <= 4094
+        int(v)
+        for v in re.findall(r"(?i)\bvlan(?:if)?\s*(\d{1,4})\b", question)
+        if 1 <= int(v) <= 4094
     ]
 
 

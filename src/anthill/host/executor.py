@@ -70,7 +70,7 @@ def runtime_hooks(
 
     logical_enabled = bool(
         topology_mode != "disabled" and allow_model_raw_output and store is not None
-        and command_catalog
+        and (command_catalog or native)
     )
     view = TopologyView()
     collect = (TopologyCollector(store, read_gateway, read_seconds)
@@ -218,6 +218,10 @@ def runtime_hooks(
         from anthill.host.bash_receipts import bash_windows
 
         hooks["bash_windows"] = partial(bash_windows, workspace)
+        if logical_enabled:
+            hooks["capture_topology"] = workspace.capture_topology
+            hooks["expand_topology"] = view.expand
+            hooks["workspace"] = workspace
     return hooks
 
 

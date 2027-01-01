@@ -100,6 +100,18 @@ class HarnessTools:
         self.stalled = {}
         self.written = {}
 
+    def sync_ledger(self, tx):
+        sync = self.hooks.get("sync_ledger")
+        if not sync or self.actor != tx.execution(self.case)[0]:
+            return
+        row = tx.instances(self.case)[self.actor]
+        if row["task_id"] is None:
+            return
+        sync(tx, self.case, self.actor)
+        if self.ledger_path:
+            entries = tx.ledger_entries(self.case, row["task_id"])
+            self.ledger_path.write_text(json.dumps(entries, ensure_ascii=False))
+
     def prepare(self, role):
         self.role = role
         with self.store.transaction() as tx:
@@ -155,6 +167,12 @@ class HarnessTools:
                 if (f := t["function"])["name"] in choices
                 and auth(tx, self.case, self.actor, "menu", f["name"])
             }
+            self.ledger_path = None
+            if ("workspace" in self.hooks and {"update_ledger", "bash"} <= self.menu.keys()
+                    and self.actor == tx.execution(self.case)[0]):
+                folder = self.hooks["workspace"].agent(self.actor).topology
+                self.ledger_path = folder / "ledger.json"
+            self.sync_ledger(tx)
             graph = load_task_graph(tx, self.case, self.actor)
             aliases = {v: k for k, v in graph.communication_ids().items()} if graph else {}
             messages = []
@@ -176,6 +194,8 @@ class HarnessTools:
             self.handoff = None
             contract = tx.get(self.case).task
             task = assignment(contract, role, messages, self.initial)
+            if self.ledger_path:
+                task["diagnostic_ledger"] = "/workspace/topology/ledger.json"
             if contract.excluded_fault_targets:
                 task["excluded_fault_targets"] = sorted(contract.excluded_fault_targets)
             if self.initial:
@@ -387,6 +407,8 @@ class HarnessTools:
         turn = self.turn
         receipt = None
         with self.store.transaction() as tx:
+            if name == "finish_diagnosis" and not denied:
+                self.sync_ledger(tx)
             if self.handoff and (denied or len(calls) != 1):
                 # Never dispatch any part of an invalid forced batch. One model response
                 # consumes one handoff attempt, regardless of the number of calls.
@@ -437,6 +459,15 @@ class HarnessTools:
                     tx, self.case, turn, ordinal, commit, value, None, registry=self.hooks["tools"]
                 )
         with self.store.transaction() as tx:
+            if event["outcome"] == "EXECUTED":
+                facts = event.get("runtime_facts") or {}
+                fresh = name == "read_cli" and not facts.get("reused") and (
+                    facts.get("live_epochs") or facts.get("static_epochs")
+                )
+                if fresh and "expand_topology" in self.hooks:
+                    self.hooks["expand_topology"](tx, self.case)
+                if fresh or name in {"query_topology", "trace_path", "update_ledger"}:
+                    self.sync_ledger(tx)
             if last:
                 tx.end_turn(self.case, turn)
             feedback = event.get("feedback", {})
@@ -576,6 +607,10 @@ async def run_harness_case(store, case_id, roles, hooks, model, limits, finish):
         reason = "PROVIDER_ERROR"
         try:
             async with asyncio.timeout(max(0, limits["deadline"] - time())):
+                if "capture_topology" in hooks:
+                    with store.transaction() as tx:
+                        hooks["capture_topology"](tx)
+                        hooks["expand_topology"](tx, case_id)
                 while True:
                     with store.transaction(write=False) as tx:
                         if tx.get(case_id).status != CaseStatus.RUNNING:

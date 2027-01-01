@@ -108,6 +108,36 @@ class Workspace:
                 )
         self._version()
 
+    def capture_topology(self, tx):
+        """Index the frozen CTBench workspace once, before any Agent actions."""
+        from anthill.case.records import current_epochs
+        from anthill.topology.collection import COMMANDS
+
+        if not self.static:
+            return
+        case = self.case_id
+        if self.version != tx.execution(case)[1].get("workspace_digest"):
+            raise ValueError("Static workspace changed during initialization")
+        epochs = current_epochs(tx, case).model_dump()
+        if not all(epochs.values()):
+            return
+        task = tx.get(case).task
+        for path, row in self.files.items():
+            if row.command not in COMMANDS or not authorize_observation(task, row):
+                continue
+            data = self._static_output(path, row)
+            if data is None:
+                tx.record(case, kind="topology_capture_rejected", device=row.device,
+                          command=row.command, epochs=epochs)
+                continue
+            oid = self._register(tx, path, row, data)
+            raw = row.outputs[0]
+            stamp = tx.raw_outputs(case).archive_stamp(raw.digest, raw.captured_bytes)
+            tx.record(
+                case, kind="topology_capture", observation_id=oid, epochs=epochs,
+                static_epochs=epochs, _archive_stamp=list(stamp), workspace_digest=self.version,
+            )
+
     def sync(self, tx):
         """Publish committed captures immediately before viewing the directory."""
         if self.static:
@@ -160,13 +190,8 @@ class Workspace:
             )
         if not ranges or not self.static:
             return row.observation_id
-        file = self.root / path
-        if file.is_symlink() or file.parent.is_symlink():
-            raise ValueError("Invalid workspace source.")
-        data = file.read_bytes()
-        if sha256(data).hexdigest() != raw.digest:
-            raise ValueError("Static snapshot changed. Restart the case.")
-        if cli_output_status(row.command, data.decode()) != "OUTPUT_PRESENT":
+        data = self._static_output(path, row)
+        if data is None:
             raise ValueError("Empty or rejected CLI output cannot support evidence.")
         for old in tx.observations(self.case_id):
             if (old.device, old.command, old.status) == (
@@ -175,6 +200,23 @@ class Workspace:
                 row.status,
             ) and raw in old.outputs:
                 return old.observation_id
+        return self._register(tx, path, row, data)
+
+    def _static_output(self, path, row):
+        raw = row.outputs[0]
+        file = self.root / path
+        if file.is_symlink() or file.parent.is_symlink():
+            raise ValueError("Invalid workspace source.")
+        data = file.read_bytes()
+        if sha256(data).hexdigest() != raw.digest:
+            raise ValueError("Static snapshot changed. Restart the case.")
+        try:
+            status = cli_output_status(row.command, data.decode())
+        except UnicodeError:
+            return None
+        return data if status == "OUTPUT_PRESENT" else None
+
+    def _register(self, tx, path, row, data):
         tx.raw_outputs(self.case_id).put(data)
         key = f"ctbench-workspace:{self.version}:{path}"
         request = ReadRequest(

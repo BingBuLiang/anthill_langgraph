@@ -81,11 +81,20 @@ def selected_inputs(tx, case_id, late=()):
     archive = tx.raw_outputs(case_id)
     inputs = {}
     gaps = Counter()
+    live = {}
 
     for event in tx.diagnosis_events(case_id):
         if event.get("observation_id") in late:
             continue
+        if event["kind"] == "topology_capture_rejected" and event["epochs"] == epochs:
+            if event["device"] in case.task.readable_devices:
+                gaps[event["device"]] += 1
+            continue
         facts = static_facts(event, epochs)
+        dynamic = (event.get("name") == "read_cli" and event.get("outcome") == "EXECUTED"
+                   and (event.get("runtime_facts") or {}).get("live_epochs") == epochs)
+        if dynamic:
+            facts = event["runtime_facts"]
         if not facts:
             if event["kind"] == "topology_capture" and event.get("epochs") == epochs:
                 capture = tx.observation(case_id, event["observation_id"])
@@ -93,6 +102,8 @@ def selected_inputs(tx, case_id, late=()):
                     gaps[capture.device] += 1
             continue
         oid = facts["observation_id"]
+        if oid in late:
+            continue
         row = tx.observation(case_id, oid)
         if not authorized_stdout(case, row) or row.command not in COMMANDS:
             continue
@@ -100,6 +111,11 @@ def selected_inputs(tx, case_id, late=()):
         if not raw:
             gaps[row.device] += 1
             continue
+        if dynamic:
+            # Only a complete refresh supersedes a prior capture. If its archive
+            # fails verification, leave a gap instead of reverting to stale data.
+            identity = row.device, row.command
+            inputs.pop(live.get(identity), None)
         try:
             stamp = archive.archive_stamp(raw.digest, raw.captured_bytes)
             if list(stamp) != facts["_archive_stamp"]:
@@ -107,6 +123,8 @@ def selected_inputs(tx, case_id, late=()):
                 continue
             key = (case_id, oid, raw.digest, stamp)
             inputs[key] = (row, raw)
+            if dynamic:
+                live[identity] = key
         except RawOutputError:
             gaps[row.device] += 1
     return inputs, gaps
@@ -122,6 +140,38 @@ class TopologyView:
         self._inputs = {}
         self._snapshot = None
         self._key = None
+
+    def expand(self, tx, case_id):
+        """Build shared domain indexes even before a task has enrolled any devices."""
+        from anthill.host.exceptions import BudgetExceeded
+        from anthill.topology.flow import symptom_vlans
+
+        try:
+            snapshot = self.select(tx, case_id)
+        except BudgetExceeded:
+            tx.record(case_id, kind="topology_unavailable", reason="ARCHIVE_SCAN_BUDGET")
+            return
+        symptom = " ".join(s.description for s in tx.get(case_id).task.goal.symptoms)
+        layers = {}
+        for layer, build in (
+            ("l2", lambda: len(snapshot.links)),
+            ("functional", lambda: snapshot.functions.number_of_edges()),
+            ("l3", lambda: len(snapshot.paths.gaps)),
+        ):
+            try:
+                layers[layer] = build()
+            except ValueError:
+                layers[layer] = None
+        vlans = {}
+        for vlan in sorted(set(symptom_vlans(symptom))):
+            try:
+                vlans[str(vlan)] = snapshot.vlan(vlan).number_of_edges()
+            except ValueError:
+                vlans[str(vlan)] = None
+        tx.record(case_id, kind="topology_expanded", snapshot=snapshot.version,
+                  captures=len(snapshot.outputs), excluded=snapshot.gaps,
+                  lldp_links=layers["l2"], vlan_edges=vlans,
+                  functional_edges=layers["functional"], route_gaps=layers["l3"])
 
     def select(self, tx, case_id, *, late=(), devices=None):
         selected, gaps = selected_inputs(tx, case_id, late)
@@ -149,6 +199,7 @@ class TopologyView:
                 gaps[row.device] += 1
         # An owner or ECMP peer can change outside the assignment. Freeze the whole
         # authorized input first, then limit which relationships may be displayed.
+        self._inputs = inputs
         key = tuple(inputs), gaps
         if self._snapshot is None or self._key != key:
             self._snapshot = LogicalTopology(

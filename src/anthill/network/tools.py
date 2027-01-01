@@ -206,6 +206,11 @@ class ReadCliCapability:
         attribution = self.associate(tx, case_id, actor, AttributedRead(
             device=proposal.device, command=proposal.command, purpose=proposal.purpose,
         ), instance["capability"], binding)
+        live_epochs = None
+        if refresh and self.store is not None and self.allow_model_raw_output:
+            epochs = current_epochs(tx, case_id)
+            if epochs.config_epoch and epochs.state_epoch:
+                live_epochs = epochs.model_dump()
         snapshot = None
         if refresh is False and self.store is not None:
             epochs = current_epochs(tx, case_id)
@@ -271,7 +276,7 @@ class ReadCliCapability:
                     if not attribution(fresh, observation.observation_id):
                         return ReadCliFeedback(status="FAILED", errors=[CliFeedbackError(
                             message="读取上下文已变更；请重新检查当前诊断任务。")])
-                    return self._feedback(fresh, observation, value, snapshot)
+                    return self._feedback(fresh, observation, value, snapshot, live_epochs)
             except DatabaseError:
                 logging.exception("Storage failure publishing read %s", request_id)
                 return ReadCliFeedback(status="FAILED", errors=[CliFeedbackError(
@@ -319,7 +324,7 @@ class ReadCliCapability:
             return feedback.model_copy(update={"message": message}), restored
         return None
 
-    def _feedback(self, tx, observation, acquisition, snapshot):
+    def _feedback(self, tx, observation, acquisition, snapshot, live_epochs=None):
         from anthill.evidence.windows import first_window
 
         raw = next((ref for ref in observation.outputs if ref.stream == "stdout"), None)
@@ -363,7 +368,7 @@ class ReadCliCapability:
         facts = {key: value for key, value in window.items() if key != "text"}
         facts.update(observation_id=observation.observation_id, command_status=status,
                      adapter_calls=int(acquisition.executor is not None), physical_reads=acquisition.dispatched)
-        if snapshot and status == "SUCCEEDED" and raw and raw.total_lines:
+        if (snapshot or live_epochs) and status == "SUCCEEDED" and raw and raw.total_lines:
             if "_archive_stamp" not in facts:
                 try:
                     archive = self.store.raw_outputs(self.case_id)
@@ -371,7 +376,10 @@ class ReadCliCapability:
                     facts["_archive_stamp"] = list(stamp)
                 except RawOutputError:
                     return feedback, facts
-            facts["static_epochs"] = snapshot
+            if snapshot:
+                facts["static_epochs"] = snapshot
+            else:
+                facts["live_epochs"] = live_epochs
         return feedback, facts
 
 

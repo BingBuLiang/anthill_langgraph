@@ -112,6 +112,30 @@ def _adjacencies(graph, emit):
             )
 
 
+def _vrrp_masters(view, vlans, tables, emit):
+    """Compare only enrolled observations for the VLAN under investigation."""
+    groups = defaultdict(dict)
+    for source, target, edge in view.functions.edges(data=True):
+        if edge["relation"] != "vrrp_state" or edge["state"].lower() != "master":
+            continue
+        for vlan in vlans:
+            if source[2].lower() == f"vlanif{vlan}":
+                groups[vlan, edge["vrf"], edge["vrid"], target[2]][source[0]] = edge["refs"]
+    for (vlan, vrf, vrid, vip), devices in sorted(groups.items()):
+        if len(devices) < 2:
+            continue
+        names = sorted(devices)
+        refs = [ref for name in names for ref in devices[name]]
+        emit(
+            names[0], "VRRP", ("masters", vrf, vrid, vip, tuple(names)), dict(vlan=vlan),
+            f"{'、'.join(names)} 的 Vlanif{vlan} VRID {vrid} 均报告 {vip} 为 Master。",
+            "核实采集时点、广播域和通告可达性，确认是否存在同时主用。",
+            refs,
+        )
+        if vrf == "default":
+            _lookups(view.snapshot.for_devices(names), [vip], tables, emit, refs)
+
+
 def _access(view, source, scope, emit):
     macs = {}
     for o in view.outputs:
@@ -222,7 +246,7 @@ def _neighbors(h, scope, emit):
             )
 
 
-def _lookups(view, targets, tables, emit):
+def _lookups(view, targets, tables, emit, basis=()):
     """Retain unresolved alternatives even if a sibling route resolves."""
     for target in dict.fromkeys(targets):
         graph = view.routes(target)
@@ -241,7 +265,7 @@ def _lookups(view, targets, tables, emit):
                     dict(dst_ip=target),
                     f"查询 {target} 的路由分支为 {status}，下一跳 {branch.get('via', '未知')}。",
                     "核实该设备、路由域和分支对业务的适用性。",
-                    refs,
+                    [*refs, *basis],
                 )
 
 
@@ -282,7 +306,8 @@ def questions(view, symptom, flow=None, vlans=(), addresses=()):
             anchor, "TOPOLOGY", "functions", {}, "功能依赖解析未完成。", "核对配置与协议状态。", []
         )
     try:
-        for vlan in sorted(set(vlans).union(symptom_vlans(symptom))):
+        vlans = sorted(set(vlans).union(symptom_vlans(symptom)))
+        for vlan in vlans:
             try:
                 _vlan(view, vlan, {}, emit)
             except ValueError:
@@ -295,6 +320,8 @@ def questions(view, symptom, flow=None, vlans=(), addresses=()):
                     "核对 VLAN 与二层邻接观测。",
                     [],
                 )
+        if functions is not None and vlans:
+            _vrrp_masters(view, vlans, tables, emit)
         _lookups(view, addresses, tables, emit)
         owners = []
         for output in view.outputs:
