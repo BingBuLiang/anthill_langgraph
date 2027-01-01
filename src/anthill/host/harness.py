@@ -12,6 +12,7 @@ from anthill.evidence.sources import evidence_coordinates
 from anthill.host.budget import BudgetResource
 from anthill.host.cognition_refs import public_refs
 from anthill.host.dispatch import complete_external, dispatch
+from anthill.host.grounding import received_content
 from anthill.host.history import (
     GENERAL,
     SCOPING,
@@ -576,6 +577,20 @@ class HarnessTools:
             if last:
                 tx.end_turn(self.case, turn)
             feedback = event.get("feedback", {})
+            if (
+                name == "record_evidence" and feedback.get("evidence_refs")
+                and "read_evidence" in self.menu
+            ):
+                received = received_content(tx, self.case, self.actor)
+                missing = [
+                    item["ref"] for item in feedback["evidence_refs"] if not received(item["ref"])
+                ]
+                feedback = dict(feedback, missing_originals=missing)
+                if missing:
+                    feedback["next_step"] = (
+                        "Read each missing original with read_evidence(evidence_id=...). "
+                        "Registration alone does not confirm delivery. Do not re-register."
+                    )
             if name == "bash" and "bash_windows" in self.hooks and event.get("runtime_facts"):
                 receipt = event["runtime_facts"]
             if name == "handoff" and event["outcome"] == "ACCEPTED":

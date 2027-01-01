@@ -17,6 +17,7 @@ class Neighbor:
     mac: str | None
     state: str
     ref: Ref
+    access_port: str | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +119,7 @@ def neighbors(output: CliOutput):
             None if value.lower() == "incomplete" else mac_address(value),
             "incomplete" if value.lower() == "incomplete" else "arp",
             ref,
+            port(fields[4]),
         )
     total = re.search(r"Total:\s*(\d+)", output.text)
     if total and count != int(total[1]):

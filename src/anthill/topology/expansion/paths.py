@@ -33,6 +33,16 @@ class PathExplorer:
     def evidence(self):
         return ForwardingEvidence(self._outputs, gaps=self.evidence_gaps)
 
+    def address_bindings(self):
+        for ip, bindings in sorted(self._owners.items()):
+            for (device, interface), refs in sorted(bindings.items()):
+                yield dict(address=str(ip), device=device, interface=interface, refs=sorted(refs))
+
+    def installed_routes(self):
+        for device, rows in sorted(self._tables.items()):
+            for row in rows:
+                yield device, row
+
     def owner_devices(self, ip):
         """Candidates for display only, including ambiguous owners."""
         return {d for d, _ in self._owners.get(IPv4Address(ip), {})}

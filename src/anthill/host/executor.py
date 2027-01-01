@@ -161,7 +161,9 @@ def runtime_hooks(
             charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
             selection = view.select(tx, case_id)
             problem = None
-            if not selection.outputs:
+            if request.vrf != "default" and request.vrf not in selection.vrfs:
+                problem = "未找到该路由域，请核对 VPN 实例名及已采集的配置或路由表。"
+            elif not selection.outputs:
                 problem = "暂无完整静态回显，请核对设备和采集状态。"
             else:
                 try:
@@ -178,7 +180,7 @@ def runtime_hooks(
                 "logical_version": selection.version,
                 "logical_request": tx.active_request(case_id, self.actor),
                 "logical_parameters": request.model_dump(
-                    include={"vlan", "address", "source", "destination"}, exclude_none=True,
+                    include={"vlan", "address", "source", "destination", "vrf"}, exclude_none=True,
                 ),
             }
 

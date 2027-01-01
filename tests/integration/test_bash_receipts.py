@@ -237,9 +237,9 @@ async def test_evidence_receipts_are_bound_to_content_and_snapshot(tmp_path, mon
             files.refresh_evidence(tx)
         return path.read_bytes()
 
-    def check(output, data, *, truncated=False, **facts):
+    def check(output, data, *, truncated=False, exit_code=0, **facts):
         result = dict(
-            status="COMPLETED", exit_code=0, output=output, truncated=truncated,
+            status="COMPLETED", exit_code=exit_code, output=output, truncated=truncated,
             timed_out=False, snapshot_id=workspace.version,
         )
         defaults = dict(
@@ -254,6 +254,11 @@ async def test_evidence_receipts_are_bound_to_content_and_snapshot(tmp_path, mon
     (body,) = check(row, data)
     assert body["material_ref"] == "E1" and body["text"] == TEXT
     assert check(TEXT + "\n", data) == [body]
+    labelled = "===== E1\n" + TEXT + "\n"
+    assert check(labelled, data) == [body]
+    assert not check(labelled, data, exit_code=1)
+    assert not check(labelled, data, truncated=True)
+    assert not check(labelled, data, evidence_digest="stale")
     assert not check(row, data, accessed=[])
     assert not check(row, data, truncated=True)
     assert not check(row, data, stderr="error")
@@ -268,6 +273,7 @@ async def test_evidence_receipts_are_bound_to_content_and_snapshot(tmp_path, mon
     await call("record_evidence", observation_id="O2", line_ranges=[[1, 3]])
     new = publish()
     assert not check(TEXT, new)
+    assert not check(labelled, new)
     assert not check(row, new)
     assert [b["material_ref"] for b in check(new.decode(), new)] == ["E1", "E2"]
 
@@ -277,3 +283,23 @@ async def test_evidence_receipts_are_bound_to_content_and_snapshot(tmp_path, mon
     monkeypatch.setattr(type(store.raw_outputs(CASE)), "read_capture", unavailable)
     assert not check(new.decode(), new)
     assert all(row["text"] is None for row in json.loads(publish())["evidence"].values())
+
+
+def test_q81_labelled_evidence_is_byte_exact_and_unambiguous():
+    from pathlib import Path
+
+    from anthill.host.bash_receipts import _labelled_records
+
+    # A4 dsh.jsonl lines 4115, 4227 and 4459, individual blocks with original CRLF.
+    data = json.loads((Path(__file__).parents[1] / "fixtures/q81/evidence.json").read_text())
+    entries = {r["ref"]: r for r in data.values()}
+    for row in data.values():
+        output = row["output"].encode()
+        assert _labelled_records(output, entries) == {row["ref"]}
+        assert not _labelled_records(output.replace(b"\r", b""), entries)
+        assert not _labelled_records(output.replace(row["ref"].encode(), b"E999"), entries)
+        assert not _labelled_records(output + b"extra", entries)
+        assert not _labelled_records(output, dict(entries, E999=row))
+    batch = (data["4227"]["output"] + data["4459"]["output"]).encode()
+    assert _labelled_records(batch, entries) == {"E204", "E232"}
+    assert _labelled_records(batch[:-30], entries) == {"E204"}

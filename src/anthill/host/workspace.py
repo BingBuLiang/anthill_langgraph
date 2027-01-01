@@ -111,7 +111,7 @@ class Workspace:
     def capture_topology(self, tx):
         """Index the frozen CTBench workspace once, before any Agent actions."""
         from anthill.case.records import current_epochs
-        from anthill.topology.collection import COMMANDS
+        from anthill.topology.collection import topology_command
 
         if not self.static:
             return
@@ -123,7 +123,7 @@ class Workspace:
             return
         task = tx.get(case).task
         for path, row in self.files.items():
-            if row.command not in COMMANDS or not authorize_observation(task, row):
+            if not topology_command(row.command) or not authorize_observation(task, row):
                 continue
             data = self._static_output(path, row)
             if data is None:

@@ -1,0 +1,23 @@
+{
+  "4115": {
+    "ref": "E204",
+    "output": "===== E204 SITE2-SERVERLEAF-02-B Site2-ServerLeaf-02-B/display_current-configuration.txt None\ninterface GE1/0/0\r\n undo portswitch\r\n description To-Site2-Leaf-S-01-B-GE1/0/3\r\n undo shutdown\r\n ip address 192.168.5.6 255.255.255.252\r\n#\r\ninterface GE1/0/1\r\n undo portswitch\r\n description To-Site2-Leaf-S-02-B-GE1/0/3\r\n undo shutdown\r\n ip address 192.168.5.14 255.255.255.252\r\n#\r\n\n",
+    "text": "interface GE1/0/0\r\n undo portswitch\r\n description To-Site2-Leaf-S-01-B-GE1/0/3\r\n undo shutdown\r\n ip address 192.168.5.6 255.255.255.252\r\n#\r\ninterface GE1/0/1\r\n undo portswitch\r\n description To-Site2-Leaf-S-02-B-GE1/0/3\r\n undo shutdown\r\n ip address 192.168.5.14 255.255.255.252\r\n#\r\n",
+    "device": "SITE2-SERVERLEAF-02-B",
+    "path": "Site2-ServerLeaf-02-B/display_current-configuration.txt"
+  },
+  "4227": {
+    "ref": "E204",
+    "output": "===== E204\ninterface GE1/0/0\r\n undo portswitch\r\n description To-Site2-Leaf-S-01-B-GE1/0/3\r\n undo shutdown\r\n ip address 192.168.5.6 255.255.255.252\r\n#\r\ninterface GE1/0/1\r\n undo portswitch\r\n description To-Site2-Leaf-S-02-B-GE1/0/3\r\n undo shutdown\r\n ip address 192.168.5.14 255.255.255.252\r\n#\r\n\n",
+    "text": "interface GE1/0/0\r\n undo portswitch\r\n description To-Site2-Leaf-S-01-B-GE1/0/3\r\n undo shutdown\r\n ip address 192.168.5.6 255.255.255.252\r\n#\r\ninterface GE1/0/1\r\n undo portswitch\r\n description To-Site2-Leaf-S-02-B-GE1/0/3\r\n undo shutdown\r\n ip address 192.168.5.14 255.255.255.252\r\n#\r\n",
+    "device": "SITE2-SERVERLEAF-02-B",
+    "path": "Site2-ServerLeaf-02-B/display_current-configuration.txt"
+  },
+  "4459": {
+    "ref": "E232",
+    "output": "===== E232 Area: 0.0.0.5\r\n----------------------------------------------------------------------------\r\n Type      LinkState ID    AdvRouter        Age    Len Sequence       Metric\r\n Router    14.1.1.1        14.1.1.1         835     84 8000001b            1\r\n Router    14.1.1.2        14.1.1.2         753     84 8000001b            1\r\n Router    14.1.5.1        14.1.5.1         188     84 80000019            1\r\n Router    14.1.5.2        14.1.5.2         532     60 80000018            1\r\n Network   192.168.4.2     14.1.5.1         299     32 80000016            0\r\n Network   192.168.4.6     14.1.5.2         374     32 80000016            0\r\n Network   192.168.4.10    14.1.5.1         537     32 80000016            0\r\n Network   192.168.4.14    14.1.5.2         293     32 80000016            0\n\n",
+    "text": "Area: 0.0.0.5\r\n----------------------------------------------------------------------------\r\n Type      LinkState ID    AdvRouter        Age    Len Sequence       Metric\r\n Router    14.1.1.1        14.1.1.1         835     84 8000001b            1\r\n Router    14.1.1.2        14.1.1.2         753     84 8000001b            1\r\n Router    14.1.5.1        14.1.5.1         188     84 80000019            1\r\n Router    14.1.5.2        14.1.5.2         532     60 80000018            1\r\n Network   192.168.4.2     14.1.5.1         299     32 80000016            0\r\n Network   192.168.4.6     14.1.5.2         374     32 80000016            0\r\n Network   192.168.4.10    14.1.5.1         537     32 80000016            0\r\n Network   192.168.4.14    14.1.5.2         293     32 80000016            0",
+    "device": "SITE2-LEAF-S-01-B",
+    "path": "Site2-Leaf-S-01-B/display_ospf_lsdb.txt"
+  }
+}

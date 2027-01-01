@@ -76,6 +76,8 @@ def _resolve(routes, target):
         chain = (*path, route)
         if route.interface.lower().startswith(("null", "blackhole")):
             yield chain, address, "discard"
+        elif route.via and (route.via.version == 6 or route.interface.upper() == "VXLAN"):
+            yield chain, route.via, "unresolved_overlay"
         elif route.interface:
             yield chain, route.via or address, "next_hop" if route.via or path else "connected"
         elif route.via:

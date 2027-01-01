@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import Counter
 from hashlib import sha256
 from io import BytesIO
 
@@ -142,6 +143,26 @@ def _match(workspace, paths, output):
     return matches
 
 
+def _labelled_records(output, entries):
+    """Accept entire ID-delimited blocks, never a substring or a guessed source."""
+    parts = re.split(rb"(?m)^===== (E[1-9][0-9]*)(?=[ \n])", output)
+    if len(parts) == 1:
+        return set()
+    counts = Counter(row["text"] for row in entries.values())
+    records = set()
+    for label, block in zip(parts[1::2], parts[2::2], strict=True):
+        ref = label.decode()
+        entry = entries.get(ref)
+        if not entry or not entry["text"] or counts[entry["text"]] != 1:
+            continue
+        raw = entry["text"].encode()
+        # Python print(label); print(text), or print(label, text); print().
+        header = f" {entry['device']} {entry['path']} None\n".encode()
+        if block in (b"\n" + raw + b"\n", b" " + raw + b"\n\n", header + raw + b"\n"):
+            records.add(ref)
+    return records
+
+
 def _evidence_windows(workspace, tx, output, digest):
     data = (workspace.base / "evidence/evidence.json").read_bytes()
     if sha256(data).hexdigest() != digest:
@@ -150,12 +171,13 @@ def _evidence_windows(workspace, tx, output, digest):
     if doc["snapshot_id"] != workspace.version:
         return []
     shown = {line.removesuffix(b",") for line in output.split(b"\n")}
+    labelled = _labelled_records(output, doc["evidence"])
     records = []
     plain = []
     for ref, entry in doc["evidence"].items():
         if not entry["text"]:
             continue
-        if evidence_line(ref, entry).encode() in shown:
+        if ref in labelled or evidence_line(ref, entry).encode() in shown:
             records.append(ref)
         # jq -r appends one newline. Never strip whitespace from the original.
         raw = entry["text"].encode()

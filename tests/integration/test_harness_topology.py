@@ -776,3 +776,37 @@ async def test_claim_receipts_require_complete_batch_on_wire(tmp_path, monkeypat
     assert checked == [["C1@1", "C2@1"], []]
     with store.transaction(write=False) as tx:
         assert len([r for r in material_delivered(tx, CASE, "A2") if r.startswith("claim:")]) == 2
+
+
+async def test_q81_vpn_capture_query_and_evidence_recovery(tmp_path, monkeypatch):
+    from anthill.host.harness import HarnessTools
+
+    responses = []
+    invoke = HarnessTools.invoke
+
+    async def capture(tools, calls, ordinal, wire):
+        result = await invoke(tools, calls, ordinal, wire)
+        if calls[0][0] == "record_evidence":
+            responses.append(result)
+        return result
+
+    monkeypatch.setattr(HarnessTools, "invoke", capture)
+    command = "display ip routing-table vpn-instance vpn4"
+    data = json.loads((Path(__file__).parents[1] / "fixtures/q81/vpn.json").read_text())
+    text = next(row["text"] for row in data["outputs"] if row["command"] == command)
+    store, reads = await run(tmp_path, {"EXAMPLE": {command: text}, "DENIED": {command: text}}, [
+        query(layer="l3", vrf="vpn4", dst_ip="40.1.1.20"),
+        ("record_evidence", dict(observation_id="O1", line_ranges=[[9, 9], [10, 10]])),
+        ("read_evidence", dict(evidence_id="E1")),
+        ("record_evidence", dict(observation_id="O1", line_ranges=[[9, 9], [10, 10]])),
+    ])
+    assert [r["missing_originals"] for r in responses] == [["E1", "E2"], ["E2"]]
+    assert all("read_evidence" in r["next_step"] for r in responses)
+    assert not reads
+    with store.transaction() as tx:
+        events = list(tx.diagnosis_events(CASE))
+        page = next(e["feedback"]["derived"] for e in events if e.get("name") == "query_topology")
+        assert page["vrf"] == "vpn4"
+        assert [r["source"] for r in page["rows"]] == ["EXAMPLE"]
+    layer = json.loads((tmp_path / "work/topology/l3.json").read_text())
+    assert {r["device"] for r in layer["vrfs"]["vpn4"]["routes"]} == {"EXAMPLE"}

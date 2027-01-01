@@ -2,7 +2,9 @@
 
 import re
 from dataclasses import dataclass
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, ip_address
+
+from anthill.topology.collection import vpn_instance
 
 from .inputs import CliOutput, Ref, port
 
@@ -18,7 +20,7 @@ class RouteCountMismatch(ValueError):
 class Route:
     prefix: IPv4Network
     protocol: str
-    via: IPv4Address | None
+    via: IPv4Address | IPv6Address | None
     interface: str
     refs: tuple[Ref, ...]
 
@@ -31,7 +33,8 @@ def longest_match(routes: list[Route], target: IPv4Address) -> list[Route]:
 
 _IP = r"(?:\d{1,3}\.){3}\d{1,3}"
 _VRP = re.compile(
-    rf"(?:({_IP}/\d+)\s+)?(\S+)\s+(\d+)\s+(\d+)\s+([A-Z-]*)\s+({_IP})\s+(\S+)"
+    rf"(?:({_IP}/\d+)\s+)?(\S+)\s+(\d+)\s+(\d+)\s+([A-Z-]*)\s+"
+    rf"({_IP}|[\da-fA-F]*:[\da-fA-F:]+)\s+(SRv6 BE|\S+)"
 )
 _IOS = re.compile(
     rf"(?:(.+?)\s+({_IP}/\d+)\s+)?(?:is directly connected, (\S+)"
@@ -41,7 +44,21 @@ _IOS = re.compile(
 
 def parse_routes(output: CliOutput, vrf: str) -> list[Route]:
     """Reject malformed route rows instead of silently substituting a default."""
-    if output.command not in {"display ip routing-table", "show ip route", "ip route"}:
+    instance = vpn_instance(output.command)
+    if instance:
+        if vrf != instance or output.text.strip() in {
+            "Info: Nonexistent VPN instance.",
+            "Info: The VPN instance does not exist.",
+        }:
+            return []
+        headers = [
+            match[1]
+            for line, _ in output.lines()
+            if (match := re.fullmatch(r"Routing Tables?\s*:\s*(\S+)", line))
+        ]
+        if headers != [instance] or output.vrf not in {"default", instance}:
+            raise ValueError(f"Invalid VPN table at {output.observation_id}")
+    elif output.command not in {"display ip routing-table", "show ip route", "ip route"}:
         return []
     result = []
     table = output.vrf
@@ -63,7 +80,7 @@ def parse_routes(output: CliOutput, vrf: str) -> list[Route]:
             continue
         if table != vrf or not line:
             continue
-        if output.command == "display ip routing-table":
+        if instance or output.command == "display ip routing-table":
             if total := re.search(r"Destinations\s*:\s*(\d+)", line):
                 destinations = int(total[1])
             if total := re.search(r"Routes\s*:\s*(\d+)", line):
@@ -137,7 +154,9 @@ def parse_routes(output: CliOutput, vrf: str) -> list[Route]:
         if prefix is None or first is None or not protocol:
             raise ValueError(f"Missing route prefix at {ref}")
         refs = (ref,) if dest else (first, ref)
-        result.append(Route(prefix, protocol, IPv4Address(via) if via else None, port(iface), refs))
+        result.append(Route(prefix, protocol, ip_address(via) if via else None, port(iface), refs))
+    if instance and (destinations is None or count is None):
+        raise ValueError(f"Missing VPN table totals at {output.observation_id}")
     if destinations is not None:
         parsed = len({row.prefix for row in result})
         if parsed != destinations:

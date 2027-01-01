@@ -21,6 +21,7 @@ class QueryTopologyInput(Query):
     """Normalized relation filters for the physical and logical graph readers."""
 
     layer: Literal["physical", "l2", "l3", "functional"] = "physical"
+    vrf: ProposalText = "default"
     vlan: StrictInt | None = Field(default=None, ge=1, le=4094)
 
 
@@ -36,6 +37,9 @@ class TopologyQueryArguments(StrictModel):
     vlan: Annotated[StrictInt, Field(ge=1, le=4094)] | SkipJsonSchema[None] = Field(
         None, description="仅 l2，必填。"
     )
+    vrf: ProposalText | SkipJsonSchema[None] = Field(
+        None, description="仅 l3，精确 VPN 实例名，省略时查询 default。"
+    )
     dst_ip: ProposalText | SkipJsonSchema[None] = Field(
         None, serialization_alias="address", description="仅 l3，必填目的 IPv4。"
     )
@@ -50,7 +54,7 @@ class TopologyQueryArguments(StrictModel):
         description="路径默认 8 条、最多 32 条分支，其他查询默认 50、最多 200。",
     )
 
-    @field_validator("device", "ip", "vlan", "src_ip", "dst_ip", "relation", mode="before")
+    @field_validator("device", "ip", "vlan", "vrf", "src_ip", "dst_ip", "relation", mode="before")
     @classmethod
     def omit_unused(cls, value):
         if value is None:
@@ -74,7 +78,7 @@ class QueryTopologyTool:
     name = "query_topology"
     description = (
         "默认 physical 查物理连接或 IP 属性，l2 查 VLAN，functional 查功能依赖。"
-        "l3 提供 dst_ip 查路由，同时提供 src_ip 则推演默认路由域候选路径、未决分支和反向路由缺口。"
+        "l3 提供 dst_ip 查路由，同时提供 src_ip 则推演指定路由域候选路径、未决分支和反向路由缺口。"
         "不模拟 NAT 或策略，target 仅表示地址归属。用 observation_refs 回查原文，注意 truncated。"
         "No match does not establish absence."
     )
@@ -118,6 +122,7 @@ class QueryTopologyTool:
                     "limit": "请填写 1～32 的整数。" if path_query else "请填写 1～200 的整数。",
                     "device": "请填写非空设备或节点 ID，或省略此字段。",
                     "relation": "请填写非空关系名，或省略此字段。",
+                    "vrf": "请填写非空路由域名称，或省略此字段。",
                     "vlan": "请填写 1～4094 的整数。",
                     "layer": "请选择 physical、l2、l3 或 functional。",
                 }.get(field, "不支持此字段，请省略。")
@@ -128,6 +133,7 @@ class QueryTopologyTool:
             for field, expected in (
                 ("vlan", "l2"),
                 ("ip", "physical"),
+                ("vrf", "l3"),
                 ("src_ip", "l3"),
                 ("dst_ip", "l3"),
             ):
@@ -146,6 +152,7 @@ class QueryTopologyTool:
         if params.src_ip and params.dst_ip:
             return context.topology.logical(
                 TraceInput(
+                    vrf=params.vrf or "default",
                     source=params.src_ip,
                     destination=params.dst_ip,
                     purpose=params.purpose,

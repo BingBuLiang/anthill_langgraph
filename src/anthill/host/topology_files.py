@@ -8,7 +8,6 @@ from anthill.host.policy import authorized_stdout
 from anthill.host.shared_files import SharedFiles, observation_paths
 from anthill.topology.derived import format_logical_refs
 from anthill.topology.expansion.layer2 import vlan_hints
-from anthill.topology.expansion.layer3 import route_inputs
 from anthill.topology.expansion.protocols import interface_scopes, scoped_vrrp_groups
 from anthill.topology.flow import symptom_vlans
 from anthill.topology.pool import content
@@ -43,13 +42,8 @@ def _l2(snapshot, symptom):
     )
 
 
-def _l3(snapshot):
-    owners, tables, _ = route_inputs(snapshot.outputs, "default", [])
-    addresses = [
-        dict(address=str(ip), device=device, interface=interface, refs=sorted(refs))
-        for ip, bindings in sorted(owners.items())
-        for (device, interface), refs in sorted(bindings.items())
-    ]
+def _routing_domain(snapshot, vrf):
+    paths = snapshot.paths_for(vrf)
     routes = [
         dict(
             device=device,
@@ -59,10 +53,17 @@ def _l3(snapshot):
             interface=row.interface,
             refs=row.refs,
         )
-        for device, rows in sorted(tables.items())
-        if device not in snapshot.paths.invalid
-        for row in rows
+        for device, row in paths.installed_routes()
     ]
+    return dict(
+        vrf=vrf,
+        addresses=format_logical_refs(list(paths.address_bindings())),
+        routes=format_logical_refs(routes),
+        gaps=paths.gaps,
+    )
+
+
+def _l3(snapshot):
     scope = interface_scopes(snapshot.outputs)
     vips = {
         vip
@@ -78,11 +79,9 @@ def _l3(snapshot):
         except ValueError:
             lookups[vip] = dict(status="unresolved")
     return dict(
-        vrf="default",
+        **_routing_domain(snapshot, "default"),
         vrrp_lookups=lookups,
-        addresses=format_logical_refs(addresses),
-        routes=format_logical_refs(routes),
-        gaps=snapshot.paths.gaps,
+        vrfs={vrf: _routing_domain(snapshot, vrf) for vrf in snapshot.vrfs},
         scope="Candidate owners and routes. Query other destinations with dst_ip.",
     )
 
@@ -139,7 +138,10 @@ class TopologyFiles:
         self.layers = {}
 
     def extend_page(self, tx, query, page):
-        ids = annotate(page["rows"], query.layer, query.vlan or query.address)
+        scope = query.vlan or query.address
+        if query.vrf != "default":
+            scope = (query.vrf, scope)
+        ids = annotate(page["rows"], query.layer, scope)
         self.analyzer_ids.update(ids)
         active, revision = contributions(tx, self.workspace.case_id)
         page.update(
@@ -217,6 +219,9 @@ class TopologyFiles:
             for name, data in self.layers.items():
                 for key in ("rows", "lldp", "mentions", "routes", "addresses"):
                     self.analyzer_ids.update(annotate(data.get(key, []), name))
+                for vrf, domain in data.get("vrfs", {}).items():
+                    for key in ("routes", "addresses"):
+                        self.analyzer_ids.update(annotate(domain[key], name, vrf))
                 for key in ("vlans", "vrrp_lookups"):
                     for scope, rows in data.get(key, {}).items():
                         if isinstance(rows, list):

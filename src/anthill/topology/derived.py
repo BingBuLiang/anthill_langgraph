@@ -5,14 +5,16 @@ from itertools import groupby, islice
 
 import networkx as nx
 
+from anthill.topology.collection import vpn_instance
 from anthill.topology.expansion import (
     PathExplorer,
     functional_graph,
     lldp_links,
     vlan_graph,
 )
-from anthill.topology.expansion.inputs import snapshot
+from anthill.topology.expansion.inputs import CONFIGS, configured_ipv4, interfaces, snapshot
 from anthill.topology.expansion.layer2 import Link
+from anthill.topology.expansion.neighbors import mac_address
 from anthill.topology.versions import topology_version
 
 
@@ -61,12 +63,31 @@ class LogicalTopology:
         self.gaps = gaps
         self.gaps_by_device = gaps_by_device or {}
         self._vlans = {}
+        self._paths = {}
         self.inputs = original
         self.version = input_version(original)
 
     @cached_property
     def paths(self):
-        return PathExplorer(self.outputs, gaps=self.conflicts)
+        return self.paths_for("default")
+
+    @cached_property
+    def vrfs(self):
+        names = {vpn_instance(o.command) for o in self.inputs}
+        for output in self.outputs:
+            if output.command in CONFIGS:
+                names.update(vrf for _, vrf, _, _ in interfaces(output))
+        return sorted(names - {None, "default"})
+
+    def paths_for(self, vrf):
+        if vrf not in self._paths:
+            gaps = [
+                g
+                for g in self.conflicts
+                if g["component"] != "route" or (vpn_instance(g["command"]) or "default") == vrf
+            ]
+            self._paths[vrf] = PathExplorer(self.outputs, vrf, gaps=gaps)
+        return self._paths[vrf]
 
     @cached_property
     def functions(self):
@@ -145,8 +166,8 @@ class LogicalSelection:
             return graph
         return graph.subgraph(n for n in graph if n[0] in self.devices)
 
-    def route_gaps(self, *, evidence=False, devices=None):
-        paths = self.snapshot.paths
+    def route_gaps(self, *, evidence=False, devices=None, vrf="default"):
+        paths = self.snapshot.paths_for(vrf)
         gaps = list(paths.gaps)
         if evidence:
             # Evaluate the same auxiliary inputs regardless of prior cached queries.
@@ -155,8 +176,8 @@ class LogicalSelection:
         selected = self.devices if devices is None else devices
         return [g for g in gaps if selected is None or g["device"] in selected]
 
-    def routes(self, address):
-        graph = self.snapshot.paths.routes(address)
+    def routes(self, address, vrf="default"):
+        graph = self.snapshot.paths_for(vrf).routes(address)
         # Only the selected devices' own tables may be expanded. An outbound edge
         # retains the globally resolved peer, interface and ownership locators.
         if self.devices is None:
@@ -168,15 +189,78 @@ class LogicalSelection:
                 local.add_edges_from(graph.out_edges(device, data=True, keys=True))
         return local
 
-    def trace(self, source, destination):
-        return self.snapshot.paths.trace(source, destination, expand=self.devices)
+    def _gateways(self, device, stop, destination):
+        """Correlate the observed local ARP port, LLDP peer and configured VPN gateway."""
+        evidence = stop["evidence"]
+        if evidence["neighbor"] != "observed":
+            return
+        via = stop["via"]
+        ports = {
+            row.access_port
+            for row in self.snapshot.paths.evidence.arp[device, "default", via]
+            if row.interface == stop["interface"] and row.mac == evidence["mac"]
+        }
+        if len(ports) != 1 or None in ports:
+            return
+        endpoint = device, next(iter(ports))
+        links = [link for link in self.snapshot.links if link.left == endpoint]
+        if len({link.right for link in links}) != 1:
+            return
+        peer = links[0].right[0]
+        if self.devices is not None and peer not in self.devices:
+            return
+        for output in self.outputs:
+            if output.device != peer or output.command not in CONFIGS:
+                continue
+            for name, vrf, refs, body in interfaces(output):
+                if vrf == "default":
+                    continue
+                try:
+                    ips = [ref for line, ref in body if str(configured_ipv4(line)) == via]
+                    macs = {
+                        mac_address(line.split()[1]): ref
+                        for line, ref in body
+                        if line.startswith("mac-address ") and len(line.split()) == 2
+                    }
+                except ValueError:
+                    continue
+                if not ips or set(macs) != {evidence["mac"]}:
+                    continue
+                paths = self.snapshot.paths_for(vrf)
+                graph = paths.routes(destination)
+                if peer in graph and "terminals" in graph.nodes[peer]:
+                    routes = list(graph.nodes[peer]["terminals"])
+                    routes.extend(
+                        dict(edge, peer=target, status="candidate")
+                        for _, target, edge in graph.out_edges(peer, data=True)
+                    )
+                else:
+                    status = "route_table_unusable" if peer in paths.invalid else "missing_table"
+                    routes = [dict(status=status)]
+                yield dict(
+                    device=peer,
+                    interface=name,
+                    vrf=vrf,
+                    routes=routes,
+                    refs=sorted({*refs, *ips, *macs.values(), links[0].ref, *evidence["refs"]}),
+                )
+
+    def trace(self, source, destination, vrf="default"):
+        paths = self.snapshot.paths_for(vrf)
+        for row in paths.trace(source, destination, expand=self.devices):
+            if vrf == "default" and row["status"] == "unknown_owner" and self.snapshot.vrfs:
+                stop = row["terminal"]
+                candidates = list(self._gateways(row["devices"][-1], stop, destination))
+                if candidates:
+                    row["terminal"] = dict(stop, gateway_candidates=candidates)
+            yield row
 
     def rows(self, query):
         node = query.node
         if query.layer == "l2":
             graph = self.vlan(query.vlan)
         elif query.layer == "l3":
-            graph = self.routes(query.address)
+            graph = self.routes(query.address, getattr(query, "vrf", "default"))
         else:
             graph = self.functions
         for source, target, data in graph.edges(data=True):
@@ -199,8 +283,11 @@ class LogicalSelection:
                     yield dict(ports=pair, relation="unresolved", reason=reason, refs=refs)
 
     def page(self, query):
+        vrf = getattr(query, "vrf", "default")
+        if vrf != "default" and vrf not in self.snapshot.vrfs:
+            raise ValueError("Unknown routing instance")
         if hasattr(query, "destination"):
-            rows = self.trace(query.source, query.destination)
+            rows = self.trace(query.source, query.destination, vrf)
         else:
             rows = (
                 r for r in self.rows(query) if not query.relation or r["relation"] == query.relation
@@ -210,10 +297,11 @@ class LogicalSelection:
         if hasattr(query, "destination") or query.layer == "l3":
             node = getattr(query, "node", None)
             gaps = self.route_gaps(
-                evidence=hasattr(query, "destination"), devices={node} if node else None
+                evidence=hasattr(query, "destination"), devices={node} if node else None, vrf=vrf
             )
         return dict(
             **({"gaps": gaps} if gaps else {}),
+            **({"vrf": vrf} if vrf != "default" else {}),
             snapshot=self.version,
             devices=len({o.device for o in self.outputs}),
             captures=len(self.outputs),

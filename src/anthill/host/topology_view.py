@@ -11,7 +11,7 @@ from anthill.host.history import formal_request, request_execution
 from anthill.host.policy import authorized_stdout
 from anthill.network.static_reads import complete_stdout, static_facts
 from anthill.reasoning.graph import load_task_graph
-from anthill.topology.collection import COMMANDS
+from anthill.topology.collection import topology_command
 from anthill.topology.derived import LogicalTopology, input_version
 from anthill.topology.expansion import CliOutput
 from anthill.topology.query import source_lookup
@@ -64,6 +64,8 @@ def query_hints(tx, case_id, actor):
                 or event["runtime_facts"].get("logical_request") != rid):
             continue
         args = event["runtime_facts"].get("logical_parameters", {})
+        if args.get("vrf", "default") != "default":
+            continue  # The default ledger projection cannot represent VPN-scoped hints.
         if "source" in args and flow is None:
             flow = args["source"], args["destination"]
         elif "vlan" in args:
@@ -105,7 +107,7 @@ def selected_inputs(tx, case_id, late=()):
         if oid in late:
             continue
         row = tx.observation(case_id, oid)
-        if not authorized_stdout(case, row) or row.command not in COMMANDS:
+        if not authorized_stdout(case, row) or not topology_command(row.command):
             continue
         raw = complete_stdout(row, tx.acquisition(case_id, oid))
         if not raw:

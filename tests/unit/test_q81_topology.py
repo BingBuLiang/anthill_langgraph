@@ -181,3 +181,111 @@ def test_protocol_scope_survives_unrelated_projection_parse_failure():
     assert [
         e["vrf"] for u, _, e, _ in edges if u[2] == "Vbdif8023" and e["relation"] == "vrrp_state"
     ] == ["vpn1"]
+
+
+def vpn_inputs():
+    # dsh.jsonl line 2834, O487 lines 56-58 and O504 lines 166-172, full tables.
+    import json
+
+    data = json.loads((ROOT / "vpn.json").read_text())
+    return data["query"], {o["observation_id"]: CliOutput(**o) for o in data["outputs"]}
+
+
+def test_q81_vpn_tables_and_scope_isolation():
+    from anthill.topology.collection import missing_commands
+
+    _, rows = vpn_inputs()
+    vpn = rows["O568"]
+    assert missing_commands([vpn.command, vpn.command + " verbose"], set()) == [vpn.command]
+    assert not parse_routes(vpn, "default")
+    assert len(parse_routes(vpn, "vpn4")) == 8
+    for oid, name, count in [("O591", "GFA-VPN", 71), ("O610", "LAN-VPN", 90)]:
+        routes = parse_routes(rows[oid], name)
+        assert len(routes) == count
+        assert ":" in str(routes[0].via)
+    view = LogicalTopology(rows.values(), 0)
+    layer = _l3(view)
+    assert len(layer["routes"]) == 25
+    assert len(layer["vrfs"]["vpn4"]["routes"]) == 8
+    assert len(layer["vrfs"]["vpn5"]["routes"]) == 1
+    assert not view.paths.owner_devices("30.1.4.1")
+    assert view.paths_for("vpn4").owner_devices("30.1.4.1") == {vpn.device}
+
+
+def test_q81_vpn_wrong_header_and_conflict_do_not_poison_default():
+    from dataclasses import replace
+
+    _, rows = vpn_inputs()
+    vpn = rows["O568"]
+    bad = replace(vpn, text=vpn.text.replace("Table : vpn4", "Table : vpn5"))
+    with pytest.raises(ValueError):
+        parse_routes(bad, "vpn4")
+    assert not parse_routes(bad, "vpn5")
+    view = LogicalTopology([*rows.values(), replace(bad, observation_id="duplicate")], 0)
+    assert vpn.device in view.paths_for("vpn4").invalid
+    assert not view.paths.invalid and not view.paths_for("vpn5").invalid
+
+
+def test_q81_gateway_requires_matching_access_evidence():
+    from dataclasses import replace
+
+    query, rows = vpn_inputs()
+
+    def trace(inputs):
+        selection = LogicalTopology(inputs, 0).for_devices(None)
+        return next(selection.trace(query["src_ip"], query["dst_ip"]))["terminal"]
+
+    terminal = trace(rows.values())
+    assert terminal["status"] == "unknown_owner"  # default lookup remains independent
+    [gateway] = terminal["gateway_candidates"]
+    assert (gateway["device"], gateway["vrf"], gateway["interface"]) == (
+        "SITE3-SERVERLEAF-01",
+        "vpn4",
+        "Vbdif40",
+    )
+    assert {oid for oid, _ in gateway["refs"]} >= {"O486", "O490", "O504"}
+    [route] = gateway["routes"]
+    assert (route["via"], route["status"]) == ("3.1.5.1", "unresolved_overlay")
+    assert ("O568", 9) in route["refs"]
+    for missing in ("O486", "O490", "O504"):
+        assert not trace(v for k, v in rows.items() if k != missing).get("gateway_candidates")
+    arp = rows["O486"]
+    rows["O486"] = replace(arp, text=arp.text.replace("00c0-0004", "00c0-0001"))
+    assert not trace(rows.values()).get("gateway_candidates")
+
+
+def test_q81_path_query_keeps_overlapping_addresses_in_the_requested_vrf():
+    from dataclasses import replace
+
+    from anthill.topology.trace import TraceInput
+
+    query, rows = vpn_inputs()
+    config = rows["O504"]
+    overlap = replace(
+        config, device="other", observation_id="other", text=config.text.replace("vpn4", "vpn5")
+    )
+    view = LogicalTopology([*rows.values(), overlap], 0)
+    request = TraceInput(
+        source="30.1.4.1", destination=query["dst_ip"], purpose=query["purpose"], vrf="vpn4"
+    )
+    [branch] = view.page(request)["rows"]
+    assert branch["devices"] == [config.device]
+    assert branch["status"] == "unresolved_overlay"
+    assert branch["terminal"]["observation_refs"] == [
+        {"observation_id": "O568", "line_range": [9, 9]}
+    ]
+    [other] = view.page(request.model_copy(update={"vrf": "vpn5"}))["rows"]
+    assert other["devices"] == ["other"] and other["status"] == "missing_table"
+    [public] = view.page(request.model_copy(update={"vrf": "default"}))["rows"]
+    assert public["status"] == "unknown_source"
+
+
+def test_q81_absent_instances_and_truncated_tables():
+    from dataclasses import replace
+
+    _, rows = vpn_inputs()
+    vpn = rows["O568"]
+    for text in ("Info: Nonexistent VPN instance.", "Info: The VPN instance does not exist."):
+        assert not parse_routes(replace(vpn, text=text), "vpn4")
+    with pytest.raises(RouteCountMismatch):
+        parse_routes(replace(vpn, text=vpn.text.rsplit("\n", 1)[0]), "vpn4")

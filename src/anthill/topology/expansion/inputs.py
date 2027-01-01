@@ -4,6 +4,8 @@ import re
 from dataclasses import dataclass
 from ipaddress import IPv4Interface
 
+from anthill.topology.collection import vpn_instance
+
 type Ref = tuple[str, int]
 
 
@@ -84,7 +86,11 @@ def snapshot(outputs, *, gaps=None):
         else:
             command = key[1]
             component = "snapshot"
-            if command in {"display ip routing-table", "show ip route", "ip route"}:
+            if vpn_instance(command) or command in {
+                "display ip routing-table",
+                "show ip route",
+                "ip route",
+            }:
                 component = "route"
             elif command in CONFIGS or command in {
                 "ip addr",

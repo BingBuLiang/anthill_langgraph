@@ -9,6 +9,7 @@ from anthill.tools.feedback import ToolFeedback
 
 
 class TraceInput(StrictModel):
+    vrf: ProposalText = "default"
     source: str
     destination: str
     purpose: ProposalText = Field(max_length=1600)

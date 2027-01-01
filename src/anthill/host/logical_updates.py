@@ -62,6 +62,8 @@ def supplement(active, layer, analyzer_ids, snapshot, query=None):
         if row["layer"] != layer or "challenges" in row:
             continue
         if query:
+            if getattr(query, "vrf", "default") != "default":
+                continue  # Existing manual relations have no routing domain.
             if query.relation and query.relation != row["relation"]:
                 continue
             devices = {row[k].split(":")[0].upper() for k in ("source", "target")}

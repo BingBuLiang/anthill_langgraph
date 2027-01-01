@@ -233,7 +233,10 @@ async def test_active_q37(tmp_path, monkeypatch):
         assert "trace_path" not in menu
         fields = menu["query_topology"]["parameters"]["properties"]
         assert (fields["vlan"]["minimum"], fields["vlan"]["maximum"]) == (1, 4094)
+        assert fields["vrf"]["type"] == "string"
+        assert "vrf" not in menu["query_topology"]["parameters"]["required"]
         assert set(fields) == {
+            "vrf",
             "purpose",
             "layer",
             "device",
